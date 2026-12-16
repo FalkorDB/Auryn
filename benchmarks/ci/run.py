@@ -79,13 +79,16 @@ def _build_vgmark(out_dir: Path) -> Path | None:
     return lib
 
 
-def _cachegrind_total(out_file: Path) -> int:
-    """Instructions executed while instrumentation was on, from a cachegrind output file."""
+def _cachegrind_total(out_file: Path, *, child: bool = False) -> int:
+    """Instructions executed while instrumentation was on, from a cachegrind output file. Only a
+    child's file may have none (one that never switched instrumentation on, or exited before it
+    could): a stage process's missing count is a broken measurement, not zero work."""
     if out_file.exists():
         for line in out_file.read_text(errors="replace").splitlines():
             if line.startswith("summary:"):
                 return int(line.split(":", 1)[1].split()[0])
-        return 0  # a child that never switched instrumentation on (or exited before it could)
+        if child:
+            return 0
     raise RuntimeError(f"no instruction count in {out_file}")
 
 
@@ -104,9 +107,11 @@ def _split_children(out_dir: Path, stage: str) -> tuple[int, int]:
         if "harness.py" in cmd:
             own = _cachegrind_total(f)
         else:
-            children += _cachegrind_total(f)
+            children += _cachegrind_total(f, child=True)
     if own is None:
         raise RuntimeError(f"no cachegrind output of the {stage} process in {out_dir}")
+    if children == 0:  # the test runs it started went unmeasured: that is no speedup
+        raise RuntimeError(f"no test process of the {stage} stage was measured in {out_dir}")
     return own, children
 
 
@@ -124,6 +129,8 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
         env["BENCH_SNAPSHOTS"] = str(scratch / "snapshots")
         if tia_optional:
             env["BENCH_TIA_OPTIONAL"] = "1"
+        else:  # the PR's side: the real corpus's TIA stages must run, not silently drop out
+            env["BENCH_REQUIRE_TIA"] = "1"
         # stderr passes through: a failing stage's traceback belongs in the CI log.
         subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
                        env=env, check=True, stdout=subprocess.DEVNULL)

@@ -293,3 +293,19 @@ def test_a_test_erroring_in_a_fixture_counts_as_failing(tmp_path):
         "def test_setup(broken):\n    pass\n\n"
         "def test_teardown(broken_after):\n    pass\n")
     assert tia._failing(tmp_path) == ["test_x.py::test_fails", "test_x.py::test_setup", "test_x.py::test_teardown"]
+
+
+def test_a_stage_process_without_an_instruction_count_is_broken_not_zero(tmp_path):
+    spec = importlib.util.spec_from_file_location("bench_run", ROOT / "benchmarks" / "ci" / "run.py")
+    run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run)
+    (tmp_path / "cg-tia_collect.1.out").write_text("cmd: python harness.py cachegrind\n")  # no summary
+    (tmp_path / "cg-tia_collect.2.out").write_text("cmd: python -m pytest\nsummary: 500\n")
+    (tmp_path / "cg-tia_collect.3.out").write_text("cmd: python -c pass\n")  # a child that never switched on
+    with pytest.raises(RuntimeError, match="no instruction count"):
+        run._split_children(tmp_path, "tia_collect")
+    (tmp_path / "cg-tia_collect.1.out").write_text("cmd: python harness.py cachegrind\nsummary: 100\n")
+    assert run._split_children(tmp_path, "tia_collect") == (100, 500)
+    (tmp_path / "cg-tia_collect.2.out").unlink()
+    with pytest.raises(RuntimeError, match="no test process"):
+        run._split_children(tmp_path, "tia_collect")

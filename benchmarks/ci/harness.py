@@ -363,6 +363,8 @@ def main() -> None:
     ids: list[str] = []
     to_run = [measured] if (measured and restore) else list(STAGES)
     if not tia.present:  # a corpus without test-impact projects (an older one; a test's)
+        if os.environ.get("BENCH_REQUIRE_TIA"):  # run.py, on the PR's side: they must run
+            raise SystemExit(f"{corpus_src}: no test-impact projects (tia/): the TIA stages can't be skipped here")
         to_run = [s for s in to_run if s not in TIA_STAGES]
     # On the base side (run.py --tia-optional), a TIA stage that fails -- an older Auryn without some
     # command the stages use -- drops the TIA stages from the baseline, not every other stage's: the
