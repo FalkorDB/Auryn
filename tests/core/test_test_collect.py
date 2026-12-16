@@ -1354,3 +1354,14 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert sorted(sub.coverage) == [t + "Inner::deep"] and sub.failed == []
     sub = test_collect.collect(str(proj), tests={param})  # a parameterized test, asked for: it runs
     assert sub.errors == [] and sorted(sub.coverage) == [param] and 7 in sub.coverage[param][lib]
+
+
+def test_a_jvm_module_built_elsewhere_is_reported(tmp_path):
+    for mod, out in (("a", "target/classes"), ("b", "out/classes")):
+        (tmp_path / mod / "src/main/java").mkdir(parents=True)
+        (tmp_path / mod / "src/main/java/X.java").write_text("class X {}\n")
+        (tmp_path / mod / "pom.xml").write_text("<project/>\n")
+        (tmp_path / mod / out).mkdir(parents=True)
+    (tmp_path / "pom.xml").write_text("<project/>\n")  # the aggregator: no sources of its own
+    dirs = test_collect._jvm_class_dirs(str(tmp_path))
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs) == ["b"]

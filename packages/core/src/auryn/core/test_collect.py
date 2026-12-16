@@ -1338,6 +1338,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if not class_dirs:  # a build directory of its own: no class file to read coverage against
             raise ValueError("found no compiled classes (target/classes, build/classes/...) after the build: "
                              "a custom build directory isn't supported yet, and its coverage would read as none")
+        missing = _jvm_modules_without_classes(cwd, class_dirs)
+        if missing:  # a module with a build directory of its own: its classes' coverage would be lost
+            raise ValueError(f"found no compiled classes for {', '.join(missing)} after the build: "
+                             "a custom build directory isn't supported yet")
         with open(spec, "w") as fh:
             fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
@@ -1486,6 +1490,23 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
                     names = {stem, stem + "Kt"} | set(_JVM_TYPE_DECL.findall(_read(os.path.join(cwd, rel, f))))
                     tops.update(n for name in names for n in (name, name + "$*"))
     return ":".join(sorted(tops)) or "*"
+
+
+def _jvm_modules_without_classes(cwd: str, class_dirs: list[str]) -> list[str]:
+    """The modules (a folder with a pom.xml or build.gradle and JVM sources under its `src/`) none
+    of `class_dirs` belongs to: built somewhere we don't read, so their coverage would be lost."""
+    out = []
+    for dirpath, dirnames, files in os.walk(cwd):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".gradle", "target", "build")
+                       and not d.startswith(".")]
+        if not {"pom.xml", "build.gradle", "build.gradle.kts"} & set(files):
+            continue
+        src = os.path.join(dirpath, "src")
+        has_sources = any(f.endswith(test_impact.JVM_SOURCES) for _, _, fs in os.walk(src) for f in fs)
+        if has_sources and not any(d.startswith(os.path.join(dirpath, "target") + os.sep)
+                                   or d.startswith(os.path.join(dirpath, "build") + os.sep) for d in class_dirs):
+            out.append(os.path.relpath(dirpath, cwd))
+    return out
 
 
 def _jvm_class_dirs(cwd: str) -> list[str]:
