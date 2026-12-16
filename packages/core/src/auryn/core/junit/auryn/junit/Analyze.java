@@ -232,7 +232,13 @@ public final class Analyze {
                 w.write((firstClass ? "" : ",") + "\n" + str(c.getKey()) + ": [" + b + "]");
                 firstClass = false;
             }
-            w.write("\n}}\n");
+            w.write("\n}, \"unmatched\": [");
+            boolean firstName = true;
+            for (String n : UNMATCHED) {
+                w.write((firstName ? "" : ", ") + str(n));
+                firstName = false;
+            }
+            w.write("]}\n");
         }
     }
 
@@ -349,6 +355,10 @@ public final class Analyze {
         }
     }
 
+    /** Classes that ran but whose class file isn't in any class directory read (a JDK or library
+     * class -- or a project class built somewhere else, which collection rejects). */
+    private static final Set<String> UNMATCHED = new TreeSet<>();
+
     private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, List<File>> classFiles,
                              Map<String, List<String>> keyed) throws IOException {
         String jvm = f.getName().replace(".exec", "");
@@ -362,6 +372,9 @@ public final class Analyze {
                         : id.isEmpty() ? new String[0] : id.split("\n");
             });
             r.setExecutionDataVisitor(d -> {
+                if (d.hasHits() && !classFiles.containsKey(d.getName())) {
+                    UNMATCHED.add(d.getName());  // ran, but its class file isn't one we read
+                }
                 if (d.hasHits() && classFiles.containsKey(d.getName())) {
                     for (String t : tests[0]) {
                         byTest.computeIfAbsent(t, k -> new ArrayList<>()).add(d);

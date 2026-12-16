@@ -2542,7 +2542,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if s.path.endswith(JVM_SOURCES) and _jvm_lifecycle(annotations.get(fid)):
             # setup or teardown, new or with no coverage yet: every test of its class runs it
-            sel.add(_tests_in_files(graph, spans, [s.path], listed, project), f"{s.name} sets up its class's tests")
+            # its class's, and those of every class that extends or implements it (an abstract base's hook)
+            files = [s.path] + [f for (f,) in _rows(
+                graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(:Entity {id: id}) "
+                       "MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..8]->(k) MATCH (f)-[:DEFINES|HAS_NESTED_TYPE*1..6]->(sub) "
+                       "WHERE f.path IS NOT NULL OR f.file_path IS NOT NULL "
+                       "RETURN DISTINCT coalesce(f.path, f.file_path)", [fid]) if f]
+            sel.add(_tests_in_files(graph, spans, sorted(set(files)), listed, project),
+                    f"{s.name} sets up its class's tests")
             continue
         if fid in covered:
             continue

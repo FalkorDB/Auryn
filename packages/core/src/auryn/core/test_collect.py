@@ -1348,10 +1348,18 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         with open(cov) as fh:
             analyzed = json.load(fh)
         tests, test_sources = analyzed["tests"], analyzed.get("classes", {})
+        # a project class that ran from a class directory we didn't read: its coverage would be lost
+        elsewhere = sorted(n for n in analyzed.get("unmatched", ())
+                           if any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
+                           or (n.endswith("Kt") and n[:-2] + ".kt" in sources))
+        if elsewhere:
+            raise ValueError(f"{len(elsewhere)} project classes ran from a build directory not read "
+                             f"(a custom build directory isn't supported yet), e.g. {elsewhere[0]}")
         rid_of = {jid: _jvm_runner_id(jid, sources, test_sources, repo_root) for jid in listed}
         unplaced = sorted(j for j, rid in rid_of.items() if rid is None)
-        if unplaced:
-            log(f"  {len(unplaced)} tests whose source file wasn't found are left out (e.g. {unplaced[0]})")
+        if unplaced:  # generated tests (under target/ or build/), say: left out, nothing would select them
+            raise ValueError(f"{len(unplaced)} tests ran whose source file isn't in the repository "
+                             f"(generated tests aren't supported yet), e.g. {unplaced[0]}")
         out.listed += sorted({rid for rid in rid_of.values() if rid})
         ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
         # a module whose tests ran but whose classes we found none of: built somewhere we don't read

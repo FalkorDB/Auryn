@@ -91,7 +91,9 @@ def parse_file(path: str) -> RawFile:
 def parse_source(source: bytes, path_label: str) -> RawFile:
     tree = new_parser().parse(source)
     rf = RawFile(path=path_label)
-    file_stem = re.sub(r"\W", "_", path_label.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".go"))
+    # every character but letters and digits written as `_XX` (its code): `a-b.go` and `a_b.go` stay apart
+    file_stem = re.sub(r"[^A-Za-z0-9]", lambda m: "_%02x" % ord(m.group(0)),
+                       path_label.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".go"))
     blank_count = 0  # the blank `_` vars' function literals, numbered through the file
 
     def txt(node) -> str:

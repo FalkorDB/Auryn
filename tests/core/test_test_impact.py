@@ -1831,3 +1831,21 @@ def test_an_added_line_with_context_and_no_source_keeps_the_hunk():
             " class A {\n     int a = 1;\n     int b = 2;\n+    int c = 3;\n     int d = 4;\n     int e = 5;\n }\n")
     none = lambda _p: None  # noqa: E731
     assert test_impact.code_changes(diff, none, none) == {"A.java": [(1, 7)]}
+
+
+def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    import shutil
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    old = str(tmp_path / "old")
+    shutil.copytree(root, old)
+    base = root / "src/test/java/org/ex/BaseTest.java"
+    text = base.read_text()
+    at = text.index("{", text.index("class BaseTest")) + 1
+    base.write_text(text[:at] + "\n    @org.junit.jupiter.api.BeforeEach\n    void up() {\n    }\n" + text[at:])
+    _ingest(graph, root)
+    lo = text[:at].count("\n") + 2
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
+    assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests
