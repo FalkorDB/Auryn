@@ -8,6 +8,9 @@ import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
@@ -31,11 +34,16 @@ import org.junit.platform.launcher.TestPlan;
  * session named after the tests that ran meanwhile: one test when they run one at a time; every
  * test that overlapped it when the engine runs them in parallel (more tests credited, never fewer).
  * A class's static initializer runs once, during whichever test loads the class first: the
- * analysis credits it to every test that ran code of that class.
+ * analysis credits it to every test that ran code of that class. What runs outside any test -- a
+ * container's `@BeforeAll` and `@AfterAll`, its extensions -- is dumped when the container starts its
+ * first test and when it finishes, and credited to every test under it.
  *
  * DIR receives, per JVM, `<id>.exec` (JaCoCo's format, one session per dump) and `<id>.events`:
- * `L id` for every test the plan lists, `F id` for a failed one, `S id` for a skipped one, and
- * `P method<TAB>id` for a method an exception left while the test ran (see {@link Wrap}).
+ * `L id` for every test the plan lists, `R id` for an invocation that ran (passed or failed), `F id`
+ * for a failed one, `S id` for a skipped or aborted one (a test whose every invocation was skipped
+ * did not run), and `P method<TAB>id` for a method an exception left while the test ran (see
+ * {@link Wrap}). A container that fails (its `@BeforeAll` or `@AfterAll`) fails every test under
+ * it; one that is skipped skips them.
  */
 public final class Listener implements TestExecutionListener {
     private static final String OUT = System.getProperty("auryn.out");
@@ -56,6 +64,10 @@ public final class Listener implements TestExecutionListener {
     private Writer events;
     private final Map<String, Integer> running = new HashMap<>();
     private Set<String> since = new LinkedHashSet<>();
+    /** The containers started and not yet finished, innermost last. */
+    private final Deque<TestIdentifier> open = new ArrayDeque<>();
+    /** Whether a container started or finished since the last dump: container code may have run. */
+    private boolean gap;
 
     @Override
     public synchronized void testPlanExecutionStarted(TestPlan testPlan) {
@@ -95,7 +107,19 @@ public final class Listener implements TestExecutionListener {
 
     @Override
     public synchronized void executionStarted(TestIdentifier t) {
-        String id = exec != null && t.isTest() ? id(t) : null;
+        if (exec == null) {
+            return;
+        }
+        if (!t.isTest()) {
+            dump();  // what ran before it, in the enclosing container
+            open.addLast(t);
+            gap = true;
+            return;
+        }
+        if (gap) {
+            dump();  // the container's own setup: @BeforeAll, a class's extensions
+        }
+        String id = id(t);
         if (id != null) {
             running.merge(id, 1, Integer::sum);
             since.add(id);
@@ -104,34 +128,71 @@ public final class Listener implements TestExecutionListener {
 
     @Override
     public synchronized void executionSkipped(TestIdentifier t, String reason) {
-        if (exec != null && t.isTest()) {
-            event('S', id(t));
+        if (exec == null) {
+            return;
+        }
+        for (String id : t.isTest() ? Collections.singleton(id(t)) : under(t)) {
+            event('S', id);  // a skipped container skips every test under it
         }
     }
 
     @Override
     public synchronized void executionFinished(TestIdentifier t, TestExecutionResult result) {
-        String id = exec != null && t.isTest() ? id(t) : null;
+        if (exec == null) {
+            return;
+        }
+        boolean failed = result.getStatus() == TestExecutionResult.Status.FAILED;
+        if (!t.isTest()) {
+            dump();  // the container's teardown: @AfterAll
+            open.remove(t);
+            gap = true;
+            if (failed) {  // @BeforeAll or @AfterAll failed: so did every test under it
+                for (String id : under(t)) {
+                    event('F', id);
+                    event('R', id);
+                }
+            } else if (result.getStatus() == TestExecutionResult.Status.ABORTED) {
+                for (String id : under(t)) {
+                    event('S', id);
+                }
+            }
+            return;
+        }
+        String id = id(t);
         if (id == null) {
             return;
         }
-        if (result.getStatus() == TestExecutionResult.Status.FAILED) {
+        if (failed) {
             event('F', id);
-        } else if (result.getStatus() == TestExecutionResult.Status.ABORTED) {
-            event('S', id);  // an assumption that didn't hold: skipped, not failed
         }
+        // an assumption that didn't hold: skipped, not failed -- this invocation, not the method's others
+        event(result.getStatus() == TestExecutionResult.Status.ABORTED ? 'S' : 'R', id);
         running.merge(id, -1, Integer::sum);
         if (running.get(id) <= 0) {
             running.remove(id);
         }
+        dump();
+    }
+
+    /** Writes what ran since the last dump, as one session named after the tests it ran for: those
+     * that ran meanwhile, or, when none did, every test under the innermost open container. */
+    private void dump() {
+        Set<String> credit = since;
+        if (credit.isEmpty() && !open.isEmpty()) {
+            credit = new LinkedHashSet<>(under(open.peekLast()));
+        }
+        gap = false;
+        if (credit.isEmpty()) {
+            return;  // nothing to credit it to: left for the next dump
+        }
         try {
             IAgent agent = agent();
-            agent.setSessionId(String.join("\n", since));
+            agent.setSessionId(String.join("\n", credit));
             exec.write(agent.getExecutionData(true));
             exec.flush();
             if (WRAPPED) {  // the methods an exception left meanwhile, for the same tests
                 for (String m : Rec.drain()) {
-                    for (String t2 : since) {
+                    for (String t2 : credit) {
                         events.write("P " + m + "\t" + t2 + "\n");
                     }
                 }
@@ -141,6 +202,26 @@ public final class Listener implements TestExecutionListener {
             System.err.println("auryn: couldn't write coverage: " + e);
         }
         since = new LinkedHashSet<>(running.keySet());  // still running: they ran in the next interval too
+    }
+
+    /** The ids of the tests under a container (a dynamic container's: those registered so far). */
+    private Set<String> under(TestIdentifier c) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (plan != null) {
+            for (TestIdentifier d : plan.getDescendants(c)) {
+                if (d.isTest()) {
+                    String id = id(d);
+                    if (id != null) {
+                        ids.add(id);
+                    }
+                }
+            }
+        }
+        if (c.isTest()) {
+            ids.add(id(c));
+        }
+        ids.remove(null);
+        return ids;
     }
 
     @Override

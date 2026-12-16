@@ -1540,3 +1540,68 @@ def test_a_changed_java_field_selects_the_tests_that_run_its_readers(graph, tmp_
     assert sorted(test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests) == [reads]   # NAMES
     assert sorted(test_impact.select_tests(graph, {conf: [(6, 6)]}, str(root)).tests) == []        # LIMIT: unread
     assert sorted(test_impact.select_tests(graph, {conf: [(7, 7)]}, str(root)).tests) == sorted([reads, other])
+
+
+def test_a_new_test_in_an_abstract_base_or_an_interface_runs_under_each_class_that_inherits_it(graph, tmp_path):
+    """JUnit runs an abstract base's test and an interface's default test under each concrete class
+    that inherits it: a new one is selected under those, and recorded coverage resolves through the
+    interface."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("class LibTest extends BaseTest {",
+                                                   "class LibTest extends BaseTest implements Contract {"))
+    (root / "src/test/java/org/ex/Contract.java").write_text(
+        "package org.ex;\n\nimport org.junit.jupiter.api.Test;\n\ninterface Contract {\n"
+        "    @Test\n    default void contract() {\n        Lib.twice(4);\n    }\n}\n")
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/LibTest.java::LibTest::"
+    rep = test_impact.ingest_coverage(graph, {**JAVA_IDS, t + "contract": {"src/main/java/org/ex/Lib.java": {5}}})
+    assert rep.unresolved == []
+    base = JAVA_BASE.replace("    @Test\n    void inherited()", "    @Test\n    void added() {\n    }\n\n    @Test\n    void inherited()")
+    (root / "src/test/java/org/ex/BaseTest.java").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(6, 8)]}, str(root))
+    assert t + "added" in sel.tests
+
+
+JAVA_CALC = """\
+package org.ex;
+
+public class Calc {
+    static final int A = 1, B = 2;
+    static final int BASE = 2;
+    static final int LIMIT = BASE * 3;
+
+    static int b() {
+        return B;
+    }
+
+    static int limit() {
+        return LIMIT;
+    }
+}
+"""
+
+
+def test_a_changed_field_selects_the_readers_of_every_field_on_its_line_and_of_fields_computed_from_it(graph, tmp_path):
+    """`int A = 1, B = 2;`: a change to the line is a change to B too. `LIMIT = BASE * 3`: javac
+    inlines both, so a change to BASE is a change to what reads LIMIT."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    calc = "src/main/java/org/ex/Calc.java"
+    (root / calc).write_text(JAVA_CALC)
+    _ingest(graph, root)
+    reads_b, reads_limit = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {reads_b: {calc: {9}}, reads_limit: {calc: {13}}})
+    assert sorted(test_impact.select_tests(graph, {calc: [(4, 4)]}, str(root)).tests) == [reads_b]
+    assert sorted(test_impact.select_tests(graph, {calc: [(5, 5)]}, str(root)).tests) == [reads_limit]
+
+
+def test_file_nodes_of_two_projects_with_the_same_path_are_both_kept():
+    class G:
+        def ro_query(self, q, params=None):
+            class R:
+                result_set = ([] if "Module" in q else
+                              [["java://a/src/State.java", "src/State.java"], ["java://b/src/State.java", "src/State.java"]])
+            return R()
+    assert test_impact.module_nodes(G(), "b") == {"src/State.java": "java://b/src/State.java"}
+    assert test_impact.module_nodes(G(), "a") == {"src/State.java": "java://a/src/State.java"}

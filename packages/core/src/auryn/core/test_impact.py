@@ -141,15 +141,20 @@ def _file_node_rows(graph) -> list[tuple[str, str]]:
     rows = [(mid, path) for mid, path in graph.ro_query(
         "MATCH (m) WHERE m:Module OR m:Package WITH m, coalesce(m.path, m.file_path) AS p "
         "WHERE p IS NOT NULL RETURN m.id, p").result_set if mid and path]
-    have = {path for _, path in rows}
-    seen: set[str] = set()
+    # by project and path: in a graph several repositories share, each has its own `src/State.java`
+    have = {(_project_of(mid), path) for mid, path in rows}
     for fid, path in graph.ro_query(
             "MATCH (f:File) WITH f, coalesce(f.path, f.file_path) AS p WHERE p IS NOT NULL "
             "RETURN f.id, p ORDER BY f.id").result_set:
-        if fid and path and path not in have and path not in seen:
-            seen.add(path)
+        if fid and path and (_project_of(fid), path) not in have:
+            have.add((_project_of(fid), path))
             rows.append((fid, path))
     return rows
+
+
+def _project_of(node_id: str) -> str | None:
+    """The project in a node id (`scheme://<project>/...`), as in_project reads it."""
+    return node_id.split("://", 1)[1].split("/", 1)[0] if "://" in node_id else None
 
 
 def _innermost(spans: list[Span], line: int) -> Span | None:
@@ -255,17 +260,39 @@ _JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFacto
                          "Property", "Example"}  # JUnit 5, and jqwik's
 
 
-def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, str]:
-    """{node id: runner id} for the JVM methods among `node_ids` that are tests: annotated `@Test`
-    (or another JUnit Platform test annotation), in a class defined in a file."""
-    out: dict[str, str] = {}
-    for mid, path, chain, ann in _rows(
-            graph, "UNWIND $ids AS id MATCH (f)-[:DEFINES]->(c:Class) WHERE NOT ()-[:HAS_NESTED_TYPE]->(c) "
-                   "MATCH p = (c)-[:HAS_NESTED_TYPE*0..6]->(k:Class)-[:HAS_METHOD]->(m:Entity {id: id}) "
-                   "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], m.annotations", node_ids):
-        if path and path.endswith(JVM_SOURCES) and in_project(mid, project) and set(ann or ()) & _JVM_TEST_ANNOTATIONS:
-            out.setdefault(mid, "::".join([path, *chain[:-1], chain[-1]]))
-    return out
+_JVM_TYPE = "(k:Class OR k:Interface)"
+
+
+def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, list[str]]:
+    """{node id: runner ids} for the JVM methods among `node_ids` that are tests: annotated `@Test`
+    (or another JUnit Platform test annotation), in a class or interface defined in a file. JUnit runs
+    such a method under its own class and under every class that extends or implements it without
+    defining a method of that name (an abstract base's test, an interface's default test): one id
+    each. A method defined in between may override it: then the id selects that override, more than
+    the change needs, never less."""
+    out: dict[str, list[str]] = {}
+    tests = {}
+    for mid, ann, name in _rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) RETURN m.id, m.annotations, m.name",
+                                node_ids):
+        if set(ann or ()) & _JVM_TEST_ANNOTATIONS and in_project(mid, project):
+            tests[mid] = name
+    if not tests:
+        return out
+    chain_of = ("MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) "
+                "MATCH (f)-[:DEFINES]->(top) ")
+    for mid, path, chain in _rows(
+            graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(m:Entity {id: id}) WHERE " + _JVM_TYPE + " WITH k, m "
+                   + chain_of + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name]", list(tests)):
+        if path and path.endswith(JVM_SOURCES):
+            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
+    for mid, path, chain, sid in _rows(
+            graph, "UNWIND $ids AS id MATCH (b)-[:HAS_METHOD]->(m:Entity {id: id}) "
+                   "MATCH (k:Class)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WHERE NOT (k)-[:HAS_METHOD]->({name: m.name}) "
+                   "WITH DISTINCT k, m " + chain_of
+                   + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id", list(tests)):
+        if path and path.endswith(JVM_SOURCES) and in_project(sid, project):
+            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
+    return {mid: sorted(set(ids)) for mid, ids in out.items()}
 
 
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
@@ -400,8 +427,12 @@ class _TestResolver:
             cls = rows[0][0]
         if len(names) == 1:
             return cls
+        # its own, then a superclass's (the nearest), then an interface's default method: a class's
+        # method wins over an interface's whatever their depth
         for q in ("MATCH (:Class {id: $id})-[:HAS_METHOD]->(m {name: $name}) RETURN m.id, m.annotations, 0",
                   "MATCH p = (:Class {id: $id})-[:EXTENDS*1..8]->(:Class)-[:HAS_METHOD]->(m {name: $name}) "
+                  "RETURN m.id, m.annotations, length(p)",
+                  "MATCH p = (:Class {id: $id})-[:EXTENDS|IMPLEMENTS*1..8]->(:Interface)-[:HAS_METHOD]->(m {name: $name}) "
                   "RETURN m.id, m.annotations, length(p)"):
             rows = self.graph.ro_query(q, {"id": cls, "name": names[-1]}).result_set
             if rows:
@@ -1813,7 +1844,7 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
               for r in tids[0] or ()]
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
-    out += list(jvm_test_ids(graph, jvm, project).values()) if jvm else []
+    out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -2055,11 +2086,13 @@ def _readers(graph, names: set[str], project: str | None) -> list[str]:
 
 
 def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[int, int]],
-                         file_spans: list[Span], decls: list[Span], source_root, project: str | None
-                         ) -> list[tuple[int, int]]:
+                         file_spans: list[Span], decls: list[Span], source_root, project: str | None,
+                         all_decls: dict[str, list[Span]] | None = None) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
-    (see _inert_value): the tests of the functions that read what they declare are selected; the
-    other lines are returned, for the rules about code outside any function."""
+    (see _inert_value): the tests of the functions that read what they declare are selected -- and
+    of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
+    deep; the other lines are returned, for the rules about code outside any function. Every
+    declaration on a line counts (`int A = 1, B = 2;`)."""
     text = _read(source_root, path)
     if not decls or text is None:
         return ranges
@@ -2070,9 +2103,9 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         run = None
         for k in range(lo, max(hi, lo) + 1):
             inside_fn = any(s.lo <= k <= s.hi for s in file_spans)
-            d = None if inside_fn else next((d for d in decls if d.lo <= k <= d.hi), None)
-            if d is not None and _inert_value("\n".join(lines[d.lo - 1:d.hi])):
-                hit_decls[d.id] = d
+            on = [] if inside_fn else [d for d in decls if d.lo <= k <= d.hi]
+            if on and all(_inert_value("\n".join(lines[d.lo - 1:d.hi])) for d in on):
+                hit_decls.update((d.id, d) for d in on)
                 if run is not None:
                     rest.append((run, k - 1))
                     run = None
@@ -2081,11 +2114,35 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
         if run is not None:
             rest.append((run, max(hi, lo)))
     for d in hit_decls.values():
-        readers = _readers(graph, {d.name}, project)
+        names = _dependent_names(d, all_decls or {path: decls}, source_root)
+        readers = _readers(graph, names, project)
+        via = "" if names == {d.name} else f" (or {', '.join(sorted(names - {d.name}))}, which name it)"
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                     "RETURN DISTINCT t.test_ids", readers):
-            sel.add(tids, f"{path}:{d.lo} changes {d.name}, read by code they run")
+            sel.add(tids, f"{path}:{d.lo} changes {d.name}{via}, read by code they run")
     return rest
+
+
+def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root) -> set[str]:
+    """`d`'s name, and those of the declarations whose value names it, transitively: a constant one
+    is computed from (javac inlines it: no class the reader loads shows the dependency)."""
+    names, todo = {d.name}, [d.name]
+    texts: dict[str, list[str] | None] = {}
+    while todo:
+        name = todo.pop()
+        word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+        for path, spans in all_decls.items():
+            if path not in texts:
+                text = _read(source_root, path)
+                texts[path] = text.splitlines() if text is not None else None
+            lines = texts[path]
+            if lines is None:
+                continue
+            for s in spans:
+                if s.name not in names and word.search(_STRING.sub('""', "\n".join(lines[s.lo - 1:s.hi]))):
+                    names.add(s.name)
+                    todo.append(s.name)
+    return names
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -2150,7 +2207,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         file_spans = spans.get(path)
         if path in decl_spans and ranges:
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project)
+                                          source_root, project, decl_spans)
             if not ranges:
                 continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
@@ -2296,9 +2353,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([rid], "new test")
                 continue
         if guess and s.path.endswith(JVM_SOURCES):
-            rid = jvm_test_ids(graph, [fid], project).get(fid)
-            if rid:
-                sel.add([rid], "new test")
+            rids = jvm_test_ids(graph, [fid], project).get(fid)
+            if rids:
+                sel.add(rids, "new test")
                 continue
         if guess and looks_like_test(s):
             rid = runner_id_for(s)

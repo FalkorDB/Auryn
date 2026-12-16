@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -36,9 +37,12 @@ import org.jacoco.core.data.ExecutionDataStore;
  *   java -cp ... auryn.junit.Analyze SPEC OUT.json
  *
  * SPEC lists one `classes DIR` (compiled classes of the project: the only ones analyzed), `exec
- * FILE` or `events FILE` (the Listener's, for its `P` records) per line. OUT.json is `{"tests": {id: {"pkg/Source.java": [lines]}}}`, a source named
- * by its package path, as class files name it. A static initializer's lines go to every test that
- * ran code of its class. Each distinct (class, probes) pair is analyzed once.
+ * FILE` or `events FILE` (the Listener's: `P` records, and `L` for the tests' classes) per line.
+ * OUT.json is `{"tests": {id: {"DIR!pkg/Source.java": [lines]}}, "classes": {testClass: ["DIR!pkg/Source.java"]}}`:
+ * a source named by the class directory its class file came from and its package path, as class files
+ * name it, so two modules' same-named classes stay apart; `classes` gives each test class's source file
+ * (it need not be named after the class). A static initializer's lines go to every test that ran code
+ * of its class. Each distinct (class, probes) pair is analyzed once.
  */
 public final class Analyze {
     private Analyze() {}
@@ -69,10 +73,12 @@ public final class Analyze {
                 eventFiles.add(new File(line.substring(7)));
             }
         }
-        Map<String, File> classFiles = new HashMap<>();
+        Map<String, List<File>> classFiles = new HashMap<>();
+        Map<File, File> rootOf = new HashMap<>();
         for (File dir : classDirs) {
-            index(dir, dir, classFiles);
+            index(dir, dir, classFiles, rootOf);
         }
+        Map<File, Long> ids = new ConcurrentHashMap<>();
 
         // tests -> the (class, probes) they hit
         Map<String, List<ExecutionData>> byTest = new LinkedHashMap<>();
@@ -88,31 +94,49 @@ public final class Analyze {
             }
         }
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Runtime.getRuntime().availableProcessors()));
-        List<Future<?>> jobs = new ArrayList<>();
-        for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
-            jobs.add(pool.submit(() -> {
-                cache.put(e.getKey(), analyze(e.getValue(), classFiles.get(e.getValue().getName())));
-                return null;
-            }));
+        try {
+            List<Future<?>> jobs = new ArrayList<>();
+            for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
+                jobs.add(pool.submit(() -> {
+                    ExecutionData d = e.getValue();
+                    File f = fileFor(d, classFiles, ids);
+                    Lines l = f == null ? null : analyze(d, f, rootOf.get(f));
+                    if (l != null) {  // null: no debug info, or the class file changed since the run
+                        cache.put(e.getKey(), l);
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> j : jobs) {
+                j.get();
+            }
+        } finally {
+            pool.shutdownNow();  // a failed job must not leave worker threads keeping the JVM alive
         }
-        for (Future<?> j : jobs) {
-            j.get();
-        }
-        pool.shutdown();
 
         // tests -> the methods an exception left while they ran (JaCoCo shows none of their code run
         // when the exception came from a call they made): each method's first line, so it counts
         Map<String, Map<String, Set<Integer>>> passed = new HashMap<>();
-        Map<String, String[]> firstLines = new HashMap<>();
+        Map<String, List<String[]>> firstLines = new HashMap<>();
+        Map<String, Set<String>> testClasses = new TreeMap<>();  // test class -> its source files
         for (File f : eventFiles) {
             for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                if (line.startsWith("L ")) {
+                    String cls = line.substring(2);
+                    int hash = cls.indexOf('#');
+                    cls = hash < 0 ? cls : cls.substring(0, hash);
+                    if (!testClasses.containsKey(cls)) {
+                        testClasses.put(cls, sources(cls.replace('.', '/'), classFiles, rootOf));
+                    }
+                    continue;
+                }
                 int tab = line.indexOf('\t');
                 if (!line.startsWith("P ") || tab < 0) {
                     continue;
                 }
                 String method = line.substring(2, tab);
-                String[] at = firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles));
-                if (at != null) {
+                // every class file of that name: which one ran isn't recorded, so all are credited
+                for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf))) {
                     passed.computeIfAbsent(line.substring(tab + 1), k -> new HashMap<>())
                             .computeIfAbsent(at[0], k -> new TreeSet<>()).add(Integer.parseInt(at[1]));
                 }
@@ -122,11 +146,11 @@ public final class Analyze {
             byTest.computeIfAbsent(t, k -> new ArrayList<>());
         }
 
-        Map<String, Set<Integer>> init = new HashMap<>();  // class -> its static initializer's lines
+        Map<Long, Set<Integer>> init = new HashMap<>();  // class id -> its static initializer's lines
         for (Map.Entry<String, ExecutionData> e : todo.entrySet()) {
             Lines l = cache.get(e.getKey());
             if (l != null && l.init.length > 0) {
-                Set<Integer> s = init.computeIfAbsent(e.getValue().getName(), k -> new TreeSet<>());
+                Set<Integer> s = init.computeIfAbsent(e.getValue().getId(), k -> new TreeSet<>());
                 for (int n : l.init) {
                     s.add(n);
                 }
@@ -147,7 +171,7 @@ public final class Analyze {
                     for (int n : l.own) {
                         s.add(n);
                     }
-                    s.addAll(init.getOrDefault(d.getName(), new TreeSet<>()));
+                    s.addAll(init.getOrDefault(d.getId(), new TreeSet<>()));
                 }
                 for (Map.Entry<String, Set<Integer>> p : passed.getOrDefault(t.getKey(), new HashMap<>()).entrySet()) {
                     files.computeIfAbsent(p.getKey(), k -> new TreeSet<>()).addAll(p.getValue());
@@ -168,23 +192,40 @@ public final class Analyze {
                 }
                 w.write("}");
             }
+            w.write("\n}, \"classes\": {");
+            boolean firstClass = true;
+            for (Map.Entry<String, Set<String>> c : testClasses.entrySet()) {
+                StringBuilder b = new StringBuilder();
+                for (String src : c.getValue()) {
+                    b.append(b.length() == 0 ? "" : ", ").append(str(src));
+                }
+                w.write((firstClass ? "" : ",") + "\n" + str(c.getKey()) + ": [" + b + "]");
+                firstClass = false;
+            }
             w.write("\n}}\n");
         }
     }
 
-    /** {source path, first line} of `owner.nameDesc` (as Wrap names a method), from its class file;
-     * null when the class is not the project's or the method has no line numbers. */
-    private static String[] firstLine(String method, Map<String, File> classFiles) {
+    /** {source, first line} of `owner.nameDesc` (as Wrap names a method) in each class file of that
+     * name; none when the class is not the project's or the method has no line numbers. */
+    private static List<String[]> firstLine(String method, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+        List<String[]> out = new ArrayList<>();
         int paren = method.indexOf('(');
         int dot = method.lastIndexOf('.', paren);
         if (paren < 0 || dot < 0) {
-            return null;
+            return out;
         }
         String owner = method.substring(0, dot), name = method.substring(dot + 1, paren), desc = method.substring(paren);
-        File f = classFiles.get(owner);
-        if (f == null) {
-            return null;
+        for (File f : classFiles.getOrDefault(owner, new ArrayList<>())) {
+            String[] at = firstLine(f, owner, name, desc, rootOf.get(f));
+            if (at != null) {
+                out.add(at);
+            }
         }
+        return out;
+    }
+
+    private static String[] firstLine(File f, String owner, String name, String desc, File root) {
         try (java.io.InputStream in = new java.io.FileInputStream(f)) {
             org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
             new org.objectweb.asm.ClassReader(in).accept(cn, 0);
@@ -206,7 +247,7 @@ public final class Analyze {
                 }
                 int slash = owner.lastIndexOf('/');
                 String pkg = slash < 0 ? "" : owner.substring(0, slash);
-                return new String[] {(pkg.isEmpty() ? "" : pkg + "/") + cn.sourceFile, Integer.toString(first)};
+                return new String[] {source(root, pkg, cn.sourceFile), Integer.toString(first)};
             }
         } catch (IOException e) {
             return null;
@@ -214,22 +255,62 @@ public final class Analyze {
         return null;
     }
 
-    private static void index(File root, File dir, Map<String, File> out) {
+    /** `DIR!pkg/Source.java`: a source as the class directory DIR compiled it. */
+    private static String source(File root, String pkg, String sourceFile) {
+        return root.getPath() + "!" + (pkg.isEmpty() ? "" : pkg + "/") + sourceFile;
+    }
+
+    /** The source files of the class files named `name` (several when modules share a class name). */
+    private static Set<String> sources(String name, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+        Set<String> out = new TreeSet<>();
+        for (File f : classFiles.getOrDefault(name, new ArrayList<>())) {
+            try (java.io.InputStream in = new java.io.FileInputStream(f)) {
+                org.objectweb.asm.tree.ClassNode cn = new org.objectweb.asm.tree.ClassNode();
+                new org.objectweb.asm.ClassReader(in).accept(cn, org.objectweb.asm.ClassReader.SKIP_CODE);
+                if (cn.sourceFile != null) {
+                    int slash = name.lastIndexOf('/');
+                    out.add(source(rootOf.get(f), slash < 0 ? "" : name.substring(0, slash), cn.sourceFile));
+                }
+            } catch (IOException e) {
+                // unreadable: the test is placed by its class name instead
+            }
+        }
+        return out;
+    }
+
+    /** The class file JaCoCo recorded `d` from: of those with its name, the one with its id. */
+    private static File fileFor(ExecutionData d, Map<String, List<File>> classFiles, Map<File, Long> ids)
+            throws IOException {
+        for (File f : classFiles.getOrDefault(d.getName(), new ArrayList<>())) {
+            Long id = ids.get(f);
+            if (id == null) {
+                id = org.jacoco.core.internal.data.CRC64.classId(Files.readAllBytes(f.toPath()));
+                ids.put(f, id);
+            }
+            if (id == d.getId()) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static void index(File root, File dir, Map<String, List<File>> out, Map<File, File> rootOf) {
         File[] kids = dir.listFiles();
         if (kids == null) {
             return;
         }
         for (File f : kids) {
             if (f.isDirectory()) {
-                index(root, f, out);
+                index(root, f, out, rootOf);
             } else if (f.getName().endsWith(".class")) {
                 String rel = root.toPath().relativize(f.toPath()).toString().replace(File.separatorChar, '/');
-                out.putIfAbsent(rel.substring(0, rel.length() - ".class".length()), f);
+                out.computeIfAbsent(rel.substring(0, rel.length() - ".class".length()), k -> new ArrayList<>()).add(f);
+                rootOf.put(f, root);
             }
         }
     }
 
-    private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, File> classFiles)
+    private static void read(File f, Map<String, List<ExecutionData>> byTest, Map<String, List<File>> classFiles)
             throws IOException {
         try (InputStream in = new BufferedInputStream(new FileInputStream(f))) {
             ExecutionDataReader r = new ExecutionDataReader(in);
@@ -258,7 +339,7 @@ public final class Analyze {
         return Long.toHexString(d.getId()) + ":" + new String(bits);
     }
 
-    private static Lines analyze(ExecutionData d, File classFile) throws IOException {
+    private static Lines analyze(ExecutionData d, File classFile, File root) throws IOException {
         ExecutionDataStore store = new ExecutionDataStore();
         store.put(new ExecutionData(d.getId(), d.getName(), d.getProbes().clone()));
         CoverageBuilder builder = new CoverageBuilder();
@@ -269,8 +350,7 @@ public final class Analyze {
             if (c.getSourceFileName() == null || c.getId() != d.getId()) {
                 continue;  // no debug info, or the class file changed since the run
             }
-            String pkg = c.getPackageName();
-            String source = (pkg.isEmpty() ? "" : pkg + "/") + c.getSourceFileName();
+            String source = source(root, c.getPackageName(), c.getSourceFileName());
             Set<Integer> init = new TreeSet<>();
             for (IMethodCoverage m : c.getMethods()) {
                 if (m.getName().equals("<clinit>")) {

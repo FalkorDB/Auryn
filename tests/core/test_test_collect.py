@@ -1071,6 +1071,31 @@ def test_junit_events_list_each_test_once(tmp_path):
     listed, failed, skipped = test_collect._jvm_events(str(tmp_path))
     assert listed == ["x.ATest#one", "x.ATest#two", "x.BTest#skip"]
     assert failed == {"x.ATest#two"} and skipped == {"x.BTest#skip"}
+    # a parameterized test: one invocation aborted, another ran -- it ran
+    (tmp_path / "c.events").write_text("L x.CTest#param\nS x.CTest#param\nR x.CTest#param\nR x.ATest#one\n")
+    assert test_collect._jvm_events(str(tmp_path))[2] == {"x.BTest#skip"}
+
+
+def test_junit_sources_of_same_named_classes_in_two_modules_stay_apart(tmp_path):
+    _write(tmp_path, {
+        "a/src/main/java/org/ex/Util.java": "package org.ex;\nclass Util {}\n",
+        "b/src/main/java/org/ex/Util.java": "package org.ex;\nclass Util {}\n",
+        "b/src/test/java/org/ex/Specs.java": "package org.ex;\nclass UtilTest {}\n",
+        "src/main/java/Plain.java": "class Plain {}\n",
+    })
+    index = test_collect._jvm_source_index(str(tmp_path))
+    root = str(tmp_path)
+    src = test_collect._jvm_source
+    assert src(f"{root}/b/target/classes!org/ex/Util.java", index, root) == "b/src/main/java/org/ex/Util.java"
+    assert src(f"{root}/a/build/classes/java/main!org/ex/Util.java", index, root) == "a/src/main/java/org/ex/Util.java"
+    with pytest.raises(ValueError, match="could be any of"):
+        src(f"{root}/target/classes!org/ex/Util.java", index, root)  # neither module's: can't tell
+    # a test class in a file of another name, as its class file names it
+    rid = test_collect._jvm_runner_id("org.ex.UtilTest#t", index, {"org.ex.UtilTest": [f"{root}/b/target/test-classes!org/ex/Specs.java"]}, root)
+    assert rid == "b/src/test/java/org/ex/Specs.java::UtilTest::t"
+    assert test_collect._jvm_test_id(root, rid) == "org.ex.UtilTest#t"
+    # the default package is instrumented next to the packages
+    assert test_collect._jvm_includes(root, root) == "Plain:Plain$*:org.ex.*"
 
 
 def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):
@@ -1128,6 +1153,96 @@ _JAVA = {
                     throw new IllegalArgumentException("negative");
                 }
                 return x;
+            }
+        }
+        """,
+    "src/main/java/org/ex/Fixture.java": """\
+        package org.ex;
+
+        class Fixture {
+            static int up() {
+                return 1;
+            }
+
+            static int down() {
+                return 2;
+            }
+        }
+        """,
+    "src/main/java/Plain.java": """\
+        public class Plain {
+            public static int p() {
+                return 3;
+            }
+        }
+        """,
+    "src/test/java/PlainTest.java": """\
+        import org.junit.jupiter.api.Test;
+
+        class PlainTest {
+            @Test
+            void plain() {
+                Plain.p();
+            }
+        }
+        """,
+    "src/test/java/org/ex/SetupTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.AfterAll;
+        import org.junit.jupiter.api.BeforeAll;
+        import org.junit.jupiter.api.Test;
+
+        class SetupTest {
+            @BeforeAll
+            static void up() {
+                Fixture.up();
+            }
+
+            @AfterAll
+            static void down() {
+                Fixture.down();
+            }
+
+            @Test
+            void a() {
+            }
+
+            @Test
+            void b() {
+            }
+        }
+        """,
+    "src/test/java/org/ex/BrokenSetupTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.BeforeAll;
+        import org.junit.jupiter.api.Test;
+
+        class BrokenSetupTest {
+            @BeforeAll
+            static void boom() {
+                throw new IllegalStateException("setup");
+            }
+
+            @Test
+            void never() {
+            }
+        }
+        """,
+    "src/test/java/org/ex/Specs.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Assumptions;
+        import org.junit.jupiter.params.ParameterizedTest;
+        import org.junit.jupiter.params.provider.ValueSource;
+
+        class ParamTest {
+            @ParameterizedTest
+            @ValueSource(ints = {1, 2})
+            void param(int x) {
+                Assumptions.assumeTrue(x == 2);
+                Lib.one();
             }
         }
         """,
@@ -1190,8 +1305,17 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     lib, t = "src/main/java/org/ex/Lib.java", "src/test/java/org/ex/LibTest.java::LibTest::"
     res = test_collect.collect(str(proj))
     assert res.errors == []
-    assert sorted(res.listed) == [t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects"]
-    assert res.failed == [t + "broken"]
+    ex = "src/test/java/org/ex/"
+    setup, never = ex + "SetupTest.java::SetupTest::", ex + "BrokenSetupTest.java::BrokenSetupTest::never"
+    param, plain = ex + "Specs.java::ParamTest::param", "src/test/java/PlainTest.java::PlainTest::plain"
+    assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
+                                         setup + "a", setup + "b", never, param, plain])
+    assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
+    fixture = "src/main/java/org/ex/Fixture.java"
+    for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
+        assert {5, 9} <= res.coverage[setup + name][fixture]
+    assert 7 in res.coverage[param][lib]  # one invocation skipped by an assumption, the other ran
+    assert 3 in res.coverage[plain]["src/main/java/Plain.java"]  # the default package is instrumented
     assert res.coverage[t + "one"][lib] >= {7} and 11 not in res.coverage[t + "one"][lib]
     assert 11 in res.coverage[t + "inherited"][lib] and 7 not in res.coverage[t + "inherited"][lib]
     assert 7 in res.coverage[t + "Inner::deep"][lib]
@@ -1202,3 +1326,5 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert sub.errors == []
     assert sorted(sub.listed) == sorted(res.listed)              # every test is still listed
     assert sorted(sub.coverage) == [t + "Inner::deep"] and sub.failed == []
+    sub = test_collect.collect(str(proj), tests={param})  # a parameterized test, asked for: it runs
+    assert sub.errors == [] and sorted(sub.coverage) == [param] and 7 in sub.coverage[param][lib]

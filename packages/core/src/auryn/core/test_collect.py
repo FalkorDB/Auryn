@@ -1312,12 +1312,19 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             args.append(f"-Dauryn.keep={os.path.join(tmp, 'keep')}")
         if gradle:
             with open(init, "w") as fh:
-                fh.write(_GRADLE_INIT % ", ".join(json.dumps(a) for a in args))
+                # single-quoted: Groovy interpolates `$` in a double-quoted string (`Lib$*`)
+                fh.write(_GRADLE_INIT % ", ".join("'" + a.replace("\\", "\\\\").replace("'", "\\'") + "'" for a in args))
         else:  # every JVM Maven starts, the surefire forks too, whatever argLine the pom sets
-            env["JAVA_TOOL_OPTIONS"] = " ".join(filter(None, [env.get("JAVA_TOOL_OPTIONS", ""), *args]))
+            # quoted: the JVM splits the variable at spaces, and a cache or temp path may hold one
+            env["JAVA_TOOL_OPTIONS"] = " ".join(filter(None, [env.get("JAVA_TOOL_OPTIONS", ""),
+                                                              *(f'"{a}"' if " " in a else a for a in args)]))
         log(f"  running {'the test task' if gradle else 'mvn test'} once, each test's coverage apart"
             + (f" ({len(keep)} tests asked for)" if r.subset else ""))
         res = _sh(run, cwd, env, None)
+        # Test failures don't fail the build (`maven.test.failure.ignore`, `ignoreFailures`): any
+        # nonzero exit is something else -- a module that didn't compile -- and its results are partial.
+        if res.returncode != 0:
+            raise ValueError(f"{shlex.join(run)} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         listed, failed, skipped = _jvm_events(rec)
         if not listed:
             raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} and ran no JUnit Platform test "
@@ -1331,8 +1338,9 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if ana.returncode != 0:
             raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")
         with open(cov) as fh:
-            tests = json.load(fh)["tests"]
-        rid_of = {jid: _jvm_runner_id(jid, sources) for jid in listed}
+            analyzed = json.load(fh)
+        tests, test_sources = analyzed["tests"], analyzed.get("classes", {})
+        rid_of = {jid: _jvm_runner_id(jid, sources, test_sources, repo_root) for jid in listed}
         unplaced = sorted(j for j, rid in rid_of.items() if rid is None)
         if unplaced:
             log(f"  {len(unplaced)} tests whose source file wasn't found are left out (e.g. {unplaced[0]})")
@@ -1343,23 +1351,22 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             rid = rid_of[jid]
             lines = out.coverage.setdefault(rid, {})
             for src, ls in tests.get(jid, {}).items():
-                path = _jvm_source(src, sources)
+                path = _jvm_source(src, sources, repo_root)
                 if path:
                     lines.setdefault(path, set()).update(ls)
             if jid in failed:
                 out.failed.append(rid)
                 n_failed += 1
-        if res.returncode != 0 and not n_failed:
-            raise ValueError(f"{shlex.join(run)} exited with code {res.returncode} though every test passed: "
-                             f"{_tail(res.stdout + res.stderr)}")
         _check_runs(r, len(ran), n_failed, out)
 
 
 def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str]]:
-    """The tests the JVMs listed (each once), failed and skipped, from the agents' `.events` files."""
+    """The tests the JVMs listed (each once), failed and skipped, from the agents' `.events` files.
+    A parameterized test is skipped only when none of its invocations ran."""
     listed: dict[str, None] = {}
     failed: set[str] = set()
     skipped: set[str] = set()
+    ran: set[str] = set()
     for f in sorted(os.listdir(rec)) if os.path.isdir(rec) else []:
         if f.endswith(".events"):
             with open(os.path.join(rec, f), encoding="utf-8") as fh:
@@ -1371,7 +1378,9 @@ def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str]]:
                         failed.add(jid)
                     elif kind == "S":
                         skipped.add(jid)
-    return list(listed), failed, skipped
+                    elif kind == "R":
+                        ran.add(jid)
+    return list(listed), failed, skipped - ran
 
 
 def _jvm_source_index(repo_root: str) -> dict[str, list[str]]:
@@ -1389,20 +1398,46 @@ def _jvm_source_index(repo_root: str) -> dict[str, list[str]]:
     return index
 
 
-def _jvm_source(src: str, index: dict[str, list[str]]) -> str | None:
-    paths = index.get(src, [])
-    return paths[0] if len(paths) == 1 else None
+def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> str | None:
+    """The repository path of a source as the analyzer names it: `pkg/Foo.java`, or
+    `CLASSDIR!pkg/Foo.java` with the class directory it was compiled into. When several modules hold
+    `pkg/Foo.java`, the one the class directory belongs to (the longest shared path); None when the
+    file isn't the project's. Raises when it can't tell which: dropping it would lose coverage."""
+    classdir, _, rel = src.rpartition("!")
+    paths = index.get(rel, [])
+    if len(paths) <= 1 or not classdir:
+        return paths[0] if len(paths) == 1 else None
+    where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")
+
+    def shared(path: str) -> int:
+        return len(os.path.commonprefix([path.split("/"), where]))
+
+    best = max(shared(p) for p in paths)
+    found = [p for p in paths if shared(p) == best]
+    if len(found) > 1:
+        raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
+    return found[0]
 
 
-def _jvm_runner_id(jid: str, index: dict[str, list[str]]) -> str | None:
-    """`org.x.FooTest$Inner#method` -> `src/test/java/org/x/FooTest.java::FooTest::Inner::method`."""
+def _jvm_runner_id(jid: str, index: dict[str, list[str]], classes: dict[str, list[str]] | None = None,
+                   repo_root: str = "") -> str | None:
+    """`org.x.FooTest$Inner#method` -> `src/test/java/org/x/FooTest.java::FooTest::Inner::method`: the
+    file the class was compiled from (`classes`, from its class file: it need not be named after the
+    class), else the file named after it."""
     cls, _, method = jid.partition("#")
     top, *inner = cls.split("$")
     pkg, _, name = top.rpartition(".")
+    names = [name, *inner, *([method] if method else [])]
+    compiled = (classes or {}).get(cls) or (classes or {}).get(top) or []
+    paths = {path for src in compiled if (path := _jvm_source(src, index, repo_root))}
+    if len(paths) > 1:
+        raise ValueError(f"test class {cls} is compiled from several files: {', '.join(sorted(paths))}")
+    if paths:
+        return "::".join([paths.pop(), *names])
     for ext in _JVM_SOURCES:
         path = _jvm_source((pkg.replace(".", "/") + "/" if pkg else "") + name + ext, index)
         if path:
-            return "::".join([path, name, *inner, *([method] if method else [])])
+            return "::".join([path, *names])
     return None
 
 
@@ -1425,8 +1460,11 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
             if f.endswith(_JVM_SOURCES):
                 m = _JAVA_PACKAGE.search(_read(os.path.join(cwd, rel, f))[:8192])
                 if m:
-                    tops.add(".".join(m.group(1).split(".")[:2]))
-    return ":".join(sorted(t + ".*" for t in tops)) or "*"
+                    tops.add(".".join(m.group(1).split(".")[:2]) + ".*")
+                else:  # the default package: the file's class, and its nested and local classes
+                    stem = f.rsplit(".", 1)[0]
+                    tops.update((stem, stem + "$*"))
+    return ":".join(sorted(tops)) or "*"
 
 
 def _jvm_class_dirs(cwd: str) -> list[str]:

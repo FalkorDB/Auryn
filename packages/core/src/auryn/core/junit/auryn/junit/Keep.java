@@ -14,12 +14,14 @@ import java.util.UUID;
 
 import org.junit.platform.engine.FilterResult;
 import org.junit.platform.engine.TestDescriptor;
+import org.junit.platform.engine.support.descriptor.MethodSource;
 import org.junit.platform.launcher.PostDiscoveryFilter;
 
 /**
  * Runs only the tests listed in `-Dauryn.keep=FILE` (one id per line, as {@link Ids} makes them),
  * whatever the build tool: registered through META-INF/services, like {@link Listener}, and off
- * unless the property is set. Containers stay: JUnit drops the ones left with no test. With
+ * unless the property is set. A class's container stays: JUnit drops the ones left with no test; a
+ * method's (a parameterized test's) goes unless its method is kept. With
  * `-Dauryn.out=DIR` it also lists every test it saw, kept or not, in `DIR/<id>.events` (`L id`):
  * the run's own plan holds only the kept ones.
  */
@@ -29,8 +31,19 @@ public final class Keep implements PostDiscoveryFilter {
 
     @Override
     public FilterResult apply(TestDescriptor d) {
-        if (KEEP == null || !d.isTest()) {
+        if (KEEP == null) {
             return FilterResult.included("Auryn keeps every test");
+        }
+        if (!d.isTest()) {
+            // a parameterized, repeated or factory method is a container until it runs: filter it by
+            // its method's id, as its invocations would be; a class or engine container stays
+            if (!(d.getSource().orElse(null) instanceof MethodSource)) {
+                return FilterResult.included("a container: JUnit drops it if no test is left");
+            }
+            String id = Ids.of(d.getSource().get());
+            list(id);
+            return KEEP.contains(id) ? FilterResult.included("selected by Auryn")
+                    : FilterResult.excluded("not selected by Auryn");
         }
         for (TestDescriptor cur = d; cur != null; cur = cur.getParent().orElse(null)) {
             String id = Ids.of(cur.getSource().orElse(null));
