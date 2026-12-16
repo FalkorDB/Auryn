@@ -1367,3 +1367,25 @@ def test_a_jvm_module_built_elsewhere_is_reported(tmp_path):
     dirs = test_collect._jvm_class_dirs(str(tmp_path))
     ran = {str(tmp_path / m / "src/test/java/XTest.java") for m in ("a", "b")}  # examples: not in this run
     assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs, ran) == ["b"]
+
+
+def test_jvm_tool_prefers_the_platform_wrapper_then_the_runner_path(tmp_path):
+    proj, bin_dir = tmp_path / "p", tmp_path / "bin"
+    proj.mkdir()
+    bin_dir.mkdir()
+    mvn = bin_dir / "mvn"
+    mvn.write_text("#!/bin/sh\n")
+    mvn.chmod(0o755)
+    # no wrapper: `mvn` from the runner's PATH, not the collector's
+    assert test_collect._jvm_tool(str(proj), False, str(bin_dir), windows=False) == [str(mvn)]
+    assert test_collect._jvm_tool(str(proj), False, str(tmp_path / "none"), windows=False) == ["mvn"]
+    # Windows' wrapper wins there; the POSIX one elsewhere
+    (proj / "gradlew").write_text("")
+    (proj / "gradlew.bat").write_text("")
+    assert test_collect._jvm_tool(str(proj), True, None, windows=True) == [str(proj / "gradlew.bat")]
+    assert test_collect._jvm_tool(str(proj), True, None, windows=False) == [str(proj / "gradlew")]
+
+
+def test_a_gradle_wrapper_for_windows_only_still_means_gradle():
+    assert test_collect._jvm_build({"pom.xml", "build.gradle", "gradlew.bat"})[0] == "gradle"
+    assert test_collect._jvm_build({"pom.xml", "build.gradle"})[0] == "maven"
