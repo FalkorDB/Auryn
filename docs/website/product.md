@@ -22,7 +22,7 @@ over MCP.
 
 - **Knowledge graph** — data modeled as entities + relationships, so you can answer a question by
   *following connections* rather than matching text.
-- **Code graph** — that idea applied to source: definitions become nodes, and calls/imports/references
+- **Codegraph** — that idea applied to source: definitions become nodes, and calls/imports/references
   become edges you can traverse.
 - **Community** — a cluster the graph detects automatically; it usually corresponds to a real subsystem
   (a module, a feature area). The viewer can colour and name them.

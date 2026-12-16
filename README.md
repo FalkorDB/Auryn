@@ -93,7 +93,7 @@ auryn install
 
 This asks for a FalkorDB backend, **local** (bundled server, starts on demand) or **remote** (host, port, credentials), and how to keep the graph fresh (manual, on commit, or on save). It then registers the `auryn` MCP server and skill with every agent it detects. It writes only to `~/.auryn` and the agent's own config. Nothing is written to your repositories.
 
-On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
+On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
 
 ```text
 /plugin marketplace add FalkorDB/Auryn
@@ -169,12 +169,12 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 - **Search plus structure.** Semantic search is on by default — embeddings build in the background after each ingest, off the critical path, so the graph is queryable immediately while the vector index fills in. Semantic search finds the code; the graph returns what that code calls, imports and depends on.
 - **Cross-repo references.** When code points at a symbol in another repository, Auryn records it and links it once that repo is ingested. See [ADR 0004](docs/adr/0004-cross-repo-symbol-resolution.md).
 - **One vocabulary for every language.** Every ingestor writes the same node and edge types, so a single query follows a request from a TypeScript button, through a C# API, to the PL/SQL procedure and table it writes.
-- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, or any runner via LCOV/Cobertura) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
+- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, Jest, Vitest, JUnit on Maven or Gradle, or any runner via LCOV/Cobertura/istanbul) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
 
 ## Your code stays yours
 
 > [!NOTE]
-> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` touches nothing but `~/.auryn` and your agent's config. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
+> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` touches nothing but `~/.auryn` and your agent's config. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
 
 ## What it can read
 

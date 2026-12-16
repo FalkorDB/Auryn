@@ -412,8 +412,10 @@ def test_go_each_test_alone_from_one_binary(tmp_path):
     res = test_collect.collect(str(tmp_path))
     assert res.errors == []
     assert sorted(res.listed) == [".::TestOne", ".::TestTwo", "sub::TestSub"]
-    assert res.coverage[".::TestOne"] == {"lib.go": {3, 4, 5}}
-    assert res.coverage[".::TestTwo"] == {"lib.go": {7, 8, 9}}
+    # Go 1.27 starts a function's coverage block at its first statement; older Go starts it at
+    # the `{` on the declaration line (3, 7)
+    assert res.coverage[".::TestOne"] in ({"lib.go": {3, 4, 5}}, {"lib.go": {4, 5}})
+    assert res.coverage[".::TestTwo"] in ({"lib.go": {7, 8, 9}}, {"lib.go": {8, 9}})
     assert res.failed == [".::TestTwo"]
 
 
@@ -713,3 +715,655 @@ def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
     })
     res = test_collect.collect(str(tmp_path))
     assert res.failed == [".::TestExit"] and res.coverage == {".::TestExit": {}}
+
+
+def test_the_tests_run_without_auryns_own_settings(monkeypatch):
+    # the job's pinned graph and home are the job's: the project's tests never see them, unless
+    # its .auryn/tests.toml sets them
+    monkeypatch.setenv("AURYN_GRAPH", "pinned-by-the-job")
+    monkeypatch.setenv("AURYN_HOME", "/job/home")
+    monkeypatch.setenv("SOME_PROJECT_SETTING", "kept")
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root="", env={"AURYN_HOME": "/asked/for"}))
+    assert "AURYN_GRAPH" not in env
+    assert env["AURYN_HOME"] == "/asked/for"
+    assert env["SOME_PROJECT_SETTING"] == "kept"
+
+
+
+def _alive(pid: int) -> bool:
+    """Running -- not gone, and not a zombie (killed, but in a container whose init doesn't reap)."""
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(st) and not st.startswith("Z")
+
+
+def _gone_soon(pid: int) -> bool:
+    import time
+    for _ in range(50):
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    os.kill(pid, 9)
+    return False
+
+
+_LEAVES_A_SLEEPER = """
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+open({pidfile!r}, "w").write(str(p.pid))
+print("done", flush=True)
+time.sleep({linger})
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_process_the_command_leaves_running_holds_up_nothing_and_is_stopped(tmp_path):
+    # a test that starts a server and never stops it: the server inherits the command's output;
+    # the run still ends when the command does, with its output, and the server is gone
+    import threading
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=0)
+    res: list = []
+    t = threading.Thread(target=lambda: res.append(test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ))),
+                         daemon=True)
+    t.start()
+    t.join(timeout=30)
+    assert res, "the run waited on the process the command left running"
+    assert res[0].returncode == 0 and res[0].stdout.strip() == "done"
+    assert _gone_soon(int(pidfile.read_text())), "the process the command left running is still running"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_a_command_out_of_time_is_stopped_with_its_children(tmp_path):
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
+    with pytest.raises(subprocess.TimeoutExpired):
+        test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=3)
+    assert _gone_soon(int(pidfile.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_ctrl_c_stops_the_commands_running_in_worker_threads(tmp_path):
+    # go / cargo / command runners run their commands in worker threads, in process groups of
+    # their own that a terminal's Ctrl-C does not reach: the collector stops them itself
+    import signal
+    import threading
+    import time
+    pidfile = tmp_path / "pid"
+    script = _LEAVES_A_SLEEPER.format(pidfile=str(pidfile), linger=600)
+    ended: list = []
+
+    def worker():
+        try:
+            test_collect._sh([sys.executable, "-c", script], str(tmp_path), dict(os.environ), timeout=600)
+        except BaseException as e:
+            ended.append(type(e))
+
+    with pytest.raises(KeyboardInterrupt):
+        with test_collect._interruptible():
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            for _ in range(100):
+                if pidfile.exists() and pidfile.read_text():
+                    break
+                time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)  # the handler raises here
+    try:
+        t.join(timeout=10)
+        assert ended == [KeyboardInterrupt]
+        assert _gone_soon(int(pidfile.read_text()))
+        with pytest.raises(KeyboardInterrupt):  # and work still queued is refused
+            test_collect._sh([sys.executable, "-c", "pass"], str(tmp_path), dict(os.environ))
+    finally:
+        test_collect._stopping.clear()
+
+
+def test_detection_of_jest_and_vitest(tmp_path):
+    _write(tmp_path, {
+        "web/package.json": '{"devDependencies": {"jest": "^30"}}',
+        "web/packages/a/package.json": '{"devDependencies": {"jest": "^30"}}',   # inside web's: web's runner
+        "ui/package.json": '{"devDependencies": {"vitest": "^3", "jest": "^29"}}',  # vitest wins
+        "cfg/package.json": '{"name": "cfg"}', "cfg/vitest.config.mts": "export default {}\n",
+        "sec/package.json": '{"jest": {"testEnvironment": "node"}}',
+        "lib/package.json": '{"name": "lib"}',                                  # no test runner
+        "node_modules/x/package.json": '{"devDependencies": {"jest": "*"}}',
+    })
+    got = sorted((r.name, r.kind, r.why) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("jest:sec", "jest", "package.json has a jest section"),
+                   ("jest:web", "jest", "package.json depends on jest"),
+                   ("vitest:cfg", "vitest", "vitest.config.mts"),
+                   ("vitest:ui", "vitest", "package.json depends on vitest")]
+
+
+def test_istanbul_coverage_counts_statements_not_functions_that_never_ran(tmp_path):
+    """V8's coverage (Vitest's default) marks the line declaring a function that never ran: it is
+    not the function's code running."""
+    from auryn.core import test_impact
+    (tmp_path / "m.js").write_text("x\n" * 8)
+    def at(line, col, end_line, end_col):
+        return {"start": {"line": line, "column": col}, "end": {"line": end_line, "column": end_col}}
+    # V8's shape (Vitest): one whole-line statement per line; `mul` (lines 5-7) never ran, but V8
+    # marks the line declaring it
+    data = {str(tmp_path / "m.js"): {
+        "path": str(tmp_path / "m.js"),
+        "statementMap": {str(i): at(i, 0, i, 30) for i in range(1, 9)},
+        "s": {"1": 1, "2": 1, "3": 1, "4": 1, "5": 1, "6": 0, "7": 0, "8": 1},
+        "fnMap": {"0": {"name": "add", "decl": at(2, 9, 2, 12), "loc": at(2, 0, 4, 1)},
+                  "1": {"name": "mul", "decl": at(5, 9, 5, 12), "loc": at(5, 0, 7, 1)}},
+        "f": {"0": 1, "1": 0}},
+        "/elsewhere/dep.js": {"path": "/elsewhere/dep.js", "statementMap": {"0": at(1, 0, 1, 5)}, "s": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 8}}
+    # babel's shape: statements by position. `function add(a,b) { const unused = () => 0; return a+b; }`
+    # on one line, `unused` never called: the statements around it ran, its body didn't
+    one = {str(tmp_path / "m.js"): {
+        "path": str(tmp_path / "m.js"),
+        "statementMap": {"0": at(1, 20, 1, 43), "1": at(1, 41, 1, 42), "2": at(1, 44, 1, 55), "3": at(2, 0, 2, 9)},
+        "s": {"0": 1, "1": 0, "2": 1, "3": 1},
+        "fnMap": {"0": {"name": "add", "decl": at(1, 9, 1, 12), "loc": at(1, 0, 1, 57)},
+                  "1": {"name": "unused", "decl": at(1, 35, 1, 40), "loc": at(1, 35, 1, 42)}},
+        "f": {"0": 1, "1": 0}}}
+    assert test_impact.istanbul_lines(one, test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2}}
+    f = tmp_path / "cov.json"
+    f.write_text(__import__("json").dumps(data))
+    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {"m.js": {1, 2, 3, 4, 8}}
+
+
+# The fake runners are POSIX command lines run through a shell; test-impact collection supports
+# Linux and macOS only (the GitHub Action runs on Linux).
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="test-impact collection is POSIX-only")
+
+_FAKE_JEST = '''\
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+tests = [os.path.join(root, "src", n) for n in ("a.test.js", "b.test.js", "c.test.js")]
+if "--listTests" in sys.argv:
+    print("\\n".join(tests)); sys.exit(0)
+assert "--coverageProvider=babel" in sys.argv and any(a.startswith("--reporters=") and a.endswith(".js") for a in sys.argv)
+run = [os.path.join(os.getcwd(), a) for a in sys.argv[sys.argv.index("--runTestsByPath") + 1:]] \\
+    if "--runTestsByPath" in sys.argv else tests
+run = [t for t in run if os.environ.get("SKIP", "") not in os.path.basename(t) or not os.environ.get("SKIP")]
+src = os.path.join(root, "src", "lib.js")
+for n, t in enumerate(run):
+    with open(os.path.join(os.environ["AURYN_JEST_DIR"], f"{n}.json"), "w") as fh:
+        json.dump({"test": t, "failed": t.endswith("b.test.js"), "coverage": {src: {
+            "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}, fh)
+sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)
+'''
+
+
+@_POSIX_ONLY
+def test_jest_one_run_each_files_coverage_apart(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST})
+    cmd = f"{sys.executable} {tmp_path / 'fakejest.py'}"
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=cmd)
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.errors == [] and out.listed == ["src/a.test.js", "src/b.test.js", "src/c.test.js"]
+    assert out.coverage == {"src/a.test.js": {"src/lib.js": {1}}, "src/b.test.js": {"src/lib.js": {2}},
+                            "src/c.test.js": {"src/lib.js": {3}}}
+    assert out.failed == ["src/b.test.js"]
+    # a subset: only those files, by path
+    sub = test_collect.Collected()
+    runner.want, runner.subset = (lambda rid: rid == "src/c.test.js"), True
+    test_collect._jest(str(tmp_path), runner, sub, False, lambda m: None)
+    assert list(sub.coverage) == ["src/c.test.js"] and sub.listed == out.listed
+    # a listed file without an outcome: the run stopped early, an error rather than missing coverage
+    gap = test_collect.Collected()
+    runner.want, runner.subset = (lambda rid: True), False
+    runner.env = {"SKIP": "c.test"}
+    with pytest.raises(ValueError, match="no outcome for 1 of the 3"):
+        test_collect._jest(str(tmp_path), runner, gap, False, lambda m: None)
+
+
+_NODE_MODULES = os.environ.get("AURYN_TEST_NODE_MODULES")  # a node_modules with jest, vitest, @vitest/coverage-v8
+
+
+@pytest.mark.skipif(not (_NODE_MODULES and shutil.which("node")), reason="needs node and AURYN_TEST_NODE_MODULES")
+@pytest.mark.parametrize("kind", ["jest", "vitest"])
+def test_jest_and_vitest_for_real(tmp_path, kind):
+    esm = kind == "vitest"
+    imp = ("import { add } from './math';\nimport { test, expect } from 'vitest';\n" if esm
+           else "const { add } = require('./math');\n")
+    _write(tmp_path, {
+        "package.json": '{"type": "module"}' if esm else "{}",
+        "src/math.js": ("export const TABLE = [1, 2];\nexport function add(a, b) {\n  return a + b;\n}\n"
+                        "export function mul(a, b) {\n  return a * b;\n}\n") if esm else
+                       ("const TABLE = [1, 2];\nfunction add(a, b) {\n  return a + b;\n}\n"
+                        "function mul(a, b) {\n  return a * b;\n}\nmodule.exports = { add, mul, TABLE };\n"),
+        "src/math.test.js": imp + "test('adds', () => {\n  expect(add(1, 2)).toBe(3);\n});\n",
+    })
+    os.symlink(_NODE_MODULES, tmp_path / "node_modules")
+    (tmp_path / "package.json").write_text(
+        '{"type": "module", "devDependencies": {"vitest": "*"}}' if esm else '{"devDependencies": {"jest": "*"}}')
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.listed == ["src/math.test.js"] and res.failed == []
+    lines = res.coverage["src/math.test.js"]["src/math.js"]
+    assert 3 in lines and 6 not in lines and 5 not in lines  # add ran; mul (lines 5-7) never did
+
+
+@_POSIX_ONLY
+def test_vitest_a_failed_listing_is_an_error(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}',
+                      "fakevitest.sh": "#!/bin/sh\necho '[{\"file\": \"/x/a.test.ts\"}]'\nexit 1\n"})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"sh {tmp_path / 'fakevitest.sh'}")
+    with pytest.raises(ValueError, match="vitest list exited with code 1"):
+        test_collect._vitest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+_FAKE_VITEST = '''\
+import json, os, sys
+root = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1] == "list":
+    print(json.dumps([{"file": os.path.join(root, "a.test.ts")}])); sys.exit(0)
+arg = lambda k: next(a.split("=", 1)[1] for a in sys.argv if a.startswith(k + "="))
+dest = arg("--coverage.reportsDirectory")
+os.makedirs(dest, exist_ok=True)
+json.dump({}, open(os.path.join(dest, "coverage-final.json"), "w"))
+json.dump({"testResults": [{"name": os.path.join(root, "a.test.ts"), "status": "passed"}]},
+          open(arg("--outputFile.json"), "w"))
+sys.exit(1)  # an unhandled error after the tests: the run fails, the file's tests passed
+'''
+
+
+@_POSIX_ONLY
+def test_vitest_a_run_level_error_fails_the_file(tmp_path):
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": _FAKE_VITEST,
+                      "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="",
+                                 command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"]
+
+
+
+@_POSIX_ONLY
+def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
+    """Every file passed but jest exited non-zero (a globalTeardown that threw): not ingested."""
+    exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
+    assert exit_line in _FAKE_JEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST.replace(exit_line, "sys.exit(1)")})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    runner.want, runner.subset = (lambda rid: rid == "src/c.test.js"), True
+    with pytest.raises(ValueError, match="though every test file passed"):
+        test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+
+
+@_POSIX_ONLY
+def test_vitest_a_file_gone_before_its_run_is_left_alone(tmp_path):
+    """Listed, then removed (or Vitest ran only a prefix sibling): neither outcome nor coverage."""
+    fake = _FAKE_VITEST.replace('"status": "passed"', '"status": "passed"').replace(
+        'os.path.join(root, "a.test.ts")}]))', 'os.path.join(root, "a.test.ts")}, {"file": os.path.join(root, "gone.test.ts")}]))')
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake, "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert "gone.test.ts" not in out.coverage and "gone.test.ts" not in out.failed
+
+
+@_POSIX_ONLY
+def test_jest_a_file_run_twice_and_a_file_outside_the_repository(tmp_path):
+    """`projects` can run one file in two projects: both runs' lines count, failed if either failed.
+    A `roots` entry outside the repository: its results are not recorded, nor do they stop the run.
+    The suite's coverage thresholds are switched off: a subset never meets them."""
+    exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'
+    extra = '''assert "--coverageThreshold={}" in sys.argv
+d = os.environ["AURYN_JEST_DIR"]
+json.dump({"test": tests[2], "failed": False, "coverage": {src: {
+    "path": src, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 1}}}}, open(os.path.join(d, "dup.json"), "w"))
+json.dump({"test": "/elsewhere/x.test.js", "failed": False, "coverage": {}}, open(os.path.join(d, "out.json"), "w"))
+''' + exit_line
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": _FAKE_JEST.replace(exit_line, extra)})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.coverage["src/c.test.js"] == {"src/lib.js": {1, 3}} and out.failed == ["src/b.test.js"]
+
+
+@_POSIX_ONLY
+def test_vitest_a_failed_run_with_no_report_is_a_failure(tmp_path):
+    """Global setup failed: the report names no file, the file is there: it failed."""
+    fake = _FAKE_VITEST.replace('json.dump({"testResults": [{"name": os.path.join(root, "a.test.ts"), "status": "passed"}]},',
+                                'json.dump({"testResults": []},')
+    assert fake != _FAKE_VITEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake, "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"] and out.skipped == []
+
+
+# -- JUnit Platform through Maven or Gradle ----------------------------------------------------
+def test_detection_of_maven_and_gradle_builds(tmp_path):
+    _write(tmp_path, {
+        "pom.xml": "<project/>\n", "core/pom.xml": "<project/>\n",       # a module: the root build runs it
+        "app/settings.gradle.kts": "\n", "app/lib/build.gradle.kts": "\n",
+        "both/pom.xml": "<project/>\n", "both/build.gradle": "\n", "both/gradlew": "",  # the wrapper wins
+    })
+    got = sorted((r.kind, r.root) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("maven", "")]  # everything below the root pom is its build's
+    os.remove(tmp_path / "pom.xml")
+    got = sorted((r.kind, r.root) for r in test_collect.detect(str(tmp_path)))
+    assert got == [("gradle", "app"), ("gradle", "both"), ("maven", "core")]
+
+
+def test_junit_ids_map_to_source_files_and_back(tmp_path):
+    _write(tmp_path, {
+        "src/test/java/org/ex/LibTest.java": "package org.ex;\nclass LibTest {}\n",
+        "src/test/kotlin/org/ex/Specs.kt": "package org.ex\nclass KSpec\n",       # a class in a file of another name
+        "src/main/java/org/ex/Lib.java": "package org.ex;\npublic class Lib {}\n",
+        "target/classes/org/ex/Lib.java": "package org.ex;\n",                  # build output: not a source
+    })
+    index = test_collect._jvm_source_index(str(tmp_path))
+    rid = test_collect._jvm_runner_id("org.ex.LibTest$Inner#deep", index)
+    assert rid == "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    assert test_collect._jvm_test_id(str(tmp_path), rid) == "org.ex.LibTest$Inner#deep"
+    assert test_collect._jvm_runner_id("org.ex.LibTest#doubles", index) == "src/test/java/org/ex/LibTest.java::LibTest::doubles"
+    assert test_collect._jvm_runner_id("org.ex.Missing#x", index) is None
+    assert test_collect._jvm_source("org/ex/Lib.java", index) == "src/main/java/org/ex/Lib.java"
+    assert test_collect._jvm_includes(str(tmp_path), str(tmp_path)) == "org.ex.*"
+
+
+def test_junit_events_list_each_test_once(tmp_path):
+    (tmp_path / "a.events").write_text("L x.ATest#one\nL x.ATest#two\nF x.ATest#two\n")
+    (tmp_path / "b.events").write_text("L x.ATest#one\nS x.BTest#skip\nL x.BTest#skip\n")  # a second fork
+    listed, failed, skipped, _ = test_collect._jvm_events(str(tmp_path))
+    assert listed == ["x.ATest#one", "x.ATest#two", "x.BTest#skip"]
+    assert failed == {"x.ATest#two"} and skipped == {"x.BTest#skip"}
+    # a parameterized test: one invocation aborted, another ran -- it ran
+    (tmp_path / "c.events").write_text("L x.CTest#param\nS x.CTest#param\nR x.CTest#param\nR x.ATest#one\n")
+    _, _, skipped, ran = test_collect._jvm_events(str(tmp_path))
+    assert skipped == {"x.BTest#skip"} and ran == {"x.CTest#param", "x.ATest#one"}
+
+
+def test_junit_sources_of_same_named_classes_in_two_modules_stay_apart(tmp_path):
+    _write(tmp_path, {
+        "a/src/main/java/org/ex/Util.java": "package org.ex;\nclass Util {}\n",
+        "b/src/main/java/org/ex/Util.java": "package org.ex;\nclass Util {}\n",
+        "b/src/test/java/org/ex/Specs.java": "package org.ex;\nclass UtilTest {}\n",
+        "src/main/java/Plain.java": "class Plain {}\n",
+    })
+    index = test_collect._jvm_source_index(str(tmp_path))
+    root = str(tmp_path)
+    src = test_collect._jvm_source
+    assert src(f"{root}/b/target/classes!org/ex/Util.java", index, root) == "b/src/main/java/org/ex/Util.java"
+    assert src(f"{root}/a/build/classes/java/main!org/ex/Util.java", index, root) == "a/src/main/java/org/ex/Util.java"
+    with pytest.raises(ValueError, match="could be any of"):
+        src(f"{root}/target/classes!org/ex/Util.java", index, root)  # neither module's: can't tell
+    # a test class in a file of another name, as its class file names it
+    rid = test_collect._jvm_runner_id("org.ex.UtilTest#t", index, {"org.ex.UtilTest": [f"{root}/b/target/test-classes!org/ex/Specs.java"]}, root)
+    assert rid == "b/src/test/java/org/ex/Specs.java::UtilTest::t"
+    assert test_collect._jvm_test_id(root, rid) == "org.ex.UtilTest#t"
+    # the default package is instrumented next to the packages
+    (tmp_path / "src/main/java/Plain.java").write_text("class Plain {}\nclass Guard {}\n")  # and a class of another name
+    assert test_collect._jvm_includes(root, root) == "Guard:Guard$*:Plain:Plain$*:PlainKt:PlainKt$*:org.ex.*"
+
+
+def test_junit_class_dirs_of_maven_and_gradle_modules(tmp_path):
+    for d in ("target/classes", "target/test-classes", "mod/target/classes", "app/build/classes/java/main",
+              "app/build/classes/kotlin/test", "app/build/tmp/x", "target/generated-sources"):
+        (tmp_path / d).mkdir(parents=True)
+    got = sorted(os.path.relpath(d, tmp_path) for d in test_collect._jvm_class_dirs(str(tmp_path)))
+    assert got == ["app/build/classes/java/main", "app/build/classes/kotlin/test", "mod/target/classes",
+                   "target/classes", "target/test-classes"]
+
+
+_POM = """\
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId><artifactId>ex</artifactId><version>1</version>
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version><scope>test</scope></dependency>
+  </dependencies>
+  <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin>
+    <plugin><groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin></plugins></build>
+</project>
+"""
+_JAVA = {
+    "pom.xml": _POM,
+    "src/main/java/org/ex/Lib.java": """\
+        package org.ex;
+
+        public class Lib {
+            static final int[] TABLE = {1, 2};
+
+            public static int one() {
+                return 1;
+            }
+
+            public static int two() {
+                return 2;
+            }
+
+            public static int checked(int x) {
+                return Guard.positive(x);
+            }
+        }
+        """,
+    "src/main/java/org/ex/Guard.java": """\
+        package org.ex;
+
+        class Guard {
+            static int positive(int x) {
+                if (x < 0) {
+                    throw new IllegalArgumentException("negative");
+                }
+                return x;
+            }
+        }
+        """,
+    "src/main/java/org/ex/Fixture.java": """\
+        package org.ex;
+
+        class Fixture {
+            static int up() {
+                return 1;
+            }
+
+            static int down() {
+                return 2;
+            }
+        }
+        """,
+    "src/main/java/Plain.java": """\
+        public class Plain {
+            public static int p() {
+                return 3;
+            }
+        }
+        """,
+    "src/test/java/PlainTest.java": """\
+        import org.junit.jupiter.api.Test;
+
+        class PlainTest {
+            @Test
+            void plain() {
+                Plain.p();
+            }
+        }
+        """,
+    "src/test/java/org/ex/SetupTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.AfterAll;
+        import org.junit.jupiter.api.BeforeAll;
+        import org.junit.jupiter.api.Test;
+
+        class SetupTest {
+            @BeforeAll
+            static void up() {
+                Fixture.up();
+            }
+
+            @AfterAll
+            static void down() {
+                Fixture.down();
+            }
+
+            @Test
+            void a() {
+            }
+
+            @Test
+            void b() {
+            }
+        }
+        """,
+    "src/test/java/org/ex/BrokenSetupTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.BeforeAll;
+        import org.junit.jupiter.api.Test;
+
+        class BrokenSetupTest {
+            @BeforeAll
+            static void boom() {
+                throw new IllegalStateException("setup");
+            }
+
+            @Test
+            void never() {
+            }
+        }
+        """,
+    "src/test/java/org/ex/Specs.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Assumptions;
+        import org.junit.jupiter.params.ParameterizedTest;
+        import org.junit.jupiter.params.provider.ValueSource;
+
+        class ParamTest {
+            @ParameterizedTest
+            @ValueSource(ints = {1, 2})
+            void param(int x) {
+                Assumptions.assumeTrue(x == 2);
+                Lib.one();
+            }
+        }
+        """,
+    "src/test/java/org/ex/AbortTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Assumptions;
+        import org.junit.jupiter.api.RepeatedTest;
+
+        class AbortTest {
+            @RepeatedTest(2)
+            void never() {
+                Assumptions.assumeTrue(false);
+            }
+        }
+        """,
+    "src/test/java/org/ex/BaseTest.java": """\
+        package org.ex;
+
+        import org.junit.jupiter.api.Test;
+
+        abstract class BaseTest {
+            @Test
+            void inherited() {
+                Lib.two();
+            }
+        }
+        """,
+    "src/test/java/org/ex/LibTest.java": """\
+        package org.ex;
+
+        import static org.junit.jupiter.api.Assertions.assertEquals;
+        import static org.junit.jupiter.api.Assertions.assertThrows;
+
+        import org.junit.jupiter.api.Nested;
+        import org.junit.jupiter.api.Test;
+
+        class LibTest extends BaseTest {
+            @Test
+            void one() {
+                assertEquals(1, Lib.one());
+            }
+
+            @Test
+            void broken() {
+                assertEquals(3, Lib.two());
+            }
+
+            @Test
+            void rejects() {
+                assertThrows(IllegalArgumentException.class, () -> Lib.checked(-1));
+            }
+
+            @Nested
+            class Inner {
+                @Test
+                void deep() {
+                    Lib.one();
+                }
+            }
+        }
+        """,
+}
+
+
+@pytest.mark.skipif(not (shutil.which("mvn") and shutil.which("javac")), reason="needs Maven and a JDK")
+def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
+    """One `mvn test` run, each test's own coverage: a nested class's test, a test inherited from an
+    abstract base (named under the subclass), a failure; then a subset run of just one test."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))   # the downloaded jars
+    proj = tmp_path / "proj"
+    _write(proj, _JAVA)
+    lib, t = "src/main/java/org/ex/Lib.java", "src/test/java/org/ex/LibTest.java::LibTest::"
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    ex = "src/test/java/org/ex/"
+    setup, never = ex + "SetupTest.java::SetupTest::", ex + "BrokenSetupTest.java::BrokenSetupTest::never"
+    param, plain = ex + "Specs.java::ParamTest::param", "src/test/java/PlainTest.java::PlainTest::plain"
+    assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
+                                         setup + "a", setup + "b", never, param, plain,
+                                         ex + "AbortTest.java::AbortTest::never"])
+    assert ex + "AbortTest.java::AbortTest::never" not in res.coverage  # every repetition aborted: it didn't run
+    assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
+    fixture = "src/main/java/org/ex/Fixture.java"
+    for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
+        assert {5, 9} <= res.coverage[setup + name][fixture]
+    assert 7 in res.coverage[param][lib]  # one invocation skipped by an assumption, the other ran
+    assert 3 in res.coverage[plain]["src/main/java/Plain.java"]  # the default package is instrumented
+    assert res.coverage[t + "one"][lib] >= {7} and 11 not in res.coverage[t + "one"][lib]
+    assert 11 in res.coverage[t + "inherited"][lib] and 7 not in res.coverage[t + "inherited"][lib]
+    assert 7 in res.coverage[t + "Inner::deep"][lib]
+    assert 4 in res.coverage[t + "one"][lib] and 4 in res.coverage[t + "broken"][lib]  # the class's static init
+    # `checked` only passes Guard's exception on: JaCoCo alone shows none of it run
+    assert 15 in res.coverage[t + "rejects"][lib]
+    # sessions past JaCoCo's session-name limit are named in the events file instead: same coverage
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Dauryn.sessionMax=10")
+    keyed = test_collect.collect(str(proj))
+    monkeypatch.delenv("JAVA_TOOL_OPTIONS")
+    assert keyed.errors == [] and keyed.coverage == res.coverage
+    sub = test_collect.collect(str(proj), tests={t + "Inner::deep"})
+    assert sub.errors == []
+    assert sorted(sub.listed) == sorted(res.listed)              # every test is still listed
+    assert sorted(sub.coverage) == [t + "Inner::deep"] and sub.failed == []
+    sub = test_collect.collect(str(proj), tests={param})  # a parameterized test, asked for: it runs
+    assert sub.errors == [] and sorted(sub.coverage) == [param] and 7 in sub.coverage[param][lib]
+
+
+def test_a_jvm_module_built_elsewhere_is_reported(tmp_path):
+    for mod, out in (("a", "target/classes"), ("b", "out/classes"), ("examples", None)):
+        (tmp_path / mod / "src/test/java").mkdir(parents=True)
+        (tmp_path / mod / "src/test/java/XTest.java").write_text("class XTest {}\n")
+        (tmp_path / mod / "pom.xml").write_text("<project/>\n")
+        if out:
+            (tmp_path / mod / out).mkdir(parents=True)
+    (tmp_path / "pom.xml").write_text("<project/>\n")
+    dirs = test_collect._jvm_class_dirs(str(tmp_path))
+    ran = {str(tmp_path / m / "src/test/java/XTest.java") for m in ("a", "b")}  # examples: not in this run
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs, ran) == ["b"]

@@ -231,6 +231,68 @@ def test_readers(tmp_path):
     assert test_impact.read_go_profiles(str(man), str(tmp_path)) == {"a::TestA": {"a/a.go": {3, 4, 5}}}
 
 
+def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
+    """Python evaluates a function's decorators and default values where it is defined: coverage
+    shows a multi-line signature as run at import. That is the module's code, not the function's;
+    credited to the function, a change to it would run every test."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text(textwrap.dedent("""\
+        import functools
+
+
+        @functools.cache
+        def area(
+            w: int = 1,
+            h: int = 2,
+        ) -> int:
+            return w * h
+
+
+        def setup(): return 1
+
+
+        DEFAULT = setup()
+
+        match DEFAULT:
+            case 1:
+                def picked(
+                    x=1,
+                ):
+                    return x
+        """))
+    cov = tmp_path / "cov.json"
+    test = "pkg/tests/test_lib.py::test_area"
+    # at import: line 1, the decorator, the def and its signature (4-8), a one-line function's def
+    # (12, its body too), the module-level call (15) and a match picking a def (17-21); the test runs
+    # the body (9)
+    ran = {str(n): [""] for n in (1, 4, 5, 6, 7, 8, 12, 15, 17, 18, 19, 20, 21)}
+    ran["9"] = [f"{test}|run"]
+    cov.write_text(json.dumps({"files": {str(tmp_path / "pkg/lib.py"): {"contexts": ran}}}))
+    everywhere: dict[str, set[int]] = {}
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere) == {test: {"pkg/lib.py": {9}}}
+    assert everywhere == {"pkg/lib.py": {1, 12, 15, 17, 18}}  # a def under `match` too
+    # a function defined inside another runs its header when that one runs: at import here
+    (tmp_path / "pkg" / "reg.py").write_text(textwrap.dedent("""\
+        def install():
+            def hook(
+                value=print("x"),
+            ):
+                return value
+            return hook
+
+
+        install()
+        """))
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps({"files": {str(tmp_path / "pkg/reg.py"): {"contexts": {
+        str(n): [""] for n in (1, 2, 3, 4, 6, 9)}}}}))
+    everywhere = {}
+    test_impact.read_pytest_json(str(reg), str(tmp_path), everywhere=everywhere)
+    assert everywhere == {"pkg/reg.py": {2, 3, 4, 6, 9}}  # all but install's own def line
+    # without `everywhere`, what ran at import goes to every test: still not the signature
+    assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 
@@ -279,6 +341,28 @@ def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
     go_old = {"m.py": "x = 1\n# a\n"}
     assert code(go_old, {"m.py": "x = 1\n# b\n"}) == {}
     assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
+
+
+def test_added_code_counts_without_the_comments_and_blank_lines_beside_it():
+    """A hunk that only adds code keeps just its code lines: the doc comment above a new method and
+    the blank line after it are no change to the code outside every function. A hunk that takes
+    code away still counts whole (commented-out code is a change)."""
+    import difflib
+
+    old = "class A {\n    int f() { return 1; }\n}\n"
+    new = "class A {\n    int f() { return 1; }\n\n    /** Doc. */\n    int g() {\n\n        return 2;\n    }\n}\n"
+    gone = "class A {\n    // int f() { return 1; }\n\n    /** Doc. */\n}\n"
+
+    def code(after):
+        d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/A.java", "b/A.java", n=0,
+                                           lineterm=""))
+        return test_impact.code_changes(d, {"A.java": old}.get, {"A.java": after}.get)
+
+    assert code(new) == {"A.java": [(5, 5), (7, 8)]}
+    assert code(gone) == {"A.java": [(2, 4)]}
+    span = test_impact.Span("g", "g", "A.java", 5, 8, None, None)
+    assert test_impact._is_new(span, [(5, 5), (7, 8)], test_impact.inert_lines("A.java", new))
+    assert not test_impact._is_new(span, [(5, 5), (7, 8)])
 
 
 def test_inert_lines_follow_each_languages_syntax():
@@ -427,10 +511,42 @@ def test_code_every_test_depends_on_runs_them_all(graph, tmp_path):
     rather than a COVERS edge from every test: a change to one runs every test."""
     root, _repo_ = _repo(tmp_path)
     _ingest(graph, root)
-    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}})
-    assert rep.everywhere == 1
+    rep = test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2, 6}})
+    assert rep.everywhere == 2
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    # two of its functions changed: the file is listed once
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2), (6, 6)]}).run_all == ["pkg/lib.py"]
     assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == []
+
+
+def test_a_whole_suite_run_recomputes_what_runs_at_import(graph, tmp_path):
+    """A complete run sees all the code that runs at import: a function it no longer shows there
+    loses its flag (a graph recorded by an older version, or code no longer run at import). A run
+    of part of the suite keeps it, and so does a flag two runs in different orders set."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={})  # part of the suite
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == []
+    assert graph.query("MATCH (f {name: 'helper'}) RETURN f.is_test").result_set == [[None]]
+    # a flag an older version set says nothing of where it came from: kept
+    graph.query("MATCH (f {name: 'perimeter'}) SET f._order_dependent = true, f.is_test = false")
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]}).run_all == ["pkg/lib.py"]
+    # flagged by two runs in different orders: kept by a complete run, also after a resync
+    area, other = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_other.py::test_x"
+    test_impact.mark_order_dependent(graph, {area: {"pkg/lib.py": {2}}, other: {}},
+                                     {area: {}, other: {"pkg/lib.py": {2}}})
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/lib.py": {2}}, complete=True)  # and at import
+    (root / "pkg" / "lib.py").write_text(LIB.replace("return x + 1", "return x + 2"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}).run_all == ["pkg/lib.py"]
 
 
 def test_a_module_test_and_a_same_named_method_resolve_apart(graph, tmp_path):
@@ -997,3 +1113,739 @@ def test_a_failing_coverage_write_is_raised_not_lost():
             for _ in range(5):
                 w.put("after", {})
     assert g.sent == ["ok", "bad"]
+
+
+def _ts_repo(tmp_path):
+    """A TypeScript package whose tests are Jest/Vitest files: `it(...)` callbacks, no named test
+    functions, so each test file is one test, by its path."""
+    root = tmp_path / "ts"
+    (root / "src").mkdir(parents=True)
+    (root / "package.json").write_text('{"name": "ts", "devDependencies": {"jest": "*"}}\n')
+    (root / "src" / "math.ts").write_text(
+        "export const TABLE = [1, 2];\n"                          # 1  load-time code
+        "export function add(a: number, b: number) {\n"           # 2
+        "  return a + b;\n"                                       # 3
+        "}\n")                                                    # 4
+    (root / "src" / "other.ts").write_text("export function mul(a: number, b: number) {\n  return a * b;\n}\n")
+    (root / "src" / "consts.ts").write_text("export const ROUTES = { home: '/' };\n")  # no function at all
+    (root / "src" / "math.test.ts").write_text(
+        "import { add } from './math';\nimport { ROUTES } from './consts';\n\n"
+        "it('adds', () => {\n  expect(add(1, 2)).toBe(3);\n  expect(ROUTES.home).toBe('/');\n});\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\n\nit('multiplies', () => {\n  expect(mul(2, 3)).toBe(6);\n});\n")
+    (root / "src" / "table.test.ts").write_text(
+        "import { TABLE } from './math';\n\nit('has a table', () => {\n  expect(TABLE.length).toBe(2);\n});\n")
+    (root / "jest.config.js").write_text("module.exports = { testEnvironment: 'node' };\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return root, repo
+
+
+TS_COVERAGE = {  # per test file, as a Jest run with coverage records it
+    "src/math.test.ts": {"src/math.ts": {1, 2, 3}, "src/consts.ts": {1}},
+    "src/other.test.ts": {"src/other.ts": {1, 2}},
+    "src/table.test.ts": {"src/math.ts": {1}},  # loads math.ts, never calls add
+}
+
+
+def test_a_test_file_run_as_a_whole_is_one_test(graph, tmp_path):
+    """Jest and Vitest run test files, whose tests are callbacks: the file's Module node is the test
+    (its runner id is its path), and the code a file runs as it loads (a module of constants) is
+    covered through its own Module node."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    assert rep.unresolved == [] and rep.nodes == 3
+
+    def sel(changed):
+        return test_impact.select_tests(graph, changed, source_root=str(root)).tests
+
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]         # a function
+    assert sorted(sel({"src/math.ts": [(1, 1)]})) == ["src/math.test.ts", "src/table.test.ts"]  # load-time code
+    # one hunk over the constant and the function: its lines outside the function count too
+    assert sorted(sel({"src/math.ts": [(1, 3)]})) == ["src/math.test.ts", "src/table.test.ts"]
+    # a runner config no test loads: the fallback for a config at the top, every test
+    assert test_impact.select_tests(graph, {"jest.config.js": [(1, 1)]}, source_root=str(root)).run_all == ["jest.config.js"]
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]       # a file with no function
+    consts = (root / "src" / "consts.ts").read_text()
+    (root / "src" / "consts.ts").write_text("// " + consts)  # commented out: still a change to its code
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+    (root / "src" / "consts.ts").write_text(consts)
+    assert list(sel({"src/other.ts": [(2, 2)]})) == ["src/other.test.ts"]
+    assert sel({"src/math.test.ts": [(5, 5)]}) == {"src/math.test.ts": ["changed test file"]}
+    (root / "src" / "new.test.ts").write_text("it('is new', () => {});\n")
+    assert sel({"src/new.test.ts": [(1, 1)]}) == {"src/new.test.ts": ["new test file"]}
+    (root / "test.js").write_text("it('at the top', () => {});\n")  # Jest's naming takes a bare test.js too
+    assert sel({"test.js": [(1, 1)]}) == {"test.js": ["new test file"]}
+    assert sel({"src/gone.test.ts": [(1, 1)]}) == {}  # deleted: nothing to run
+    # a listed test file resolves to its Module node
+    listed = test_impact.select_tests(graph, {"src/other.ts": [(2, 2)]}, source_root=str(root),
+                                      test_list=["src/math.test.ts", "src/other.test.ts"])
+    assert list(listed.tests) == ["src/other.test.ts"] and listed.unlisted_tests == []
+    # a list of .ts test files speaks for .tsx ones too
+    tl = test_impact.TestList(["src/math.test.ts"], test_impact._TestResolver(graph, test_impact.callable_spans(graph)),
+                              test_impact.callable_spans(graph))
+    assert tl.covers("src/view.test.tsx")
+    # a test file deleted, the graph not resynced yet (or a list still naming it): nothing runs it,
+    # and the code it ran is reported
+    other = (root / "src" / "other.test.ts").read_text()
+    (root / "src" / "other.test.ts").unlink()
+    for kw in ({}, {"test_list": ["src/math.test.ts", "src/other.test.ts"]}):
+        gone = test_impact.select_tests(graph, {"src/other.test.ts": [(1, 5)], "src/other.ts": [(2, 2)]},
+                                        source_root=str(root), **kw)
+        assert "src/other.test.ts" not in gone.tests and gone.run_all == []
+        assert gone.removed_tests.get("src/other.test.ts")
+    (root / "src" / "other.test.ts").write_text(other)
+    # a test file the runner no longer lists stops being a test
+    mrep = test_impact.mark_tests(graph, ["src/math.test.ts", "src/other.test.ts"], str(root))
+    assert mrep.unmarked == ["src/table.test.ts"]
+    test_impact.ingest_coverage(graph, {"src/table.test.ts": TS_COVERAGE["src/table.test.ts"]}, source_root=str(root))
+    # the coverage survives a resync that rebuilds the files
+    (root / "src" / "math.ts").write_text((root / "src" / "math.ts").read_text().replace("a + b", "b + a"))
+    (root / "src" / "math.test.ts").write_text((root / "src" / "math.test.ts").read_text() + "\n// more\n")
+    (root / "src" / "new.test.ts").unlink()
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert list(sel({"src/math.ts": [(3, 3)]})) == ["src/math.test.ts"]
+    assert list(sel({"src/consts.ts": [(1, 1)]})) == ["src/math.test.ts"]
+
+
+def test_a_python_module_of_constants_run_at_import_runs_every_test(graph, tmp_path):
+    """pytest imports every test module before the first test: a module of constants runs then,
+    for all of them, and coverage can't tell which test reads it. A change to it runs every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("LIMIT = 3\nNAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, everywhere={"pkg/consts.py": {1, 2}}, complete=True)
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+
+
+def test_import_time_constants_no_test_is_known_to_run_run_every_test(graph, tmp_path):
+    """A constant beside a helper no test runs, and an `__init__.py` of constants (a Package node):
+    both run at import, no coverage says who reads them -- a change runs every test. Beside code a
+    test runs, the file's tests are selected as before."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "limits.py").write_text("LIMIT = 3\n\n\ndef unused():\n    return LIMIT\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("NAMES = ['a']\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True,
+                                everywhere={"pkg/limits.py": {1, 4}, "pkg/settings/__init__.py": {1}, "pkg/lib.py": {1}})
+    def sel(path, line):
+        return test_impact.select_tests(graph, {path: [(line, line)]}, source_root=str(root))
+    assert sel("pkg/limits.py", 1).run_all == ["pkg/limits.py"]
+    assert sel("pkg/settings/__init__.py", 1).run_all == ["pkg/settings/__init__.py"]
+    lib = sel("pkg/lib.py", 1)
+    assert lib.run_all == [] and lib.tests  # code there that tests run: their tests
+
+
+def test_the_order_check_sees_a_file_loaded_lazily(graph, tmp_path):
+    """A constants-only module imported inside two tests: whichever runs first loads it, so its
+    coverage names one test. Two runs in different orders flag the file; a change to it then runs
+    every test, although a test covers it. Loaded by the tests of one file together: that file's."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "consts.py").write_text("NAMES = ['a']\n")
+    (root / "pkg" / "shared.py").write_text("SIZE = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("consts", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True)
+    area, perim = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+    other = "pkg/tests/test_other.py::test_x"
+    flagged = test_impact.mark_order_dependent(
+        graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}, perim: {}, other: {}},
+        {area: {}, perim: {"pkg/shared.py": {1}}, other: {"pkg/consts.py": {1}}})
+    consts, shared = test_impact.module_nodes(graph)["pkg/consts.py"], test_impact.module_nodes(graph)["pkg/shared.py"]
+    assert flagged == {"process": [consts], "scope": [shared]}
+    test_impact.ingest_coverage(graph, {area: {"pkg/consts.py": {1}, "pkg/shared.py": {1}}})
+    assert test_impact.select_tests(graph, {"pkg/consts.py": [(1, 1)]}, source_root=str(root)).run_all == ["pkg/consts.py"]
+    s = test_impact.select_tests(graph, {"pkg/shared.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == [perim, area]
+
+
+def test_a_commented_out_constant_selects_the_tests_of_its_functions(graph, tmp_path):
+    """`LIMIT = 3` run at import, beside functions tests run: commenting it out selects those tests
+    (they read it), not nothing and not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "lib.py").write_text("LIMIT = 3\n" + LIB)
+    repo.git.add(A=True)
+    repo.index.commit("limit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {rid: {"pkg/lib.py": {line + 1 for line in files.get("pkg/lib.py", ())}, **{
+        p: ls for p, ls in files.items() if p != "pkg/lib.py"}} for rid, files in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, cov, everywhere={"pkg/lib.py": {1}}, complete=True)
+    (root / "pkg" / "lib.py").write_text("# LIMIT = 3\n" + LIB)
+    s = test_impact.select_tests(graph, {"pkg/lib.py": [(1, 1)]}, source_root=str(root))
+    assert s.run_all == [] and sorted(s.tests) == sorted(COVERAGE)
+
+
+def test_a_deleted_test_file_a_stale_list_names(graph, tmp_path):
+    """No Module for it (never collected, or resynced away), but the runner's list still names it:
+    nothing runs it, and it is reported as removed."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    s = test_impact.select_tests(graph, {"src/check.ts": [(1, 3)]}, source_root=str(root),
+                                 test_list=["src/math.test.ts", "src/check.ts"])
+    assert "src/check.ts" not in s.tests and s.removed_tests == {"src/check.ts": []}
+
+
+def test_istanbul_counts_a_function_entered_without_statements():
+    """An empty function called: istanbul counts the call (`f`), no statement: still covered."""
+    data = {"/r/src/a.js": {"path": "/r/src/a.js", "statementMap": {},
+                            "fnMap": {"0": {"decl": {"start": {"line": 2, "column": 9}}, "loc": {
+                                "start": {"line": 2, "column": 0}, "end": {"line": 4, "column": 1}}}},
+                            "s": {}, "f": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.js": {2}}
+
+
+def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
+    """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
+    TABLE still run."""
+    root, repo = _ts_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    text = (root / "src" / "math.ts").read_text()
+    (root / "src" / "math.ts").write_text(text.replace("export const TABLE", "// export const TABLE").replace("a + b", "b + a"))
+    s = test_impact.select_tests(graph, {"src/math.ts": [(1, 1), (3, 3)]}, source_root=str(root))
+    assert sorted(s.tests) == ["src/math.test.ts", "src/table.test.ts"]
+
+
+def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tmp_path):
+    """yarn.lock moves a dependency of workspace a: a's tests run, and every test that runs a's
+    code (b's); c's don't. A change reaching the root workspace (shared tooling), an unreadable old
+    side or a Yarn 1 lockfile runs every test, as any build file at the top does."""
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("_lockfile_cases", Path(__file__).with_name("test_lockfiles.py"))
+    cases = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cases)
+    YARN, bump = cases.YARN, cases.bump
+    root = tmp_path / "mono"
+    for ws, body, test in (
+            ("a", "export function pad(s: string) {\n  return ' ' + s;\n}\n",
+             "import { pad } from './a';\n\nit('pads', () => {\n  expect(pad('x')).toBe(' x');\n});\n"),
+            ("b", "import { pad } from '../../a/src/a';\nexport function show(s: string) {\n  return pad(s);\n}\n",
+             "import { show } from './b';\n\nit('shows', () => {\n  expect(show('x')).toBe(' x');\n});\n"),
+            ("c", "export function id(s: string) {\n  return s;\n}\n",
+             "import { id } from './c';\n\nit('ids', () => {\n  expect(id('x')).toBe('x');\n});\n")):
+        (root / "packages" / ws / "src").mkdir(parents=True)
+        (root / "packages" / ws / "package.json").write_text(f'{{"name": "{ws}"}}\n')
+        (root / "packages" / ws / "src" / f"{ws}.ts").write_text(body)
+        (root / "packages" / ws / "src" / f"{ws}.test.ts").write_text(test)
+    # a workspace test file of callbacks only, no coverage recorded for it yet
+    (root / "packages" / "a" / "src" / "more.test.ts").write_text(  # a named helper: still a test as a whole
+        "function makeInput() {\n  return 1;\n}\nit('more', () => {\n  expect(makeInput()).toBe(1);\n});\n")
+    (root / "package.json").write_text('{"name": "root", "workspaces": ["packages/*"]}\n')
+    (root / "yarn.lock").write_text(YARN)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "packages/a/src/a.test.ts": {"packages/a/src/a.ts": {1, 2}},
+        "packages/b/src/b.test.ts": {"packages/b/src/b.ts": {2, 3}, "packages/a/src/a.ts": {1, 2}},
+        "packages/c/src/c.test.ts": {"packages/c/src/c.ts": {1, 2}},
+    }, source_root=str(root))
+
+    def sel(new, old=YARN):
+        (root / "yarn.lock").write_text(new)
+        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root),
+                                        old_root=lambda p: old if p == "yarn.lock" else None)
+
+    pad = bump(YARN, 'resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"')
+    s = sel(pad)
+    assert s.run_all == [] and sorted(s.tests) == [
+        "packages/a/src/a.test.ts", "packages/a/src/more.test.ts", "packages/b/src/b.test.ts"]
+    # a function of the workspace runs once per process: its coverage names one test, so every test
+    graph.query("MATCH (f {name: 'pad'}) SET f._order_dependent = true")
+    assert sel(pad).run_all == ["yarn.lock"]
+    graph.query("MATCH (f {name: 'pad'}) REMOVE f._order_dependent")
+    assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
+    assert sel(YARN, old=None).run_all == ["yarn.lock"]
+    assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]
+
+
+# -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------
+JAVA_LIB = """\
+package org.ex;
+
+public class Lib {
+    public static int twice(int x) {
+        return x * 2;
+    }
+}
+"""
+JAVA_BASE = """\
+package org.ex;
+
+import org.junit.jupiter.api.Test;
+
+public abstract class BaseTest {
+    @Test
+    void inherited() {
+        Lib.twice(1);
+    }
+}
+"""
+JAVA_TESTS = """\
+package org.ex;
+
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+class LibTest extends BaseTest {
+    @Test
+    void doubles() {
+        Lib.twice(2);
+    }
+
+    void helper() {
+    }
+
+    @Nested
+    class Inner {
+        @Test
+        void deep() {
+            Lib.twice(3);
+        }
+    }
+}
+"""
+JAVA_IDS = {
+    "src/test/java/org/ex/LibTest.java::LibTest::doubles": {"src/main/java/org/ex/Lib.java": {5}},
+    "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep": {"src/main/java/org/ex/Lib.java": {5}},
+    "src/test/java/org/ex/LibTest.java::LibTest::inherited": {"src/main/java/org/ex/Lib.java": {5}},
+}
+
+
+def _java_repo(tmp_path, tests=JAVA_TESTS):
+    root = tmp_path / "jproj"
+    for rel, text in {"src/main/java/org/ex/Lib.java": JAVA_LIB, "src/test/java/org/ex/BaseTest.java": JAVA_BASE,
+                      "src/test/java/org/ex/LibTest.java": tests, "pom.xml": "<project/>\n"}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def test_junit_ids_resolve_to_methods_nested_classes_and_inherited_tests(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, JAVA_IDS)
+    assert rep.unresolved == []
+    tests = dict(graph.query("MATCH (t {is_test: true}) RETURN t.name, t.test_ids").result_set)
+    assert sorted(tests) == ["deep", "doubles", "inherited"]
+    assert tests["inherited"] == ["src/test/java/org/ex/LibTest.java::LibTest::inherited"]  # run under the subclass
+    sel = test_impact.select_tests(graph, {"src/main/java/org/ex/Lib.java": [(5, 5)]}, str(root))
+    assert sorted(sel.tests) == sorted(JAVA_IDS)
+
+
+def test_a_new_junit_test_is_selected_by_its_annotation(graph, tmp_path):
+    """JUnit tests are found by `@Test`, not by name: a new one runs, a new helper does not."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    added = JAVA_TESTS.replace("    void helper() {\n    }\n",
+                               "    void helper() {\n    }\n\n    @Test\n    void triples() {\n        Lib.twice(3);\n    }\n\n"
+                               "    void helper2() {\n    }\n")
+    (root / "src/test/java/org/ex/LibTest.java").write_text(added)
+    _ingest(graph, root)
+    lines = [i + 1 for i, ln in enumerate(added.splitlines()) if "triples" in ln or "helper2" in ln]
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/LibTest.java": [(lines[0] - 1, lines[-1] + 1)]},
+                                   str(root))
+    assert "src/test/java/org/ex/LibTest.java::LibTest::triples" in sel.tests
+    assert not any("helper2" in t for t in sel.tests)
+
+
+JAVA_STATE = """\
+package org.ex;
+
+enum State {
+    START {
+        int read(int x) {
+            return x + 1;
+        }
+    },
+    END {
+        int read(int x) {
+            return x - 1;
+        }
+    };
+
+    abstract int read(int x);
+
+    static int run(int x) {
+        return x;
+    }
+}
+"""
+
+
+def test_java_code_outside_any_method_node_is_covered_through_the_file(graph, tmp_path):
+    """An enum constant's body (or an anonymous class) has no method node: a test that ran only that
+    code is credited to the file's own node, and a change there selects it."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    (root / "src/main/java/org/ex/State.java").write_text(JAVA_STATE)
+    _ingest(graph, root)
+    state = "src/main/java/org/ex/State.java"
+    only_body, via_run = ["src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                                          "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"]
+    test_impact.ingest_coverage(graph, {only_body: {state: {6}}, via_run: {state: {18}}})
+    sel = test_impact.select_tests(graph, {state: [(6, 6)]}, str(root))
+    assert only_body in sel.tests
+
+
+JAVA_CONF = """\
+package org.ex;
+
+public class Conf {
+    static final String[] NAMES = {"a",
+        "b"};
+    static final int LIMIT = 3;
+    static final Object LOCK = new Object();
+
+    static boolean known(String n) {
+        for (String x : NAMES) if (x.equals(n)) return true;
+        return false;
+    }
+
+    static int limit() {
+        return 1;
+    }
+}
+"""
+
+
+def test_a_changed_java_field_selects_the_tests_that_run_its_readers(graph, tmp_path):
+    """A field's change is a change to the code that reads it, not to its whole file -- unless its
+    initializer runs code (it runs when the class loads) or an annotation lets a framework act on it."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf = "src/main/java/org/ex/Conf.java"
+    (root / conf).write_text(JAVA_CONF)
+    _ingest(graph, root)
+    reads, other = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {reads: {conf: {4, 7, 10}}, other: {conf: {4, 7, 15}}})
+    assert sorted(test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests) == [reads]   # NAMES
+    assert sorted(test_impact.select_tests(graph, {conf: [(6, 6)]}, str(root)).tests) == []        # LIMIT: unread
+    assert sorted(test_impact.select_tests(graph, {conf: [(7, 7)]}, str(root)).tests) == sorted([reads, other])
+
+
+def test_a_new_test_in_an_abstract_base_or_an_interface_runs_under_each_class_that_inherits_it(graph, tmp_path):
+    """JUnit runs an abstract base's test and an interface's default test under each concrete class
+    that inherits it: a new one is selected under those, and recorded coverage resolves through the
+    interface."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("class LibTest extends BaseTest {",
+                                                   "class LibTest extends BaseTest implements Contract {"))
+    (root / "src/test/java/org/ex/Contract.java").write_text(
+        "package org.ex;\n\nimport org.junit.jupiter.api.Test;\n\ninterface Contract {\n"
+        "    @Test\n    default void contract() {\n        Lib.twice(4);\n    }\n}\n")
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/LibTest.java::LibTest::"
+    rep = test_impact.ingest_coverage(graph, {**JAVA_IDS, t + "contract": {"src/main/java/org/ex/Lib.java": {5}}})
+    assert rep.unresolved == []
+    base = JAVA_BASE.replace("    @Test\n    void inherited()", "    @Test\n    void added() {\n    }\n\n    @Test\n    void inherited()")
+    (root / "src/test/java/org/ex/BaseTest.java").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(6, 8)]}, str(root))
+    assert t + "added" in sel.tests
+
+
+JAVA_CALC = """\
+package org.ex;
+
+public class Calc {
+    static final int A = 1, B = 2;
+    static final int BASE = 2;
+    static final int LIMIT = BASE * 3;
+
+    static int b() {
+        return B;
+    }
+
+    static int limit() {
+        return LIMIT;
+    }
+}
+"""
+
+
+def test_a_changed_field_selects_the_readers_of_every_field_on_its_line_and_of_fields_computed_from_it(graph, tmp_path):
+    """`int A = 1, B = 2;`: a change to the line is a change to B too. `LIMIT = BASE * 3`: javac
+    inlines both, so a change to BASE is a change to what reads LIMIT."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    calc = "src/main/java/org/ex/Calc.java"
+    (root / calc).write_text(JAVA_CALC)
+    _ingest(graph, root)
+    reads_b, reads_limit = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {reads_b: {calc: {9}}, reads_limit: {calc: {13}}})
+    assert sorted(test_impact.select_tests(graph, {calc: [(4, 4)]}, str(root)).tests) == [reads_b]
+    assert sorted(test_impact.select_tests(graph, {calc: [(5, 5)]}, str(root)).tests) == [reads_limit]
+
+
+def test_file_nodes_of_two_projects_with_the_same_path_are_both_kept():
+    class G:
+        def ro_query(self, q, params=None):
+            class R:
+                result_set = ([] if "Module" in q else
+                              [["java://a/src/State.java", "src/State.java"], ["java://b/src/State.java", "src/State.java"]])
+            return R()
+    assert test_impact.module_nodes(G(), "b") == {"src/State.java": "java://b/src/State.java"}
+    assert test_impact.module_nodes(G(), "a") == {"src/State.java": "java://a/src/State.java"}
+
+
+def test_a_fully_qualified_junit_annotation_marks_a_test():
+    assert test_impact._jvm_test_annotated(["org.junit.jupiter.api.Test"])
+    assert test_impact._jvm_test_annotated(["Override", "ParameterizedTest"])
+    assert not test_impact._jvm_test_annotated(["Override"]) and not test_impact._jvm_test_annotated(None)
+
+
+JAVA_INIT = """\
+package org.ex;
+
+public class Init {
+    static int state;
+    static final int BASE = 1;
+    static final int SIDE = register(BASE);
+    static final int[] TABLE = new int[2];
+    static final int DIV = 10 / BASE;
+    static final int READY = 0;
+
+    static int register(int x) {
+        state = x;
+        return x;
+    }
+
+    static int read() {
+        return state;
+    }
+}
+"""
+
+
+def test_a_field_whose_value_or_old_value_or_dependent_runs_code_keeps_the_file_rules(graph, tmp_path):
+    """Only a value of literals, operators and plain names is a value its readers alone see: a
+    construction, a division, a value computed from it that runs code, or an old value that did
+    (`= register()` turned `= 0`) leave the class-load rules on too."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    init = "src/main/java/org/ex/Init.java"
+    (root / init).write_text(JAVA_INIT)
+    _ingest(graph, root)
+    loads = "src/test/java/org/ex/LibTest.java::LibTest::doubles"  # ran the class's initializer only
+    test_impact.ingest_coverage(graph, {loads: {init: {6, 7, 8, 17}}})
+
+    def picks(line, old=None):
+        old_root = None
+        if old is not None:
+            (tmp_path / "old" / init).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "old" / init).write_text(old)
+            old_root = str(tmp_path / "old")
+        return sorted(test_impact.select_tests(graph, {init: [(line, line)]}, str(root), old_root=old_root).tests)
+    assert picks(7) == [loads]   # TABLE: a construction
+    assert picks(8) == [loads]   # DIV: a division
+    assert picks(5) == [loads]   # BASE: SIDE, computed from it, calls register()
+    assert picks(9) == []        # READY: a literal nothing reads
+    assert picks(9, JAVA_INIT.replace("READY = 0", "READY = register(2)")) == [loads]  # it called register()
+
+
+def test_a_test_that_reads_a_changed_field_itself_is_selected(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("        Lib.twice(2);", "        Lib.twice(Calc.B);"))
+    calc = "src/main/java/org/ex/Calc.java"
+    (root / calc).write_text(JAVA_CALC)
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/LibTest.java::LibTest::doubles"
+    test_impact.ingest_coverage(graph, {t: {"src/main/java/org/ex/Lib.java": {5}}})
+    assert t in test_impact.select_tests(graph, {calc: [(4, 4)]}, str(root)).tests
+
+
+def test_a_new_base_test_runs_under_a_subclass_with_a_same_named_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("    void helper() {\n    }\n", "    void added(int n) {\n    }\n"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    base = JAVA_BASE.replace("    @Test\n    void inherited()", "    @Test\n    void added() {\n    }\n\n    @Test\n    void inherited()")
+    (root / "src/test/java/org/ex/BaseTest.java").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(6, 8)]}, str(root))
+    assert "src/test/java/org/ex/LibTest.java::LibTest::added" in sel.tests
+
+
+def test_field_changes_that_write_delete_side_effects_or_feed_another_class_keep_the_load_rules(graph, tmp_path):
+    """`counter++` writes; a deleted `SIDE = register()` beside an unchanged field stops a side
+    effect; `State.VALUE = register(Config.VALUE)` runs code in another class as it loads: each
+    selects the tests that loaded the class, not only the readers."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, state = "src/main/java/org/ex/Config.java", "src/main/java/org/ex/State.java"
+    conf_text = ("package org.ex;\n\npublic class Config {\n    static int counter;\n    static final int VALUE = 1;\n"
+                 "    static int BUMP = counter++;\n    static final int KEEP = 2;\n}\n")
+    state_text = ("package org.ex;\n\npublic class State {\n    static int state;\n"
+                  "    static final int VALUE = register(Config.VALUE);\n\n"
+                  "    static int register(int x) {\n        state = x;\n        return x;\n    }\n\n"
+                  "    static int read() {\n        return state;\n    }\n}\n")
+    (root / conf).write_text(conf_text)
+    (root / state).write_text(state_text)
+    _ingest(graph, root)
+    loads_conf, loads_state = ("src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                               "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep")
+    test_impact.ingest_coverage(graph, {loads_conf: {conf: {6}}, loads_state: {state: {5, 13}}})
+    old = tmp_path / "old"
+    (old / conf).parent.mkdir(parents=True, exist_ok=True)
+
+    def picks(line, old_text):
+        (old / conf).write_text(old_text)
+        return sorted(test_impact.select_tests(graph, {conf: [(line, line)]}, str(root), old_root=str(old)).tests)
+    assert loads_conf in picks(6, conf_text.replace("counter++", "0"))            # BUMP writes counter
+    deleted = conf_text.replace("    static final int KEEP = 2;\n", "    static final int KEEP = 2;\n    static int SIDE = Lib.twice(1);\n")
+    assert loads_conf in picks(7, deleted)                                        # SIDE = ...(...) deleted after KEEP
+    assert loads_state in picks(5, conf_text.replace("VALUE = 1", "VALUE = 3"))  # State.VALUE = register(Config.VALUE)
+    assert picks(7, conf_text.replace("KEEP = 2", "KEEP = 5")) == []             # an unread literal: nothing
+
+
+def test_an_inherited_test_resolves_over_a_same_named_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("    void helper() {\n    }\n", "    void inherited(int n) {\n    }\n"))
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, JAVA_IDS)
+    assert rep.unresolved == []
+    marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
+    assert marked == [["BaseTest"]]
+
+
+def test_a_field_read_outside_any_method_or_changed_to_code_still_selects_its_tests(graph, tmp_path):
+    """A literal read only by an annotation or a static block runs as its class loads; a value that
+    runs code (javac inlines `6 / 2` too) still selects its readers."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, user = "src/main/java/org/ex/Conf2.java", "src/main/java/org/ex/User.java"
+    conf_text = ("package org.ex;\n\npublic class Conf2 {\n    static final int SECONDS = 5;\n"
+                 "    static final int HALF = 6 / 2;\n\n    static int half() {\n        return HALF;\n    }\n}\n")
+    user_text = ("package org.ex;\n\npublic class User {\n    static {\n"
+                 "        System.setProperty(\"s\", \"\" + Conf2.SECONDS);\n    }\n\n"
+                 "    static int one() {\n        return 1;\n    }\n}\n")
+    (root / conf).write_text(conf_text)
+    (root / user).write_text(user_text)
+    _ingest(graph, root)
+    loads_user, reads_half = ("src/test/java/org/ex/LibTest.java::LibTest::doubles",
+                              "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep")
+    test_impact.ingest_coverage(graph, {loads_user: {user: {5, 9}}, reads_half: {conf: {8}}})
+    assert loads_user in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests   # SECONDS, in User's static block
+    assert reads_half in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests   # HALF = 6 / 2
+
+
+def test_a_new_class_with_only_inherited_tests_runs_them(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    extra = "src/test/java/org/ex/ExtraTest.java"
+    (root / extra).write_text("package org.ex;\n\nclass ExtraTest extends BaseTest {\n}\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {extra: [(1, 4)]}, str(root))
+    assert extra + "::ExtraTest::inherited" in sel.tests
+
+
+
+def test_static_block_files_instance_fields_and_non_inert_chains(graph, tmp_path):
+    """A class of only a static block reads a constant as it loads; an instance field is the file's
+    (its constructors run it); `BASE = 6 / 2` still reaches what reads `LIMIT = BASE * 3`."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, boot, model = "src/main/java/org/ex/K.java", "src/main/java/org/ex/Boot.java", "src/main/java/org/ex/Model.java"
+    (root / conf).write_text("package org.ex;\n\npublic class K {\n    static final int VALUE = 1;\n"
+                             "    static final int BASE = 6 / 2;\n    static final int LIMIT = BASE * 3;\n\n"
+                             "    static int limit() {\n        return LIMIT;\n    }\n}\n")
+    (root / boot).write_text("package org.ex;\n\nclass Boot {\n    static {\n        System.setProperty(\"v\", \"\" + K.VALUE);\n    }\n}\n")
+    (root / model).write_text("package org.ex;\n\npublic class Model {\n    public int status = 1;\n}\n")
+    _ingest(graph, root)
+    a, b = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {a: {boot: {5}, model: {4}}, b: {conf: {9}}})
+    assert a in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests    # Boot's static block
+    assert b in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests    # BASE -> LIMIT -> limit()
+    assert a in test_impact.select_tests(graph, {model: [(4, 4)]}, str(root)).tests   # an instance field: covered
+
+
+def test_an_inherited_test_resolves_over_a_nearer_helper(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path, JAVA_TESTS.replace("class LibTest extends BaseTest {", "class LibTest extends Middle {"))
+    (root / "src/test/java/org/ex/Middle.java").write_text(
+        "package org.ex;\n\nabstract class Middle extends BaseTest {\n    void inherited(int n) {\n    }\n}\n")
+    _ingest(graph, root)
+    assert test_impact.ingest_coverage(graph, JAVA_IDS).unresolved == []
+    marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
+    assert marked == [["BaseTest"]]
+
+
+def test_round7_lifecycle_new_class_with_helper_and_dependent_initializers(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, user, model = ("src/main/java/org/ex/K3.java", "src/main/java/org/ex/U3.java",
+                         "src/main/java/org/ex/M3.java")
+    (root / conf).write_text("package org.ex;\n\npublic class K3 {\n    static final int BASE = 4 / 2;\n"
+                             "    static final int DEFAULT = 1;\n}\n")
+    (root / user).write_text("package org.ex;\n\npublic class U3 {\n    static final java.util.List<Integer> L = "
+                             "java.util.List.of(K3.BASE);\n\n    static int one() {\n        return 1;\n    }\n}\n")
+    (root / model).write_text("package org.ex;\n\npublic class M3 {\n    public int code = K3.DEFAULT;\n}\n")
+    _ingest(graph, root)
+    a, b = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {a: {user: {4, 7}}, b: {model: {4}}})
+    assert a in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests   # non-inert BASE, used by U3.L
+    assert b in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests   # DEFAULT -> instance field code
+    # a @BeforeEach added to an existing test class runs before each of its tests
+    tests = root / "src/test/java/org/ex/LibTest.java"
+    old = str(tmp_path / "old")
+    import shutil
+    shutil.copytree(root, old)
+    text = tests.read_text()
+    at = text.index("{", text.index("class LibTest")) + 1
+    tests.write_text(text[:at] + "\n    @org.junit.jupiter.api.BeforeEach\n    void up() {\n    }\n" + text[at:])
+    _ingest(graph, root)
+    lo = text[:at].count("\n") + 2
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/LibTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
+    assert a in sel.tests
+    # a new class that extends a test base and defines a helper still runs what it inherits
+    extra = "src/test/java/org/ex/Extra2Test.java"
+    (root / extra).write_text("package org.ex;\n\nclass Extra2Test extends BaseTest {\n    void helper() {\n    }\n}\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {extra: [(1, 6)]}, str(root), old_root=old)
+    assert extra + "::Extra2Test::inherited" in sel.tests
+
+
+def test_an_added_line_with_context_and_no_source_keeps_the_hunk():
+    diff = ("diff --git a/A.java b/A.java\n--- a/A.java\n+++ b/A.java\n@@ -1,6 +1,7 @@\n"
+            " class A {\n     int a = 1;\n     int b = 2;\n+    int c = 3;\n     int d = 4;\n     int e = 5;\n }\n")
+    none = lambda _p: None  # noqa: E731
+    assert test_impact.code_changes(diff, none, none) == {"A.java": [(1, 7)]}
+
+
+def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    import shutil
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, JAVA_IDS)
+    old = str(tmp_path / "old")
+    shutil.copytree(root, old)
+    base = root / "src/test/java/org/ex/BaseTest.java"
+    text = base.read_text()
+    at = text.index("{", text.index("class BaseTest")) + 1
+    base.write_text(text[:at] + "\n    @org.junit.jupiter.api.BeforeEach\n    void up() {\n    }\n" + text[at:])
+    _ingest(graph, root)
+    lo = text[:at].count("\n") + 2
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
+    assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests

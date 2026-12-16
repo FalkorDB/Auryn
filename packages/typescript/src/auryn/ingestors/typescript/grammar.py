@@ -24,7 +24,7 @@ _TSX = Language(tst.language_tsx())
 
 # Suffixes that must go through the plain `typescript` grammar; all other owned suffixes use
 # `tsx`. Kept narrow so a new JSX-bearing suffix defaults to the safe (tsx) parser.
-_TS_ONLY_SUFFIXES = (".ts",)
+_TS_ONLY_SUFFIXES = (".ts", ".mts", ".cts")  # ESM/CommonJS TypeScript: no JSX either
 _JS_SUFFIXES = (".js", ".jsx", ".mjs", ".cjs")
 
 
@@ -49,4 +49,4 @@ def dialect_for(path: str) -> str:
 def is_declaration(path: str) -> bool:
     """True for a `.d.ts` type-declaration file: no runtime, but it declares the types/
     signatures other modules reference."""
-    return path.replace("\\", "/").lower().endswith(".d.ts")
+    return path.replace("\\", "/").lower().endswith((".d.ts", ".d.mts", ".d.cts"))

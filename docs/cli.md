@@ -12,7 +12,7 @@ The commands fall into seven groups:
 | **Hooks** | `hooks list`, `hooks new`, `hooks enable`, `hooks disable` |
 | **Keep fresh** | `sync`, `watch` |
 | **Manage what's ingested** | `list`, `forget`, `stats` |
-| **Use the graph** | `mcp`, `view`, `embed`, `impact`, `coverage`, `tests-for` |
+| **Use the graph** | `mcp`, `view`, `embed`, `embedder set`, `embedder show`, `embedder reset`, `impact`, `coverage`, `tests-for` |
 | **Agent hooks** | `hook session-start`, `hook pre-tool-use` |
 
 **Shared FalkorDB connection options** (on the connecting commands): `--host`, `--port`,
@@ -252,7 +252,7 @@ before.
 - `graph info NAME [--json]` — its commit, where it was copied from and at which commit, its expiry.
 
 ### `stats`
-How an agent is using the code graph: MCP tool-call counts by operation, error rate, and result
+How an agent is using the codegraph: MCP tool-call counts by operation, error rate, and result
 sizes — visibility into how well the graph is being used. Reads the local usage log only.
 - `--since 30m|24h|7d|<ISO>`, `--graph <name>`, `--by tool|op|session|graph`, `--json`.
 
@@ -278,11 +278,48 @@ Build vector + full-text indexes for a graph's callables/types/files — what po
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`). Semantic search is local-only: Auryn disables the telemetry that
+(opt-out; `AURYN_AUTO_INSTALL=0`). Without `--model` it uses `AURYN_EMBED_MODEL`, then the
+embedding API from `auryn embedder set`, then the built-in model. It refuses to add vectors to a
+graph that another model embedded (each graph records its model); `--reembed` rebuilds it with the
+new one. A graph embedded before graphs recorded their model is checked by its vector size only, so
+after switching between two local models of the same size (`AURYN_EMBED_MODEL`) run `--reembed`
+yourself: the size can't tell which model made its vectors. With the built-in model, semantic search is local-only: Auryn disables the telemetry that
 onnxruntime and the Hugging Face hub ship on by default — it sets `ORT_DISABLE_TELEMETRY=1` and
 `HF_HUB_DISABLE_TELEMETRY=1` before the model loads and also calls onnxruntime's telemetry-disable
 API (the Windows TraceLogging path the env var doesn't cover), all automatically, no configuration
 needed. To re-enable, export `ORT_DISABLE_TELEMETRY=0` yourself.
+
+### `embedder set` / `embedder show` / `embedder reset`
+Use your own embedding API instead of the built-in local model. Any server that answers
+`POST <url>/embeddings` with `{"model", "input"}` fits: OpenAI, Ollama, vLLM, LM Studio, Hugging Face
+TEI, or a LiteLLM proxy in front of another provider.
+
+```bash
+auryn embedder set --url http://localhost:11434/v1 --model nomic-embed-text \
+  --query-prefix "search_query: " --document-prefix "search_document: "
+auryn embedder set --url https://api.openai.com/v1 --model text-embedding-3-small --api-key-env OPENAI_API_KEY
+```
+
+`set` makes one test call and saves nothing if it fails. It reads the vector size from that call
+and asks before code is sent off this machine (`--yes` skips the question; a `localhost` URL never
+asks). The setting goes in the `[embeddings]` section of `~/.auryn/config.toml`, read by every Auryn
+process: the CLI, the MCP server, the background embedder and the hooks. `--api-key-env` saves the
+*name* of the variable that holds the key, never the key; each of those processes needs the
+variable in its environment. Afterwards `set` lists graphs embedded with another model and offers
+to re-embed them (`--reembed` / `--no-reembed`). The URL, its path and `--document-prefix` are part
+of the model a graph records, so changing any of them counts as another model. `show` prints the
+current embedder; `reset` removes the API. `AURYN_EMBED_MODEL`, when set, takes precedence over the
+API in every process that sees it: `set` then saves the API but offers no re-embed, and `reset`
+switches to that local model, not the built-in one. Unset it in your Auryn processes to use the API.
+Auryn never follows a redirect from the API (it would carry the key); give the final URL. A query
+string in the URL (`?api-version=...`) is kept after `/embeddings`. `set` warns when a key would go
+to a non-local `http://` URL unencrypted, but still allows it for trusted internal networks.
+
+If the API fails at search time, a hybrid `search_code` returns keyword matches and says why; a
+semantic one returns nothing, with a hint to try `mode="lexical"`. A rejected key or a used-up
+quota makes the background embedder drop that graph's request (one log line) rather than retry;
+once the cause is fixed, run `auryn embed` (or re-ingest) to embed what was skipped. `auryn list`
+shows the model each graph was embedded with.
 
 ### `impact`
 "What will this change break?" — the blast radius of a diff. Diffs the working tree (or a git
@@ -317,7 +354,8 @@ Records which functions each test ran, from a per-test coverage run. The inputs:
 
 - `--manifest FILE`, any language: a JSON map `{test id: coverage file}` (or a list of files per
   test), one test's coverage per file, in a standard format: **LCOV** (coverage.py `coverage lcov`,
-  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, or a Go coverprofile.
+  `llvm-cov export -format=lcov`, c8/Istanbul, coverlet), **Cobertura XML**, **istanbul JSON**
+  (`coverage-final.json`), or a Go coverprofile.
   The format is read from each file's content, so formats can be mixed; relative file names are
   taken from the manifest's folder. Each file must hold one test's run: run each test alone (they run
   in parallel), or reset the counters between tests.
@@ -357,7 +395,26 @@ normally runs (its dependencies installed), on the commit the graph is at. Runne
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
 `go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
-alone and exported as LCOV; needs `rustup component add llvm-tools`). Tests run in parallel
+alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
+`package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
+binary in `node_modules/.bin`, so install the dependencies first). A Jest or Vitest test is a test
+**file**, by its repository-relative path: Jest runs the suite once and a reporter takes each file's
+coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/coverage-v8`). The
+file's Module node is the test, and the code a file runs as it loads (a module of constants) is
+covered through its own Module node: a change there selects the test files that loaded it. A
+changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
+`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
+engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
+test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
+Auryn's whose JUnit listener takes the coverage after every test, and a separate step maps it to
+source lines. A test is a method, `path::Class::method` (`path::Outer::Inner::method` for a
+`@Nested` class); a test an abstract base class defines runs, and is selected, under each subclass.
+A new test is found by its `@Test` (or `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`,
+`@TestTemplate`) annotation. JaCoCo and the agents' dependencies are downloaded once from Maven
+Central (checked by SHA-256) into `~/.auryn/cache/junit`; it needs a JDK (8 or newer, `JAVA_HOME` or
+on `PATH`). Java is what this has been run on; Kotlin and Groovy tests are recorded but not yet
+checked against their ingestors. Tests run in parallel
 (`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
@@ -371,7 +428,7 @@ coverage is worse than none.
 ```toml
 [[runner]]
 name = "flow"
-kind = "command"                         # or pytest | go | cargo (then `command` replaces the tool)
+kind = "command"                         # or pytest | go | cargo | jest | vitest | maven | gradle (then `command` replaces the tool)
 root = "tests/flow"
 list = "python -m RLTest --list"         # prints one test id per line
 run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)
@@ -386,7 +443,7 @@ function, changed and new tests, the tests known to run the nearest callers of a
 no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
 folder of a changed config/data file (every test for one at the top of the repository), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
-its package for a changed Go build directive (`//go:build`, `// +build`); docs (`*.md`, `*.rst`,
+its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
@@ -403,7 +460,7 @@ changes only, as a pull request shows them.
 
 `--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
 that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
-`cargo test -- --list 2>&1`, or one test id per line for any other runner (`--test-list-format`;
+`cargo test -- --list 2>&1`, `jest --listTests`, or one test id per line for any other runner (`--test-list-format`;
 `auto` reads it from the content). With it, a function is a test because the runner lists it, not
 because of its name: a new test is selected under every id the runner gives it (each subclass that
 inherits a test method), a test-named helper is ordinary code, and a listed test with no function in

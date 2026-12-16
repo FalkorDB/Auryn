@@ -25,7 +25,7 @@ Go resolution specifics:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from auryn.core import http_seam
@@ -402,19 +402,19 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
 
     resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
                          func_by_name, method_by_name, qualifier_to_ip)
-    # An id several files define (`init`, two `func main` in one dir, build-tagged twins) merges all definers'
-    # CALLS onto one edge, and a line means nothing without its file: such edges carry no call-site lines.
-    id_counts: dict[str, int] = defaultdict(int)
+    # An id several files define merges the definers' CALLS onto one edge, and a line means nothing
+    # without its file. Repeated declarations in a single file (valid for init) can keep their lines.
+    funcs_by_id: dict[str, list[_Func]] = defaultdict(list)
     for f in funcs:
-        id_counts[f.func_id] += 1
-    if seed is not None:  # the non-emit definers, which are not in `funcs`
-        for entries in seed.func_by_name.values():
-            for fid, _ in entries:
-                id_counts[fid] += 1
-        for entries in seed.method_by_name.values():
-            for _, mid in entries:
-                id_counts[mid] += 1
-    resolver.conflated = frozenset(i for i, n in id_counts.items() if n > 1)
+        funcs_by_id[f.func_id].append(f)
+    conflated = {
+        fid for fid, group in funcs_by_id.items()
+        if len(group) > 1 and any(f.file_id != group[0].file_id for f in group)
+    }
+    if seed is not None:  # the seed contains only definers from non-emit files
+        conflated.update(fid for entries in seed.func_by_name.values() for fid, _ in entries if fid in funcs_by_id)
+        conflated.update(mid for entries in seed.method_by_name.values() for _, mid in entries if mid in funcs_by_id)
+    resolver.conflated = frozenset(conflated)
     _apply_route_prefixes(funcs, resolver)  # ADR 0006: reconstruct each route's full (sub)router prefix
     for t in types:
         if t.raw is None:
@@ -423,9 +423,12 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         yield from _emit_field_depends(t, resolver)
     for f in funcs:
         yield from _emit_func_depends(f, resolver)
-        for it in _emit_calls(f, resolver):  # extern placeholder nodes also dedup by id
-            if _once(it):
-                yield it
+        group = funcs_by_id[f.func_id]
+        if f.func_id in resolver.conflated or f is group[0]:
+            others = () if f.func_id in resolver.conflated else group[1:]
+            for it in _emit_calls(f, resolver, others):  # extern placeholder nodes also dedup by id
+                if _once(it):
+                    yield it
         for it in _emit_routes(f, resolver):  # ADR 0006: route-keyed APIEndpoint nodes dedup by id
             if _once(it):
                 yield it
@@ -761,11 +764,14 @@ def _resolve_handler(route, f: _Func, member_types: dict, r: _Resolver):
 _MAX_CALL_LINES = 20
 
 
-def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
-    """One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
-    sorted, capped) -- the call-site evidence ask/locate/get_context cite (#950)."""
+def _emit_calls(f: _Func, r: _Resolver, others: Iterable[_Func] = ()) -> Iterator[GraphNode | GraphEdge]:
+    """One CALLS edge per (caller, target) for these same-file definitions, with sorted, capped lines."""
     edge_lines: dict[str, set[int]] = {}
-    items = list(_emit_call_items(f, r, edge_lines))  # materialized: the lines land before any edge is consumed
+    emitted: set[str] = set()
+    http_emitted: set[str] = set()
+    items = list(_emit_call_items(f, r, edge_lines, emitted, http_emitted))
+    for other in others:
+        items.extend(_emit_call_items(other, r, edge_lines, emitted, http_emitted))
     conflated = f.func_id in r.conflated
     for it in items:
         if isinstance(it, GraphEdge) and it.rel_type == "CALLS":
@@ -775,10 +781,9 @@ def _emit_calls(f: _Func, r: _Resolver) -> Iterator[GraphNode | GraphEdge]:
     yield from items
 
 
-def _emit_call_items(f: _Func, r: _Resolver, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
+def _emit_call_items(f: _Func, r: _Resolver, edge_lines: dict[str, set[int]],
+                     emitted: set[str], http_emitted: set[str]) -> Iterator[GraphNode | GraphEdge]:
     member_types = _member_types(f)
-    emitted: set[str] = set()
-    http_emitted: set[str] = set()
     for call in f.raw.calls:
         if call.http_url:  # ADR 0006 client side: route-keyed placeholder + CALLS_API
             route = http_seam.normalize_route(call.http_url)
