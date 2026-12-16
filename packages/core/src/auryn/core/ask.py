@@ -1952,8 +1952,9 @@ def _named_calls(graph, ids: list[str], groups: list[list[str]], skip: set[str])
 
 
 def _no_symbol_answer(graph, q: str, cands: list[str], budget: int | None) -> str:
-    """No candidate resolved: the functions whose code mentions the question's words, else the names
-    that contain its longest words, else a note (which `ask` replaces with its text search, if any)."""
+    """No candidate resolved: the functions whose code mentions the question's words, else `_no_symbol`'s
+    answer (the names that contain its longest words, or a note). `ask` puts its text search, when it
+    has one, in place of `_no_symbol`'s answer."""
     return where_answer(graph, q, budget) or _no_symbol(graph, q, cands, budget)
 
 
