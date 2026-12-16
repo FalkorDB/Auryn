@@ -38,3 +38,18 @@ def test_a_member_counts_only_after_an_access_operator(graph):
 def test_a_function_still_gets_callers(graph):
     _graph(graph)
     assert "used in" not in ask_mod.ask(graph, "who calls scan")
+
+
+def test_a_doc_heading_keeps_its_own_answer(graph):
+    # a docs-layer heading is no code: the code that holds its words is no use of it
+    graph.query(
+        """
+        CREATE (:Entity:Section {id: 'doc://r/README.md#settings', name: 'Settings', qualified_name: 'README.md#settings',
+                                 path: 'README.md', line_start: 3, doc: 'How settings are read.'}),
+               (:Entity:Function {id: 'php://r/func.load()', name: 'load', file_path: 'src/load.php', line_start: 1,
+                                  source: 'function load() {\\n  return new Settings();\\n}'})
+        """
+    )
+    answer = ask_mod.ask(graph, "Settings")
+    assert "used in" not in answer, answer
+    assert answer == ask_mod.answer(graph, ask_mod.route(graph, "Settings"), None)

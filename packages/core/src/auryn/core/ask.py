@@ -702,6 +702,7 @@ def _near_name(graph, c: str) -> str | None:
     if len(last) >= 5:
         rows = graph.ro_query(
             "MATCH (n:Entity) WHERE n.name STARTS WITH $c AND size(n.name) > size($c) AND NOT n:Parameter "
+            "AND NOT n:Section AND NOT n:Document "  # a docs-layer heading or file names no code
             "RETURN n.name ORDER BY size(n.name) LIMIT 1", {"c": last}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
         if rows:
             return str(rows[0][0])
@@ -1159,7 +1160,8 @@ def _qualifier(sym: cx.Hit) -> str | None:
 def _uses(graph, sym: cx.Hit):
     """The code that names `sym`, as (uses, scan capped, qualifier, home folder, name, how), where uses =
     [(is_test, unsure, id, label, path, start, lines)] sorted: non-test first, sure first. None when
-    the name is too short or names a container."""
+    the name is too short or names a container or a docs-layer node (a heading's words in code are no
+    use of it)."""
     name = re.split(r"[\\.:]", str(sym.props.get("name") or ""))[-1].lstrip("$")
     if len(name) < 2:
         return None
@@ -1167,7 +1169,7 @@ def _uses(graph, sym: cx.Hit):
         pat = re.compile(r"(?:::|->|\?\.|\.)\s*\$?" + re.escape(name) + r"(?!\w)")
     else:
         pat = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?!\w)")
-    if sym.label in _NO_USES_LABELS:
+    if sym.label in _NO_USES_LABELS or sym.label in _DOC_LABELS:
         return None
     # The defining file: the node's own file_path, else the File that DEFINES it or its owner (PHP
     # methods carry no file_path), so the answer has a path and test code can be told apart.

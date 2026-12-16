@@ -128,3 +128,13 @@ def test_a_missing_name_does_not_hide_one_that_exists(graph):
     assert ask_mod._better_named(graph, q, (util, "Util"), None) is None
     only_missing = ask_mod._better_named(graph, "where is the Util flag fallbackMode read", (util, "Util"), None)
     assert only_missing.startswith("no symbol is named fallbackMode; it is in the code of 1"), only_missing
+
+
+def test_a_doc_heading_is_no_nearest_name(graph):
+    # a docs-layer heading can start with a code name ("parseConfigFile options"); it names no code
+    graph.query(
+        "CREATE (:Entity:Section {id: 'doc://r/README.md#opts', name: 'parseConfigFile options', "
+        "qualified_name: 'README.md#opts', path: 'README.md', line_start: 1})"
+    )
+    answer = ask_mod.ask(graph, "who calls parseConfigFile")
+    assert "nearest name" not in answer, answer
