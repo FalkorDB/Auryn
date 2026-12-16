@@ -95,3 +95,17 @@ def test_a_list_in_parentheses_is_subjects_not_a_place():
     q = "how are hosts filtered (makeAddrs, Announce, NoAnnounce)"
     assert not ask_mod._cued("Announce", q)
     assert ask_mod._cued("fileutils", "who calls f (oslo.utils fileutils)")
+
+
+def test_a_hierarchy_question_with_an_ambiguous_type_keeps_the_candidate_list(graph):
+    # the type-hierarchy route reads the type; when it names several, the question gets their list
+    graph.query(
+        """
+        CREATE (:Entity:Class {id: 'python://app/a.Transport', name: 'Transport', qualified_name: 'a.Transport',
+                               file_path: 'a.py', line_start: 1}),
+               (:Entity:Class {id: 'python://app/b.Transport', name: 'Transport', qualified_name: 'b.Transport',
+                               file_path: 'b.py', line_start: 1})
+        """
+    )
+    answer = ask_mod.ask(graph, "which classes inherit from Transport")
+    assert answer.startswith("'Transport' matches 2 symbols; call again"), answer

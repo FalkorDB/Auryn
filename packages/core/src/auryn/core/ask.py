@@ -711,6 +711,8 @@ def _near_name(graph, c: str) -> str | None:
 def _graph_answer(graph, q: str, budget: int | None, missing: list[str]) -> str:
     """The graph's answer to `q`. `missing`: the code names of `q` with no symbol and no near name."""
     plan = route(graph, q)
+    if plan.kind == "ambiguous" and plan.tie is None:  # a type-hierarchy question's type: its candidate list
+        return answer(graph, plan, budget)
     # A where/how question that names no symbol the graph has (only words, or code names it lacks):
     # the code that mentions its words.
     if plan.kind in _ONE_SYMBOL_KINDS and _WHERE.search(plan.query.lower()) and not [
