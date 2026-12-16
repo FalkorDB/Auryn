@@ -630,13 +630,37 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         text = where_answer(graph, plan.query, budget)
         if text:
             return text
-    return answer(graph, plan, budget)
+    text = answer(graph, plan, budget)
+    if plan.kind in _SYMBOL_KINDS:
+        skipped = _skipped(graph, plan.query, plan.named)
+        if skipped:
+            text += (f"\nnote: this answer is about {plan.named} only. Ask about each of these in its own call "
+                     f"(several calls can run at the same time): {', '.join(skipped)}")
+    return text
 
 
 # The plan kinds read from one name of the question (not a route, a path or a type hierarchy): a
 # where/how question that names no code gets the code that mentions its words instead.
 _ONE_SYMBOL_KINDS = frozenset({"none", "ambiguous", "endpoints", "trace", "callees", "callers", "impact",
                                "neighbourhood"})
+# ... and of those, the ones that answer about one symbol
+_SYMBOL_KINDS = _ONE_SYMBOL_KINDS - {"none", "ambiguous"}
+
+
+def _skipped(graph, q: str, named: str) -> list[str]:
+    """The other code names of the question that are in the graph: one answer covers one symbol, so
+    a question naming several (`A and where B is called; C`) says which ones it left out."""
+    out = []
+    for c in _named(q):
+        if c == named or c in named.split(".") or named in c.split("."):
+            continue
+        try:
+            hit, amb = cx.resolve(graph, c, prefer_callable=True)
+        except cx.SymbolNotFound:
+            continue
+        if hit is not None or amb:
+            out.append(c)
+    return out
 
 
 # -- answers ------------------------------------------------------------------------------------
