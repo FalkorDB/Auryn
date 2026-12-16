@@ -161,3 +161,25 @@ def test_the_text_search_skips_hidden_files_and_links(tmp_path):
     (proj / "notes.txt").symlink_to(tmp_path / "outside.txt")
     hits, whole = text_search.search(proj, ["api_token_key"], time.monotonic() + 5)
     assert whole and [h[0] for h in hits] == ["app.py"], hits
+
+
+def test_a_scan_that_fails_leaves_the_plain_answer(graph, monkeypatch):
+    # the uses scan reads every function's code: when it fails (a timeout on a huge graph), the
+    # question still gets its plain answer, not an error
+    graph.query(
+        """
+        CREATE (f:Entity:Function {id: 'python://app/lib.load', name: 'load', qualified_name: 'lib.load',
+                                   file_path: 'lib.py', line_start: 1, source: 'def load():\\n    pass'}),
+               (g:Entity:Function {id: 'python://app/lib.main', name: 'main', qualified_name: 'lib.main',
+                                   file_path: 'lib.py', line_start: 5, source: 'def main():\\n    load()'})
+        CREATE (g)-[:CALLS {resolution: 'resolved', lines: [6]}]->(f)
+        """
+    )
+
+    def timed_out(*_args, **_kwargs):
+        raise RuntimeError("Query timed out")
+
+    monkeypatch.setattr(ask_mod, "_uses", timed_out)
+    answer = ask_mod.ask(graph, "who calls load")
+    assert answer.startswith("callers of lib.load"), answer
+    assert answer == ask_mod.answer(graph, ask_mod.route(graph, "who calls load"), None)

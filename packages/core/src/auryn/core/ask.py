@@ -649,9 +649,15 @@ def ask(graph, query: str, budget: int | None = None) -> str:
     found_text = text_search.block(graph, terms) if terms else None
     if found_text:
         budget = max((budget or cx.DEFAULT_BUDGET) - len(found_text) // cx.CHARS_PER_TOKEN, cx.MIN_BUDGET)
-    text = _graph_answer(graph, q, budget, missing)
+    try:
+        text = _graph_answer(graph, q, budget, missing)
+    except Exception:  # a code scan that fails (a timeout on a huge graph): the plain answer stands
+        text = answer(graph, route(graph, q), budget)
     if not found_text and missing and "no symbol is named" not in text:
-        found_text = _mentions_answer(graph, missing, budget)  # no project folder here: the graph's code
+        try:  # no project folder here: the graph's code
+            found_text = _mentions_answer(graph, missing, budget)
+        except Exception:  # a timeout on a huge graph
+            found_text = None
     head = "".join(f"no symbol is named {a}; the nearest name in the graph is {b}:\n" for a, b in swaps)
     if text.startswith(_NOTHING) and found_text:
         return head + found_text
