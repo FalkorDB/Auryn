@@ -1,8 +1,9 @@
 # CI benchmark gate
 
 Every PR is measured against its base commit, on the same runner image and the same pinned corpus. The
-`bench` check fails if a **work count** got more than **10%** worse. It runs in parallel with the test
-suite and takes about two minutes.
+`bench` check fails if a **work count** got more than **10%** worse, if test-impact analysis **runs or
+selects more tests**, or if it **leaves out a test a change broke**. It runs in parallel with the test
+suite.
 
 ## What's measured
 
@@ -15,6 +16,9 @@ suite and takes about two minutes.
 | Embeddings | Embed the graph (documents, batching, vector writes, the vector and full-text indexes) with a stand-in model (below) |
 | Agent queries | ~30 MCP tool calls (`locate`, lexical, semantic and hybrid `search_code`, `ask`, `related`, `path_between`, `get_entities`) through the real MCP server |
 | Hook startup | One `auryn hook pre-tool-use` process: what an agent pays on every tool call |
+| TIA: ingest at a commit | `auryn ingest repo --ref` of two test-impact projects: toolz (pytest) and gorilla/mux (Go) |
+| TIA: coverage collect | `auryn coverage collect`: each project's whole suite once, every test's coverage apart |
+| TIA: tests-for per change | Per scenario (below): `auryn graph copy`, `auryn ingest repo --ref` the change, `auryn tests-for --json`, `auryn graph delete` -- the action's pull-request job |
 
 | Metric | How | Gated |
 |---|---|---|
@@ -23,7 +27,24 @@ suite and takes about two minutes.
 | DB read / write queries, items written | Counted at the graph client, including queries the server rejects (an index create answered "already exists" is still a round trip) | yes |
 | Answer size | Bytes of MCP tool output, what an agent's context pays | yes |
 | Python peak memory | tracemalloc | yes |
+| Test-runner CPU instructions | cachegrind, summed over the Python processes `coverage collect` starts (pytest with coverage, Auryn's plugins, the coverage reader): the coverage run's own cost | yes |
+| Tests run | Tests pytest ran during `coverage collect` (a suite run twice shows here) | yes, **any** growth |
+| Tests selected | Summed over the scenarios | yes, **any** growth |
+| Failing tests not selected | Per scenario, the tests that fail at its commit (the suite run there, outside the measured window) that `tests-for` didn't select | **must be 0**, always |
 | Wall time | Shown and charted, **never gated**: it varies more than 10% between identical runs on shared runners | no |
+
+## Test-impact scenarios
+
+`corpus.py` `TIA_SCENARIOS` lists the changes `tia_select` asks about, one commit each on top of the
+project's corpus commit: injected bugs that break known tests (in a function, in a helper another
+module uses, a narrowed `except`, an inverted flag) and harmless edits (a comment, a new function
+nothing calls). The bugs check safety: every test that fails must be selected. The harmless edits
+check cost: their selections should stay small, and any growth fails like a slowdown. The job
+summary shows each scenario's selection, base and PR side by side.
+
+The projects' tests run with the measured install's own `python` (its pytest and coverage.py), and
+Go's with the workflow's pinned Go. The commands run in-process, against a second embedded FalkorDB
+reached over a loopback port with `--host/--port`, as the action reaches a remote graph.
 
 ## Stand-ins for what isn't Auryn's code
 
@@ -45,7 +66,8 @@ alone would take minutes under valgrind.
 
 ## Why it doesn't flake
 
-- **Only counts are gated, never time.** Instruction counts repeat to about 0.1% (worst stage 0.3%)
+- **Only counts are gated, never time.** Coverage collection's time is gated through the
+  instructions of the test-runner processes it starts, and the number of tests it runs. Instruction counts repeat to about 0.1% (worst stage 0.3%)
   with a fixed hash seed and no parse pool. The database counts and answer sizes repeat exactly.
 - **Each metric has a noise floor**, an absolute change it must also exceed (`compare.py` `METRICS`),
   so 3 → 4 queries (+33%) isn't a failure.
@@ -57,7 +79,9 @@ alone would take minutes under valgrind.
 
 ## When it fails
 
-The job summary lists what moved. If the regression is an intended trade-off, add the
+The job summary lists what moved. A failing test not selected can't be accepted by the label below:
+it's a correctness bug in test selection, not a trade-off. Fix it, or, if the scenario itself is
+wrong, fix `TIA_SCENARIOS` in a PR of its own. If the regression is an intended trade-off, add the
 **`perf-regression-accepted`** label: the check re-runs and passes, still showing the regressions.
 When the PR merges, its numbers become the new baseline.
 
@@ -100,6 +124,9 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
 - **Add a stage:** add it to `harness.STAGES`, `run.STAGES` and `run._LONGEST_FIRST` (the
   cachegrind start order; a stage missing there raises), and give it a title in
   `compare.STAGE_TITLES`.
+- **Add a test-impact scenario:** add it to `corpus.TIA_SCENARIOS` (the corpus rebuilds; `old` must
+  occur exactly once). A new runner (Jest, Cargo, JUnit): add a project under `tia/` in `corpus.SPEC`,
+  scenarios for it, and anything its suite needs to the workflow.
 - **Change the corpus or the query list:** the PR gate is unaffected (it measures both sides on the
   PR's corpus and queries), but the history charts step, so do it in its own PR.
 - `tests/benchmarks_ci/` runs in the normal suite. It checks that the counts repeat and that an
@@ -111,6 +138,9 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
   counts, not by its CPU time.
 - The corpus is small, so it doesn't exercise scale. A quadratic slowdown that only appears on large
   repos can pass. Scaling checks (1× vs 2× corpus) are a possible next step.
+- Test-runner instructions cover Python processes only: Go's test binaries run but aren't counted
+  (their tests-run count isn't either). The other runners (Jest, Vitest, Cargo, JUnit) aren't in the
+  TIA stages yet.
 - Not measured: the viewer; embedding-model inference and Python's deep pass (jedi), for the reasons
   under "Stand-ins" above; and the C#, Java and C++ deep passes, which build the project (Roslyn needs the .NET SDK; Java and
   C++ run the project's own build, opt-in in Auryn too) -- not something to execute on every PR.

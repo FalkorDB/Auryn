@@ -9,8 +9,15 @@ queries is +33% and meaningless). Exit code 1 on any regression unless `--accept
 `perf-regression-accepted` label), in which case regressions are reported but pass.
 
 Only work counts are gated -- instructions, database records/queries/writes, answer bytes, Python
-peak memory. Wall-clock time is shown for context and recorded in the history, never gated: on a
-shared CI runner it varies far more than 10% between identical runs.
+peak memory, and for test-impact analysis the tests run and selected. Wall-clock time is shown for
+context and recorded in the history, never gated: on a shared CI runner it varies far more than 10%
+between identical runs.
+
+Some counts are exact and cost on their own, so their threshold is zero: one more test selected or
+run is a regression. And one is an INVARIANT, not a comparison: a test that fails at a scenario's
+commit but wasn't selected (`tests_missed`) fails the check whatever the base did, and the
+`perf-regression-accepted` label doesn't accept it -- a missed test is a correctness bug, not a
+trade-off.
 """
 
 from __future__ import annotations
@@ -30,6 +37,8 @@ class Metric:
     unit: str
     floor: float          # absolute change below which a difference is noise
     gated: bool = True
+    threshold: float = THRESHOLD  # relative change beyond which it regresses
+    invariant: bool = False       # must be 0 on the PR, whatever the base
 
 
 METRICS: dict[str, Metric] = {
@@ -40,11 +49,17 @@ METRICS: dict[str, Metric] = {
     "db_write_items": Metric("DB items written", "items", 500),
     "answer_bytes": Metric("Answer size", "bytes", 1_000),
     "py_peak_bytes": Metric("Python peak memory", "bytes", 1_048_576),  # repeats to ~0.1 MB
+    "runner_instructions": Metric("Test-runner CPU instructions", "instr", 20_000_000),
+    "test_runs": Metric("Tests run", "tests", 0, threshold=0.0),
+    "tests_selected": Metric("Tests selected", "tests", 0, threshold=0.0),
+    "tests_missed": Metric("Failing tests not selected", "tests", 0, invariant=True),
     "wall_s": Metric("Wall time (not gated)", "s", 0, gated=False),
 }
 STAGE_TITLES = {
     "ingest_cold": "Cold ingest", "resync_noop": "No-op resync", "resync_edit": "One-commit resync",
     "deep": "Deep pass (SCIP)", "embed": "Embeddings", "queries": "Agent queries (MCP)", "startup": "Hook startup",
+    "tia_ingest": "TIA: ingest at a commit", "tia_collect": "TIA: coverage collect",
+    "tia_select": "TIA: tests-for per change",
 }
 
 
@@ -54,7 +69,7 @@ class Row:
     metric: str
     base: float | None
     head: float | None
-    status: str  # "regression" | "missing" | "improvement" | "ok" | "new" | "info"
+    status: str  # "broken" | "regression" | "missing" | "improvement" | "ok" | "new" | "info"
 
     @property
     def change(self) -> float | None:
@@ -75,6 +90,12 @@ def compare(base: dict | None, head: dict) -> list[Row]:
         for name, spec in METRICS.items():
             value = metrics.get(name)
             b = base_stages.get(stage, {}).get(name)
+            if spec.invariant:
+                if isinstance(value, (int, float)):
+                    rows.append(Row(stage, name, b, value, "broken" if value > 0 else "ok"))
+                elif isinstance(b, (int, float)):
+                    rows.append(Row(stage, name, b, None, "missing"))
+                continue
             if not isinstance(value, (int, float)):
                 # Measured on the base but not on the PR: a measurement broke (or a metric was
                 # renamed). Failing is the only safe reading -- skipping it would drop the gate.
@@ -86,8 +107,8 @@ def compare(base: dict | None, head: dict) -> list[Row]:
                 continue
             delta = value - b
             # Relative to the base, or -- from a base of zero -- any growth past the noise floor.
-            worse = delta > spec.floor and (b == 0 or delta / b > THRESHOLD)
-            better = -delta > spec.floor and b > 0 and -delta / b > THRESHOLD
+            worse = delta > spec.floor and (b == 0 or delta / b > spec.threshold)
+            better = -delta > spec.floor and b > 0 and -delta / b > spec.threshold
             if not spec.gated:
                 status = "info"
             elif worse:
@@ -120,18 +141,41 @@ def _fmt(value: float | None, unit: str) -> str:
     return f"{value:,.0f}"
 
 
-FAILING = ("regression", "missing")
-_ICON = {"regression": "🔴 regression", "missing": "🔴 not measured", "improvement": "🟢 improvement", "new": "new", "ok": "", "info": ""}
+FAILING = ("regression", "missing", "broken")
+_ICON = {"broken": "🔴 must be 0", "regression": "🔴 regression", "missing": "🔴 not measured", "improvement": "🟢 improvement", "new": "new", "ok": "", "info": ""}
 
 
-def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str], head_env: dict) -> str:
+def _scenarios(base: dict, head: dict) -> list[str]:
+    """Test-impact: per scenario, the tests selected (base -> PR), and any failing test left out."""
+    if not head:
+        return []
+    out = ["", "<details" + (" open" if any(h.get("missed") for h in head.values()) or any(
+        base.get(n, {}).get("selected") != h.get("selected") for n, h in head.items() if n in base) else "")
+           + "><summary>Test-impact scenarios</summary>", "",
+           "| Change | Tests failing | Selected (base) | Selected (PR) | Failing, not selected |", "|---|---:|---:|---:|---|"]
+    for name, h in sorted(head.items()):
+        b = base.get(name, {}).get("selected")
+        lost = h.get("missed") or []
+        out.append(f"| `{name}` | {h.get('failing', '—')} | {'—' if b is None else b} | {h['selected']}"
+                   f"{' (all)' if h.get('run_all') else ''} | {', '.join(f'`{t}`' for t in lost[:5]) or ''} |")
+    return out + ["", "</details>"]
+
+
+def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str], head_env: dict,
+           base_scenarios: dict | None = None, head_scenarios: dict | None = None) -> str:
     regressions = [r for r in rows if r.status in FAILING]
-    if not base_ok:
+    broken = [r for r in rows if r.status == "broken"]
+    if broken:
+        missed = int(sum(r.head or 0 for r in broken))
+        verdict = (f"🔴 **{missed} failing test(s) not selected.** A change broke tests that `tests-for` left out: "
+                   "a correctness bug, not a trade-off, so the `perf-regression-accepted` label doesn't accept it. "
+                   "See the scenarios below.")
+    elif not base_ok:
         verdict = "⚪ **No baseline** — the base commit couldn't be measured, so nothing is gated this run."
     elif regressions and accepted:
         verdict = f"🟡 **{len(regressions)} regression(s), accepted** via the `perf-regression-accepted` label."
     elif regressions:
-        verdict = (f"🔴 **{len(regressions)} regression(s) over {THRESHOLD:.0%}.** If this is an intended "
+        verdict = (f"🔴 **{len(regressions)} regression(s).** If this is an intended "
                    "trade-off, add the `perf-regression-accepted` label and re-run.")
     else:
         verdict = f"🟢 **No regression over {THRESHOLD:.0%}.**"
@@ -157,9 +201,11 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
         lines += table(notable)
     elif base_ok:
         lines += ["Every gated metric is within 1% of the base."]
+    lines += _scenarios(base_ok and base_scenarios or {}, head_scenarios or {})
     lines += ["", "<details><summary>All metrics</summary>", "", *table(rows), "", "</details>"]
     lines += ["", (f"Gate: a work count >{THRESHOLD:.0%} worse than the merge-base (and above its noise floor) "
-              "fails. Details: `benchmarks/ci/README.md`.")]
+              "fails; tests run or selected: any growth; a failing test not selected: always. "
+              "Details: `benchmarks/ci/README.md`.")]
     return "\n".join(lines) + "\n"
 
 
@@ -196,14 +242,17 @@ def main(argv: list[str] | None = None) -> int:
         for metrics in base.get("stages", {}).values():
             metrics.pop("instructions", None)
     rows = compare(base, head)
+    scen = lambda r: (r or {}).get("stages", {}).get("tia_select", {}).get("scenarios")  # noqa: E731
     text = render(rows, base_ok=base is not None, accepted=args.accept, changed=output_changed(base, head),
-                  head_env=head.get("env", {}))
+                  head_env=head.get("env", {}), base_scenarios=scen(base), head_scenarios=scen(head))
     print(text)
     if args.summary:
         args.summary.write_text(text)
     if args.history:
         args.history.write_text(json.dumps(history(head), indent=2))
-    failed = base is not None and not args.accept and any(r.status in FAILING for r in rows)
+    # A broken invariant fails even with no baseline, and the label doesn't accept it.
+    failed = any(r.status == "broken" for r in rows) or (
+        base is not None and not args.accept and any(r.status in FAILING for r in rows))
     return 1 if failed else 0
 
 

@@ -53,8 +53,21 @@ _MAIN = {
         f"def f{m}_{i}(x):\n    return f{m}_{i + 1}(x)\n\n\n" for i in range(20)) + f"def f{m}_20(x):\n    return x\n"
        for m in range(3)},
 }
+# A test-impact project (the tia_* stages): a module, its tests, and two changes -- a bug that breaks
+# two of the three tests, and a comment that should select nothing.
+_TIA_SCENARIOS = [
+    {"name": "bug-add", "project": "py", "edits": [["calc.py", "    return a + b\n", "    return a - b\n"]], "why": ""},
+    {"name": "comment", "project": "py", "edits": [["calc.py", "    return -x\n", "    # a comment\n    return -x\n"]],
+     "why": ""},
+]
 _CORPUS = {
     **{f"main/{rel}": text for rel, text in _MAIN.items()},
+    "tia/py/pytest.ini": "[pytest]\n",
+    "tia/py/calc.py": "def add(a, b):\n    return a + b\n\n\ndef double(x):\n    return add(x, x)\n\n\n"
+                      "def neg(x):\n    return -x\n",
+    "tia/py/test_calc.py": "from calc import add, double, neg\n\n\ndef test_add():\n    assert add(2, 3) == 5\n\n\n"
+                           "def test_double():\n    assert double(4) == 8\n\n\ndef test_neg():\n    assert neg(1) == -1\n",
+    "tia/scenarios.json": json.dumps(_TIA_SCENARIOS),
     "deep/go/go.mod": "module example.com/mux\n\ngo 1.20\n",
     "deep/go/mux.go": "package mux\n\nfunc Handler() int { return resolve() }\n\nfunc resolve() int { return 1 }\n",
 }
@@ -69,6 +82,18 @@ def related(graph, *a, **kw):
     return _real(graph, *a, **kw)
 gq.related = related
 """
+# Test-impact regressions: one more test selected for every change (over-selection), and a selection
+# that leaves everything out (missed tests).
+_OVERSELECT = """
+from auryn.core import test_impact as ti
+_real = ti.select_tests
+def select_tests(*a, **kw):
+    sel = _real(*a, **kw)
+    sel.tests.setdefault("test_calc.py::test_neg", ["injected"])
+    return sel
+ti.select_tests = select_tests
+"""
+_MISS = _OVERSELECT.replace('sel.tests.setdefault("test_calc.py::test_neg", ["injected"])', "sel.tests.clear()")
 
 
 @pytest.fixture
@@ -84,7 +109,9 @@ def _run(corpus: Path, tmp_path: Path, name: str, prelude: str | None = None, mo
          **extra: str) -> dict:
     env = dict(os.environ, PYTHONHASHSEED="0", AURYN_PARSE_WORKERS="1", AURYN_AUTO_INSTALL="0",
                AURYN_EMBED="0", AURYN_HOME=str(tmp_path / f"home-{name}"), BENCH_WORKDIR=str(tmp_path / f"w-{name}"),
-               **extra)
+               PYTHONDONTWRITEBYTECODE="1", **extra)
+    # The tia stages run the project's tests with `python` from PATH (as run.py arranges): this one.
+    env["PATH"] = os.pathsep.join([str(Path(sys.executable).absolute().parent), env.get("PATH", "")])
     if prelude:
         (tmp_path / "prelude.py").write_text(prelude)
         env["BENCH_PRELUDE"] = str(tmp_path / "prelude.py")
@@ -99,18 +126,25 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
     first = _run(corpus, tmp_path, "a", BENCH_SNAPSHOTS=str(tmp_path / "snaps"))
     second = _run(corpus, tmp_path, "b")
     deterministic = ("db_read_queries", "db_read_records", "db_write_queries", "db_write_items",
-                     "answer_bytes", "graph_hash")
+                     "answer_bytes", "graph_hash", "test_runs", "tests_selected", "tests_missed")
     for stage, metrics in first["stages"].items():
         for name in deterministic:
             if name in metrics:
                 assert metrics[name] == second["stages"][stage][name], (stage, name)
     assert first["stages"]["ingest_cold"]["db_write_items"] > 0
     assert first["stages"]["queries"]["answer_bytes"] > 0
+    tia = first["stages"]
+    assert tia["tia_collect"]["test_runs"] == 3
+    assert tia["tia_select"]["scenarios"] == {
+        "bug-add": {"selected": 2, "run_all": False, "failing": 2, "missed": []},
+        "comment": {"selected": 0, "run_all": False, "failing": 0, "missed": []}}
+    assert tia["tia_select"]["tests_selected"] == 2 and tia["tia_select"]["tests_missed"] == 0
     assert not [r for r in compare.compare(first, second) if r.status == "regression"]
 
     # A stage restored from a snapshot into another directory (how run.py's cachegrind processes
     # start) reads and answers exactly what the stage did in place.
-    chain = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+    chain = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries",
+             "tia_ingest", "tia_collect", "tia_select")
     for previous, stage in itertools.pairwise(chain):
         if stage == "deep_prep":
             continue  # a setup step, not measured
@@ -124,6 +158,19 @@ def test_metrics_repeat_and_an_injected_regression_fails_the_gate(corpus, tmp_pa
     regressed = {(r.stage, r.metric) for r in compare.compare(first, slow) if r.status == "regression"}
     assert ("queries", "db_read_records") in regressed
     assert compare.output_changed(first, slow) == []  # same graph: a pure performance regression
+
+    # Test-impact: one more test selected is a regression; a failing test left out breaks the gate
+    # outright -- with no baseline, and with the acceptance label.
+    snap = str(tmp_path / "snaps" / "tia_collect")
+    over = _run(corpus, tmp_path, "over", prelude=_OVERSELECT, mode="native:tia_select", BENCH_RESTORE=snap)
+    rows = {(r.stage, r.metric): r.status for r in compare.compare(first, over)}
+    assert rows[("tia_select", "tests_selected")] == "regression"
+    assert rows[("tia_select", "tests_missed")] == "ok"
+    miss = _run(corpus, tmp_path, "miss", prelude=_MISS, mode="native:tia_select", BENCH_RESTORE=snap)
+    assert miss["stages"]["tia_select"]["scenarios"]["bug-add"]["missed"] == ["test_calc.py::test_add",
+                                                                             "test_calc.py::test_double"]
+    (tmp_path / "miss.json").write_text(json.dumps(miss))
+    assert compare.main(["--head", str(tmp_path / "miss.json"), "--accept"]) == 1
 
 
 def _result(**stages):
@@ -173,6 +220,23 @@ def test_growth_from_zero_renders_as_from_zero():
     rows = compare.compare(base, head)
     text = compare.render(rows, base_ok=True, accepted=False, changed=[], head_env={"instructions": True})
     assert "| from 0 |" in text and "🔴" in text
+
+
+def test_tests_run_and_selected_gate_on_any_growth_and_a_miss_is_never_accepted(tmp_path):
+    base = _result(tia_collect={"test_runs": 190}, tia_select={"tests_selected": 67, "tests_missed": 0})
+    head = _result(tia_collect={"test_runs": 191}, tia_select={"tests_selected": 66, "tests_missed": 0})
+    status = {r.metric: r.status for r in compare.compare(base, head)}
+    assert status == {"test_runs": "regression", "tests_selected": "improvement", "tests_missed": "ok"}
+    head["stages"]["tia_select"]["tests_missed"] = 1
+    (tmp_path / "b.json").write_text(json.dumps(base))
+    (tmp_path / "h.json").write_text(json.dumps(head))
+    args = ["--base", str(tmp_path / "b.json"), "--head", str(tmp_path / "h.json")]
+    assert compare.main([*args, "--accept"]) == 1
+    assert compare.main(["--head", str(tmp_path / "h.json")]) == 1  # no baseline: still fails
+    rows = compare.compare(base, head)
+    text = compare.render(rows, base_ok=True, accepted=True, changed=[], head_env={"instructions": True},
+                          head_scenarios={"bug": {"selected": 0, "failing": 1, "missed": ["t.py::test_x"]}})
+    assert "failing test(s) not selected" in text and "`t.py::test_x`" in text
 
 
 def test_a_missing_or_shallow_deep_project_fails_the_run(corpus, tmp_path):
