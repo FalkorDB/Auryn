@@ -1,6 +1,6 @@
-"""ask answers one symbol per call. A question that names several ("providing.Exchange NotifyNewBlocks and
-where Provide is called; NewPinnedProvider; mfs NewRoot") used to get an answer about the first name only,
-with no word about the rest; the answer now names the ones it left out, to ask about in their own calls."""
+"""A question that names several symbols ("providing.Exchange NotifyNewBlocks and where Provide is called;
+NewPinnedProvider; mfs NewRoot") gets an answer for each of them (up to three), in the question's order;
+past three, a note names the rest. It used to answer the first name only."""
 
 from __future__ import annotations
 
@@ -24,19 +24,28 @@ def _graph(graph) -> None:
     )
 
 
-def test_a_question_naming_several_symbols_says_which_it_left_out(graph):
+def test_a_question_naming_several_symbols_answers_each_of_them(graph):
     _graph(graph)
     answer = ask_mod.ask(graph, "providing.Exchange NotifyNewBlocks and where Provide is called; "
                                 "NewPinnedProvider; mfs NewRoot")
-    note = answer.splitlines()[-1]
-    # providing.Exchange is not a name the graph knows here, so the answer is about NotifyNewBlocks
-    assert note.startswith("note: this answer is about NotifyNewBlocks only."), answer
-    assert note.endswith(": Provide, NewRoot"), note  # in the question's order
-    assert "NewPinnedProvider" not in note  # not in the graph: nothing to ask about
+    # providing.Exchange is not a name the graph knows here, so the first answer is NotifyNewBlocks
+    first, provide, root = answer.index("NotifyNewBlocks"), answer.index("\n\ncallers of Provide"), answer.index("\n\ncallers of NewRoot")
+    assert first < provide < root, answer  # in the question's order
+    assert "L30  NotifyNewBlocks" in answer[provide:root]  # Provide's own block: its caller
+    assert "NewPinnedProvider" not in answer and "note:" not in answer  # not in the graph; nothing left over
 
 
-def test_a_question_about_one_symbol_has_no_note(graph):
+def test_past_three_symbols_a_note_names_the_rest(graph, monkeypatch):
     _graph(graph)
-    assert "note: this answer is about" not in ask_mod.ask(graph, "who calls Provide")
+    monkeypatch.setattr(ask_mod, "MORE_NAMES", 1)
+    answer = ask_mod.ask(graph, "NotifyNewBlocks, Provide and NewRoot")
+    assert "\n\nProvide" in answer and "\n\nNewRoot" not in answer
+    assert answer.splitlines()[-1].endswith("other calls (several can run at the same time): NewRoot"), answer
+
+
+def test_a_question_about_one_symbol_has_one_answer(graph):
+    _graph(graph)
+    assert "\n\n" not in ask_mod.ask(graph, "who calls Provide")
     # the owner and the member of one name are one symbol, not two
-    assert "note: this answer is about" not in ask_mod.ask(graph, "who calls Exchange.NotifyNewBlocks")
+    assert ask_mod.ask(graph, "who calls Exchange.NotifyNewBlocks").count("NotifyNewBlocks") >= 1
+    assert "\n\nNotifyNewBlocks" not in ask_mod.ask(graph, "who calls Exchange.NotifyNewBlocks")

@@ -443,6 +443,13 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
             return Plan("ambiguous", q, cands, text=ambiguous)
         return Plan("none", q, cands)
     sym, named = found[0]
+    return _symbol_plan(q, cands, sym, named)
+
+
+def _symbol_plan(q: str, cands: list[str], sym: cx.Hit, named: str) -> Plan:
+    """The plan for a question about one symbol, `sym`, which the question names as `named`: the
+    traversal the rest of its wording asks for."""
+    low = q.lower()
     at = low.find(named.lower())
     # Read the intent from the question minus the symbol, so `who calls route` isn't taken as an
     # endpoint question and `trace_request` isn't a trace.
@@ -630,12 +637,22 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         text = where_answer(graph, plan.query, budget)
         if text:
             return text
-    text = answer(graph, plan, budget)
-    if plan.kind in _SYMBOL_KINDS:
-        skipped = _skipped(graph, plan.query, plan.named)
-        if skipped:
-            text += (f"\nnote: this answer is about {plan.named} only. Ask about each of these in its own call "
-                     f"(several calls can run at the same time): {', '.join(skipped)}")
+    if plan.kind not in _SYMBOL_KINDS:
+        return answer(graph, plan, budget)
+    q, named = plan.query, plan.named
+    others = _other_names(graph, q, named, plan.sym)
+    shown, rest = others[:MORE_NAMES], others[MORE_NAMES:]
+    # A question naming several symbols gets each of them answered, in the order it names them, with
+    # an equal share of the budget: a note naming the others was seldom acted on, so an answer about
+    # the first name alone left the agent to grep for the rest.
+    each = (budget or cx.DEFAULT_BUDGET) // (1 + len(shown)) if shown else budget
+    text = answer(graph, plan, each)
+    for name, hit, amb in shown:
+        text += "\n\n" + (answer(graph, _symbol_plan(q, plan.cands, hit, name), each) if hit is not None else amb)
+    if rest:
+        text += (f"\nnote: this answer covers {', '.join([named] + [n for n, _, _ in shown])}; "
+                 f"ask about the rest in other calls (several can run at the same time): "
+                 f"{', '.join(n for n, _, _ in rest)}")
     return text
 
 
@@ -646,11 +663,17 @@ _ONE_SYMBOL_KINDS = frozenset({"none", "ambiguous", "endpoints", "trace", "calle
 # ... and of those, the ones that answer about one symbol
 _SYMBOL_KINDS = _ONE_SYMBOL_KINDS - {"none", "ambiguous"}
 
+# How many more symbols than the first one a question naming several gets answers for; past that, a note.
+MORE_NAMES = 2
 
-def _skipped(graph, q: str, named: str) -> list[str]:
-    """The other code names of the question that are in the graph: one answer covers one symbol, so
-    a question naming several (`A and where B is called; C`) says which ones it left out."""
-    out = []
+
+def _other_names(graph, q: str, named: str, sym: cx.Hit) -> list[tuple[str, cx.Hit | None, str | None]]:
+    """The other code names of the question that are in the graph, in question order, as (name, hit,
+    None) for one symbol or (name, None, candidate list) for an ambiguous name. Names of the answered
+    symbol (or a part of a dotted name) are left out, and so is a second name for a symbol already in
+    the list."""
+    out: list = []
+    seen = {sym.id}
     for c in _named(q):
         if c == named or c in named.split(".") or named in c.split("."):
             continue
@@ -658,8 +681,11 @@ def _skipped(graph, q: str, named: str) -> list[str]:
             hit, amb = cx.resolve(graph, c, prefer_callable=True)
         except cx.SymbolNotFound:
             continue
-        if hit is not None or amb:
-            out.append(c)
+        if hit is not None:
+            if hit.id in seen:
+                continue
+            seen.add(hit.id)
+        out.append((c, hit, amb))
     return out
 
 
