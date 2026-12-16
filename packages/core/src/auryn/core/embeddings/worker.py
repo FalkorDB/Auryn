@@ -366,12 +366,19 @@ def embed_graph(
         logger.debug("Embedded %d/%d", embedded, len(documents))
 
     # Compute-then-index: create the vector index after the vectors are written (first run) or
-    # confirm it exists (later runs -- create is a no-op). Only when something was written, so a
-    # no-op run doesn't touch the schema.
+    # confirm it exists (later runs -- create is a no-op). A run that wrote nothing leaves the schema
+    # alone -- unless the graph holds vectors but no vector index: a run stopped after its last
+    # batch landed but before this point (quickstart embeds on a thread that ends with the viewer).
+    # The next run then has nothing left to embed, so it builds the index over the stored vectors.
+    index_dim = embedder.dim if embedded else 0
+    if not embedded and writer.vector_index_dim() is None:
+        index_dim = writer.stored_vector_dim() or 0
+        if index_dim:
+            logger.info("Building the missing vector index over the %d-dimension vectors already stored", index_dim)
     index_ready = False
-    if embedded:
+    if index_dim:
         writer.create_vector_index(
-            writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, embedder.dim
+            writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, index_dim
         )
         # The lexical half of hybrid retrieval: a full-text index over name+doc on the same
         # shared label, so `search_code` can fuse keyword + semantic ranking (see embeddings/search).

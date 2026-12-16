@@ -301,10 +301,10 @@ def embed(
     # even with zero embeds -- the index is gone until a later run rebuilds it.
     if reembed and not stats.embedded:
         index = "reset -- dropped, and no nodes to rebuild it from"
+    elif stats.index_ready:  # also a zero-embed run that built a missing index over stored vectors
+        index = "ready"
     elif not stats.embedded:
         index = "unchanged"
-    elif stats.index_ready:
-        index = "ready"
     else:
         index = "not ready yet -- searches may return nothing until it is"
     click.echo(

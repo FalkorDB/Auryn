@@ -217,6 +217,40 @@ def test_embed_graph_is_idempotent(writer):
     assert stats2.scanned == 0 and stats2.embedded == 0
 
 
+def test_a_rerun_builds_the_missing_vector_index_over_stored_vectors(writer):
+    """A run stopped after its last batch landed but before the index was created (quickstart's
+    embed thread ends with the viewer) leaves vectors and no index. The next run has nothing to
+    embed, but must still build the index, or semantic search never works on that graph."""
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    assert writer.vector_index_dim() is None and writer.stored_vector_dim() == 3
+
+    stats = embed_graph(writer, emb)
+
+    assert stats.embedded == 0 and stats.index_ready
+    assert writer.vector_index_dim() == 3
+    assert writer.knn_search(emb.embed_query("connect"), 1)[0]["id"] == "f1"
+
+
+def test_a_noop_run_with_the_index_in_place_leaves_the_schema_alone(writer, monkeypatch):
+    _seed(writer)
+    emb = FakeEmbedder()
+    embed_graph(writer, emb)
+    created = []
+    monkeypatch.setattr(writer, "create_vector_index", lambda *a, **k: created.append(a))
+    stats = embed_graph(writer, emb)
+    assert stats.embedded == 0 and not stats.index_ready and created == []
+
+
+def test_a_run_on_a_graph_without_vectors_creates_no_index(writer):
+    emb = FakeEmbedder()
+    writer.query("CREATE (:Parameter {id:'p1', name:'x'})")
+    stats = embed_graph(writer, emb)
+    assert stats.embedded == 0 and not stats.index_ready and writer.vector_index_dim() is None
+
+
 def test_cleared_node_is_reembedded(writer):
     _seed(writer)
     emb = FakeEmbedder()
