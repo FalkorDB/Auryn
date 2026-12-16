@@ -39,7 +39,8 @@ import threading
 import time
 import tracemalloc
 
-STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries")
+STAGES = ("ingest_cold", "resync_noop", "resync_edit", "deep_prep", "deep", "embed", "queries",
+          "tia_ingest", "tia_collect", "tia_select")  # tia_*: test-impact analysis, see tia.py
 # Setup steps: run (and snapshotted) like a stage, but not measured or reported.
 UNMEASURED = ("deep_prep",)
 
@@ -292,6 +293,13 @@ def main() -> None:
             subprocess.run([*git, "init", "-q"], check=True)
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-qm", "corpus"], check=True, env=genv)
+    # The test-impact projects (tia.py): their own repos and graphs, set up with the corpus.
+    from tia import STAGES as TIA_STAGES
+    from tia import Tia
+
+    tia = Tia(work, pathlib.Path(corpus_src))
+    if tia.present and not restore:
+        tia.setup()
     # The deep stage's SCIP indexers are replayed from pinned indexes (scip_tool.py), overriding any
     # indexer a developer has configured -- except in scip_tool.py's record mode, which set its own.
     import scip_tool
@@ -320,6 +328,8 @@ def main() -> None:
             raise RuntimeError(f"ingest failed for {failed}")
 
     def run(stage: str):
+        if stage in TIA_STAGES:
+            return {"tia_ingest": tia.ingest, "tia_collect": tia.collect, "tia_select": tia.select}[stage]()
         if stage == "queries":
             return _queries(create_server, client, "bench", ids)
         if stage == "deep_prep":  # the deep project's fast pass, so `deep` measures only the deep pass
@@ -352,50 +362,85 @@ def main() -> None:
     results: dict[str, dict] = {}
     ids: list[str] = []
     to_run = [measured] if (measured and restore) else list(STAGES)
+    if not tia.present:  # a corpus without test-impact projects (an older one; a test's)
+        if os.environ.get("BENCH_REQUIRE_TIA"):  # run.py, on the PR's side: they must run
+            raise SystemExit(f"{corpus_src}: no test-impact projects (tia/): the TIA stages can't be skipped here")
+        to_run = [s for s in to_run if s not in TIA_STAGES]
+    # On the base side (run.py --tia-optional), a TIA stage that fails -- an older Auryn without some
+    # command the stages use -- drops the TIA stages from the baseline, not every other stage's: the
+    # rest is still compared. On the PR's side a failure fails the run, as for any stage.
+    tia_optional = bool(os.environ.get("BENCH_TIA_OPTIONAL"))
     for stage in to_run:
-        if stage == "resync_edit":
-            edit()
-        if stage == "queries":
-            ids = [r[0] for r in graph.ro_query(
-                "MATCH (n) WHERE n:Function OR n:Method RETURN n.id ORDER BY n.id").result_set]
-            ids = ids[::7] if len(ids) > 70 else ids  # an even sample on the real corpus; all of a tiny one
-        if meter:
-            meter.reset()
-            tracemalloc.start()
-        # The garbage collector fires on allocation counts, which drift with timing (how a socket read
-        # happens to chunk), and one extra full collection is ~4% of a stage. So: start each stage from
-        # a frozen heap with automatic collection off, and pay for the stage's garbage with ONE
-        # explicit collection at its end, inside the measured window.
-        gc.collect()
-        gc.freeze()
-        gc.disable()
-        started = time.perf_counter()
-        marks.start(stage)
-        answer = run(stage)
-        gc.collect()
-        marks.stop(stage)
-        gc.enable()
-        gc.unfreeze()
-        wall = time.perf_counter() - started
-        if meter:
-            _cur, peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
-            counts = meter.snapshot()  # raises on an unprofiled read, in a setup step too
-        if meter and stage not in UNMEASURED:
-            results[stage] = {**counts, "py_peak_bytes": peak, "wall_s": round(wall, 4)}
+        try:
+            if stage == "resync_edit":
+                edit()
             if stage == "queries":
-                results[stage]["answer_bytes"] = answer
-            if stage in ("ingest_cold", "resync_edit", "deep", "embed"):
-                origin = (work / ".origin").read_text()
-                results[stage]["graph_hash"] = _graph_hash(deep_graph if stage == "deep" else graph,
-                                                           tuple(dict.fromkeys((origin, str(work)))))
-        if snapshots:
-            client.connection.save()
-            shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")
-            home.mkdir(parents=True, exist_ok=True)  # Auryn creates it lazily; snapshot it either way
-            shutil.copytree(home, pathlib.Path(snapshots) / stage / "home")
-        if stage == measured:
-            break  # nothing after the measured stage matters to this process
+                ids = [r[0] for r in graph.ro_query(
+                    "MATCH (n) WHERE n:Function OR n:Method RETURN n.id ORDER BY n.id").result_set]
+                ids = ids[::7] if len(ids) > 70 else ids  # an even sample on the real corpus; all of a tiny one
+            # The TIA stages' database work goes through the CLI's own client, metered apart (tia.py).
+            if stage in TIA_STAGES and tia.client is None:
+                tia.start(_DbMeter if meter else None)  # before the window: starting a server is no stage's work
+            stage_meter = (tia.meter if stage in TIA_STAGES else meter) if meter else None
+            if stage_meter:
+                stage_meter.reset()
+                tracemalloc.start()
+            # The garbage collector fires on allocation counts, which drift with timing (how a socket read
+            # happens to chunk), and one extra full collection is ~4% of a stage. So: start each stage from
+            # a frozen heap with automatic collection off, and pay for the stage's garbage with ONE
+            # explicit collection at its end, inside the measured window.
+            gc.collect()
+            gc.freeze()
+            gc.disable()
+            started = time.perf_counter()
+            marks.start(stage)
+            answer = run(stage)
+            gc.collect()
+            marks.stop(stage)
+            gc.enable()
+            gc.unfreeze()
+            wall = time.perf_counter() - started
+            if stage_meter:
+                _cur, peak = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                counts = stage_meter.snapshot()  # raises on an unprofiled read, in a setup step too
+            if meter and stage not in UNMEASURED:
+                results[stage] = {**counts, "py_peak_bytes": peak, "wall_s": round(wall, 4)}
+                if stage == "queries":
+                    results[stage]["answer_bytes"] = answer
+                if stage == "tia_select":
+                    answer = tia.missed(answer)  # the suite at each scenario: after the window, not measured
+                if stage in TIA_STAGES:
+                    results[stage].update(answer)
+                    if stage != "tia_select":
+                        origin = (work / ".origin").read_text()
+                        results[stage]["graph_hash"] = "".join(
+                            _graph_hash(g, tuple(dict.fromkeys((origin, str(work))))) for g in tia.graphs())
+                if stage in ("ingest_cold", "resync_edit", "deep", "embed"):
+                    origin = (work / ".origin").read_text()
+                    results[stage]["graph_hash"] = _graph_hash(deep_graph if stage == "deep" else graph,
+                                                               tuple(dict.fromkeys((origin, str(work)))))
+            if snapshots:
+                client.connection.save()
+                tia.save()
+                shutil.copytree(work, pathlib.Path(snapshots) / stage / "work")
+                home.mkdir(parents=True, exist_ok=True)  # Auryn creates it lazily; snapshot it either way
+                shutil.copytree(home, pathlib.Path(snapshots) / stage / "home")
+            if stage == measured:
+                break  # nothing after the measured stage matters to this process
+        except Exception as e:
+            if not (tia_optional and stage in TIA_STAGES):
+                raise
+            # Back to a clean state, and nothing of the failed stage kept.
+            gc.enable()
+            gc.unfreeze()
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+            results.pop(stage, None)
+            print(f"bench: {stage} failed on this side, test-impact stages left out: {e}", file=sys.stderr)
+            break
+
+    tia.stop()
     with contextlib.suppress(Exception):
         client.connection.shutdown(nosave=True)
     pathlib.Path(out_path).write_text(json.dumps({"stages": results}, indent=2, sort_keys=True))
