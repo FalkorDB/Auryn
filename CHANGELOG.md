@@ -204,6 +204,12 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Python: calls late in a long method keep their `CALLS` edges.** Jedi stops inferring inside a
+  function once it has inferred 300 nodes there, and counts for the life of a Script. The deep pass
+  asks all of a file's queries on one Script, so a method the file asks about a lot ran out part
+  way through: every later call in it, a plain `self._helper()` included, got no answer and no
+  edge, and the callee could look like code nothing calls. Each query now starts with a full
+  budget, as it would on its own Script; what the Script already inferred stays cached.
 - Auto-install now recognizes every file type the language plugins read: `.mts` and `.cts` (TypeScript), `.ipp`, `.tpp` and `.inl` (C++), and `.cshtml` (C#) were missing from the catalog, so a repository with only those files never got its plugin. A test now checks that the catalog covers each plugin's file types.
 - Test-impact analysis no longer fetches a missing commit's whole history to check that it exists. In a partial clone (what CI's `--filter=blob:none` fetches make), git fetched it on the spot; a missing coverage commit then looked present, and the check took seconds.
 - `tests-for` no longer misses tests when the coverage is older than the change's base: a pull request pushed while the main branch's last commit is still being recorded, or a branch rebased onto newer commits. The graph now remembers the commit its coverage was recorded at (`coverage collect` stamps it after a whole-suite run on a clean checkout, and moves it on after a `--tests ... --since COMMIT` run of the tests the changes since that commit need), and `tests-for` diffs from that commit instead of `--base`. A commit the clone doesn't have runs every test (`run_all_reason` says why). `tests-for --json` reports `diffed_from` and `run_all_reason`; `graph info` reports `coverage_commit`.
