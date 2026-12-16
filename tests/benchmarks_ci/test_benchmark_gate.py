@@ -245,6 +245,8 @@ def test_tests_run_and_selected_gate_on_any_growth_and_a_miss_is_never_accepted(
     del head["stages"]["tia_select"]["tests_missed"]  # lost on the PR: the label can't accept that either
     (tmp_path / "h.json").write_text(json.dumps(head))
     assert compare.main([*args, "--accept"]) == 1
+    text = compare.render(compare.compare(base, head), base_ok=True, accepted=True, changed=[], head_env={})
+    assert "Not measured: tia_select tests_missed" in text and "regression(s), accepted" not in text
     head["stages"]["tia_select"]["tests_missed"] = 1
     rows = compare.compare(base, head)
     text = compare.render(rows, base_ok=True, accepted=True, changed=[], head_env={"instructions": True},

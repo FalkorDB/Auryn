@@ -161,6 +161,11 @@ def _scenarios(base: dict, head: dict) -> list[str]:
     return out + ["", "</details>"]
 
 
+def lost_invariants(rows: list[Row]) -> list[Row]:
+    """The invariants the base measured and the PR didn't: they fail whatever the label says."""
+    return [r for r in rows if r.status == "missing" and METRICS[r.metric].invariant]
+
+
 def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str], head_env: dict,
            base_scenarios: dict | None = None, head_scenarios: dict | None = None) -> str:
     regressions = [r for r in rows if r.status in FAILING]
@@ -170,6 +175,10 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
         verdict = (f"🔴 **{missed} failing test(s) not selected.** A change broke tests that `tests-for` left out: "
                    "a correctness bug, not a trade-off, so the `perf-regression-accepted` label doesn't accept it. "
                    "See the scenarios below.")
+    elif lost_invariants(rows):
+        names = ", ".join(sorted({f"{r.stage} {r.metric}" for r in lost_invariants(rows)}))
+        verdict = (f"🔴 **Not measured: {names}.** The base measured it and the PR didn't, so the correctness "
+                   "check didn't run; the `perf-regression-accepted` label doesn't accept that.")
     elif not base_ok:
         verdict = "⚪ **No baseline** — the base commit couldn't be measured, so nothing is gated this run."
     elif regressions and accepted:
@@ -255,8 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         args.history.write_text(json.dumps(history(head), indent=2))
     # A broken invariant fails even with no baseline, and the label doesn't accept it -- nor a lost one:
     # an invariant the base measured and the PR didn't must not slip through as a mere regression.
-    failed = any(r.status == "broken" or (r.status == "missing" and METRICS[r.metric].invariant)
-                 for r in rows) or (
+    failed = any(r.status == "broken" for r in rows) or bool(lost_invariants(rows)) or (
         base is not None and not args.accept and any(r.status in FAILING for r in rows))
     return 1 if failed else 0
 
