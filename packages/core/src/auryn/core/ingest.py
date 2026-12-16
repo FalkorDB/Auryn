@@ -50,6 +50,7 @@ from auryn.core.registry import (
     discover_graph_enrichments,
     select_enrichments,
 )
+from auryn.ingestors.docs.ids import ID_PREFIX as DOCS_ID_PREFIX
 
 logger = logging.getLogger("auryn.ingest")
 
@@ -115,6 +116,7 @@ def _build_filter(include_dirs, exclude_dirs, include_suffixes, exclude_suffixes
 _KNOWN_UNSUPPORTED: dict[str, str] = {
     ".razor": "blazor",
     ".rb": "ruby",
+    ".rst": "reStructuredText",
 }
 _UNSUPPORTED_SCAN_EXCLUDES = {"node_modules", "bin", "obj", "dist", "build", "packages", "vendor"}
 
@@ -153,7 +155,7 @@ class LanguageReport:
                 files_cached=self.result.files_cached,
                 elapsed_seconds=round(self.result.elapsed_seconds, 3),
             )
-            if self.result.broken_files:  # files that failed to parse; their last-good graph was kept
+            if self.result.broken_files:  # files that failed to parse or read (see LanguageIngestResult)
                 out["broken_files"] = self.result.broken_files
         if self.deep_status is not None:
             out["deep_status"] = self.deep_status
@@ -255,9 +257,12 @@ def ingest_repository(
     started = time.monotonic()
     project_name = project_name or _derive_project_name(repo_uri)
     logger.info("Ingesting repository %s (ref=%s) as project %r", repo_uri, ref or "<default>", project_name)
+    # A local repo by its full path from here on: two repos typed alike (`./svc` in two folders) are two
+    # clones, never one cache, and its default branch is asked of the repo, not of the cache's directory.
+    source_uri = _stored_repo_uri(repo_uri)
 
     file_filter = _build_filter(include_dirs, exclude_dirs, include_suffixes, exclude_suffixes)
-    repo = GitRepoCache(repo_uri, repos_cache_dir(cache_root), file_filter=file_filter)
+    repo = GitRepoCache(source_uri, repos_cache_dir(cache_root), file_filter=file_filter)
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
     logger.info("Resolved ref %s to commit %s", ref or "<default branch>", target_sha)
@@ -266,7 +271,7 @@ def ingest_repository(
         writer,
         repo,
         target_sha,
-        source_uri=repo_uri,
+        source_uri=source_uri,
         project_name=project_name,
         solution_name=solution_name,
         ref=ref,
@@ -553,15 +558,16 @@ def _ingest_from_source_inner(
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
-            # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
-            # nodes (incremental != full). So if it has NO files now but THIS project already has that
-            # language's subgraph, still run its sync -- it recomputes to empty and deletes the stale
-            # subgraph. A fresh or genuinely-absent language has none, so it still skips (no wasted
-            # engine import). Checked by this project's Project node (an index seek), not by scanning
-            # the graph for the scheme: that read every node -- other repos' too -- on every sync, and
-            # let another repo's nodes trigger this one's cleanup (#928).
+            # `Chart.yaml`/`values.yaml` drops helm to zero, and removing the last documentation file
+            # drops docs to zero. Skipping would strand that language's prior nodes (incremental !=
+            # full). So if it has NO files now but THIS project already has that language's subgraph,
+            # still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh or
+            # genuinely-absent language has none, so it still skips (no wasted engine import). Checked
+            # by this project's Project node (an index seek), not by scanning the graph for the
+            # scheme: that read every node -- other repos' too -- on every sync, and let another
+            # repo's nodes trigger this one's cleanup (#928).
             scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
-                      "kustomize": "kustomize://", "ci": "ci://"}.get(lang.language)
+                      "kustomize": "kustomize://", "ci": "ci://", "docs": DOCS_ID_PREFIX}.get(lang.language)
             has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)
@@ -1232,7 +1238,8 @@ class _HookStamp:
         if catalog is _CATALOG_UNREADABLE:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
-        hooks = sorted((name, h.phase, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
+        hooks = sorted((name, h.phase, _module_digest(h.run), [os.environ.get(v, "") for v in h.env])
+                       for name, h in hooks_now.items() if h.pure)
         return json.dumps([*self._inputs, ingest_deps_enabled(), detection_enabled(), hooks, enrichment_plugin_versions(),
                            totals, catalog])
 
@@ -1358,6 +1365,13 @@ def _scan_unsupported(source: Source, target_sha: str, claimed_suffixes: set[str
         entry["extensions"].append(ext)
         entry["files"] += count
     return sorted(by_language.values(), key=lambda e: e["files"], reverse=True)
+
+
+def _stored_repo_uri(repo_uri: str) -> str:
+    """The repo_uri a git ingest clones from and records on its Projects: a local repo's full path, as a
+    directory ingest records it, whatever spelling reached it (`./svc`, a symlink) -- explore and git-info
+    find the repo's checkout by it, and the clone cache is that repo's alone. A remote URI is used as given."""
+    return str(Path(repo_uri).resolve()) if os.path.isdir(repo_uri) else repo_uri
 
 
 def _derive_project_name(repo_uri: str) -> str:

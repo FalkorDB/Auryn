@@ -300,6 +300,20 @@ def _decl_top_line(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) 
     return min([node.lineno, *(d.lineno for d in node.decorator_list)])
 
 
+def _doc(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, src: _Source) -> str:
+    """The declaration's docstring (PEP 257: the first statement of its body, a string literal),
+    indentation cleaned as `inspect.cleandoc` does, else the `#` comment block above it -- the same
+    order as Julia's string docstring then `#` comment. The docstring is the documentation Python tools
+    read (help(), Sphinx, mkdocstrings) and where its cross-references live. An empty docstring is still
+    the docstring: the comment above is read only when there is none. `ast` decodes the docstring's
+    escapes, and a lone surrogate (`\\ud800`) is not text UTF-8 can carry: it stays the escape it was
+    written as."""
+    doc = ast.get_docstring(node)
+    if doc is None:
+        return src.leading_comment(_decl_top_line(node))
+    return doc.encode("utf-8", "backslashreplace").decode("utf-8").strip()
+
+
 def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = frozenset()) -> RawClass:
     cls = RawClass(
         name=node.name,
@@ -308,7 +322,7 @@ def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = froz
         line_start=node.lineno,
         line_end=node.end_lineno or node.lineno,
         source=src.segment(node),
-        doc=src.leading_comment(_decl_top_line(node)),
+        doc=_doc(node, src),
     )
     for stmt in node.body:
         if isinstance(stmt, ast.ClassDef):
@@ -343,7 +357,7 @@ def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_
         calls=_calls(node, http_imports),
         local_names=_local_names(node.body),
         source=src.segment(node),
-        doc=src.leading_comment(_decl_top_line(node)),
+        doc=_doc(node, src),
         nested=_nested_functions(node.body, src, http_imports),
     )
     if in_class and fn.params:

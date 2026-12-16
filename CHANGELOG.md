@@ -7,6 +7,56 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Docs in the graph ([ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
+  Markdown (`.md`, `.markdown`, `.mdx`) and reST file is a `Document`, each heading a `Section` (`HAS_SECTION`,
+  nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
+  are read with the parsers their renderers use: pulldown-cmark (through pyromark) and docutils, plus
+  MkDocs notes and tabs. Markdown support is built into `auryn-core`; `auryn-core[docs]` adds the
+  reST parser, which the full `falkordb-auryn` install includes.
+  - A `docs` enrichment links what a section names to the code (`MENTIONS`): a code span
+    (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
+    to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
+    written (`via`) and how it matched (`resolution`). A name with no match keeps a `CodeRef`
+    placeholder with the reason (`not_found`, `external`, `ambiguous`), which links by itself when
+    the code appears.
+  - Two kinds of mention stay placeholders by default (`reason: kind_off`; `AURYN_DOC_LINKS=all`
+    links them): a bare name and a name several symbols share. Blind judges checked 580 links from
+    six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
+    95 of 99, imports in examples 74 of 78, bare names 88 of 100, shared names 26 of 100.
+  - An import whose full path names nothing falls back to a symbol inside the module it is imported
+    from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
+    own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
+  - Translated and old-version copies of the docs (`docs/zh-CN/`, `versioned_docs/version-1.2/`,
+    `README.ja.md`) are left out when most of their pages have a twin in the main docs.
+    `AURYN_DOC_COPIES=keep` reads them.
+  - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
+    stitch writes only the edges and placeholders that changed. Walking commits forward, back and
+    repeated gives the same graph as a full ingest.
+  - Agents reach the docs with `related` over `MENTIONS`: the sections and doc comments that name a
+    symbol (`in`), and what its doc links to (`out`).
+- **Doc-comment links.** A link inside a doc comment, in its language's own syntax
+  (`{@link Foo#bar(int)}`, `[Foo::bar]`, `[pkg.Name]`, `<see cref="Foo.Bar"/>`, `:meth:` roles), is
+  read with that language's standard doc parser (`core.doclinks`) into the symbol's `doc_links`.
+  The docs stitch resolves it the way the doc tool does, from the documented symbol outward: its
+  members, its enclosing and parent types, its package, its file's imports. A resolved link is
+  `MENTIONS {via: "doc_link"}`; call and impact queries never follow it. Java,
+  Kotlin, Go, Rust, Swift, C#, TypeScript, Julia and Python; Java and Go store a file's imports on
+  its `File` (`imports`), so an imported name resolves to what the import says.
+- **`AURYN_MCP_TOOLS=explore`: `ask` answers with the code.** Opt-in; the default tool set is
+  unchanged. The MCP server advertises `ask` alone, and its answer carries the verbatim,
+  line-numbered source of what the question needs, in the Read tool's shape and checked against
+  the files on disk, under the map of callers and callees, within a token budget. When the
+  question's words match them, it also quotes the explaining comment inside that code (read at query
+  time, so existing graphs have it) and the doc sections that explain it. Set the variable when
+  running `auryn install` too, so the session note, the nudges and the installed skill point at
+  `ask`.
+- **`ask` reads type hierarchies and longer questions.** Subtypes and supertypes of a type (direct
+  or transitive, over `EXTENDS` and `IMPLEMENTS`), the inheritance chain between two types, the
+  closest supertype two types share, the types with the most subtypes, and the types that implement
+  or extend the most (ranked by their supertypes). In longer questions:
+  the two ends of a path, an ambiguous name in backticks (answered with its candidates), "the whole
+  closure" (as deep as the graph goes), and impact and transitive-caller counts past the usual node
+  cap.
 - **Test-impact analysis: a JavaScript lockfile change runs only the workspaces it reaches.** A change to `yarn.lock` (Yarn 2+), `package-lock.json` (npm 7+) or `pnpm-lock.yaml` used to run every test. `tests-for` now compares the lockfile's two sides, follows the dependency edges back from each package that resolves differently, and selects the tests of each workspace it reaches, plus every test that runs that workspace's code. A change reaching the root workspace (shared tooling such as jest or typescript), Yarn 1, or a lockfile it can't read still runs everything. On Backstage's last 30 merged PRs, 13 changed `yarn.lock`; 10 of them no longer run the whole suite.
 - **Test-impact analysis for JavaScript and TypeScript: Jest and Vitest.** `auryn coverage collect` detects them (a `package.json` that depends on one, or its config file) and records each test file's coverage: Jest in one run (a reporter takes each file's own coverage), Vitest one file at a time. A test is a test file, by its path, as both runners select them; its Module node carries the coverage. Code a file runs as it loads (constants, route tables) is now covered through that file's Module node in every language, so a change to a module with no function selects the tests that loaded it instead of nothing or its whole folder. A changed test file runs, and a new one is found by name (`*.test.*`, `*.spec.*`, `__tests__/`). Coverage files may now be istanbul JSON (`coverage-final.json`); a function that never ran no longer counts as covered because V8 marked the line declaring it.
 - **Bring your own embedding API.** `auryn embedder set --url <base> --model <name>` points semantic search at any server that answers `POST <url>/embeddings` (OpenAI, Ollama, vLLM, LM Studio, Hugging Face TEI, a LiteLLM proxy) instead of the built-in local model. It makes one test call before saving, reads the vector size from it, and asks before code leaves the machine. The setting lives in `[embeddings]` in `~/.auryn/config.toml`, so the CLI, the MCP server, the background embedder and the hooks all use the same model; `--api-key-env` stores the name of the key's variable, never the key. Each graph now records the model that made its vectors: Auryn refuses to mix two models in one graph, `search_code` names the mismatch instead of returning nothing, `auryn list` shows the model, and `set`/`reset` offer to re-embed graphs of another model. A graph's record covers the API's host, path and document prefix, and is written before the first vector, so a run that fails part way can't be finished with another model. When the API fails at search time, a hybrid `search_code` returns keyword matches and says why; a rejected key or used-up quota makes the background embedder drop that request instead of retrying (`auryn embed` picks it up once fixed). Redirects are never followed, so the key can't be forwarded to another host; error messages redact URL query values and any key the provider echoes back, and `set` warns when a key would go to a non-local `http://` URL. `auryn embedder show` and `auryn embedder reset` complete the set.
@@ -636,6 +686,21 @@ All notable changes to Auryn are documented here. The format is based on
   unchanged.
 
 ### Changed
+- **Symbol docs: Python reads the docstring, and a doc comment keeps its indentation.**
+  - Python's `doc` is the declaration's docstring (PEP 257), else the `#` comment block above it,
+    which was all it read before. The docstring is what Python's doc tools read, and where its
+    cross-references live. The embedded text holds a docstring once, inside the source.
+  - In every language `doc` keeps its indentation, less what all its lines share, so a code
+    example inside a doc comment stays code. The TypeScript, C# and PL/SQL parse caches move to v12,
+    v7 and v4 (one-time reparse).
+  - Java: an `@interface` is an `Interface` with `is_annotation: true`, and its elements are
+    `Method`s. An interface's constants are `Field`s with the implicit `public static final`.
+    Fields and enum constants carry `doc` and `line_start`/`line_end`, and the File of a
+    `package-info.java` carries the package doc. A Go File carries its package comment.
+  - C#: a node the Roslyn deep pass writes takes the doc the tree-sitter pass reads for the same
+    id (Roslyn reads no doc comments), so it no longer keeps a missing or stale doc.
+  - Existing graphs pick these up as their files change. To get them everywhere, `auryn forget`
+    the repo and index it again.
 - **Auryn branding in user-facing surfaces.** The viewer's page title and header read "Auryn" instead of "Code Graph", the MCP server instructions name the Auryn codegraph, the Claude plugin, marketplace and PyPI descriptions lead with "Auryn: the codegraph for ...", and the user-facing docs (CLI, portability, product page, plugin README, the source skill, demo READMEs) say "codegraph" (one word). The plugin's pinned skill copy picks up the wording at the next release sync (#1041).
 - **`auryn coverage collect` is much faster after the tests.** pytest coverage is read straight from coverage.py's data file in parallel instead of through `coverage json --show-contexts`, which wrote a 6.9 GB file for Auryn's own 3,300 tests. Each line is mapped to its function once, and `COVERS` edges are written while the mapping goes on. On Auryn's suite the work after the tests fell from about 5.5 minutes to about 10 seconds (a full collection: 15 min → 9 min); the graph it writes is identical. Older coverage.py versions fall back to the JSON report.
 - **Third-party notices for the viewer's VivaGraphJS bundle.** The full licenses of the libraries

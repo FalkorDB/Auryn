@@ -87,3 +87,36 @@ def test_reingest_is_idempotent(graph):
     ingest.ingest_directory(GraphWriter(graph), str(_SAMPLE), project_name="acme")
     after = q("MATCH (n) RETURN count(n)")[0][0]
     assert before == after
+
+
+def test_package_doc_is_stored_and_cleared_on_reingest(graph, tmp_path):
+    info = tmp_path / "p" / "package-info.java"
+    info.parent.mkdir()
+    (tmp_path / "p" / "Store.java").write_text("package p;\npublic class Store {}\n")
+    info.write_text("/** Widgets; start at {@link Store}. */\npackage p;\n")
+
+    def file_doc():
+        ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="pdoc")
+        return graph.query("MATCH (f:File) WHERE f.path ENDS WITH 'package-info.java' "
+                           "RETURN f.doc, f.doc_links").result_set[0]
+
+    assert file_doc() == ["Widgets; start at {@link Store}.", ["Store"]]
+    info.write_text("package p;\n")
+    assert file_doc() == [None, None]
+
+
+def test_last_import_and_annotation_mark_clear_on_reingest(graph, tmp_path):
+    # Graph writes merge properties: a File whose last import is removed, or an `@interface` turned
+    # `interface` (the same id), must write None, or the old list and mark stay.
+    src = tmp_path / "p" / "Name.java"
+    src.parent.mkdir()
+    src.write_text("package p;\nimport java.util.List;\npublic @interface Name {}\n")
+
+    def stored():
+        ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="clears")
+        return graph.query("MATCH (f:File)-[:DEFINES]->(t:Interface {name: 'Name'}) "
+                           "RETURN f.imports, t.is_annotation").result_set[0]
+
+    assert stored() == [["List=java.util.List"], True]
+    src.write_text("package p;\npublic interface Name {}\n")
+    assert stored() == [None, None]

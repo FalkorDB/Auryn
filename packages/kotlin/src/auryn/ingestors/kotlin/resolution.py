@@ -24,9 +24,12 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
 from auryn.ingestors.kotlin.raw_model import RawFile, RawFunction, RawType
+
+_DOC_STANDARD = "kdoc"  # how this language writes links in doc comments (core.doclinks)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
@@ -276,7 +279,7 @@ def _type_properties(rt: RawType) -> dict:
         "type_parameters": list(rt.type_parameters),
         "annotations": [a.name for a in rt.annotations],
         "source": rt.source,
-        "doc": rt.doc,
+        **doc_properties(rt.doc, _DOC_STANDARD),
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
@@ -330,7 +333,7 @@ def _emit_callable(cal: _Callable, linkage: str | None) -> Iterator[GraphNode | 
         "return_type": fn.return_type,
         "annotations": [a.name for a in fn.annotations],
         "source": fn.source,
-        "doc": fn.doc,
+        **doc_properties(fn.doc, _DOC_STANDARD),
         "line_start": fn.line_start,
         "line_end": fn.line_end,
     }

@@ -79,6 +79,7 @@ class RawField:
     accessibility: str = "package"
     modifiers: list[str] = field(default_factory=list)  # static/final/volatile/transient
     annotations: list[RawAnnotation] = field(default_factory=list)
+    doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
 
@@ -87,6 +88,9 @@ class RawField:
 class RawEnumMember:
     name: str
     arguments: list[str] = field(default_factory=list)
+    doc: str = ""  # shared `doc` property: the leading comment above the constant, cleaned
+    line_start: int = 0
+    line_end: int = 0
 
 
 @dataclass
@@ -105,6 +109,7 @@ class RawType:
     enum_members: list[RawEnumMember] = field(default_factory=list)
     record_components: list[RawParameter] = field(default_factory=list)  # Record only
     nested_types: list["RawType"] = field(default_factory=list)
+    is_annotation: bool = False  # an `@interface` (kind "Interface"); its elements are its methods
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
@@ -122,5 +127,6 @@ class RawImport:
 class RawFile:
     path: str
     package: str = ""
+    doc: str = ""  # package-info.java's package comment (javadoc's package doc), cleaned; "" elsewhere
     imports: list[RawImport] = field(default_factory=list)
     types: list[RawType] = field(default_factory=list)

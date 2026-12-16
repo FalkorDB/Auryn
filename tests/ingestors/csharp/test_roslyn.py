@@ -406,3 +406,99 @@ def test_roslyn_one_calls_edge_per_emitted_pair_unions_or_drops_lines(roslyn_too
         "MATCH (:Class {name:'P'})-[:HAS_METHOD]->(:Method)-[c:CALLS]->(:Method {name:'Helper'}) "
         "RETURN DISTINCT c.lines"
     ).result_set == [[None]]
+
+
+_DOCUMENTED_CS = """
+namespace Acme
+{
+    public class Helper { }
+
+    /// <summary>Greets through <see cref="Helper"/>.</summary>
+    public class Greeter
+    {
+        /// <summary>Says hello; see <see cref="Greeter.Bye(int)"/>.</summary>
+        public string Hello(string name) => name;
+
+        public void Bye(int times) { }
+    }
+}
+"""
+
+
+def _documented_repo(tmp_path):
+    origin = tmp_path / "DocRepo"
+    origin.mkdir()
+    (origin / "Greeter.cs").write_text(_DOCUMENTED_CS)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Greeter.cs"])
+    return origin, repo, repo.index.commit("init").hexsha
+
+
+def test_roslyn_nodes_carry_the_fast_pass_doc(roslyn_tool_env, graph, tmp_path):
+    # The extractor reads no doc comments: a Roslyn-only sync gives each node the doc (and its
+    # links) the tree-sitter engine authors for the same id.
+    origin, _repo, commit = _documented_repo(tmp_path)
+    config = GitCSharpProjectConfig(repo_uri=str(origin), project_name="Doc")
+    sync(GraphWriter(graph), config, ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+
+    assert graph.query("MATCH (c:Class {name:'Greeter'}) RETURN c.doc, c.doc_links").result_set == [
+        ["<summary>Greets through <see cref=\"Helper\"/>.</summary>", ["Helper"]]]
+    assert graph.query("MATCH (m:Method {name:'Hello'}) RETURN m.doc_links").result_set == [[["Greeter.Bye(int)"]]]
+
+
+def test_roslyn_resync_drops_a_removed_doc(roslyn_tool_env, graph, tmp_path):
+    # A node is written with `+=`, so without the fast pass's doc a removed comment would stay.
+    origin, repo, first = _documented_repo(tmp_path)
+    config = GitCSharpProjectConfig(repo_uri=str(origin), project_name="Doc")
+    sync(GraphWriter(graph), config, ref=first, cache_root=tmp_path / "cache", engine="roslyn")
+    (origin / "Greeter.cs").write_text(_DOCUMENTED_CS.replace(
+        "    /// <summary>Greets through <see cref=\"Helper\"/>.</summary>\n", ""))
+    repo.index.add(["Greeter.cs"])
+    second = repo.index.commit("drop doc").hexsha
+    sync(GraphWriter(graph), config, ref=second, cache_root=tmp_path / "cache", engine="roslyn")
+
+    assert graph.query("MATCH (c:Class {name:'Greeter'}) RETURN c.doc, c.doc_links").result_set == [["", None]]
+
+
+_SPELLED_CS = """using System;
+namespace Acme
+{
+    public class Store<T>
+    {
+        /// <summary>Find one.</summary>
+        public T Find(int id, string? tag = null) => default!;
+
+        /// <summary>Map it.</summary>
+        public U Map<U>(System.Func<T, U> f) => default!;
+
+        /// <summary>Count as int.</summary>
+        public int Count(global::System.Int32 n) => n;
+    }
+}
+"""
+
+
+def test_roslyn_methods_spelled_otherwise_still_carry_the_fast_pass_doc(roslyn_tool_env, graph, tmp_path):
+    # Roslyn's ids drop `?`, namespaces and `global::` from parameter types; the fast pass keeps them as
+    # written. The doc still reaches the method.
+    origin = tmp_path / "Spelled"
+    origin.mkdir()
+    (origin / "Store.cs").write_text(_SPELLED_CS)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Store.cs"])
+    commit = repo.index.commit("init").hexsha
+    config = GitCSharpProjectConfig(repo_uri=str(origin), project_name="Spelled")
+    sync(GraphWriter(graph), config, ref=commit, cache_root=tmp_path / "cache", engine="roslyn")
+
+    assert sorted(graph.query("MATCH (m:Method) RETURN m.name, m.doc").result_set) == [
+        ["Count", "<summary>Count as int.</summary>"],
+        ["Find", "<summary>Find one.</summary>"],
+        ["Map", "<summary>Map it.</summary>"],
+    ]
+

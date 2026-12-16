@@ -50,7 +50,7 @@ classifiers = [
 #     `[sql-all]`.
 # For a custom install, use `auryn-core[<plugin>,...]` (see packages/core/pyproject.toml).
 dependencies = [
-    "auryn-core==0.1.0",
+    "auryn-core[docs]==0.1.0",
     # languages
     "auryn-python==0.1.0",
     "auryn-typescript==0.1.0",
@@ -160,7 +160,7 @@ auryn-bash = { workspace = true }
 [dependency-groups]
 # `uv sync` installs these by default -> the whole workspace, editable, for dev/CI.
 dev = [
-    "auryn-core",
+    "auryn-core[docs]",
     "auryn-python",
     "auryn-csharp",
     "auryn-oracle[live]",

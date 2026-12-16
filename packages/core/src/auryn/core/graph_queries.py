@@ -140,7 +140,7 @@ def serialize_node_lean(node: Node) -> dict:
 # (not an allowlist) so an ingestor's location key -- file/path/line_* under any name -- always
 # survives. get_context(id) still returns the full node when the detail is actually wanted.
 _MIN_NODE_DROP_KEYS = frozenset({
-    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc",
+    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc", "doc_links",
     "return_type", "return_type_source", "is_async", "is_generator", "is_static", "is_abstract",
     "is_virtual", "is_override", "accessibility", "kind",
 })
@@ -535,13 +535,15 @@ def locate_nodes(
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
-    the limit applies, reading past them as the text answer does (read_past_tests). Returns the
-    nodes and whether the read cap stopped the search with nothing kept."""
+    the limit applies, reading past them as the text answer does (read_past_tests). A docs placeholder
+    (`CodeRef`, a name a document writes that links to no one symbol) is not code: it shows only when
+    asked for by its label. Returns the nodes and whether the read cap stopped the search with nothing
+    kept."""
 
     def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # A name search reads the text answer's candidates (name_search, locate_candidates) and
         # orders them by its locate_rank below, so both answers keep the same `limit` matches.
-        return name_search(graph, q, label, size, cursor)
+        return name_search(graph, q, label, size, cursor, placeholders=label == "CodeRef")
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
@@ -552,6 +554,7 @@ def locate_nodes(
             f"""
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($label = 'CodeRef' OR NOT n:CodeRef)
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
               {page}
             RETURN n
@@ -2370,9 +2373,11 @@ def get_node(graph: Graph, node_id: str) -> Node | None:
 
 def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
+    *, placeholders: bool = True,
 ) -> list[tuple[Node, tuple]]:
     """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
-    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page."""
+    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
+    `placeholders=False` leaves out the docs layer's `CodeRef` placeholders (locate_nodes)."""
     page = "" if after is None else (
         "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
         " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
@@ -2381,6 +2386,7 @@ def name_search(
         f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
+          {"" if placeholders else "AND NOT n:CodeRef"}
           AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
           {page}
         RETURN n, toLower(n.name) = toLower($q) AS exact

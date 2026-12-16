@@ -61,7 +61,7 @@ def test_ingests_every_supported_language_in_a_mixed_repo(graph, tmp_path):
     assert report.commit_sha == commit
     assert report.project_name == "MixedRepo"  # derived from the repo path
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0
@@ -94,13 +94,23 @@ def test_report_totals_sum_the_per_language_deltas(graph, tmp_path):
 
 
 def test_repo_with_no_supported_files_is_a_clean_noop(graph, tmp_path):
-    root = tmp_path / "DocsOnly"
-    _make_repo(root, {"README.md": "# docs", "notes/todo.txt": "later"})
+    root = tmp_path / "NotesOnly"
+    _make_repo(root, {"notes/todo.txt": "later", "LICENSE": "MIT"})
 
     report = ingest.ingest_repository(GraphWriter(graph), str(root), cache_root=tmp_path / "cache")
 
     assert [r for r in report.languages if r.result is not None] == []
     assert report.to_dict()["languages_ingested"] == []
+
+
+def test_docs_only_repo_ingests_its_documents(graph, tmp_path):
+    root = tmp_path / "DocsOnly"
+    _make_repo(root, {"README.md": "# docs", "notes/todo.txt": "later"})
+
+    report = ingest.ingest_repository(GraphWriter(graph), str(root), cache_root=tmp_path / "cache")
+
+    assert report.to_dict()["languages_ingested"] == ["docs"]
+    assert graph.query("MATCH (s:Section) RETURN s.name").result_set == [["docs"]]
 
 
 def test_resyncing_the_same_commit_is_a_zero_delta_noop(graph, tmp_path):
@@ -155,7 +165,7 @@ def test_ingest_directory_ingests_every_supported_language(graph, tmp_path):
     assert report.repo_uri == str(root.resolve())  # the abspath is recorded as the source
     assert report.commit_sha  # a tree hash stands in for a commit sha
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0
@@ -271,3 +281,20 @@ def test_ingest_directory_file_path_raises_valueerror(graph, tmp_path):
 
     with pytest.raises(ValueError, match="not a directory"):
         ingest.ingest_directory(GraphWriter(graph), str(a_file))
+
+
+@pytest.mark.parametrize("ref", ["main", None])
+def test_two_repos_ingested_by_the_same_relative_path_each_index_their_own_code(graph, tmp_path, monkeypatch, ref):
+    """`auryn ingest repo ./svc` run in folder a, then in folder b: two different repos typed alike. Each run
+    reads its own repo -- the clone cache is keyed by the repo's full path, not by `./svc` -- and records
+    that repo's path. With no ref, the default branch is asked of that full path too (the cache's own
+    directory is not where `./svc` is)."""
+    _make_repo(tmp_path / "a" / "svc", {"svc.py": "def from_a():\n    return 1\n"})
+    _make_repo(tmp_path / "b" / "svc", {"svc.py": "def from_b():\n    return 2\n"})
+    for folder in ("a", "b"):
+        monkeypatch.chdir(tmp_path / folder)
+        ingest.ingest_repository(GraphWriter(graph), "./svc", ref=ref, cache_root=tmp_path / "cache", deep="off",
+                                 embed="off", auto_install=False)
+        functions = {r[0] for r in graph.query("MATCH (f:Function) RETURN f.name").result_set}
+        uris = {r[0] for r in graph.query("MATCH (p:Project) RETURN p.repo_uri").result_set}
+        assert (functions, uris) == ({f"from_{folder}"}, {str((tmp_path / folder / "svc").resolve())})

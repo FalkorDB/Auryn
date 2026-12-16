@@ -9,6 +9,7 @@ license = { text = "MIT" }
 dependencies = [
     "auryn-core",
     "jedi>=0.20.0",
+    "docutils>=0.21",  # doc-comment links: Sphinx roles (:class:`pkg.X`) in reST docstrings
 ]
 
 # Entry points are split by concern (core/registry.py): `auryn.languages` targets the

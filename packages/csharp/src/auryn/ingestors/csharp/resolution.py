@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import http_seam
+from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.csharp import bcl, ids
 from auryn.ingestors.csharp.raw_model import (
@@ -37,6 +38,8 @@ from auryn.ingestors.csharp.raw_model import (
     RawProperty,
     RawType,
 )
+
+_DOC_STANDARD = "xmldoc"  # how this language writes links in doc comments (core.doclinks)
 
 _KIND_SLUG = {
     "Class": "class",
@@ -414,7 +417,8 @@ def _final_label(entry: _TypeEntry, definitive_dto_names: set[str], dto_name_suf
 
 
 def _type_properties(raw_type: RawType, label: str) -> dict[str, object]:
-    props: dict[str, object] = {"name": raw_type.name, "accessibility": raw_type.accessibility, "doc": raw_type.doc}
+    props: dict[str, object] = {"name": raw_type.name, "accessibility": raw_type.accessibility,
+                                 **doc_properties(raw_type.doc, _DOC_STANDARD)}
     modifiers = raw_type.modifiers
 
     if label == "DTO":
@@ -511,7 +515,7 @@ def _emit_method(
         "is_async": "async" in method.modifiers,
         "return_type": method.return_type,
         "source": method.source,
-        "doc": method.doc,
+        **doc_properties(method.doc, _DOC_STANDARD),
     }
     # MVC `[ActionName("X")]` renames the routable action -- record it so the view tier can bind a
     # Url.Action/grid transport that targets "X" onto this method (whose C# name differs). Additive.

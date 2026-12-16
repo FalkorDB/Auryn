@@ -159,6 +159,23 @@ def test_bash_grep_and_find_and_glob_files_are_nudged(indexed):
     assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")
 
 
+def test_under_the_explore_profile_the_nudges_point_at_ask(indexed, monkeypatch):
+    repo, provider = indexed
+    monkeypatch.setenv("AURYN_MCP_TOOLS", "explore")
+    symbol = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": r"def sanitize_label\("}, session="x1"), graph_provider=provider))
+    path = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Glob", {"pattern": "**/util.py"}, session="x2"), graph_provider=provider))
+    folder = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "TODO", "path": "pkg/"}, session="x3"), graph_provider=provider))
+    for text in (symbol, path, folder):
+        assert "mcp__auryn__ask(" in text and "treat what it returns as read" in text
+        assert "mcp__auryn__related" not in text and "mcp__auryn__locate" not in text and "ToolSearch" not in text
+    assert symbol.startswith("[auryn] `sanitize_label` is at pkg/util.py:7")
+    assert path.startswith("[auryn] pkg/util.py is in the code graph.")
+    assert folder.startswith("[auryn] pkg/ has 2 indexed files in the code graph.")
+
+
 def test_each_subagent_gets_its_own_nudge_up_to_two_per_session(indexed):
     repo, provider = indexed
     grep = {"pattern": "sanitize_label"}
