@@ -263,6 +263,13 @@ _JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFacto
 _JVM_TYPE = "(k:Class OR k:Interface OR k:Record)"
 
 
+_JVM_LIFECYCLE = {"BeforeEach", "AfterEach", "BeforeAll", "AfterAll", "Before", "After", "BeforeClass", "AfterClass"}
+
+
+def _jvm_lifecycle(annotations) -> bool:
+    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_LIFECYCLE for a in annotations or ())
+
+
 def _jvm_test_annotated(annotations) -> bool:
     """Whether one of a method's annotations is a test annotation, by its simple name or fully
     qualified (`@org.junit.jupiter.api.Test`)."""
@@ -2207,18 +2214,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
             rest.append((run, max(hi, lo)))
     texts: dict[str, list[str] | None] = {}
     java_files = sorted({f for f in (modules or {}) if f.endswith(".java")})
-    for d in touched.values():
-        if d.id in hit_decls:
-            continue
-        # its lines stay for the file's rules; its readers, and those of what is computed from it, too
-        readers = _readers(graph, _dependent_names(d, all_decls or {path: decls}, source_root, texts)[0], project)
-        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                    "RETURN DISTINCT t.test_ids", readers):
-            sel.add(tids, f"{path}:{d.lo} changes {d.name}, read by code they run")
-        for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
-                                    "RETURN t.test_ids", readers):
-            sel.add(tids, f"{path}:{d.lo} changes {d.name}, which they read")
-    for d in hit_decls.values():
+    for d in {**touched, **hit_decls}.values():  # a non-inert one keeps the file's rules too (in rest)
         names, impure = _dependent_names(d, all_decls or {path: decls}, source_root, texts)
         # a reader outside any method -- an annotation (`@Timeout(Config.SECONDS)`), a static block,
         # an initializer that runs code -- runs as its class loads: count its file like an impure value
@@ -2306,7 +2302,8 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
                 if s.id in seen or not word.search(_STRING.sub('""', decl).partition("=")[2]):
                     continue
                 seen.add(s.id)
-                if not _inert_value(decl):
+                # an instance field runs as each object is made; a serializer may read it unnamed
+                if not _inert_value(decl) or not re.search(r"(?<![\w$])static(?![\w$])", decl):
                     impure.append((path, s))
                 if s.name not in names:
                     names.add(s.name)
@@ -2441,6 +2438,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed,
                                         project), f"{path} changed")
             continue
+        if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
+            sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
         file_changed = any(hits.values())
         for (lo, hi), hit in hits.items():
@@ -2504,6 +2503,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     in_test_class = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
         "RETURN id, k.test_ids", {"ids": ids}).result_set)
+    annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
+                                    "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
+                                                                  if x.path.endswith(JVM_SOURCES)]))
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
@@ -2535,6 +2537,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             else:  # a test with no runner id would be dropped without a word: flag it
                 sel.uncovered.append(fid)
             sel.add(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
+            continue
+        if s.path.endswith(JVM_SOURCES) and _jvm_lifecycle(annotations.get(fid)):
+            # setup or teardown, new or with no coverage yet: every test of its class runs it
+            sel.add(_tests_in_files(graph, spans, [s.path], listed, project), f"{s.name} sets up its class's tests")
             continue
         if fid in covered:
             continue

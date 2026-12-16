@@ -1789,3 +1789,38 @@ def test_an_inherited_test_resolves_over_a_nearer_helper(graph, tmp_path):
     assert test_impact.ingest_coverage(graph, JAVA_IDS).unresolved == []
     marked = graph.query("MATCH (c)-[:HAS_METHOD]->(t {is_test: true, name: 'inherited'}) RETURN c.name").result_set
     assert marked == [["BaseTest"]]
+
+
+def test_round7_lifecycle_new_class_with_helper_and_dependent_initializers(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    conf, user, model = ("src/main/java/org/ex/K3.java", "src/main/java/org/ex/U3.java",
+                         "src/main/java/org/ex/M3.java")
+    (root / conf).write_text("package org.ex;\n\npublic class K3 {\n    static final int BASE = 4 / 2;\n"
+                             "    static final int DEFAULT = 1;\n}\n")
+    (root / user).write_text("package org.ex;\n\npublic class U3 {\n    static final java.util.List<Integer> L = "
+                             "java.util.List.of(K3.BASE);\n\n    static int one() {\n        return 1;\n    }\n}\n")
+    (root / model).write_text("package org.ex;\n\npublic class M3 {\n    public int code = K3.DEFAULT;\n}\n")
+    _ingest(graph, root)
+    a, b = "src/test/java/org/ex/LibTest.java::LibTest::doubles", "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"
+    test_impact.ingest_coverage(graph, {a: {user: {4, 7}}, b: {model: {4}}})
+    assert a in test_impact.select_tests(graph, {conf: [(4, 4)]}, str(root)).tests   # non-inert BASE, used by U3.L
+    assert b in test_impact.select_tests(graph, {conf: [(5, 5)]}, str(root)).tests   # DEFAULT -> instance field code
+    # a @BeforeEach added to an existing test class runs before each of its tests
+    tests = root / "src/test/java/org/ex/LibTest.java"
+    old = str(tmp_path / "old")
+    import shutil
+    shutil.copytree(root, old)
+    text = tests.read_text()
+    at = text.index("{", text.index("class LibTest")) + 1
+    tests.write_text(text[:at] + "\n    @org.junit.jupiter.api.BeforeEach\n    void up() {\n    }\n" + text[at:])
+    _ingest(graph, root)
+    lo = text[:at].count("\n") + 2
+    sel = test_impact.select_tests(graph, {"src/test/java/org/ex/LibTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
+    assert a in sel.tests
+    # a new class that extends a test base and defines a helper still runs what it inherits
+    extra = "src/test/java/org/ex/Extra2Test.java"
+    (root / extra).write_text("package org.ex;\n\nclass Extra2Test extends BaseTest {\n    void helper() {\n    }\n}\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {extra: [(1, 6)]}, str(root), old_root=old)
+    assert extra + "::Extra2Test::inherited" in sel.tests
