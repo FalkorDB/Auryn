@@ -1824,3 +1824,10 @@ def test_round7_lifecycle_new_class_with_helper_and_dependent_initializers(graph
     _ingest(graph, root)
     sel = test_impact.select_tests(graph, {extra: [(1, 6)]}, str(root), old_root=old)
     assert extra + "::Extra2Test::inherited" in sel.tests
+
+
+def test_an_added_line_with_context_and_no_source_keeps_the_hunk():
+    diff = ("diff --git a/A.java b/A.java\n--- a/A.java\n+++ b/A.java\n@@ -1,6 +1,7 @@\n"
+            " class A {\n     int a = 1;\n     int b = 2;\n+    int c = 3;\n     int d = 4;\n     int e = 5;\n }\n")
+    none = lambda _p: None  # noqa: E731
+    assert test_impact.code_changes(diff, none, none) == {"A.java": [(1, 7)]}

@@ -1338,10 +1338,6 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if not class_dirs:  # a build directory of its own: no class file to read coverage against
             raise ValueError("found no compiled classes (target/classes, build/classes/...) after the build: "
                              "a custom build directory isn't supported yet, and its coverage would read as none")
-        missing = _jvm_modules_without_classes(cwd, class_dirs)
-        if missing:  # a module with a build directory of its own: its classes' coverage would be lost
-            raise ValueError(f"found no compiled classes for {', '.join(missing)} after the build: "
-                             "a custom build directory isn't supported yet")
         with open(spec, "w") as fh:
             fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
@@ -1358,6 +1354,12 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             log(f"  {len(unplaced)} tests whose source file wasn't found are left out (e.g. {unplaced[0]})")
         out.listed += sorted({rid for rid in rid_of.values() if rid})
         ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
+        # a module whose tests ran but whose classes we found none of: built somewhere we don't read
+        missing = _jvm_modules_without_classes(
+            cwd, class_dirs, {os.path.join(repo_root, rid_of[j].split("::", 1)[0]) for j in ran})
+        if missing:
+            raise ValueError(f"found no compiled classes for {', '.join(missing)} after the build: "
+                             "a custom build directory isn't supported yet")
         # every test that should have run has an outcome: one without (a test JVM that died, a
         # fork that never reported) has no coverage to tell from a test that covered nothing
         lost = [j for j in ran if j not in finished]
@@ -1492,21 +1494,23 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
     return ":".join(sorted(tops)) or "*"
 
 
-def _jvm_modules_without_classes(cwd: str, class_dirs: list[str]) -> list[str]:
-    """The modules (a folder with a pom.xml or build.gradle and JVM sources under its `src/`) none
-    of `class_dirs` belongs to: built somewhere we don't read, so their coverage would be lost."""
-    out = []
-    for dirpath, dirnames, files in os.walk(cwd):
-        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".gradle", "target", "build")
-                       and not d.startswith(".")]
-        if not {"pom.xml", "build.gradle", "build.gradle.kts"} & set(files):
+def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
+    """The modules (the nearest folder with a pom.xml or build.gradle) of `test_files` -- tests that
+    ran -- none of `class_dirs` belongs to: built somewhere we don't read, so their coverage would
+    be lost. Modules the run didn't include (a profile, an example) aren't checked."""
+    out = set()
+    top = os.path.abspath(cwd)
+    for f in test_files:
+        d = os.path.dirname(os.path.abspath(f))
+        while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
+                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+            d = os.path.dirname(d)
+        if not d.startswith(top):
             continue
-        src = os.path.join(dirpath, "src")
-        has_sources = any(f.endswith(test_impact.JVM_SOURCES) for _, _, fs in os.walk(src) for f in fs)
-        if has_sources and not any(d.startswith(os.path.join(dirpath, "target") + os.sep)
-                                   or d.startswith(os.path.join(dirpath, "build") + os.sep) for d in class_dirs):
-            out.append(os.path.relpath(dirpath, cwd))
-    return out
+        if not any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
+                   for c in class_dirs):
+            out.add(os.path.relpath(d, top))
+    return sorted(out)
 
 
 def _jvm_class_dirs(cwd: str) -> list[str]:

@@ -2006,9 +2006,11 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
             # only added code: its own lines, not the doc comment or blank line written beside it --
             # outside any function those would count as a change to the file's load-time code
             lines = inert("new", new_path)
+            if lines is None:  # no source to place each added line in the hunk (context lines too): all of it
+                keep.setdefault(new_path, []).append((c, c + d - 1))
             run = None
-            for k in range(c, c + d):
-                code_line = (k not in lines) if lines is not None else not _inert_line(new_path, added[k - c])
+            for k in range(c, c + d) if lines is not None else ():
+                code_line = k not in lines
                 if code_line and run is None:
                     run = k
                 elif not code_line and run is not None:

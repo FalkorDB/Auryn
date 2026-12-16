@@ -1357,11 +1357,13 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
 
 
 def test_a_jvm_module_built_elsewhere_is_reported(tmp_path):
-    for mod, out in (("a", "target/classes"), ("b", "out/classes")):
-        (tmp_path / mod / "src/main/java").mkdir(parents=True)
-        (tmp_path / mod / "src/main/java/X.java").write_text("class X {}\n")
+    for mod, out in (("a", "target/classes"), ("b", "out/classes"), ("examples", None)):
+        (tmp_path / mod / "src/test/java").mkdir(parents=True)
+        (tmp_path / mod / "src/test/java/XTest.java").write_text("class XTest {}\n")
         (tmp_path / mod / "pom.xml").write_text("<project/>\n")
-        (tmp_path / mod / out).mkdir(parents=True)
-    (tmp_path / "pom.xml").write_text("<project/>\n")  # the aggregator: no sources of its own
+        if out:
+            (tmp_path / mod / out).mkdir(parents=True)
+    (tmp_path / "pom.xml").write_text("<project/>\n")
     dirs = test_collect._jvm_class_dirs(str(tmp_path))
-    assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs) == ["b"]
+    ran = {str(tmp_path / m / "src/test/java/XTest.java") for m in ("a", "b")}  # examples: not in this run
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), dirs, ran) == ["b"]
