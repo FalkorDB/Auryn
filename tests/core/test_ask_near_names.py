@@ -4,7 +4,10 @@ symbol), and a name with no near name gets a text search of each project's files
 
 from __future__ import annotations
 
+import time
+
 from auryn.core import ask as ask_mod
+from auryn.core import text_search
 
 _PARSE = """public static parseBool(value: string): boolean {
   return value === 'true';
@@ -146,3 +149,15 @@ def test_a_nearest_name_with_a_backslash_is_put_in_as_written(graph):
                 {"id": "php://r/ns.Queue\\Worker", "name": "Queue\\Worker"})
     answer = ask_mod.ask(graph, "how does App\\Queue work")
     assert answer.startswith("no symbol is named App\\Queue; the nearest name in the graph is Queue\\Worker:"), answer
+
+
+def test_the_text_search_skips_hidden_files_and_links(tmp_path):
+    # like a grep's defaults: a hidden file and a link out of the project are not read
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("token = read('api_token_key')\n")
+    (proj / ".local_notes").write_text("API_TOKEN_KEY=abc\n")
+    (tmp_path / "outside.txt").write_text("api_token_key = xyz\n")
+    (proj / "notes.txt").symlink_to(tmp_path / "outside.txt")
+    hits, whole = text_search.search(proj, ["api_token_key"], time.monotonic() + 5)
+    assert whole and [h[0] for h in hits] == ["app.py"], hits

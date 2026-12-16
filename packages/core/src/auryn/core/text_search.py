@@ -50,7 +50,7 @@ def pattern(term: str) -> re.Pattern:
 def search(folder: Path, terms: list[str], deadline: float) -> tuple[list[tuple[str, list[int], set[str], str]], bool]:
     """(path relative to `folder`, first line numbers, terms found, first matching line) for each file
     holding any term, and whether every file was read: the walk stops at `deadline` (a
-    time.monotonic() value)."""
+    time.monotonic() value). Hidden files and folders and links are not read."""
     pats = [(t, pattern(t)) for t in terms]
     anyterm = re.compile("|".join(f"(?:{p.pattern})" for _, p in pats), re.IGNORECASE)
     hits = []
@@ -60,7 +60,8 @@ def search(folder: Path, terms: list[str], deadline: float) -> tuple[list[tuple[
             if time.monotonic() > deadline:
                 return hits, False
             path = Path(base) / name
-            if any(name.endswith(s) for s in _SKIP_SUFFIXES):
+            # like a grep's defaults: no hidden file (`.env`), and no link out of the project
+            if name.startswith(".") or path.is_symlink() or any(name.endswith(s) for s in _SKIP_SUFFIXES):
                 continue
             try:
                 if path.stat().st_size > _MAX_FILE_BYTES:
