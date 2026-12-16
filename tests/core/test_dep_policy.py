@@ -153,3 +153,37 @@ def test_working_tree_diff_includes_only_selected_ignored_dependencies(tmp_path,
     source = WorkingTreeSource(tmp_path, SourceFilter.build(exclude_dirs=["excluded"]))
 
     assert source.changed_since(base, ".py")["added"] == (["vendor/dep.py"] if include_deps else [])
+
+
+def test_worktree_stamp_preserves_dependency_removed_after_read(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from auryn.core.incremental_scoped import _worktree_changeset, stamp_worktree
+
+    removed = "vendor/removed.py"
+    kept = "vendor/kept.py"
+    repo = git.Repo.init(str(tmp_path))
+    _build(tmp_path, {
+        ".gitignore": "vendor/\noutput/\n", "main.py": "pass\n",
+        removed: "def gone(): pass\n", kept: "def kept(): pass\n",
+        "output/ignored.py": "pass\n",
+    })
+    repo.index.add([".gitignore", "main.py"])
+    base = repo.index.commit("init").hexsha
+    monkeypatch.setenv(dep_policy.ENV, "1")
+    source = WorkingTreeSource(tmp_path)
+    files = dict(source.list_files(base, ".py", set()))
+    assert source.read_blob(files[removed]) == b"def gone(): pass\n"
+    (tmp_path / removed).unlink()
+
+    writer = Mock()
+    stamp_worktree(writer, "project", source, (".py",))
+    dirty_paths = set(json.loads(writer.query.call_args.args[1]["dirty"]))
+    assert dirty_paths == {removed, kept}
+
+    next_source = WorkingTreeSource(tmp_path)
+    raw = next_source.changed_since(base, ".py")
+    changes = _worktree_changeset(next_source, raw, dirty_paths)
+    assert changes.deleted == [removed]
+    assert changes.modified == [kept]

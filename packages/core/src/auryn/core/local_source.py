@@ -261,5 +261,12 @@ class WorkingTreeSource(LocalDirectorySource):
             # Git has no baseline for these files. Treat currently eligible ones as dirty so
             # they are refreshed, and so stamp_worktree remembers them for future deletions.
             visible = {rel for rel, _ in self.list_files(base_commit, suffix, set())}
-            changes["added"].extend(rel for rel in self._ignored_dependency_paths(repo) if rel in visible)
+            ignored = set(self._ignored_dependency_paths(repo))
+            for rel in sorted(visible):
+                if rel in ignored:
+                    changes["added"].append(rel)
+                elif DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]) and not (self._root / rel).is_file():
+                    # Retain a dependency read from the snapshot if it vanished before stamping.
+                    # The next incremental sync will classify the persisted path as deleted.
+                    changes["deleted"].append(rel)
         return changes
