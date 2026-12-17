@@ -668,7 +668,10 @@ def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
                                  "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
     n = len(TESTS.splitlines())
     helper = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}, test_list=listed)
-    assert helper.tests == {} and len(helper.uncovered) == 1
+    # not a test itself: nothing calls it, and no coverage run measured the test file, so the tests
+    # beside it run instead
+    assert "pkg/tests/test_lib.py::test_helper_not_collected" not in helper.tests
+    assert set(helper.tests) <= set(listed) and helper.tests and len(helper.uncovered) == 1  # still flagged
     assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
         graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
     js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
@@ -965,7 +968,9 @@ def test_a_shared_graph_selects_only_this_projects_tests(graph, tmp_path):
     rep = test_impact.ingest_coverage(graph, COVERAGE, project="aa")
     assert (rep.nodes, rep.unresolved) == (2, [])  # without a project, every test is ambiguous
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="bb")
-    assert sel.tests == {}  # b's helper: no coverage recorded for b
+    # b's helper: no coverage recorded for b, so nothing says who runs it -- b's tests that import it
+    assert sel.tests == {t: ["imports pkg/lib.py, which no coverage run measured"]
+                         for t in ("pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area")}
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="aa")
     assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
     graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.last_failed = true")
@@ -1849,6 +1854,246 @@ def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tm
     lo = text[:at].count("\n") + 2
     sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
     assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests
+
+
+def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests(graph, tmp_path):
+    """A stylesheet or data file the application loads, its tests kept in a folder apart: its own
+    folder holds no tests, so it selects those of the nearest folder above that does -- and every
+    test when only the repository root does. A file in a folder with tests keeps that folder's."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])                 # widened to pkg/
+    (root / "web" / "static").mkdir(parents=True)
+    (root / "web" / "views.py").write_text("def index():\n    return open('static/app.css').read()\n")
+    (root / "ci" / "scripts").mkdir(parents=True)
+    (root / "ci" / "scripts" / "gate.py").write_text("def gate():\n    return 0\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_lib.py::test_area": {
+        **COVERAGE["pkg/tests/test_lib.py::test_area"], "web/views.py": {2}}})
+    sel = test_impact.select_tests(graph, {"web/static/app.css": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, ["web/static/app.css"])        # among code tests run: up to the root
+    # among code no test runs (CI scripts): no folder it climbs to is read by a test run
+    sel = test_impact.select_tests(graph, {"ci/scripts/gate.yml": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, [])
+    # a folder with no code and no tests (CI, deployment): read by no test run
+    for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
+        sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+        assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
+    """A test helper the coverage never saw run (it runs in the test runner's own process, the run
+    measured the application's): its callers may be missing from CALLS (a call through an untyped
+    value), so the tests whose files import it, directly or through another file, are selected.
+    Code in a file the run did measure, which no test entered, is still only flagged."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text("export function seed(x: number) {\n  return x * 2;\n}\n")
+    (root / "src" / "page.ts").write_text("import { seed } from './helper';\nexport const page = { seed };\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\nimport { page } from './page';\n\n"
+        "it('multiplies', () => {\n  expect(mul(page.seed(1), 3)).toBe(6);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helpers", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/helper.ts": [(2, 2)]}, source_root=str(root))
+    assert list(sel.tests) == ["src/other.test.ts"]
+    assert "which no coverage run measured" in sel.tests["src/other.test.ts"][0]
+    # an import picks the candidates but doesn't show `seed` runs: it stays flagged
+    assert sel.uncovered == ["ts://proj/module/src/helper.ts.func.seed(x)"]
+
+
+def test_unmeasured_helpers_reach_callback_only_specs_and_module_level_changes(graph, tmp_path):
+    """Review cases: a spec of callbacks only, not marked by any coverage run, is still found among
+    an unmeasured helper's importers by its name; and a changed constant in an unmeasured file that
+    also defines functions selects the importers too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text(
+        "export const LIMIT = 3;\nexport function seed(x: number) {\n  return x * LIMIT;\n}\n")
+    (root / "src" / "fresh.test.ts").write_text(
+        "import { seed } from './helper';\n\nit('seeds', () => {\n  expect(seed(1)).toBe(3);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))  # fresh.test.ts never ran
+    for lines in ([(3, 3)], [(1, 1)]):  # in the function; the module-level constant
+        sel = test_impact.select_tests(graph, {"src/helper.ts": lines}, source_root=str(root))
+        assert list(sel.tests) == ["src/fresh.test.ts"], lines
+
+
+def test_the_folder_climb_skips_tests_the_runner_does_not_list(graph, tmp_path):
+    """A widened folder whose only test is one the runner's list no longer has does not stop the
+    climb with nothing to run: the search goes on to the root, everything."""
+    root, _ = _repo(tmp_path)
+    (root / "other").mkdir()
+    (root / "other" / "test_x.py").write_text("def test_x():\n    pass\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    listed = ["other/test_x.py::test_x"]  # pkg's recorded tests are gone from the runner's list
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]}, test_list=listed)
+    assert sel.run_all == ["pkg/assets/style.css"]
+
+
+def test_a_test_suites_own_data_selects_its_tests_when_only_the_code_under_test_is_measured(graph, tmp_path):
+    """Valkey's shape: Tcl tests drive a C server, and the coverage names only the server's code --
+    never a line of the test tree. A config or data file under the tests' own folder
+    (tests/assets/default.conf, read by every server the tests start) climbs to the folder holding
+    the tests, measured or not."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    only_code = {t: {p: ls for p, ls in cov.items() if not p.startswith("pkg/tests/")} for t, cov in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, only_code)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/assets/default.conf": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_helper_the_tests_run_as_a_process_selects_the_tests_beside_it(graph, tmp_path):
+    """A script the suite starts as its own process (Valkey's `exec tclsh tests/helpers/gen_write_load.tcl`)
+    is neither called nor imported by any test, and no coverage run measures it: a change to it
+    falls back to the tests of the folder holding it, rather than to nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "helpers").mkdir()
+    (root / "pkg" / "tests" / "helpers" / "gen_load.py").write_text("def main():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/helpers/gen_load.py": [(2, 2)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_deleted_spec_does_not_stop_the_folder_climb(graph, tmp_path):
+    """The folder's only spec was deleted in the same change (the graph still has it): the climb
+    passes it by and reaches the tests above, rather than selecting it and then dropping it."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text("test('only', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/style.css": [(1, 1)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 1)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_suite_known_only_by_its_file_names_is_reached_by_the_climb(graph, tmp_path):
+    """No coverage and no marks for the e2e suite: a change to its data still finds its specs by name."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e" / "assets").mkdir(parents=True)
+    (root / "e2e" / "fresh.spec.ts").write_text("test('x', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"e2e/assets/data.json": [(1, 1)]})
+    assert sel.run_all == [] and any(t.startswith("e2e/fresh.spec.ts") for t in sel.tests)
+
+
+def test_a_helper_inside_a_changed_spec_runs_only_that_spec(graph, tmp_path):
+    """The test runner's own process is unmeasured (Playwright), so a spec's helper function is
+    code no coverage saw; the spec changed, so its tests run -- no wider climb."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e").mkdir()
+    (root / "e2e" / "a.spec.ts").write_text("function setup() {\n  return 1;\n}\ntest('a', () => setup());\n")
+    (root / "e2e" / "b.spec.ts").write_text("test('b', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for line in (2, 4):  # in the helper, and in a test's callback (module-level to the graph)
+        sel = test_impact.select_tests(graph, {"e2e/a.spec.ts": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [] and not any(t.startswith("e2e/b.spec.ts") for t in sel.tests), line
+        assert any(t.startswith("e2e/a.spec.ts") for t in sel.tests), line
+
+
+def test_a_deleted_importer_does_not_stand_in_for_the_folder_fallback(graph, tmp_path):
+    """An unmeasured helper's only importing spec is deleted in the same change (the graph still has
+    it): the selection falls back to the live tests, rather than to the deleted spec and then nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "helper.ts").write_text("export function h() {\n  return 1;\n}\n")
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text(
+        "import { h } from './helper';\ntest('only', () => h());\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.ts": [(2, 2)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 2)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_caller_does_not_stand_in_for_the_fallback(graph, tmp_path):
+    """An unmeasured helper's only CALLS caller is a test this change deletes: the walk finds no
+    test that will run, so the folder fallback selects the live tests instead of nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "__init__.py").write_text("")
+    (root / "pkg" / "tests" / "sub" / "helper.py").write_text("def h():\n    return 1\n")
+    (root / "pkg" / "tests" / "sub" / "test_only.py").write_text(
+        "from pkg.tests.sub.helper import h\n\n\ndef test_only():\n    h()\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    # it ran (a marked test) but no coverage run measured the helper
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/sub/test_only.py::test_only": {"pkg/lib.py": {2}}})
+    listed = ["pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter",
+              "pkg/tests/sub/test_only.py::test_only"]  # the list still names it (stale)
+
+    def head(path):  # the change's new side: the test file is gone
+        f = root / path
+        return None if path.endswith("test_only.py") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.py": [(2, 2)],
+                                           "pkg/tests/sub/test_only.py": [(1, 5)]},
+                                   source_root=head, test_list=listed)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    assert sel.run_all == [] and len(sel.uncovered) == 1  # nearby tests run; none known to reach h
+
+
+def test_a_package_runner_config_with_importers_still_reaches_its_folder(graph, tmp_path):
+    """A runner's config (jest.config.ts) is loaded for every test of its package: a spec importing
+    it doesn't bound its reach, so the folder's tests run too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text("export default { testTimeout: 5000 };\n")
+    (root / "src" / "cfg.test.ts").write_text(
+        "import cfg from './jest.config';\n\nit('reads', () => {\n  expect(cfg).toBeTruthy();\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(1, 1)]}, source_root=str(root))
+    assert "src/cfg.test.ts" in sel.tests and len(sel.tests) > 1, sel.tests
+
+
+def test_a_runner_config_that_defines_a_function_still_reaches_its_folder(graph, tmp_path):
+    """The same config with a helper in it, which one test's coverage saw run: the change still
+    reaches every test of its folder, not just that one."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text(
+        "function timeout() {\n  return 5000;\n}\nexport default { testTimeout: timeout() };\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {**TS_COVERAGE, "src/other.test.ts": {**TS_COVERAGE["src/other.test.ts"], "src/jest.config.ts": {1, 2}}}
+    test_impact.ingest_coverage(graph, cov, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(2, 2)]}, source_root=str(root))
+    assert {"src/math.test.ts", "src/other.test.ts", "src/table.test.ts"} <= set(sel.tests), sel.tests
 
 
 def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):

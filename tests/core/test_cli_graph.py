@@ -205,8 +205,8 @@ def _commit_all(repo, msg):
 
 def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, tmp_path):
     """The coverage was recorded at M0; main's M1 added f and its test, not recorded yet (or the
-    branch was rebased onto it). A branch off M1 edits f: from M1, f looks untested and no test
-    runs; from M0, the coverage's commit, test_f is a new test and runs."""
+    branch was rebased onto it). A branch off M1 edits f: from M0, the coverage's commit, test_f is
+    a new test and runs; from M1 it runs only because no coverage run measured f.py."""
     root = tmp_path / "r"
     (root / "pkg").mkdir(parents=True)
     (root / "pkg" / "__init__.py").write_text("")
@@ -236,7 +236,9 @@ def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, 
     test_impact.set_coverage_commit(graph, m1)
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,
                                                   "--json"]).stdout)
-    assert out["diffed_from"] == m1 and out["tests"] == {}
+    # f.py was never measured (added after the coverage run): the test importing it still runs
+    assert out["diffed_from"] == m1 and out["tests"] == {"tests/test_f.py::test_f": [
+        "imports pkg/f.py, which no coverage run measured"]}
     # a commit this clone lacks: run everything rather than guess
     test_impact.set_coverage_commit(graph, "1" * 40)
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,

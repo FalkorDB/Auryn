@@ -1450,6 +1450,7 @@ class TestList:
 
     def __init__(self, ids: Iterable[str], resolver: "_TestResolver", spans: dict[str, list[Span]]):
         self.ids = sorted({_PARAMS.sub("", r) for r in ids})
+        self.id_set = set(self.ids)
         self.by_node: dict[str, set[str]] = defaultdict(set)
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
@@ -1856,6 +1857,20 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     return out
 
 
+def _tests_importing(graph, spans: dict[str, list[Span]], modules: dict[str, str], path: str,
+                     listed: TestList | None = None, project: str | None = None) -> list[str]:
+    """Runner ids of the tests in every file that imports `path`, directly or through other files
+    (IMPORTS, up to _STATIC_DEPTH files back)."""
+    mid = modules.get(path)
+    if not mid:
+        return []
+    files = [f for (m, f) in graph.ro_query(
+        f"MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
+        "RETURN DISTINCT m.id, coalesce(m.path, m.file_path)", {"id": mid}).result_set
+             if f and in_project(m, project)]  # a shared graph's other repos import it too
+    return _tests_in_files(graph, spans, files, listed, project) if files else []
+
+
 def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                     listed: TestList | None = None, project: str | None = None) -> list[str]:
     """Runner ids of every test defined or run in `files`, whether or not a coverage run saw it: a
@@ -1871,6 +1886,12 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked = [r for tids in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
+    # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test -- or,
+    # not marked yet, a file named like one (its path is its runner id)
+    marked += [f for f in files if looks_like_test_file(f)]
+    marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
+                                              "RETURN m.id, m.test_ids", files)
+               if in_project(mid, project) for r in tids or ()] if files else []
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
@@ -2353,6 +2374,101 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
+    measured_paths: set[str] | None = None
+
+    def measured_set() -> set[str]:
+        """The files any test was seen to run code of (a function, or the file's own node), and
+        every folder above them ("" for the root): what the coverage run measured."""
+        nonlocal measured_paths
+        if measured_paths is None:
+            where = {x.id: p for p, xs in spans.items() for x in xs} | {m: p for p, m in modules.items()}
+            ran = {i for (i,) in graph.ro_query(f"MATCH ()-[:{COVERS}]->(n:Entity) RETURN DISTINCT n.id").result_set}
+            ran |= {i for (i,) in graph.ro_query(  # code that ran as the tests loaded it
+                "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set}
+            files = {where[i] for i in ran if i in where}
+            out = set(files)
+            for f in files:
+                while f:
+                    f = posixpath.dirname(f)
+                    out.add(f)
+            measured_paths = out
+        return measured_paths
+
+    measured_files: dict[str, bool] = {}
+
+    def measured(path: str) -> bool:
+        """Whether a test was seen to run code of `path`: an index seek per node of the file, not
+        the whole-graph scan the folder climb needs (measured_set)."""
+        if measured_paths is not None:
+            return path in measured_paths
+        if path not in measured_files:
+            ids = [x.id for x in spans.get(path, ())] + ([modules[path]] if path in modules else [])
+            measured_files[path] = bool(ids) and bool(graph.ro_query(
+                f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._import_time = true "
+                f"OR ()-[:{COVERS}]->(n) RETURN n.id LIMIT 1", {"ids": ids}).result_set)
+        return measured_files[path]
+
+    def live(rid: str) -> bool:
+        """Not a test deleted in this change (by id, or by its file when known only by name)."""
+        return rid not in gone and rid.split("::", 1)[0] not in gone
+
+    def runs_own_tests(path: str) -> bool:
+        """A changed test file whose own tests are selected and will run (not deleted, not left out
+        of the runner's list): code in it needs nothing wider."""
+        return path in test_files and any(r.split("::", 1)[0] == path and live(r) and _runnable(r, listed)
+                                          for r in sel.tests)
+
+    def live_importers(path: str) -> list[str]:
+        """The tests importing `path`, less those this change deletes: a deleted importer must
+        not stand in for the folder fallback (_drop_gone would leave nothing)."""
+        return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
+
+    def by_folder(path: str, scope: str) -> bool:
+        """The tests of the changed file's folder. A folder with none but with code the tests run
+        (an app's stylesheet or data file, which that code may load, its tests kept apart in tests/
+        or e2e/), or within a test suite's own tree (its data, a helper it runs as a process),
+        widens to the nearest folder holding tests -- every test, when only the root does. A folder
+        with neither (CI scripts, deployment files) stops it: no test run reads it. True when it
+        selected something."""
+        candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
+        while scope:
+            found = [r for tids in _marked(graph, project) for r in tids
+                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
+            found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
+                                     listed, project)
+            found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
+                     if live(r) and _runnable(r, listed)]
+            if found:
+                sel.add(found, f"{path} changed")
+                return True
+            up = posixpath.dirname(scope)
+            if up and up not in measured_set() and up not in test_dirs():
+                return False  # neither code the tests run nor tests there that could read it
+            if not up and scope not in measured_set():
+                return False
+            scope = up
+        sel.run_all.append(path)
+        return True
+
+    tests_at: set[str] | None = None
+
+    def test_dirs() -> set[str]:
+        """Every folder holding a test (a file of tests, as marked or listed), and those above it:
+        a test suite's own data and helpers (tests/assets, tests/helpers) are read by its tests,
+        whatever the coverage measured (a C server's coverage names no Tcl or Python test code)."""
+        nonlocal tests_at
+        if tests_at is None:
+            files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+            files |= {r.split("::", 1)[0] for r in (listed.ids if listed else ())}
+            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f)}  # named as tests
+            out: set[str] = set()
+            for f in files:
+                while f:
+                    f = posixpath.dirname(f)
+                    out.add(f)
+            tests_at = out
+        return tests_at
+
     listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
@@ -2400,6 +2516,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
+        if file_spans and _RUNNER_CONFIG.search(posixpath.basename(path)) and not _is_doc(path):
+            # a runner's config is loaded for every test of its folder, whatever it defines
+            by_folder(path, _non_code_scope(path))
         if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
                                           source_root, project, decl_spans, old_root, modules, spans)
@@ -2448,6 +2567,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
+            if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
+                sel.add(live_importers(path),
+                        f"imports {path}, which no coverage run measured")
+            if not symbols and path in modules and not measured(path) and not _is_doc(path):
+                # code no test was seen to load (a module of constants, a script): as for unmeasured
+                # code in a function, the tests whose files import it -- and with none (a runner's
+                # or a framework's config, loaded by a tool), the folder rules below
+                importing = live_importers(path)
+                if importing:
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                    if not _RUNNER_CONFIG.search(posixpath.basename(path)):
+                        continue  # a runner's config (jest.config.ts) also reaches its folder's tests
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
@@ -2461,11 +2592,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
-                for tids in _marked(graph, project):
-                    sel.add([r for r in tids if r == scope or r.startswith(scope + "/")
-                             or r.startswith(scope + "::")], f"{path} changed")
-                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed,
-                                        project), f"{path} changed")
+                by_folder(path, scope)
             continue
         if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
             sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
@@ -2488,6 +2615,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
                 sel.add(_tests_in_files(graph, spans, [path], listed, project), f"{path}:{lo} outside any function")
+                if not measured(path):  # no test was seen to load it: the tests importing it
+                    importing = live_importers(path)
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                    if not importing and not _is_doc(path) and not runs_own_tests(path):  # a process
+                        by_folder(path, _non_code_scope(path))
     # tests the change removed (deleted or renamed), and the functions no test runs any more
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
         "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
@@ -2580,15 +2712,35 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if fid in covered:
             continue
-        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
+        if (not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path)))
+                and measured(s.path)):
             # existing code no test ran: the tests that ran its (unchanged) callers did not enter it
             # before and do not now -- what could make them (an edited caller, a changed constant)
             # is in the diff too and selects its own tests. Flagged, not walked.
             sel.uncovered.append(fid)
             continue
-        reached = _tests_reaching(graph, fid)
+        # new code, or code in a file no test was ever seen to run a line of: that file was most
+        # likely outside what the coverage measured (a helper running in the test runner's own
+        # process, while the run recorded the application's) -- so its callers say who runs it
+        # only tests that will run count as reaching it: a deleted or unlisted caller must not stand
+        # in for the fallbacks below
+        reached = [kept for tids in _tests_reaching(graph, fid)
+                   if (kept := [r for r in tids if live(r) and _runnable(r, listed)])]
         for tids in reached:
             sel.add(tids, f"reaches {s.name} over CALLS")
+        if not measured(s.path):
+            # calls through a value the fast pass can't type are missing from CALLS; an import
+            # isn't: every test whose file imports this one, directly or through others
+            importing = live_importers(s.path)
+            sel.add(importing, f"imports {s.path}, which no coverage run measured")
+            # an import picks candidates; it doesn't show this function runs: unless a caller does,
+            # it stays flagged uncovered (--fail-on-uncovered)
+            if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
+                reached = True
+            elif not reached and not importing:  # nothing calls or imports it (run as a process,
+                # loaded by a tool):
+                # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
+                by_folder(s.path, _non_code_scope(s.path))
         if not reached:
             sel.uncovered.append(fid)
     return _drop_unlisted(_drop_gone(sel, gone), listed)
@@ -2622,10 +2774,23 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
 
 
 def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
-    """Test files deleted in the change: no path of the selection may name them."""
-    for rid in gone:
-        sel.tests.pop(rid, None)
+    """Test files deleted in the change: no path of the selection may name them (by test id, or by
+    the file's path when the file was known only by its name)."""
+    for rid in [r for r in sel.tests if r in gone or r.split("::", 1)[0] in gone]:
+        del sel.tests[rid]
     return sel
+
+
+# a test runner's or a build tool's configuration file: loaded for every test of its folder
+_RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
+
+
+def _runnable(rid: str, listed: TestList | None) -> bool:
+    """Whether the runner takes `rid`: always without its list; with it, if listed or in a
+    language the list doesn't speak for (see _drop_unlisted)."""
+    if listed is None:
+        return True
+    return rid in listed.id_set or _PARAMS.sub("", rid) in listed.id_set or not listed.covers(rid.split("::", 1)[0])
 
 
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
