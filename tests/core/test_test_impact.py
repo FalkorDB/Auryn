@@ -1865,9 +1865,16 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
     assert (sorted(sel.tests), sel.run_all) == (both, [])                 # widened to pkg/
     (root / "web" / "static").mkdir(parents=True)
     (root / "web" / "views.py").write_text("def index():\n    return open('static/app.css').read()\n")
+    (root / "ci" / "scripts").mkdir(parents=True)
+    (root / "ci" / "scripts" / "gate.py").write_text("def gate():\n    return 0\n")
     _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_lib.py::test_area": {
+        **COVERAGE["pkg/tests/test_lib.py::test_area"], "web/views.py": {2}}})
     sel = test_impact.select_tests(graph, {"web/static/app.css": [(1, 1)]})
-    assert (sel.tests, sel.run_all) == ({}, ["web/static/app.css"])        # among code, no tests above
+    assert (sel.tests, sel.run_all) == ({}, ["web/static/app.css"])        # among code tests run: up to the root
+    # among code no test runs (CI scripts): no folder it climbs to is read by a test run
+    sel = test_impact.select_tests(graph, {"ci/scripts/gate.yml": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, [])
     # a folder with no code and no tests (CI, deployment): read by no test run
     for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
         sel = test_impact.select_tests(graph, {path: [(1, 1)]})

@@ -2345,6 +2345,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
+    measured_paths: set[str] | None = None
+
+    def measured_set() -> set[str]:
+        """The files any test was seen to run code of (a function, or the file's own node), and
+        every folder above them ("" for the root): what the coverage run measured."""
+        nonlocal measured_paths
+        if measured_paths is None:
+            where = {x.id: p for p, xs in spans.items() for x in xs} | {m: p for p, m in modules.items()}
+            files = {where[i] for (i,) in graph.ro_query(
+                f"MATCH ()-[:{COVERS}]->(n:Entity) RETURN DISTINCT n.id").result_set if i in where}
+            out = set(files)
+            for f in files:
+                while f:
+                    f = posixpath.dirname(f)
+                    out.add(f)
+            measured_paths = out
+        return measured_paths
+
+    def measured(path: str) -> bool:
+        return path in measured_set()
+
     listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
@@ -2440,6 +2461,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
+            if not symbols and path in modules and not measured(path) and not _is_doc(path):
+                # code no test was seen to load (a module of constants, a script): as for unmeasured
+                # code in a function, the tests whose files import it -- and with none (a runner's
+                # or a framework's config, loaded by a tool), the folder rules below
+                importing = _tests_importing(graph, spans, modules, path, listed, project)
+                if importing:
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                    continue
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
@@ -2453,11 +2482,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
-                # the tests of its folder. A folder with none but with code (an app's stylesheet or
-                # data file, which that code may load, its tests kept apart in tests/ or e2e/) widens
-                # to the nearest folder holding tests -- every test, when only the root does. A
-                # folder with neither (CI or deployment files) is read by no test run.
-                code = [p for p in set(spans) | set(modules) if not _is_doc(p)]
+                # the tests of its folder. A folder with none but with code the tests run (an app's
+                # stylesheet or data file, which that code may load, its tests kept apart in tests/
+                # or e2e/) widens to the nearest folder holding tests -- every test, when only the
+                # root does. A folder no test runs code of (CI scripts, deployment files) stops it.
                 while scope:
                     found = [r for tids in _marked(graph, project) for r in tids
                              if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
@@ -2467,8 +2495,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         sel.add(found, f"{path} changed")
                         break
                     up = posixpath.dirname(scope)
-                    if not any(p.startswith(up + "/" if up else scope + "/") for p in code):
-                        break  # no code there that could read it
+                    if (up or scope) not in measured_set():
+                        break  # no code the tests run there that could read it
                     scope = up
                 else:
                     sel.run_all.append(path)
@@ -2528,16 +2556,6 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
-    measured_files: dict[str, bool] = {}
-
-    def measured(path: str) -> bool:
-        """Whether any test was seen to run any of the file's code: its functions or its own node."""
-        if path not in measured_files:
-            fids = [x.id for x in spans.get(path, ())] + ([modules[path]] if path in modules else [])
-            measured_files[path] = bool(fids) and bool(_rows(
-                graph, f"UNWIND $ids AS id MATCH (:Entity {{id: id}})<-[:{COVERS}]-() RETURN id LIMIT 1", fids))
-        return measured_files[path]
-
     covered: set[str] = set()
     for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
                                   "RETURN f.id, t.test_ids", ids):
