@@ -1365,9 +1365,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             analyzed = json.load(fh)
         tests, test_sources = analyzed["tests"], analyzed.get("classes", {})
         # a project class that ran from a class directory we didn't read: its coverage would be lost
-        elsewhere = sorted(n for n in analyzed.get("unmatched", ())
-                           if any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
-                           or (n.endswith("Kt") and n[:-2] + ".kt" in sources))
+        elsewhere = _jvm_unread_project_classes(analyzed.get("unmatched", ()), sources)
         if elsewhere:
             raise ValueError(f"{len(elsewhere)} project classes ran whose coverage can't be read -- built in a "
                              "directory not read (a custom build directory isn't supported yet), without debug "
@@ -1517,6 +1515,23 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
                     names = {stem, stem + "Kt"} | set(_JVM_TYPE_DECL.findall(_read(os.path.join(cwd, rel, f))))
                     tops.update(n for name in names for n in (name, name + "$*"))
     return ":".join(sorted(tops)) or "*"
+
+
+# Classes made at run time, with no class file: Spring's and other CGLIB proxies (`Foo$$SpringCGLIB$$0`),
+# lambdas (`Foo$$Lambda`), ByteBuddy, Hibernate, Mockito and Javassist subclasses. Their code is
+# generated, not the project's source; the class they stand in for has its own class file and coverage.
+# By each generator's marker: a bare `$$` is also in compiled classes (Scala's `A$$anon$1`, Kotlin's
+# `A$run$$inlined$map$1`), which have class files and must not be let off.
+_JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\w*CGLIB|Lambda)|\$\$_javassist_"
+                            r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
+
+
+def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
+    """The classes that ran without a class file read whose source is the project's: built somewhere
+    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't."""
+    return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
+        any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
+        or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
