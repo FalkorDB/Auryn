@@ -2058,7 +2058,26 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     if text is None:
         return False
     paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M)
-    return path.rstrip("/") in {p.rstrip("/") for p in paths}
+    return path.rstrip("/") in {_config_value(p).rstrip("/") for p in paths}
+
+
+def _config_value(raw: str) -> str:
+    """A git-config value as git reads it: double quotes group (`path = "deps/a b"`), and a
+    backslash escapes the next character."""
+    out, quoted, i = [], False, 0
+    while i < len(raw):
+        c = raw[i]
+        if c == '"':
+            quoted = not quoted
+        elif c == "\\" and i + 1 < len(raw):
+            i += 1
+            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(raw[i], raw[i]))
+        elif c in "#;" and not quoted:
+            break  # a comment
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
 
 
 def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]:
