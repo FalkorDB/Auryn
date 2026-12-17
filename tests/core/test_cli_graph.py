@@ -602,3 +602,10 @@ def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(mo
     bad = repo.head.commit.hexsha
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
     assert res.exit_code != 0 and "always" in res.output
+    # a change that needs every test anyway: the bad rule can't block that answer
+    (root / "pyproject.toml").write_text("[project]\nname = 'r'\n")
+    repo.git.add(A=True)
+    repo.git.commit("-m", "build file", author="T <t@example.com>")
+    full = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", full, "--json"])
+    assert res.exit_code == 0 and json.loads(res.stdout)["run_all"], res.output

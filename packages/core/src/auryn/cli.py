@@ -1403,13 +1403,17 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                    test_list=listed, project=project, old_root=read(old_rev))
     # a runner's `always` tests join every selection: read from the side selected (head's commit,
     # the index with --staged), like the code; a malformed rule is an error, never dropped
+    # (a full run needs none of it, so a bad file can't block that)
     from auryn.core import test_collect
-    config = (read(new_rev)(test_collect.CONFIG) if new_rev is not None
-              else ((root / test_collect.CONFIG).read_text() if (root / test_collect.CONFIG).is_file() else None))
-    try:
-        always = test_collect.always_patterns(config) if config else []
-    except ValueError as e:
-        raise click.ClickException(str(e)) from e
+    always: list[str] = []
+    if not sel.run_all and not missing:
+        config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
+        config = (read(new_rev)(config_path) if new_rev is not None
+                  else ((root / test_collect.CONFIG).read_text() if (root / test_collect.CONFIG).is_file() else None))
+        try:
+            always = test_collect.always_patterns(config) if config else []
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
     test_impact.add_always(graph, sel, always, listed, project)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:

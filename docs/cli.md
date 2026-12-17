@@ -435,7 +435,7 @@ run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (l
 format = "lcov"
 jobs = 4
 timeout = 600
-always = ["test_fuzz*"]                  # optional: test ids (fnmatch) every `tests-for` selects
+always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the repository's root) every `tests-for` selects
 ```
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
