@@ -32,16 +32,17 @@ that matches exactly one symbol is folded into it, and a name a few symbols shar
 `MAX_LINKED_CANDIDATES`) links to each of them, every edge marked `resolution: several` with the count.
 Overloads (one name under one container) and a symbol nested in a same-named one (a Julia function and
 its method) count as one. Names compare exactly, except that a name stored in upper case -- how PL/SQL
-and SQL fold identifiers (`COMPUTE_TOTAL`) -- matches any case. A name matching no symbol (`reason:
-not_found`), a library's (`reason: external`) or too many (`reason: ambiguous`, with the count in
-`candidates`) keeps its placeholder.
+and SQL fold identifiers (`COMPUTE_TOTAL`) -- matches any case. A name matching no symbol keeps its
+placeholder (`reason: not_found`): a doc naming code that is gone shows as stale. A library's name
+(`external`) and one too many symbols share (`ambiguous`) link to nothing and leave no node; the stitch
+log counts them.
 
 Two kinds of document mention point at the wrong symbol too often to link by default: a bare name
 (`Backup` in a doc about a Kubernetes resource the project also models as a type) and a name several
-symbols share, however it is written. Their names keep a placeholder (`reason: kind_off`, with the count
-of matching symbols in `candidates`); ``AURYN_DOC_LINKS=all`` links them as described above. A bare name
-that only a member, a module or an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held
-back the same way, even with ``all``: the code exists, so it is never `not_found`. A path or a
+symbols share, however it is written. They link to nothing and leave no node (`kind_off` in the stitch
+log); ``AURYN_DOC_LINKS=all`` links them as described above. A bare name that only a member, a module or
+an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held back the same way, even with
+``all``: the code exists, so it is never `not_found`. A path or a
 link to a code file links by default, and so does a qualified name, a variable's member (`request.form`)
 or an import that matches one symbol.
 
@@ -172,8 +173,8 @@ class _Ref:
     module_files: frozenset[str] | None = None
 
 
-# A name that keeps its placeholder, by placeholder id: the name, how many distinct symbols matched it, and
-# whether it stays only because its kind of mention is off by default.
+# A name that links to no symbol, by placeholder id: the name, how many distinct symbols matched it, and
+# whether it is held back only because its kind of mention is off by default.
 _Unresolved = dict[str, tuple[_Ref, int, bool]]
 
 
@@ -193,10 +194,10 @@ def stitch(writer: GraphWriter) -> dict | None:
     2. **Reconcile.** A placeholder whose name matches exactly one symbol of the project is folded into
        it: its links move to the real symbol and the placeholder goes. A name 2..MAX_LINKED_CANDIDATES
        symbols share links to every one of them (`resolution: several`, `candidates` on each edge). A
-       bare name and a name several symbols share link only with ``AURYN_DOC_LINKS=all``. Any other name
-       keeps its placeholder with a `reason`: `kind_off` (a kind of mention that is off by default),
-       `ambiguous` (more symbols than that), `external` (a library the code imports, not this project's
-       code) or `not_found`.
+       bare name and a name several symbols share link only with ``AURYN_DOC_LINKS=all``. A name nothing
+       defines keeps its placeholder (`reason: not_found`). Every other name that does not link is only
+       counted, by why: `kind_off` (a kind of mention that is off by default), `ambiguous` (more symbols
+       than that) or `external` (a library the code imports, not this project's code).
     3. **Delta.** The target layer is computed in memory and diffed against the graph by fingerprint;
        only added, changed and removed edges and placeholders are written, so a sync that changed no
        document and no named symbol writes nothing."""
@@ -477,7 +478,7 @@ def _container_ids(refs, symbols) -> list[str]:
 def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, files: dict[str, str],
                found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> _Unresolved:
     """Link each name the documents write to the symbols it matches, adding the edges to `found` and the
-    counts to `outcome`; return the names that keep their placeholder."""
+    counts to `outcome`; return the names that link to no symbol."""
     all_kinds = _all_kinds()
     unresolved: _Unresolved = {}
     for pid, ref in refs.items():
@@ -600,8 +601,9 @@ def _squash(name: str) -> str:
 
 def _placeholders(writer: GraphWriter, schema: Schema, unresolved: _Unresolved,
                   found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> dict[str, dict]:
-    """The placeholder node of each name that stays unresolved, by id, with its reason counted in
-    `outcome`; every mention of it goes to `found` as an edge to the placeholder."""
+    """The placeholder node of each name nothing defines (`not_found`), by id; every mention of it goes to
+    `found` as an edge to the placeholder. Every name that stays unresolved is counted in `outcome` by its
+    reason; only a `not_found` one is written, as the stale-doc signal."""
     external = _external_names(writer, schema, [ref for ref, n, _off in unresolved.values() if n == 0])
     placeholders: dict[str, dict] = {}
     for pid, (ref, distinct, off) in unresolved.items():
@@ -609,7 +611,9 @@ def _placeholders(writer: GraphWriter, schema: Schema, unresolved: _Unresolved,
         if reason == "not_found" and _not_code(ref.name):
             continue
         outcome[reason] += 1
-        placeholders[pid] = {"name": ref.name, "resolved": False, "reason": reason, "candidates": distinct}
+        if reason != "not_found":
+            continue
+        placeholders[pid] = {"name": ref.name, "resolved": False, "reason": reason}
         for seq, label, did, text, via in ref.mentions:
             found.append((seq, edge(label, did, (PLACEHOLDER_LABEL, pid), via, "placeholder", text)))
     return placeholders

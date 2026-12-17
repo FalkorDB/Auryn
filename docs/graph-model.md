@@ -324,7 +324,7 @@ reads each doc file, and the `docs` stitch links what it names to the code.
 (Project)-[:HAS_DOCUMENT]->(Document)-[:HAS_SECTION]->(Section)-[:HAS_SECTION]->(Section)
 (Document|Section)-[:LINKS_TO]->(Document|Section)      # a relative link to another doc or heading
 (Document|Section)-[:LINKS_TO]->(code)                   # what the text names (provenance: docs-stitch)
-(Document|Section)-[:LINKS_TO]->(CodeRef)                # a name not (yet) linked: a placeholder
+(Document|Section)-[:LINKS_TO]->(CodeRef)                # a name the code does not define: a placeholder
 ```
 
 `code` is a File, a named type, a callable, a member (`Field`, `Property`, `EnumMember`, `Const`), a
@@ -334,7 +334,8 @@ its target was written (`via`: `link`, `code_span`, `import`) and how it matched
 for a link between docs; into code `path`, `line`, `name`, `variable`, `import`, or `several` with the
 number of `candidates`; `placeholder` on an edge to a `CodeRef`). The `docs` stitch owns the edges into
 code and placeholders (`provenance: docs-stitch`); the ingestor owns the links between docs.
-A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`) says why it is not linked
-(`reason`): `not_found`, `external` (a library's), `ambiguous` (more than 20 matches) or `kind_off`
-(a bare name or a name several symbols share, which link only with `AURYN_DOC_LINKS=all`). It links
-by itself when the code appears.
+A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`, `reason: not_found`) is a name the docs
+write as code that the code does not define: a possible stale doc. It links by itself when the code
+appears. A name held back by default (a bare name or one several symbols share, which link only with
+`AURYN_DOC_LINKS=all`), a library's name and a name more than 20 symbols share link to nothing and
+leave no node; the stitch log counts them.

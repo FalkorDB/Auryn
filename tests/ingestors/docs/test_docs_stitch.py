@@ -82,12 +82,18 @@ def _mentions(graph, source_name):
 
 
 def _placeholders(graph, source_name):
-    """The placeholders a document or section links to: (name, reason, candidates, span)."""
+    """The placeholders a document or section links to: (name, reason, span)."""
     rows = graph.query(
-        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t:CodeRef) RETURN t.name, t.reason, t.candidates, r.text",
+        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t:CodeRef) RETURN t.name, t.reason, r.text",
         {"n": source_name},
     ).result_set
     return sorted(tuple(r) for r in rows)
+
+
+def _held_back(graph):
+    """How many names the stitch left unlinked, by why, for the ones it writes no node for."""
+    report = stitch(GraphWriter(graph))
+    return {k: report[k] for k in ("kind_off", "ambiguous", "external")}
 
 
 def test_end_to_end_mentions(graph, tmp_path):
@@ -112,7 +118,7 @@ def test_end_to_end_mentions(graph, tmp_path):
 
 def test_by_default_only_explicit_mentions_link(graph, tmp_path, monkeypatch):
     """Paths, links, qualified names and an import in an example link; a bare name and a name several
-    symbols share keep a placeholder that says the kind is off, with how many symbols matched."""
+    symbols share link to nothing and leave no node: the stitch counts them as `kind_off`."""
     monkeypatch.delenv(ALL_LINKS_ENV)
     files = {**_FILES, "docs/example.md": "# Example\n```python\nfrom app.billing import Billing\n```\n"}
     _ingest(graph, tmp_path, files)
@@ -121,10 +127,8 @@ def test_by_default_only_explicit_mentions_link(graph, tmp_path, monkeypatch):
         ("app.billing.Billing.charge", "code_span", "name", "Billing.charge"),
         ("app.billing.Billing.refund", "code_span", "name", "Billing.refund"),
     ]
-    assert _placeholders(graph, "Billing") == [
-        ("charge_card", "kind_off", 1, "charge_card(amount)"),
-        ("run", "kind_off", 2, "run()"),
-    ]
+    assert _placeholders(graph, "Billing") == []
+    assert _held_back(graph)["kind_off"] == 2  # charge_card(amount), run()
     assert _mentions(graph, "Example") == [("app.billing.Billing", "import", "name", "app.billing.Billing")]
     assert _placeholders(graph, "Example") == []
     assert _mentions(graph, "Deep link") == [
@@ -166,18 +170,16 @@ def test_identifier_shaped_bare_names(graph, tmp_path):
 
 @pytest.mark.parametrize("links", ["all", "default"])
 def test_a_bare_name_only_a_member_has_is_held_back_not_missing(graph, tmp_path, monkeypatch, links):
-    """`EXECUTABLE_LANGUAGES` is a class's field: a bare member name doesn't link, but the code exists,
-    so its placeholder says held back (`kind_off`), not stale (`not_found`). A name nothing has stays missing."""
+    """`EXECUTABLE_LANGUAGES` is a class's field: a bare member name doesn't link, but the code exists, so
+    it is held back (`kind_off`, no node), not stale (`not_found`). A name nothing has stays missing."""
     if links == "default":
         monkeypatch.delenv(ALL_LINKS_ENV)
     config = "class Extractor:\n    EXECUTABLE_LANGUAGES = {'python'}\n"
     guide = "# Fields\nAdd it to `EXECUTABLE_LANGUAGES`, not `RUNNABLE_LANGUAGES`.\n"
     _ingest(graph, tmp_path, {**_FILES, "app/extractor.py": config, "docs/guide.md": guide})
     assert _mentions(graph, "Fields") == []
-    assert _placeholders(graph, "Fields") == [
-        ("EXECUTABLE_LANGUAGES", "kind_off", 1, "EXECUTABLE_LANGUAGES"),
-        ("RUNNABLE_LANGUAGES", "not_found", 0, "RUNNABLE_LANGUAGES"),
-    ]
+    assert _placeholders(graph, "Fields") == [("RUNNABLE_LANGUAGES", "not_found", "RUNNABLE_LANGUAGES")]
+    assert _held_back(graph)["kind_off"] == 1
 
 
 def test_preamble_mentions_start_at_the_file(graph, tmp_path):
@@ -206,7 +208,7 @@ def test_mentions_stay_inside_the_project(graph, tmp_path):
         "README.md": "# Readme\nCalls `only_in_other()` and `charge_card()`.\n",
     })
     assert _mentions(graph, "Readme") == [("app.billing.charge_card", "code_span", "name", "charge_card()")]
-    assert _placeholders(graph, "Readme") == [("only_in_other", "not_found", 0, "only_in_other()")]
+    assert _placeholders(graph, "Readme") == [("only_in_other", "not_found", "only_in_other()")]
 
 
 def test_a_nested_projects_code_is_not_the_projects_own(graph, tmp_path):
@@ -219,7 +221,7 @@ def test_a_nested_projects_code_is_not_the_projects_own(graph, tmp_path):
         "README.md": "# Readme\nCalls `only_in_tests()` and `charge_card()`.\n",
     }, project="Acme.Core")
     assert _mentions(graph, "Readme") == [("app.billing.charge_card", "code_span", "name", "charge_card()")]
-    assert _placeholders(graph, "Readme") == [("only_in_tests", "not_found", 0, "only_in_tests()")]
+    assert _placeholders(graph, "Readme") == [("only_in_tests", "not_found", "only_in_tests()")]
 
 
 def test_a_macro_is_a_symbol_a_name_can_mean(graph, tmp_path):
@@ -257,13 +259,13 @@ def test_a_rename_drops_the_edge(graph, tmp_path):
     assert "app.billing.charge_card" not in names
     assert "app.billing.charge_cc" not in names  # the document still says charge_card
     # ... so `charge_card` is now a stale mention: a placeholder nothing defines.
-    assert ("charge_card", "not_found", 0, "charge_card(amount)") in _placeholders(graph, "Billing")
+    assert ("charge_card", "not_found", "charge_card(amount)") in _placeholders(graph, "Billing")
 
 
 def test_a_later_ingest_resolves_a_placeholder(graph, tmp_path):
     """Docs first, code later: the name waits as a placeholder, then folds into the symbol once it exists."""
     _ingest(graph, tmp_path, {"app/__init__.py": "", "README.md": "# Readme\nCall `settle_invoice()`.\n"})
-    assert _placeholders(graph, "Readme") == [("settle_invoice", "not_found", 0, "settle_invoice()")]
+    assert _placeholders(graph, "Readme") == [("settle_invoice", "not_found", "settle_invoice()")]
 
     _write(tmp_path, {"app/invoices.py": "def settle_invoice():\n    return 1\n"})
     _ingest(graph, tmp_path)
@@ -361,11 +363,10 @@ def test_fields_variables_dunders_and_libraries(graph, tmp_path):
         ("Method", "accept_frame", "code_span", "variable"),          # `web_socket_session.` -> WebSocketSession
         ("Method", "post", "code_span", "variable"),                  # `ledger.` -> Ledger
     ]
-    # A bare `__init__` gets no placeholder; library names are `external`, not missing.
-    assert _placeholders(graph, "Ledger") == [
-        ("ContextVar", "external", 0, "ContextVar"),
-        ("functools.partial", "external", 0, "functools.partial"),
-    ]
+    # A bare `__init__` names nothing; library names (`ContextVar`, `functools.partial`) are `external`,
+    # not missing: counted, no node.
+    assert _placeholders(graph, "Ledger") == []
+    assert _held_back(graph)["external"] == 2
 
 
 def test_imports_in_code_blocks_link(graph, tmp_path):
@@ -386,7 +387,7 @@ def test_a_js_import_names_only_the_symbol_of_the_module_it_imports_from(graph, 
         "docs/present.md": "# Present\n```ts\nimport { Widget } from '../ui/unrelated';\n```\n",
     })
     assert _targets(graph, "Missing") == []
-    assert _placeholders(graph, "Missing") == [("Widget", "not_found", 0, "Widget")]
+    assert _placeholders(graph, "Missing") == [("Widget", "not_found", "Widget")]
     assert _targets(graph, "Present") == [("Class", "Widget", "import", "import")]
 
 
@@ -471,12 +472,13 @@ def test_a_rerun_writes_nothing_and_a_change_writes_only_it(graph, tmp_path):
     assert ("app.billing.run", "code_span", "name", "run()") in _mentions(graph, "Billing")
 
 
-def test_a_name_too_many_symbols_share_keeps_its_placeholder(graph, tmp_path):
+def test_a_name_too_many_symbols_share_links_to_nothing(graph, tmp_path):
     n = MAX_LINKED_CANDIDATES + 1
     code = "".join(f"class C{i}:\n    def handle_it(self):\n        return {i}\n\n\n" for i in range(n))
     _ingest(graph, tmp_path, {"app/__init__.py": "", "app/many.py": code, "README.md": "# Readme\nCall `handle_it()`.\n"})
     assert _mentions(graph, "Readme") == []
-    assert _placeholders(graph, "Readme") == [("handle_it", "ambiguous", n, "handle_it()")]
+    assert _placeholders(graph, "Readme") == []
+    assert _held_back(graph)["ambiguous"] == 1
 
 
 def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path):
@@ -506,16 +508,17 @@ def test_docs_link_to_csharp_code_indexed_under_a_solution(graph, tmp_path, proj
 
 
 def test_locate_shows_the_symbol_a_document_names_not_its_placeholder(graph, tmp_path, monkeypatch):
-    """A bare `charge_card()` keeps a placeholder by default (`kind_off`): locate lists the function only."""
+    """A doc naming a function that is gone (`charge_card_v2()`) keeps a placeholder: locate lists the
+    code only, and the placeholder when asked for by its label."""
     from auryn.core.graph_queries import locate_nodes
 
     monkeypatch.delenv(ALL_LINKS_ENV, raising=False)
     _ingest(graph, tmp_path, {"pkg/billing.py": "def charge_card():\n    return 1\n",
-                              "docs/guide.md": "# Pay\nRun `charge_card()`.\n"})
-    assert graph.query("MATCH (p:CodeRef {name: 'charge_card'}) RETURN count(p)").result_set[0][0] == 1
+                              "docs/guide.md": "# Pay\nRun `charge_card_v2()`.\n"})
+    assert graph.query("MATCH (p:CodeRef {name: 'charge_card_v2'}) RETURN count(p)").result_set[0][0] == 1
     assert [n["id"] for n in locate_nodes(graph, None, "charge_card")[0]] == [
         "python://demo/module/pkg.billing.func.charge_card()"]
-    assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")[0]] == ["extern://doc/demo/charge_card"]
+    assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")[0]] == ["extern://doc/demo/charge_card_v2"]
 
 
 def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(graph, tmp_path):

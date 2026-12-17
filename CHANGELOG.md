@@ -15,11 +15,11 @@ All notable changes to Auryn are documented here. The format is based on
   - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
     (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
     to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
-    written (`via`) and how it matched (`resolution`). A name with no match keeps a `CodeRef`
-    placeholder with the reason (`not_found`, `external`, `ambiguous`), which links by itself when
-    the code appears.
-  - Two kinds of mention stay placeholders by default (`reason: kind_off`; `AURYN_DOC_LINKS=all`
-    links them): a bare name and a name several symbols share. Blind judges checked 580 links from
+    written (`via`) and how it matched (`resolution`). A name the code does not define keeps a
+    `CodeRef` placeholder (`reason: not_found`, a possible stale doc), which links by itself when the
+    code appears; a library's name, or one too many symbols share, links to nothing.
+  - Two kinds of mention don't link by default (`AURYN_DOC_LINKS=all` links them): a bare name and a
+    name several symbols share. Blind judges checked 580 links from
     six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
     95 of 99, imports in examples 74 of 78, bare names 88 of 100, shared names 26 of 100.
   - An import whose full path names nothing falls back to a symbol inside the module it is imported

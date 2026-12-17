@@ -33,7 +33,7 @@ agent loses them.
 | `HAS_DOCUMENT` | Project → Document |
 | `HAS_SECTION` | Document → Section, and Section → sub-Section by heading level |
 | `LINKS_TO` | Document or Section → the doc or heading a relative link points at, or the code it names |
-| `CodeRef` | A placeholder for a name the docs mark as code that is not (yet) linked |
+| `CodeRef` | A placeholder for a name the docs mark as code that the code does not define (a possible stale doc) |
 
 One edge type carries everything a doc points at. Its `via` says how the target was written (`link`,
 `code_span`, `import`); the edges into code also carry `provenance: docs-stitch`, as the stitch (below)
@@ -63,9 +63,12 @@ The same shape as the HTTP and ORM seams:
 |---|---|
 | exactly one symbol | the `LINKS_TO` moves to it; the placeholder goes |
 | 2–20 symbols | a `LINKS_TO` to each, marked `resolution: several` with the count |
-| more than 20 | placeholder stays, `reason: ambiguous` |
-| none, but under a library the code imports | placeholder stays, `reason: external` |
+| more than 20 | no link and no node; counted in the stitch log (`ambiguous`) |
+| none, but under a library the code imports | no link and no node; counted (`external`) |
 | none | placeholder stays, `reason: not_found` (a possible stale doc) |
+
+Only the `not_found` placeholders are kept, as the stale-doc signal. The others would say nothing an
+agent acts on and grow the graph and the stitch's writes; the log keeps their counts.
 
 Matching rules:
 
@@ -76,7 +79,7 @@ Matching rules:
 - A lower-case owner is read as a variable of that type: `request.form` → `Request.form`.
 - Exported constants (Go feature gates, `MAX_RETRIES`) match bare names; so do C and C++ macros
   (`` `MAX_PATH` ``). A bare name that only a field, a module or an unexported constant has is held
-  back (`reason: kind_off`), not `not_found`: the code exists.
+  back (`kind_off`), not `not_found`: the code exists.
 - An import matches by its full path. When that names nothing and its top module is one of the
   project's own packages, it falls back to its last name, but only to a symbol inside the module it
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
@@ -92,9 +95,8 @@ Two kinds of mention point at the wrong symbol too often to link by default:
 - **a bare name** (`Backup` in a doc about a Kubernetes resource the project also models as a type);
 - **a name several symbols share**.
 
-Their names keep the placeholder with `reason: kind_off` and the number of matching symbols in
-`candidates`, so nothing is lost: `AURYN_DOC_LINKS=all` links them as the table above says. The rest
-link when they match one symbol: paths and links to code files, qualified names, a variable's member
+They link to nothing and leave no node (`kind_off` in the stitch log); `AURYN_DOC_LINKS=all` links
+them as the table above says. The rest link when they match one symbol: paths and links to code files, qualified names, a variable's member
 and imports.
 
 The cut is measured, not guessed. Blind judges (who saw the passage and the linked code, never the
@@ -129,8 +131,8 @@ alone decides, so a doc's status changes only when its path does. English and ve
   saves. The copy filter looks only at the changed paths.
 - The stitch computes its layer in memory and writes only the edges and placeholders whose
   fingerprint changed. A sync with no relevant change writes nothing.
-- Docs first or code first ends in the same graph: a name waits as a placeholder until the code has
-  it.
+- Docs first or code first ends in the same graph: every run resolves each name against the code as it
+  is then, and a `not_found` placeholder links by itself when the code appears.
 - A test walks commits forward, back and repeated, and checks the synced graph equals a full rebuild.
 
 ## What the agent gets
@@ -141,7 +143,7 @@ No new tool. With main's tool set:
 |---|---|---|
 | a name | `locate` | the code, and doc sections whose heading matches |
 | a symbol | `related` (in) | the doc sections that mention it (heading, file, line) |
-| a doc section | `related` (out) | the code it names (a name nothing defines comes back as a placeholder with its reason), its sub-sections, the docs it links to |
+| a doc section | `related` (out) | the code it names (a name nothing defines comes back as a `not_found` placeholder), its sub-sections, the docs it links to |
 | ids | `get_entities` | the section text |
 
 ## Consequences
