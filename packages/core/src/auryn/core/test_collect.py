@@ -122,6 +122,16 @@ def _globs(value, i: int) -> list[str]:
     return value
 
 
+def always_patterns(text: str) -> list[str]:
+    """Every runner's `always` patterns, from the text of a `.auryn/tests.toml`. A malformed file or
+    pattern raises ValueError: a safety rule is never dropped silently."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"{CONFIG}: {e}") from e
+    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get("always", []), i)]
+
+
 def runners(repo_root: str) -> list[Runner]:
     """The repository's runners: `.auryn/tests.toml` if it has one, else detected."""
     cfg = os.path.join(repo_root, CONFIG)

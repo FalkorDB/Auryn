@@ -567,3 +567,38 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     assert res.exit_code == 0, res.output
     out = json.loads(res.stdout)
     assert "deps/dep" in out["run_all"]
+
+
+def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(monkeypatch, graph, tmp_path):
+    """`always` comes from the side tests-for selects (--head's commit), not the working tree; a
+    malformed rule fails the command instead of silently running without it."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 1\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_a.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    (root / "tests" / "test_fuzz.py").write_text("from pkg.lib import b\n\n\ndef test_fuzz():\n    b()\n")
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "pytest"\nalways = ["tests/test_fuzz.py"]\n')
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 2\n\n\ndef b():\n    return 1\n")
+    head = _commit_all(repo, "change a, fuzz always")
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\n')  # not committed
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_a.py::test_a": {"pkg/lib.py": {2}},
+                                        "tests/test_fuzz.py::test_fuzz": {"pkg/lib.py": {6}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    tests = json.loads(res.stdout)["tests"]
+    assert "tests/test_fuzz.py::test_fuzz" in tests and "tests/test_a.py::test_a" in tests
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\nalways = [1]\n')
+    repo.git.add(A=True)
+    repo.git.commit("-m", "bad rule", author="T <t@example.com>")
+    bad = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
+    assert res.exit_code != 0 and "always" in res.output
