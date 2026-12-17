@@ -140,7 +140,7 @@ def serialize_node_lean(node: Node) -> dict:
 # (not an allowlist) so an ingestor's location key -- file/path/line_* under any name -- always
 # survives. get_context(id) still returns the full node when the detail is actually wanted.
 _MIN_NODE_DROP_KEYS = frozenset({
-    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc", "doc_links",
+    "id", "name", "linkage_key", "qualified_name", "decorators", "unresolved_calls", "doc",
     "return_type", "return_type_source", "is_async", "is_generator", "is_static", "is_abstract",
     "is_virtual", "is_override", "accessibility", "kind",
 })

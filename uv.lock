@@ -210,7 +210,6 @@ all = [
     { name = "auryn-swift" },
     { name = "auryn-terraform" },
     { name = "auryn-typescript" },
-    { name = "docutils" },
 ]
 bash = [
     { name = "auryn-bash" },
@@ -235,9 +234,6 @@ cuda = [
 ]
 docker = [
     { name = "auryn-docker" },
-]
-docs = [
-    { name = "docutils" },
 ]
 embedded = [
     { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or sys_platform == 'linux'" },
@@ -384,8 +380,6 @@ requires-dist = [
     { name = "auryn-typescript", marker = "extra == 'all'", editable = "packages/typescript" },
     { name = "auryn-typescript", marker = "extra == 'typescript'", editable = "packages/typescript" },
     { name = "click", specifier = ">=8.1" },
-    { name = "docutils", marker = "extra == 'all'", specifier = ">=0.21" },
-    { name = "docutils", marker = "extra == 'docs'", specifier = ">=0.21" },
     { name = "falkordb", specifier = ">=1.5.0" },
     { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'embedded') or (sys_platform == 'linux' and extra == 'embedded')", specifier = ">=0.13.1" },
     { name = "flask", specifier = ">=3.1.3" },
@@ -394,7 +388,7 @@ requires-dist = [
     { name = "pyromark", specifier = ">=0.10.9,<0.11" },
     { name = "tomli-w", specifier = ">=1.0" },
 ]
-provides-extras = ["llm", "embedded", "docs", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "lean", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "graphql", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "all"]
+provides-extras = ["llm", "embedded", "python", "typescript", "java", "go", "rust", "c", "cpp", "cuda", "csharp", "php", "ruby", "kotlin", "swift", "julia", "lean", "bash", "sql", "sql-all", "oracle", "oracle-live", "http", "orm", "grpc", "graphql", "events", "docker", "compose", "k8s", "terraform", "helm", "kustomize", "ci", "all"]
 
 [[package]]
 name = "auryn-cpp"
@@ -546,7 +540,6 @@ dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-java" },
-    { name = "tree-sitter-javadoc" },
 ]
 
 [package.metadata]
@@ -554,7 +547,6 @@ requires-dist = [
     { name = "auryn-core", editable = "packages/core" },
     { name = "tree-sitter", specifier = ">=0.26.0" },
     { name = "tree-sitter-java", specifier = ">=0.23.5" },
-    { name = "tree-sitter-javadoc", specifier = ">=0.3.1" },
 ]
 
 [[package]]
@@ -694,14 +686,12 @@ version = "0.1.0"
 source = { editable = "packages/python" }
 dependencies = [
     { name = "auryn-core" },
-    { name = "docutils" },
     { name = "jedi" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "auryn-core", editable = "packages/core" },
-    { name = "docutils", specifier = ">=0.21" },
     { name = "jedi", specifier = ">=0.20.0" },
 ]
 
@@ -818,7 +808,6 @@ source = { editable = "packages/typescript" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
-    { name = "tree-sitter-jsdoc" },
     { name = "tree-sitter-typescript" },
 ]
 
@@ -826,7 +815,6 @@ dependencies = [
 requires-dist = [
     { name = "auryn-core", editable = "packages/core" },
     { name = "tree-sitter", specifier = ">=0.26.0" },
-    { name = "tree-sitter-jsdoc", specifier = ">=0.25.0" },
     { name = "tree-sitter-typescript", specifier = ">=0.23.2" },
 ]
 
@@ -1255,15 +1243,6 @@ wheels = [
 ]
 
 [[package]]
-name = "docutils"
-version = "0.23.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/aa/ff/f2b6db8d41a56842f480de6ee43f5112f5b40981d99327d3733731b1c376/docutils-0.23.1.tar.gz", hash = "sha256:8a83ac8810e41228b6f20e96a183abd2460a1757f78e2603e3d4b31fe7d29622", size = 2304939, upload-time = "2026-12-01T15:56:28.485Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/fd/feddc9e9b09e73ae49bca0e684b3ac24527e8d14b19acdebb5d9ca25599d/docutils-0.23.1-py3-none-any.whl", hash = "sha256:08633ce67a7bf227823a363043f0b0e7b6d731e473276349f3a44f5cba39b0e4", size = 634982, upload-time = "2026-12-01T15:56:22.876Z" },
-]
-
-[[package]]
 name = "execnet"
 version = "2.1.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1299,7 +1278,7 @@ dependencies = [
     { name = "auryn-c" },
     { name = "auryn-ci" },
     { name = "auryn-compose" },
-    { name = "auryn-core", extra = ["docs"] },
+    { name = "auryn-core" },
     { name = "auryn-cpp" },
     { name = "auryn-csharp" },
     { name = "auryn-cuda" },
@@ -1349,7 +1328,7 @@ dev = [
     { name = "auryn-c" },
     { name = "auryn-ci" },
     { name = "auryn-compose" },
-    { name = "auryn-core", extra = ["docs"] },
+    { name = "auryn-core" },
     { name = "auryn-cpp" },
     { name = "auryn-csharp" },
     { name = "auryn-cuda" },
@@ -1390,7 +1369,7 @@ requires-dist = [
     { name = "auryn-c", editable = "packages/c" },
     { name = "auryn-ci", editable = "packages/ci" },
     { name = "auryn-compose", editable = "packages/compose" },
-    { name = "auryn-core", extras = ["docs"], editable = "packages/core" },
+    { name = "auryn-core", editable = "packages/core" },
     { name = "auryn-core", extras = ["embedded"], marker = "extra == 'embedded'", editable = "packages/core" },
     { name = "auryn-cpp", editable = "packages/cpp" },
     { name = "auryn-csharp", editable = "packages/csharp" },
@@ -1431,7 +1410,7 @@ dev = [
     { name = "auryn-c", editable = "packages/c" },
     { name = "auryn-ci", editable = "packages/ci" },
     { name = "auryn-compose", editable = "packages/compose" },
-    { name = "auryn-core", extras = ["docs"], editable = "packages/core" },
+    { name = "auryn-core", editable = "packages/core" },
     { name = "auryn-cpp", editable = "packages/cpp" },
     { name = "auryn-csharp", editable = "packages/csharp" },
     { name = "auryn-cuda", editable = "packages/cuda" },
@@ -3089,38 +3068,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/43/56/7d06b23ddd09bde816a131aa504ee11a1bbe87c6b62ab9b2ed23849a3382/tree_sitter_java-0.23.5-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:aae84449e330363b55b14a2af0585e4e0dae75eb64ea509b7e5b0e1de536846a", size = 82564, upload-time = "2024-12-21T18:24:20.493Z" },
     { url = "https://files.pythonhosted.org/packages/da/d6/0528c7e1e88a18221dbd8ccee3825bf274b1fa300f745fd74eb343878043/tree_sitter_java-0.23.5-cp39-abi3-win_amd64.whl", hash = "sha256:1ee45e790f8d31d416bc84a09dac2e2c6bc343e89b8a2e1d550513498eedfde7", size = 60650, upload-time = "2024-12-21T18:24:22.902Z" },
     { url = "https://files.pythonhosted.org/packages/72/57/5bab54d23179350356515526fff3cc0f3ac23bfbc1a1d518a15978d4880e/tree_sitter_java-0.23.5-cp39-abi3-win_arm64.whl", hash = "sha256:402efe136104c5603b429dc26c7e75ae14faaca54cfd319ecc41c8f2534750f4", size = 59059, upload-time = "2024-12-21T18:24:24.934Z" },
-]
-
-[[package]]
-name = "tree-sitter-javadoc"
-version = "0.3.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/28/4b/5a525f8fc56728fc7f586af7e81a5d4996c6c5d628f198f6313f9c15feed/tree_sitter_javadoc-0.3.1.tar.gz", hash = "sha256:b6b6748288f6ddad8c0a0cd4f38eb00eec613c0151019c63c554df6d39a35a59", size = 44718, upload-time = "2026-03-22T01:54:32.56Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/fb/fdeffe68f76f27cb61f89c032ac4d7aaed2703d51ca7d207130782a6bdcb/tree_sitter_javadoc-0.3.1-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:9741ac5846e8e6ab7877823b359f8a5ad74e8f21daf88e787f34c4942a7148d6", size = 35310, upload-time = "2026-03-22T01:54:24.029Z" },
-    { url = "https://files.pythonhosted.org/packages/8f/df/2c5a91fb40542511fdbabe7f94d366ba82cc99f65f48a13337259af64e8b/tree_sitter_javadoc-0.3.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:bde4ea1491eaf8b90e2221f43fdc77b520c89dfbeb4f4dc2e858f46954c9dce9", size = 36757, upload-time = "2026-03-22T01:54:25.272Z" },
-    { url = "https://files.pythonhosted.org/packages/cd/7e/340b8dee126ee5fb74d9dcaeefce42ea804538bf7071ca377a42ff777579/tree_sitter_javadoc-0.3.1-cp310-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:a3941aa3161f48575b50ec3de415dfe76d77a1cb4cf6c273aae13ad177fb1aa2", size = 46531, upload-time = "2026-03-22T01:54:26.083Z" },
-    { url = "https://files.pythonhosted.org/packages/41/22/42cda1e5cff1da88655a534b96f67a5ec8e0bd1c41e876cd52878c55e1ce/tree_sitter_javadoc-0.3.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:fcc1bc7bdca8faf5a3bc53a73babebb4ffb7d61cba6c52c919fe666bc369113f", size = 47016, upload-time = "2026-03-22T01:54:27.392Z" },
-    { url = "https://files.pythonhosted.org/packages/56/a3/e6af6cb0bc31347e17ce5aba85e5b3fff7f0aa6b6a8d3abc8a53d658497d/tree_sitter_javadoc-0.3.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:835bcf30be0d705340b2febd8f0adffe023fc344c40e99d66f60e98ad63ded21", size = 46531, upload-time = "2026-03-22T01:54:28.521Z" },
-    { url = "https://files.pythonhosted.org/packages/62/ca/1cbe41b3642b93f60055448370e298d7f1b4e52df3888c0e9737930ff203/tree_sitter_javadoc-0.3.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:f6e66031131cb392459ab9e2fc952a64ebbb8ffae1e2867e71392d54ee1b54f8", size = 46519, upload-time = "2026-03-22T01:54:29.726Z" },
-    { url = "https://files.pythonhosted.org/packages/98/13/cf38ef227d60e21c8131cdb9ef8586b587fbfb18059f9c00dfcf21464b70/tree_sitter_javadoc-0.3.1-cp310-abi3-win_amd64.whl", hash = "sha256:89dac069a43fdd1e6415fa6412c2237667850796f30f518376007f5da43aefb5", size = 38867, upload-time = "2026-03-22T01:54:30.862Z" },
-    { url = "https://files.pythonhosted.org/packages/c4/4d/1e247d8d5c91d44ea28efd8a7e6d4df86c11092f34c0c4a4429a54e5754a/tree_sitter_javadoc-0.3.1-cp310-abi3-win_arm64.whl", hash = "sha256:437580be85b3695348fd110fda53189d6608223debdf259e4b3f799aa3ce7646", size = 36912, upload-time = "2026-03-22T01:54:31.731Z" },
-]
-
-[[package]]
-name = "tree-sitter-jsdoc"
-version = "0.25.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9b/2e/5856ec80eb6a818593125fc54f0ed16706e90b45388bf8feb6eee58d7736/tree_sitter_jsdoc-0.25.0.tar.gz", hash = "sha256:a1b75bad316e24bb94c3efd8d46f900e8b18a7ed42c3d9d431797af8b8196062", size = 20009, upload-time = "2025-09-13T04:28:38.932Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/72/d15cd67b0a8a68862bae9b11aeb215e4bda63151968621c192359c553149/tree_sitter_jsdoc-0.25.0-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:161ffe2a793d00ac2d56f6dc4590dbd6f287027ec01e3b4956fa5596b8eaefe7", size = 16561, upload-time = "2025-09-13T04:28:30.317Z" },
-    { url = "https://files.pythonhosted.org/packages/16/85/cc02e4a97c1c44890043e0deac7b52f624339378b59eb90e98c33b1cde8f/tree_sitter_jsdoc-0.25.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:9ce7c42ee7c56c35b3248bfc244a57eb97e29012f7345c2a3ce053e166f40bb4", size = 17274, upload-time = "2025-09-13T04:28:31.456Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/7e/cd55624ed551e7f1aaf2e00b47bc08b33f5daec6905ed6ef96f3b1069de0/tree_sitter_jsdoc-0.25.0-cp310-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:3f869f629570c43247d89de2bc3d00b2df575fb28073d5489b30d224ba91e7a5", size = 39611, upload-time = "2025-09-13T04:28:32.489Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/f4/3801309751994a47e0c5511a28241dc549f780c84c23759d340cd2b2bd0a/tree_sitter_jsdoc-0.25.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:22d6164d543161a8b14fec9d5a8cc8168ecfbfebe9d9925bcf35e19a196fb3ab", size = 41097, upload-time = "2025-09-13T04:28:33.932Z" },
-    { url = "https://files.pythonhosted.org/packages/d5/23/5379ca0b0c55700baaed8e37e97c0b073320e8ed19b73b851d962c920cd2/tree_sitter_jsdoc-0.25.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:b9d961a69df051a489441c942ed76a9d48b2e502dc9ebf1c263ac8f8077e649f", size = 40351, upload-time = "2025-09-13T04:28:35.393Z" },
-    { url = "https://files.pythonhosted.org/packages/1d/ad/48de3301874e42bee9db657b40bcab6d31783cb085929d553e8072eca708/tree_sitter_jsdoc-0.25.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:6922f585f9fcaccaa34a6196f2e2151d6529cda68dc61f34aebc718a6f62282c", size = 39795, upload-time = "2025-09-13T04:28:36.098Z" },
-    { url = "https://files.pythonhosted.org/packages/7c/d8/442475f8abca2db132f887ee4ed3498b7699bedd85275d71b27997710faa/tree_sitter_jsdoc-0.25.0-cp310-abi3-win_amd64.whl", hash = "sha256:7164f72c57c14e3916cfee4408088ffdd9bd69266680ba9a411746cc8549c50c", size = 17896, upload-time = "2025-09-13T04:28:37.002Z" },
-    { url = "https://files.pythonhosted.org/packages/8b/9e/619cbe23dc82fcc0efefeb5d0cd30bbaaa0e9cfad7ed7ab9af615ed3ab3e/tree_sitter_jsdoc-0.25.0-cp310-abi3-win_arm64.whl", hash = "sha256:be240ea6c181b1b6c83da23cf9e87e0143df124fc7d277f033efcf857ac0c442", size = 16483, upload-time = "2025-09-13T04:28:37.956Z" },
 ]
 
 [[package]]

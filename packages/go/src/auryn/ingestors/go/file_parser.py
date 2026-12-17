@@ -915,8 +915,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         path = txt(path_node).strip('"`')
         alias_node = fieldn(spec_node, "name")
         alias = txt(alias_node) if alias_node is not None and alias_node.type == "package_identifier" else None
-        kind = alias_node.type if alias_node is not None else None
-        return RawImport(path=path, alias=alias, is_dot=kind == "dot", is_blank=kind == "blank_identifier")
+        return RawImport(path=path, alias=alias)
 
     def build_consts(node) -> list[RawConst]:
         out: list[RawConst] = []
@@ -1013,7 +1012,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if t == "package_clause":
             name_node = next((c for c in child.children if c.type == "package_identifier"), None)
             rf.package = txt(name_node)
-            rf.doc = leading_comment(child, source)
         elif t == "import_declaration":
             for c in child.children:
                 if c.type == "import_spec":

@@ -27,12 +27,9 @@ from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.julia import ids
 from auryn.ingestors.julia.raw_model import RawFile, RawMethod, RawModule, RawType
-
-_DOC_STANDARD = "documenter"  # how this language writes links in doc comments (core.doclinks)
 
 # Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
 _MAX_CALL_LINES = 20
@@ -110,7 +107,7 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         seen_modules.add(me.mid)
         yield GraphNode("Module", {"id": me.mid}, {
             "name": me.name, "qualified_name": me.qualified,
-            "source": me.raw.source, **doc_properties(me.raw.doc, _DOC_STANDARD),
+            "source": me.raw.source, "doc": me.raw.doc,
             "line_start": me.raw.line_start, "line_end": me.raw.line_end,
         })
         yield GraphEdge(me.rel, me.parent_label, {"id": me.parent_id}, "Module", {"id": me.mid})
@@ -204,7 +201,7 @@ def _emit_type(te: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         "name": rt.name,
         "type_parameters": list(rt.type_parameters),
         "source": rt.source,
-        **doc_properties(rt.doc, _DOC_STANDARD),
+        "doc": rt.doc,
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
@@ -233,7 +230,7 @@ def _emit_method(func_id: str, me: _MethodEntry) -> Iterator[GraphNode | GraphEd
         "type_parameters": list(m.type_parameters),
         "parameter_types": [p.type for p in m.parameters],
         "source": m.source,
-        **doc_properties(m.doc, _DOC_STANDARD),
+        "doc": m.doc,
         "line_start": m.line_start,
         "line_end": m.line_end,
     })

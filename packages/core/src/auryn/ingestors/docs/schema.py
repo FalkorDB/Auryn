@@ -27,6 +27,5 @@ EDGE_SCHEMAS = [
 ]
 
 # The docs stitch reads back the MENTIONS edges it wrote by their `provenance`. This index makes that read
-# a seek instead of a scan of every node. Both the producer and the stitch lay it down: a repo may have
-# doc comments and no documents.
+# a seek instead of a scan of every node. Both the producer and the stitch lay it down.
 MENTIONS_SCHEMAS = [EdgeSchema(rel_type="MENTIONS", indexed_properties=("provenance",))]

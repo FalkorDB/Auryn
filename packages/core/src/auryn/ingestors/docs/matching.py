@@ -1,10 +1,9 @@
-"""What the `docs` stitch's two halves share (ADR 0009): the code symbols a name can mean, the containers
+"""How the `docs` stitch matches names to code (ADR 0009): the code symbols a name can mean, the containers
 above them, how a written name matches a stored one, which project owns a code id, and the MENTIONS edge.
 
-The names documents write (stitch.py) and the links doc comments make (doc_links.py) resolve against the
-same finished code graph, read the same way: a symbol's `name`, its stored `qualified_name` or
-`dotted_path`, and the `HAS_*` edges above it -- what every ingestor writes, whatever it calls its
-containers."""
+The names documents write (stitch.py) resolve against the finished code graph by what every ingestor
+writes, whatever it calls its containers: a symbol's `name`, its stored `qualified_name` or `dotted_path`,
+and the `HAS_*` edges above it."""
 
 from __future__ import annotations
 
@@ -143,13 +142,6 @@ class Containers:
 
     parents: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     chains: dict[str, list[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(list))
-    # A type -> each type that inherits from it (filled by doc_links, any depth): its id -> (name, depth).
-    heirs: dict[str, dict[str, tuple[str, int]]] = field(default_factory=lambda: defaultdict(dict))
-    # A type -> the names of the types enclosing it, outermost first, one tuple per containment path (filled
-    # by doc_links for the types a whole-path import names).
-    enclosing: dict[str, set[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(set))
-    # The types whose enclosing chain stopped short of a package (another container, a cycle, the depth limit).
-    unproven: set[str] = field(default_factory=set)
     labels: dict[str, str] = field(default_factory=dict)  # each container's label
     # The chains that start at a code container, not at the project node: the project carries the repo's
     # name, which may be a package's too (a `pydantic` repo above its `pydantic_core` package).

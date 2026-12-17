@@ -479,17 +479,10 @@ def test_a_name_too_many_symbols_share_keeps_its_placeholder(graph, tmp_path):
     assert _placeholders(graph, "Readme") == [("handle_it", "ambiguous", n, "handle_it()")]
 
 
-_PAY = ('def charge(amount):\n    """Charge it; see :func:`refund`."""\n    return amount\n\n\n'
-        "def refund(amount):\n    return -amount\n")
-
-
-@pytest.mark.parametrize("files", [_FILES, {"app/__init__.py": "", "app/pay.py": _PAY}],
-                         ids=["documents", "doc-comments-only"])
-def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path, files):
+def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path):
     """Every sync the stitch reads back the MENTIONS edges it wrote. An index on their `provenance` makes
-    that read a seek, not a scan of every node -- in a repo with documents, and in one whose only links
-    are in doc comments (no Markdown producer runs there)."""
-    _ingest(graph, tmp_path, files)
+    that read a seek, not a scan of every node."""
+    _ingest(graph, tmp_path, _FILES)
     assert graph.query("MATCH ()-[r:MENTIONS]->() RETURN count(r)").result_set[0][0] > 0
     plan = str(graph.explain("MATCH (d)-[r:MENTIONS]->(t) WHERE r.provenance = $p RETURN d.id, t.id",
                              {"p": PROVENANCE}))

@@ -1,5 +1,5 @@
 """Parse one Markdown document into the model (ADR 0009) with pulldown-cmark (`pyromark`), the CommonMark
-parser rustdoc uses and `core.doclinks` already reads doc comments with.
+parser rustdoc uses.
 
 What the graph takes from the parse:
 - YAML front matter: a `---` first line up to the next `---`/`...` line. Only `title:` is kept.

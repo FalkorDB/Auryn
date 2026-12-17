@@ -28,13 +28,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
-from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.rust import cargo, ids
 from auryn.ingestors.rust.raw_model import RawCall, RawConst, RawFunction, RawImpl, RawType, SourceRange
 
-_DOC_STANDARD = "rustdoc"  # how this language writes links in doc comments (core.doclinks)
 # ADR 0004 -- classifying an unresolved (nameable) call. A path whose leading segment is one of
 # these std crates is a terminal stdlib symbol (origin="stdlib"); anything else external is
 # origin="external" (the candidate a sibling repo could later define). A path rooted at one of
@@ -766,7 +764,7 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
         "visibility": rt.visibility,
         "type_parameters": list(rt.type_parameters),
         "source": rt.source,
-        **doc_properties(rt.doc, _DOC_STANDARD),
+        "doc": rt.doc,
         "line_start": rt.line_start,
         "line_end": rt.line_end,
     }
@@ -812,7 +810,7 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         "is_unsafe": "unsafe" in fn.modifiers,
         "return_type": fn.return_type,
         "source": fn.source,
-        **doc_properties(fn.doc, _DOC_STANDARD),
+        "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
         # Call sites the name pass couldn't resolve (an unknown-receiver/ambiguous call, or a call

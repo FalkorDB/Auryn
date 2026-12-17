@@ -1,9 +1,8 @@
 """The `docs` stitch -- the documentation layer's seam into the code graph (ADR 0009).
 
-A document or section MENTIONS the code it names, and a documented symbol MENTIONS the code its doc
-comment links to (doc_links.py). Both resolve against the finished code graph, scoped to the document's or
-the symbol's own project (a shared graph holds many repos), with the matching rules both share
-(matching.py). What a document names:
+A document or section MENTIONS the code it names, resolved against the finished code graph, scoped to the
+document's own project (a shared graph holds many repos), with the matching rules in matching.py. What a
+document names:
 
 - An inline code span naming a symbol: `charge_card()`, `Ledger.post`, `ledger_pkg.compute_total`. A
   qualified name matches the symbol whose container chain (or stored qualified name) ends with it:
@@ -41,7 +40,7 @@ of matching symbols in `candidates`); ``AURYN_DOC_LINKS=all`` links them as desc
 that only a member, a module or an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held
 back the same way, even with ``all``: the code exists, so it is never `not_found`. A path or a
 link to a code file links by default, and so does a qualified name, a variable's member (`request.form`)
-or an import that matches one symbol. Doc-comment links always link, to each symbol of a tie.
+or an import that matches one symbol.
 
 Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced MENTIONS edges and the
 `extern://doc/` placeholders), rebuilt from the current graph each run, so docs-first vs code-first
@@ -60,7 +59,6 @@ from dataclasses import dataclass, field, replace
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import fingerprint
-from auryn.ingestors.docs import doc_links
 from auryn.ingestors.docs.ids import ID_PREFIX
 from auryn.ingestors.docs.links import DOCUMENT_SUFFIXES, is_external, line_range, resolve_path, split_target
 from auryn.ingestors.docs.matching import (
@@ -192,9 +190,8 @@ def stitch(writer: GraphWriter) -> dict | None:
     2. **Reconcile.** A placeholder whose name matches exactly one symbol of the project is folded into
        it: its MENTIONS move to the real symbol and the placeholder goes. A name 2..MAX_LINKED_CANDIDATES
        symbols share links to every one of them (`resolution: several`, `candidates` on each edge). A
-       bare name and a name several symbols share link only with ``AURYN_DOC_LINKS=all``. Each
-       doc-comment link resolves from its documented symbol's scope (doc_links.py). Any other name keeps
-       its placeholder with a `reason`: `kind_off` (a kind of mention that is off by default),
+       bare name and a name several symbols share link only with ``AURYN_DOC_LINKS=all``. Any other name
+       keeps its placeholder with a `reason`: `kind_off` (a kind of mention that is off by default),
        `ambiguous` (more symbols than that), `external` (a library the code imports, not this project's
        code) or `not_found`.
     3. **Delta.** The target layer is computed in memory and diffed against the graph by fingerprint;
@@ -203,42 +200,36 @@ def stitch(writer: GraphWriter) -> dict | None:
     try:
         schema = read_schema(writer)
         docs = _documents(writer)
-        commented = doc_links.commented_symbols(writer)
     except Exception as e:
         if "empty key" in str(e).lower():
             return None  # an empty graph -> nothing to stitch
         raise  # anything else is a failure: reported, so the next sync retries
-    if not docs and not commented:
+    if not docs:
         changes = _apply(writer, schema, {}, {})  # the last document went: remove what the layer left behind
         return changes if any(changes.values()) else None
 
-    owners = read_owners(writer, schema, {project_of(d[1]) for d in docs}, [c[1] for c in commented])
+    owners = read_owners(writer, schema, {project_of(d[1]) for d in docs})
     # Each edge keeps its position in the documents: when two references reach one target, the first one
     # is recorded.
     order = itertools.count()
     found, refs = _document_names(writer, schema, docs, owners, order)
-    links = doc_links.read_links(writer, schema, owners, commented, order)
 
     # One batched lookup of every name, then the containers of the candidates whose match depends on them.
-    symbols = read_symbols(writer, schema, owners, _lookup_names(refs.values()) | links.names())
-    containers = read_containers(writer, schema,
-                                 _container_ids(refs.values(), symbols) + links.container_ids(symbols))
-    links.load(writer, schema, symbols, containers)
+    symbols = read_symbols(writer, schema, owners, _lookup_names(refs.values()))
+    containers = read_containers(writer, schema, _container_ids(refs.values(), symbols))
     outcome = {"resolved": 0, "linked_to_several": 0, "kind_off": 0, "ambiguous": 0, "external": 0,
                "not_found": 0}
     unresolved = _reconcile(refs, symbols, containers, _module_symbol_files(writer, schema, symbols, refs),
                             found, outcome)
-    links_outcome = _doc_comment_links(links, symbols, containers, found, unresolved)
     placeholders = _placeholders(writer, schema, unresolved, found, outcome)
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     for _seq, e in sorted(found, key=lambda f: f[0]):
         edges.setdefault((e.from_key["id"], e.to_key["id"]), e)
     changes = _apply(writer, schema, placeholders, edges)
-    logger.info("docs stitch: %d MENTIONS edge(s) from %d document node(s) and %d documented symbol(s); "
-                "names %s; doc links %s; writes %s", len(edges), len(docs), len(commented), outcome,
-                links_outcome, changes)
-    return {"mentions_edges": len(edges), "names": len(refs), **outcome, **links_outcome, **changes}
+    logger.info("docs stitch: %d MENTIONS edge(s) from %d document node(s); names %s; writes %s",
+                len(edges), len(docs), outcome, changes)
+    return {"mentions_edges": len(edges), "names": len(refs), **outcome, **changes}
 
 
 def _all_kinds() -> bool:
@@ -599,32 +590,6 @@ def _owned_by(c: Candidate, variable: str, containers: Containers) -> bool:
 
 def _squash(name: str) -> str:
     return name.replace("_", "").lower()
-
-
-# -- doc-comment links ----------------------------------------------------------------------------------
-
-
-def _doc_comment_links(links: doc_links.CommentLinks, symbols, containers: Containers,
-                       found: list[tuple[int, GraphEdge]], unresolved: _Unresolved) -> dict[str, int]:
-    """Link each documented symbol to what its doc comment names, adding the edges to `found`; a link that
-    matches nothing (or too many) joins the documents' unresolved names, one placeholder per name and
-    project. Return the counts for the log."""
-    outcome = {"doc_links": len(links.links), "doc_links_resolved": 0, "doc_links_several": 0}
-    for link, targets, how, distinct in links.resolve(symbols, containers):
-        if targets and distinct <= MAX_LINKED_CANDIDATES:
-            outcome["doc_links_resolved" if distinct == 1 else "doc_links_several"] += 1
-            for c in targets:
-                if c.id == link.src:
-                    continue  # the doc names its own symbol
-                found.append((link.seq, edge(link.label, link.src, (c.label, c.id), "doc_link", how, link.text,
-                                             candidates=distinct if distinct > 1 else None)))
-            continue
-        pid = _placeholder_id(link.proj, link.placeholder)
-        if pid not in unresolved:
-            # A name the documents resolved keeps its edges; this link waits under a placeholder of its own.
-            unresolved[pid] = (_Ref(link.proj, link.placeholder, False), distinct, False)
-        unresolved[pid][0].mentions.append((link.seq, link.label, link.src, link.text, "doc_link"))
-    return outcome
 
 
 # -- placeholders ---------------------------------------------------------------------------------------

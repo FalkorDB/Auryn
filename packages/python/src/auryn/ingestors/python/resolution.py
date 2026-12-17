@@ -26,12 +26,9 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from auryn.core import http_seam
-from auryn.core.doclinks import doc_properties
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.python import ids
 from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawModule
-
-_DOC_STANDARD = "pydoc"  # how this language writes links in doc comments (core.doclinks)
 
 _PROTOCOL_BASES = {"Protocol", "typing.Protocol"}
 _ABC_BASES = {"ABC", "abc.ABC"}
@@ -436,7 +433,7 @@ def _emit_class(cls: RawClass, scope_id: str, scope_dotted: str, container_id: s
             "is_dataclass": _is_dataclass(cls),
             "decorators": cls.decorators,
             "source": cls.source,
-            **doc_properties(cls.doc, _DOC_STANDARD),
+            "doc": cls.doc,
             "line_start": cls.line_start,
             "line_end": cls.line_end,
             "file_path": ctx.module_path,
@@ -591,7 +588,7 @@ def _emit_function(fn: RawFunction, scope_id: str, qual_prefix: str, scope_dotte
         "decorators": fn.decorators,
         "unresolved_calls": unresolved_calls,
         "source": fn.source,
-        **doc_properties(fn.doc, _DOC_STANDARD),
+        "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
         "file_path": ctx.module_path,
