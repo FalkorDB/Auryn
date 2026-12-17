@@ -1340,6 +1340,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         file per function in it), and a commit's files come from one `git cat-file --batch`."""
         texts: dict[str, str | None] = {}
         batch: list[subprocess.Popen] = []
+        gitlinks: list[set[str]] = []
+
+        def submodules() -> set[str]:
+            """The submodule paths at `rev`. Their tree entries name a commit of another repository:
+            asked for it, `cat-file` would fetch it from this one's remote in a partial clone (a
+            `--filter=blob:none` CI checkout), which fails and ends the batch."""
+            if not gitlinks:
+                gitlinks.append(set())
+                listing = subprocess.run(["git", "-C", str(root), *(["ls-tree", "-r", "-z", rev] if rev
+                                                                     else ["ls-files", "-s", "-z"])],  # the index
+                                         capture_output=True, text=True)
+                for entry in listing.stdout.split("\0"):
+                    meta, _, name = entry.partition("\t")
+                    if meta.startswith("160000 "):
+                        gitlinks[0].add(name)
+            return gitlinks[0]
 
         def at(path):
             if path in texts:
@@ -1347,6 +1363,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             if rev is None:  # the working tree
                 p = root / path
                 text = p.read_text(errors="replace") if p.is_file() else None
+            elif path.rstrip("/") in submodules():  # a commit of another repository: no text
+                text = None
             else:
                 if not batch:
                     batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
