@@ -117,20 +117,25 @@ def _resolve(
         edges_by_caller: dict[str, dict[str, GraphEdge]] = {}
         callers = [(func_id_by[(rf.path, fn.name)], "Function", fn.calls) for fn in rf.functions]
         callers.append((file_ids[rf.path], "File", rf.calls))  # the file's own top-level code
+        own_ids = {func_id_by[(rf.path, fn.name)] for fn in rf.functions}
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:
                 targets = sorted(func_ids_by_name.get(call.name, [])) or sorted(func_ids_by_name.get(_tail(call.name), []))
                 if targets:  # resolved to a project function (bare-name, project-wide)
-                    target_id = targets[0]
-                    if target_id == from_id:
-                        continue
-                    if target_id in edges:
-                        edges[target_id].properties["lines"].extend(call.lines)
-                        continue
-                    edges[target_id] = GraphEdge(
-                        "CALLS", from_label, {"id": from_id}, "Function", {"id": target_id},
-                        {"resolution": "name", "lines": list(call.lines)})
+                    # A name several files define resolves at run time to whichever was sourced
+                    # last: the caller's own file's when it has one, else any of them -- an edge to
+                    # each, so a change to any definition reaches this caller.
+                    own = [t for t in targets if t in own_ids]
+                    for target_id in own or targets:
+                        if target_id == from_id:
+                            continue
+                        if target_id in edges:
+                            edges[target_id].properties["lines"].extend(call.lines)
+                            continue
+                        edges[target_id] = GraphEdge(
+                            "CALLS", from_label, {"id": from_id}, "Function", {"id": target_id},
+                            {"resolution": "name", "lines": list(call.lines)})
                     continue
                 # external command -> upgradable placeholder Function (ADR 0004).
                 eid = ids.extern_function_key(call.name)
