@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 import os
 import re
 import threading
@@ -31,7 +32,9 @@ import git
 import pydantic_core
 from falkordb import FalkorDB
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
+from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
@@ -40,13 +43,15 @@ from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import usage
-from auryn.core.embeddings import get_embedder, hybrid_search
+from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
 from auryn.core.graph_client import GraphWriter
 from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
+logger = logging.getLogger(__name__)
+
 INSTRUCTIONS = """\
-Code graph of this repo -- query it, don't grep, for structural questions. Four moves: \
+Auryn codegraph of this repo -- query it, don't grep, for structural questions. Four moves: \
 (1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
 related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
 "in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
@@ -162,11 +167,31 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return _handle(name), name
 
     def _cached_embedder():
-        """The query embedder, loaded once per server process (the model load is expensive) and
-        reused across search_code calls. Construction is lazy (no model download until embed)."""
-        if "embedder" not in state:
-            state["embedder"] = get_embedder()
+        """The query embedder, kept per server process (a local model load is expensive) and
+        reused across search_code calls. It is resolved the way indexing resolves it (see
+        get_embedder: AURYN_EMBED_MODEL, then the `[embeddings]` API in config.toml, then the
+        built-in model), and rebuilt when that setting changes -- `auryn embedder set` takes effect
+        without restarting the server. Construction is lazy (no model download until embed)."""
+        key = embedder_identity()
+        if state.get("embedder_key") != key or "embedder" not in state:
+            state["embedder"] = get_embedder(configured_model())
+            state["embedder_key"] = key
         return state["embedder"]
+
+    def _model_mismatch(writer, gname: str, embedder) -> str | None:
+        """Why the graph's vectors can't be searched with `embedder`, or None when they can (see
+        worker.model_conflict). Searching anyway would return nothing useful, silently."""
+        from auryn.core.embeddings.worker import model_conflict
+
+        try:
+            conflict = model_conflict(writer, embedder)
+        except Exception as exc:  # noqa: BLE001 -- unknown model: keep keyword results, skip vectors
+            # Fail closed: a query vector from another model would fuse unrelated neighbours in.
+            return f"the graph's embedding model could not be checked ({type(exc).__name__})."
+        if not conflict:
+            return None
+        return (f"this graph {conflict}, but search uses {embedder.model_id}. Run "
+                f"`auryn embed --graph-name {gname} --reembed`, or `auryn embedder set` to match the graph.")
 
     def _result_ids(payload: Any) -> set[str]:
         """Collect the entity IDs actually returned by structured and compact views."""
@@ -336,8 +361,17 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         # "empty key" must still surface its real "no symbol" error, not this hint.
                         # Answer with the hint auryn_status gives, which names the recovery step.
                         gname = kwargs.get("graph") or state["name"]
-                        raise ValueError(f"{empty_hint} (graph {gname!r} holds no data)") from None
-                    raise
+                        raise ToolError(f"{empty_hint} (graph {gname!r} holds no data)") from None
+                    # Every message reaches the agent as a ToolError: since mcp 2.1 any other
+                    # exception shows only "Error executing tool X", and Auryn's errors say how to
+                    # recover (a missing id, "call locate() first", a Cypher syntax error). An
+                    # unexpected one keeps its type in the text and its traceback in the log.
+                    if isinstance(e, ToolError):
+                        raise
+                    if isinstance(e, (ValueError, ResponseError)):
+                        raise ToolError(str(e)) from e
+                    logger.exception("tool %s failed", fn.__name__)
+                    raise ToolError(f"{type(e).__name__}: {e}") from e
                 finally:
                     payload = result.structured_content if isinstance(result, CallToolResult) else result
                     eff = payload["graph"] if isinstance(payload, dict) and isinstance(payload.get("graph"), str) else (
@@ -394,7 +428,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
             _deep = "inline" if deep == "async" and embed == "inline" else deep
             try:
-                report = ingest.ingest_directory(GraphWriter(g), path, project_name=project_name, deep=_deep, embed=embed)
+                writer = GraphWriter(g)
+                report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
+                                                 defer_embed=True)
             finally:
                 if _deep == "background":
                     # That pass still writes the subgraph after this call has answered: a thread
@@ -404,6 +440,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                         if thread not in others:
                             turn.callback(thread.join)
                     threading.Thread(target=turn.pop_all().close, name="unlock-after-deep", daemon=True).start()
+        # Lock released (or handed to the unlock-after-deep thread) -> the vector pass, which can be slow
+        # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
+        ingest.embed_after_ingest(writer, _deep, embed)
         # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
         # setup the CLI does -- honours the install-time [resync].trigger choice.
         resync = lifecycle.wire_trigger(str(resolve_project_root(path)), gname, project_name)
@@ -424,7 +463,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
         # a remote clone-to-cache has no working tree to attach hooks/watcher to.
         local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None
-        resync = lifecycle.wire_trigger(local_dir, gname, project_name)
+        resync = lifecycle.wire_trigger(local_dir, gname, report.project_name)  # the name the graph holds
         return {"graph": gname, "resync": resync, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------
@@ -434,10 +473,22 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
-        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ...). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
+        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
+        if kind is not None:
+            resolved = gq.resolve_kind(g, kind)
+            if resolved is None:  # a kind this graph holds no nodes of (or a system label): say which it has
+                kinds = gq.node_kinds(g)
+                hint = (f"no node kind {kind!r} in this graph -- its kinds: {', '.join(kinds)}" if kinds
+                        else f"no node kind {kind!r}: this graph holds no nodes yet")
+                if _check_format(format):
+                    return _json({"graph": gname, "name": name, "kind": kind, "results": [], "hint": hint})
+                return hint
+            kind = resolved
         if _check_format(format):
-            return _json({"graph": gname, "name": name, "kind": kind, "results": gq.locate_nodes(g, kind, name, limit)})
+            results, capped = gq.locate_nodes(g, kind, name, limit, include_tests=include_tests)
+            hint = {"hint": gq.LOCATE_CAPPED_HINT} if capped else {}
+            return _json({"graph": gname, "name": name, "kind": kind, "results": results, **hint})
         return _text(g, None, compact.locate, g, name, kind, limit, include_tests=include_tests, budget=budget)
 
     @tool(read_only, "read")
@@ -447,22 +498,50 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        lexical_hint = None
+        vector_notes: list[str] = []  # why the semantic half of a hybrid search was skipped
         try:
             if mode == "lexical":
-                hits = writer.fulltext_search(query, k, return_properties=rp)
+                search_error = None
+                try:
+                    hits = writer.fulltext_search(query, k, return_properties=rp, raise_on_error=True)
+                except ResponseError as error:
+                    hits = []
+                    search_error = error
+                # Only a miss pays for the status read: no rows can mean no index or one still building.
+                if not hits:
+                    status = writer.fulltext_index_status()
+                    if status is None:
+                        lexical_hint = "no lexical index -- re-run index_repository(), or use locate()."
+                    elif status != "OPERATIONAL":
+                        lexical_hint = "lexical index still building -- retry shortly, or use locate()."
+                    elif search_error is not None:
+                        raise search_error
             elif mode == "semantic":
-                hits = writer.knn_search(_cached_embedder().embed_query(query), k, return_properties=rp)
+                embedder = _cached_embedder()
+                mismatch = _model_mismatch(writer, gname, embedder)
+                if mismatch:
+                    return {"graph": gname, "query": query, "mode": mode, "results": [],
+                            "hint": f"semantic search unavailable: {mismatch} Try mode='lexical', or locate()."}
+                hits = writer.knn_search(embedder.embed_query(query), k, return_properties=rp)
             else:  # hybrid (default) -- degrades to lexical/vector internally if one ranker is down
                 mode = "hybrid"
                 try:
                     embedder = _cached_embedder()
-                except Exception:  # model can't even be constructed -> lexical-only hybrid
+                except Exception as e:  # model can't even be constructed -> lexical-only hybrid
                     embedder = None
-                hits = hybrid_search(writer, embedder, query, k, return_properties=rp)
+                    vector_notes.append(str(e) or type(e).__name__)
+                if embedder is not None:
+                    mismatch = _model_mismatch(writer, gname, embedder)
+                    if mismatch:
+                        embedder = None
+                        vector_notes.append(mismatch)
+                hits = hybrid_search(writer, embedder, query, k, return_properties=rp, notes=vector_notes)
         except Exception as e:  # e.g. semantic mode with the model unavailable -> degrade, don't crash
+            fallback = "Try locate()." if mode == "lexical" else "Try mode='lexical', or locate()."
             return {
                 "graph": gname, "query": query, "mode": mode, "results": [],
-                "hint": f"search unavailable: {type(e).__name__}: {e}. Try mode='lexical', or locate().",
+                "hint": f"search unavailable: {type(e).__name__}: {e}. {fallback}",
             }
         results = [
             {
@@ -473,11 +552,18 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             for h in hits
         ]
         out = {"graph": gname, "query": query, "mode": mode, "results": results}
-        if not results:
-            out["hint"] = (
-                "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
-                "or fall back to locate()."
-            )
+        if vector_notes:
+            fallback = ("Showing keyword matches only." if results
+                        else "No keyword matches either -- try other keywords, or locate() a known name.")
+            out["hint"] = f"semantic search unavailable: {vector_notes[0].rstrip('.')}. {fallback}"
+        elif not results:
+            if mode == "lexical":
+                out["hint"] = lexical_hint or "no keyword matches -- try other keywords, or locate() a known name."
+            else:
+                out["hint"] = (
+                    "no results -- build the index with `auryn embed` (hybrid/semantic need it), "
+                    "or fall back to locate()."
+                )
         return out
 
     @tool(read_only, "read")
@@ -528,7 +614,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         format: str | None = None,
         graph: str | None = None,
     ) -> Any:
-        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it; "out" = callees / what it points at. `edge_types` blank = CALLS (for a class, struct, interface, file or module: the calls of its methods/functions); name others to follow them, e.g. ["EXTENDS","IMPLEMENTS"] for the type hierarchy, ["IMPORTS"], ["REFERENCES"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct ones with their call line, tests tagged, and the links not followed; `format="json"` gives ids."""
+        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = CALLS (for a class, struct, interface, file or module: the calls of its methods/functions); name others to follow them, e.g. ["EXTENDS","IMPLEMENTS"] for the type hierarchy, ["IMPORTS"], ["REFERENCES"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct ones with their call line, tests tagged, and the links not followed; `format="json"` gives ids."""
         g, gname = _read_graph(graph)
         deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
@@ -557,23 +643,33 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         diff: str | None = None,
         max_depth: int = 4,
         graph: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        tests_per_symbol: int = 20,
     ) -> dict[str, Any]:
-        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached."""
+        """Blast radius of a whole diff: a git range (`base`/`head`), raw `diff` text, or (omit all) the uncommitted changes. Returns changed symbols, callers, endpoints and tests reached. Only `+`/`-` lines count; a path may carry the repo's folder in front. The totals, endpoints, tests and cross-service consumers cover the whole blast radius; the `affected` list comes `limit` at a time (0 = all): when `next_offset` is set, call again with offset=next_offset. Measured covering tests are capped at `tests_per_symbol` ids per symbol (0 = every id)."""
         from auryn.core import impact as impact_mod
 
+        gq.check_page(limit, offset)  # before any early return: an empty diff refuses a bad page too
         g, gname = _read_graph(graph)
+        repo = None
         if diff is None:
             repo = str(resolve_project_root())
             try:
+                repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)
             except Exception as e:
                 return {"graph": gname, "error": f"couldn't compute git diff in {repo}: {type(e).__name__}: {e}"}
         changed, _deleted = impact_mod.parse_unified_diff(diff)
         if not changed:
             return {"graph": gname, "base": base, "head": head,
-                    "changed_symbols": [], "impact": {"total_affected": 0},
+                    "changed_symbols": [], "impact": impact_mod._empty_impact(),
+                    "offset": offset, "next_offset": None, "truncated": False,
                     "hint": "empty diff -- nothing changed in the given range."}
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth)
+        # a function the whole suite runs is covered by every test: cap the ids, keep the counts
+        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset, repo=repo)
+        if tests_per_symbol > 0:
+            report = impact_mod.cap_measured_tests(report, per_symbol=tests_per_symbol)
         return {"graph": gname, "base": base, "head": head, **report}
 
     @tool(read_only, "read", title="Which dependency CVEs can my code reach?")
@@ -590,14 +686,13 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         Network + disk read; nothing is written to the graph."""
         from auryn.core.app_config import get_repo
         from auryn.core.osv import query_vulns
-        from auryn.core.project import default_graph_name
+        from auryn.core.project import repo_graph_name
         from auryn.core.reachable_cves import reachable_cves as _reachable
         from auryn.core.sbom import read_sbom
 
         root = str(resolve_project_root(path))
         if graph is None:  # derive the graph from the SBOM's tree, as the CLI does -- never the session default
-            reg = get_repo(root)
-            graph = reg.graph_name if reg and reg.graph_name else default_graph_name(root)
+            graph = repo_graph_name(get_repo(root), root)
         g, gname = _read_graph(graph)
         errors: list[str] = []  # anything that makes the scan INCOMPLETE: bad manifests, OSV failures
         deps = read_sbom(root, errors=errors)
@@ -644,11 +739,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     # -- escape hatch --------------------------------------------------------------
 
     @tool(read_only, "read")
-    def run_cypher(query: str, graph: str | None = None) -> dict[str, Any]:
-        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first."""
+    def run_cypher(query: str, graph: str | None = None, limit: int = gq.DEFAULT_ALL_LIMIT,
+                   offset: int = 0) -> dict[str, Any]:
+        """Run any READ-ONLY Cypher query; returns {nodes, edges} plus `columns`/`rows`. Call `get_schema` first. Results come `limit` rows at a time (0 = all); when `next_offset` is set, call again with offset=next_offset for the rest (add ORDER BY so the order holds between calls)."""
         g, gname = _read_graph(graph)
         # lean graph-view nodes so `MATCH (c:GitCommit) RETURN c` can't flood the window with
         # commit messages / changed_files; the tabular `rows` are already lean.
-        return {"graph": gname, **gq.run_read_query(g, query, lean=True)}
+        return {"graph": gname, **gq.run_read_query(g, query, limit, lean=True, offset=offset)}
 
     return server

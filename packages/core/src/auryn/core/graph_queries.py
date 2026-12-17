@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from types import SimpleNamespace
+from typing import Any
 
 from falkordb import FalkorDB, Graph
 from falkordb.edge import Edge
@@ -29,7 +30,10 @@ except Exception:  # pragma: no cover - defensive
 
 from auryn.core.graph_client import (
     _LIST_WARN,
+    SHARED_EMBEDDING_LABEL,
+    SHARED_NODE_LABEL,
     first_semantic_label,
+    read_cap,
     ro_rows_chunked,
     semantic_label,
 )
@@ -415,50 +419,176 @@ def root_nodes(graph: Graph, limit: int = DEFAULT_ROOT_LIMIT) -> list[dict]:
     return roots
 
 
+def node_kinds(graph: Graph) -> list[str]:
+    """Every node kind (dedicated label) the graph holds nodes of, sorted -- the system labels left
+    out. Read from the engine's own label counts (see _meta_stats), so no scan. Without them, each
+    `db.labels()` label is kept only if one node carries it (a label-scan LIMIT 1): `db.labels()`
+    alone would also list a label that only an index was ever created on."""
+    stats = _meta_stats(graph)
+    if stats is not None:
+        labels = [label for label, count in stats["label_counts"].items() if count]
+    else:
+        try:
+            listed = [label for (label,) in graph.ro_query(
+                "CALL db.labels() YIELD label RETURN label", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        except Exception as exc:
+            if "empty key" in str(exc):  # a never-written graph (fresh install) holds no kinds
+                return []
+            raise
+        labels = [label for label in listed if graph.ro_query(
+            f"MATCH (n:`{label}`) RETURN 1 LIMIT 1", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+    return sorted(label for label in labels if label not in (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL))
+
+
+def resolve_kind(graph: Graph, kind: str) -> str | None:
+    """The graph's own label for `kind`, matched case-insensitively ("function" -> "Function"), or
+    None when the graph has no node kind by that name. The system labels are not kinds."""
+    kinds = node_kinds(graph)
+    if kind in kinds:
+        return kind
+    return next((label for label in kinds if label.lower() == kind.strip().lower()), None)
+
+
 def search_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT
 ) -> list[dict]:
-    rows = graph.ro_query(
-        """
+    """Nodes whose `name` contains `q` (case-insensitive), best match first: an exact name, then a
+    name starting with `q`, then the rest. Within each, a real definition comes before a cross-repo
+    placeholder, then shorter names first, then by name and id, so `limit` never drops an exact
+    match for a longer one. `label` narrows to one node kind (see resolve_kind); a kind the graph
+    doesn't have finds nothing. With no `q`, nodes come back in storage order."""
+    if label is not None:
+        label = resolve_kind(graph, label)
+        if label is None:
+            return []
+    if q is None:
+        query = "MATCH (n) WHERE ($label IS NULL OR $label IN labels(n)) RETURN n LIMIT $limit"
+    else:
+        query = """
         MATCH (n)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+        WITH n, toLower(n.name) AS name, toLower($q) AS q
         RETURN n
+        ORDER BY
+          CASE WHEN name = q THEN 0 WHEN name STARTS WITH q THEN 1 ELSE 2 END,
+          CASE WHEN n.resolved = false OR n.id STARTS WITH 'extern://' THEN 1 ELSE 0 END,
+          size(name), n.name, n.id
         LIMIT $limit
-        """,
-        {"label": label, "q": q, "limit": limit},
-        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+        """
+    rows = graph.ro_query(
+        query, {"label": label, "q": q, "limit": limit}, timeout=DEFAULT_QUERY_TIMEOUT_MS
     ).result_set
     return _attach_file_paths(graph, [serialize_node_lean(row[0]) for row in rows])
 
 
+LOCATE_MAX_READS = 5  # name-match pages a locate that hides tests reads at most
+# Said when every match those reads saw was a test: an empty answer that is NOT an exhaustive miss.
+LOCATE_CAPPED_HINT = "search stopped at its read cap, every match read was a test: narrow name/kind= or include_tests=true"
+
+
+def locate_candidates(limit: int) -> int:
+    """How many name matches one `locate` read takes: over-fetched, so test symbols the answer hides
+    rarely use up `limit`. The text and JSON answers share it, so both read the same matches."""
+    return max(limit * 5, 100)
+
+
+def read_past_tests(
+    read: Callable[[tuple | None, int], list[tuple[Any, tuple]]],
+    classify: Callable[[list[Any]], list[tuple[Any, bool]]],
+    limit: int, size: int, *, include_tests: bool, first_ordered: bool = True,
+) -> tuple[list[Any], int, bool]:
+    """The page loop both `locate` answers share. `read(cursor, size)` returns (node, key) rows in
+    ascending key order, after `cursor` (None: the first read, exactly the answer's usual query);
+    `classify(nodes)` turns them into (item, is_test) pairs. Returns the kept items and how many
+    tests were hidden, and whether the read cap stopped a search that kept nothing (`capped`: the
+    empty answer is not exhaustive -- LOCATE_CAPPED_HINT). One read is the usual case. Another follows only when tests are hidden, the
+    read came back full, and it kept NOTHING -- a flood of test matches ahead of the real symbol
+    would otherwise answer empty. A partial answer stands (its "N in tests hidden" note says why),
+    and at most LOCATE_MAX_READS reads are made in all, so the cost stays bounded."""
+    kept: list[Any] = []
+    hidden, cursor = 0, None
+    for _ in range(LOCATE_MAX_READS):
+        rows = read(cursor, size)
+        for item, test in classify([node for node, _key in rows]):
+            if test and not include_tests:
+                hidden += 1
+            else:
+                kept.append(item)
+        if include_tests or kept or len(rows) < size:
+            return kept, hidden, False
+        if cursor is None and not first_ordered:
+            # an unordered first read's highest key bounds nothing: restart in key order (`()`),
+            # recounting the tests from there
+            cursor, hidden = (), 0
+        else:
+            cursor = max(key for _node, key in rows)
+    return kept, hidden, True
+
+
 def locate_nodes(
-    graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT
-) -> list[dict]:
-    """search_nodes for the agent-facing `locate` tool: same matches, each in the compact shape
+    graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
+    *, include_tests: bool = True,
+) -> tuple[list[dict], bool]:
+    """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
+    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
-    it. search_nodes itself keeps its lean shape for the web viewer."""
-    try:
+    it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
+    test symbols (is_test, on each node's full path and name -- before the reply trims them) before
+    the limit applies, reading past them as the text answer does (read_past_tests). Returns the
+    nodes and whether the read cap stopped the search with nothing kept."""
+
+    def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
+        # A name search reads the text answer's candidates (name_search, locate_candidates) and
+        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
+        return name_search(graph, q, label, size, cursor)
+
+    def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
+        # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
+        # arbitrary subset, so reading on restarts in id order (cursor `()`) and pages from there.
+        page = "AND id(n) > $after" if cursor else ""
+        order = "" if cursor is None else "ORDER BY id(n)"
         rows = graph.ro_query(
-            """
+            f"""
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
+              {page}
             RETURN n
+            {order}
             LIMIT $limit
             """,
-            {"label": label, "q": q, "limit": limit},
+            {"label": label, "q": q, "limit": size, "after": cursor[0] if cursor else None},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
+        return [(row[0], (row[0].id,)) for row in rows]
+
+    def classify(nodes: list[Node]) -> list[tuple[tuple[Node, str | None], bool]]:
+        if include_tests and q is None:  # nothing hidden, nothing ranked: skip the file lookups
+            return [((n, None), False) for n in nodes]
+        props = [n.properties for n in nodes]
+        files = node_files(graph, props)
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+                for n, p, f in zip(nodes, props, files)]
+
+    try:
+        size = limit if include_tests and q is None else locate_candidates(limit)
+        kept, _hidden, capped = read_past_tests(
+            read if q is None else ranked, classify, limit, size, include_tests=include_tests,
+            first_ordered=q is not None)
+        if q is not None:
+            kept.sort(key=lambda nf: locate_rank(
+                q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
+        nodes = [n for n, _file in kept]
     except Exception as exc:
         # A never-written graph key (fresh install) -- RO_QUERY rejects it ("empty key"); locate-first
         # must come back empty, not error, so the agent reaches auryn_status. ANY OTHER failure (a
         # connection drop, a query timeout against a real graph) must propagate -- swallowing it would
         # tell the agent the symbol is absent and hide the real reason (Copilot #886-review).
         if "empty key" in str(exc):
-            return []
+            return [], False
         raise
-    return _attach_file_paths(graph, [serialize_node_compact(row[0]) for row in rows])
+    return _attach_file_paths(graph, [serialize_node_compact(n) for n in nodes[:limit]]), capped
 
 
 class _TimedReader:
@@ -563,7 +693,25 @@ def _result_columns(result) -> list[str]:
     return columns
 
 
-def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *, lean: bool = False) -> dict:
+def check_page(limit: int | None, offset: int | None) -> None:
+    """Refuse a negative `limit`/`offset` -- it would hand back a negative next_offset that pages forever --
+    and one that isn't an int: a JSON `false`/`true` is an int to isinstance, and would mean "all" / "skip one"."""
+    for v in (limit, offset):
+        if v is not None and (type(v) is not int or v < 0):
+            raise ValueError("'limit' and 'offset' must be non-negative integers")
+
+
+def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int, int, int | None]:
+    """One page of a `total`-long result: `limit` entries from `offset` (`limit` None or 0: all
+    of them). Returns (start, end, next_offset), next_offset None on the last page."""
+    check_page(limit, offset)
+    start = offset or 0
+    end = total if not limit else min(total, start + limit)
+    return start, end, (end if end < total else None)
+
+
+def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
+                   offset: int = 0) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
     so any write clause is rejected by FalkorDB itself, not by us) and reshape the
     result two ways: the {nodes, edges} the viewer's canvas speaks, AND `columns`/`rows`
@@ -576,15 +724,33 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
     that way `MATCH ()-[r]->() RETURN r` still draws real edges instead of dropping them.
     `rows` mirrors the result set row-for-row (each row keyed by column name when the header
     is available, else a positional list), with graph objects compacted and scalars passed
-    through. `node_count`/`edge_count`/`row_count` are pre-cap; `truncated` says whether the
-    cap trimmed either the node list or the rows."""
+    through. `node_count`/`edge_count`/`row_count` count the whole result. A page is `limit` result
+    rows from `offset` (None or 0: all of them): `rows`, the `edges` those rows hold (an edge on
+    several rows is on every page holding one), and `nodes` -- the rows' nodes plus those edges'
+    endpoints, so a page draws on its own. `next_offset` (counted in rows) is where
+    the next page starts, None on the last; `truncated` says this page is not the whole result
+    (a later page, or one with more after it). A negative `limit`/`offset` raises ValueError.
+    The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result or an
+    endpoint lookup reaches it, `server_capped` is set and `truncated` too -- what's past the cap is missing.
+    The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
+    its rows in the same order."""
+    check_page(limit, offset)
+    cap = read_cap(graph)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
+    server_capped = cap is not None and len(result.result_set) >= cap
 
     nodes_by_internal: dict = {}
-    raw_edges: list = []
+    row_nodes: list[list] = []  # per result row: the internal ids of the nodes it holds
+    row_edges: list[list] = []  # per result row: the relationships it holds (a page carries its rows' own)
     for row in result.result_set:
+        here: dict = {}
+        edges_here: list = []
         for cell in row:
-            _collect_graph_objects(cell, nodes_by_internal, raw_edges)
+            _collect_graph_objects(cell, here, edges_here)
+        nodes_by_internal.update(here)
+        row_nodes.append(list(here))
+        row_edges.append(edges_here)
+    raw_edges = [e for es in row_edges for e in es]
 
     # resolve edge endpoints that weren't themselves returned as nodes
     missing = {
@@ -597,65 +763,88 @@ def run_read_query(graph: Graph, cypher: str, limit: int = DEFAULT_ALL_LIMIT, *,
         # UNWIND + `id(n) = i` plans as a NodeByIdSeek per id; `id(n) IN $ids` is an All Node Scan
         # testing every node against the whole list (#975). The list comes from every edge the query
         # returned, before the row cap, so `MATCH ()-[r]->() RETURN r` can make it repo-sized: chunked.
-        timed = SimpleNamespace(
-            ro_query=lambda q, p=None: graph.ro_query(q, p or {}, timeout=DEFAULT_QUERY_TIMEOUT_MS))
-        rows = ro_rows_chunked(timed, "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
+        # Each lookup is held to the server's cap too: a cut one would silently drop the edges it ends.
+        def lookup(q, p=None):
+            nonlocal server_capped
+            res = graph.ro_query(q, p or {}, timeout=DEFAULT_QUERY_TIMEOUT_MS)
+            if cap is not None and len(res.result_set) >= cap:
+                server_capped = True
+            return res
+
+        rows = ro_rows_chunked(SimpleNamespace(ro_query=lookup),
+                               "UNWIND $ids AS i MATCH (n) WHERE id(n) = i RETURN n",
                                {"ids": list(missing)}, "ids")
         for (node,) in rows:
             nodes_by_internal[node.id] = node
 
-    # lean (MCP run_cypher) drops bulky props so e.g. `MATCH (c:GitCommit) RETURN c` can't flood the
-    # agent's context with commit messages / changed_files blobs; the viewer (default) keeps full nodes.
-    node_ser = serialize_node_lean if lean else serialize_node
-    serialized = [node_ser(n) for n in nodes_by_internal.values()]
-    # a node the viewer can render must have an "id" property to key on
-    renderable = [n for n in serialized if n["id"] is not None]
     id_by_internal = {
         internal: node.properties.get("id") for internal, node in nodes_by_internal.items()
     }
 
-    edges = []
+    def edge_key(e):
+        from_id, to_id = id_by_internal.get(e.src_node), id_by_internal.get(e.dest_node)
+        return None if from_id is None or to_id is None else (from_id, e.relation, to_id)
+
+    # Pages are result rows: `next_offset` counts rows only, never nodes or endpoints.
+    start, end, next_offset = page_bounds(limit, offset, len(result.result_set))
+
+    # The page's edges are the ones its rows hold -- an edge several rows repeat is on every page holding
+    # one of them, once per page -- and its nodes are its rows' nodes plus those edges' endpoints, so the
+    # canvas can draw the page on its own and no page carries the whole result's edges.
+    page_edges = []
+    page_internals: dict = {}  # insertion-ordered set
     seen_edges = set()
-    for e in raw_edges:
-        from_id = id_by_internal.get(e.src_node)
-        to_id = id_by_internal.get(e.dest_node)
-        if from_id is None or to_id is None:
-            continue
-        key = (from_id, e.relation, to_id)
-        if key in seen_edges:
-            continue
-        seen_edges.add(key)
-        edges.append(
-            {
-                "from": from_id,
-                "to": to_id,
+    for i in range(start, end):
+        page_internals.update(dict.fromkeys(row_nodes[i]))
+        for e in row_edges[i]:
+            key = edge_key(e)
+            if key is None or key in seen_edges:
+                continue
+            seen_edges.add(key)
+            page_internals.update(dict.fromkeys((e.src_node, e.dest_node)))
+            page_edges.append({
+                "from": key[0],
+                "to": key[2],
                 "type": e.relation,
                 "properties": _visible_properties(dict(e.properties)),
-            }
-        )
+            })
+
+    # lean (MCP run_cypher) drops bulky props so e.g. `MATCH (c:GitCommit) RETURN c` can't flood the
+    # agent's context with commit messages / changed_files blobs; the viewer (default) keeps full nodes.
+    node_ser = serialize_node_lean if lean else serialize_node
+    # a node the viewer can render must have an "id" property to key on
+    page_nodes = [node_ser(nodes_by_internal[i]) for i in page_internals
+                  if i in nodes_by_internal and id_by_internal.get(i) is not None]
 
     # Tabular view: the raw result set, so non-graph data (counts, aggregations, projected
     # properties) survives. Keyed by column name when the header lines up, else positional.
     columns = _result_columns(result)
     tabular_rows = []
-    for row in result.result_set[:limit]:
+    for row in result.result_set[start:end]:
         cells = [_serialize_cell(c) for c in row]
         if columns and len(columns) == len(cells):
             tabular_rows.append(dict(zip(columns, cells)))
         else:
             tabular_rows.append(cells)
 
-    truncated = len(renderable) > limit or len(result.result_set) > limit
-    return {
-        "nodes": renderable[:limit],
-        "edges": edges,
+    out = {
+        "nodes": page_nodes,
+        "edges": page_edges,
         "columns": columns,
         "rows": tabular_rows,
-        "node_count": len(renderable),
-        "edge_count": len(edges),
+        "node_count": sum(1 for v in id_by_internal.values() if v is not None),
+        "edge_count": len({k for k in map(edge_key, raw_edges) if k is not None}),
         "row_count": len(result.result_set),
-        "truncated": truncated,
+        "offset": start,
+        "next_offset": next_offset,
+        # this page is not the whole result: a later page, one with more after it, or the server's cap
+        "truncated": start > 0 or next_offset is not None or server_capped,
     }
+    if server_capped:
+        out["server_capped"] = True
+        out["note"] = (f"the server's RESULTSET_SIZE cap ({cap}) cut this result, and this connection can't "
+                       "lift it: rows past the cap are missing (set RESULTSET_SIZE -1 on the server)")
+    return out
 
 
 def node_detail(graph: Graph, node_id: str) -> dict | None:
@@ -874,7 +1063,11 @@ def related(
     subtypes over EXTENDS/IMPLEMENTS, upstream/what-breaks-if-it-changes), "out" (nodes
     node_id points at -- callees, supertypes, downstream), or "both". Minimal node
     records (serialize_node_min); hydrate ids with get_entities. None if node_id is
-    unknown; `truncated` set if either direction hit `limit`."""
+    unknown; `truncated` set if either direction hit `limit`.
+
+    Callers (`direction="in"`, `edge_types=["CALLS"]`) also cross interface / base-class
+    dispatch: a call written against `IFileService.readFile` runs `FileService.readFile`,
+    so its caller counts (marked `via_dispatch`). See `_callers_across_dispatch`."""
     center = node_summary(graph, node_id)
     if center is None:
         return None
@@ -913,7 +1106,7 @@ def related(
                 prev["direction"] = "both"  # a node reached both inward and outward
 
     related_nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
-    return {
+    result = {
         "center": center,
         "direction": direction,
         "edge_types": list(edge_types) if edge_types else "any",
@@ -922,6 +1115,148 @@ def related(
         "total": len(related_nodes),
         "truncated": truncated,
     }
+    if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"} and not truncated:
+        return _callers_across_dispatch(graph, result, node_id, max_depth, limit)
+    return result
+
+
+_DISPATCH_CHUNK = 2000
+# The method(s) a call may have been written against when it runs `n`: the interface or base-class
+# method of the same name on a type n's owner IMPLEMENTS/EXTENDS (TS/Java/C#/Rust type-level edges),
+# plus a method-level IMPLEMENTS edge where the deep pass writes one (Go). A call through an
+# interface-typed receiver resolves to that method, not to `n`, so its callers are callers of `n` too.
+# A constructor is never dispatched: a caller of the base constructor (every subclass's `super()`) does
+# not reach a subclass constructor. Constructors are matched by their kind -- `CONSTRUCTOR` (Java, C#,
+# C++, Kotlin, TS/JS, PHP) or `INITIALIZER` (Swift) -- on both ends, since a base may hold an ordinary
+# method named like the subclass (`Base.Derived()` vs the `Derived` constructor). Names are a fallback
+# only where an ingestor writes no constructor kind: Python's `__init__`/`__new__` (dunder names no other
+# language gives an ordinary method), and Ruby's `initialize` (Ruby ids only -- a TS or Swift method named `initialize`/`init` is ordinary).
+# Ancestors are collected (DISTINCT) before their methods are scanned -- matching the whole ancestor
+# path and methods in one pattern is ~200x slower on a large class graph.
+_CTOR_KINDS = ["CONSTRUCTOR", "INITIALIZER"]
+_NOT_DISPATCHED = ["__init__", "__new__"]
+_RUBY_CTOR = "initialize"
+_RUBY_SCHEME = "ruby://"
+# Owner labels whose methods have no body to `super()`-call (see `_callers_across_dispatch`).
+_INTERFACE_LABELS = ["Interface", "Trait", "Protocol"]
+_IS_CTOR = ("(coalesce({v}.kind, '') IN $ctor_kinds OR {v}.name IN $ctors "
+            "OR ({v}.name = $ruby_ctor AND {v}.id STARTS WITH $ruby))")
+_CTOR_PARAMS = {"ctor_kinds": _CTOR_KINDS, "ctors": _NOT_DISPATCHED, "ruby_ctor": _RUBY_CTOR, "ruby": _RUBY_SCHEME}
+_DISPATCH_SOURCES = (
+    "MATCH (n:Entity) WHERE n.id IN $ids AND NOT " + _IS_CTOR.format(v="n") + " "
+    "MATCH (o)-[:HAS_METHOD]->(n) WITH DISTINCT o, n "
+    "MATCH (o)-[:IMPLEMENTS|EXTENDS*1..4]->(t) WITH DISTINCT t, n "
+    "MATCH (t)-[:HAS_METHOD]->(s) WHERE s.name = n.name AND s <> n AND NOT " + _IS_CTOR.format(v="s") + " "
+    "RETURN DISTINCT n.id, t.id, s.id, s.name, any(l IN labels(t) WHERE l IN $ifaces), "
+    "size([(s)-[:HAS_PARAMETER]->(x) | x]), size([(n)-[:HAS_PARAMETER]->(x) | x])"
+)
+# Languages where an override must repeat the base method's parameter list: there a same-named method
+# with another parameter count is an overload, never an override, even when the base has only one.
+# (Elsewhere -- TS/JS/Python/Ruby -- an override may add optional parameters. C++ is left out: an
+# override may leave a parameter unnamed, which the fast pass need not count.)
+_SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
+# Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
+_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+# One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
+# whole caller set is never shipped to Python when `limit` is small. A sibling override's `super.m()`
+# is filtered out BEFORE the cap, so it never uses up a row: a caller is dropped when it is a Method
+# and EVERY target it calls here is a base-class method ($bases) of its own name on a type its owner
+# EXTENDS/IMPLEMENTS -- a real override calling up. A same-named method of an unrelated type
+# (`Helper.dispose`, `Composite.dispose(child)` calling `child.dispose()`) is an ordinary caller.
+_CALLERS_OF = (
+    "MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[:CALLS]->(n) "
+    "WITH m, n, CASE WHEN n.id IN $bases AND n.name = m.name AND 'Method' IN labels(m) "
+    "THEN size([(m)<-[:HAS_METHOD]-()-[:IMPLEMENTS|EXTENDS*1..4]->()-[:HAS_METHOD]->(n) | 1]) > 0 "
+    "ELSE false END AS up "
+    "WITH m, collect(DISTINCT n.id) AS called, collect(up) AS ups WHERE NOT all(u IN ups WHERE u) "
+    "RETURN m, called LIMIT $cap"
+)
+
+
+def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
+    """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
+    on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
+    methods), only those with the same parameter count as the reached method are kept -- a call to
+    `read(string)` must not count for the override of `read(int)` -- and in Java/C#/Kotlin, whose
+    overrides keep the base's parameter list, a lone base method of another count is not kept either."""
+    ifaces: set[str] = set()
+    bases: dict[str, str] = {}
+    by_pair: dict[tuple[str, str], list[tuple]] = {}
+    for i in range(0, len(ids), _DISPATCH_CHUNK):
+        rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ifaces": _INTERFACE_LABELS,
+                                                  **_CTOR_PARAMS},
+                              timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+        for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
+            by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
+        for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
+                                     timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
+            ifaces.add(sid)
+    for (nid, _tid), cands in by_pair.items():
+        # an overload set on that ancestor, or a language whose overrides keep the parameter list:
+        # keep the same-arity ones only
+        if len(cands) > 1 or nid.startswith(_SAME_ARITY_OVERRIDE_SCHEMES):
+            cands = [c for c in cands if c[3] == c[4]]
+        for sid, sname, is_iface, _sa, _na in cands:
+            if is_iface:
+                ifaces.add(sid)
+            else:
+                bases[sid] = sname
+    return ifaces, bases
+
+
+def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth: int, limit: int) -> dict:
+    """`related(direction="in", edge_types=["CALLS"])`: the plain caller walk (`direct`, already
+    computed and NOT truncated), plus the callers reached across interface / base-class dispatch, up to
+    `limit` in all. Each level of the walk below also takes the callers of the interface/base methods a
+    reached method may have been called through (`_dispatch_sources`); that hop does not use up a level.
+    A caller NOT in the plain walk carries `via_dispatch: true` -- so a caller with any direct path is
+    never flagged, and one reached only through a dispatch-only caller is. Direct callers come first,
+    so `limit` never drops one in favour of a dispatch-only caller.
+
+    A same-name METHOD of a subtype calling a base-CLASS method is taken for a `super.m()` call from a
+    sibling override, which can't reach this override, and is left out in the query (`_CALLERS_OF`), so it
+    never uses up the cap; an interface method has no body to call that way."""
+    seen: dict[str, dict] = {r["id"]: r for r in direct["related"]}
+    added: dict[str, dict] = {}
+    expanded = {node_id}
+    frontier = [node_id]
+    truncated = False
+    for _ in range(max_depth):
+        if not frontier or truncated:
+            break
+        ifaces, bases = _dispatch_sources(graph, frontier)
+        targets = sorted(set(frontier) | ifaces | set(bases))
+        nxt: list[str] = []
+        cap = limit + len(seen) + len(added) + 1
+        for i in range(0, len(targets), _DISPATCH_CHUNK):
+            rows = graph.ro_query(_CALLERS_OF, {"ids": targets[i:i + _DISPATCH_CHUNK], "cap": cap,
+                                                "bases": sorted(bases)},
+                                  timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+            if len(rows) >= cap:
+                truncated = True
+            for node, called in rows:
+                rec = serialize_node_min(node)
+                rid = rec["id"]
+                if rid not in expanded:
+                    expanded.add(rid)
+                    nxt.append(rid)
+                if rid in seen or rid in added:
+                    continue
+                if len(seen) + len(added) >= limit:
+                    truncated = True
+                    break
+                rec["direction"] = "in"
+                rec["via_dispatch"] = True
+                added[rid] = rec
+            if truncated:
+                break
+        frontier = nxt
+
+    if not added:
+        return {**direct, "truncated": direct["truncated"] or truncated}
+    related_nodes = sorted([*seen.values(), *_attach_file_paths(graph, list(added.values()))],
+                           key=lambda r: (r.get("name") or ""))
+    return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:
@@ -969,8 +1304,8 @@ def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None 
 
 _VALIDATIONS_NOT_EXTRACTED_NOTE = (
     "Validation/branch-condition extraction doesn't exist in the current PL/SQL or C# "
-    "ingestors -- this closure covers CALLS reachability and READS/WRITES table usage "
-    "only. See CONTRIBUTING.md / README.md for the current schema."
+    "ingestors -- this closure covers CALLS reachability, READS/WRITES table usage and "
+    "the tables its ORM models map to only. See CONTRIBUTING.md / README.md for the current schema."
 )
 
 
@@ -1047,6 +1382,14 @@ def trace_entrypoint(
     rows returned per section as a safety net against a runaway query, and
     `truncated` says so if it did.
 
+    `tables_mapped` is every Table an ORM model in the closure maps to (the
+    ORM stitch's Class -MAPS_TO-> Table): the closure reaches a model when it
+    constructs it (a CALLS edge to the Class, or to its `__init__`) or calls
+    one of its methods. MAPS_TO says which table a model stands for, not
+    whether the code reads or writes it, so these tables get their own list
+    rather than a guessed place in `tables_read`/`tables_written` -- a table
+    that also has a READS/WRITES edge from the closure is in both.
+
     `validations` is always None today: no current ingestor extracts validation
     or branch-condition logic, so this cannot yet return that dimension --
     reported explicitly (with `validations_note` explaining why) rather than
@@ -1095,15 +1438,31 @@ def trace_entrypoint(
     for table, rel_type in table_rows[:limit]:
         (tables_read if rel_type == "READS" else tables_written).append(serialize_node_min(table))
 
+    # An ORM model in the closure -- the Class itself (a constructor call) or one of its methods
+    # (`__init__` included) -- reaches the Table the ORM stitch mapped it to. Zero HAS_METHOD hops
+    # is the Class node itself.
+    mapped_rows = graph.ro_query(
+        """
+        UNWIND $ids AS fid
+        MATCH (n:Entity {id: fid})<-[:HAS_METHOD*0..1]-(:Class)-[:MAPS_TO]->(t:Table)
+        RETURN DISTINCT t
+        LIMIT $limit
+        """,
+        {"ids": closure_ids, "limit": limit + 1},
+    ).result_set
+    mapped_truncated = len(mapped_rows) > limit
+    tables_mapped = [serialize_node_min(row[0]) for row in mapped_rows[:limit]]
+
     return {
         "entry": entry,
         "functions": functions,
         "tables_read": tables_read,
         "tables_written": tables_written,
+        "tables_mapped": tables_mapped,
         "validations": None,
         "validations_note": _VALIDATIONS_NOT_EXTRACTED_NOTE,
         "max_depth": max_depth,
-        "truncated": functions_truncated or tables_truncated,
+        "truncated": functions_truncated or tables_truncated or mapped_truncated,
     }
 
 
@@ -1782,9 +2141,52 @@ def is_external(props: dict) -> bool:
     return node_id.startswith("extern://") or props.get("resolved") is False
 
 
+_LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
+
+
+def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
+    """`locate`'s order, shared by its text and JSON answers: real definitions before external
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
+    callables/types before modules before the rest; then by file and line."""
+    bare, low = str(props.get("name") or "").lower(), q.lower()
+    return (is_external(props), label in ("Parameter", "Attribute"),
+            0 if bare == low else 1 if bare.startswith(low) else 2,
+            _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
+            path or "~", node_line(props) or 0)
+
+
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|testing|e2e|spec|specs)(/|$)"
+    r"|(^|/)test_[^/]*$|(^|/)[^/]*_tests?\.[A-Za-z0-9]+$"
+    r"|\.(test|spec)\.[A-Za-z0-9]+$|(^|/)conftest\.py$"
+    r"|(^|/)[A-Za-z0-9_]*Tests?\.(cs|java|kt|swift|scala)$"
+)
+_TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
+
+
+def is_test(path: str | None, qualified_name: str | None) -> bool:
+    """A symbol in test code: by its file path, else (no file known) by its qualified name."""
+    if path:
+        return bool(_TEST_PATH.search(path.replace("\\", "/")))
+    return bool(qualified_name and _TEST_QNAME.search(qualified_name))
+
+
+def node_files(graph: Graph, props: Sequence[dict]) -> list[str | None]:
+    """Each node's source file, in order: its own file property, else its nearest container's (one
+    batched file_paths read for every node lacking one); None for an external placeholder or a node
+    nothing places. What the compact answers show and what is_test classifies on."""
+    files = [node_file(p) for p in props]
+    missing = [str(p.get("id")) for p, f in zip(props, files) if f is None and not is_external(p)]
+    if not missing:
+        return files
+    inherited = file_paths(graph, missing)
+    return [f or inherited.get(str(p.get("id"))) for p, f in zip(props, files)]
+
+
 def _containment_types(graph: Graph) -> str | None:
     """The `HAS_*`/`CONTAINS`/`DEFINES` edge types present, as a Cypher type pattern -- how a
-    nested symbol (a Python method) reaches the node that carries its file path (the Module)."""
+    nested symbol (a Python method, a callable's Parameter) reaches the node that carries its file
+    path (the Module)."""
     try:
         rows = graph.ro_query("CALL db.relationshipTypes()", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
     except Exception:
@@ -1793,7 +2195,7 @@ def _containment_types(graph: Graph) -> str | None:
         r[0] for r in rows
         if isinstance(r[0], str) and _SAFE_REL_TYPE.match(r[0])
         and (r[0].startswith("HAS_") or r[0] in ("CONTAINS", "DEFINES", "DECLARES"))
-        and r[0] not in ("HAS_PARAMETER", "HAS_ATTRIBUTE")
+        and r[0] != "HAS_ATTRIBUTE"
     ]
     return "|".join(types) or None
 
@@ -1808,16 +2210,20 @@ def file_paths(graph: Graph, ids: Sequence[str]) -> dict[str, str]:
     if not types:
         return {}
     rows = graph.ro_query(
-        f"UNWIND $ids AS nid MATCH (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
+        f"UNWIND $ids AS nid MATCH p = (c)-[:{types}*1..4]->(n:Entity {{id: nid}}) "
         "WHERE c.file_path IS NOT NULL OR c.path IS NOT NULL "
-        "RETURN nid, coalesce(c.file_path, c.path)",
+        "RETURN nid, coalesce(c.file_path, c.path), length(p)",
         {"ids": ids},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    out: dict[str, str] = {}
-    for nid, path in rows:
-        out.setdefault(nid, path)
-    return out
+    # The nearest container wins: a Java or Rust method is DEFINED by its own file one hop away, but
+    # every other file of its package or module DEFINES that package too, a few hops further up.
+    # Rows come back in no particular order; ties break on the path so the answer is stable.
+    best: dict[str, tuple[int, str]] = {}
+    for nid, path, hops in rows:
+        if nid not in best or (hops, path) < best[nid]:
+            best[nid] = (hops, path)
+    return {nid: path for nid, (_, path) in best.items()}
 
 
 SYMBOL_LOOKUP_LIMIT = 50  # rows find_symbol returns per name: a full reply may be truncated
@@ -1962,18 +2368,27 @@ def get_node(graph: Graph, node_id: str) -> Node | None:
     return rows[0][0] if rows else None
 
 
-def name_search(graph: Graph, q: str, label: str | None = None, limit: int = 200) -> list[Node]:
-    """search_nodes' substring match, returning raw nodes (exact names first) for compact ranking."""
+def name_search(
+    graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
+) -> list[tuple[Node, tuple]]:
+    """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
+    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page."""
+    page = "" if after is None else (
+        "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
+        " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
+    )
     rows = graph.ro_query(
-        """
+        f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
           AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+          {page}
         RETURN n, toLower(n.name) = toLower($q) AS exact
-        ORDER BY exact DESC
+        ORDER BY exact DESC, id(n)
         LIMIT $limit
         """,
-        {"label": label, "q": q, "limit": limit},
+        {"label": label, "q": q, "limit": limit,
+         "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    return [row[0] for row in rows]
+    return [(node, (0 if exact else 1, node.id)) for node, exact in rows]

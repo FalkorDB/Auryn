@@ -36,6 +36,7 @@ from auryn.core.embeddings.documents import (
     CONTAINER_LABELS,
     MAX_CHARS,
     TYPE_LABELS,
+    TYPE_MEMBER_RELATIONS,
     build_document,
 )
 from auryn.core.embeddings.embedder import Embedder, get_embedder
@@ -135,6 +136,52 @@ _ID_CHUNK = 1000
 bounded regardless of how many types/containers are pending."""
 
 
+class EmbedModelMismatch(RuntimeError):
+    """The graph's vectors were made by another model (or have another size) than the embedder at
+    hand. Adding vectors would mix two vector spaces in one index, so nothing is written; the fix is
+    `auryn embed --reembed` (rebuild with the new model) or switching back to the graph's model."""
+
+
+def model_conflict(writer: GraphWriter, embedder: Embedder, *, stored_dim: int | None = None) -> str | None:
+    """Why `writer`'s graph can't take (or be searched with) `embedder`'s vectors, or None when it
+    can. Three cases: the graph records another model; its vector index has another size (a graph
+    embedded before graphs recorded their model); or it holds unrecorded vectors and `embedder` is
+    an embedding API -- vectors from before the record were always made by a local model, and two
+    models of the same size (jina and nomic are both 768) still don't share a vector space.
+
+    `stored_dim` stands in for the index's size when the graph has vectors but no index yet (the
+    size of one stored vector), so a caller about to build that index applies the same checks."""
+    others = sorted(writer.recorded_embed_models() - {embedder.model_id})
+    if others:
+        return f"was embedded with {', '.join(others)}"
+    index_dim = writer.vector_index_dim() or stored_dim
+    if not index_dim:
+        return None
+    dim = embedder.dim
+    if dim and index_dim != dim:
+        return f"holds {index_dim}-dimension vectors, but {embedder.model_id} makes {dim}-dimension ones"
+    if not writer.recorded_embed_models() and getattr(embedder, "endpoint", None) is not None:
+        return "was embedded with a local model"
+    return None
+
+
+def check_compatible(writer: GraphWriter, embedder: Embedder) -> None:
+    """Raise EmbedModelMismatch when `writer`'s graph can't take `embedder`'s vectors (see
+    model_conflict)."""
+    conflict = model_conflict(writer, embedder)
+    if conflict:
+        raise _mismatch(writer, embedder, conflict)
+
+
+def _mismatch(writer: GraphWriter, embedder: Embedder, conflict: str) -> EmbedModelMismatch:
+    graph = getattr(getattr(writer, "_graph", None), "_name", None) or "this graph"
+    return EmbedModelMismatch(
+        f"graph {graph!r} {conflict}, but the embedder is set to {embedder.model_id}. "
+        f"Run `auryn embed --graph-name {graph} --reembed` to rebuild it with {embedder.model_id}, "
+        f"or switch back to the graph's model."
+    )
+
+
 @dataclass
 class EmbedStats:
     scanned: int = 0  # nodes found pending (had content, no embedding)
@@ -142,6 +189,9 @@ class EmbedStats:
     model_id: str = ""
     dim: int = 0
     index_ready: bool = False
+    # A run that embedded nothing but built the missing index over vectors already stored (see
+    # embed_graph); lets the caller tell "created, still building" from "unchanged".
+    index_created: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -150,6 +200,7 @@ class EmbedStats:
             "model_id": self.model_id,
             "dim": self.dim,
             "index_ready": self.index_ready,
+            "index_created": self.index_created,
         }
 
 
@@ -167,12 +218,13 @@ def _scan_pending(writer: GraphWriter, labels: tuple[str, ...]) -> list[tuple[st
         query = (
             f"MATCH (n:{label}) "
             "WHERE n.embedding IS NULL AND (coalesce(n.source, '') <> '' OR coalesce(n.doc, '') <> '') "
-            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint"
+            "RETURN n.id, n.name, n.qualified_name, n.doc, n.source, n._fingerprint, coalesce(n._embedding_member_rev, 0)"
         )
-        for node_id, name, qname, doc, source, fp in writer.ro_query(query).result_set:
+        for node_id, name, qname, doc, source, fp, rev in writer.ro_query(query).result_set:
             pending.append(
                 (label, node_id,
-                 {"name": name, "qualified_name": qname, "doc": doc, "source": source, "_fingerprint": fp})
+                 {"name": name, "qualified_name": qname, "doc": doc, "source": source,
+                  "_fingerprint": fp, "_embedding_member_rev": rev})
             )
     return pending
 
@@ -205,7 +257,7 @@ def _gather_type_members(writer: GraphWriter, pending: list[tuple[str, str, dict
     for label, ids in ids_by_label.items():
         for chunk in _chunked(ids, _ID_CHUNK):
             rows = writer.ro_query(
-                f"MATCH (t:{label})-[:HAS_METHOD|HAS_FIELD|HAS_PROPERTY]->(m) WHERE t.id IN $ids "
+                f"MATCH (t:{label})-[:{'|'.join(TYPE_MEMBER_RELATIONS)}]->(m) WHERE t.id IN $ids "
                 "RETURN t.id, collect(coalesce(m.signature, m.name))",
                 {"ids": chunk},
             ).result_set
@@ -267,6 +319,10 @@ def embed_graph(
     containers = _scan_pending_containers(writer, _CONTAINER_SCAN_LABELS)
 
     # Enrich types (member signatures) and containers (symbol inventory) with graph context.
+    member_revisions = {
+        (label, node_id): props["_embedding_member_rev"]
+        for label, node_id, props in pending if label in TYPE_LABELS
+    }
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
 
@@ -291,23 +347,58 @@ def embed_graph(
         len(documents), scanned, embedder.model_id, embedder.dim,
     )
 
+    # Never mix two models' vectors in one index: check before the first write. An embedder that
+    # learns its size from the first answer (an API without a configured dim) is checked once it has.
+    # A run with nothing to embed is checked too, so `auryn embed` under another model says the
+    # graph's vectors don't match instead of reporting a clean no-op.
+    checked = False
+    if embedder.dim or not documents:
+        check_compatible(writer, embedder)
+        checked = True
+
     embedded = 0
+    stamped = False
     for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
-        writer.write_embeddings(
+        if not checked:
+            check_compatible(writer, embedder)  # the first answer has set embedder.dim
+            checked = True
+        if not stamped:
+            # Record the model BEFORE the first vector lands: if a later batch fails (quota, network),
+            # the vectors already written still name their model, so a retry with it resumes and a
+            # run with another model is refused instead of mixing into them.
+            writer.stamp_embed_model(embedder.model_id)
+            stamped = True
+        embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
-             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)]
+             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
+            member_revisions=member_revisions,
         )
-        embedded += len(chunk)
         logger.debug("Embedded %d/%d", embedded, len(documents))
 
     # Compute-then-index: create the vector index after the vectors are written (first run) or
-    # confirm it exists (later runs -- create is a no-op). Only when something was written, so a
-    # no-op run doesn't touch the schema.
+    # confirm it exists (later runs -- create is a no-op). A run that wrote nothing leaves the schema
+    # alone -- unless the graph holds vectors but no vector index: a run stopped after its last
+    # batch landed but before this point (quickstart embeds on a thread that ends with the viewer).
+    # The next run then has nothing left to embed, so it builds the index over the stored vectors.
+    index_dim = embedder.dim if embedded else 0
+    index_created = False
+    if not embedded and writer.vector_index_dim() is None:
+        stored_dim = writer.stored_vector_dim() or 0
+        # With no index, check_compatible had no size to compare the embedder against: apply the
+        # same checks to the stored vectors (their size; unrecorded local vectors vs an embedding
+        # API), and never build an index the embedder's query vectors can't search.
+        conflict = model_conflict(writer, embedder, stored_dim=stored_dim) if stored_dim else None
+        if conflict:
+            raise _mismatch(writer, embedder, conflict)
+        if stored_dim:
+            logger.info("Building the missing vector index over the %d-dimension vectors already stored", stored_dim)
+            index_dim = stored_dim
+            index_created = True
     index_ready = False
-    if embedded:
+    if index_dim:
         writer.create_vector_index(
-            writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, embedder.dim
+            writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, index_dim
         )
         # The lexical half of hybrid retrieval: a full-text index over name+doc on the same
         # shared label, so `search_code` can fuse keyword + semantic ranking (see embeddings/search).
@@ -322,6 +413,7 @@ def embed_graph(
         model_id=embedder.model_id,
         dim=embedder.dim,
         index_ready=index_ready,
+        index_created=index_created,
     )
     logger.info("Embedding complete: %s", stats.to_dict())
     return stats
@@ -359,6 +451,21 @@ def reembed_all(writer: GraphWriter, embedder: Embedder | None = None, *, batch_
     embedder = embedder or get_embedder()
     logger.info("Re-embedding whole graph with %s (dim=%d): dropping index + clearing vectors",
                 embedder.model_id, embedder.dim)
-    writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
-    writer.clear_all_embeddings()
-    return embed_graph(writer, embedder, batch_size=batch_size)
+    try:
+        writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+        writer.clear_all_embeddings()
+        stats = embed_graph(writer, embedder, batch_size=batch_size)
+    except BaseException:
+        # Clearing took the shared label the keyword index is built on. If the rebuild stops part
+        # way (an API that fails mid-run, or the clear itself), put the label back on every content
+        # node so keyword search keeps working; the vectors written so far are recorded under the
+        # new model, so `auryn embed` finishes the job.
+        try:
+            build_lexical_index(writer)
+        except Exception:  # noqa: BLE001 -- don't hide the original failure
+            logger.warning("Could not restore the keyword index after a failed re-embed", exc_info=True)
+        raise
+    # Also after a successful rebuild: a node with a name but nothing to embed (a CI workflow File)
+    # lost the label in the clear and got no vector, so only this puts it back in keyword search.
+    build_lexical_index(writer)
+    return stats

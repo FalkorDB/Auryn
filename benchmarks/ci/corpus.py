@@ -46,13 +46,91 @@ SPEC: tuple[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]], ...] = 
     ("deep/go", _MUX, _MUX_SHA, "", ("*.go", "go.mod"), ("*_test.go", "*/*")),
     ("deep/rust", _SEMVER, _SEMVER_SHA, "", ("src/*.rs",), ()),
     ("deep/ts", _KY, _KY_SHA, "", ("source/index.ts", "source/core/*.ts", "source/utils/*.ts"), ()),
+    # Test-impact projects (the tia_* stages): code WITH its tests, small suites that run in seconds.
+    # toolz's test_package (needs toolz installed) and test_tlz (needs the tlz package) are left out.
+    ("tia/py", "pytoolz/toolz", "451af60dec590a6010e2babdbf391ea8f815122f", "", ("toolz/*.py",),
+     ("toolz/tests/test_package.py", "toolz/tests/test_tlz.py")),
+    ("tia/go", _MUX, _MUX_SHA, "", ("*.go", "go.mod"), ("*/*",)),
+    # JUnit 5 on Maven (797 tests, ~6 s): commons-cli 1.9.0, built with the minimal pom below.
+    ("tia/java", "apache/commons-cli", "be78abd93d5f4ad7e82acdcc13ccc7243aae5806", "",
+     ("src/main/java/*.java", "src/test/java/*.java", "src/test/resources/*"), ()),
 )
+# Corpus dirs whose tests are kept (everywhere else a path with a `test` directory is dropped).
+_WITH_TESTS = ("tia/",)
 # Written as-is (minimal manifests: semver's own Cargo.toml declares benches and a registry
 # dependency that a sliced checkout can't satisfy).
 EXTRA_FILES = {
+    "tia/py/pytest.ini": "[pytest]\ntestpaths = toolz\n",
+    # commons-cli's own pom inherits commons-parent and binds release checks to the build: this one
+    # only compiles and runs the tests (Auryn adds its agents to the test JVMs itself).
+    "tia/java/pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>bench</groupId>
+  <artifactId>commons-cli</artifactId>
+  <version>1</version>
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.4</version><scope>test</scope></dependency>
+    <dependency><groupId>org.mockito</groupId><artifactId>mockito-core</artifactId><version>5.14.2</version><scope>test</scope></dependency>
+    <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId><version>2.18.0</version><scope>test</scope></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+      <plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version></plugin>
+    </plugins>
+  </build>
+</project>
+""",
     "deep/rust/Cargo.toml": '[package]\nname = "semver"\nversion = "1.0.28"\nedition = "2021"\n\n[features]\n'
                             'default = ["std"]\nstd = []\nserde = []\n\n[lib]\npath = "src/lib.rs"\n',
 }
+
+
+# The changes the tia_select stage asks `auryn tests-for` about, each one commit on top of the
+# project's corpus commit: (name, project, [(file, old, new)], why). The bugs each break known tests
+# (found by running the suite at that commit -- a test that fails there and isn't selected is a
+# missed test, which fails the gate outright); the harmless edits should select little or nothing
+# (any growth in tests selected is gated like a slowdown). `old` must occur exactly once.
+_CLI_OPTION, _CLI_HELP = (f"src/main/java/org/apache/commons/cli/{c}.java" for c in ("Option", "HelpFormatter"))
+TIA_SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...], str], ...] = (
+    ("py-bug-get-in", "py", (("toolz/dicttoolz.py", "    except (KeyError, IndexError, TypeError):",
+                              "    except (KeyError, IndexError):"),), "a narrowed except: 1 test fails"),
+    ("py-bug-merge-with", "py", (("toolz/dicttoolz.py", "        result[k] = func(v.__self__)",
+                                  "        result[k] = func(v.__self__[1:])"),), "drops a value: ~10 tests fail"),
+    ("py-bug-frequencies", "py", (("toolz/itertoolz.py", "        d[item] += 1", "        d[item] += 2"),),
+     "a helper another module uses: 2 tests fail, one in another file"),
+    ("py-comment", "py", (("toolz/functoolz.py", "            return self._partial(*args, **kwargs)\n",
+                           "            # a comment only\n            return self._partial(*args, **kwargs)\n"),),
+     "no code changed (in curry.__call__, which nearly every test runs)"),
+    ("py-new-function", "py", (("toolz/utils.py", "def raises(err, lamda):",
+                                "def unused_helper(x):\n    return x\n\n\ndef raises(err, lamda):"),),
+     "a function nothing calls"),
+    ("go-bug-strict-slash", "go", (("mux.go", "\tr.strictSlash = value\n", "\tr.strictSlash = !value\n"),),
+     "an inverted flag: 3 tests fail"),
+    ("go-bug-methods", "go", (("route.go", "\t\tmethods[k] = strings.ToUpper(v)", "\t\tmethods[k] = strings.ToLower(v)"),),
+     "method matching broken"),
+    ("go-comment", "go", (("mux.go", "\tr.strictSlash = value\n", "\t// a comment only\n\tr.strictSlash = value\n"),),
+     "no code changed"),
+    ("go-new-function", "go", (("mux.go", "// Router registers routes", "func unusedHelper() int { return 1 }\n\n// Router registers routes"),),
+     "a function nothing calls"),
+    ("java-bug-has-arg", "java", ((_CLI_OPTION, "        return argCount > 0 || argCount == UNLIMITED_VALUES;",
+                                   "        return argCount > 1 || argCount == UNLIMITED_VALUES;"),),
+     "an off-by-one every parser path reads: ~176 tests fail"),
+    ("java-bug-width", "java", ((_CLI_HELP, "    public static final int DEFAULT_WIDTH = 74;",
+                                 "    public static final int DEFAULT_WIDTH = 80;"),),
+     "a constant javac inlines into its readers: 1 test fails"),
+    ("java-comment", "java", ((_CLI_OPTION, "    public boolean isRequired() {\n        return required;",
+                               "    public boolean isRequired() {\n        // a comment only\n        return required;"),),
+     "no code changed"),
+    ("java-new-method", "java", ((_CLI_OPTION, "    public boolean isRequired() {",
+                                  "    public int unusedHelper() {\n        return 1;\n    }\n\n    public boolean isRequired() {"),),
+     "a method nothing calls"),
+)
 
 
 _TARBALLS: dict[tuple[str, str], bytes] = {}
@@ -82,7 +160,7 @@ _MARKER_TAG = "auryn-bench-corpus"
 
 
 def _fingerprint() -> str:
-    return f"{_MARKER_TAG} {hashlib.sha256(repr((SPEC, EXTRA_FILES)).encode()).hexdigest()[:16]}"
+    return f"{_MARKER_TAG} {hashlib.sha256(repr((SPEC, EXTRA_FILES, TIA_SCENARIOS)).encode()).hexdigest()[:16]}"
 
 
 def materialize(dest: Path) -> Path:
@@ -129,7 +207,8 @@ def _fill(build: Path) -> None:
                     rel = rel[len(sub) + 1:]
                 if not any(fnmatch.fnmatch(rel, g) for g in globs):
                     continue
-                if any(fnmatch.fnmatch(rel, g) for g in excludes) or "/test" in f"/{rel}":
+                if any(fnmatch.fnmatch(rel, g) for g in excludes) or (
+                        "/test" in f"/{rel}" and not name.startswith(_WITH_TESTS)):
                     continue
                 target = (out / rel).resolve()
                 if not target.is_relative_to(out):  # a "../" member: never write outside the corpus
@@ -142,7 +221,22 @@ def _fill(build: Path) -> None:
     for rel, text in EXTRA_FILES.items():
         (build / rel).parent.mkdir(parents=True, exist_ok=True)
         (build / rel).write_text(text)
+    write_scenarios(build / "tia", TIA_SCENARIOS)
     (build / ".complete").write_text(_fingerprint() + "\n")
+
+
+def write_scenarios(tia: Path, scenarios) -> None:
+    """tia/scenarios.json, which the harness reads (so a test can hand it a corpus of its own)."""
+    import json
+
+    for name, project, edits, _why in scenarios:
+        for rel, old, _new in edits:
+            text = (tia / project / rel).read_text()
+            if text.count(old) != 1:  # a pin moved or an edit is wrong: never a silently empty scenario
+                raise SystemExit(f"scenario {name}: {old!r} occurs {text.count(old)} times in {project}/{rel}")
+    (tia / "scenarios.json").write_text(json.dumps(
+        [{"name": n, "project": p, "edits": [list(e) for e in edits], "why": w} for n, p, edits, w in scenarios],
+        indent=2))
 
 
 if __name__ == "__main__":

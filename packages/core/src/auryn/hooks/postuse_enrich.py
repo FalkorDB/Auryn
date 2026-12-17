@@ -127,6 +127,7 @@ class GraphContext:
         self._status: dict | None = None
         self._embedder_tried = False
         self._embedder = None
+        self._model_ok: bool | None = None
         self._connect_failed = False
 
     @property
@@ -156,18 +157,38 @@ class GraphContext:
 
     def embedder(self):
         """The vector embedder, or None if disabled/unavailable. Loaded at most once; a model
-        that can't load (offline / not installed) degrades related-search to lexical-only."""
+        that can't load (offline / not installed) degrades related-search to lexical-only. It is
+        built from the setting indexing reads (AURYN_EMBED_MODEL, then the `[embeddings]` API in
+        config.toml, see get_embedder), so the query vector comes from the model that made the
+        stored ones."""
         if not self.cfg.vector:
             return None
         if not self._embedder_tried:
             self._embedder_tried = True
             try:
-                from auryn.core.embeddings import embeddings_enabled, get_embedder
+                from auryn.core.embeddings import configured_model, embeddings_enabled, get_embedder
 
-                self._embedder = get_embedder() if embeddings_enabled() else None
+                self._embedder = get_embedder(configured_model()) if embeddings_enabled() else None
+                if hasattr(self._embedder, "query_timeout"):
+                    self._embedder.query_timeout = 3.0  # an API call rides every tool call: never stall it
             except Exception:
                 self._embedder = None
         return self._embedder
+
+    def search_embedder(self, writer):
+        """`embedder()` when the graph's vectors are its model's, else None (lexical-only): a graph
+        embedded with another model would answer its query vector with nothing. Checked once."""
+        embedder = self.embedder()
+        if embedder is None:
+            return None
+        if self._model_ok is None:
+            try:
+                from auryn.core.embeddings.worker import model_conflict
+
+                self._model_ok = model_conflict(writer, embedder) is None
+            except Exception:  # noqa: BLE001 -- unknown model: lexical only this time, check again next call
+                return None
+        return embedder if self._model_ok else None
 
 
 # ── small helpers ────────────────────────────────────────────────────────────────────────
@@ -387,9 +408,10 @@ def _related(ctx: GraphContext, name: str, self_id: str, cfg: HookConfig) -> str
         from auryn.core.embeddings import hybrid_search
         from auryn.core.graph_client import GraphWriter
 
+        writer = GraphWriter(ctx.graph)
         hits = hybrid_search(
-            GraphWriter(ctx.graph),
-            ctx.embedder(),
+            writer,
+            ctx.search_embedder(writer),
             name,
             k=cfg.max_related + 2,
             return_properties=("name",),
@@ -781,7 +803,8 @@ def _enrich_edit(event: dict, ctx: GraphContext, cfg: HookConfig) -> EnrichResul
     try:
         diff = impact_mod.git_diff(str(repo))
         changed, _deleted = impact_mod.parse_unified_diff(diff)
-        report = impact_mod.impact_of_diff(ctx.graph, changed, max_depth=4, limit=500)
+        report = impact_mod.impact_of_diff(ctx.graph, changed, max_depth=4, limit=500,
+                                           repo=impact_mod.git_toplevel(str(repo)))
     except Exception:
         return EnrichResult(reason="no-diff")
     changed_syms = report.get("changed_symbols") or []

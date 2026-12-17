@@ -9,6 +9,7 @@ standard approach. All property *values* are passed as bound query parameters.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -39,6 +40,47 @@ from auryn.core.graph_sync import (
 from auryn.core.instrument import phase
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _type_members() -> tuple[frozenset[str], tuple[str, ...]]:
+    # Imported lazily: the embeddings package imports this module.
+    from auryn.core.embeddings.documents import TYPE_LABELS, TYPE_MEMBER_RELATIONS
+
+    return TYPE_LABELS, TYPE_MEMBER_RELATIONS
+
+
+def _invalidate_type_vector(var: str) -> str:
+    """SET items that send type `var` back to the embed worker after its member list changed: drop
+    the vector (its document lists the members) and bump the member revision write_embeddings checks,
+    so a vector computed from the old members can't land after this write. The marker label stays, so
+    lexical search still sees the type while it is pending."""
+    return f"{var}._embedding_member_rev = coalesce({var}._embedding_member_rev, 0) + 1, {var}.embedding = NULL"
+
+
+def _type_member_change(rel_type: str, from_label: str) -> str:
+    """`SET` clause invalidating the owner `a` when the edge being written or deleted is a type-member
+    edge, so the vector goes stale in the same write as the membership; "" for any other edge."""
+    type_labels, member_rels = _type_members()
+    if rel_type not in member_rels or from_label not in type_labels:
+        return ""
+    return f"SET {_invalidate_type_vector('a')} "
+
+
+def detach_delete(var: str = "n") -> str:
+    """`DETACH DELETE var`, first invalidating every type that lists `var` as a member. Deleting a
+    node drops its membership edges without going through delete_edges, so a surviving owner (a Go
+    struct whose method went away, a Rust type whose impl file was deleted) would keep a vector that
+    still lists the member. Every node delete that can remove a type member goes through this."""
+    type_labels, member_rels = _type_members()
+    labels = ", ".join(f"'{label}'" for label in sorted(type_labels))
+    return (
+        f"OPTIONAL MATCH (owner)-[:{'|'.join(member_rels)}]->({var}) "
+        f"WHERE any(l IN labels(owner) WHERE l IN [{labels}]) "
+        f"WITH {var}, collect(owner) AS owners "
+        f"FOREACH (owner IN owners | SET {_invalidate_type_vector('owner')}) "
+        f"DETACH DELETE {var}"
+    )
 
 
 # ── value-level string interning ──────────────────────────────────────────────────────
@@ -77,24 +119,52 @@ def _intern_clause(var: str, rows: list[dict]) -> str:
     )
 
 
-_RESULTSET_SIZE = 1_000_000
-"""FalkorDB's RESULTSET_SIZE config defaults to 10000 and silently truncates any
-query result past that many rows -- regardless of what the query itself asks for
-(confirmed empirically: even a plain MATCH...RETURN with no ORDER BY/SKIP/LIMIT at
-all still comes back capped at 10000 rows, no error or warning). A real project's
-per-label node/edge count blows straight through that (dotnet/aspnetcore has
-~271k DEPENDS_ON edges from Method alone) -- discovered via a benchmark run that
-reported a suspiciously enormous nodes_added count with zero nodes_removed.
-setup_schema() raises this once, idempotently, rather than working around the cap
-with SKIP/LIMIT pagination: paginating a query that has an ORDER BY (needed for
-pagination to be deterministic across calls -- confirmed a plain SKIP/LIMIT
-without one silently drops rows) means every page re-sorts the *entire* matching
-set just to skip to a different window, and running pages concurrently only
-turns that redundant work into redundant work in parallel, not less work. Setting
-this instead lets read_fingerprints() issue one plain, unordered query per label.
-This is a server-wide config, not scoped to one graph -- 1,000,000 is comfortably
-above any real per-label count seen so far, chosen over -1 (unlimited) to keep
-some ceiling against a truly pathological query."""
+_RESULTSET_SIZE = -1
+"""Unlimited. FalkorDB's RESULTSET_SIZE config (default 10000) silently truncates any query
+result past that many rows -- no error, no warning, whatever the query asks for. A real project
+blows through any fixed number: dotnet/aspnetcore has ~271k DEPENDS_ON edges from Method alone,
+and per-test coverage holds 1.34M COVERS edges for FalkorDB's own suite (a 1M cap here once
+dropped coverage without a trace). A silently partial answer is worse than a slow or large one,
+so there is no cap: a reader that wants to bound its memory reads in chunks of ids instead.
+setup_schema() sets this once, idempotently, rather than paginating with SKIP/LIMIT: that needs
+an ORDER BY to be deterministic (a plain SKIP/LIMIT silently drops rows), so every page re-sorts
+the whole matching set. This is a server-wide config, not scoped to one graph."""
+
+
+
+def lift_resultset_cap(graph) -> None:
+    """Lift the server's RESULTSET_SIZE cap (see _RESULTSET_SIZE) for a reader that runs before, or
+    without, setup_schema: the setting is the server's, and a restart puts the default back.
+    `graph` is a FalkorDB Graph or a GraphWriter."""
+    getattr(graph, "_graph", graph).execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", _RESULTSET_SIZE)
+
+
+_DEFAULT_SERVER_RESULTSET_SIZE = 10_000
+"""FalkorDB's own RESULTSET_SIZE default: what read_cap assumes when it can read neither way."""
+
+
+def read_cap(graph) -> int | None:
+    """The server's RESULTSET_SIZE cap that a read through `graph` runs under: None when there is none.
+    Lifts it first (lift_resultset_cap) -- a server restart puts the 10,000 default back, and a reader
+    that runs before any ingest would otherwise be cut short without a word. A user who can't lift it
+    (a read-only ACL) gets the configured value instead, so the reader can tell a result that hit the
+    cap (len(rows) >= the cap) from a whole one; if that can't be read either, the server default is
+    assumed -- a false alarm on a 10,000-row answer beats a silent cut."""
+    target = getattr(graph, "_graph", graph)
+    try:
+        lift_resultset_cap(target)
+    except Exception:  # noqa: BLE001 -- read-only user, a stub graph, an old server: fall back to reading it
+        logger.debug("couldn't lift RESULTSET_SIZE; reading the configured cap", exc_info=True)
+    else:
+        return None
+    try:
+        value = _config_int(target.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE"))
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is None:
+        return _DEFAULT_SERVER_RESULTSET_SIZE
+    return value if value >= 0 else None
+
 
 _SUBGRAPH_QUERY_TIMEOUT_MS = 30_000
 """FalkorDB's own query TIMEOUT config defaults to 1000ms. Confirmed via
@@ -143,6 +213,11 @@ confirmed empirically to be ~150x faster once the standard unique-constraint ind
 exists (5000 individual MERGE queries: ~2.9s; one batched UNWIND MERGE: ~0.02s).
 Chunked (rather than one query for an arbitrarily large list) to keep any single
 request/response small regardless of how big a sync's delta is."""
+
+_MISSING_ENDPOINT_SAMPLE_SIZE = 5
+"""At most this many skipped rows per batch get a named endpoint check (see merge_edges)."""
+_MISSING_ENDPOINT_FIELD_LIMIT = 240
+"""Longest id/path an endpoint-check warning prints before truncating it."""
 
 _WRITE_QUERY_TIMEOUT_MS = 30_000
 """Per-query timeout every write aims for, overriding FalkorDB's server-wide default (the
@@ -238,6 +313,15 @@ def _key_label(key: dict) -> str:
     return repr(key["id"]) if "id" in key else repr(key)
 
 
+def _bounded_detail(value: object) -> str | None:
+    """Include only short string ids or paths in diagnostics, never other node or edge data."""
+    if not isinstance(value, str):
+        return None
+    if len(value) > _MISSING_ENDPOINT_FIELD_LIMIT:
+        return value[:_MISSING_ENDPOINT_FIELD_LIMIT - 1] + "…"
+    return value
+
+
 def _key_has_nul(*keys: dict) -> bool:
     """Whether any string value of these node keys holds a U+0000. Such a node or edge is skipped
     (with a warning) instead of written: _write would turn the NUL into U+FFFD, and the replaced key
@@ -327,6 +411,24 @@ SHARED_EMBEDDING_LABEL = "Embeddable"
 _SHARED_LABELS = (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL)
 
 
+# Edge types SHARED between a language ingestor's resolve and a post-ingestion seam hook: the ingestor
+# authors (and re-emits every resync) only the edges of that type whose target id falls under one of the
+# listed namespaces; the type's other edges belong to a hook. `CALLS_API` into an `extern://http/`
+# endpoint is an HTTP call the language resolver emits (ADR 0006), while a `CALLS_API` into a
+# `graphql://` operation is minted by the GraphQL hook, which rebuilds it by provenance. Every diff that
+# claims ingestor-owned edges -- the full recompute's (`_edge_fingerprint_query`) and both scoped
+# read-backs (incremental_scoped) -- must apply this same rule, or a delta would delete hook edges the
+# ingestor never re-emits (and a skipped hook could not restore them).
+INGESTOR_OWNED_TARGETS: dict[str, tuple[str, ...]] = {"CALLS_API": ("extern://http/",)}
+
+
+def ingestor_owns_edge(rel: str, to_id) -> bool:
+    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook)? True
+    for every type outside INGESTOR_OWNED_TARGETS; for a shared type, only into its owned namespaces."""
+    prefixes = INGESTOR_OWNED_TARGETS.get(rel)
+    return prefixes is None or str(to_id).startswith(prefixes)
+
+
 def semantic_label(var: str) -> str:
     """Cypher expression for a node's dedicated label: the first label that is not a system label.
     Use everywhere a query would otherwise `RETURN labels(n)[0]` -- with the system labels present,
@@ -359,17 +461,23 @@ def _edge_fingerprint_query(from_label: str) -> str:
     the full-recompute diff never removes. Both the `extern://` and `image://` target NODES are shared
     and GC'd elsewhere (the linkage reconciler / the deploy stitch), not by this per-project diff.
 
-    Two id spaces are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
-    DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) `extern://http/`
-    endpoint nodes (ADR 0006), a SEAM namespace whose edges are authored by the http-endpoints HOOK (and
-    its own dedup/GC), not by any ingestor's resolve -- diffing them here would churn hook-owned edges the
-    target never emits (and drop them entirely if the hook is disabled). The call-placeholder namespaces
-    (c/csharp/python/go/rust/...) are each fully re-emitted by their ingestor's resolve, so are safe to diff."""
+    Two kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
+    DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) every edge into
+    an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API` (INGESTOR_OWNED_TARGETS). That namespace is a SEAM: a caller's
+    `CALLS_API` is authored by its ingestor's resolve like any call placeholder, so it is diffed here (a
+    deleted HTTP call drops its edge), but the other edges into it are owned elsewhere -- the
+    http-endpoints hook's EXPOSES_ENDPOINT (rebuilt by its own clear/GC), the k8s stitch's SERVES/ROUTES,
+    and a C# declared route's EXPOSES_ENDPOINT (see csharp git_sync._prune_stale_endpoint_edges). Diffing
+    the hook-owned ones here would churn edges the target never emits (and drop them entirely if the hook
+    is disabled). The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
+    by their ingestor's resolve, so are safe to diff."""
     return (
         f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
         "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
-        "   OR b.id STARTS WITH 'image://' "
+        + "".join(f"   OR (b.id STARTS WITH '{p}' AND type(r) = '{rel}') "
+                  for rel, prefixes in INGESTOR_OWNED_TARGETS.items() for p in prefixes)
+        + "   OR b.id STARTS WITH 'image://' "
         f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
     )
 
@@ -550,15 +658,18 @@ def pair_slices(pairs, first: str, second: str, params: dict) -> list[dict]:
     return [{**params, first: sorted({a for a, _ in c}), second: sorted({b for _, b in c})} for c in chunks]
 
 
-def write_chunked(writer, cypher: str, params: dict, chunk: str) -> None:
+def write_chunked(writer, cypher: str, params: dict, chunk: str) -> list:
     """Run a write whose list parameter `params[chunk]` may be repo-sized one _LIST_CHUNK slice at a time,
     serially -- the write-side twin of ro_rows_chunked (an `IN $list` SET/DELETE has the same keys x rows
     cost, and FalkorDB runs one write per graph at a time, so slices gain nothing from concurrency). The
     write must act on each list item independently (a plain `x IN $list` or `UNWIND $list`); an empty
-    list writes nothing."""
+    list writes nothing. Returns every slice's rows, concatenated (empty for a write that RETURNs none)."""
     values = list(params.get(chunk) or ())
+    rows: list = []
     for i in range(0, len(values), _LIST_CHUNK):
-        writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        res = writer.query(cypher, {**params, chunk: values[i:i + _LIST_CHUNK]})
+        rows.extend(getattr(res, "result_set", None) or ())
+    return rows
 
 
 class GraphWriter:
@@ -615,6 +726,14 @@ class GraphWriter:
             # its "nothing to relabel" meaning.
             self._ensure_shared_node_index(
                 None if catalog is None else [(label, "NODE") for kind, label, _ in rows if kind == "index"])
+        # Test-impact reads start from `MATCH (t:Entity) WHERE t.is_test = true` on every resync; the
+        # index makes that a seek -- nothing read on a graph without coverage -- instead of a scan of
+        # every node. Created only AFTER _ensure_shared_node_index: any :Entity index is its done-marker.
+        # FalkorDB builds a new index in the background: wait for it, once, so the first test-impact
+        # read after this ingest never meets an index still being populated.
+        if (SHARED_NODE_LABEL, "is_test") not in ranges:
+            self._create_range_index(SHARED_NODE_LABEL, "is_test")
+            self.await_indexes(SHARED_NODE_LABEL)
 
     def _read_catalog(self):
         """The node range indexes and unique constraints that exist, as (kind, label, detail) rows
@@ -909,9 +1028,11 @@ class GraphWriter:
         set_clause = " SET " + ", ".join(f"r.{k} = ${k}" for k in extra)
         params.update(extra)
 
+        invalidate = _type_member_change(edge.rel_type, edge.from_label)
+        on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         query = (
             f"MATCH (a:{edge.from_label} {{{from_clause}}}), (b:{edge.to_label} {{{to_clause}}}) "
-            f"MERGE (a)-[r:{edge.rel_type}]->(b){set_clause} "
+            f"MERGE (a)-[r:{edge.rel_type}]->(b){on_create}{set_clause} "
             "RETURN count(a)"
         )
         result = self._write(query, params)
@@ -964,10 +1085,10 @@ class GraphWriter:
     def merge_edges(self, edges: list[GraphEdge]) -> None:
         """Batched equivalent of merge_edge -- groups by (rel_type, from_label,
         to_label) and issues one UNWIND-based MERGE per chunk instead of one query
-        per edge. Rows whose endpoints don't both exist are silently skipped by the
-        MATCH (same as merge_edge's per-edge no-op), but -- unlike merge_edge --
-        the mismatch is only detected in aggregate (a chunk-level count), so this
-        can't name which specific edge was missing an endpoint."""
+        per edge. Rows whose endpoints don't both exist are skipped by the MATCH.
+        A count mismatch logs the aggregate and then checks a bounded sample of rows
+        whose endpoints are missing after the write, naming them (see
+        _report_missing_endpoints). Nothing extra runs when every row matched."""
         by_group: dict[tuple[str, str, str], list[GraphEdge]] = defaultdict(list)
         for edge in _skip_nul_keys(edges, lambda e: (e.from_key, e.to_key), "edges"):
             by_group[(edge.rel_type, edge.from_label, edge.to_label)].append(edge)
@@ -980,6 +1101,8 @@ class GraphWriter:
         from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
         to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
         intern = _INTERN_EDGE_PROPS if _interning_enabled() else frozenset()
+        invalidate = _type_member_change(rel_type, from_label)
+        on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         for chunk in _chunked(edges, _WRITE_BATCH_SIZE):
             rows = []
             for e in chunk:
@@ -993,7 +1116,7 @@ class GraphWriter:
             query = (
                 f"UNWIND $rows AS row "
                 f"MATCH (a:{from_label} {{{from_clause}}}), (b:{to_label} {{{to_clause}}}) "
-                f"MERGE (a)-[r:{rel_type}]->(b) SET r += row.plain{_intern_clause('r', rows)} "
+                f"MERGE (a)-[r:{rel_type}]->(b){on_create} SET r += row.plain{_intern_clause('r', rows)} "
                 "RETURN count(r)"
             )
             # Rows skipped as unstorable already got their own warning: don't blame them on endpoints.
@@ -1009,6 +1132,50 @@ class GraphWriter:
                     from_label,
                     to_label,
                 )
+                self._report_missing_endpoints(rel_type, from_label, to_label, from_clause, to_clause, rows, unmatched)
+
+    def _report_missing_endpoints(
+        self, rel_type: str, from_label: str, to_label: str, from_clause: str, to_clause: str,
+        rows: list[dict], unmatched: int,
+    ) -> None:
+        """Name up to _MISSING_ENDPOINT_SAMPLE_SIZE rows of a batch whose endpoint is missing, which
+        side is missing, and the source's file (the source itself when it is a File, else its own
+        `file_path`/`file`, else the File that DEFINES it). Best-effort: one read, only after a batch already came up short; a failed read leaves the
+        aggregate warning alone."""
+        # Repeat the same labelled key lookups, passing only endpoint keys. A
+        # count mismatch cannot identify a row, and another writer may have
+        # changed the endpoints since the merge. Report only what this read sees.
+        endpoints = [{"i": i, "from_key": row["from_key"], "to_key": row["to_key"]} for i, row in enumerate(rows)]
+        query = (
+            "UNWIND $rows AS row "
+            f"OPTIONAL MATCH (a:{from_label} {{{from_clause}}}) "
+            f"OPTIONAL MATCH (b:{to_label} {{{to_clause}}}) "
+            "WITH row.i AS i, a, b WHERE a IS NULL OR b IS NULL "
+            "WITH i, a, a IS NULL AS source_missing, b IS NULL AS target_missing "
+            "ORDER BY i LIMIT $limit "
+            "OPTIONAL MATCH (a)-[:DEFINES|DEFINED_IN]-(f:File) "
+            "WITH i, a, source_missing, target_missing, min(f.path) AS defined_in "
+            "RETURN i, source_missing, target_missing, "
+            "CASE WHEN a:File THEN a.path ELSE coalesce(a.file_path, a.file, defined_in) END ORDER BY i"
+        )
+        try:
+            missing = self.ro_query(query, {"rows": endpoints, "limit": min(unmatched, _MISSING_ENDPOINT_SAMPLE_SIZE)})
+        except (RedisError, UnicodeEncodeError) as exc:
+            logger.debug("merge_edges: %s endpoint check failed (%s)", rel_type, type(exc).__name__)
+            return
+        for i, source_missing, target_missing, path in missing.result_set:
+            row = endpoints[i]
+            side = "both" if source_missing and target_missing else "source" if source_missing else "target"
+            logger.warning(
+                "merge_edges: %s endpoint check (%s -> %s) missing=%s source=%r target=%r source_path=%r",
+                rel_type,
+                from_label,
+                to_label,
+                side,
+                _bounded_detail(row["from_key"].get("id")),
+                _bounded_detail(row["to_key"].get("id")),
+                _bounded_detail(path),
+            )
 
     def get_property(self, label: str, key: dict, prop_name: str) -> object | None:
         """Single-node, single-property lookup -- e.g. checking a Project node's
@@ -1062,7 +1229,7 @@ class GraphWriter:
         if not _skip_nul_keys([key], lambda k: (k,), "node delete"):
             return
         key_clause = ", ".join(f"{k}: ${k}" for k in key)
-        self._write(f"MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n", dict(key))
+        self._write(f"MATCH (n:{label} {{{key_clause}}}) {detach_delete()}", dict(key))
 
     def delete_edge(self, rel_type: str, from_label: str, from_key: dict, to_label: str, to_key: dict) -> None:
         if not _skip_nul_keys([(from_key, to_key)], lambda fk_tk: fk_tk, "edge delete"):
@@ -1071,7 +1238,11 @@ class GraphWriter:
         to_params = {f"to_{k}": v for k, v in to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
         to_clause = ", ".join(f"{k}: $to_{k}" for k in to_key)
-        query = f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) DELETE r"
+        invalidate = _type_member_change(rel_type, from_label)
+        query = (
+            f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
+            f"{invalidate}DELETE r"
+        )
         self._write(query, {**from_params, **to_params})
 
     def delete_nodes(self, items: list[tuple[str, dict]]) -> None:
@@ -1084,7 +1255,7 @@ class GraphWriter:
             key_cols = list(keys[0])
             key_clause = ", ".join(f"{k}: row.{k}" for k in key_cols)
             for chunk in _chunked(keys, _WRITE_BATCH_SIZE):
-                query = f"UNWIND $rows AS row MATCH (n:{label} {{{key_clause}}}) DETACH DELETE n"
+                query = f"UNWIND $rows AS row MATCH (n:{label} {{{key_clause}}}) {detach_delete()}"
                 self._write_rows(query, chunk)
 
     def delete_edges(self, items: list[tuple[str, str, dict, str, dict]]) -> None:
@@ -1100,12 +1271,13 @@ class GraphWriter:
             to_cols = list(pairs[0][1])
             from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
             to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
+            invalidate = _type_member_change(rel_type, from_label)
             for chunk in _chunked(pairs, _WRITE_BATCH_SIZE):
                 rows = [{"from_key": dict(from_key), "to_key": dict(to_key)} for from_key, to_key in chunk]
                 query = (
                     f"UNWIND $rows AS row "
                     f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
-                    "DELETE r"
+                    f"{invalidate}DELETE r"
                 )
                 self._write_rows(query, rows)
 
@@ -1239,7 +1411,12 @@ class GraphWriter:
     EMBEDDING_PROPERTY = "embedding"
     FULLTEXT_PROPERTIES = ("name", "doc")  # fields the lexical (full-text) ranker indexes
 
-    def write_embeddings(self, items: list[tuple[str, str, list[float], str | None]]) -> None:
+    def write_embeddings(
+        self,
+        items: list[tuple[str, str, list[float], str | None]],
+        *,
+        member_revisions: dict[tuple[str, str], int] | None = None,
+    ) -> int:
         """Attach vectors to existing nodes. `items` is (kind_label, node_id, vector, fingerprint)
         tuples; each node is matched by its own kind label + id (index-backed) and gains the shared
         marker label + `embedding` property. Grouped by kind label and batched (Cypher can't
@@ -1250,7 +1427,11 @@ class GraphWriter:
         concurrent resync re-merged it (new `_fingerprint`) and cleared its embedding -- the match
         fails and the now-stale vector is dropped rather than marking the node done, so it stays
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
-        '' = '' and still take the vector.)"""
+        '' = '' and still take the vector.) For type documents, also check the membership revision
+        captured before gathering edges, so a vector computed during a membership change stays pending.
+        Return the number of accepted writes."""
+        written = 0
+        member_revisions = member_revisions or {}
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
         for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
             items, lambda item: ({"id": item[1]},), "embeddings"
@@ -1263,14 +1444,22 @@ class GraphWriter:
                 rows = [
                     {"id": nid, "vec": list(vec), "fp": _replace_nul(fp or "")} for nid, vec, fp in chunk
                 ]
+                member_guard = ""
+                revs = [member_revisions.get((kind_label, row["id"])) for row in rows]
+                if any(rev is not None for rev in revs):  # type rows: -1 = no revision captured, skip the check
+                    for row, rev in zip(rows, revs):
+                        row["rev"] = -1 if rev is None else rev
+                    member_guard = "AND (row.rev = -1 OR coalesce(n._embedding_member_rev, 0) = row.rev) "
                 query = (
                     f"UNWIND $rows AS row MATCH (n:{kind_label} {{id: row.id}}) "
                     "WHERE coalesce(n._fingerprint, '') = row.fp "
-                    f"SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec)"
+                    f"{member_guard}SET n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY} = vecf32(row.vec) "
+                    "RETURN count(n)"
                 )
                 # No NUL can be left in these rows (NUL ids skipped above, fp replaced just above), so
                 # skip the walk over the vectors (~60ms per 500x768d batch otherwise).
-                self._write_rows(query, rows, replace_nul=False)
+                written += self._write_rows(query, rows, replace_nul=False)
+        return written
 
     def clear_embeddings(self, items: list[tuple[str, str]]) -> None:
         """Remove the vector + marker label from nodes so the embed worker re-embeds them -- used
@@ -1292,11 +1481,70 @@ class GraphWriter:
     def clear_all_embeddings(self) -> None:
         """Remove every vector + the shared marker label from the graph -- the data half of a model
         switch (pair with drop_vector_index, which removes the index half). The embed worker then
-        recomputes every node from scratch under the new model's dimension."""
+        recomputes every node from scratch under the new model's dimension. The graph's record of
+        which model made its vectors goes too."""
         self._write(
             f"MATCH (n:{self.SHARED_EMBEDDING_LABEL}) "
             f"REMOVE n:{self.SHARED_EMBEDDING_LABEL}, n.{self.EMBEDDING_PROPERTY}"
         )
+        self._write("MATCH (p:Project) WHERE p._embed_model IS NOT NULL REMOVE p._embed_model")
+
+    def vector_index_dim(self) -> int | None:
+        """The vector size the graph's embedding index was built for, or None when it has no
+        vector index (or no graph key yet). Lets a caller check a model against a graph that was
+        embedded before graphs recorded their model."""
+        try:
+            rows = self.ro_query(
+                "CALL db.indexes() YIELD label, types, options, entitytype "
+                "WHERE label = $label AND entitytype = 'NODE' RETURN types, options",
+                {"label": self.SHARED_EMBEDDING_LABEL},
+            ).result_set
+        except ResponseError as exc:
+            # Only a never-written graph key means "no index". Any other error (a server-side
+            # timeout) must not pass for an empty graph: the model check would then let another
+            # model's vectors in.
+            if "empty key" in str(exc):
+                return None
+            raise
+        for types, options in rows:
+            if "VECTOR" in (types or {}).get(self.EMBEDDING_PROPERTY, ()):
+                dim = ((options or {}).get(self.EMBEDDING_PROPERTY) or {}).get("dimension")
+                return int(dim) if dim is not None else None
+        return None
+
+    def stored_vector_dim(self) -> int | None:
+        """The size of a vector already stored in the graph, or None when it holds none. One
+        label-scoped read that stops at the first embedded node, so it's cheap even on a big graph.
+        Lets the embed worker build a missing vector index over vectors an interrupted run wrote."""
+        try:
+            rows = self.ro_query(
+                f"MATCH (n:{self.SHARED_EMBEDDING_LABEL}) WHERE n.{self.EMBEDDING_PROPERTY} IS NOT NULL "
+                f"RETURN n.{self.EMBEDDING_PROPERTY} LIMIT 1"
+            ).result_set
+        except ResponseError as exc:
+            if "empty key" in str(exc):  # a never-written graph; any other error is re-raised (see above)
+                return None
+            raise
+        return len(rows[0][0]) if rows and rows[0][0] is not None else None
+
+    def recorded_embed_models(self) -> set[str]:
+        """The embedding model(s) the graph's vectors were made with, as recorded on its :Project
+        nodes when they were embedded (`stamp_embed_model`). Empty for a graph embedded before
+        graphs carried the record, or never embedded."""
+        try:
+            rows = self.ro_query(
+                "MATCH (p:Project) WHERE p._embed_model IS NOT NULL RETURN DISTINCT p._embed_model"
+            ).result_set
+        except ResponseError as exc:
+            if "empty key" in str(exc):  # a never-written graph; any other error is re-raised (see above)
+                return set()
+            raise
+        return {r[0] for r in rows if isinstance(r[0], str) and r[0]}
+
+    def stamp_embed_model(self, model_id: str) -> None:
+        """Record on every :Project in the graph which model made its vectors. The vector index is
+        shared by every project in the graph, so the record is graph-wide."""
+        self._write("MATCH (p:Project) SET p._embed_model = $m", {"m": model_id})
 
     def invalidate_embeddings(self, items) -> None:
         """Clear embeddings for the embeddable nodes among `items` ((kind_label, node_id) pairs).
@@ -1341,13 +1589,35 @@ class GraphWriter:
         columns = [name for _, name in result.header]
         return [dict(zip(columns, row)) for row in result.result_set]
 
-    def fulltext_search(self, query: str, k: int, *, return_properties: tuple[str, ...] = ()) -> list[dict]:
+    def fulltext_index_status(self) -> str | None:
+        """The full-text (lexical) index's `db.indexes()` status (e.g. OPERATIONAL), or None when
+        the graph has no full-text index -- or no graph key at all yet."""
+        try:
+            rows = self.ro_query(
+                "CALL db.indexes() YIELD label, types, entitytype, status "
+                "WHERE label = $label AND entitytype = 'NODE' RETURN types, status",
+                {"label": self.SHARED_EMBEDDING_LABEL},
+            ).result_set
+        except ResponseError as e:
+            if "empty" in str(e).lower():  # no graph key yet (same test as _read_catalog)
+                return None
+            raise
+        for types, status in rows:
+            if any("FULLTEXT" in types.get(prop, ()) for prop in self.FULLTEXT_PROPERTIES):
+                return status
+        return None
+
+    def fulltext_search(
+        self, query: str, k: int, *, return_properties: tuple[str, ...] = (),
+        raise_on_error: bool = False,
+    ) -> list[dict]:
         """Top-k embedded nodes by lexical (BM25) relevance to `query` -- the keyword half of
         hybrid retrieval. The query is reduced to content tokens (see `_fulltext_tokens`) and
         OR-joined, so a natural-language phrase matches on any term (FalkorDB's default AND would
         over-filter). Same result shape as `knn_search` (`id`, `kind`, `score`, projected props),
         best-first (`score` is relevance -- higher is better, opposite of the vector distance).
-        Returns [] on an empty token set or when no full-text index exists yet."""
+        Returns [] on an empty token set. Errors are treated as empty results by default so
+        hybrid retrieval can fall back to the vector index."""
         tokens = _fulltext_tokens(query)
         if not tokens:
             return []
@@ -1361,6 +1631,8 @@ class GraphWriter:
         try:
             result = self._graph.ro_query(cypher, {"q": ft_query, "k": k})
         except ResponseError:
-            return []  # no full-text index yet -> lexical search unavailable, degrade to empty
+            if raise_on_error:
+                raise
+            return []
         columns = [name for _, name in result.header]
         return [dict(zip(columns, row)) for row in result.result_set]

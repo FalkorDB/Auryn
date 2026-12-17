@@ -16,6 +16,7 @@ class _Stats:
     model_id = "stub"
     dim = 768
     index_ready = False
+    index_created = False
 
 
 def _invoke_embed(monkeypatch, args):

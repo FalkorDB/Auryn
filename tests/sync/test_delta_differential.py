@@ -137,7 +137,8 @@ def _build_bash(repo: GitRepo) -> list[str]:
 
 def _build_typescript(repo: GitRepo) -> list[str]:
     """7 valid commits mirroring the python corpus: cross-file import+call, call retarget, add/delete
-    file, rename file (path-keyed ids move), a class + method, and a docs-only no-op."""
+    file, rename file (path-keyed ids move), a class + method, and a docs-only no-op. c3 also adds an
+    HTTP call (CALLS_API -> a route-keyed `extern://http/` endpoint, ADR 0006) that c4 removes."""
     shas = []
 
     repo.write({
@@ -157,13 +158,13 @@ def _build_typescript(repo: GitRepo) -> list[str]:
     repo.write({
         "extra.ts": "export function extra(): number {\n  return 7;\n}\n",
         "service.ts": 'import { helper2 } from "./util";\nimport { extra } from "./extra";\n\n'
-        "export function greet(v: number): number {\n  return helper2(v) + extra();\n}\n",
+        'export function greet(v: number): number {\n  fetch("/api/extra");\n  return helper2(v) + extra();\n}\n',
     })
-    shas.append(repo.commit("c3 add extra.ts; greet also calls extra"))
+    shas.append(repo.commit("c3 add extra.ts; greet also calls extra and fetches /api/extra"))
 
     repo.rm("extra.ts")
     repo.write({"service.ts": 'import { helper2 } from "./util";\n\nexport function greet(v: number): number {\n  return helper2(v);\n}\n'})
-    shas.append(repo.commit("c4 delete extra.ts; greet stops calling extra"))
+    shas.append(repo.commit("c4 delete extra.ts; greet stops calling extra and fetching /api/extra"))
 
     repo.mv("util.ts", "core.ts")
     repo.write({"service.ts": 'import { helper2 } from "./core";\n\nexport function greet(v: number): number {\n  return helper2(v);\n}\n'})
@@ -365,6 +366,20 @@ def _build_go(repo: GitRepo) -> list[str]:
 
     repo.write({"tw/fd_windows.go": "//go:build windows\n\npackage tw\n\nfunc (c *Conn) Fd() int {\n\n\treturn sys()\n}\n"})
     shas.append(repo.commit("c17 build-tag twin fd_windows.go defines Conn.Fd again -> its CALLS lose lines"))
+
+    # PACKAGE-VAR-TYPED CALLS: `mu.Lock()` on `var mu *sync.Mutex` is placeholdered from the var's own
+    # file only. Retyping the var touches lock.go alone, so send.go (which imports sync too) is not
+    # re-emitted -- the full recompute must agree that its `mu.Lock()` stays unresolved.
+    repo.write({
+        "bus/lock.go": 'package bus\n\nimport "sync"\n\nvar mu *sync.Mutex\n\nfunc Acquire() {\n\tmu.Lock()\n}\n',
+        "bus/send.go": 'package bus\n\nimport "sync"\n\nfunc Send(wg *sync.WaitGroup) {\n\tmu.Lock()\n\twg.Done()\n}\n',
+    })
+    shas.append(repo.commit("c18 add package bus: var mu *sync.Mutex in lock.go, used by lock.go and send.go"))
+
+    repo.write({
+        "bus/lock.go": 'package bus\n\nimport "sync"\n\nvar mu *sync.RWMutex\n\nfunc Acquire() {\n\tmu.Lock()\n}\n',
+    })
+    shas.append(repo.commit("c19 retype var mu in lock.go only (send.go untouched)"))
 
     return shas
 
@@ -1092,6 +1107,168 @@ def _build_rust(repo: GitRepo) -> list[str]:
 
     repo.write({"lm_b.rs": "#[cfg(not(unix))]\nimpl Lm {\n    pub fn go(&self) -> i32 {\n\n        lnhelp()\n    }\n}\n"})
     shas.append(repo.commit("c-ln4 a second file defines Lm::go() -> the shared edge carries no lines"))
+
+    # -- file-module lifecycle (#860) -------------------------------------------------------
+    # Two sibling file modules under src/ defining same-named `fn register`: distinct module-scoped
+    # ids, incremental edit of one sibling, and deletion + Module refcount-GC of the other.
+    repo.write({
+        "src/runtime/functions/mod.rs": (
+            "pub mod agg;\n"
+            "pub mod algo;\n"
+            "pub fn register_all(f: &mut Functions) {\n"
+            "    agg::register(f);\n"
+            "    algo::register(f);\n"
+            "}\n"
+        ),
+        "src/runtime/functions/agg.rs": "pub fn register(f: &mut Functions) {\n    let _ = 1;\n}\n",
+        "src/runtime/functions/algo.rs": "pub fn register(f: &mut Functions) {\n    let _ = 2;\n}\n",
+    })
+    shas.append(repo.commit("c26 add sibling file modules under src/runtime/functions with same-named register"))
+
+    repo.write({"src/runtime/functions/agg.rs": "pub fn register(f: &mut Functions) {\n    let _ = 10;\n}\n"})
+    shas.append(repo.commit("c27 edit agg.rs only -> distinct module-scoped id stays incremental == full"))
+
+    repo.rm("src/runtime/functions/algo.rs")
+    repo.write({
+        "src/runtime/functions/mod.rs": (
+            "pub mod agg;\n"
+            "pub fn register_all(f: &mut Functions) {\n"
+            "    agg::register(f);\n"
+            "}\n"
+        ),
+    })
+    shas.append(repo.commit("c28 delete algo.rs -> algo Module + register GC'd, runtime.functions survives"))
+
+    # -- same-named items across file modules (#860 review) ---------------------------------------------
+    # Once sibling file modules key their items apart, a reference picks among same-named candidates by
+    # the module it reads (own, `use`d, glob-imported), else by id order. A NEW same-named definition can
+    # take an untouched referrer over without removing any id it points at: it must still re-resolve.
+    lxq = "pub fn lxhelp() {}\npub struct LxCfg;\nimpl LxCfg {\n    pub fn new() -> LxCfg {\n        LxCfg\n    }\n}\n"
+    lx_user = "pub fn lone() {\n    lxhelp();\n    LxCfg::new();\n}\n"
+    repo.write({"src/lex/mod.rs": "pub mod p;\npub mod q;\npub mod user;\n", "src/lex/q.rs": lxq,
+                "src/lex/user.rs": lx_user})
+    shas.append(repo.commit("c29 lex::user names lxhelp/LxCfg unqualified -> bound to the only (q) ones"))
+
+    repo.write({"src/lex/p.rs": lxq})
+    shas.append(repo.commit("c30 add same-named lex::p items -> untouched user rebinds to p by id order"))
+
+    repo.write({"src/lex/user.rs": "use super::q::{lxhelp, LxCfg};\n" + lx_user})
+    shas.append(repo.commit("c31 user imports q's items -> bound to q although p sorts first"))
+
+    repo.rm("src/lex/p.rs")
+    repo.write({"src/lex/user.rs": "use super::p::{lxhelp, LxCfg};\n" + lx_user})
+    shas.append(repo.commit("c32 user imports p's items while p is absent -> the only (q) ones"))
+
+    repo.write({"src/lex/p.rs": lxq})
+    shas.append(repo.commit("c33 p comes back -> untouched user binds the p items it imports"))
+
+    lx_impl = ("impl LxCfg {\n    pub fn zz(&self) {\n        lxhelp();\n    }\n}\n"
+               "pub struct LxH {\n    c: LxCfg,\n}\npub trait LxTr {}\nimpl LxTr for LxH {}\n"
+               "pub fn mk(c: LxCfg) {\n    c.zz();\n}\n")
+    repo.write({"src/lex/r.rs": lx_impl})
+    shas.append(repo.commit("c34 lex::r: impl, field, param and trait bound to p's LxCfg by id order"))
+
+    repo.write({"src/lex/a.rs": lxq + "pub trait LxTr {}\n"})
+    shas.append(repo.commit("c35 add lex::a (sorts first) -> r's impl methods, field, param, trait move to a"))
+
+    repo.write({"src/lex/r.rs": "use super::q::LxCfg;\n" + lx_impl})
+    shas.append(repo.commit("c36 r imports q's LxCfg -> its impl methods re-key under q"))
+
+    repo.rm("src/lex/a.rs")
+    shas.append(repo.commit("c37 drop lex::a -> r's trait and body calls fall back to p"))
+
+    # -- a written path resolves by that path; a field's type where its struct declares it (#860) ------
+    fx_item = "pub struct FxChild;\nimpl FxChild {\n    pub fn load(&self) {}\n}\npub trait FxT {}\n"
+    fx_b = (fx_item + "impl super::a::FxCfg {\n    pub fn go(&self, other: FxChild) {\n        self.child.load();\n"
+            "        other.load();\n    }\n}\npub struct FxX;\nimpl super::c::FxT for FxX {}\n"
+            "pub trait FxD: crate::fx::c::FxT {}\npub fn fxq(c: super::c::FxChild) {\n    c.load();\n}\n")
+    repo.write({"src/fx/mod.rs": "pub mod a;\npub mod b;\npub mod c;\n",
+                "src/fx/a.rs": "use super::c::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n",
+                "src/fx/b.rs": fx_b, "src/fx/c.rs": fx_item})
+    shas.append(repo.commit("c38 fx: b's impl of a::FxCfg reads self.child as c's (a's import); qualified paths to c"))
+
+    repo.write({"src/fx/b.rs": fx_b + "\n"})
+    shas.append(repo.commit("c39 edit b only -> the untouched a::FxCfg seed stub still reads its field via a's import"))
+
+    repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
+    shas.append(repo.commit("c40 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
+
+    # -- a file alone makes a module: `src/late.rs` is module `late` with no `mod late;` written anywhere --
+    repo.write({"src/late_user.rs": "pub fn lu() {\n    late::missing();\n}\n"})
+    shas.append(repo.commit("c41 a caller of late::missing() while no module late exists (extern placeholder)"))
+
+    repo.write({"src/late.rs": "pub fn other() {}\n"})
+    shas.append(repo.commit("c42 add src/late.rs only -> module late is the project's; untouched lu's call re-decides"))
+
+    # -- `#[path]` modules: items keep their file's path-derived ids, code reaches them by the declared name --
+    pm_fn = "pub fn pmf() {}\n"
+    repo.write({"src/pm/mod.rs": '#[path = "real.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real.rs": pm_fn, "src/pm/other.rs": pm_fn,
+                "src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n"})
+    shas.append(repo.commit("c43 pm::user calls super::logical::pmf() -> real.rs's pmf via #[path]"))
+
+    repo.write({"src/pm/user.rs": "pub fn use_it() {\n    super::logical::pmf();\n}\n\n"})
+    shas.append(repo.commit("c44 edit user only -> the untouched mod.rs's #[path] still routes the call"))
+
+    repo.write({"src/pm/mod.rs": '#[path = "real2.rs"]\npub mod logical;\npub mod other;\npub mod user;\n',
+                "src/pm/real2.rs": pm_fn})
+    shas.append(repo.commit("c45 retarget #[path] to real2.rs -> untouched user's call moves to real2"))
+
+    repo.write({"src/pm/mod.rs": "pub mod other;\npub mod user;\n"})
+    shas.append(repo.commit("c46 drop the #[path] module -> untouched user's call has no logical module"))
+
+    # -- an alias target reads its own module's imports --
+    al_cfg = "pub struct AlCfg;\nimpl AlCfg {\n    pub fn new() -> AlCfg {\n        AlCfg\n    }\n}\n"
+    repo.write({"src/al/mod.rs": "pub mod a;\npub mod p;\npub mod user;\npub mod z;\n",
+                "src/al/a.rs": al_cfg, "src/al/z.rs": al_cfg,
+                "src/al/p.rs": "use super::z::AlCfg;\npub type AlPool = AlCfg;\n",
+                "src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n"})
+    shas.append(repo.commit("c47 AlPool = AlCfg under use z::AlCfg -> z's though a's sorts first"))
+
+    repo.write({"src/al/user.rs": "pub fn mk() {\n    super::p::AlPool::new();\n}\n\n"})
+    shas.append(repo.commit("c48 edit user only -> the untouched alias seed stub still reads p's import"))
+
+    repo.write({"src/al/p.rs": "use super::a::AlCfg;\npub type AlPool = AlCfg;\n"})
+    shas.append(repo.commit("c49 p imports a's AlCfg instead -> untouched user's call moves to a"))
+
+    # -- a retargeted `#[path]` module re-decides a methodless impl and a field typed through it --
+    pq_items = "pub trait PqMarker {}\npub struct PqCfg;\n"
+    pq_mod = '#[path = "{}"]\npub mod logical;\npub mod holder;\npub mod orphan;\npub mod types;\n'
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs"), "src/pq/m1.rs": pq_items, "src/pq/m2.rs": pq_items,
+                "src/pq/types.rs": "pub struct PqX;\n",
+                "src/pq/orphan.rs": "impl crate::pq::logical::PqMarker for crate::pq::types::PqX {}\n",
+                "src/pq/holder.rs": "pub struct PqHolder {\n    pub c: crate::pq::logical::PqCfg,\n}\n"})
+    shas.append(repo.commit("c50 orphan impl + field typed through #[path] logical -> m1's trait and struct"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m2.rs")})
+    shas.append(repo.commit("c51 retarget logical to m2.rs only -> untouched orphan's IMPLEMENTS and holder's field move"))
+
+    repo.write({"src/pq/mod.rs": pq_mod.format("m1.rs")})
+    shas.append(repo.commit("c52 retarget logical back to m1.rs"))
+
+    pq_mod2 = pq_mod.replace("pub mod types;\n", "pub mod types;\npub mod inh;\n")
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs"),
+                "src/pq/inh.rs": "impl crate::pq::logical::PqCfg {\n    pub fn pq_f(&self) {}\n}\n"})
+    shas.append(repo.commit("c53 inherent impl through #[path] logical -> method on m1's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m2.rs")})
+    shas.append(repo.commit("c54 retarget logical to m2.rs only -> untouched inh's method moves to m2's PqCfg"))
+
+    repo.write({"src/pq/mod.rs": pq_mod2.format("m1.rs")})
+    shas.append(repo.commit("c55 retarget logical back to m1.rs"))
+
+    # A parameter named like the field: `self.child` keeps the field's type read where a::FxCfg declares
+    # it, the bare `child` its own type read where the method does.
+    fx_b2 = fx_b.replace("other: FxChild", "child: FxChild").replace("other.load()", "child.load()")
+    repo.write({"src/fx/a.rs": "use super::c::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n",
+                "src/fx/b.rs": fx_b2})
+    shas.append(repo.commit("c56 param `child` shadows the field: self.child.load() is c's, child.load() b's"))
+
+    repo.write({"src/fx/b.rs": fx_b2 + "\n"})
+    shas.append(repo.commit("c57 edit b only -> the seeded a::FxCfg stub still types self.child, not the param"))
+
+    repo.write({"src/fx/a.rs": "use super::b::FxChild;\npub struct FxCfg {\n    pub child: FxChild,\n}\n"})
+    shas.append(repo.commit("c58 a imports b's FxChild -> untouched b's self.child.load() moves to b"))
 
     return shas
 
@@ -1885,3 +2062,35 @@ def test_delta_languages_are_gated():
     )
     # Sanity: the known-gated set is actually present (guards a typo/regression in _CORPORA).
     assert {"python", "typescript", "bash", "c", "go"} <= gated
+
+
+def test_http_callers_own_calls_api_in_delta():
+    """A delta language whose schema declares CALLS_API (an outbound HTTP call, ADR 0006) must list it
+    among its spec's `lateral_rels`, so a file that drops a call diffs the edge away just as a full
+    recompute does (graph_client._edge_fingerprint_query). Without it a call removed in a delta resync
+    stays in the graph and keeps tracing to its handler -- a gap the corpora above only catch for the
+    languages whose corpus makes an HTTP call."""
+    import importlib
+    import importlib.util
+
+    from auryn.core.incremental_scoped import ScopedSpec
+    from auryn.core.ingest import discover_git_languages
+
+    callers = []
+    for name in discover_git_languages():
+        try:
+            has_incremental = importlib.util.find_spec(f"auryn.ingestors.{name}.incremental") is not None
+        except (ImportError, ValueError):
+            has_incremental = False
+        if not has_incremental:
+            continue
+        schema = importlib.import_module(f"auryn.ingestors.{name}.schema")
+        if not any(e.rel_type == "CALLS_API" for e in schema.EDGE_SCHEMAS):
+            continue
+        callers.append(name)
+        incremental = importlib.import_module(f"auryn.ingestors.{name}.incremental")
+        specs = [v for v in vars(incremental).values() if isinstance(v, ScopedSpec)]
+        assert specs and all("CALLS_API" in s.lateral_rels for s in specs), (
+            f"{name}: its schema declares CALLS_API but its ScopedSpec.lateral_rels doesn't list it"
+        )
+    assert "typescript" in callers  # sanity: the check ran on a known HTTP-caller language

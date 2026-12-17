@@ -1,11 +1,11 @@
 ---
 name: auryn
-description: "Use for any structural question about a codebase — where a function/class/module is defined; who calls X or what X calls; everything that depends on a symbol; what will break, what's affected, or how risky it is to change or refactor a function, type, or field (change impact / blast radius); the call path between two functions (does X reach Y, and how); or tracing what an entry point / endpoint / function drives end to end. Prefer this over grepping and reading whole files: it queries a persistent code graph via the `auryn` MCP server and returns the precise answer -- node connections with their file:line locations -- in a single call, without pulling files into context. If the `auryn_*` tools aren't already listed, they're deferred — load them first with the ToolSearch tool (query \"auryn\")."
+description: "Use for any structural question about a codebase — where a function/class/module is defined; who calls X or what X calls; everything that depends on a symbol; what will break, what's affected, or how risky it is to change or refactor a function, type, or field (change impact / blast radius); the call path between two functions (does X reach Y, and how); or tracing what an entry point / endpoint / function drives end to end. Prefer this over grepping and reading whole files: it queries a persistent codegraph via the `auryn` MCP server and returns the precise answer -- node connections with their file:line locations -- in a single call, without pulling files into context. If the `auryn_*` tools aren't already listed, they're deferred — load them first with the ToolSearch tool (query \"auryn\")."
 ---
 
 # Auryn
 
-The working repository can be indexed into a queryable code graph (FalkorDB) exposed by the
+The working repository can be indexed into a queryable codegraph (FalkorDB) exposed by the
 `auryn` MCP server. **The graph is the map — use it to *find*, not to *search*.** A
 single query returns the exact structural answer with ids; reading and grepping whole files
 to reconstruct the same fact is slower, costs far more tokens, and is easy to get wrong.
@@ -25,7 +25,8 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 1. **FIND a node → its id.** **`locate(name=...)`** by name (a line has the file, `L<line>` and
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
-   Names work wherever an id is asked for.
+   `related` and `path_between` also take a name in place of an id; `get_entities` takes ids only
+   (from `locate(format="json")`, `search_code`, `related` or `path_between`).
 2. **EXPLORE from an id.**
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
@@ -36,7 +37,11 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
      node, one line each with its file and line (direct callers with their call line), and names
      the links it did not follow; `format="json"` gives ids to hydrate with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
-     `edge_types=["CALLS"]` for a pure call chain).
+     `edge_types=["CALLS"]` for a pure call chain). It searches up to `max_depth` hops (default 8,
+     limit 10), from `from_id` to `to_id` only unless `directed=false`: raise `max_depth` for a long
+     chain, and report `found: false` as "no path within N hops" in the direction and edge types
+     searched, not "no path". If the answer also has `stopped_at_limit: true`, the search ran out of
+     budget first: say it stopped before completing, not that no path exists.
 3. **HYDRATE ids.** **`get_entities([ids], fields?)`** — the full records (or just the `fields`
    you name) for a list of ids. Omit `fields` for the whole node incl. source.
 4. **AGGREGATE or anything bespoke.** **`run_cypher(query)`** — call **`get_schema()`** first for

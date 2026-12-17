@@ -293,6 +293,7 @@ def ingest_directory(
     auto_install: bool | None = None,
     deep: str = "async",
     embed: str | None = None,
+    defer_embed: bool = False,
     include_dirs: tuple[str, ...] = (),
     exclude_dirs: tuple[str, ...] = (),
     include_suffixes: tuple[str, ...] = (),
@@ -309,7 +310,13 @@ def ingest_directory(
     hash of each file's bytes and the whole tree by a hash over all files (standing in
     for a commit sha), so re-ingesting an unchanged directory is a no-op and a changed
     file produces a precise delta. Raises ValueError if `path` is missing or not a
-    directory. See the module docstring for logging/error behavior."""
+    directory. See the module docstring for logging/error behavior.
+
+    `defer_embed=True` leaves out ONLY the post-ingest vector pass (the cheap lexical index is still
+    built) so a caller holding the per-repo `sync_lock` can run it after releasing the lock via
+    `embed_after_ingest` -- see there. `embed` itself is unchanged, so everything else that reads it
+    (the git-info detach decision, the embed mode carried into a queued deepen request) still sees
+    the caller's real mode."""
     started = time.monotonic()
     root = Path(path).expanduser()
     if not root.exists():
@@ -349,6 +356,7 @@ def ingest_directory(
         # no solution wrapper -- so it faithfully reproduces this ingest only when those are default.
         async_eligible=file_filter.is_empty() and not solution_name,
         embed=embed,
+        defer_embed=defer_embed,
         enrichment_only=enrichment_only,
         enrichment_skip=enrichment_skip,
     )
@@ -419,6 +427,81 @@ def _ingest_from_source(
     deep: str = "async",
     async_eligible: bool = True,
     embed: str | None = None,
+    defer_embed: bool = False,
+    enrichment_only: tuple[str, ...] = (),
+    enrichment_skip: tuple[str, ...] = (),
+) -> RepoIngestReport:
+    """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
+    rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
+    back on the rebuilt nodes, by id, once the ingest is done."""
+    from auryn.core import schema_migration, test_impact
+
+    # One read of the project's :Project nodes serves both: the schema it was built under, and the
+    # commit(s) it is at (which files this sync changes).
+    projects = _project_rows(writer, project_name)
+    current = schema_migration.check_graph(writer, project_name, rows=projects)
+    coverage = test_impact.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
+    try:
+        report = _ingest_from_source_inner(
+            writer, source, target_sha, source_uri=source_uri, project_name=project_name,
+            solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
+            auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
+            defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
+    finally:
+        test_impact.restore_coverage(writer, coverage)
+    # The graph records the schema it was built under -- only when it was current before and every
+    # language came through, so a stale or half-built graph is never marked current.
+    if current and not any(lr.error for lr in report.languages):
+        schema_migration.stamp_graph(writer, project_name)
+    return report
+
+
+def _project_rows(writer, project_name: str) -> list | None:
+    """(id, _schema_version, commit_sha) of each of the project's :Project nodes; None when the graph
+    can't be read (a first ingest has no graph yet)."""
+    try:
+        return writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version, p.commit_sha",
+                               {"n": project_name}).result_set
+    except Exception:  # noqa: BLE001 -- no graph yet, or unreadable: nothing to judge
+        return None
+
+
+def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] | None:
+    """The files that differ between the commit(s) the project's graph is at (`projects`, from
+    _project_rows) and `target_sha` (both sides of a rename), or None when that can't be told: a
+    first ingest, a working tree, a commit no longer there. None means "every file" to the coverage
+    snapshot; an empty set (the graph is already at `target_sha`) means nothing to snapshot."""
+    if not hasattr(source, "diff_changed_files") or not projects:
+        return None
+    shas = {sha for _, _, sha in projects}
+    if None in shas:
+        return None
+    paths: set[str] = set()
+    for sha in shas - {target_sha}:
+        try:
+            d = source.diff_changed_files(sha, target_sha, "")
+        except Exception:  # noqa: BLE001 -- the old commit is gone (a force-push, a shallow clone)
+            return None
+        paths.update(d["modified"], d["added"], d["deleted"], *d["renamed"])
+    return paths
+
+
+def _ingest_from_source_inner(
+    writer: GraphWriter,
+    source: Source,
+    target_sha: str,
+    *,
+    source_uri: str,
+    project_name: str,
+    solution_name: str | None,
+    ref: str | None,
+    cache_root: Path | None,
+    started: float,
+    auto_install: bool | None = None,
+    deep: str = "async",
+    async_eligible: bool = True,
+    embed: str | None = None,
+    defer_embed: bool = False,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
@@ -627,7 +710,9 @@ def _ingest_from_source(
     # A non-pure hook that ran may have changed nodes, so the lexical backfill then runs too.
     impure_ran = any(not e.pure for e in select_enrichments(
         hooks, disabled=disabled, only=enrichment_only, skip=enrichment_skip))
-    lexical_ok = _maybe_embed(writer, deep, embed, lexical=not noop or impure_ran)
+    # `defer_embed`: the caller runs the vector pass itself once it drops the sync lock
+    # (embed_after_ingest) -- so only the lexical half runs here.
+    lexical_ok = _maybe_embed(writer, deep, "off" if defer_embed else embed, lexical=not noop or impure_ran)
     if (not noop and code_ok and deep_settled and lexical_ok
             and not any(isinstance(r, dict) and "error" in r for r in enrichments.values())):
         stamp.record()  # only a fully successful pass may let the next no-op skip it
@@ -660,6 +745,17 @@ def _build_lexical_index_safely(writer: GraphWriter) -> bool:
     except Exception:
         logger.debug("Lexical index build skipped (non-fatal)", exc_info=True)
         return False
+
+
+def embed_after_ingest(writer: GraphWriter, deep: str, embed: str | None = None) -> None:
+    """The post-ingest VECTOR pass for an `ingest_directory(..., defer_embed=True)`, to be called
+    OUTSIDE the per-repo sync lock. That pass can be slow and runs INLINE on an ad-hoc `--host` (or when
+    config says so); under the lock it would block a concurrent/queued resync (a commit hook, the save
+    watcher, a deepen replay) for the whole embed -- once deadlocking a follow-up deep pass. Embedding
+    only adds vectors to already-settled nodes and is guarded by each node's fingerprint, so it needs no
+    write lock (the default background mode already runs it lock-free in the embed daemon). Pass the
+    same `deep`/`embed` the ingest got. The lexical index was already built by the ingest itself."""
+    _maybe_embed(writer, deep, embed, lexical=False)
 
 
 def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None, *, lexical: bool = True) -> bool:
@@ -714,8 +810,14 @@ def _maybe_embed(writer: GraphWriter, deep: str, embed: str | None = None, *, le
 
         stats = embed_graph(writer, get_embedder(configured_model()))
         logger.info("Embeddings: %d embedded, %d scanned (%s)", stats.embedded, stats.scanned, stats.model_id)
-    except Exception:
-        logger.exception("Embedding pass failed (ingest itself succeeded; run `auryn embed` to retry)")
+    except Exception as exc:
+        from auryn.core.embeddings.http import EmbeddingAPIError
+        from auryn.core.embeddings.worker import EmbedModelMismatch
+
+        if isinstance(exc, (EmbedModelMismatch, EmbeddingAPIError)):  # the message says it all
+            logger.warning("Embedding pass skipped (ingest itself succeeded): %s", exc)
+        else:
+            logger.exception("Embedding pass failed (ingest itself succeeded; run `auryn embed` to retry)")
     return lexical_ok
 
 
@@ -945,7 +1047,7 @@ def _spawn_git_info(writer: GraphWriter, repo_path: str | None, source_uri: str,
         try:
             from auryn.core.home import run_dir
             run_dir().mkdir(parents=True, exist_ok=True)
-            argv = [sys.executable, "-m", "auryn", "git-info", "sync", "--graph", graph_name,
+            argv = [sys.executable, "-P", "-m", "auryn", "git-info", "sync", "--graph", graph_name,
                     "--force-remote" if force_remote else "--no-force-remote",
                     "--source-uri", source_uri, str(repo_path)]
             # `with` closes the PARENT's fd right after Popen returns (the child already dup'd it) --

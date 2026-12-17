@@ -10,6 +10,22 @@ from auryn.core import graph_queries as gq
 _CALLER_SRC = "def caller():\n    target()\n    y = 2\n    target()"
 
 
+class _RowsWorstFirst:
+    """`graph`, but a file lookup's rows come back with B.java, the right file, last."""
+
+    def __init__(self, graph):
+        self._graph = graph
+
+    def __getattr__(self, name):
+        return getattr(self._graph, name)
+
+    def ro_query(self, query, params=None, **kwargs):
+        result = self._graph.ro_query(query, params, **kwargs)
+        if "UNWIND $ids AS nid" in query:
+            result.result_set.sort(key=lambda row: str(row[1]) == "src/ext/B.java")
+        return result
+
+
 def _seed_call(graph, *, caller_source=True, file_path=True, lines="[11, 13]") -> None:
     caller_props = "id: 'c', name: 'caller', line_start: 10, line_end: 13, signature: 'caller()'"
     if caller_source:
@@ -93,6 +109,32 @@ class TestLocateFile:
         assert hit["properties"]["file_path"] == "pkg/mod.py"
         assert gq.search_nodes(graph, "Class", "Klass")[0]["properties"]["file_path"] == "pkg/mod.py"
 
+    def test_a_method_gets_its_own_file_not_a_sibling_file_of_its_package(self, graph):
+        """Regression: a Java method is DEFINED by its own file one hop away, but every other file of
+        its package DEFINES the package too, three hops up (HAS_TYPE, HAS_METHOD). Whichever row came
+        back first used to win, so answers named a sibling file next to the method's right line."""
+        graph.query(
+            """
+            CREATE (p:Entity:Package {id: 'p', name: 'ext'}),
+                   (k:Entity:Class {id: 'k', name: 'B'}),
+                   (m:Entity:Method {id: 'm', name: 'getWarnings', line_start: 23})
+            CREATE (p)-[:HAS_TYPE]->(k), (k)-[:HAS_METHOD]->(m)
+            """
+        )
+        graph.query(
+            """
+            MATCH (p:Package {id: 'p'})
+            UNWIND ['A', 'B', 'C', 'D'] AS s
+            CREATE (f:Entity:File {id: 'f' + s, name: s + '.java', path: 'src/ext/' + s + '.java'})
+            CREATE (f)-[:DEFINES]->(p)
+            """
+        )
+        graph.query("MATCH (b:File {id: 'fB'}), (k:Class {id: 'k'}), (m:Method {id: 'm'}) "
+                    "CREATE (b)-[:DEFINES]->(k), (b)-[:DEFINES]->(m)")
+        # FalkorDB promises no row order (on a real Java graph a sibling file came back first): hand
+        # the rows back worst first, so the answer can't depend on luck.
+        assert gq.file_paths(_RowsWorstFirst(graph), ["m", "k"]) == {"m": "src/ext/B.java", "k": "src/ext/B.java"}
+
     def test_locate_without_any_file_does_not_crash(self, graph):
         graph.query("CREATE (f:Function {id: 'lonely', name: 'lonely'})")
         hit = gq.search_nodes(graph, "Function", "lonely")[0]
@@ -175,7 +217,7 @@ class TestCompactSymbols:
 
     def test_locate_keeps_a_long_signature_and_drops_internal_keys(self, graph):
         self._seed(graph)
-        props = gq.locate_nodes(graph, "Function", "f")[0]["properties"]
+        props = gq.locate_nodes(graph, "Function", "f")[0][0]["properties"]
         assert props["signature"].startswith("f(argument_0") and len(props["signature"]) <= 403
         assert props["file_path"] == "p/f.py" and props["qualified_name"] == "p.f"
         for gone in ("linkage_key", "decorators", "unresolved_calls", "source"):

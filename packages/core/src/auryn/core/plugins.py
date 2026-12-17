@@ -47,9 +47,13 @@ PLUGIN_PACKAGES: dict[str, str] = {
     ".hh": "auryn-cpp",
     ".hxx": "auryn-cpp",
     ".h++": "auryn-cpp",
+    ".ipp": "auryn-cpp",
+    ".tpp": "auryn-cpp",
+    ".inl": "auryn-cpp",
     ".cu": "auryn-cuda",
     ".cuh": "auryn-cuda",
     ".cs": "auryn-csharp",
+    ".cshtml": "auryn-csharp",
     ".go": "auryn-go",
     ".rs": "auryn-rust",
     ".java": "auryn-java",
@@ -59,6 +63,8 @@ PLUGIN_PACKAGES: dict[str, str] = {
     ".php": "auryn-php",
     ".ts": "auryn-typescript",
     ".tsx": "auryn-typescript",
+    ".mts": "auryn-typescript",
+    ".cts": "auryn-typescript",
     ".js": "auryn-typescript",    # the TypeScript plugin owns the whole JS/TS family (no auryn-javascript)
     ".jsx": "auryn-typescript",
     ".mjs": "auryn-typescript",
@@ -104,7 +110,7 @@ def _install_command(*args: str) -> list[str]:
         if sys.prefix == sys.base_prefix:  # system/global interpreter, not a virtualenv
             cmd.append("--system")
         return [*cmd, *args]
-    return [sys.executable, "-m", "pip", "install", *args]
+    return [sys.executable, "-P", "-m", "pip", "install", *args]  # -P: see auryn/__main__.py
 
 
 def install_plugin(package: str, label: str = "plugin") -> bool:
