@@ -671,7 +671,7 @@ def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
     # not a test itself: nothing calls it, and no coverage run measured the test file, so the tests
     # beside it run instead
     assert "pkg/tests/test_lib.py::test_helper_not_collected" not in helper.tests
-    assert set(helper.tests) <= set(listed) and helper.tests and helper.uncovered == []
+    assert set(helper.tests) <= set(listed) and helper.tests and len(helper.uncovered) == 1  # still flagged
     assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
         graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
     js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
@@ -2060,5 +2060,5 @@ def test_a_deleted_caller_does_not_stand_in_for_the_fallback(graph, tmp_path):
     sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.py": [(2, 2)],
                                            "pkg/tests/sub/test_only.py": [(1, 5)]},
                                    source_root=head, test_list=listed)
-    assert "pkg/tests/sub/test_only.py::test_only" not in sel.tests
-    assert sel.tests or sel.run_all or sel.uncovered, "a changed function must select something or be flagged"
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    assert sel.run_all == [] and len(sel.uncovered) == 1  # nearby tests run; none known to reach h

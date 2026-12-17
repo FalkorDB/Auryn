@@ -2707,8 +2707,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             reached = reached or importing
             if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
                 reached = True
-            elif not reached:  # nothing calls or imports it (run as a process, loaded by a tool)
-                reached = by_folder(s.path, _non_code_scope(s.path))
+            elif not reached:  # nothing calls or imports it (run as a process, loaded by a tool):
+                # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
+                by_folder(s.path, _non_code_scope(s.path))
         if not reached:
             sel.uncovered.append(fid)
     return _drop_unlisted(_drop_gone(sel, gone), listed)
