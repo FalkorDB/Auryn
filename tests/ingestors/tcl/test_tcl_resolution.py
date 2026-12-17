@@ -70,3 +70,18 @@ def test_procs_are_functions_under_their_file():
     assert (fn["name"], fn["kind"], fn["doc"], fn["line_start"], fn["line_end"]) == ("h", "FUNCTION", "Doc.", 2, 4)
     assert fn["linkage_key"] == "extern://tcl/h"
     assert ("HAS_FUNCTION", f"{_P}/file/a.tcl", f"{_P}/file/a.tcl.func.h") in edges
+
+
+def test_a_name_several_files_define_links_the_callers_own_or_every_definition():
+    """`R` defined in two helper files: a caller with no local definition gets an edge to each (a
+    change to either reaches it); a file defining its own `R` calls that one."""
+    _, edges = _graph({
+        "a.tcl": "proc R {} { return 1 }\n",
+        "b.tcl": "proc R {} { return 2 }\n",
+        "t.tcl": "R\n",
+        "own.tcl": "proc R {} { return 3 }\nR\n",
+    })
+    calls = _calls(edges)
+    assert {b for a, b in calls if a == f"{_P}/file/t.tcl"} == {
+        f"{_P}/file/a.tcl.func.R", f"{_P}/file/b.tcl.func.R", f"{_P}/file/own.tcl.func.R"}
+    assert {b for a, b in calls if a == f"{_P}/file/own.tcl"} == {f"{_P}/file/own.tcl.func.R"}
