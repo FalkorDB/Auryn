@@ -2128,5 +2128,9 @@ def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
     listed = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"],
                                     test_list=["pkg/tests/test_lib.py::test_area"])
     assert list(listed.tests) == ["pkg/tests/test_lib.py::test_area"]
+    # an exact rule matches the runner's parametrized ids too
+    params = test_impact.add_always(graph, test_impact.Selection(), ["t.py::test_random"],
+                                    test_list=["t.py::test_random[seed1]", "t.py::test_random[seed2]", "t.py::test_x"])
+    assert sorted(params.tests) == ["t.py::test_random[seed1]", "t.py::test_random[seed2]"]
     deleted = test_impact.Selection(removed_tests={"pkg/tests/test_lib.py": []})
     assert test_impact.add_always(graph, deleted, ["pkg/tests/*"]).tests == {}

@@ -2796,13 +2796,18 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
     patterns = list(patterns)
     if not patterns or sel.run_all:
         return sel
-    # what the runner will take: its list when given, else the recorded tests -- never one this
-    # change deletes (removed_tests: by id, or by file)
-    ids = set(test_list) if test_list else {r for tids in _marked(graph, project) for r in tids}
-    ids = {r for r in ids if r not in sel.removed_tests and r.split("::", 1)[0] not in sel.removed_tests}
+    # what the runner will take: its list when given (it names only tests that exist), else the
+    # recorded tests less those removed (by id, or by file)
+    if test_list:
+        ids = set(test_list)
+    else:
+        ids = {r for tids in _marked(graph, project) for r in tids}
+        ids = {r for r in ids if r not in sel.removed_tests and r.split("::", 1)[0] not in sel.removed_tests}
+
+    def matches(rid: str, pat: str) -> bool:  # the id, without its parameters, or its file
+        return any(fnmatch.fnmatchcase(form, pat) for form in (rid, _PARAMS.sub("", rid), rid.split("::", 1)[0]))
     for pat in patterns:
-        sel.add(sorted(r for r in ids if fnmatch.fnmatchcase(r, pat) or fnmatch.fnmatchcase(r.split("::", 1)[0], pat)),
-                f"always runs ({pat})")
+        sel.add(sorted(r for r in ids if matches(r, pat)), f"always runs ({pat})")
     return sel
 
 
