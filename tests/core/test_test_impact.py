@@ -2035,3 +2035,30 @@ def test_a_deleted_importer_does_not_stand_in_for_the_folder_fallback(graph, tmp
                                            "pkg/tests/sub/only.test.ts": [(1, 2)]}, source_root=head)
     assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_caller_does_not_stand_in_for_the_fallback(graph, tmp_path):
+    """An unmeasured helper's only CALLS caller is a test this change deletes: the walk finds no
+    test that will run, so the folder fallback selects the live tests instead of nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "__init__.py").write_text("")
+    (root / "pkg" / "tests" / "sub" / "helper.py").write_text("def h():\n    return 1\n")
+    (root / "pkg" / "tests" / "sub" / "test_only.py").write_text(
+        "from pkg.tests.sub.helper import h\n\n\ndef test_only():\n    h()\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    # it ran (a marked test) but no coverage run measured the helper
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/sub/test_only.py::test_only": {"pkg/lib.py": {2}}})
+    listed = ["pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter",
+              "pkg/tests/sub/test_only.py::test_only"]  # the list still names it (stale)
+
+    def head(path):  # the change's new side: the test file is gone
+        f = root / path
+        return None if path.endswith("test_only.py") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.py": [(2, 2)],
+                                           "pkg/tests/sub/test_only.py": [(1, 5)]},
+                                   source_root=head, test_list=listed)
+    assert "pkg/tests/sub/test_only.py::test_only" not in sel.tests
+    assert sel.tests or sel.run_all or sel.uncovered, "a changed function must select something or be flagged"

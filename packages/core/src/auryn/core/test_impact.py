@@ -2387,6 +2387,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
         return rid not in gone and rid.split("::", 1)[0] not in gone
 
+    def runs_own_tests(path: str) -> bool:
+        """A changed test file whose own tests are selected and will run (not deleted, not left out
+        of the runner's list): code in it needs nothing wider."""
+        return path in test_files and any(r.split("::", 1)[0] == path and live(r) and _runnable(r, listed)
+                                          for r in sel.tests)
+
     def live_importers(path: str) -> list[str]:
         """The tests importing `path`, less those this change deletes: a deleted importer must
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
@@ -2583,7 +2589,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not measured(path):  # no test was seen to load it: the tests importing it
                     importing = live_importers(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                    if not importing and not _is_doc(path) and path not in test_files:  # run as a process
+                    if not importing and not _is_doc(path) and not runs_own_tests(path):  # a process
                         by_folder(path, _non_code_scope(path))
     # tests the change removed (deleted or renamed), and the functions no test runs any more
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
@@ -2687,7 +2693,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # new code, or code in a file no test was ever seen to run a line of: that file was most
         # likely outside what the coverage measured (a helper running in the test runner's own
         # process, while the run recorded the application's) -- so its callers say who runs it
-        reached = _tests_reaching(graph, fid)
+        # only tests that will run count as reaching it: a deleted or unlisted caller must not stand
+        # in for the fallbacks below
+        reached = [kept for tids in _tests_reaching(graph, fid)
+                   if (kept := [r for r in tids if live(r) and _runnable(r, listed)])]
         for tids in reached:
             sel.add(tids, f"reaches {s.name} over CALLS")
         if not measured(s.path):
@@ -2696,7 +2705,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             importing = live_importers(s.path)
             sel.add(importing, f"imports {s.path}, which no coverage run measured")
             reached = reached or importing
-            if not reached and s.path in test_files:  # a test file's helper: its tests run already
+            if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
                 reached = True
             elif not reached:  # nothing calls or imports it (run as a process, loaded by a tool)
                 reached = by_folder(s.path, _non_code_scope(s.path))
