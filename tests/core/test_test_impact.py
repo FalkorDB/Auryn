@@ -2079,3 +2079,18 @@ def test_a_package_runner_config_with_importers_still_reaches_its_folder(graph, 
     test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
     sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(1, 1)]}, source_root=str(root))
     assert "src/cfg.test.ts" in sel.tests and len(sel.tests) > 1, sel.tests
+
+
+def test_a_runner_config_that_defines_a_function_still_reaches_its_folder(graph, tmp_path):
+    """The same config with a helper in it, which one test's coverage saw run: the change still
+    reaches every test of its folder, not just that one."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text(
+        "function timeout() {\n  return 5000;\n}\nexport default { testTimeout: timeout() };\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {**TS_COVERAGE, "src/other.test.ts": {**TS_COVERAGE["src/other.test.ts"], "src/jest.config.ts": {1, 2}}}
+    test_impact.ingest_coverage(graph, cov, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(2, 2)]}, source_root=str(root))
+    assert {"src/math.test.ts", "src/other.test.ts", "src/table.test.ts"} <= set(sel.tests), sel.tests

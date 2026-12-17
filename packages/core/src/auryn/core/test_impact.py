@@ -2491,6 +2491,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
         file_spans = spans.get(path)
+        if file_spans and _RUNNER_CONFIG.search(posixpath.basename(path)) and not _is_doc(path):
+            # a runner's config is loaded for every test of its folder, whatever it defines
+            by_folder(path, _non_code_scope(path))
         if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
                                           source_root, project, decl_spans, old_root, modules, spans)
