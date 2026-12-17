@@ -435,7 +435,12 @@ run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (l
 format = "lcov"
 jobs = 4
 timeout = 600
+always = ["test_fuzz*"]                  # optional: test ids (fnmatch) every `tests-for` selects
 ```
+
+`always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
+test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
+every selection (matched against the recorded tests, and the runner's list with `--test-list`).
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed

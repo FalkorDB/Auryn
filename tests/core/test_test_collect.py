@@ -1401,3 +1401,16 @@ def test_classes_made_at_run_time_are_not_unread_project_classes():
            "org/ex/App$$anon$1", "org/ex/App$run$$inlined$map$1"]
     assert test_collect._jvm_unread_project_classes(ran, sources) == [
         "org/ex/App$$anon$1", "org/ex/App$Inner", "org/ex/App$run$$inlined$map$1"]
+
+
+def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
+    (tmp_path / ".auryn").mkdir()
+    (tmp_path / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true {id} {coverage_out}"\nalways = ["tests/unit/fuzz*"]\n'
+        '[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true"\nalways = "one.tcl"\n')
+    from auryn.core import test_collect
+    assert [r.always for r in test_collect.runners(str(tmp_path))] == [["tests/unit/fuzz*"], ["one.tcl"]]
+    (tmp_path / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true"\nalways = [1]\n')
+    import pytest
+    with pytest.raises(ValueError, match="always"):
+        test_collect.runners(str(tmp_path))

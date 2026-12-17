@@ -1401,6 +1401,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # (the index's, with --staged: a staged lockfile bump must be read from there)
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev))
+    try:  # a runner's `always` tests (.auryn/tests.toml) join every selection
+        from auryn.core import test_collect
+        always = ([p for r in test_collect.runners(str(root)) for p in r.always]
+                  if (root / test_collect.CONFIG).is_file() else [])
+    except (OSError, ValueError):
+        always = []
+    test_impact.add_always(graph, sel, always, listed, project)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
