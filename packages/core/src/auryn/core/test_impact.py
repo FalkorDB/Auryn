@@ -2062,22 +2062,28 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
 
 
 def _config_value(raw: str) -> str:
-    """A git-config value as git reads it: double quotes group (`path = "deps/a b"`), and a
-    backslash escapes the next character."""
-    out, quoted, i = [], False, 0
+    """A git-config value as git reads it: double quotes group (`path = "deps/a b"`), a backslash
+    escapes the next character, an unquoted `#`/`;` starts a comment, and only whitespace outside
+    the quotes is trimmed."""
+    out: list[tuple[str, bool]] = []  # (char, kept as is: quoted or escaped)
+    quoted, i = False, 0
     while i < len(raw):
         c = raw[i]
         if c == '"':
             quoted = not quoted
         elif c == "\\" and i + 1 < len(raw):
             i += 1
-            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(raw[i], raw[i]))
+            out.append(({"n": "\n", "t": "\t", "b": "\b"}.get(raw[i], raw[i]), True))
         elif c in "#;" and not quoted:
             break  # a comment
         else:
-            out.append(c)
+            out.append((c, quoted))
         i += 1
-    return "".join(out).strip()
+    while out and out[0][0].isspace() and not out[0][1]:
+        out.pop(0)
+    while out and out[-1][0].isspace() and not out[-1][1]:
+        out.pop()
+    return "".join(c for c, _ in out)
 
 
 def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]:

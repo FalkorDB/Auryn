@@ -1860,3 +1860,5 @@ def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
     assert test_impact._is_submodule(str(tmp_path), "deps/a b")
     assert test_impact._is_submodule(str(tmp_path), "deps/plain")
     assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+    assert test_impact._config_value('"deps/a "  ; c') == "deps/a "  # quoted edge space is kept
+    assert test_impact._config_value('  deps/x  ') == "deps/x"
