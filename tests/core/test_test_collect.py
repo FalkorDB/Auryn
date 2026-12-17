@@ -1390,3 +1390,10 @@ def test_jvm_tool_prefers_the_platform_wrapper_then_the_runner_path(tmp_path):
 def test_a_gradle_wrapper_for_windows_only_still_means_gradle():
     assert test_collect._jvm_build({"pom.xml", "build.gradle", "gradlew.bat"})[0] == "gradle"
     assert test_collect._jvm_build({"pom.xml", "build.gradle"})[0] == "maven"
+
+
+def test_classes_made_at_run_time_are_not_unread_project_classes():
+    sources = {"org/ex/App.java": ["src/main/java/org/ex/App.java"]}
+    ran = ["org/ex/App$$SpringCGLIB$$0", "org/ex/App$$Lambda/0x01", "org/ex/App$HibernateProxy$x",
+           "org/ex/App$MockitoMock$1", "org/ex/App$ByteBuddy$1", "org/ex/App$Inner", "java/lang/String"]
+    assert test_collect._jvm_unread_project_classes(ran, sources) == ["org/ex/App$Inner"]
