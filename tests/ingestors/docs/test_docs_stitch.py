@@ -164,6 +164,22 @@ def test_identifier_shaped_bare_names(graph, tmp_path):
     ]
 
 
+@pytest.mark.parametrize("links", ["all", "default"])
+def test_a_bare_name_only_a_member_has_is_held_back_not_missing(graph, tmp_path, monkeypatch, links):
+    """`EXECUTABLE_LANGUAGES` is a class's field: a bare member name doesn't link, but the code exists,
+    so its placeholder says held back (`kind_off`), not stale (`not_found`). A name nothing has stays missing."""
+    if links == "default":
+        monkeypatch.delenv(ALL_LINKS_ENV)
+    config = "class Extractor:\n    EXECUTABLE_LANGUAGES = {'python'}\n"
+    guide = "# Fields\nAdd it to `EXECUTABLE_LANGUAGES`, not `RUNNABLE_LANGUAGES`.\n"
+    _ingest(graph, tmp_path, {**_FILES, "app/extractor.py": config, "docs/guide.md": guide})
+    assert _mentions(graph, "Fields") == []
+    assert _placeholders(graph, "Fields") == [
+        ("EXECUTABLE_LANGUAGES", "kind_off", 1, "EXECUTABLE_LANGUAGES"),
+        ("RUNNABLE_LANGUAGES", "not_found", 0, "RUNNABLE_LANGUAGES"),
+    ]
+
+
 def test_preamble_mentions_start_at_the_file(graph, tmp_path):
     _ingest(graph, tmp_path, _FILES)
     rows = graph.query(

@@ -37,7 +37,9 @@ not_found`), a library's (`reason: external`) or too many (`reason: ambiguous`, 
 Two kinds of document mention point at the wrong symbol too often to link by default: a bare name
 (`Backup` in a doc about a Kubernetes resource the project also models as a type) and a name several
 symbols share, however it is written. Their names keep a placeholder (`reason: kind_off`, with the count
-of matching symbols in `candidates`); ``AURYN_DOC_LINKS=all`` links them as described above. A path or a
+of matching symbols in `candidates`); ``AURYN_DOC_LINKS=all`` links them as described above. A bare name
+that only a member, a module or an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held
+back the same way, even with ``all``: the code exists, so it is never `not_found`. A path or a
 link to a code file links by default, and so does a qualified name, a variable's member (`request.form`)
 or an import that matches one symbol. Doc-comment links always link, to each symbol of a tie.
 
@@ -487,6 +489,11 @@ def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, files: di
         pool, how = _candidates(ref, symbols, containers, files)
         symbols_of, keys = symbol_keys(pool, containers)
         distinct = len(keys)
+        if not distinct and "." not in ref.name and ref.module_files is None and (named := _named(ref, symbols)):
+            # A bare name only a member, a module or an unexported constant has: the code exists, so the
+            # mention isn't stale -- held back like the other bare kinds, never `not_found`.
+            unresolved[pid] = (ref, len({c.id for c in named}), True)
+            continue
         if not 1 <= distinct <= MAX_LINKED_CANDIDATES:
             unresolved[pid] = (ref, distinct, False)
             continue
