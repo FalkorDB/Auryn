@@ -2094,3 +2094,16 @@ def test_a_runner_config_that_defines_a_function_still_reaches_its_folder(graph,
     test_impact.ingest_coverage(graph, cov, source_root=str(root))
     sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(2, 2)]}, source_root=str(root))
     assert {"src/math.test.ts", "src/other.test.ts", "src/table.test.ts"} <= set(sel.tests), sel.tests
+
+
+def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
+    """git-config syntax lets .gitmodules quote a path (one with a space, say): its change is
+    still a dependency change, which runs every test."""
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "a b"]\n\tpath = "deps/a b"\n\turl = ../ab\n'
+        '[submodule "plain"]\n\tpath = deps/plain ; a comment\n\turl = ../p\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/a b")
+    assert test_impact._is_submodule(str(tmp_path), "deps/plain")
+    assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+    assert test_impact._config_value('"deps/a "  ; c') == "deps/a "  # quoted edge space is kept
+    assert test_impact._config_value('  deps/x  ') == "deps/x"
