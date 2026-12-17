@@ -530,9 +530,15 @@ _SUFFIX = re.compile(r"(ations?|ing|ed|es|s)$")
 
 def _words(query: str) -> list[str]:
     """The question's content words, crudely stemmed (`generated` -> `generat`), identifiers split
-    at `_` and camel humps, grammar and question words dropped."""
+    at `_` and camel humps, grammar and question words dropped. A number is a word when it can only
+    name one thing -- three digits or more, or a leading zero (`ADR 0003`, `0012`); `12` would match
+    any text holding it."""
     out = []
-    for word in re.findall(r"[A-Za-z][A-Za-z0-9]+", query):
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9]+|\d+", query):
+        if word.isdigit():
+            if len(word) >= 3 or (len(word) >= 2 and word[0] == "0"):
+                out.append(word)
+            continue
         for part in re.split(r"_|(?<=[a-z])(?=[A-Z])", word):
             low = part.lower()
             if len(low) < 4 or low in ask_mod._GRAMMAR or low in ask_mod._DOMAIN or low in _STOP:

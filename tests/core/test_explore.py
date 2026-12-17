@@ -612,6 +612,15 @@ def test_text_before_the_first_heading_is_searched_like_a_section(graph, documen
     assert docs and all(d.heading != "storage.md" for d in docs)
 
 
+def test_a_numbered_doc_is_found_by_its_number(graph, documented):
+    """`ADR 0003` has no word of four letters: its number is the word. A short number (`12`) isn't one."""
+    assert explore._words("Which ADR is 0003?") == ["0003"]
+    assert explore._words("port 6379, item 12") == ["port", "6379", "item"]
+    graph.query("CREATE (:Entity:Document {id:'doc:demo:docs/adr/0003-retries.md', name:'0003-retries.md', "
+                "path:'docs/adr/0003-retries.md', doc_line:1, doc:'Retries reuse the request.'})")
+    assert [d.path for d in explore._docs(graph, explore._words("ADR 0003"))] == ["docs/adr/0003-retries.md"]
+
+
 def test_a_timeout_on_the_document_query_keeps_the_section_matches(graph, documented, monkeypatch):
     real = graph.ro_query
 
