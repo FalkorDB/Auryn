@@ -1395,5 +1395,9 @@ def test_a_gradle_wrapper_for_windows_only_still_means_gradle():
 def test_classes_made_at_run_time_are_not_unread_project_classes():
     sources = {"org/ex/App.java": ["src/main/java/org/ex/App.java"]}
     ran = ["org/ex/App$$SpringCGLIB$$0", "org/ex/App$$Lambda/0x01", "org/ex/App$HibernateProxy$x",
-           "org/ex/App$MockitoMock$1", "org/ex/App$ByteBuddy$1", "org/ex/App$Inner", "java/lang/String"]
-    assert test_collect._jvm_unread_project_classes(ran, sources) == ["org/ex/App$Inner"]
+           "org/ex/App$MockitoMock$1", "org/ex/App$ByteBuddy$1", "org/ex/App$$EnhancerBySpringCGLIB$$1",
+           "org/ex/App$$_javassist_3", "org/ex/App$Inner", "java/lang/String",
+           # compiled, with class files: never let off
+           "org/ex/App$$anon$1", "org/ex/App$run$$inlined$map$1"]
+    assert test_collect._jvm_unread_project_classes(ran, sources) == [
+        "org/ex/App$$anon$1", "org/ex/App$Inner", "org/ex/App$run$$inlined$map$1"]

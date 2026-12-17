@@ -1518,9 +1518,12 @@ def _jvm_includes(repo_root: str, cwd: str) -> str:
 
 
 # Classes made at run time, with no class file: Spring's and other CGLIB proxies (`Foo$$SpringCGLIB$$0`),
-# lambdas (`Foo$$Lambda`), ByteBuddy, Hibernate and Mockito subclasses. Their code is generated, not
-# the project's source; the class they stand in for has its own class file and coverage.
-_JVM_GENERATED = re.compile(r"\$\$|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
+# lambdas (`Foo$$Lambda`), ByteBuddy, Hibernate, Mockito and Javassist subclasses. Their code is
+# generated, not the project's source; the class they stand in for has its own class file and coverage.
+# By each generator's marker: a bare `$$` is also in compiled classes (Scala's `A$$anon$1`, Kotlin's
+# `A$run$$inlined$map$1`), which have class files and must not be let off.
+_JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\w*CGLIB|Lambda)|\$\$_javassist_"
+                            r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
