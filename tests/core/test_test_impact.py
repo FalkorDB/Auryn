@@ -2124,3 +2124,9 @@ def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
     listed_only = test_impact.add_always(graph, test_impact.Selection(), ["tests/unit/fuzz*"],
                                          test_list=["tests/unit/fuzzer.tcl", "tests/unit/other.tcl"])
     assert list(listed_only.tests) == ["tests/unit/fuzzer.tcl"]
+    # with the runner's list, only listed ids; a test the change deletes never comes back
+    listed = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"],
+                                    test_list=["pkg/tests/test_lib.py::test_area"])
+    assert list(listed.tests) == ["pkg/tests/test_lib.py::test_area"]
+    deleted = test_impact.Selection(removed_tests={"pkg/tests/test_lib.py": []})
+    assert test_impact.add_always(graph, deleted, ["pkg/tests/*"]).tests == {}
