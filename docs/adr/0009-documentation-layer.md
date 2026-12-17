@@ -115,19 +115,18 @@ project also has a symbol for.
 
 ### Which docs are read
 
-A project often ships the same docs more than once: translations (`docs/zh-CN/`, `README.ja.md`) and
-old versions (`versioned_docs/version-1.2/`, `docs/v0.21/`). Their code names are the main docs'
-names again, so they only repeat links, and in a language the agent does not search in. A language
-or version folder is left out when most of its pages have a twin in the main docs; a translated
-README is left out next to the README. A folder whose pages exist nowhere else (the only docs a
-project has, or `api/v1/` and `api/v2/` describing two live APIs) stays. `AURYN_DOC_COPIES=keep`
-reads every copy.
+A project often ships its docs in several languages (`docs/zh-CN/`, `README.ja.md`). The
+translations name the same code as the main docs, so they only repeat links, in a language the agent
+does not search in. A doc under a folder named with a non-English locale code (`docs/de/`, `zh-CN/`,
+`pt_BR/`), or whose file name ends in one (`README.zh-CN.md`, `index.fr.md`), is left out. The path
+alone decides, so a doc's status changes only when its path does. English and version folders
+(`versioned_docs/version-1.2/`) are read. `AURYN_DOC_COPIES=keep` reads every translation too.
 
 ### Sync with git
 
 - A commit re-reads only the docs it changed, plus the docs that link into them (a target heading may
   have appeared or gone). The same change detection as code (ADR 0002): commit diffs and working-tree
-  saves. A change that turns a doc into a copy or back rebuilds all docs.
+  saves. The copy filter looks only at the changed paths.
 - The stitch computes its layer in memory and writes only the edges and placeholders whose
   fingerprint changed. A sync with no relevant change writes nothing.
 - Docs first or code first ends in the same graph: a name waits as a placeholder until the code has

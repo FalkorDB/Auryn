@@ -1,6 +1,6 @@
-"""Trigger: a save in a git working tree that makes documents nobody touched become, or stop being, a
-translated copy (markdown copies.py). The incremental resync must end where a full recompute of the
-same files ends; an ordinary edit stays incremental."""
+"""Trigger: a save in a git working tree that moves a document into or out of a language folder
+(markdown copies.py, which decides by the path alone). The incremental resync must end where a full
+recompute of the same files ends; an edit to a translation reads nothing."""
 
 from __future__ import annotations
 
@@ -41,20 +41,22 @@ def _same_as_full(conn, g, root, label):
         drop(f)
 
 
-def test_english_twins_appearing_turn_the_untouched_translation_into_a_copy(repo, falkordb_connection):
+def test_a_document_moved_into_a_language_folder_leaves_and_moved_back_returns(repo, falkordb_connection):
+    repo.write(ENGLISH).commit("en")
     g = fresh_graph(falkordb_connection, "copies")
     try:
         ingest_dir(GraphWriter(g), repo.root, project="wt")
-        assert _docs(g) == sorted(BASE)  # no English twin yet: the Chinese pages are the docs
-        repo.write(ENGLISH)
+        assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+        repo.mv("docs/en/setup.md", "docs/de/setup.md")
+        report = ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert lang_report(report, "docs").result.files_cached > 0, "expected the incremental path"
+        assert _docs(g) == ["README.md", "docs/en/guide.md"]
+        _same_as_full(falkordb_connection, g, repo.root, "moved into de/")
+
+        repo.mv("docs/de/setup.md", "docs/en/setup.md")
         ingest_dir(GraphWriter(g), repo.root, project="wt")
         assert _docs(g) == ["README.md", *sorted(ENGLISH)]
-        _same_as_full(falkordb_connection, g, repo.root, "en twins added")
-
-        repo.rm(*ENGLISH)  # the twins go again: the translation is the docs once more
-        ingest_dir(GraphWriter(g), repo.root, project="wt")
-        assert _docs(g) == sorted(BASE)
-        _same_as_full(falkordb_connection, g, repo.root, "en twins removed")
+        _same_as_full(falkordb_connection, g, repo.root, "moved back to en/")
     finally:
         drop(g)
 

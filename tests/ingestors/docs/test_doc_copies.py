@@ -1,5 +1,5 @@
-"""Translated and old-version documents (copies.py): which paths are a copy of another document, and a
-full sync leaving them out of the documentation tier unless ``AURYN_DOC_COPIES=keep``."""
+"""Translated documents (copies.py): which paths are a translation, by the path alone, and a full sync
+leaving them out of the documentation tier unless ``AURYN_DOC_COPIES=keep``."""
 
 from __future__ import annotations
 
@@ -8,67 +8,27 @@ from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies
 from auryn.ingestors.docs.git_sync import sync_at
 
-_PAGES = ("_index.md", "concepts/admission.md", "concepts/quota.md", "tasks/run.md")
+
+def test_a_document_under_a_language_folder_is_a_translation():
+    paths = ["site/content/zh-CN/docs/quota.md", "docs/fr/guide.md", "site/de-DE/run.md", "docs/pt_BR/a.md",
+             "Documentation/translations/zh_CN/process/howto.md", "docs/zh-hant/index.md"]
+    assert set(copies(paths)) == set(paths)
 
 
-def _site(*folders: str) -> list[str]:
-    return [f"{folder}/{page}" for folder in folders for page in _PAGES]
+def test_the_path_alone_decides_with_or_without_an_english_twin():
+    assert set(copies(["docs/zh/guide.md", "docs/zh/setup.md"])) == {"docs/zh/guide.md", "docs/zh/setup.md"}
 
 
-def test_a_language_folder_whose_pages_are_in_english_is_left_out():
-    paths = _site("site/content/en/docs", "site/content/zh-CN/docs")
-    assert set(copies(paths)) == set(_site("site/content/zh-CN/docs"))
-
-
-def test_any_english_locale_is_the_main_docs():
-    paths = _site("docs/en_GB", "docs/fr", "site/en-us", "site/de-DE")
-    assert set(copies(paths)) == set(_site("docs/fr", "site/de-DE"))
-
-
-def test_an_old_version_folder_that_repeats_the_current_docs_is_left_out():
-    paths = _site("site/content/en/docs", "site/content/en/v0.21/docs", "site/content/en/v0.20/docs")
-    assert set(copies(paths)) == set(_site("site/content/en/v0.21/docs", "site/content/en/v0.20/docs"))
-
-
-def test_translations_under_a_translations_folder_and_docusaurus_versions_are_left_out():
-    kernel = ["Documentation/process/howto.rst", "Documentation/process/submitting.rst",
-              "Documentation/translations/zh_CN/process/howto.rst",
-              "Documentation/translations/zh_CN/process/submitting.rst"]
-    assert set(copies(kernel)) == set(kernel[2:])
-    site = ["docs/intro.md", "docs/setup.md", "versioned_docs/version-1.2/intro.md",
-            "versioned_docs/version-1.2/setup.md"]
-    assert set(copies(site)) == set(site[2:])
-
-
-def test_version_folders_of_two_live_apis_stay():
-    """`api/v1/` and `api/v2/` hold different pages, not copies of `api/`: only the README they share
-    matches, and a README matches in every folder."""
-    paths = ["docs/api/README.md", "docs/api/v1/README.md", "docs/api/v1/jobs.md", "docs/api/v1/queues.md",
-             "docs/api/v2/README.md", "docs/api/v2/workloads.md"]
+def test_english_and_version_folders_stay():
+    paths = ["README.md", "README.en.md", "docs/en/guide.md", "docs/en_GB/setup.md", "site/en-us/run.md",
+             "site/content/en/v0.21/docs/quota.md", "versioned_docs/version-1.2/intro.md", "docs/api/v1/jobs.md"]
     assert copies(paths) == {}
 
 
-def test_a_language_folder_with_only_half_its_pages_in_english_stays():
-    paths = [*_site("docs/en"), *_site("docs/zh")[:3], "docs/zh/tasks/only-here.md", "docs/zh/tasks/also.md"]
-    assert copies(paths) == {}  # 2 of its 4 pages have a twin: not most of them
-
-
-def test_a_language_folder_with_no_english_twin_stays():
-    paths = ["docs/zh/guide.md", "docs/zh/setup.md", "docs/zh/faq.md"]
-    assert copies(paths) == {}
-
-
-def test_a_language_file_next_to_its_original_is_left_out_but_a_word_suffix_is_not():
-    paths = ["README.md", "README.zh-CN.md", "README_ja.md", "docs/index.md", "docs/index.fr.md",
-             "docs/config.rst", "docs/config-az.rst", "net/portmap.md", "net/portmap-lo.md",
-             "docs/setup.fr.md"]  # no setup.md: nothing to copy
-    assert set(copies(paths)) == {"README.zh-CN.md", "README_ja.md", "docs/index.fr.md"}
-
-
-def test_english_is_never_left_out():
-    paths = ["README.md", "README.en.md", "docs/en/guide.md", "docs/en/setup.md", "docs/guide.md",
-             "docs/setup.md"]
-    assert copies(paths) == {}
+def test_a_language_file_is_a_translation_but_a_word_suffix_is_not():
+    paths = ["README.md", "README.zh-CN.md", "README_ja.md", "docs/index.fr.md", "docs/setup.fr.md",
+             "docs/config-az.md", "net/portmap-lo.md", "docs/guide.md"]
+    assert set(copies(paths)) == {"README.zh-CN.md", "README_ja.md", "docs/index.fr.md", "docs/setup.fr.md"}
 
 
 _FILES = {

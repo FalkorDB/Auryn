@@ -25,9 +25,8 @@ All notable changes to Auryn are documented here. The format is based on
   - An import whose full path names nothing falls back to a symbol inside the module it is imported
     from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
     own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
-  - Translated and old-version copies of the docs (`docs/zh-CN/`, `versioned_docs/version-1.2/`,
-    `README.ja.md`) are left out when most of their pages have a twin in the main docs.
-    `AURYN_DOC_COPIES=keep` reads them.
+  - Translated docs, under a folder or with a file name ending in a non-English locale code
+    (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them.
   - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
     stitch writes only the edges and placeholders that changed. Walking commits forward, back and
     repeated gives the same graph as a full ingest.

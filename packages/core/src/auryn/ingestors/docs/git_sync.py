@@ -5,8 +5,8 @@
   documents whose links reach one of them (a link to a new or removed heading must appear or go).
   Each rebuilt document's nodes and its own edges (HAS_SECTION, LINKS_TO between documents) are replaced;
   the stitch's LINKS_TO into code are the stitch's to keep. Every other document is untouched, so links
-  into it are kept. Falls back to the full recompute when a document
-  became or stopped being a translated or old-version copy (copies.py).
+  into it are kept. A translation (copies.py) is known by its path alone, so the copy filter only ever
+  looks at the paths a commit changed.
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
 
@@ -29,7 +29,7 @@ from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult, match_patterns
 from auryn.ingestors.docs.build import build_graph
-from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, keep_copies
+from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, copy_reason, keep_copies
 from auryn.ingestors.docs.file_parser import parse_source
 from auryn.ingestors.docs.ids import project_id
 from auryn.ingestors.docs.links import is_external, resolve_path, split_target
@@ -170,16 +170,20 @@ def _excluded(path: str) -> bool:
 
 
 def _copies(paths) -> set[str]:
-    """The translated and old-version documents among `paths` (copies.py), logged; none with
-    ``AURYN_DOC_COPIES=keep``."""
+    """The translated documents among `paths` (copies.py), logged; none with ``AURYN_DOC_COPIES=keep``."""
     if keep_copies():
         return set()
     found = copies(paths)
     if found:
-        reasons = sorted({why.split(" (")[0] for why in found.values()})
-        logger.info("docs: left out %d translated or old-version document(s) (%s=keep keeps them): %s",
+        reasons = sorted(set(found.values()))
+        logger.info("docs: left out %d translated document(s) (%s=keep keeps them): %s",
                     len(found), KEEP_COPIES_ENV, "; ".join(reasons[:5]) + (" ..." if len(reasons) > 5 else ""))
     return set(found)
+
+
+def _left_out(path: str) -> bool:
+    """Whether the document at `path` is a translation the docs leave out (copies.py)."""
+    return not keep_copies() and copy_reason(path) is not None
 
 
 def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str,
@@ -189,10 +193,9 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     if changes is None:
         return None
     listed = _list_documents(source, target_sha)
-    skipped = _copies(listed)
     suffixes = file_suffixes()
     changed = {p for p in changes.present_paths()
-               if p.endswith(suffixes) and not _excluded(p) and p not in skipped}
+               if p.endswith(suffixes) and not _excluded(p) and not _left_out(p)}
     removed = {p for p in changes.removed_paths() if p.endswith(suffixes) and not _excluded(p)} - changed
 
     prefix = proj_id + "/"
@@ -200,11 +203,6 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
         "MATCH (d) WHERE (d:Document OR d:Section) AND d.id STARTS WITH $p RETURN d.path, d.id, d.links",
         {"p": prefix},
     ).result_set
-    # A document no commit touched can still become a copy (an `en/` twin appeared) or stop being one
-    # (its twin went): what the graph holds must match what a full sync would read, else rebuild all.
-    held = {str(path) for path, _nid, _links in stored}
-    if held - changed - removed != set(listed) - skipped - changed - removed:
-        return None
     keys: dict[str, set[str]] = defaultdict(set)
     linked_to_change: set[str] = set()
     for path, nid, links in stored:
