@@ -309,3 +309,20 @@ def test_a_stage_process_without_an_instruction_count_is_broken_not_zero(tmp_pat
     (tmp_path / "cg-tia_collect.2.out").unlink()
     with pytest.raises(RuntimeError, match="no test process"):
         run._split_children(tmp_path, "tia_collect")
+
+
+def test_junit_failures_are_named_as_auryn_names_them(tmp_path):
+    spec = importlib.util.spec_from_file_location("bench_tia", ROOT / "benchmarks" / "ci" / "tia.py")
+    tia = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tia)
+
+    (tmp_path / "TEST-org.ex.FooTest.xml").write_text(
+        '<testsuite><testcase classname="org.ex.FooTest" name="ok()"/>'
+        '<testcase classname="org.ex.FooTest" name="broken()"><failure/></testcase>'
+        '<testcase classname="org.ex.FooTest$Inner" name="param(String)[2]"><error/></testcase>'
+        '<testcase classname="Plain" name="p()"><failure/></testcase></testsuite>')
+    assert tia._junit_failures(tmp_path) == [
+        "src/test/java/Plain.java::Plain::p",
+        "src/test/java/org/ex/FooTest.java::FooTest::Inner::param",
+        "src/test/java/org/ex/FooTest.java::FooTest::broken",
+    ]

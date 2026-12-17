@@ -5,7 +5,7 @@
     tia_select   per scenario (corpus.py TIA_SCENARIOS, one commit each): copy the graph, ingest the
                  commit into the copy, `auryn tests-for` base..commit -- the action's pull-request job
 
-Projects live in the corpus under `tia/<name>/` (a pytest project, a Go module), with the scenarios in
+Projects live in the corpus under `tia/<name>/` (a pytest project, a Go module, a Maven/JUnit build), with the scenarios in
 `tia/scenarios.json`. The commands run in-process (`auryn.cli.cli`), so cachegrind counts them, against
 a second embedded FalkorDB that listens on a loopback port: they reach it with `--host/--port`, the
 way the action reaches a remote graph, and need nothing of Auryn's internals. The commands are the
@@ -17,7 +17,9 @@ Besides the usual counts, these stages report:
   * tests_selected   tests selected over all scenarios (any growth is gated: over-selection is cost)
   * tests_missed     tests that FAIL at a scenario's commit but weren't selected: must be 0, always
   * runner_instructions (run.py, under cachegrind) CPU instructions of the Python processes the
-                     collect starts -- pytest with coverage, Auryn's plugins, the coverage reader
+                     collect starts -- pytest with coverage, Auryn's plugins, the coverage reader.
+                     The JVMs a Maven build starts aren't measured (a JVM under valgrind takes
+                     too long): the Java project is gated on tests_selected and tests_missed.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 STAGES = ("tia_ingest", "tia_collect", "tia_select")
 HERE = pathlib.Path(__file__).resolve().parent
@@ -49,9 +52,11 @@ def _git(repo: pathlib.Path, *args: str) -> str:
 def _kind(repo: pathlib.Path) -> str:
     if (repo / "go.mod").exists():
         return "go"
+    if (repo / "pom.xml").exists():
+        return "maven"
     if any((repo / f).exists() for f in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")):
         return "pytest"
-    raise RuntimeError(f"{repo}: neither a Go module nor a pytest project")
+    raise RuntimeError(f"{repo}: neither a Go module, a Maven build nor a pytest project")
 
 
 class Tia:
@@ -237,9 +242,11 @@ class Tia:
 
 def _failing(repo: pathlib.Path) -> list[str]:
     """The tests that fail at the checked-out commit, as Auryn names them (`path::test` for pytest,
-    `dir::TestName` for Go)."""
+    `dir::TestName` for Go, `path/FooTest.java::FooTest::method` for JUnit)."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GOTOOLCHAIN="local", GOFLAGS="-count=1")
     env.pop("PYTEST_ADDOPTS", None)
+    if _kind(repo) == "maven":
+        return _failing_junit(repo, env)
     if _kind(repo) == "go":
         res = subprocess.run(["go", "test", "-json", "./..."], cwd=repo, env=env, capture_output=True, text=True,
                              check=False)  # failing tests are the point
@@ -265,3 +272,32 @@ def _failing(repo: pathlib.Path) -> list[str]:
     if res.returncode not in (0, 1) or (res.returncode == 1 and not failed):
         raise RuntimeError(f"pytest exited {res.returncode} without a failing test:\n{res.stdout[-2000:]}")
     return failed
+
+
+def _failing_junit(repo: pathlib.Path, env: dict) -> list[str]:
+    """`mvn test` with failures allowed, read from surefire's XML reports. A class `org.ex.A$B` is
+    `src/test/java/org/ex/A.java::A::B`; a parameterized test's `name(String)[2]` is its method."""
+    reports = repo / "target" / "surefire-reports"
+    shutil.rmtree(reports, ignore_errors=True)
+    res = subprocess.run([shutil.which("mvn") or "mvn", "-B", "-q", "test", "-Dmaven.test.failure.ignore=true"],
+                         cwd=repo, env=env, capture_output=True, text=True, check=False)
+    # failures are allowed: a nonzero exit is a build that broke, and no report is no run at all
+    # (0 failing would read as 0 missed)
+    if res.returncode != 0 or not any(reports.glob("TEST-*.xml")):
+        raise RuntimeError(f"mvn test exited {res.returncode} (reports: {any(reports.glob('TEST-*.xml'))}):\n"
+                           f"{(res.stdout + res.stderr)[-2000:]}")
+    return _junit_failures(reports)
+
+
+def _junit_failures(reports: pathlib.Path) -> list[str]:
+    """The failed or errored tests in surefire's TEST-*.xml reports, as Auryn names them."""
+    failed = set()
+    for xml in reports.glob("TEST-*.xml"):
+        for case in ET.parse(xml).getroot().iter("testcase"):
+            if case.find("failure") is None and case.find("error") is None:
+                continue
+            outer, *inner = case.get("classname", "").split("$")
+            path = "src/test/java/" + outer.replace(".", "/") + ".java"
+            method = re.split(r"[(\[]", case.get("name", ""), maxsplit=1)[0]
+            failed.add("::".join([path, outer.rsplit(".", 1)[-1], *inner, method]))
+    return sorted(failed)
