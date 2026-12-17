@@ -1900,8 +1900,10 @@ def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
     sel = test_impact.select_tests(graph, {"src/helper.ts": [(2, 2)]}, source_root=str(root))
-    assert list(sel.tests) == ["src/other.test.ts"] and sel.uncovered == []
+    assert list(sel.tests) == ["src/other.test.ts"]
     assert "which no coverage run measured" in sel.tests["src/other.test.ts"][0]
+    # an import picks the candidates but doesn't show `seed` runs: it stays flagged
+    assert sel.uncovered == ["ts://proj/module/src/helper.ts.func.seed(x)"]
 
 
 def test_unmeasured_helpers_reach_callback_only_specs_and_module_level_changes(graph, tmp_path):
@@ -2062,3 +2064,18 @@ def test_a_deleted_caller_does_not_stand_in_for_the_fallback(graph, tmp_path):
                                    source_root=head, test_list=listed)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
     assert sel.run_all == [] and len(sel.uncovered) == 1  # nearby tests run; none known to reach h
+
+
+def test_a_package_runner_config_with_importers_still_reaches_its_folder(graph, tmp_path):
+    """A runner's config (jest.config.ts) is loaded for every test of its package: a spec importing
+    it doesn't bound its reach, so the folder's tests run too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text("export default { testTimeout: 5000 };\n")
+    (root / "src" / "cfg.test.ts").write_text(
+        "import cfg from './jest.config';\n\nit('reads', () => {\n  expect(cfg).toBeTruthy();\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(1, 1)]}, source_root=str(root))
+    assert "src/cfg.test.ts" in sel.tests and len(sel.tests) > 1, sel.tests

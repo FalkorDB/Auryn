@@ -2549,7 +2549,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                    continue
+                    if not _RUNNER_CONFIG.search(posixpath.basename(path)):
+                        continue  # a runner's config (jest.config.ts) also reaches its folder's tests
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
@@ -2704,10 +2705,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # isn't: every test whose file imports this one, directly or through others
             importing = live_importers(s.path)
             sel.add(importing, f"imports {s.path}, which no coverage run measured")
-            reached = reached or importing
+            # an import picks candidates; it doesn't show this function runs: unless a caller does,
+            # it stays flagged uncovered (--fail-on-uncovered)
             if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
                 reached = True
-            elif not reached:  # nothing calls or imports it (run as a process, loaded by a tool):
+            elif not reached and not importing:  # nothing calls or imports it (run as a process,
+                # loaded by a tool):
                 # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
                 by_folder(s.path, _non_code_scope(s.path))
         if not reached:
@@ -2748,6 +2751,10 @@ def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
     for rid in [r for r in sel.tests if r in gone or r.split("::", 1)[0] in gone]:
         del sel.tests[rid]
     return sel
+
+
+# a test runner's or a build tool's configuration file: loaded for every test of its folder
+_RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
 
 
 def _runnable(rid: str, listed: TestList | None) -> bool:
