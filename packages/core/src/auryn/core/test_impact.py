@@ -2785,6 +2785,24 @@ def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
 _RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
 
 
+def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
+               project: str | None = None) -> Selection:
+    """The tests a runner always runs (its `always` patterns, .auryn/tests.toml): ones whose coverage
+    a single recording can't bound -- a fuzzer issuing random commands, a test that samples -- run
+    on every change, whatever the selection found. Matched against the marked tests and, when the
+    runner listed them, the listed ids."""
+    import fnmatch
+
+    patterns = list(patterns)
+    if not patterns or sel.run_all:
+        return sel
+    ids = {r for tids in _marked(graph, project) for r in tids} | set(test_list or ())
+    for pat in patterns:
+        sel.add(sorted(r for r in ids if fnmatch.fnmatchcase(r, pat) or fnmatch.fnmatchcase(r.split("::", 1)[0], pat)),
+                f"always runs ({pat})")
+    return sel
+
+
 def _runnable(rid: str, listed: TestList | None) -> bool:
     """Whether the runner takes `rid`: always without its list; with it, if listed or in a
     language the list doesn't speak for (see _drop_unlisted)."""
