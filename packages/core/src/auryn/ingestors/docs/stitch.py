@@ -85,6 +85,7 @@ from auryn.ingestors.docs.matching import (
     read_schema,
     read_symbols,
     same_name,
+    symbol_files,
     symbol_keys,
 )
 from auryn.ingestors.docs.schema import MENTIONS_SCHEMAS
@@ -429,7 +430,7 @@ def _innermost_symbol(writer: GraphWriter, schema: Schema, path: str, lines: tup
             holding.setdefault(str(nid), (int(end) - int(start), str(label)))
     if not holding:
         return None
-    files = doc_links.symbol_files(writer, schema, sorted(holding))
+    files = symbol_files(writer, schema, sorted(holding))
     best: tuple[int, str, str] | None = None
     for nid, (size, label) in holding.items():  # first seen wins a tie, as the walk orders them
         if files.get(nid, path) == path and (best is None or size < best[0]):
@@ -524,7 +525,7 @@ def _module_symbol_files(writer: GraphWriter, schema: Schema, symbols, refs) -> 
                   for c in _bare(_named(ref, symbols))})
     if not ids:
         return {}
-    files = doc_links.symbol_files(writer, schema, ids)
+    files = symbol_files(writer, schema, ids)
     unexported = {str(row[0]) for i in range(0, len(ids), CHUNK) for row in writer.ro_query(
         "MATCH (n) WHERE n.id IN $ids AND n.is_exported = false RETURN n.id", {"ids": ids[i:i + CHUNK]}
     ).result_set}

@@ -26,7 +26,7 @@ from __future__ import annotations
 import bisect
 import re
 
-from auryn.core.doclinks import dedent_mkdocs
+from auryn.ingestors.docs.mkdocs import dedent_mkdocs
 from auryn.ingestors.docs.model import ParsedDoc, between, build_sections
 
 _TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")

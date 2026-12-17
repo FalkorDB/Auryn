@@ -12,7 +12,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.docs.ids import ID_PREFIX
 
@@ -262,3 +262,61 @@ def edge(label: str, did: str, target: tuple[str, str], via: str, how: str, text
     if candidates is not None:
         props["candidates"] = candidates
     return GraphEdge("MENTIONS", label, {"id": did}, target[0], {"id": target[1]}, props)
+
+
+# How far up a symbol with no file of its own looks for one (a field -> its struct -> its file).
+_CONTAINER_HOPS = 3
+
+
+def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, str]:
+    """The source file of each symbol: its own `file_path` (or `file`), the File that DEFINES it -- the
+    first path in order when several do, as core.graph_queries places a node -- or the nearest container
+    with one."""
+    out: dict[str, str] = {}
+    homeless: list[str] = []
+    for i in range(0, len(ids), CHUNK):
+        rows = writer.ro_query(
+            f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
+            "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) WITH n, min(f.path) AS defined_in "
+            "RETURN n.id, coalesce(n.file_path, n.file, CASE WHEN n:File THEN n.path END, defined_in)",
+            {"ids": ids[i:i + CHUNK]},
+        ).result_set
+        for nid, path in rows:
+            if path:
+                out[str(nid)] = str(path)
+            else:
+                homeless.append(str(nid))
+    if homeless and schema.has:
+        out.update(_container_files(writer, homeless, schema.has))
+    return out
+
+
+def _container_files(writer: GraphWriter, ids: list[str], has: str) -> dict[str, str]:
+    """The file of each symbol that has none of its own (a Rust enum variant, a Go struct field): the
+    nearest container up to `_CONTAINER_HOPS` levels up with a `file_path`, else the nearest one a File
+    DEFINES. One level per query: a variable-length walk over every containment type, for every symbol,
+    runs for minutes on a large graph."""
+    ups: dict[str, list[tuple[str | None, str | None]]] = defaultdict(list)  # id -> containers, nearest first
+    frontier = {i: {i} for i in ids}
+    for _hop in range(_CONTAINER_HOPS):
+        current = sorted({n for nodes in frontier.values() for n in nodes})
+        if not current:
+            break
+        parents: dict[str, list[tuple[str, str | None, str | None]]] = defaultdict(list)
+        for i in range(0, len(current), CHUNK):
+            for child, parent, file_path, defined_in in writer.ro_query(
+                f"MATCH (m:{SHARED_NODE_LABEL})-[:{has}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
+                "OPTIONAL MATCH (g:File)-[:DEFINES]->(m) RETURN n.id, m.id, m.file_path, min(g.path)",
+                {"ids": current[i:i + CHUNK]},
+            ).result_set:
+                parents[str(child)].append((str(parent), file_path, defined_in))
+        for sym, nodes in frontier.items():
+            level = [p for n in sorted(nodes) for p in parents.get(n, ())]
+            ups[sym] += [(file_path, defined_in) for _p, file_path, defined_in in level]
+            frontier[sym] = {p for p, _f, _d in level}
+    out: dict[str, str] = {}
+    for sym, found in ups.items():
+        path = next((f for f, _d in found if f), None) or next((d for _f, d in found if d), None)
+        if path:
+            out[sym] = str(path)
+    return out
