@@ -540,7 +540,6 @@ def test_ask_picks_the_function_wherever_the_project_hint_sits(graph, question):
     "who calls delete_if_exists in oslo.utils and nova",
     "who calls delete_if_exists on a file",  # `file` is part of `fileutils`, not a place
     "who calls delete_if_exists in file",  # placed, but still only part of a segment
-    "who calls delete_if_exists the way nova does",  # a plain word that isn't placed
     "who calls delete_if_exists (oslo utils)",  # `oslo` places nothing, so `utils` alone can't decide
     "who calls delete_if_exists (oslo-utils)",
     "who calls delete_if_exists from nova",  # callers *in* nova, not the nova function

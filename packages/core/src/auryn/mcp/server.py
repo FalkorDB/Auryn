@@ -710,7 +710,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     else:
         @tool(read_only, "read", structured_output=False)
         def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
-            """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}", "which classes implement Sink". Compact text capped at `budget` tokens, with call-site lines and code."""
+            """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}", "which classes implement Sink". Compact text capped at `budget` tokens, with call-site lines and code. One thing per call: to ask about several symbols, make several ask calls at the same time."""
             g, _gname = _read_graph(graph)
             return _text(g, _fast_projects(g), ask_mod.ask, g, query, budget)
 
