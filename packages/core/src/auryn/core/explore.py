@@ -364,6 +364,8 @@ def _pieces(graph, plan: ask_mod.Plan) -> list[Piece]:
         return _common_pieces(graph, sym, plan.other)
     if kind == "most":
         return _most_pieces(graph, plan)
+    if kind in ("callers", "callees") and plan.other is not None:  # "who calls A and B": each in turn
+        return [p for t in (sym, plan.other) for p in _pieces(graph, replace(plan, sym=t, other=None))]
     center = Piece(sym, _span_note(sym), cap=_CENTER_LINES, grow=True)
     if kind in ("callers", "endpoints") or (kind == "impact" and plan.direction == "upstream"):
         return [center, *_caller_pieces(graph, sym)]

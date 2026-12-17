@@ -369,7 +369,7 @@ class Plan:
     query: str
     cands: list[str] = field(default_factory=list)
     sym: cx.Hit | None = None
-    other: cx.Hit | None = None  # the second end of a path
+    other: cx.Hit | None = None  # the second end of a path; the second symbol of "who calls A and B"
     endpoint_id: str | None = None  # an endpoint named by its route ("POST /graphs/{id}")
     depth: int = 1
     direction: str = "upstream"  # impact only
@@ -431,10 +431,10 @@ def route(graph, query: str, *, explore: bool = False) -> Plan:
         return Plan("endpoints", q, cands, sym=sym, named=named)
     if _TRACE.search(low):
         return Plan("trace", q, cands, sym=sym, named=named)
-    if _CALLEES.search(low):
-        return Plan("callees", q, cands, sym=sym, depth=depth, named=named)
-    if _CALLERS.search(low):
-        return Plan("callers", q, cands, sym=sym, depth=depth, named=named)
+    if _CALLEES.search(low) or _CALLERS.search(low):
+        kind = "callees" if _CALLEES.search(low) else "callers"
+        other = _joined(graph, q, cands, sym, named, skip_external=explore)  # "who calls A and B": each
+        return Plan(kind, q, cands, sym=sym, other=other, depth=depth, named=named)
     if _IMPACT.search(low):
         # an impact walk already goes a few hops; "transitively affected" asks for all of them
         return Plan("impact", q, cands, sym=sym, named=named,
@@ -456,6 +456,21 @@ _PATH_SLOTS = (
     re.compile(r"(\S+)\s*->\s*(\S+)"),
     re.compile(r"\b(?:does|do|can)\s+(\S+)\s+(?:reach|call|get to|lead to)\s+(\S+)"),
 )
+
+
+def _joined(graph, q: str, cands: list[str], sym: cx.Hit, named: str, *, skip_external: bool) -> cx.Hit | None:
+    """The second symbol a question joins to `named` with and / or / a comma ("who calls A and B",
+    "what do `A`, `B` call"), written as code; None when it names one. Only names joined so are looked
+    up: "who calls save and why" is about `save`."""
+    ticked = {m.group(1).strip() for m in _TICK.finditer(q)}
+    low = q.lower()
+    joined = [c for c in cands if c != named and (c in ticked or _CODE_NAME.search(c) or c[:1].isupper())
+              and re.search(r"§\s*(,|\band\b|\bor\b|&)\s*§", _marked(low, named, c))]
+    if not joined:
+        return None
+    found, _ = _resolve_first(graph, joined, 1, query=q, skip_external=skip_external,
+                              accept=lambda hit, _c: hit.id != sym.id)
+    return found[0][0] if found else None
 
 
 def _path_end(hit: cx.Hit, named: str, ticked: frozenset[str], low: str) -> bool:
@@ -593,7 +608,11 @@ def answer(graph, plan: Plan, budget: int | None = None) -> str:
     if kind == "trace":
         return cx.trace(graph, sym.id, budget=budget)
     if kind in ("callees", "callers"):
-        return cx.calls(graph, sym.id, kind, plan.depth, budget=budget, limit=_WALK_LIMIT)
+        if plan.other is None:
+            return cx.calls(graph, sym.id, kind, plan.depth, budget=budget, limit=_WALK_LIMIT)
+        half = ((budget or cx.DEFAULT_BUDGET) - 50) // 2  # two symbols named: each gets half
+        return "\n".join(cx.calls(graph, t.id, kind, plan.depth, budget=half, limit=_WALK_LIMIT)
+                         for t in (sym, plan.other))
     if kind == "impact":
         # walk past the default 200 nodes: tests count toward the cap, and "how many" needs the count
         return cx.impact(graph, sym.id, plan.direction, max(plan.depth, 1), budget=budget, limit=_WALK_LIMIT)

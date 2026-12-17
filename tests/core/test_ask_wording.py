@@ -171,3 +171,21 @@ def test_impact_counts_past_the_usual_node_cap(seeded):
     assert "stopped at limit" not in text
     # save, route and django reach it too: 3 more than the seeded callers
     assert f"{n + 3} nodes" in text.splitlines()[1]
+
+
+@pytest.mark.parametrize(("question", "kind"), [
+    ("who calls `sanitize` and `helper`?", "callers"),
+    ("what calls `sanitize`, `helper`", "callers"),
+    ("what do `save` and `helper` call", "callees"),
+])
+def test_two_names_joined_by_and_each_get_their_list(seeded, question, kind):
+    plan = ask_mod.route(seeded, question)
+    assert plan.kind == kind and plan.other is not None
+    assert {plan.sym.props["name"], plan.other.props["name"]} - {"sanitize", "save"} == {"helper"}
+    text = ask_mod.answer(seeded, plan)
+    assert text.count(f"{kind} of ") == 2 and "pkg.svc.helper" in text
+
+
+def test_a_plain_word_after_and_is_not_a_second_name(seeded):
+    assert ask_mod.route(seeded, "who calls `sanitize` and why").other is None
+    assert ask_mod.route(seeded, "who calls `sanitize` in util").other is None

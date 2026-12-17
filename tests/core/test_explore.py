@@ -776,3 +776,9 @@ def test_a_checked_piece_after_a_stale_one_is_still_shown(graph, repo):
                                  room=4000)
     assert "7\t    def save(self, x: int) -> None:" in text and 'sanitize("a")' not in text
     assert "only the lines shown above still match it" in text
+
+
+def test_who_calls_two_names_shows_each_ones_callers(graph, repo):
+    text = explore.explore(graph, "who calls `sanitize` and `helper`", roots=[repo])
+    assert text.count("callers of ") == 2
+    assert "-- helper  calls it at L15" in text  # sanitize's caller, with its source
