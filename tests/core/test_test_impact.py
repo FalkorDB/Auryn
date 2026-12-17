@@ -2013,3 +2013,25 @@ def test_a_helper_inside_a_changed_spec_runs_only_that_spec(graph, tmp_path):
         sel = test_impact.select_tests(graph, {"e2e/a.spec.ts": [(line, line)]}, source_root=str(root))
         assert sel.run_all == [] and not any(t.startswith("e2e/b.spec.ts") for t in sel.tests), line
         assert any(t.startswith("e2e/a.spec.ts") for t in sel.tests), line
+
+
+def test_a_deleted_importer_does_not_stand_in_for_the_folder_fallback(graph, tmp_path):
+    """An unmeasured helper's only importing spec is deleted in the same change (the graph still has
+    it): the selection falls back to the live tests, rather than to the deleted spec and then nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "helper.ts").write_text("export function h() {\n  return 1;\n}\n")
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text(
+        "import { h } from './helper';\ntest('only', () => h());\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.ts": [(2, 2)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 2)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]

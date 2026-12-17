@@ -2369,8 +2369,28 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             measured_paths = out
         return measured_paths
 
+    measured_files: dict[str, bool] = {}
+
     def measured(path: str) -> bool:
-        return path in measured_set()
+        """Whether a test was seen to run code of `path`: an index seek per node of the file, not
+        the whole-graph scan the folder climb needs (measured_set)."""
+        if measured_paths is not None:
+            return path in measured_paths
+        if path not in measured_files:
+            ids = [x.id for x in spans.get(path, ())] + ([modules[path]] if path in modules else [])
+            measured_files[path] = bool(ids) and bool(graph.ro_query(
+                f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._import_time = true "
+                f"OR ()-[:{COVERS}]->(n) RETURN n.id LIMIT 1", {"ids": ids}).result_set)
+        return measured_files[path]
+
+    def live(rid: str) -> bool:
+        """Not a test deleted in this change (by id, or by its file when known only by name)."""
+        return rid not in gone and rid.split("::", 1)[0] not in gone
+
+    def live_importers(path: str) -> list[str]:
+        """The tests importing `path`, less those this change deletes: a deleted importer must
+        not stand in for the folder fallback (_drop_gone would leave nothing)."""
+        return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
 
     def by_folder(path: str, scope: str) -> bool:
         """The tests of the changed file's folder. A folder with none but with code the tests run
@@ -2386,7 +2406,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
                                      listed, project)
             found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
-                     if r not in gone and r.split("::", 1)[0] not in gone and _runnable(r, listed)]
+                     if live(r) and _runnable(r, listed)]
             if found:
                 sel.add(found, f"{path} changed")
                 return True
@@ -2514,13 +2534,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
-                sel.add(_tests_importing(graph, spans, modules, path, listed, project),
+                sel.add(live_importers(path),
                         f"imports {path}, which no coverage run measured")
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
                 # code in a function, the tests whose files import it -- and with none (a runner's
                 # or a framework's config, loaded by a tool), the folder rules below
-                importing = _tests_importing(graph, spans, modules, path, listed, project)
+                importing = live_importers(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     continue
@@ -2561,7 +2581,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # tests defined in (or inherited into) a test file whose module-level code changed
                 sel.add(_tests_in_files(graph, spans, [path], listed, project), f"{path}:{lo} outside any function")
                 if not measured(path):  # no test was seen to load it: the tests importing it
-                    importing = _tests_importing(graph, spans, modules, path, listed, project)
+                    importing = live_importers(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     if not importing and not _is_doc(path) and path not in test_files:  # run as a process
                         by_folder(path, _non_code_scope(path))
@@ -2673,7 +2693,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not measured(s.path):
             # calls through a value the fast pass can't type are missing from CALLS; an import
             # isn't: every test whose file imports this one, directly or through others
-            importing = _tests_importing(graph, spans, modules, s.path, listed, project)
+            importing = live_importers(s.path)
             sel.add(importing, f"imports {s.path}, which no coverage run measured")
             reached = reached or importing
             if not reached and s.path in test_files:  # a test file's helper: its tests run already
