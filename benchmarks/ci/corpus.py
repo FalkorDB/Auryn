@@ -51,6 +51,9 @@ SPEC: tuple[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]], ...] = 
     ("tia/py", "pytoolz/toolz", "451af60dec590a6010e2babdbf391ea8f815122f", "", ("toolz/*.py",),
      ("toolz/tests/test_package.py", "toolz/tests/test_tlz.py")),
     ("tia/go", _MUX, _MUX_SHA, "", ("*.go", "go.mod"), ("*/*",)),
+    # JUnit 5 on Maven (797 tests, ~6 s): commons-cli 1.9.0, built with the minimal pom below.
+    ("tia/java", "apache/commons-cli", "be78abd93d5f4ad7e82acdcc13ccc7243aae5806", "",
+     ("src/main/java/*.java", "src/test/java/*.java", "src/test/resources/*"), ()),
 )
 # Corpus dirs whose tests are kept (everywhere else a path with a `test` directory is dropped).
 _WITH_TESTS = ("tia/",)
@@ -58,6 +61,31 @@ _WITH_TESTS = ("tia/",)
 # dependency that a sliced checkout can't satisfy).
 EXTRA_FILES = {
     "tia/py/pytest.ini": "[pytest]\ntestpaths = toolz\n",
+    # commons-cli's own pom inherits commons-parent and binds release checks to the build: this one
+    # only compiles and runs the tests (Auryn adds its agents to the test JVMs itself).
+    "tia/java/pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>bench</groupId>
+  <artifactId>commons-cli</artifactId>
+  <version>1</version>
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <dependencies>
+    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.4</version><scope>test</scope></dependency>
+    <dependency><groupId>org.mockito</groupId><artifactId>mockito-core</artifactId><version>5.14.2</version><scope>test</scope></dependency>
+    <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId><version>2.18.0</version><scope>test</scope></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
+      <plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.2</version></plugin>
+    </plugins>
+  </build>
+</project>
+""",
     "deep/rust/Cargo.toml": '[package]\nname = "semver"\nversion = "1.0.28"\nedition = "2021"\n\n[features]\n'
                             'default = ["std"]\nstd = []\nserde = []\n\n[lib]\npath = "src/lib.rs"\n',
 }
@@ -68,6 +96,7 @@ EXTRA_FILES = {
 # (found by running the suite at that commit -- a test that fails there and isn't selected is a
 # missed test, which fails the gate outright); the harmless edits should select little or nothing
 # (any growth in tests selected is gated like a slowdown). `old` must occur exactly once.
+_CLI_OPTION, _CLI_HELP = (f"src/main/java/org/apache/commons/cli/{c}.java" for c in ("Option", "HelpFormatter"))
 TIA_SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...], str], ...] = (
     ("py-bug-get-in", "py", (("toolz/dicttoolz.py", "    except (KeyError, IndexError, TypeError):",
                               "    except (KeyError, IndexError):"),), "a narrowed except: 1 test fails"),
@@ -89,6 +118,18 @@ TIA_SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...], str], ...
      "no code changed"),
     ("go-new-function", "go", (("mux.go", "// Router registers routes", "func unusedHelper() int { return 1 }\n\n// Router registers routes"),),
      "a function nothing calls"),
+    ("java-bug-has-arg", "java", ((_CLI_OPTION, "        return argCount > 0 || argCount == UNLIMITED_VALUES;",
+                                   "        return argCount > 1 || argCount == UNLIMITED_VALUES;"),),
+     "an off-by-one every parser path reads: ~176 tests fail"),
+    ("java-bug-width", "java", ((_CLI_HELP, "    public static final int DEFAULT_WIDTH = 74;",
+                                 "    public static final int DEFAULT_WIDTH = 80;"),),
+     "a constant javac inlines into its readers: 1 test fails"),
+    ("java-comment", "java", ((_CLI_OPTION, "    public boolean isRequired() {\n        return required;",
+                               "    public boolean isRequired() {\n        // a comment only\n        return required;"),),
+     "no code changed"),
+    ("java-new-method", "java", ((_CLI_OPTION, "    public boolean isRequired() {",
+                                  "    public int unusedHelper() {\n        return 1;\n    }\n\n    public boolean isRequired() {"),),
+     "a method nothing calls"),
 )
 
 
