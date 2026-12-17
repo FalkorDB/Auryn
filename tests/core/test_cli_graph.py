@@ -547,8 +547,8 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"x\n", cwd=src,
                           capture_output=True, check=True).stdout.decode().strip()
     # a tracked name that isn't UTF-8 (git keeps raw bytes; APFS won't create one, so index it directly)
-    subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo",
-                                  b"100644," + blob.encode() + b",odd-\xff.txt"], cwd=src, check=True)
+    subprocess.run(["git", "update-index", "--index-info"],  # the raw name on stdin, not argv (Windows)
+                   input=b"100644 " + blob.encode() + b"\todd-\xff.txt\n", cwd=src, check=True)
     repo.git.commit("-m", "add a submodule", author="T <t@example.com>")  # not add -A: keeps the odd name
     head = repo.head.commit.hexsha
     repo.git.config("uploadpack.allowFilter", "true")
