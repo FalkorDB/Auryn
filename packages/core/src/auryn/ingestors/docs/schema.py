@@ -3,9 +3,9 @@ each section its sub-sections (HAS_SECTION, by heading level); a document or sec
 document or section a relative link points at.
 
 `Project` matches the other ingestors; a document is a `Document` (not a code `File`), owned by it via
-`HAS_DOCUMENT`. The code seam (`MENTIONS`, a document or section -> the code it names) is synthesized by
-the `docs` enrichment (stitch.py), not the producer -- it needs the finished code graph -- so it is not
-in `EDGE_SCHEMAS`; `MENTIONS_SCHEMAS` only indexes it."""
+`HAS_DOCUMENT`. The code seam (`LINKS_TO` from a document or section to the code it names, with
+`provenance: docs-stitch`) is synthesized by the `docs` enrichment (stitch.py), not the producer -- it
+needs the finished code graph. Every `LINKS_TO` says how its target was written (`via`)."""
 
 from __future__ import annotations
 
@@ -26,6 +26,6 @@ EDGE_SCHEMAS = [
     EdgeSchema(rel_type="LINKS_TO"),      # Document|Section -> Document|Section (a relative .md link)
 ]
 
-# The docs stitch reads back the MENTIONS edges it wrote by their `provenance`. This index makes that read
+# The docs stitch reads back the LINKS_TO edges it wrote by their `provenance`. This index makes that read
 # a seek instead of a scan of every node. Both the producer and the stitch lay it down.
-MENTIONS_SCHEMAS = [EdgeSchema(rel_type="MENTIONS", indexed_properties=("provenance",))]
+STITCH_EDGE_SCHEMAS = [EdgeSchema(rel_type="LINKS_TO", indexed_properties=("provenance",))]

@@ -1,6 +1,6 @@
 """The `docs` stitch -- the documentation layer's seam into the code graph (ADR 0009).
 
-A document or section MENTIONS the code it names, resolved against the finished code graph, scoped to the
+A document or section LINKS_TO the code it names, resolved against the finished code graph, scoped to the
 document's own project (a shared graph holds many repos), with the matching rules in matching.py. What a
 document names:
 
@@ -16,8 +16,11 @@ document names:
   JavaScript import (`import { Widget } from '../ui/widget'`) names the `Widget` of that module, resolved from
   the document; a module the project lacks, or a path alias, names nothing.
 - A path: a relative link to a code file (`[billing](../src/billing.py)`) or a code span holding one
-  (`src/billing.py`) MENTIONS that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
-  MENTIONS the innermost symbol holding all those lines instead, and the file when no one symbol does.
+  (`src/billing.py`) links to that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
+  links to the innermost symbol holding all those lines instead, and the file when no one symbol does.
+
+Each edge is `LINKS_TO {provenance: docs-stitch}`, the producer's edge between documents with the stitch's
+provenance; its `via` says how the name was written (`link`, `code_span`, `import`).
 
 For these it reads what every ingestor writes -- a symbol's `name`, stored `qualified_name` or
 `dotted_path`, containment edges (`HAS_*`, `DEFINES`, `DEFINED_IN`), `line_start`/`line_end` and
@@ -42,7 +45,7 @@ back the same way, even with ``all``: the code exists, so it is never `not_found
 link to a code file links by default, and so does a qualified name, a variable's member (`request.form`)
 or an import that matches one symbol.
 
-Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced MENTIONS edges and the
+Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced LINKS_TO edges and the
 `extern://doc/` placeholders), rebuilt from the current graph each run, so docs-first vs code-first
 ingestion converge and a resync self-corrects. A document that still names a renamed symbol keeps a
 `not_found` placeholder -- a stale mention."""
@@ -86,7 +89,7 @@ from auryn.ingestors.docs.matching import (
     symbol_files,
     symbol_keys,
 )
-from auryn.ingestors.docs.schema import MENTIONS_SCHEMAS
+from auryn.ingestors.docs.schema import STITCH_EDGE_SCHEMAS
 
 __all__ = ["ALL_LINKS_ENV", "MAX_LINKED_CANDIDATES", "PLACEHOLDER_LABEL", "PLACEHOLDER_SCHEME", "PROVENANCE",
            "run", "stitch"]
@@ -185,10 +188,10 @@ def stitch(writer: GraphWriter) -> dict | None:
 
     1. **Placeholders.** Every name a document writes as code -- an inline code span, or an import in a
        code block -- becomes a placeholder (`extern://doc/<project>/<name>`, `resolved: false`), and each
-       document or section naming it MENTIONS it. Paths and links to code files are explicit references,
+       document or section naming it links to it. Paths and links to code files are explicit references,
        not names: they link directly or not at all.
     2. **Reconcile.** A placeholder whose name matches exactly one symbol of the project is folded into
-       it: its MENTIONS move to the real symbol and the placeholder goes. A name 2..MAX_LINKED_CANDIDATES
+       it: its links move to the real symbol and the placeholder goes. A name 2..MAX_LINKED_CANDIDATES
        symbols share links to every one of them (`resolution: several`, `candidates` on each edge). A
        bare name and a name several symbols share link only with ``AURYN_DOC_LINKS=all``. Any other name
        keeps its placeholder with a `reason`: `kind_off` (a kind of mention that is off by default),
@@ -227,7 +230,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     for _seq, e in sorted(found, key=lambda f: f[0]):
         edges.setdefault((e.from_key["id"], e.to_key["id"]), e)
     changes = _apply(writer, schema, placeholders, edges)
-    logger.info("docs stitch: %d MENTIONS edge(s) from %d document node(s); names %s; writes %s",
+    logger.info("docs stitch: %d LINKS_TO edge(s) from %d document node(s); names %s; writes %s",
                 len(edges), len(docs), outcome, changes)
     return {"mentions_edges": len(edges), "names": len(refs), **outcome, **changes}
 
@@ -386,7 +389,7 @@ def _match_path(text: str, proj, paths) -> tuple[str, str] | None:
 
 def _resolve_link(writer: GraphWriter, schema: Schema, href: str, from_path: str, proj: str, paths,
                   owners: Owners) -> list[tuple[tuple[str, str], str]]:
-    """The code a relative link to a code file MENTIONS, each target with how it matched. Links to
+    """The code a relative link to a code file points at, each target with how it matched. Links to
     documents are the producer's LINKS_TO; URLs leave the repo."""
     if is_external(href):
         return []
@@ -671,7 +674,7 @@ def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
     by endpoint ids and the `_fingerprint` every write stores, so an unchanged one is never rewritten."""
     have_edges = {
         (str(a), str(b)): fp for a, b, fp in writer.ro_query(
-            "MATCH (d)-[r:MENTIONS]->(t) WHERE r.provenance = $p RETURN d.id, t.id, r._fingerprint",
+            "MATCH (d)-[r:LINKS_TO]->(t) WHERE r.provenance = $p RETURN d.id, t.id, r._fingerprint",
             {"p": PROVENANCE},
         ).result_set
     }
@@ -692,12 +695,12 @@ def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
 
     for i in range(0, len(stale_edges), CHUNK):
         writer.query(
-            f"UNWIND $pairs AS pr MATCH (a:{SHARED_NODE_LABEL} {{id: pr[0]}})-[r:MENTIONS]->"
+            f"UNWIND $pairs AS pr MATCH (a:{SHARED_NODE_LABEL} {{id: pr[0]}})-[r:LINKS_TO]->"
             f"(b:{SHARED_NODE_LABEL} {{id: pr[1]}}) WHERE r.provenance = $p DELETE r",
             {"pairs": stale_edges[i:i + CHUNK], "p": PROVENANCE},
         )
     if write_nodes or write_edges:
-        writer.setup_schema(PLACEHOLDER_SCHEMAS, MENTIONS_SCHEMAS)
+        writer.setup_schema(PLACEHOLDER_SCHEMAS, STITCH_EDGE_SCHEMAS)
     if write_nodes:
         writer.merge_nodes(write_nodes)
     if write_edges:

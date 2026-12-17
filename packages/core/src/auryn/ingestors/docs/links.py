@@ -1,5 +1,5 @@
 """Link-target helpers shared by the producer (LINKS_TO between documents) and the `docs` stitch
-(MENTIONS of code files): which targets stay inside the repo, and where a relative one points."""
+(LINKS_TO of code files): which targets stay inside the repo, and where a relative one points."""
 
 from __future__ import annotations
 

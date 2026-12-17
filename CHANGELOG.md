@@ -12,7 +12,7 @@ All notable changes to Auryn are documented here. The format is based on
   nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
   are read with the parser their renderers use, pulldown-cmark (through pyromark), plus MkDocs notes
   and tabs. Built into `auryn-core`; no language package changes.
-  - A `docs` enrichment links what a section names to the code (`MENTIONS`): a code span
+  - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
     (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
     to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
     written (`via`) and how it matched (`resolution`). A name with no match keeps a `CodeRef`
@@ -31,8 +31,8 @@ All notable changes to Auryn are documented here. The format is based on
   - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
     stitch writes only the edges and placeholders that changed. Walking commits forward, back and
     repeated gives the same graph as a full ingest.
-  - Agents reach the docs with `related` over `MENTIONS`: the sections that name a symbol (`in`), and
-    the code a section names (`out`).
+  - Agents reach the docs with `related` over `LINKS_TO`: the sections that name a symbol (`in`), and
+    the code and docs a section points at (`out`).
   - A heading named like a symbol (`## Ledger` next to `class Ledger`) leaves the name one match for
     `who_calls`, `related` and `impact`: code wins over a doc section of the same name.
 - **Java: an enum constant's body is a nested class with its methods.** `START { int read() {...} }` was dropped by the Java ingestor, so the per-state methods of an enum state machine (often most of its code) had no node, no calls and no coverage. Each such constant is now a `Class` named after it, nested in the enum and extending it, with its methods and their calls.

@@ -81,7 +81,7 @@ without re-reading the file.
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
 | `READS` / `WRITES` | code → `Table` | Data access (`WRITES` carries an `operation`: `INSERT`/`UPDATE`/`DELETE`). |
 | `REFERENCES` | column → column | Foreign keys. |
-| `MENTIONS` | doc → code | What a doc section names (see "Documentation"). Never followed by call queries. |
+| `LINKS_TO` | doc → doc or code | What a doc section links to or names (see "Documentation"). Never followed by call queries. |
 
 ### Git provenance labels (opt-in)
 
@@ -323,16 +323,17 @@ reads each doc file, and the `docs` stitch links what it names to the code.
 ```
 (Project)-[:HAS_DOCUMENT]->(Document)-[:HAS_SECTION]->(Section)-[:HAS_SECTION]->(Section)
 (Document|Section)-[:LINKS_TO]->(Document|Section)      # a relative link to another doc or heading
-(Document|Section)-[:MENTIONS]->(code)                   # what the text names
-(Document|Section)-[:MENTIONS]->(CodeRef)                # a name not (yet) linked: a placeholder
+(Document|Section)-[:LINKS_TO]->(code)                   # what the text names (provenance: docs-stitch)
+(Document|Section)-[:LINKS_TO]->(CodeRef)                # a name not (yet) linked: a placeholder
 ```
 
 `code` is a File, a named type, a callable, a member (`Field`, `Property`, `EnumMember`, `Const`), a
 module or package, or a C/C++ `Macro`. A Section keeps its text in `doc`. The docs `Project` keeps the
-`AURYN_DOC_COPIES` mode it read the docs with (`doc_copies`: `skip` or `keep`). Each `MENTIONS` says how
-the name was written (`via`: `link`, `code_span`, `import`) and how it matched (`resolution`: `path`,
-`line`, `name`, `variable`, `import`, or `several` with the number of `candidates`; `placeholder` on an
-edge to a `CodeRef`).
+`AURYN_DOC_COPIES` mode it read the docs with (`doc_copies`: `skip` or `keep`). Each `LINKS_TO` says how
+its target was written (`via`: `link`, `code_span`, `import`) and how it matched (`resolution`: `declared`
+for a link between docs; into code `path`, `line`, `name`, `variable`, `import`, or `several` with the
+number of `candidates`; `placeholder` on an edge to a `CodeRef`). The `docs` stitch owns the edges into
+code and placeholders (`provenance: docs-stitch`); the ingestor owns the links between docs.
 A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`) says why it is not linked
 (`reason`): `not_found`, `external` (a library's), `ambiguous` (more than 20 matches) or `kind_off`
 (a bare name or a name several symbols share, which link only with `AURYN_DOC_LINKS=all`). It links

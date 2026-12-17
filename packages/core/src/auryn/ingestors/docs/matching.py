@@ -1,5 +1,5 @@
 """How the `docs` stitch matches names to code (ADR 0009): the code symbols a name can mean, the containers
-above them, how a written name matches a stored one, which project owns a code id, and the MENTIONS edge.
+above them, how a written name matches a stored one, which project owns a code id, and the LINKS_TO edge.
 
 The names documents write (stitch.py) resolve against the finished code graph by what every ingestor
 writes, whatever it calls its containers: a symbol's `name`, its stored `qualified_name` or `dotted_path`,
@@ -185,7 +185,7 @@ def read_containers(writer: GraphWriter, schema: Schema, ids: list[str]) -> Cont
         return out
     for i in range(0, len(unique), CHUNK):
         # Name the `HAS_*` types in the pattern: an untyped walk expands every edge into a symbol (CALLS,
-        # MENTIONS) three hops deep before filtering.
+        # LINKS_TO) three hops deep before filtering.
         rows = writer.ro_query(
             f"MATCH pt = (a)-[:{schema.has}*1..3]->(n:Entity) WHERE n.id IN $ids "
             "RETURN n.id, [x IN nodes(pt) | x.id], [x IN nodes(pt) | coalesce(x.name, '')], "
@@ -249,11 +249,11 @@ def symbol_keys(pool: list[Candidate], containers: Containers) -> tuple[list[Can
 
 def edge(label: str, did: str, target: tuple[str, str], via: str, how: str, text: str,
          candidates: int | None = None) -> GraphEdge:
-    """A MENTIONS edge of the stitch's layer, from a document, section or documented symbol to a target."""
+    """A LINKS_TO edge of the stitch's layer, from a document or section to a target."""
     props = {"provenance": PROVENANCE, "via": via, "resolution": how, "text": text}
     if candidates is not None:
         props["candidates"] = candidates
-    return GraphEdge("MENTIONS", label, {"id": did}, target[0], {"id": target[1]}, props)
+    return GraphEdge("LINKS_TO", label, {"id": did}, target[0], {"id": target[1]}, props)
 
 
 # How far up a symbol with no file of its own looks for one (a field -> its struct -> its file).

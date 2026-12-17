@@ -320,7 +320,7 @@ def test_every_language_resolves(graph, tmp_path):
 
     def mentions(section):
         return graph.query(
-            "MATCH (:Section {name: $s})-[r:MENTIONS]->(t) RETURN t.name, r.resolution",
+            "MATCH (:Section {name: $s})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) RETURN t.name, r.resolution",
             {"s": section},
         ).result_set
 

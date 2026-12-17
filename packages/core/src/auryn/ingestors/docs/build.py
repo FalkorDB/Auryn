@@ -3,7 +3,7 @@ level (HAS_SECTION), and LINKS_TO from a document or section to the in-repo docu
 the link's fragment names one of its headings) a relative link points at.
 
 Does NOT emit the Project node (git_sync owns it, like the other ingestors) nor any edge into code
-(`MENTIONS` is the `docs` stitch's -- the producer never reaches outside its own files). The code spans,
+(a `LINKS_TO` into code is the `docs` stitch's -- the producer never reaches outside its own files). The code spans,
 links and code-block imports each node names are stored on it as written (`code_spans`, `links`,
 `imports`): the stitch reads the links to code files, and an incremental sync the links between
 documents."""
@@ -85,4 +85,4 @@ def _links(src: tuple[str, str], from_path: str, targets: tuple[str, ...],
         if tid == src[1] or tid in seen:
             continue
         seen.add(tid)
-        yield GraphEdge("LINKS_TO", src[0], {"id": src[1]}, label, {"id": tid}, {"resolution": "declared"})
+        yield GraphEdge("LINKS_TO", src[0], {"id": src[1]}, label, {"id": tid}, {"via": "link", "resolution": "declared"})

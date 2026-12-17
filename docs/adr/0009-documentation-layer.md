@@ -32,9 +32,12 @@ agent loses them.
 | `Section` | One per heading (`…/doc/<path>#<anchor>`), with its text in `doc` |
 | `HAS_DOCUMENT` | Project → Document |
 | `HAS_SECTION` | Document → Section, and Section → sub-Section by heading level |
-| `LINKS_TO` | Document or Section → the doc or heading a relative link points at |
-| `MENTIONS` | Document or Section → the code it names |
+| `LINKS_TO` | Document or Section → the doc or heading a relative link points at, or the code it names |
 | `CodeRef` | A placeholder for a name the docs mark as code that is not (yet) linked |
+
+One edge type carries everything a doc points at. Its `via` says how the target was written (`link`,
+`code_span`, `import`); the edges into code also carry `provenance: docs-stitch`, as the stitch (below)
+owns them, and a `resolution` saying how the name matched.
 
 No LLM builds any of it: the same input gives the same graph, at no cost per run.
 
@@ -58,8 +61,8 @@ The same shape as the HTTP and ORM seams:
 
 | Matches in the code | Result |
 |---|---|
-| exactly one symbol | `MENTIONS` moves to it; the placeholder goes |
-| 2–20 symbols | a `MENTIONS` to each, marked `resolution: several` with the count |
+| exactly one symbol | the `LINKS_TO` moves to it; the placeholder goes |
+| 2–20 symbols | a `LINKS_TO` to each, marked `resolution: several` with the count |
 | more than 20 | placeholder stays, `reason: ambiguous` |
 | none, but under a library the code imports | placeholder stays, `reason: external` |
 | none | placeholder stays, `reason: not_found` (a possible stale doc) |
@@ -178,6 +181,7 @@ No new tool. With main's tool set:
 |---|---|
 | Scan every code name in all doc text | Many English-word matches (`Request`, `run`, `get`); cost grows with every code name; a code change means re-scanning all docs |
 | LLM extraction | Costs on every docs change, not the same on every run, and the code graph already knows the names |
+| A separate edge type for doc → code (`MENTIONS`) | Two types for one relation, "this text points at that"; `via` already says how the target was written, and the target's label says whether it is a doc or code |
 | Trained tagger (ARCLIN-style) | Needs labelled data per project |
 | A hand-written Markdown reader | It misses what renderers accept (nested lists, MkDocs blocks); the standard parser reads what the writer sees |
 

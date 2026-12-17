@@ -1,4 +1,4 @@
-"""The `docs` stitch (ADR 0009): MENTIONS from a document or section to the code it names, through the
+"""The `docs` stitch (ADR 0009): LINKS_TO from a document or section to the code it names, through the
 real ingest endpoint (Python ingestor + Markdown producer + the enrichment). Needs FalkorDB."""
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ def _ingest(graph, root, files=None, project="demo"):
 
 
 def _mentions(graph, source_name):
-    """The real code a document or section MENTIONS (placeholders excluded)."""
+    """The real code a document or section links to (placeholders excluded)."""
     rows = graph.query(
-        "MATCH (d {name: $n})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef "
+        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) WHERE NOT t:CodeRef "
         "RETURN coalesce(t.qualified_name, t.dotted_path), r.via, r.resolution, r.text",
         {"n": source_name},
     ).result_set
@@ -82,9 +82,9 @@ def _mentions(graph, source_name):
 
 
 def _placeholders(graph, source_name):
-    """The placeholders a document or section MENTIONS: (name, reason, candidates, span)."""
+    """The placeholders a document or section links to: (name, reason, candidates, span)."""
     rows = graph.query(
-        "MATCH (d {name: $n})-[r:MENTIONS]->(t:CodeRef) RETURN t.name, t.reason, t.candidates, r.text",
+        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t:CodeRef) RETURN t.name, t.reason, t.candidates, r.text",
         {"n": source_name},
     ).result_set
     return sorted(tuple(r) for r in rows)
@@ -104,7 +104,7 @@ def test_end_to_end_mentions(graph, tmp_path):
     ]  # `app/billing.py` is the module already linked
     # `run()` names two functions (app.billing.run, app.orders.run): it links to both, marked as one of 2.
     rows = graph.query(
-        "MATCH ({name: 'Billing'})-[r:MENTIONS {resolution: 'several'}]->(t) RETURN t.qualified_name, r.candidates"
+        "MATCH ({name: 'Billing'})-[r:LINKS_TO {provenance: 'docs-stitch', resolution: 'several'}]->(t) RETURN t.qualified_name, r.candidates"
     ).result_set
     assert sorted(map(tuple, rows)) == [("app.billing.run", 2), ("app.orders.run", 2)]
     assert _placeholders(graph, "Billing") == []
@@ -183,7 +183,7 @@ def test_a_bare_name_only_a_member_has_is_held_back_not_missing(graph, tmp_path,
 def test_preamble_mentions_start_at_the_file(graph, tmp_path):
     _ingest(graph, tmp_path, _FILES)
     rows = graph.query(
-        "MATCH (f:Document {path: 'docs/guide.md'})-[:MENTIONS]->(t) RETURN t.qualified_name"
+        "MATCH (f:Document {path: 'docs/guide.md'})-[:LINKS_TO {provenance: 'docs-stitch'}]->(t) RETURN t.qualified_name"
     ).result_set
     assert rows == [["app.billing.charge_card"]]
 
@@ -244,7 +244,7 @@ class _FailingGraph:
 def test_an_empty_graph_has_nothing_to_stitch_and_any_other_failure_is_raised(graph):
     assert stitch(GraphWriter(graph)) is None
     assert stitch(_FailingGraph("Invalid graph operation on empty key")) is None
-    # Any other failure is raised for the ingest to report: a silent None would leave stale MENTIONS.
+    # Any other failure is raised for the ingest to report: a silent None would leave stale links.
     with pytest.raises(RuntimeError, match="timed out"):
         stitch(_FailingGraph("Query timed out"))
 
@@ -277,7 +277,7 @@ def test_one_placeholder_per_name(graph, tmp_path):
         "app/__init__.py": "",
         "README.md": "# One\nSee `MissingThing`.\n\n# Two\nAgain `MissingThing`.\n",
     })
-    rows = graph.query("MATCH (s)-[:MENTIONS]->(p:CodeRef) RETURN p.id, count(s)").result_set
+    rows = graph.query("MATCH (s)-[:LINKS_TO {provenance: 'docs-stitch'}]->(p:CodeRef) RETURN p.id, count(s)").result_set
     assert rows == [["extern://doc/demo/MissingThing", 2]]
 
 
@@ -287,7 +287,7 @@ def test_get_context_lists_the_sections_that_mention_a_symbol(graph, tmp_path):
     _ingest(graph, tmp_path, _FILES)
     (fid,) = graph.query("MATCH (f:Function {name: 'charge_card'}) RETURN f.id").result_set[0]
     ctx = gq.neighbors(graph, fid)
-    mentioned_by = sorted(e["from"] for e in ctx["edges"] if e["type"] == "MENTIONS")
+    mentioned_by = sorted(e["from"] for e in ctx["edges"] if e["type"] == "LINKS_TO")
     assert mentioned_by == ["docs://demo/doc/docs/guide.md", "docs://demo/doc/docs/guide.md#billing"]
 
 
@@ -298,7 +298,7 @@ def test_a_global_cpp_function_is_in_the_project(graph, tmp_path):
         "src/math.cpp": "int add_numbers(int a, int b) { return a + b; }\n",
         "README.md": "# Math\nCall `add_numbers()`.\n",
     })
-    rows = graph.query("MATCH (:Section {name: 'Math'})-[:MENTIONS]->(f) RETURN f.id").result_set
+    rows = graph.query("MATCH (:Section {name: 'Math'})-[:LINKS_TO {provenance: 'docs-stitch'}]->(f) RETURN f.id").result_set
     assert len(rows) == 1 and rows[0][0].startswith("cpp://demo.func.add_numbers")
 
 
@@ -343,9 +343,9 @@ _LEDGER_DOC = (
 
 
 def _targets(graph, source_name):
-    """The target label, target name, via and resolution of every real MENTIONS of a document or section."""
+    """The target label, target name, via and resolution of every real code link of a document or section."""
     rows = graph.query(
-        "MATCH (d {name: $n})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef "
+        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) WHERE NOT t:CodeRef "
         "RETURN [l IN labels(t) WHERE NOT l IN ['Entity', 'Embeddable']][0], t.name, r.via, r.resolution",
         {"n": source_name},
     ).result_set
@@ -399,7 +399,7 @@ def test_a_js_import_picks_its_module_when_another_file_exports_the_same_name(gr
         "src/guide.md": "# Guide\n```ts\nimport { runTask } from './a';\n```\n",
     })
     rows = graph.query(
-        "MATCH (:Section {name: 'Guide'})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef RETURN t.id, r.resolution"
+        "MATCH (:Section {name: 'Guide'})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) WHERE NOT t:CodeRef RETURN t.id, r.resolution"
     ).result_set
     assert rows == [["ts://demo/module/src/a.ts.func.runTask()", "import"]]
 
@@ -428,7 +428,7 @@ def test_a_line_link_into_a_file_names_only_a_symbol_defined_there(graph, tmp_pa
         "docs/guide.md": "# Types\nSee [the notes](../shop/types.go#L5).\n",
     })
     rows = graph.query(
-        "MATCH ({name: 'Types'})-[r:MENTIONS]->(t) WHERE NOT t:CodeRef "
+        "MATCH ({name: 'Types'})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) WHERE NOT t:CodeRef "
         "RETURN t.id, [l IN labels(t) WHERE NOT l IN ['Entity', 'Embeddable']][0], r.via, r.resolution"
     ).result_set
     assert [(tid.rsplit("/", 1)[-1], label, via, how) for tid, label, via, how in rows] == [
@@ -480,11 +480,11 @@ def test_a_name_too_many_symbols_share_keeps_its_placeholder(graph, tmp_path):
 
 
 def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path):
-    """Every sync the stitch reads back the MENTIONS edges it wrote. An index on their `provenance` makes
+    """Every sync the stitch reads back the LINKS_TO edges it wrote. An index on their `provenance` makes
     that read a seek, not a scan of every node."""
     _ingest(graph, tmp_path, _FILES)
-    assert graph.query("MATCH ()-[r:MENTIONS]->() RETURN count(r)").result_set[0][0] > 0
-    plan = str(graph.explain("MATCH (d)-[r:MENTIONS]->(t) WHERE r.provenance = $p RETURN d.id, t.id",
+    assert graph.query("MATCH ()-[r:LINKS_TO {provenance: 'docs-stitch'}]->() RETURN count(r)").result_set[0][0] > 0
+    plan = str(graph.explain("MATCH (d)-[r:LINKS_TO]->(t) WHERE r.provenance = $p RETURN d.id, t.id",
                              {"p": PROVENANCE}))
     assert "Edge By Index Scan" in plan
 

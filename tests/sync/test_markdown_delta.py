@@ -1,6 +1,6 @@
 """Markdown delta sync: a commit re-reads only the documents it changed (plus the documents whose links
 reach one of them), and the result equals a full recompute -- documents, sections, links and the docs
-stitch's MENTIONS and placeholders -- across forward, backward and repeated hops."""
+stitch's LINKS_TO into code and placeholders -- across forward, backward and repeated hops."""
 
 from __future__ import annotations
 
@@ -61,6 +61,34 @@ def test_markdown_file_save_equals_full_recompute(falkordb_connection, tmp_path)
         assert_graphs_equal(dump(full), dump(incr), "markdown file save")
     finally:
         drop(incr, full)
+
+
+def test_a_reread_document_keeps_the_stitchs_links_into_code(falkordb_connection, tmp_path, monkeypatch):
+    """A document a change re-reads is rebuilt: its own edges (HAS_SECTION, LINKS_TO between documents) are
+    replaced. Its LINKS_TO into code are the stitch's, and stay: a text edit that names the same code
+    rewrites none of them."""
+    from auryn.ingestors.docs import stitch
+
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({
+        "app/__init__.py": "",
+        "app/core.py": "class Ledger:\n    def post(self):\n        return 1\n",
+        "docs/guide.md": "# Guide\n## Setup\nCall `Ledger.post`.\n",
+    }).commit("base")
+    g = fresh_graph(falkordb_connection, "md_keep_links")
+    real, applied = stitch._apply, []
+    monkeypatch.setattr(stitch, "_apply", lambda *a, **k: applied.append(real(*a, **k)) or applied[-1])
+    links = "MATCH (:Section {name: 'Setup'})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(f) RETURN f.name"
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert g.query(links).result_set == [["post"]]
+        repo.write({"docs/guide.md": "# Guide\n## Setup\nCall `Ledger.post` once.\n"})  # saved: incremental
+        report = ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert lang_report(report, "docs").result.files_parsed == 1
+        assert applied[-1]["edges_written"] == 0
+        assert g.query(links).result_set == [["post"]]
+    finally:
+        drop(g)
 
 
 def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):

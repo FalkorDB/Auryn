@@ -252,10 +252,10 @@ def test_setup_schema_indexes_an_edge_property_once(graph):
     property seeks the index instead of scanning every node; a second call creates nothing (#928)."""
     writer = GraphWriter(graph)
     graph.query("CREATE (:Bootstrap {id: 'b'})")  # a graph key, so the catalog can be read
-    edges = [EdgeSchema(rel_type="MENTIONS", indexed_properties=("provenance",))]
+    edges = [EdgeSchema(rel_type="LINKS_TO", indexed_properties=("provenance",))]
     writer.setup_schema([], edges)
 
-    plan = str(graph.explain("MATCH (a)-[r:MENTIONS]->(b) WHERE r.provenance = $p RETURN a.id, b.id", {"p": "x"}))
+    plan = str(graph.explain("MATCH (a)-[r:LINKS_TO]->(b) WHERE r.provenance = $p RETURN a.id, b.id", {"p": "x"}))
     assert "Edge By Index Scan" in plan
     assert "All Node Scan" not in plan
 

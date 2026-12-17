@@ -3,8 +3,9 @@
 - **Incremental** (a graph already at another commit, and a source that can diff -- a git clone or a git
   working tree, ADR 0002): only the documents a commit changed are re-read and rebuilt, plus the
   documents whose links reach one of them (a link to a new or removed heading must appear or go).
-  Each rebuilt document's nodes and its own edges (HAS_SECTION, LINKS_TO) are replaced; every other
-  document is untouched, so links into it are kept. Falls back to the full recompute when a document
+  Each rebuilt document's nodes and its own edges (HAS_SECTION, LINKS_TO between documents) are replaced;
+  the stitch's LINKS_TO into code are the stitch's to keep. Every other document is untouched, so links
+  into it are kept. Falls back to the full recompute when a document
   became or stopped being a translated or old-version copy (copies.py).
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
@@ -32,12 +33,13 @@ from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, keep_copies
 from auryn.ingestors.docs.file_parser import parse_source
 from auryn.ingestors.docs.ids import project_id
 from auryn.ingestors.docs.links import is_external, resolve_path, split_target
+from auryn.ingestors.docs.matching import PROVENANCE
 from auryn.ingestors.docs.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.docs.plugin import file_suffixes
 from auryn.ingestors.docs.schema import (
-    MENTIONS_SCHEMAS,
     NODE_SCHEMAS,
     OWNED_LABELS,
+    STITCH_EDGE_SCHEMAS,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,7 +66,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     started = time.monotonic()
     proj_id = project_id(project_name)
 
-    writer.setup_schema(NODE_SCHEMAS, MENTIONS_SCHEMAS)
+    writer.setup_schema(NODE_SCHEMAS, STITCH_EDGE_SCHEMAS)
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
     # So does the dependency policy (`auryn ingest --include-deps`): `vendor/...` documents come or go.
@@ -258,9 +260,10 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     if stale:
         writer.query(f"UNWIND $ids AS i MATCH (n:{SHARED_NODE_LABEL} {{id: i}}) WHERE n:Document OR n:Section "
                      "DETACH DELETE n", {"ids": stale})
-    if kept:  # a rebuilt document's own edges are re-emitted below; edges INTO it are other documents'
-        writer.query(f"MATCH (a:{SHARED_NODE_LABEL})-[r:HAS_SECTION|LINKS_TO]->() WHERE a.id IN $ids DELETE r",
-                     {"ids": kept})
+    if kept:  # a rebuilt document's own edges are re-emitted below; edges INTO it are other documents',
+        # and its LINKS_TO into code are the stitch's (it diffs them against the code each run)
+        writer.query(f"MATCH (a:{SHARED_NODE_LABEL})-[r:HAS_SECTION|LINKS_TO]->() WHERE a.id IN $ids "
+                     "AND coalesce(r.provenance, '') <> $p DELETE r", {"ids": kept, "p": PROVENANCE})
     writer.merge_nodes(nodes)
     writer.merge_edges(edges)
     if keys:  # commit_sha last: never stamped on a partial graph, nor when a document failed to read
