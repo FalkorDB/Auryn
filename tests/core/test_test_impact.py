@@ -1930,3 +1930,33 @@ def test_the_folder_climb_skips_tests_the_runner_does_not_list(graph, tmp_path):
     listed = ["other/test_x.py::test_x"]  # pkg's recorded tests are gone from the runner's list
     sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]}, test_list=listed)
     assert sel.run_all == ["pkg/assets/style.css"]
+
+
+def test_a_test_suites_own_data_selects_its_tests_when_only_the_code_under_test_is_measured(graph, tmp_path):
+    """Valkey's shape: Tcl tests drive a C server, and the coverage names only the server's code --
+    never a line of the test tree. A config or data file under the tests' own folder
+    (tests/assets/default.conf, read by every server the tests start) climbs to the folder holding
+    the tests, measured or not."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    only_code = {t: {p: ls for p, ls in cov.items() if not p.startswith("pkg/tests/")} for t, cov in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, only_code)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/assets/default.conf": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_helper_the_tests_run_as_a_process_selects_the_tests_beside_it(graph, tmp_path):
+    """A script the suite starts as its own process (Valkey's `exec tclsh tests/helpers/gen_write_load.tcl`)
+    is neither called nor imported by any test, and no coverage run measures it: a change to it
+    falls back to the tests of the folder holding it, rather than to nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "helpers").mkdir()
+    (root / "pkg" / "tests" / "helpers" / "gen_load.py").write_text("def main():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/helpers/gen_load.py": [(2, 2)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
