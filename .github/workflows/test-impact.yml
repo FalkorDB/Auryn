@@ -1,9 +1,9 @@
-name: test-impact
+name: PR tests (Auryn-selected)
 
 # Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request this is
-# the required check that runs the PR's tests (every test when Auryn can't decide, except the
-# Docker/.NET/server tests excluded below); the `tests` workflow runs the whole suite, those
-# included, on every commit landing on main.
+# the required `selected-tests` check that runs the PR's tests (every test when Auryn can't decide,
+# except the Docker/.NET/server tests excluded below); the `full suite` workflow (tests.yml) runs
+# the whole suite, those included, on every commit landing on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
@@ -46,6 +46,7 @@ env:
 
 jobs:
   test-impact:
+    name: ${{ github.event_name == 'pull_request' && 'selected-tests' || 'update-tia-graph' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
     steps:
@@ -71,12 +72,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@324fb945328415acfc994d9a1d0a545cb78a53b8  # v1.0.3
+        uses: FalkorDB/auryn-test-impact@6edf105b59699be14b44ef88344af7be34f9af97  # v1.3.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         with:
-          auryn-version: 1.5.0   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.6.1   # bumped deliberately, with the plugin's pin
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'

@@ -326,7 +326,7 @@ def _flatten(rt: RawType, file_id: str, scope_root: str, parent_type_id: str | N
     see _scope_root), which the package tier and default-package types nest under, so two modules'
     identically-named packages/types stay distinct."""
     if parent_type_id is not None:
-        tid = ids.type_id(parent_type_id, rt.kind, rt.name, rt.type_parameters)
+        tid = ids.type_id(parent_type_id, rt.kind, rt.id_name or rt.name, rt.type_parameters)
         scope_id, scope_label = parent_type_id, None
     elif package:
         scope_id = ids.package_id(scope_root, package)

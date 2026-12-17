@@ -403,7 +403,18 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). Tests run in parallel
+`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
+engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
+test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
+Auryn's whose JUnit listener takes the coverage after every test, and a separate step maps it to
+source lines. A test is a method, `path::Class::method` (`path::Outer::Inner::method` for a
+`@Nested` class); a test an abstract base class defines runs, and is selected, under each subclass.
+A new test is found by its `@Test` (or `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`,
+`@TestTemplate`) annotation. JaCoCo and the agents' dependencies are downloaded once from Maven
+Central (checked by SHA-256) into `~/.auryn/cache/junit`; it needs a JDK (8 or newer, `JAVA_HOME` or
+on `PATH`). Java is what this has been run on; Kotlin and Groovy tests are recorded but not yet
+checked against their ingestors. Tests run in parallel
 (`--jobs`, default the CPU count). `--dry-run` shows the runners and commands and runs nothing;
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
@@ -417,7 +428,7 @@ coverage is worse than none.
 ```toml
 [[runner]]
 name = "flow"
-kind = "command"                         # or pytest | go | cargo | jest | vitest (then `command` replaces the tool)
+kind = "command"                         # or pytest | go | cargo | jest | vitest | maven | gradle (then `command` replaces the tool)
 root = "tests/flow"
 list = "python -m RLTest --list"         # prints one test id per line
 run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)

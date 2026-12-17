@@ -447,3 +447,36 @@ def test_a_very_deep_expression_does_not_hit_the_recursion_limit():
     rf = _parse(f"package p\nfunc g() int {{ return 0 }}\nfunc f() int {{\n_ = {terms}\nreturn g()\n}}\n")
     f = next(fn for fn in rf.functions if fn.name == "f")
     assert [(c.name, c.lines) for c in f.calls] == [("g", [5])]
+
+
+def test_package_level_function_literals_are_functions():
+    """A function literal in a package-level `var` is code no function holds: a Function named after
+    its variable, or `<var>.func<N>` when nested in the value (Go's closure naming); a literal
+    inside another literal stays in its body."""
+    rf = _parse(
+        "package main\n"
+        "\n"
+        "var handler = func(x int) int {\n"
+        "\treturn helper(x)\n"
+        "}\n"
+        "\n"
+        "var cmd = &Command{\n"
+        "\tRun: func() {\n"
+        "\t\tinner := func() { helper(2) }\n"
+        "\t\tinner()\n"
+        "\t},\n"
+        "\tPost: func() {},\n"
+        "}\n"
+        "\n"
+        "var _ = func() {}\n"
+        "var glob = func() {}\n"
+        "var _ = register(func() {})\n"
+        "var plain = 3\n"
+        "\n"
+        "func helper(x int) int { return x }\n"
+    )
+    got = [(f.name, f.line_start, f.line_end) for f in rf.functions]
+    # a var named glob is no blank; each blank literal has its own name
+    assert got == [("handler", 3, 5), ("cmd.func1", 8, 11), ("cmd.func2", 12, 12), ("glob.t.func1", 15, 15),
+                   ("glob", 16, 16), ("glob.t.func2", 17, 17), ("helper", 20, 20)]
+    assert [c.name for c in rf.functions[0].calls] == ["helper"]

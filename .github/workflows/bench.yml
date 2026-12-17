@@ -67,6 +67,15 @@ jobs:
           go-version: '1.25.x'
           cache: false
 
+      - name: Install a JDK and Maven's cache (the test-impact stages run a JUnit build's tests)
+        if: steps.active.outputs.run == 'true'
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00  # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: head/benchmarks/ci/corpus.py   # the Java project's pom is written there
+
       - name: Install the Auryn to measure
         id: install
         if: steps.active.outputs.run == 'true'

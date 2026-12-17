@@ -125,9 +125,11 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
   cachegrind start order; a stage missing there raises), and give it a title in
   `compare.STAGE_TITLES`.
 - **Add a test-impact scenario:** add it to `corpus.TIA_SCENARIOS` (the corpus rebuilds; `old` must
-  occur exactly once). A new runner (Jest, Cargo, JUnit): add a project under `tia/` in `corpus.SPEC`,
+  occur exactly once). A new runner (Jest, Cargo): add a project under `tia/` in `corpus.SPEC`,
   scenarios for it, anything its suite needs to the workflow, and to `tia.py` its detection (`_kind`)
-  and how to read the tests that fail at a commit, named as Auryn names them (`_failing`).
+  and how to read the tests that fail at a commit, named as Auryn names them (`_failing`). A runner
+  whose test processes aren't Python (JUnit's JVMs) goes in `run._CHILD_SKIP`: cachegrind would take
+  too long on them, so it is gated on tests selected and tests missed only.
 - **Change the corpus or the query list:** the PR gate is unaffected (it measures both sides on the
   PR's corpus and queries), but the history charts step, so do it in its own PR.
 - `tests/benchmarks_ci/` runs in the normal suite. It checks that the counts repeat and that an

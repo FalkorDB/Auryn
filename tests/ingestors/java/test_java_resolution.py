@@ -843,3 +843,17 @@ def test_package_doc_on_its_package_info_file():
     assert (info["doc"], info["doc_links"]) == ("Widgets; start at {@link Store}.", ["Store"])
     for path in ("p/Store.java", "q/package-info.java"):
         assert "doc" in files[path] and files[path]["doc"] is None and files[path]["doc_links"] is None
+def test_an_enum_constant_body_and_a_same_named_nested_class_are_two_classes():
+    nodes, _ = _resolve({"p/E.java": "package p; enum E { START { int f() { return 1; } }; "
+                                     "static class Start { int other() { return 2; } } }"})
+    classes = {n.properties.get("name"): n.key["id"] for n in nodes if n.label == "Class"}
+    methods = {n.properties.get("name") for n in nodes if n.label == "Method"}
+    assert set(classes) == {"START", "Start"} and classes["START"] != classes["Start"]
+    assert {"f", "other"} <= methods
+
+
+def test_enum_constant_bodies_that_differ_only_in_case_are_two_classes():
+    nodes, _ = _resolve({"p/E.java": "package p; enum E { A { void f() {} }, a { void g() {} }; }"})
+    bodies = {n.key["id"] for n in nodes if n.label == "Class" and n.properties.get("name") in ("A", "a")}
+    methods = {n.properties.get("name") for n in nodes if n.label == "Method"}
+    assert len(bodies) == 2 and {"f", "g"} <= methods
