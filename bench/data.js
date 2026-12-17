@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797518935819,
+  "lastUpdate": 1797536531618,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -31239,6 +31239,380 @@ window.BENCHMARK_DATA = {
           {
             "name": "TIA: tests-for per change — Wall time (not gated)",
             "value": 23.0136,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8c6c33d77d3edf8248879c5bcfcc742bc90a67c5",
+          "message": "fix(tia): select tests for code no coverage run measured, and for non-code files among code (#1083)\n\n* fix(tia): select tests for code no coverage run measured, and for non-code files among code\n\nA changed function in a file no test was ever seen to run (a test helper in\nthe runner's own process, e.g. Playwright page objects) now also selects the\ntests whose files import it, transitively; calls through untyped values are\nmissing from CALLS but imports are not. A non-code file in a folder with no\ntests widens to the nearest folder with tests while the folders it climbs\nhold code that could read it (every test at the root); CI/deploy folders\nwith neither stay inert. _tests_in_files now finds file-level tests\n(Jest/Vitest/Playwright Module nodes) without a runner test list.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): widen only through measured folders; unloaded code files use their importers\n\nClimbing from a non-code file's folder now requires code the tests were seen\nto run (CI scripts no longer escalate to a full run). A code file no test\nloaded selects the tests importing it; with none (a tool's config) it falls\nback to the folder rules (a root config still runs everything).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review round -- callback-only specs, module-level and import-time code, runner-list-aware climb\n\n- _tests_in_files: a test-named file (Jest/Vitest/Playwright) counts without a runner list\n- folder climb: candidates include Module and runner-listed files, and stop only on tests the\n  runner will take (ids its list lacks no longer end the climb with nothing selected)\n- unmeasured file: a module-level change, or a symbols-only file (enum, type), selects importers\n- import-time code counts as measured\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a test suite's own data and helpers select its tests when only the code under test is measured\n\nFound replaying Valkey (Tcl tests of a C server; coverage is C only):\ntests/assets/default.conf, tests/assets/encodings.rdb and a helper run as\nits own process (tests/helpers/gen_write_load.tcl) selected nothing. The\nnon-code folder climb now also passes through folders holding tests, and\nunmeasured code that nothing calls or imports falls back to the same climb.\nTest files count as measured.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): review round 2 -- project-scoped importers, deleted specs, observed coverage only\n\n- importers in a shared graph are filtered to this project\n- the folder climb passes deleted specs by; _drop_gone also drops by file\n- registration (is_test) no longer counts as measured; a test file's own\n  helper or callback code runs that file's tests, without a wider climb\n- spec files known only by name count as test folders for the climb\n- by_folder reports whether it selected (no size-comparison)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): deleted importers don't stand in for the folder fallback; per-file measured check is an index seek\n\n- the tests importing an unmeasured file exclude those this change deletes\n- measured(path) seeks the file's own nodes instead of scanning every COVERS\n  edge (bench: DB records read +12.9%); the folder climb keeps the full set\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): only tests that will run count as reaching a changed function\n\nCALLS hits are filtered to live, runner-eligible tests before deciding the\nwalk succeeded, and the 'a test file's own tests run' shortcut requires a\nlive, runnable selection in that file (not a stale mark) -- otherwise a\ndeleted or unlisted test suppressed the fallback and the selection ended\nempty with no uncovered flag.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a function only the folder fallback covers stays flagged uncovered\n\nNearby tests run, but none is known to reach it: --fail-on-uncovered keeps\nreporting it. The deleted-caller test asserts the exact selection.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): an import picks candidates but doesn't clear the uncovered flag; runner configs keep their folder\n\n- a changed function reached only through importers is still selected via\n  them, and stays flagged uncovered (--fail-on-uncovered)\n- a runner's config (*.config.[cm]?[jt]sx?) with importers also selects its\n  folder's tests: the runner loads it for all of them\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a runner config that defines functions still reaches its folder's tests\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-17T21:34:04+02:00",
+          "tree_id": "9a8a13907962862ebba2dd10b5f77011ea0fa8bd",
+          "url": "https://github.com/FalkorDB/Auryn/commit/8c6c33d77d3edf8248879c5bcfcc742bc90a67c5"
+        },
+        "date": 1797536530508,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2408888011,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3835948,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.7445,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 340350889,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.3987,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51575,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6773331758,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24908509,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 5.0439,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 530687851,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4111682,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.6149,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1881259994,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3461537,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 1.3404,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 807637678,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224183,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.1266,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997346617,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.2601,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: coverage collect — DB read queries",
+            "value": 2521,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — DB records read",
+            "value": 4210177,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: coverage collect — DB items written",
+            "value": 24079,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: coverage collect — DB write queries",
+            "value": 28,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — CPU instructions",
+            "value": 4242464291,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Python peak memory",
+            "value": 12214723,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: coverage collect — Test-runner CPU instructions",
+            "value": 112276779807,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Tests run",
+            "value": 190,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: coverage collect — Wall time (not gated)",
+            "value": 58.0379,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB read queries",
+            "value": 250,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB records read",
+            "value": 16496,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB items written",
+            "value": 73131,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB write queries",
+            "value": 379,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — CPU instructions",
+            "value": 9083588963,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: ingest at a commit — Python peak memory",
+            "value": 23394005,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: ingest at a commit — Wall time (not gated)",
+            "value": 7.5746,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: tests-for per change — DB read queries",
+            "value": 2195,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — DB records read",
+            "value": 684904,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: tests-for per change — DB items written",
+            "value": 12038,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: tests-for per change — DB write queries",
+            "value": 758,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — CPU instructions",
+            "value": 19237549845,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: tests-for per change — Python peak memory",
+            "value": 41771769,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: tests-for per change — Failing tests not selected",
+            "value": 0,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Tests selected",
+            "value": 410,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Wall time (not gated)",
+            "value": 21.6358,
             "unit": "s"
           }
         ]
