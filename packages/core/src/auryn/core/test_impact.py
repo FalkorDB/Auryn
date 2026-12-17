@@ -1864,9 +1864,10 @@ def _tests_importing(graph, spans: dict[str, list[Span]], modules: dict[str, str
     mid = modules.get(path)
     if not mid:
         return []
-    files = [f for (f,) in graph.ro_query(
+    files = [f for (m, f) in graph.ro_query(
         f"MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
-        "RETURN DISTINCT coalesce(m.path, m.file_path)", {"id": mid}).result_set if f]
+        "RETURN DISTINCT m.id, coalesce(m.path, m.file_path)", {"id": mid}).result_set
+             if f and in_project(m, project)]  # a shared graph's other repos import it too
     return _tests_in_files(graph, spans, files, listed, project) if files else []
 
 
@@ -2357,8 +2358,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if measured_paths is None:
             where = {x.id: p for p, xs in spans.items() for x in xs} | {m: p for p, m in modules.items()}
             ran = {i for (i,) in graph.ro_query(f"MATCH ()-[:{COVERS}]->(n:Entity) RETURN DISTINCT n.id").result_set}
-            ran |= {i for (i,) in graph.ro_query(  # code that ran as the tests loaded it, and the tests
-                "MATCH (n:Entity) WHERE n._import_time = true OR n.is_test = true RETURN n.id").result_set}
+            ran |= {i for (i,) in graph.ro_query(  # code that ran as the tests loaded it
+                "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set}
             files = {where[i] for i in ran if i in where}
             out = set(files)
             for f in files:
@@ -2371,29 +2372,32 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     def measured(path: str) -> bool:
         return path in measured_set()
 
-    def by_folder(path: str, scope: str) -> None:
+    def by_folder(path: str, scope: str) -> bool:
         """The tests of the changed file's folder. A folder with none but with code the tests run
         (an app's stylesheet or data file, which that code may load, its tests kept apart in tests/
         or e2e/), or within a test suite's own tree (its data, a helper it runs as a process),
         widens to the nearest folder holding tests -- every test, when only the root does. A folder
-        with neither (CI scripts, deployment files) stops it: no test run reads it."""
+        with neither (CI scripts, deployment files) stops it: no test run reads it. True when it
+        selected something."""
         candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
             found = [r for tids in _marked(graph, project) for r in tids
                      if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
             found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
                                      listed, project)
-            found = [r for r in dict.fromkeys(found) if _runnable(r, listed)]  # what the runner will take
+            found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
+                     if r not in gone and r.split("::", 1)[0] not in gone and _runnable(r, listed)]
             if found:
                 sel.add(found, f"{path} changed")
-                return
+                return True
             up = posixpath.dirname(scope)
             if up and up not in measured_set() and up not in test_dirs():
-                return  # neither code the tests run nor tests there that could read it
+                return False  # neither code the tests run nor tests there that could read it
             if not up and scope not in measured_set():
-                return
+                return False
             scope = up
         sel.run_all.append(path)
+        return True
 
     tests_at: set[str] | None = None
 
@@ -2405,6 +2409,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if tests_at is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= {r.split("::", 1)[0] for r in (listed.ids if listed else ())}
+            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f)}  # named as tests
             out: set[str] = set()
             for f in files:
                 while f:
@@ -2558,7 +2563,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not measured(path):  # no test was seen to load it: the tests importing it
                     importing = _tests_importing(graph, spans, modules, path, listed, project)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                    if not importing and not _is_doc(path):  # run as a process, loaded by a tool
+                    if not importing and not _is_doc(path) and path not in test_files:  # run as a process
                         by_folder(path, _non_code_scope(path))
     # tests the change removed (deleted or renamed), and the functions no test runs any more
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
@@ -2671,10 +2676,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             importing = _tests_importing(graph, spans, modules, s.path, listed, project)
             sel.add(importing, f"imports {s.path}, which no coverage run measured")
             reached = reached or importing
-            if not reached:  # nothing calls or imports it (run as a process, loaded by a tool)
-                before = len(sel.tests), len(sel.run_all)
-                by_folder(s.path, _non_code_scope(s.path))
-                reached = (len(sel.tests), len(sel.run_all)) != before
+            if not reached and s.path in test_files:  # a test file's helper: its tests run already
+                reached = True
+            elif not reached:  # nothing calls or imports it (run as a process, loaded by a tool)
+                reached = by_folder(s.path, _non_code_scope(s.path))
         if not reached:
             sel.uncovered.append(fid)
     return _drop_unlisted(_drop_gone(sel, gone), listed)
@@ -2708,9 +2713,10 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
 
 
 def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
-    """Test files deleted in the change: no path of the selection may name them."""
-    for rid in gone:
-        sel.tests.pop(rid, None)
+    """Test files deleted in the change: no path of the selection may name them (by test id, or by
+    the file's path when the file was known only by its name)."""
+    for rid in [r for r in sel.tests if r in gone or r.split("::", 1)[0] in gone]:
+        del sel.tests[rid]
     return sel
 
 

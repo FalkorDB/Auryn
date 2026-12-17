@@ -668,7 +668,10 @@ def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
                                  "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
     n = len(TESTS.splitlines())
     helper = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}, test_list=listed)
-    assert helper.tests == {} and len(helper.uncovered) == 1
+    # not a test itself: nothing calls it, and no coverage run measured the test file, so the tests
+    # beside it run instead
+    assert "pkg/tests/test_lib.py::test_helper_not_collected" not in helper.tests
+    assert set(helper.tests) <= set(listed) and helper.tests and helper.uncovered == []
     assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
         graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
     js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
@@ -1960,3 +1963,53 @@ def test_a_helper_the_tests_run_as_a_process_selects_the_tests_beside_it(graph, 
     both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
     sel = test_impact.select_tests(graph, {"pkg/tests/helpers/gen_load.py": [(2, 2)]})
     assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_deleted_spec_does_not_stop_the_folder_climb(graph, tmp_path):
+    """The folder's only spec was deleted in the same change (the graph still has it): the climb
+    passes it by and reaches the tests above, rather than selecting it and then dropping it."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text("test('only', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/style.css": [(1, 1)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 1)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_suite_known_only_by_its_file_names_is_reached_by_the_climb(graph, tmp_path):
+    """No coverage and no marks for the e2e suite: a change to its data still finds its specs by name."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e" / "assets").mkdir(parents=True)
+    (root / "e2e" / "fresh.spec.ts").write_text("test('x', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"e2e/assets/data.json": [(1, 1)]})
+    assert sel.run_all == [] and any(t.startswith("e2e/fresh.spec.ts") for t in sel.tests)
+
+
+def test_a_helper_inside_a_changed_spec_runs_only_that_spec(graph, tmp_path):
+    """The test runner's own process is unmeasured (Playwright), so a spec's helper function is
+    code no coverage saw; the spec changed, so its tests run -- no wider climb."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e").mkdir()
+    (root / "e2e" / "a.spec.ts").write_text("function setup() {\n  return 1;\n}\ntest('a', () => setup());\n")
+    (root / "e2e" / "b.spec.ts").write_text("test('b', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for line in (2, 4):  # in the helper, and in a test's callback (module-level to the graph)
+        sel = test_impact.select_tests(graph, {"e2e/a.spec.ts": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [] and not any(t.startswith("e2e/b.spec.ts") for t in sel.tests), line
+        assert any(t.startswith("e2e/a.spec.ts") for t in sel.tests), line
