@@ -554,6 +554,7 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     repo.git.config("uploadpack.allowFilter", "true")
     clone = tmp_path / "clone"
     cl = git.Repo.clone_from(f"file://{src}", str(clone), multi_options=["--filter=blob:none", "--no-checkout"])
+    cl.git.config("core.quotePath", "true")  # git_diff decodes the names: keep them quoted, whatever the user's config
     cl.git.reset("-q")  # the index of HEAD; the tree has only the code (macOS can't write the odd name)
     cl.git.checkout("HEAD", "--", "pkg", "tests")
     ingest.ingest_directory(GraphWriter(graph), str(clone), project_name="c", deep="off", embed="off")
