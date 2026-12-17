@@ -4,6 +4,7 @@ CI job uses to give a pull request its own graph."""
 from __future__ import annotations
 
 import json
+import subprocess
 from uuid import uuid4
 
 import git
@@ -542,10 +543,19 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     base = _commit_all(repo, "base")
     repo.git.execute(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dep), "deps/dep"])
     (src / "pkg" / "lib.py").write_text("def a():\n    return 2\n")
-    head = _commit_all(repo, "add a submodule")
+    repo.git.add(A=True)
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"x\n", cwd=src,
+                          capture_output=True, check=True).stdout.decode().strip()
+    # a tracked name that isn't UTF-8 (git keeps raw bytes; APFS won't create one, so index it directly)
+    subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo",
+                                  b"100644," + blob.encode() + b",odd-\xff.txt"], cwd=src, check=True)
+    repo.git.commit("-m", "add a submodule", author="T <t@example.com>")  # not add -A: keeps the odd name
+    head = repo.head.commit.hexsha
     repo.git.config("uploadpack.allowFilter", "true")
     clone = tmp_path / "clone"
-    git.Repo.clone_from(f"file://{src}", str(clone), multi_options=["--filter=blob:none"])
+    cl = git.Repo.clone_from(f"file://{src}", str(clone), multi_options=["--filter=blob:none", "--no-checkout"])
+    cl.git.reset("-q")  # the index of HEAD; the tree has only the code (macOS can't write the odd name)
+    cl.git.checkout("HEAD", "--", "pkg", "tests")
     ingest.ingest_directory(GraphWriter(graph), str(clone), project_name="c", deep="off", embed="off")
     test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}}, complete=True)
     test_impact.set_coverage_commit(graph, base)

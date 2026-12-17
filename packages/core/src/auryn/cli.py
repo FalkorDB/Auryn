@@ -1350,11 +1350,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 gitlinks.append(set())
                 listing = subprocess.run(["git", "-C", str(root), *(["ls-tree", "-r", "-z", rev] if rev
                                                                      else ["ls-files", "-s", "-z"])],  # the index
-                                         capture_output=True, text=True)
-                for entry in listing.stdout.split("\0"):
-                    meta, _, name = entry.partition("\t")
-                    if meta.startswith("160000 "):
-                        gitlinks[0].add(name)
+                                         capture_output=True)  # raw bytes: names need not be UTF-8
+                for entry in listing.stdout.split(b"\0"):
+                    meta, _, name = entry.partition(b"\t")
+                    if meta.startswith(b"160000 "):
+                        gitlinks[0].add(os.fsdecode(name))
             return gitlinks[0]
 
         def at(path):
