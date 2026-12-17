@@ -1,6 +1,5 @@
-"""The parsed-document data model, and the section building both parsers share. `file_parser.parse_source`
-(Markdown, through pyromark) and `rst_parser.parse_rst` (reStructuredText, through docutils) produce these;
-`build.build_graph` turns them into graph nodes/edges. Plain frozen dataclasses (not graph objects), so the
+"""The parsed-document data model, and how sections are built. `file_parser.parse_source` (Markdown,
+through pyromark) produces these; `build.build_graph` turns them into graph nodes/edges. Plain frozen dataclasses (not graph objects), so the
 parsers are testable without a graph."""
 
 from __future__ import annotations

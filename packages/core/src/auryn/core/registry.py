@@ -101,10 +101,6 @@ class GitLanguage:
     patterns across languages (Helm `Chart.yaml` vs k8s `*.yaml`) are NOT exclusive ownership -- each
     producer's `sync` still content-sniffs to decide what it actually owns (ADR 0007 §7). Declared LAST
     (after `deep_sync`) so it never shifts a positional `GitLanguage(...)` registration."""
-    refresh: Callable[[], "GitLanguage"] | None = None
-    """Optional: this registration as it stands now, for a language whose files depend on what is installed
-    (the docs language reads `.rst` only with docutils). `discover_git_languages()` calls it every time, so
-    a dependency installed after the plugin was imported is used without a restart."""
 
     def is_two_phase(self) -> bool:
         return self.deep_sync is not None
@@ -144,8 +140,10 @@ def _import_ingestor_subpackages() -> None:
     Shared by both discovery functions so neither has to know which registry a
     given import will populate.
 
-    Tolerates the namespace being absent in a partial source tree. Installed distributions
-    normally use entry points instead (or are auto-installed on demand)."""
+    Tolerates the namespace being absent: a lean core-only install (e.g. `uv tool install
+    ingestor` with no language plugins, and no bare source tree either) has no
+    `auryn.ingestors` at all. That's not an error -- there are simply no bundled ingestors
+    to load; language plugins are discovered via entry points (or auto-installed on demand)."""
     try:
         import auryn.ingestors as ingestors_pkg
     except ModuleNotFoundError:
@@ -209,7 +207,7 @@ def discover_git_languages() -> dict[str, GitLanguage]:
     with a lazy `sync`, so no language's extraction engine is imported here -- only when its
     files are actually found in a source."""
     _load_group(_LANGUAGE_GROUP)
-    return {name: lang.refresh() if lang.refresh else lang for name, lang in _GIT_REGISTRY.items()}
+    return dict(_GIT_REGISTRY)
 
 
 @dataclass(frozen=True)

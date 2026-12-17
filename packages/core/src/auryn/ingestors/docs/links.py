@@ -7,10 +7,8 @@ import posixpath
 import re
 from urllib.parse import unquote
 
-# The suffixes of a document (plugin.py registers them; the stitch skips links to them). `.rst` is
-# reStructuredText, read by rst_parser into the same model.
-DOCUMENT_SUFFIXES = (".md", ".markdown", ".mdx", ".rst")
-RST_SUFFIX = ".rst"
+# The suffixes of a document (plugin.py registers them; the stitch skips links to them).
+DOCUMENT_SUFFIXES = (".md", ".markdown", ".mdx")
 
 # `http:`, `mailto:`, `vscode:` ... -- anything with a scheme, and protocol-relative `//host/...`.
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")

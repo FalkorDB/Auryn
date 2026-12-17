@@ -33,8 +33,6 @@ llm = ["anthropic>=0.40"]
 # falkordblite ships only for Linux and Apple-silicon macOS, so elsewhere (native Windows, Intel macOS)
 # the extra installs nothing instead of failing the whole install; use a remote FalkorDB there.
 embedded = ["falkordblite>=0.13.1; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')"]
-# Markdown ingestion is built in; the docs extra adds reStructuredText support.
-docs = ["docutils>=0.21"]
 # Plugins, for a custom install: `pip install "auryn-core[python,http]"`. Each extra is named
 # after its package (`auryn-<name>`) and pinned to this release's version (release.yml stamps
 # the pins with the version). `pip install falkordb-auryn` installs all of them.
@@ -106,7 +104,6 @@ all = [
     "auryn-helm==0.1.0",
     "auryn-kustomize==0.1.0",
     "auryn-ci==0.1.0",
-    "docutils>=0.21",
 ]
 
 [project.scripts]

@@ -63,45 +63,6 @@ def test_markdown_file_save_equals_full_recompute(falkordb_connection, tmp_path)
         drop(incr, full)
 
 
-def test_an_rst_document_that_includes_a_changed_one_syncs_like_a_full_recompute(falkordb_connection, tmp_path):
-    """An `.rst` document that includes a `.md` one is re-read when the `.md` changes, and only the full
-    path reads reStructuredText: the delta falls back to it, so the graph still equals a full recompute."""
-    repo = GitRepo.init(tmp_path / "repo")
-    refs = [repo.write({
-        "docs/index.rst": "Index\n=====\n\nCall :func:`settle`.\n\n.. include:: notes.md\n",
-        "docs/notes.md": "# Notes\nFirst.\n",
-        "docs/other.md": "# Other\nUntouched.\n",
-    }).commit("base")]
-    refs.append(repo.write({"docs/notes.md": "# Notes\n## Later\nSecond.\n"}).commit("edit"))
-    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo",
-                              label="rst includes md")
-    # The full path re-reads every document, the untouched other.md too; the delta would read two.
-    assert lang_report(reports[1], "docs").result.files_parsed == 3
-
-
-def test_a_sphinx_root_added_by_itself_relinks_the_unchanged_documents(falkordb_connection, tmp_path):
-    """A leading-slash `:doc:` reads from the nearest `conf.py` folder: a commit that only adds a nested
-    `conf.py` moves where an unchanged document's link points, and the graph still equals a full recompute."""
-    repo = GitRepo.init(tmp_path / "repo")
-    refs = [repo.write({
-        "conf.py": "project = 'top'\n",
-        "guide.rst": "Top guide\n=========\n\nText.\n",
-        "docs/index.rst": "Index\n=====\n\nSee :doc:`/guide`.\n",
-        "docs/guide.rst": "Docs guide\n==========\n\nText.\n",
-    }).commit("base")]
-    refs.append(repo.write({"docs/conf.py": "project = 'docs'\n"}).commit("nested root"))
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[0]], project="demo",
-                    label="sphinx root")
-
-
-def test_a_conf_py_in_a_repo_without_rest_docs_rereads_nothing(falkordb_connection, tmp_path):
-    """Sphinx roots only place reST links: in a Markdown-only repo a `conf.py` commit re-reads no document."""
-    repo, refs = _repo(tmp_path)
-    refs = [refs[-1], repo.write({"docs/conf.py": "project = 'docs'\n"}).commit("conf")]
-    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="demo", label="conf.py")
-    assert lang_report(reports[1], "docs").result.files_parsed == 0
-
-
 def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):
     """The stamp is cleared before the first write and set after the last, so a sync that fails between
     is never taken for done: the next one recomputes in full."""

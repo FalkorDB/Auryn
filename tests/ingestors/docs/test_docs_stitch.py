@@ -223,14 +223,12 @@ def test_a_nested_projects_code_is_not_the_projects_own(graph, tmp_path):
 
 
 def test_a_macro_is_a_symbol_a_name_can_mean(graph, tmp_path):
-    """A C macro is named like any other symbol, in Markdown and by a Sphinx `c:macro` directive."""
+    """A C macro is named like any other symbol."""
     _ingest(graph, tmp_path, {
         "src/limits.c": "#define MAX_RETRIES 3\n\nint retries(void) { return MAX_RETRIES; }\n",
         "README.md": "# Limits\nAt most `MAX_RETRIES` tries.\n",
-        "docs/api.rst": "API\n===\n\n.. c:macro:: MAX_RETRIES\n",
     })
     assert _targets(graph, "Limits") == [("Macro", "MAX_RETRIES", "code_span", "name")]
-    assert _targets(graph, "API") == [("Macro", "MAX_RETRIES", "code_span", "name")]
 
 
 class _FailingGraph:

@@ -1,6 +1,6 @@
 """The install design, checked on the workspace's pyproject files.
 
-- `pip install falkordb-auryn` installs the core (with its `docs` extra) and every plugin.
+- `pip install falkordb-auryn` installs the core and every plugin.
 - `pip install "auryn-core[python,http]"` installs the core and only the plugins named.
 - Extras on the umbrella are only the heavy optional parts.
 - Every auryn-* pin is `==` the workspace version, so release.yml can stamp them (lockstep).
@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 UMBRELLA_EXTRAS = {"embedded", "oracle-live", "sql-all", "all"}
 # Core extras that are not one-plugin-each.
-CORE_OWN_EXTRAS = {"llm", "embedded", "docs", "all"}
+CORE_OWN_EXTRAS = {"llm", "embedded", "all"}
 CORE_DRIVER_EXTRAS = {"oracle-live": "auryn-oracle[live]", "sql-all": "auryn-sql[all]"}
 
 
@@ -48,8 +48,7 @@ def test_every_package_shares_the_workspace_version():
 def test_umbrella_installs_core_and_every_plugin():
     deps = _project(ROOT / "pyproject.toml")["dependencies"]
     assert {_name(r) for r in deps} == _plugins() | {"auryn-core"}
-    v = _version()  # the core comes with its docs extra, so .rst docs are read out of the box
-    assert sorted(deps) == sorted([f"auryn-core[docs]=={v}", *(f"{name}=={v}" for name in _plugins())])
+    assert sorted(deps) == sorted(f"{name}=={_version()}" for name in _plugins() | {"auryn-core"})
 
 
 def test_umbrella_extras_are_only_the_heavy_optional_parts():
@@ -73,13 +72,12 @@ def test_core_has_one_extra_per_plugin():
         assert extras[extra] == [f"{requirement}=={v}"]
 
 
-def test_core_all_is_every_plugin_both_drivers_and_the_docs_extra():
+def test_core_all_is_every_plugin_and_both_drivers():
     # The same set as `falkordb-auryn[all]`, so `[all]` means the same on both packages.
     v = _version()
-    extras = _project(ROOT / "packages/core/pyproject.toml")["optional-dependencies"]
+    core_all = _project(ROOT / "packages/core/pyproject.toml")["optional-dependencies"]["all"]
     drivers = {"auryn-oracle": "auryn-oracle[live]", "auryn-sql": "auryn-sql[all]"}
-    plugins = [f"{drivers.get(name, name)}=={v}" for name in _plugins()]
-    assert sorted(extras["all"]) == sorted(plugins + extras["docs"])
+    assert sorted(core_all) == sorted(f"{drivers.get(name, name)}=={v}" for name in _plugins())
 
 
 def test_plugin_to_plugin_dependencies_are_pinned_to_the_same_release():

@@ -116,7 +116,6 @@ def _build_filter(include_dirs, exclude_dirs, include_suffixes, exclude_suffixes
 _KNOWN_UNSUPPORTED: dict[str, str] = {
     ".razor": "blazor",
     ".rb": "ruby",
-    ".rst": "reStructuredText",
 }
 _UNSUPPORTED_SCAN_EXCLUDES = {"node_modules", "bin", "obj", "dist", "build", "packages", "vendor"}
 

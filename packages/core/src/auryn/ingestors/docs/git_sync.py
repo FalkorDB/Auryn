@@ -4,10 +4,8 @@
   working tree, ADR 0002): only the documents a commit changed are re-read and rebuilt, plus the
   documents whose links reach one of them (a link to a new or removed heading must appear or go).
   Each rebuilt document's nodes and its own edges (HAS_SECTION, LINKS_TO) are replaced; every other
-  document is untouched, so links into it are kept. Falls back to the full recompute when a
-  reStructuredText file changed (a `:ref:` label can name a section in any file) or links to or includes
-  a changed document, or when a document became or stopped being a translated or old-version copy
-  (copies.py).
+  document is untouched, so links into it are kept. Falls back to the full recompute when a document
+  became or stopped being a translated or old-version copy (copies.py).
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
 
@@ -16,10 +14,8 @@ only when a source has supported documentation or a prior documentation subgraph
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 import logging
-import posixpath
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -35,11 +31,9 @@ from auryn.ingestors.docs.build import build_graph
 from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, keep_copies
 from auryn.ingestors.docs.file_parser import parse_source
 from auryn.ingestors.docs.ids import project_id
-from auryn.ingestors.docs.links import RST_SUFFIX, is_external, resolve_path, split_target
-from auryn.ingestors.docs.model import ParsedDoc
+from auryn.ingestors.docs.links import is_external, resolve_path, split_target
 from auryn.ingestors.docs.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.docs.plugin import file_suffixes
-from auryn.ingestors.docs.rst_parser import parse_rst_labels
 from auryn.ingestors.docs.schema import (
     MENTIONS_SCHEMAS,
     NODE_SCHEMAS,
@@ -47,10 +41,6 @@ from auryn.ingestors.docs.schema import (
 )
 
 logger = logging.getLogger(__name__)
-
-# A Sphinx `conf.py` marks the root a leading-slash `:doc:` or toctree target is read from, so a change to
-# one is diffed with the documents: it can move where an unchanged document's links point.
-_SPHINX_CONF = "conf.py"
 
 
 @dataclass
@@ -77,25 +67,23 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     writer.setup_schema(NODE_SCHEMAS, MENTIONS_SCHEMAS)
     # The copies setting the graph was read with: a sync at the same commit under another one re-reads.
     mode = "keep" if keep_copies() else "skip"
-    rst_enabled = RST_SUFFIX in file_suffixes()
     # So does the dependency policy (`auryn ingest --include-deps`): `vendor/...` documents come or go.
     deps = dep_policy.ingest_deps_enabled()
     rows = writer.ro_query(
-        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.doc_rst, p.ingest_deps", {"id": proj_id},
+        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.ingest_deps", {"id": proj_id},
     ).result_set
-    current_sha, current_mode, current_rst, current_deps = rows[0] if rows else (None, None, None, None)
+    current_sha, current_mode, current_deps = rows[0] if rows else (None, None, None)
     same_deps = bool(current_deps) == deps  # a graph from before this stamp was read without dependencies
-    # Installing or removing docutils changes the document set even without any source changes.
-    if current_sha == target_sha and current_mode == mode and current_rst == rst_enabled and same_deps:
+    if current_sha == target_sha and current_mode == mode and same_deps:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
     project_node = GraphNode(
         "Project", {"id": proj_id},
         {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref,
-         "doc_copies": mode, "doc_rst": rst_enabled, "ingest_deps": deps,
+         "doc_copies": mode, "ingest_deps": deps,
          **_worktree_record(source)},
     )
     # A git diff never lists the dependency files a new policy adds or drops: the full path reads them.
-    if current_sha and current_sha != target_sha and current_rst == rst_enabled and same_deps:
+    if current_sha and current_sha != target_sha and same_deps:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
             return stats
@@ -103,22 +91,11 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     listed = sorted(_list_documents(source, target_sha).items())
     skipped = _copies([p for p, _ in listed])
     listed = [(p, b) for p, b in listed if p not in skipped]
-    roots = _sphinx_roots(source, target_sha) if any(p.endswith(RST_SUFFIX) for p, _ in listed) else []
     files = []
     failed: list[str] = []  # documents that failed to read, reported to the caller
-    # (Sphinx project, reStructuredText `.. _label:`) -> (path, section key): a label is its project's own.
-    labels: dict[tuple[str | None, str], tuple[str, str]] = {}
     for path, blob_sha in listed:
         try:
-            data = source.read_blob(blob_sha)
-            if path.endswith(RST_SUFFIX):
-                parsed, doc_labels = parse_rst_labels(data, path, _root_of(path, roots))
-                project = _project_of(path, roots)
-                for label, key in doc_labels.items():
-                    labels.setdefault((project, label), (path, key))
-            else:
-                parsed = parse_source(data)
-            files.append((path, parsed))
+            files.append((path, parse_source(source.read_blob(blob_sha))))
         except ImportError:
             raise
         except Exception:  # noqa: BLE001
@@ -127,9 +104,6 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
             # unstamped, so the next sync, even at this commit, reads every document again.
             failed.append(path)
             logger.warning("failed to read document %s (its graph nodes are removed this sync)", path, exc_info=True)
-    # Every `:ref:` becomes a link to its label's section, or goes when no document defines the label.
-    files = [(p, _resolve_refs(d, labels, _project_of(p, roots)) if p.endswith(RST_SUFFIX) else d)
-             for p, d in files]
 
     # Don't stamp a phantom `docs://<project>` on a source with no documents. Still proceed when a
     # prior subgraph exists, so removing the last document cleans it up (recompute-to-empty).
@@ -158,10 +132,6 @@ def _list_documents(source, target_sha: str):
     return dict(source.list_files_glob(target_sha, match_patterns(file_suffixes()), set(_EXCLUDED_DIR_NAMES)))
 
 
-def _diff_suffixes() -> tuple[str, ...]:
-    return (*file_suffixes(), _SPHINX_CONF)
-
-
 def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) -> ChangeSet | None:
     """The documents that differ between the graph's commit and the target, from whichever git producer
     the source offers (ADR 0002): a working tree (diff against the stamped base + the files dirty last
@@ -169,7 +139,7 @@ def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) ->
     from auryn.core.incremental_scoped import _multi_suffix_diff, _prev_dirty, _worktree_changeset
     from auryn.core.local_source import WorkingTreeSource
 
-    suffixes = _diff_suffixes()
+    suffixes = file_suffixes()
     try:
         if isinstance(source, WorkingTreeSource):
             base = writer.get_property("Project", {"id": proj_id}, "base_commit")
@@ -217,16 +187,11 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     if changes is None:
         return None
     listed = _list_documents(source, target_sha)
-    if any(posixpath.basename(p) == _SPHINX_CONF for p in changes.present_paths() + changes.removed_paths()) \
-            and any(p.endswith(RST_SUFFIX) for p in listed):
-        return None  # a Sphinx root appeared, went or moved: any reST link may now point elsewhere
     skipped = _copies(listed)
     suffixes = file_suffixes()
     changed = {p for p in changes.present_paths()
                if p.endswith(suffixes) and not _excluded(p) and p not in skipped}
     removed = {p for p in changes.removed_paths() if p.endswith(suffixes) and not _excluded(p)} - changed
-    if any(p.endswith(RST_SUFFIX) for p in changed | removed):
-        return None  # a `:ref:` label may name a section of any file: rebuild them all
 
     prefix = proj_id + "/"
     stored = writer.ro_query(
@@ -257,8 +222,6 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
                 break
 
     rebuild = (changed | linked_to_change) - removed
-    if any(p.endswith(RST_SUFFIX) for p in rebuild):
-        return None  # an `.rst` document that links or includes a changed one: only the full path reads reST
     files = []
     failed: list[str] = []
     for path in sorted(rebuild):
@@ -325,57 +288,10 @@ def _worktree_record(source) -> dict:
     if not isinstance(source, WorkingTreeSource):
         return {}
     try:
-        return worktree_record(source, _diff_suffixes())
+        return worktree_record(source, file_suffixes())
     except Exception as e:  # noqa: BLE001
         logger.info("docs: working-tree base unavailable (%s); the next sync recomputes in full", e)
         return {"base_commit": None, "dirty_paths": None}
-
-
-def _sphinx_roots(source, target_sha: str) -> list[str]:
-    """The folders holding a Sphinx `conf.py` -- each one the root a `:doc:`/toctree target with a
-    leading `/` is relative to. Deepest first, so a nested project wins over an outer one."""
-    found = source.list_files_glob(target_sha, ("conf.py",), set(_EXCLUDED_DIR_NAMES))
-    return sorted({posixpath.dirname(p) for p, _ in found}, key=lambda d: -d.count("/") - (1 if d else 0))
-
-
-def _root_of(path: str, roots: list[str]) -> str:
-    """The Sphinx root of a document: the deepest `conf.py` folder above it (`.` for one at the repo
-    root), else its own folder."""
-    for root in roots:
-        if not root or path.startswith(root + "/"):
-            return root or "."
-    return posixpath.dirname(path)
-
-
-def _project_of(path: str, roots: list[str]) -> str | None:
-    """The Sphinx project a document is part of: the deepest `conf.py` folder above it, or None for a
-    document under no `conf.py` (those share one set of labels)."""
-    return next((root for root in roots if not root or path.startswith(root + "/")), None)
-
-
-def _resolve_refs(doc: ParsedDoc, labels: dict[tuple[str | None, str], tuple[str, str]],
-                  project: str | None) -> ParsedDoc:
-    """Turn `ref:<label>` links into repo-root links to the labelled document or section (the form
-    build_graph resolves into LINKS_TO), looking the label up in the document's own Sphinx project, as
-    Sphinx does; a label no document of that project defines is dropped."""
-
-    def fix(links: tuple[str, ...]) -> tuple[str, ...]:
-        out: dict[str, None] = {}
-        for link in links:
-            if not link.startswith("ref:"):
-                out.setdefault(link, None)
-                continue
-            hit = labels.get((project, link[4:]))
-            if hit:
-                path, key = hit
-                out.setdefault(f"/{path}#{key}" if key else f"/{path}", None)
-        return tuple(out)
-
-    return dataclasses.replace(
-        doc,
-        preamble_links=fix(doc.preamble_links),
-        sections=tuple(dataclasses.replace(s, links=fix(s.links)) for s in doc.sections),
-    )
 
 
 def _git_language_sync(
