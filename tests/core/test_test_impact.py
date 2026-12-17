@@ -965,7 +965,9 @@ def test_a_shared_graph_selects_only_this_projects_tests(graph, tmp_path):
     rep = test_impact.ingest_coverage(graph, COVERAGE, project="aa")
     assert (rep.nodes, rep.unresolved) == (2, [])  # without a project, every test is ambiguous
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="bb")
-    assert sel.tests == {}  # b's helper: no coverage recorded for b
+    # b's helper: no coverage recorded for b, so nothing says who runs it -- b's tests that import it
+    assert sel.tests == {t: ["imports pkg/lib.py, which no coverage run measured"]
+                         for t in ("pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area")}
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="aa")
     assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
     graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.last_failed = true")
@@ -1849,3 +1851,44 @@ def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tm
     lo = text[:at].count("\n") + 2
     sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
     assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests
+
+
+def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests(graph, tmp_path):
+    """A stylesheet or data file the application loads, its tests kept in a folder apart: its own
+    folder holds no tests, so it selects those of the nearest folder above that does -- and every
+    test when only the repository root does. A file in a folder with tests keeps that folder's."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])                 # widened to pkg/
+    (root / "web" / "static").mkdir(parents=True)
+    (root / "web" / "views.py").write_text("def index():\n    return open('static/app.css').read()\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"web/static/app.css": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, ["web/static/app.css"])        # among code, no tests above
+    # a folder with no code and no tests (CI, deployment): read by no test run
+    for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
+        sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+        assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
+    """A test helper the coverage never saw run (it runs in the test runner's own process, the run
+    measured the application's): its callers may be missing from CALLS (a call through an untyped
+    value), so the tests whose files import it, directly or through another file, are selected.
+    Code in a file the run did measure, which no test entered, is still only flagged."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text("export function seed(x: number) {\n  return x * 2;\n}\n")
+    (root / "src" / "page.ts").write_text("import { seed } from './helper';\nexport const page = { seed };\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\nimport { page } from './page';\n\n"
+        "it('multiplies', () => {\n  expect(mul(page.seed(1), 3)).toBe(6);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helpers", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/helper.ts": [(2, 2)]}, source_root=str(root))
+    assert list(sel.tests) == ["src/other.test.ts"] and sel.uncovered == []
+    assert "which no coverage run measured" in sel.tests["src/other.test.ts"][0]

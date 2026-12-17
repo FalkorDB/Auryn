@@ -1856,6 +1856,19 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     return out
 
 
+def _tests_importing(graph, spans: dict[str, list[Span]], modules: dict[str, str], path: str,
+                     listed: TestList | None = None, project: str | None = None) -> list[str]:
+    """Runner ids of the tests in every file that imports `path`, directly or through other files
+    (IMPORTS, up to _STATIC_DEPTH files back)."""
+    mid = modules.get(path)
+    if not mid:
+        return []
+    files = [f for (f,) in graph.ro_query(
+        f"MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
+        "RETURN DISTINCT coalesce(m.path, m.file_path)", {"id": mid}).result_set if f]
+    return _tests_in_files(graph, spans, files, listed, project) if files else []
+
+
 def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                     listed: TestList | None = None, project: str | None = None) -> list[str]:
     """Runner ids of every test defined or run in `files`, whether or not a coverage run saw it: a
@@ -1871,6 +1884,10 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked = [r for tids in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
+    # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test
+    marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
+                                              "RETURN m.id, m.test_ids", files)
+               if in_project(mid, project) for r in tids or ()] if files else []
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
@@ -2436,11 +2453,25 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
                     sel.run_all.append(path)
                     continue
-                for tids in _marked(graph, project):
-                    sel.add([r for r in tids if r == scope or r.startswith(scope + "/")
-                             or r.startswith(scope + "::")], f"{path} changed")
-                sel.add(_tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")], listed,
-                                        project), f"{path} changed")
+                # the tests of its folder. A folder with none but with code (an app's stylesheet or
+                # data file, which that code may load, its tests kept apart in tests/ or e2e/) widens
+                # to the nearest folder holding tests -- every test, when only the root does. A
+                # folder with neither (CI or deployment files) is read by no test run.
+                code = [p for p in set(spans) | set(modules) if not _is_doc(p)]
+                while scope:
+                    found = [r for tids in _marked(graph, project) for r in tids
+                             if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
+                    found += _tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")],
+                                             listed, project)
+                    if found:
+                        sel.add(found, f"{path} changed")
+                        break
+                    up = posixpath.dirname(scope)
+                    if not any(p.startswith(up + "/" if up else scope + "/") for p in code):
+                        break  # no code there that could read it
+                    scope = up
+                else:
+                    sel.run_all.append(path)
             continue
         if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
             sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
@@ -2497,6 +2528,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
+    measured_files: dict[str, bool] = {}
+
+    def measured(path: str) -> bool:
+        """Whether any test was seen to run any of the file's code: its functions or its own node."""
+        if path not in measured_files:
+            fids = [x.id for x in spans.get(path, ())] + ([modules[path]] if path in modules else [])
+            measured_files[path] = bool(fids) and bool(_rows(
+                graph, f"UNWIND $ids AS id MATCH (:Entity {{id: id}})<-[:{COVERS}]-() RETURN id LIMIT 1", fids))
+        return measured_files[path]
+
     covered: set[str] = set()
     for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
                                   "RETURN f.id, t.test_ids", ids):
@@ -2555,15 +2596,25 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if fid in covered:
             continue
-        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
+        if (not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path)))
+                and measured(s.path)):
             # existing code no test ran: the tests that ran its (unchanged) callers did not enter it
             # before and do not now -- what could make them (an edited caller, a changed constant)
             # is in the diff too and selects its own tests. Flagged, not walked.
             sel.uncovered.append(fid)
             continue
+        # new code, or code in a file no test was ever seen to run a line of: that file was most
+        # likely outside what the coverage measured (a helper running in the test runner's own
+        # process, while the run recorded the application's) -- so its callers say who runs it
         reached = _tests_reaching(graph, fid)
         for tids in reached:
             sel.add(tids, f"reaches {s.name} over CALLS")
+        if not measured(s.path):
+            # calls through a value the fast pass can't type are missing from CALLS; an import
+            # isn't: every test whose file imports this one, directly or through others
+            importing = _tests_importing(graph, spans, modules, s.path, listed, project)
+            sel.add(importing, f"imports {s.path}, which no coverage run measured")
+            reached = reached or importing
         if not reached:
             sel.uncovered.append(fid)
     return _drop_unlisted(_drop_gone(sel, gone), listed)
