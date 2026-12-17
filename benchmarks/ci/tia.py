@@ -281,8 +281,11 @@ def _failing_junit(repo: pathlib.Path, env: dict) -> list[str]:
     shutil.rmtree(reports, ignore_errors=True)
     res = subprocess.run([shutil.which("mvn") or "mvn", "-B", "-q", "test", "-Dmaven.test.failure.ignore=true"],
                          cwd=repo, env=env, capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not reports.is_dir():  # failures are allowed: this is a build that broke
-        raise RuntimeError(f"mvn test exited {res.returncode}:\n{(res.stdout + res.stderr)[-2000:]}")
+    # failures are allowed: a nonzero exit is a build that broke, and no report is no run at all
+    # (0 failing would read as 0 missed)
+    if res.returncode != 0 or not any(reports.glob("TEST-*.xml")):
+        raise RuntimeError(f"mvn test exited {res.returncode} (reports: {any(reports.glob('TEST-*.xml'))}):\n"
+                           f"{(res.stdout + res.stderr)[-2000:]}")
     return _junit_failures(reports)
 
 
