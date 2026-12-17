@@ -4,6 +4,7 @@ CI job uses to give a pull request its own graph."""
 from __future__ import annotations
 
 import json
+import subprocess
 from uuid import uuid4
 
 import git
@@ -521,3 +522,46 @@ def test_a_commit_check_never_fetches(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake)
     assert cli._commit(tmp_path, "deadbeef") is None
     assert seen["env"]["GIT_NO_LAZY_FETCH"] == "1"
+
+
+def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, graph, tmp_path):
+    """CI checks out with `--filter=blob:none`. A change that adds a submodule puts a gitlink in
+    the diff; asked for it, `git cat-file` would fetch the submodule's commit from this repository's
+    remote ("not our ref") and the whole selection would fail. The gitlink has no text: the
+    submodule runs everything, as a dependency change does, and nothing is fetched for it."""
+    dep = tmp_path / "dep"
+    dep.mkdir()
+    (dep / "x.c").write_text("int x(void) { return 0; }\n")
+    _commit_all(_repo(dep), "dep")
+    src = tmp_path / "src"
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "__init__.py").write_text("")
+    (src / "pkg" / "lib.py").write_text("def a():\n    return 1\n")
+    (src / "tests").mkdir()
+    (src / "tests" / "test_lib.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    repo = _repo(src)
+    base = _commit_all(repo, "base")
+    repo.git.execute(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dep), "deps/dep"])
+    (src / "pkg" / "lib.py").write_text("def a():\n    return 2\n")
+    repo.git.add(A=True)
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"x\n", cwd=src,
+                          capture_output=True, check=True).stdout.decode().strip()
+    # a tracked name that isn't UTF-8 (git keeps raw bytes; APFS won't create one, so index it directly)
+    subprocess.run(["git", "update-index", "--index-info"],  # the raw name on stdin, not argv (Windows)
+                   input=b"100644 " + blob.encode() + b"\todd-\xff.txt\n", cwd=src, check=True)
+    repo.git.commit("-m", "add a submodule", author="T <t@example.com>")  # not add -A: keeps the odd name
+    head = repo.head.commit.hexsha
+    repo.git.config("uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    cl = git.Repo.clone_from(f"file://{src}", str(clone), multi_options=["--filter=blob:none", "--no-checkout"])
+    cl.git.config("core.quotePath", "true")  # git_diff decodes the names: keep them quoted, whatever the user's config
+    cl.git.reset("-q")  # the index of HEAD; the tree has only the code (macOS can't write the odd name)
+    cl.git.checkout("HEAD", "--", "pkg", "tests")
+    ingest.ingest_directory(GraphWriter(graph), str(clone), project_name="c", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (clone, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(clone), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert "deps/dep" in out["run_all"]

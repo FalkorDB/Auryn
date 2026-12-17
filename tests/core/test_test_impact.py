@@ -1849,3 +1849,16 @@ def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tm
     lo = text[:at].count("\n") + 2
     sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
     assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests
+
+
+def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
+    """git-config syntax lets .gitmodules quote a path (one with a space, say): its change is
+    still a dependency change, which runs every test."""
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "a b"]\n\tpath = "deps/a b"\n\turl = ../ab\n'
+        '[submodule "plain"]\n\tpath = deps/plain ; a comment\n\turl = ../p\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/a b")
+    assert test_impact._is_submodule(str(tmp_path), "deps/plain")
+    assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+    assert test_impact._config_value('"deps/a "  ; c') == "deps/a "  # quoted edge space is kept
+    assert test_impact._config_value('  deps/x  ') == "deps/x"
