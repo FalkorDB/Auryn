@@ -49,6 +49,7 @@ MIN_BUDGET = 200
 MAX_BUDGET = 50_000
 _DISPLAY_MAX = 110  # a single node's display text (qualified name + signature)
 _INFERRED = frozenset({"inferred", "name"})
+_DOC_LABELS = frozenset({"Document", "Section"})  # the docs layer's nodes (ingestors/docs/schema.py)
 _TAIL_RESERVE = 220  # room kept for the "+N more" line
 _SITE_CODE_MAX = 90  # a call site's code, clipped
 _SITE_MORE_MAX = 4  # other call lines listed after the first
@@ -196,8 +197,9 @@ def center_line(hit: Hit) -> str:
 
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
-    """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    """The symbols an id OR a name refers to, narrowed by preferring callables, then code over a doc
+    section named by its heading ("## Ledger" next to `class Ledger`), then project code, then
+    non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
     when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
     gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
@@ -209,6 +211,7 @@ def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list
     pool = hits
     for keep in (
         (lambda h: h.label in gq.CALLABLE_LABELS) if prefer_callable else None,
+        lambda h: h.label not in _DOC_LABELS,
         lambda h: not h.external,
         lambda h: not h.test,
     ):

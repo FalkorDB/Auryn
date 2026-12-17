@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from auryn.core import ingest
+from auryn.core import compact, ingest
 from auryn.core.graph_client import GraphWriter
 from auryn.ingestors.docs.stitch import ALL_LINKS_ENV, MAX_LINKED_CANDIDATES, PROVENANCE, stitch
 
@@ -530,3 +530,14 @@ def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(g
     assert names == ["Ledger.missing"]
     assert _targets(graph, "Setup") == [("Field", "py", "code_span", "name")]
 
+
+def test_a_heading_named_like_a_class_leaves_the_class_one_match(graph, tmp_path):
+    """A section is named after its heading. The guide's "# Billing" must not make `Billing` two
+    matches (the class and the section) for who_calls, related or impact; a name only a heading has
+    still finds its section."""
+    _ingest(graph, tmp_path, _FILES)
+    assert graph.query("MATCH (s:Section {name: 'Billing'}) RETURN count(s)").result_set[0][0] == 1
+    hit, ambiguous = compact.resolve(graph, "Billing")
+    assert ambiguous is None and hit.label == "Class"
+    hit, ambiguous = compact.resolve(graph, "Deep link")
+    assert ambiguous is None and hit.label == "Section"
