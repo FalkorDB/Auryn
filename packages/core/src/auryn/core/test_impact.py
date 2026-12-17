@@ -1450,6 +1450,7 @@ class TestList:
 
     def __init__(self, ids: Iterable[str], resolver: "_TestResolver", spans: dict[str, list[Span]]):
         self.ids = sorted({_PARAMS.sub("", r) for r in ids})
+        self.id_set = set(self.ids)
         self.by_node: dict[str, set[str]] = defaultdict(set)
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
@@ -1884,7 +1885,9 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked = [r for tids in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                          "RETURN t.test_ids", [sp.id for f in files for sp in spans.get(f, ())])
               for r in tids[0] or ()]
-    # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test
+    # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test -- or,
+    # not marked yet, a file named like one (its path is its runner id)
+    marked += [f for f in files if looks_like_test_file(f)]
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
                                               "RETURN m.id, m.test_ids", files)
                if in_project(mid, project) for r in tids or ()] if files else []
@@ -2353,8 +2356,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         nonlocal measured_paths
         if measured_paths is None:
             where = {x.id: p for p, xs in spans.items() for x in xs} | {m: p for p, m in modules.items()}
-            files = {where[i] for (i,) in graph.ro_query(
-                f"MATCH ()-[:{COVERS}]->(n:Entity) RETURN DISTINCT n.id").result_set if i in where}
+            ran = {i for (i,) in graph.ro_query(f"MATCH ()-[:{COVERS}]->(n:Entity) RETURN DISTINCT n.id").result_set}
+            ran |= {i for (i,) in graph.ro_query(  # code that ran as the tests loaded it
+                "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set}
+            files = {where[i] for i in ran if i in where}
             out = set(files)
             for f in files:
                 while f:
@@ -2461,6 +2466,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
+            if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
+                sel.add(_tests_importing(graph, spans, modules, path, listed, project),
+                        f"imports {path}, which no coverage run measured")
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
                 # code in a function, the tests whose files import it -- and with none (a runner's
@@ -2486,11 +2494,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # stylesheet or data file, which that code may load, its tests kept apart in tests/
                 # or e2e/) widens to the nearest folder holding tests -- every test, when only the
                 # root does. A folder no test runs code of (CI scripts, deployment files) stops it.
+                candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
                 while scope:
                     found = [r for tids in _marked(graph, project) for r in tids
                              if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
-                    found += _tests_in_files(graph, spans, [p for p in spans if p.startswith(scope + "/")],
+                    found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
                                              listed, project)
+                    found = [r for r in dict.fromkeys(found) if _runnable(r, listed)]  # what the runner will take
                     if found:
                         sel.add(found, f"{path} changed")
                         break
@@ -2522,6 +2532,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
                 sel.add(_tests_in_files(graph, spans, [path], listed, project), f"{path}:{lo} outside any function")
+                if not measured(path):  # no test was seen to load it: the tests importing it
+                    sel.add(_tests_importing(graph, spans, modules, path, listed, project),
+                            f"imports {path}, which no coverage run measured")
     # tests the change removed (deleted or renamed), and the functions no test runs any more
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
         "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
@@ -2670,6 +2683,14 @@ def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
     for rid in gone:
         sel.tests.pop(rid, None)
     return sel
+
+
+def _runnable(rid: str, listed: TestList | None) -> bool:
+    """Whether the runner takes `rid`: always without its list; with it, if listed or in a
+    language the list doesn't speak for (see _drop_unlisted)."""
+    if listed is None:
+        return True
+    return rid in listed.id_set or _PARAMS.sub("", rid) in listed.id_set or not listed.covers(rid.split("::", 1)[0])
 
 
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:

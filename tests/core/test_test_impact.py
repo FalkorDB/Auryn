@@ -1899,3 +1899,34 @@ def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(
     sel = test_impact.select_tests(graph, {"src/helper.ts": [(2, 2)]}, source_root=str(root))
     assert list(sel.tests) == ["src/other.test.ts"] and sel.uncovered == []
     assert "which no coverage run measured" in sel.tests["src/other.test.ts"][0]
+
+
+def test_unmeasured_helpers_reach_callback_only_specs_and_module_level_changes(graph, tmp_path):
+    """Review cases: a spec of callbacks only, not marked by any coverage run, is still found among
+    an unmeasured helper's importers by its name; and a changed constant in an unmeasured file that
+    also defines functions selects the importers too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text(
+        "export const LIMIT = 3;\nexport function seed(x: number) {\n  return x * LIMIT;\n}\n")
+    (root / "src" / "fresh.test.ts").write_text(
+        "import { seed } from './helper';\n\nit('seeds', () => {\n  expect(seed(1)).toBe(3);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))  # fresh.test.ts never ran
+    for lines in ([(3, 3)], [(1, 1)]):  # in the function; the module-level constant
+        sel = test_impact.select_tests(graph, {"src/helper.ts": lines}, source_root=str(root))
+        assert list(sel.tests) == ["src/fresh.test.ts"], lines
+
+
+def test_the_folder_climb_skips_tests_the_runner_does_not_list(graph, tmp_path):
+    """A widened folder whose only test is one the runner's list no longer has does not stop the
+    climb with nothing to run: the search goes on to the root, everything."""
+    root, _ = _repo(tmp_path)
+    (root / "other").mkdir()
+    (root / "other" / "test_x.py").write_text("def test_x():\n    pass\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    listed = ["other/test_x.py::test_x"]  # pkg's recorded tests are gone from the runner's list
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]}, test_list=listed)
+    assert sel.run_all == ["pkg/assets/style.css"]
