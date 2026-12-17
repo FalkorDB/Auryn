@@ -641,6 +641,13 @@ def test_a_question_about_a_symbol_gets_the_doc_sections_that_name_it(graph, doc
     assert text.index("docs -- ") < text.index("source --")  # with the map, before the code
 
 
+def test_who_calls_a_symbol_gets_the_doc_sections_that_name_it_too(graph, documented):
+    text = explore.explore(graph, "what calls `sanitize`", roots=[documented])
+    assert "docs -- the sections that name sanitize; Read the rest there:\n" in text
+    assert '"Label encoding" (docs/storage.md:12)' in text
+    assert text.index("docs -- ") < text.index("source --")  # after the caller list, before the code
+
+
 def test_when_no_section_names_the_symbol_the_questions_other_words_find_docs(graph, documented):
     text = explore.explore(graph, "how does `helper` prune old snapshots", roots=[documented])
     assert "docs -- the sections that match best; Read the rest there:\n" in text

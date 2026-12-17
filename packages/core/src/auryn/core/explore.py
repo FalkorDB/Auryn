@@ -687,7 +687,8 @@ _DOC_NAMING = 300  # doc sections and documents naming a symbol read per questio
 _DOC_TARGETS = 3  # code one section brings in
 _DOC_LINES = 2  # the best matching sections, shown with their best line
 _DOC_CITES = 3  # the next ones, cited on one line
-_DOC_KINDS = ("neighbourhood", "trace", "callees")  # questions about how a symbol works: they get its docs
+# questions about how a symbol works or who uses it: they get the doc sections that name it
+_DOC_KINDS = ("neighbourhood", "trace", "callees", "callers")
 _DOC_LINE = 160  # characters of a section's line
 _DOC_HEADING = 60  # characters of a section's heading
 _DOC_LENGTH_OFFSET = 50  # added to a section's length before its log, so a short one isn't over-rewarded
