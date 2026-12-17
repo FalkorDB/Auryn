@@ -1,0 +1,202 @@
+"""Equivalence oracle + incrementality proof for the Tcl incremental resync (ADR 0002), as for
+Bash: for each scenario an incremental resync must produce a graph node-for-node, edge-for-edge
+identical to a full recompute of the same final state.
+
+The baseline has the cross-file references the Tcl model has -- `source` includes (IMPORTS),
+name-resolved calls from procs AND from a file's own top-level code (a test file), a namespaced
+proc called both by its qualified name and by its last segment, and external-command
+placeholders -- so the scenarios exercise the reverse-dep + IMPORTS closure, the
+placeholder-satisfaction closure, and orphan-placeholder reclamation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from auryn.core.graph_client import GraphWriter
+from auryn.core.local_source import LocalDirectorySource
+from auryn.ingestors.tcl.git_sync import sync_at
+from auryn.ingestors.tcl.incremental import ChangeSet, incremental_tcl_sync
+
+_PROJECT = "equiv_tcl"
+
+_LIB = "src/lib.tcl"
+_UTIL = "src/util.tcl"
+_MAIN = "src/main.tcl"
+_STANDALONE = "src/standalone.tcl"
+_ORPHAN = "src/orphan.tcl"
+_TEST = "tests/unit/basic.tcl"
+
+_BASELINE: dict[str, str] = {
+    # lib defines helper, logmsg and a namespaced ns::fmt (puts is a builtin -> no CALLS out).
+    _LIB: "proc helper {} {\n    puts ok\n}\n\nproc logmsg {msg} {\n    puts $msg\n}\n\n"
+          "namespace eval ns {\n    proc fmt {x} {\n        return [format %s $x]\n    }\n}\n",
+    # util sources lib; greet calls helper, logmsg and ns::fmt (qualified).
+    _UTIL: "source src/lib.tcl\n\nproc greet {} {\n    helper\n    logmsg hi\n    ns::fmt x\n}\n",
+    # main sources util; run calls greet (project) and kubectl (external, main is its only caller).
+    _MAIN: "source src/util.tcl\n\nproc run {} {\n    greet\n    kubectl apply\n}\n",
+    # standalone calls curl (a different extern) and is the file-delete/rename subject.
+    _STANDALONE: "proc solo {} {\n    curl https://example.com\n}\n",
+    # orphan calls zeta without sourcing anything -> extern until some file defines it.
+    _ORPHAN: "proc start {} {\n    zeta\n}\n",
+    # a test file: its tests run at the top level, inside a framework command's braced body.
+    _TEST: "source src/util.tcl\n\nstart_server {} {\n    test {greets} {\n        greet\n        assert [helper]\n    }\n}\n",
+}
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+
+def _full(graph, root: Path) -> None:
+    src = LocalDirectorySource(root)
+    sync_at(GraphWriter(graph), src, src.tree_sha(), project_name=_PROJECT, repo_uri="test://tcl", ref=None)
+
+
+def _incremental(graph, root: Path, changes: ChangeSet):
+    src = LocalDirectorySource(root)
+    return incremental_tcl_sync(
+        GraphWriter(graph), src, src.tree_sha(), changes, project_name=_PROJECT, repo_uri="test://tcl"
+    )
+
+
+def _dump(graph) -> tuple[dict, dict]:
+    nodes = {
+        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        for label, nid, props in graph.ro_query("MATCH (n) RETURN labels(n)[0], n.id, properties(n)").result_set
+    }
+    edges = {
+        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        for rel, aid, bid, props in graph.ro_query(
+            "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, properties(r)"
+        ).result_set
+    }
+    return nodes, edges
+
+
+def _diff(full: dict, inc: dict, kind: str) -> list[str]:
+    msgs = []
+    for key in full.keys() - inc.keys():
+        msgs.append(f"  {kind} MISSING from incremental: {key}  {full[key]}")
+    for key in inc.keys() - full.keys():
+        msgs.append(f"  {kind} EXTRA in incremental:   {key}  {inc[key]}")
+    for key in full.keys() & inc.keys():
+        if full[key] != inc[key]:
+            msgs.append(f"  {kind} PROP DIFF {key}:\n     full={full[key]}\n     inc ={inc[key]}")
+    return msgs
+
+
+def _edit(root: Path, rel: str, old: str, new: str) -> None:
+    p = root / rel
+    text = p.read_text()
+    assert old in text, f"{old!r} not in {rel}"
+    p.write_text(text.replace(old, new, 1))
+
+
+@dataclass
+class Case:
+    id: str
+    mutate: Callable[[Path], None]
+    changeset: ChangeSet
+    extra_baseline: dict[str, str] = field(default_factory=dict)
+
+
+CASES: list[Case] = [
+    Case("edit_body",
+         lambda r: _edit(r, _LIB, "puts ok", "puts okay"),
+         ChangeSet(modified=[_LIB])),
+    Case("comment_eof",
+         lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\n# trailing\n"),
+         ChangeSet(modified=[_LIB])),
+    Case("comment_top",
+         lambda r: (r / _LIB).write_text("# top\n" + (r / _LIB).read_text()),
+         ChangeSet(modified=[_LIB])),
+    Case("rename_called",  # greet renamed; main and the test file must re-resolve -> extern greet
+         lambda r: _edit(r, _UTIL, "proc greet {}", "proc welcome {}"),
+         ChangeSet(modified=[_UTIL])),
+    Case("delete_called",
+         lambda r: _edit(r, _UTIL, "\n\nproc greet {} {\n    helper\n    logmsg hi\n    ns::fmt x\n}\n", "\n"),
+         ChangeSet(modified=[_UTIL])),
+    Case("rename_namespaced",  # ns::fmt -> ns::fmt2: util's qualified call becomes an extern
+         lambda r: _edit(r, _LIB, "proc fmt {x}", "proc fmt2 {x}"),
+         ChangeSet(modified=[_LIB])),
+    Case("add_function",
+         lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nproc extra {} {\n    puts x\n}\n"),
+         ChangeSet(modified=[_LIB])),
+    Case("caller_edit_only",
+         lambda r: _edit(r, _MAIN, "    greet\n    kubectl apply", "    kubectl apply\n    greet"),
+         ChangeSet(modified=[_MAIN])),
+    Case("test_file_edit",  # the test file's top-level code changes what it calls
+         lambda r: _edit(r, _TEST, "        greet\n", "        logmsg x\n"),
+         ChangeSet(modified=[_TEST])),
+    Case("add_file",
+         lambda r: _write(r, {"src/newmod.tcl": "source src/lib.tcl\n\nproc nm {} {\n    helper\n}\n"}),
+         ChangeSet(added=["src/newmod.tcl"])),
+    Case("delete_file",  # solo gone -> curl (its only caller) must be reclaimed
+         lambda r: (r / _STANDALONE).unlink(),
+         ChangeSet(deleted=[_STANDALONE])),
+    Case("rename_file",
+         lambda r: (r / _STANDALONE).rename(r / "src/renamed.tcl"),
+         ChangeSet(renamed=[(_STANDALONE, "src/renamed.tcl")])),
+    Case("remove_extern_call",  # ORPHAN RECLAMATION: main stops calling kubectl -> kubectl vanishes
+         lambda r: _edit(r, _MAIN, "    greet\n    kubectl apply", "    greet"),
+         ChangeSet(modified=[_MAIN])),
+    Case("add_newly_satisfied_no_source",  # PLACEHOLDER-SAT: define zeta in lib; orphan (no source) must re-bind
+         lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nproc zeta {} {\n    puts z\n}\n"),
+         ChangeSet(modified=[_LIB])),
+    Case("add_newly_satisfied_namespaced",  # a namespaced definition satisfies a bare-tail call
+         lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nnamespace eval z {\n    proc zeta {} {}\n}\n"),
+         ChangeSet(modified=[_LIB])),
+]
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
+def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp_path):
+    root = tmp_path / case.id
+    _write(root, {**_BASELINE, **case.extra_baseline})
+
+    g_inc = falkordb_connection.select_graph(f"equiv_tcl_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_tcl_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)          # baseline into the incremental graph
+        case.mutate(root)
+        _incremental(g_inc, root, case.changeset)
+        _full(g_full, root)         # full recompute of the mutated tree
+
+        nf, ef = _dump(g_full)
+        ni, ei = _dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, f"incremental != full for {case.id!r}:\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):
+    """The whole point of a delta: a one-file edit parses only the blast radius, not the tree. The
+    baseline has 6 files; editing lib.tcl's body re-parses lib.tcl plus its reverse-dep closure --
+    but NEVER standalone.tcl or orphan.tcl, which don't reference it."""
+    root = tmp_path / "incrementality"
+    _write(root, _BASELINE)
+    g = falkordb_connection.select_graph(f"tcl_incrementality_{uuid4().hex}")
+    try:
+        _full(g, root)
+        _edit(root, _LIB, "puts ok", "puts okay")
+        stats = _incremental(g, root, ChangeSet(modified=[_LIB]))
+        assert stats.files_parsed < 6, f"expected a partial re-parse, parsed {stats.files_parsed}/6"
+        assert stats.files_cached == 6 - stats.files_parsed
+    finally:
+        try:
+            g.delete()
+        except Exception:
+            pass

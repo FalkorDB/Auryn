@@ -1,0 +1,72 @@
+"""Tcl resolution: calls bind to project procs by qualified name, then by last segment; a file's
+top-level code calls from its File node; unresolved calls and sources become placeholders."""
+
+from __future__ import annotations
+
+from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.ingestors.tcl.file_parser import parse_source
+from auryn.ingestors.tcl.resolution import resolve
+
+_P = "tcl://p"
+
+
+def _graph(files: dict[str, str]):
+    raws = [parse_source(text.encode(), path) for path, text in files.items()]
+    out = list(resolve(raws, _P))
+    nodes = {n.key["id"]: n for n in out if isinstance(n, GraphNode)}
+    edges = {(e.rel_type, e.from_key["id"], e.to_key["id"]): e for e in out if isinstance(e, GraphEdge)}
+    return nodes, edges
+
+
+def _calls(edges) -> set[tuple[str, str]]:
+    return {(a, b) for (rel, a, b) in edges if rel == "CALLS"}
+
+
+def test_test_file_reaches_helpers_through_its_file_node():
+    _, edges = _graph({
+        "tests/support/util.tcl": "proc assert_equal {a b} {}\nproc wait_for {c} { assert_equal 1 1 }\n",
+        "tests/unit/list.tcl": "start_server {} {\n    test {x} {\n        wait_for {ok}\n    }\n}\n",
+    })
+    util = f"{_P}/file/tests/support/util.tcl"
+    test_file = f"{_P}/file/tests/unit/list.tcl"
+    assert (test_file, f"{util}.func.wait_for") in _calls(edges)
+    assert (f"{util}.func.wait_for", f"{util}.func.assert_equal") in _calls(edges)
+    # start_server/test aren't project procs here: external placeholders, called by the file
+    assert (test_file, "extern://tcl/start_server") in _calls(edges)
+
+
+def test_namespaced_proc_by_qualified_name_and_by_tail():
+    _, edges = _graph({
+        "lib.tcl": "namespace eval fmt {\n    proc pad {x} {}\n    proc line {x} { pad $x }\n}\n",
+        "use.tcl": "fmt::pad 1\n",
+    })
+    lib = f"{_P}/file/lib.tcl"
+    assert (f"{lib}.func.fmt::line", f"{lib}.func.fmt::pad") in _calls(edges)  # by tail, inside ns
+    assert (f"{_P}/file/use.tcl", f"{lib}.func.fmt::pad") in _calls(edges)    # qualified
+
+
+def test_call_edges_carry_resolution_and_lines():
+    _, edges = _graph({"a.tcl": "proc h {} {}\nproc c {} {\n    h\n    h\n    ext_cmd\n}\n"})
+    a = f"{_P}/file/a.tcl"
+    resolved = edges[("CALLS", f"{a}.func.c", f"{a}.func.h")].properties
+    assert resolved == {"resolution": "name", "lines": [3, 4]}
+    assert edges[("CALLS", f"{a}.func.c", "extern://tcl/ext_cmd")].properties["resolution"] == "external"
+
+
+def test_source_resolves_to_a_project_file_or_a_placeholder():
+    nodes, edges = _graph({
+        "tests/support/util.tcl": "",
+        "tests/test_helper.tcl": "source tests/support/util.tcl\nsource /usr/lib/tcl/x.tcl\nsource $dyn\n",
+    })
+    helper = f"{_P}/file/tests/test_helper.tcl"
+    imports = {b for (rel, a, b) in edges if rel == "IMPORTS" and a == helper}
+    assert imports == {f"{_P}/file/tests/support/util.tcl", "extern://tcl/file//usr/lib/tcl/x.tcl"}
+    assert nodes["extern://tcl/file//usr/lib/tcl/x.tcl"].properties["resolved"] is False
+
+
+def test_procs_are_functions_under_their_file():
+    nodes, edges = _graph({"a.tcl": "# Doc.\nproc h {x} {\n    return $x\n}\n"})
+    fn = nodes[f"{_P}/file/a.tcl.func.h"].properties
+    assert (fn["name"], fn["kind"], fn["doc"], fn["line_start"], fn["line_end"]) == ("h", "FUNCTION", "Doc.", 2, 4)
+    assert fn["linkage_key"] == "extern://tcl/h"
+    assert ("HAS_FUNCTION", f"{_P}/file/a.tcl", f"{_P}/file/a.tcl.func.h") in edges

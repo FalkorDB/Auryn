@@ -135,6 +135,43 @@ def _build_bash(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _build_tcl(repo: GitRepo) -> list[str]:
+    """6 valid commits: proc add/remove, call retarget, source add/drop, a test file's top-level
+    calls, a namespaced proc, file rename."""
+    shas = []
+
+    repo.write({
+        "lib.tcl": "proc helper {} {\n    puts hi\n}\n",
+        "app.tcl": "source lib.tcl\n\nproc foo {} {\n    bar\n}\n\nproc bar {} {\n    puts b\n}\n",
+        "t.tcl": "source app.tcl\n\ntest {x} {\n    foo\n}\n",
+    })
+    shas.append(repo.commit("c1 foo->bar; app sources lib; t.tcl's test calls foo"))
+
+    repo.write({"app.tcl": "proc foo {} {\n    baz\n}\n\nproc baz {} {\n    puts z\n}\n"})
+    shas.append(repo.commit("c2 remove bar, add baz; foo->baz; drop source"))
+
+    repo.write({
+        "util.tcl": "namespace eval u {\n    proc util {} {\n        puts u\n    }\n}\n",
+        "app.tcl": "source util.tcl\n\nproc foo {} {\n    baz\n    u::util\n}\n\nproc baz {} {\n    puts z\n}\n",
+    })
+    shas.append(repo.commit("c3 add util.tcl (namespaced); foo also calls u::util; source util"))
+
+    repo.rm("util.tcl")
+    repo.write({"app.tcl": "proc foo {} {\n    baz\n}\n\nproc baz {} {\n    puts z\n}\n"})
+    shas.append(repo.commit("c4 delete util.tcl; foo stops calling util"))
+
+    repo.mv("app.tcl", "main.tcl")
+    shas.append(repo.commit("c5 rename app.tcl->main.tcl"))
+
+    repo.write({"t.tcl": "test {x} {\n    baz\n    helper\n}\n"})
+    shas.append(repo.commit("c6 the test file now calls baz and helper"))
+
+    repo.write({"README.md": "# demo\n"})  # docs-only: no tcl change -> empty delta (noop coverage)
+    shas.append(repo.commit("c7 docs-only (no tcl change)"))
+
+    return shas
+
+
 def _build_typescript(repo: GitRepo) -> list[str]:
     """7 valid commits mirroring the python corpus: cross-file import+call, call retarget, add/delete
     file, rename file (path-keyed ids move), a class + method, and a docs-only no-op. c3 also adds an
@@ -1815,6 +1852,7 @@ _CORPORA = {
     "python": (_build_python, "diff_py"),
     "typescript": (_build_typescript, "diff_ts"),
     "bash": (_build_bash, "diff_bash"),
+    "tcl": (_build_tcl, "diff_tcl"),
     "c": (_build_c, "diff_c"),
     "cpp": (_build_cpp, "diff_cpp"),
     "go": (_build_go, "diff_go"),
