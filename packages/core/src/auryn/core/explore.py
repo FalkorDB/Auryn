@@ -58,6 +58,7 @@ from auryn.core import graph_queries as gq
 from auryn.core.embeddings.documents import CONTAINER_LABELS
 from auryn.core.graph_client import GraphWriter, _owned_by
 from auryn.core.registry import discover_git_languages
+from auryn.ingestors.docs.matching import MEMBER_LABELS
 
 DEFAULT_BUDGET = 4500  # tokens (~18K characters)
 _MAX_CHARS = 24_000
@@ -550,22 +551,31 @@ def _words(query: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _loosely_named(plan: ask_mod.Plan, named: str | None = None) -> bool:
-    """Whether the symbol (or, for an ambiguous plan, the name with several definitions: `named`) came
-    from a plain word (`cypher`), not a code-like name, in a question with other content words -- "how
-    is the cypher query generated" is about generating queries, not `cypher`."""
+def _loosely_named(plan: ask_mod.Plan, named: str | None = None, hits: list[cx.Hit] | None = None) -> bool:
+    """Whether the symbol (or, for an ambiguous plan, the name with several definitions: `named`, with
+    `hits`) came from a plain word (`cypher`), not a code-like name, in a question with other content
+    words -- "how is the cypher query generated" is about generating queries, not `cypher`. A name
+    written alone that only fields, properties or enum members have is a word too, as the docs layer
+    reads it, once the question has one other content word: "does Keel create each KubeBlocks Cluster"
+    is not about a struct's `KubeBlocks` field, nor "which functions does ADR 0012 name" about `name`."""
     named = named or plan.named or ""
-    acronym = named.isalpha() and named.isupper() and len(named) <= 5  # SQL, UI, API
-    if f"`{named}`" in plan.query or (ask_mod._CODE_NAME.search(named) and not acronym):
+    if f"`{named}`" in plan.query:
         return False
-    return len([w for w in _words(plan.query) if w not in named.lower()]) >= 2
+    others = len([w for w in _words(plan.query) if w not in named.lower()])
+    hits = hits if hits is not None else [plan.sym] if plan.sym is not None else []
+    if hits and "." not in named and all(h.label in MEMBER_LABELS for h in hits):
+        return others >= 1
+    acronym = named.isalpha() and named.isupper() and len(named) <= 5  # SQL, UI, API
+    if ask_mod._CODE_NAME.search(named) and not acronym:
+        return False
+    return others >= 2
 
 
 def _loosely_ambiguous(graph, plan: ask_mod.Plan) -> bool:
     """Whether the question names an ambiguous plain word (`user`, defined five times) among other
     content words: the question is about those words, not about choosing one `user`."""
-    named, _pool = _ambiguous_name(graph, plan.cands)
-    return named is not None and _loosely_named(plan, named)
+    named, pool = _ambiguous_name(graph, plan.cands)
+    return named is not None and _loosely_named(plan, named, pool)
 
 
 _POOL_PER_SEARCH = 40  # symbols the full-text search and each name search add to the pool

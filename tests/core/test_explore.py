@@ -553,6 +553,29 @@ def test_an_ambiguous_plain_word_in_a_longer_question_searches_the_words(graph, 
     assert explore.explore(graph, "retry", roots=[commented]).count("one of 2 named 'retry'") == 2  # alone: both
 
 
+def test_a_name_only_a_field_has_is_a_word_in_a_longer_question(graph, commented):
+    # `Replica` is only a struct's field: "replica rows lag" is about lagging rows, as a doc reads it
+    graph.query("CREATE (m:Module {id:'mc', name:'cfg', file_path:'pkg/cfg.py'}), "
+                "(m)-[:HAS_CLASS]->(c:Class {id:'cc', name:'Settings', qualified_name:'pkg.cfg.Settings', line_start:1}), "
+                "(c)-[:HAS_FIELD]->(:Field {id:'cf', name:'Replica', qualified_name:'pkg.cfg.Settings.Replica', "
+                "line_start:2}), "
+                "(c)-[:HAS_FIELD]->(:Field {id:'cg', name:'Lag', qualified_name:'pkg.cfg.Settings.Lag', line_start:3}), "
+                "(:Module {id:'md', name:'db', file_path:'pkg/db.py'})-[:HAS_CLASS]->(:Class {id:'cd', name:'Db', "
+                "qualified_name:'pkg.db.Db', line_start:1})-[:HAS_FIELD]->(:Field {id:'ch', name:'Lag', "
+                "qualified_name:'pkg.db.Db.Lag', line_start:2})")
+    plan = ask_mod.route(graph, "why does the Replica read retry when rows lag", explore=True)
+    assert plan.sym is not None and plan.sym.props["name"] == "Replica"
+    text = explore.explore(graph, "why does the Replica read retry when rows lag", roots=[commented])
+    assert "comment L10: Rows from the replica can lag behind the primary" in text
+    # two fields named `Lag`, next to other content words: the words, not a choice of field
+    assert explore._about_words(graph, ask_mod.route(graph, "which docs talk about Lag", explore=True))
+    text = explore.explore(graph, "why does the read retry when replica rows Lag", roots=[commented])
+    assert "matches 2 symbols" not in text and "comment L10: Rows from the replica can lag" in text
+    # written as code, or alone, it is the field
+    assert "pkg.cfg.Settings.Replica" in explore.explore(graph, "where is `Replica` set", roots=[commented])
+    assert "pkg.cfg.Settings.Replica" in explore.explore(graph, "Replica", roots=[commented])
+
+
 @pytest.fixture()
 def documented(repo, graph):
     """Doc sections as the docs layer stores them (ADR 0009): one naming `sanitize`, three naming no code."""
