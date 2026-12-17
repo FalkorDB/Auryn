@@ -135,7 +135,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`. `AURYN_MCP_TOOLS=explore` advertises `ask` alone and makes it answer with the code itself: the verbatim, line-numbered source of what the question needs, checked against the files on disk, under the map of callers and callees, with the comment inside that code and the doc sections that explain it when the question's words match them. Set it where both the MCP server and Claude Code's hooks see it (for example the `env` block of Claude Code's settings), and have it set when you run `auryn install`, so the session note, the nudges and the installed skill point at `ask` too.
+`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
 

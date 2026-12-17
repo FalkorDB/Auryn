@@ -50,13 +50,6 @@ def _reap_test_embedded_servers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _default_tool_profile(monkeypatch):
-    """A developer's own AURYN_MCP_TOOLS (e.g. `explore`) changes the server's tools and the hooks'
-    text; tests run on the default profile unless they set one themselves."""
-    monkeypatch.delenv("AURYN_MCP_TOOLS", raising=False)
-
-
-@pytest.fixture(autouse=True)
 def _default_doc_settings(monkeypatch):
     """A developer's own AURYN_DOC_LINKS (`all`) or AURYN_DOC_COPIES (`keep`) changes which doc mentions
     link and which documents are read; tests run on the defaults unless they set one themselves."""

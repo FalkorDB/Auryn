@@ -159,23 +159,8 @@ def graph_name_for(cwd: Path) -> str | None:
 
 def note(root: Path) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
-    every codebase question (edits included), the exact load step for the deferred tools (none
-    under the explore profile, whose one tool is always loaded), a read-only-what-it-points-to
-    rule, and propagation into subagent prompts."""
-    from auryn.core import explore_profile
-
-    if explore_profile.enabled():  # one tool, whose answer is the source itself (core/explore.py)
-        # No ToolSearch step: install marks the server alwaysLoad, and naming the step makes agents
-        # spend a turn on it.
-        return (
-            f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
-            f"read for ANY question about this codebase, including before editing code, call "
-            f"mcp__auryn__ask with a short question about one thing: a symbol or file name, \"what calls X\", "
-            f"\"what does X call\", \"which docs mention X\" (split a bigger question into several asks). It "
-            f"returns the code itself, line-numbered like Read, and caller lists from the graph: treat them as "
-            f"read and edit from them, without grepping for the same names again; read files only for lines "
-            f"it doesn't show. Put this rule in every subagent prompt that explores code."
-        )
+    every codebase question (edits included), the exact load step for the deferred tools, a
+    read-only-what-it-points-to rule, and propagation into subagent prompts."""
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "

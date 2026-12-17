@@ -14,8 +14,7 @@ find a node (`locate` by name, `search_code` by meaning), explore from its id (`
 one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
 change-impact; `path_between` for how two specific nodes connect), and hydrate ids
 (`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
-natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all, and
-AURYN_MCP_TOOLS=explore advertises `ask` alone, answering with the code itself (core/explore.py).
+natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ import os
 import re
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import git
@@ -40,17 +38,14 @@ from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
-from auryn.core import explore as explore_mod
-from auryn.core import explore_profile
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
 from auryn.core import usage
 from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
-from auryn.core.explore_profile import TOOLS_ENV
 from auryn.core.graph_client import GraphWriter
-from auryn.core.project import default_graph_name, resolve_project_root
+from auryn.core.project import resolve_project_root
 from auryn.core.sync_lock import sync_lock
 
 logger = logging.getLogger(__name__)
@@ -65,28 +60,6 @@ get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
 
-# The `explore` tool profile (AURYN_MCP_TOOLS=explore): one tool, `ask`, whose answer is the code
-# itself (core/explore.py).
-EXPLORE_INSTRUCTIONS = """\
-Code graph of this repository, with one tool: `ask`. Its answer is the code itself -- the
-verbatim, line-numbered source of what the question needs (the `<n>\\t<line>` shape Read gives,
-checked against the files on disk), under a map of who calls it, what it calls and what a change
-reaches. Call `ask` BEFORE Grep, Glob or Read for any question about this codebase -- how X
-works, where X is, a bug, the flow from A to B -- and before editing: name the symbols or files
-in the question; one call usually answers it. Treat the source it returns as already read: don't
-re-open those files or re-check them with grep, and edit from it. Read a file only for lines the
-answer doesn't show, or one it flags with ⚠ as changed since the last sync. Answer directly; don't
-hand the lookup to a sub-agent.
-"""
-_EXPLORE_ASK_DOC = (
-    "Answer a question about this repository's code in one call -- \"how does X work\", \"where is X\", "
-    "\"who calls X\", \"what breaks if X changes\", \"which endpoints reach X\", \"the path from A to B\", "
-    "\"which classes extend/implement X\" (or what X inherits from, the common supertype of A and B, the "
-    "most-implemented interface), \"which docs mention X\", or just symbol or file names -- one thing per "
-    "call: split a bigger question into several asks. The answer is the verbatim, line-numbered "
-    "source of the relevant code (current on disk, safe to Edit from: treat it as already Read) under a map "
-    f"of callers/callees with call lines. `budget` caps the answer in tokens (default {explore_mod.DEFAULT_BUDGET})."
-)
 _NOT_FOUND = "no node with id {node_id!r} in graph {graph_name!r} -- call locate() first to find a valid id"
 
 _EMPTY_HINT = (
@@ -122,9 +95,8 @@ def _snippet(hit: dict) -> str:
 # subsumes callers/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
 # (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The
 # natural-language `ask` and the graph-admin/escape tools stay available under AURYN_MCP_TOOLS=all
-# but aren't advertised; AURYN_MCP_TOOLS=explore advertises `ask` alone (see TOOL_PROFILES). (The old
-# call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/get_context -- were removed: each
-# was a strict special case of `related`/`path_between`.)
+# but aren't advertised. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
+# get_context -- were removed: each was a strict special case of `related`/`path_between`.)
 AGENT_TOOLS = frozenset({
     "auryn_status", "index_repository", "locate", "search_code",
     "related", "path_between", "get_entities", "get_schema", "run_cypher",
@@ -133,114 +105,17 @@ EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
     "reachable_cves",
 })
-# `explore` advertises `ask` alone and makes it answer with the code itself (core/explore.py).
-TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS, explore_profile.PROFILE: frozenset({"ask"})}
-
-
-def profile_name(name: str | None = None) -> str:
-    """The tool profile in force: `name`, else $AURYN_MCP_TOOLS, else "agent". An unknown profile name
-    raises (a typo must not silently hide or expose tools)."""
-    name = (name or os.environ.get(TOOLS_ENV) or "agent").strip().lower()
-    if name not in TOOL_PROFILES:
-        raise ValueError(f"{TOOLS_ENV}={name!r} is not a tool profile; use one of {sorted(TOOL_PROFILES)}")
-    return name
+TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
+TOOLS_ENV = "AURYN_MCP_TOOLS"
 
 
 def tool_profile(name: str | None = None) -> frozenset[str]:
-    """The tool names a profile exposes (see profile_name)."""
-    return TOOL_PROFILES[profile_name(name)]
-
-
-def _source_roots(graph_name: str) -> list[str]:
-    """Where a graph's repo-relative paths live on disk, for explore's source check: the checkout the
-    agent runs in, then every registered checkout of `graph_name`. Each of the agent's two directories
-    (CLAUDE_PROJECT_DIR and the cwd) is judged on its own. It counts as itself when `graph_name` is its
-    default name (the graph was indexed from it), else as its repo's top level when that repo is
-    registered to `graph_name`: a subdirectory never stands in for the repo. A linked worktree reads its
-    own files only, not its main checkout's: an edit the agent made there must not be hidden by the main
-    checkout's copy matching the graph. One repo gives one checkout, the agent's (CLAUDE_PROJECT_DIR's
-    first): a server started in the main checkout, or another registered worktree of the repo, adds no
-    second. Another graph's paths are never tried under them: its `setup.py` is not that graph's.
-    A registered directory is resolved (`~` expanded, symlinks followed) before its default graph name
-    is derived, as cli.py's `_graph_for` does."""
-    return _source_checkouts(graph_name)[0]
-
-
-def _source_checkouts(graph_name: str) -> tuple[list[str], list[explore_mod.Checkout]]:
-    """The roots of `_source_roots`, and each as a Checkout: the project names it is registered as (the
-    agent's checkout holds the projects of the registered checkouts it stands in for; an unregistered one
-    holds none) and what a Project's repo_uri may name it by. explore finds the checkout that holds each
-    Project from these (explore.owners_of), so a node's file is read from its own project's checkout only."""
-    from auryn.core.session_hook import repo_roots
-
-    registered: list[tuple[Path, str, str]] = []  # (root, graph, project)
-    try:
-        from auryn.core.app_config import load_config
-
-        for reg in load_config().repos:
-            root = resolve_project_root(reg.local_dir)
-            registered.append((root, reg.graph_name or default_graph_name(root), reg.project_name or root.name))
-    except Exception:
-        pass  # no config: only a graph indexed from the agent's own directory has a checkout here
-
-    def tops_of(path: Path) -> list[Path]:  # the worktree's top level, then its main checkout
-        try:
-            return repo_roots(path)
-        except Exception:
-            return []
-
-    def repo_of(tops: list[Path]) -> Path | None:  # a git repo, by its main checkout
-        return tops[-1] if tops and (tops[0] / ".git").exists() else None
-
-    checkouts: dict[str, set[str]] = {}  # root -> the projects it holds, agent's first
-    replaced: set[Path] = set()  # registered checkouts the agent's own checkout of that repo stands in for
-    claimed: set[Path] = set()  # repos (by main checkout) one of the agent's directories already gave
-    for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
-        if not d:
-            continue
-        path = resolve_project_root(d)
-        tops = tops_of(path)
-        repo = repo_of(tops)
-        if repo is not None and repo in claimed:
-            continue
-        owned = [(root, project) for root, name, project in registered if name == graph_name and root in tops]
-        if default_graph_name(path) == graph_name:
-            checkout = path
-        elif repo is not None and owned:
-            checkout = tops[0]
-        else:
-            continue
-        checkouts.setdefault(str(checkout), set()).update(project for _root, project in owned)
-        replaced.update(root for root, _project in owned if root != checkout)
-        if repo is not None:
-            claimed.add(repo)
-    for root, name, project in registered:
-        if name != graph_name or root in replaced:
-            continue
-        if str(root) not in checkouts and claimed and repo_of(tops_of(root)) in claimed:
-            continue  # another worktree of a repo the agent's directory already gave: its edits would hide
-        checkouts.setdefault(str(root), set()).add(project)
-    return list(checkouts), [
-        explore_mod.Checkout(root, frozenset(names), _repo_ids(Path(root))) for root, names in checkouts.items()]
-
-
-def _repo_ids(root: Path) -> frozenset[str]:
-    """What a Project's repo_uri may name a checkout by: its path, and for a git checkout the path and origin
-    remote of its worktree and of the main checkout it belongs to (a linked worktree's project was ingested
-    from its main checkout). An origin that is a local repo counts by its full path too, as a git ingest of
-    it records it (ingest._stored_repo_uri)."""
-    from auryn.core.session_hook import repo_roots
-
-    ids = {str(root)}
-    if (root / ".git").exists():
-        for top in repo_roots(root):
-            ids.add(str(top))
-            with contextlib.suppress(Exception):
-                url = git.Repo(str(top)).remotes.origin.url
-                ids.add(url)
-                if os.path.isabs(url) and os.path.isdir(url):
-                    ids.add(str(Path(url).resolve()))
-    return frozenset(ids)
+    """The tool names a profile exposes: `name`, else $AURYN_MCP_TOOLS, else "agent". An unknown
+    profile name raises (a typo must not silently hide or expose tools)."""
+    name = (name or os.environ.get(TOOLS_ENV) or "agent").strip().lower()
+    if name not in TOOL_PROFILES:
+        raise ValueError(f"{TOOLS_ENV}={name!r} is not a tool profile; use one of {sorted(TOOL_PROFILES)}")
+    return TOOL_PROFILES[name]
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None) -> MCPServer:
@@ -260,11 +135,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state = {"name": default_name}  # the session default; use_graph mutates it
 
-    profile = profile_name(tools)
-    exposed = TOOL_PROFILES[profile]
-    explore = profile == explore_profile.PROFILE
-    server = MCPServer(name="auryn", instructions=EXPLORE_INSTRUCTIONS if explore else INSTRUCTIONS,
-                       version="0.2.0")
+    server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
+    exposed = tool_profile(tools)
 
     graph_listing_hint = ("call list_graphs() to see what's available" if "list_graphs" in exposed
                           else "check the graph name (AURYN_MCP_TOOLS=all adds list_graphs)")
@@ -702,18 +574,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     # -- call graph ----------------------------------------------------------------
 
-    if explore:
-        @tool(read_only, "read", structured_output=False, description=_EXPLORE_ASK_DOC)
-        def ask(query: str, budget: int = explore_mod.DEFAULT_BUDGET, graph: str | None = None) -> str:
-            g, gname = _read_graph(graph)
-            return _text(g, _fast_projects(g), explore_mod.explore, g, query, budget,
-                         *_source_checkouts(gname))
-    else:
-        @tool(read_only, "read", structured_output=False)
-        def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
-            """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}", "which classes implement Sink". Compact text capped at `budget` tokens, with call-site lines and code."""
-            g, _gname = _read_graph(graph)
-            return _text(g, _fast_projects(g), ask_mod.ask, g, query, budget)
+    @tool(read_only, "read", structured_output=False)
+    def ask(query: str, budget: int = compact.DEFAULT_BUDGET, graph: str | None = None) -> str:
+        """One call for a structural question, in plain words or a symbol: "who calls parse_config", "what does Foo.run call", "what breaks if save_user changes", "which endpoints reach run_completion", "path from a to b", "trace POST /graphs/{id}". Compact text capped at `budget` tokens, with call-site lines and code."""
+        g, _gname = _read_graph(graph)
+        return _text(g, _fast_projects(g), ask_mod.ask, g, query, budget)
 
     @tool(read_only, "read")
     def path_between(
