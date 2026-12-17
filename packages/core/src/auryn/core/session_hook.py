@@ -170,9 +170,11 @@ def note(root: Path) -> str:
         return (
             f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
             f"read for ANY question about this codebase, including before editing code, call "
-            f"mcp__auryn__ask with the question in plain words or the symbol/file names. It returns the "
-            f"code itself, line-numbered like Read: treat it as read and edit from it; read files only for "
-            f"lines it doesn't show. Put this rule in every subagent prompt that explores code."
+            f"mcp__auryn__ask with a short question about one thing: a symbol or file name, \"what calls X\", "
+            f"\"what does X call\", \"which docs mention X\" (split a bigger question into several asks). It "
+            f"returns the code itself, line-numbered like Read, and caller lists from the graph: treat them as "
+            f"read and edit from them, without grepping for the same names again; read files only for lines "
+            f"it doesn't show. Put this rule in every subagent prompt that explores code."
         )
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (

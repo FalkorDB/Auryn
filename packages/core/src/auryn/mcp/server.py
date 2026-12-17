@@ -82,7 +82,8 @@ _EXPLORE_ASK_DOC = (
     "Answer a question about this repository's code in one call -- \"how does X work\", \"where is X\", "
     "\"who calls X\", \"what breaks if X changes\", \"which endpoints reach X\", \"the path from A to B\", "
     "\"which classes extend/implement X\" (or what X inherits from, the common supertype of A and B, the "
-    "most-implemented interface), or just symbol or file names. The answer is the verbatim, line-numbered "
+    "most-implemented interface), \"which docs mention X\", or just symbol or file names -- one thing per "
+    "call: split a bigger question into several asks. The answer is the verbatim, line-numbered "
     "source of the relevant code (current on disk, safe to Edit from: treat it as already Read) under a map "
     f"of callers/callees with call lines. `budget` caps the answer in tokens (default {explore_mod.DEFAULT_BUDGET})."
 )

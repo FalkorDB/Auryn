@@ -260,7 +260,7 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
             if explore_profile.enabled():
                 return (
                     lead + f'mcp__auryn__ask("{name}") returns its source, line-numbered like Read, with its '
-                    f"callers and callees in one call -- or ask in plain words (\"how does {name} work\"); "
+                    f"callers and callees in one call -- or a short question about it (\"what calls {name}\"); "
                     f"treat what it returns as read."
                 )
             return (
@@ -282,8 +282,8 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
         ).result_set
         if rows and explore_profile.enabled():
             return (f"[auryn] {rows[0][0]} is in the code graph. mcp__auryn__ask(\"{rows[0][0]}\") returns its "
-                    "current source, line-numbered like Read, with what it defines -- or ask a question about it "
-                    "in plain words; treat what it returns as read.")
+                    "current source, line-numbered like Read, with what it defines -- or a short question about "
+                    "one thing in it; treat what it returns as read.")
         if rows:
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "

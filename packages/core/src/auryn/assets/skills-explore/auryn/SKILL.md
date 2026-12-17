@@ -9,11 +9,13 @@ The repository is indexed into a code graph exposed by the `auryn` MCP server, w
 `ask`. Its answer is the code itself.
 
 **Rule:** before your first Grep, Glob or source-file read for any question about this codebase --
-including before editing code -- call `ask` with the question in plain words, or with the symbol
-or file names you care about. One call usually answers it.
+including before editing code -- call `ask` with a short question about one thing: a symbol or
+file name, "what calls X", "what does X call", "which docs mention X". Split a bigger question
+into several such asks; one call usually answers each.
 
 - The source `ask` returns is numbered like Read and current on disk: treat it as already read,
-  cite its lines, and edit from it. Don't re-open those files or re-check them with grep.
+  cite its lines, and edit from it. Don't re-open those files or re-check them -- or its caller
+  lists -- with grep.
 - Read a file only for lines the answer doesn't show, or one it flags with ⚠ as changed since
   the last sync.
 - Answer directly; don't hand the lookup to a sub-agent. Put this rule in any subagent prompt
