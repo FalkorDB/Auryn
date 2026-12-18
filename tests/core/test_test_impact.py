@@ -2244,3 +2244,8 @@ def test_a_selections_time_counts_the_timed_tests_only():
     sel = test_impact.Selection(tests={AREA: ["why"]})
     assert _selection_time(known, sel, listed=[AREA, "t::untimed"]) == \
         {"timed_tests": 1, "all_s": 2.0, "selected_timed": 1, "selected_s": 2.0}
+    # every case the runner lists selected, by case: the whole family's time is spent
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"], PERIM + "[2]": ["always"]})
+    listed = [AREA, PERIM + "[1]", PERIM + "[2]"]
+    assert _selection_time(known, sel, listed=listed) == \
+        {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}

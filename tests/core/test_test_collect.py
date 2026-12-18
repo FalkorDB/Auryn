@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 from auryn.core import test_collect
@@ -157,11 +158,47 @@ def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypat
             return subprocess.CompletedProcess(cmd, 0, "".join(_json.dumps(m) + "\n" for m in msgs), "")
         return real(cmd, cwd, env, timeout)
 
+    # each binary's run covers its own line of src/lib.rs: the library line 1, the binary line 2
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("a\nb\nc\n")
+    cov = tmp_path / "fake-llvm-cov"
+    cov.write_text('#!/bin/sh\nfor a; do exe=$a; done\n'
+                   'case "$exe" in *lib-*) n=1 ;; *) n=2 ;; esac\n'
+                   f'printf "SF:{tmp_path}/src/lib.rs\\nDA:$n,1\\nend_of_record\\n"\n')
+    cov.chmod(0o755)
     monkeypatch.setattr(tc, "_sh", fake)
-    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: "true")
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: str(cov) if name == "llvm-cov" else "true")
     out = tc.Collected()
     tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), out, False, lambda *_: None)
     assert [rid.rsplit("::", 1)[1] for rid in out.durations] == ["t"]
+    t = next(iter(out.durations))
+    assert out.coverage[t] == {"src/lib.rs": {1, 2}}  # both binaries' lines, not the last run's
+
+
+def test_go_pass_lines_are_read_without_rescanning_blank_output():
+    assert test_collect._go_passed("TestOne", "=== RUN   TestOne\n    --- PASS: TestOne (0.00s)\nPASS\n")
+    assert not test_collect._go_passed("TestOne", "--- SKIP: TestOne (0.00s)\n")
+    start = time.monotonic()
+    assert not test_collect._go_passed("TestOne", "\n" * 60000 + "--- SKIP: TestOne (0.00s)\n")
+    assert time.monotonic() - start < 1.0  # crossing lines, `\s*` took ~6 s here
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="test-impact collection is POSIX-only")
+def test_vitest_times_a_file_only_when_a_test_of_it_passed(tmp_path):
+    fake = _FAKE_VITEST.replace(
+        '"status": "passed"}]}',
+        '"status": "passed", "startTime": 1000, "endTime": 1500, '
+        '"assertionResults": [{"status": os.environ.get("CASE", "passed")}]}]}').replace("sys.exit(1)", "sys.exit(0)")
+    assert fake != _FAKE_VITEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake, "a.test.ts": ""})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="", command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.durations == {"a.test.ts": 0.5}
+    runner.env = {"CASE": "skipped"}  # every test of the file skipped: it ran none
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == [] and out.durations == {}
 
 
 def test_family_times_need_every_listed_case():

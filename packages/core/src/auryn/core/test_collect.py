@@ -862,6 +862,12 @@ def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) ->
     return bins
 
 
+def _go_passed(name: str, output: str) -> bool:
+    """Whether a `-test.v` run reports test `name` passed (a `t.Skip` one exits 0 too). The indent
+    before `---` is spaces or tabs only: `\\s*` would cross lines, scanning blank output again and again."""
+    return re.search(rf"^[ \t]*--- PASS: {re.escape(name)} ", output, re.M) is not None
+
+
 def _go_exec_name(import_path: str) -> str:
     """The name go gives a package's test binary: the import path's last element, or the one
     before it when the last is a major version, v2 or later, as go's isVersionElement has it
@@ -914,7 +920,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                            f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), _env(r), r.timeout)
                 ok = res.returncode == 0
                 # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
-                passed = ok and re.search(rf"^\s*--- PASS: {re.escape(name)} ", res.stdout, re.M) is not None
+                passed = ok and _go_passed(name, res.stdout)
             except subprocess.TimeoutExpired:
                 ok = passed = False
             return f"{pkg}::{name}", prof, ok, time.monotonic() - start if passed else None
@@ -1107,7 +1113,10 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         failed = 0
         measured: list[tuple[str, float]] = []  # an id built into two binaries runs twice: both count
         for rid, cov, ok, secs in _parallel(one, list(enumerate(jobs)), r.jobs, log):
-            out.coverage[rid] = cov
+            # an id built into two binaries (a module in a library and a binary): both runs' lines
+            mine = out.coverage.setdefault(rid, {})
+            for path, ls in cov.items():
+                mine.setdefault(path, set()).update(ls)
             if ok and secs is not None:
                 measured.append((rid, secs))
             if not ok:
@@ -1297,7 +1306,9 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 elif not mine and results:  # a prefix sibling ran instead: neither outcome nor coverage is its
                     return rid, None, True, "gone", None
                 # the file's own run, as Vitest reports it (start to end, in ms); not the process's
-                if mine and all(isinstance(t.get(k), (int, float)) for t in mine for k in ("startTime", "endTime")):
+                # only when a test of it passed: a file whose tests were all skipped ran none
+                if mine and all(isinstance(t.get(k), (int, float)) for t in mine for k in ("startTime", "endTime")) \
+                        and any(a.get("status") == "passed" for t in mine for a in t.get("assertionResults") or ()):
                     secs = sum(t["endTime"] - t["startTime"] for t in mine) / 1000
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):

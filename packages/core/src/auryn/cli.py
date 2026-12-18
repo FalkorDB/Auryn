@@ -1477,11 +1477,18 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
     if sel.run_all:
         chosen = dict(secs)
     else:
-        cases = {test_impact._PARAMS.sub("", rid) for rid in sel.tests if test_impact._PARAMS.sub("", rid) != rid}
+        def cases(ids):  # bare id -> its parameter cases among `ids`
+            out: dict[str, set[str]] = {}
+            for rid in ids:
+                if test_impact._PARAMS.sub("", rid) != rid:
+                    out.setdefault(test_impact._PARAMS.sub("", rid), set()).add(rid)
+            return out
+        picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):
-            if rid in sel.tests:
+            # the test itself, or every case the runner lists of it
+            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
                 chosen[rid] = s
-            elif rid in cases:  # some of its cases only
+            elif rid in picked:  # some of its cases only
                 del secs[rid]
     if not secs:
         return None
