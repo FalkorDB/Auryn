@@ -375,7 +375,7 @@ def _owned_ids(id_prefix: str) -> dict[str, str]:
 
 
 def _owned_by(node_id: str, project_ids: tuple[str, ...]) -> bool:
-    """Whether `node_id` is one of `project_ids`, or continues it at a `/` or `.` boundary."""
+    """Whether `node_id` is one of `project_ids`, or continues it at a `/` or a `.` boundary."""
     return any(node_id == p or node_id.startswith((p + "/", p + ".")) for p in project_ids)
 
 
