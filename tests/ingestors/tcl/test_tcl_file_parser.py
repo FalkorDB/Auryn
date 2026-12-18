@@ -154,10 +154,16 @@ def test_braced_and_quoted_proc_names():
 
 
 def test_unbraced_proc_bodies_are_scripts():
-    rf = _parse('proc p {} helper\nproc q {} "other [at_definition]"\n')
+    rf = _parse('proc p {} helper\nproc q {} "other"\n')
     assert _calls(rf.functions[0]) == {"helper"}
-    assert "other" in _calls(rf.functions[1])
-    assert _calls(rf) == {"at_definition"}  # a quoted body's substitution runs when `proc` does
+    assert _calls(rf.functions[1]) == {"other"}
+
+
+def test_a_proc_body_built_by_substitution_is_not_the_procs():
+    # `make_body` runs when `proc` does (the file's call); the script it builds is unknown.
+    rf = _parse('proc p {} [make_body]\nproc q {} "other [at_definition]"\n')
+    assert _calls(rf.functions[0]) == set() and _calls(rf.functions[1]) == set()
+    assert _calls(rf) == {"make_body", "at_definition"}
 
 
 def test_call_namespace_is_the_procs_own():
@@ -165,3 +171,50 @@ def test_call_namespace_is_the_procs_own():
                 "namespace eval ns {\n    helper\n}\n")
     assert {(c.namespace, c.name) for c in rf.functions[0].calls} == {("ns", "helper"), ("", "glob_one")}
     assert {(c.namespace, c.name) for c in rf.calls} == {("ns", "helper")}
+
+
+def test_backslash_newline_ends_a_bare_word():
+    assert _calls(_parse("helper\\\n    1\n")) == {"helper"}
+
+
+def test_special_forms_are_recognized_by_their_static_name():
+    rf = _parse('"proc" h1 {} {}\n"source" lib.tcl\nnamespace eval {ns} {proc h2 {} {}}\n'
+                'namespace eval ns2 "proc h3 {} {}"\n')
+    assert [f.name for f in rf.functions] == ["h1", "ns::h2", "ns2::h3"]
+    assert [s.path for s in rf.sources] == ["lib.tcl"]
+
+
+def test_a_source_path_is_not_a_call():
+    assert _calls(_parse("source {lib.tcl}\nsource [make_path]\n")) == {"make_path"}
+
+
+def test_command_names_are_arbitrary_static_strings():
+    rf = _parse("proc + {a b} {expr {$a + $b}}\n+ 1 2\n")
+    assert [f.name for f in rf.functions] == ["+"]
+    assert _calls(rf) == {"+"}
+
+
+def test_rooted_calls_are_marked():
+    rf = _parse("::helper\nhelper\n")
+    assert {(c.name, c.rooted) for c in rf.calls} == {("helper", True), ("helper", False)}
+
+
+def test_lsort_command_runs_its_callback():
+    rf = _parse("lsort -command compare $items\nlsort -command {cmp2 x} $l\nlsort {not_a_call b}\n")
+    assert _calls(rf) == {"compare", "cmp2"}
+
+
+def test_builtins_unbraced_script_arguments_are_scripts():
+    rf = _parse('catch helper\nif {1} "h2" else h4\nafter 100 tick\neval run_it x\nwhile {1} h3\n'
+                "catch $dyn\nafter cancel $id\n")
+    assert _calls(rf) == {"helper", "h2", "h4", "tick", "run_it", "h3"}
+
+
+def test_braced_data_is_literal_except_in_expr():
+    rf = _parse("set t {[helper]}\nexpr {[counted] > 0}\nregexp {[a-z]+} $s\nset u [real]\n")
+    assert _calls(rf) == {"counted", "real"}
+
+
+def test_deep_nesting_never_raises():
+    rf = _parse("a " + "{a " * 5000 + "}" * 5000 + "\nb " + "[" * 5000 + "\n")
+    assert "a" in _calls(rf)

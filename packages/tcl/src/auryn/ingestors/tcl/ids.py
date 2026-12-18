@@ -13,8 +13,17 @@ def project_id(project_name: str) -> str:
     return f"tcl://{project_name}"
 
 
+def norm_path(path: str) -> str:
+    """A path as File ids, `File.path` and the incremental scope keys spell it: `/`-separated,
+    without a leading `./` -- but keeping a file name's own leading dot (`.helper.tcl`)."""
+    path = path.replace(chr(92), "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
 def file_id(proj_id: str, rel_path: str) -> str:
-    return f"{proj_id}/file/{rel_path.replace(chr(92), '/').lstrip('./')}"
+    return f"{proj_id}/file/{norm_path(rel_path)}"
 
 
 def function_id(file_id_: str, name: str) -> str:
