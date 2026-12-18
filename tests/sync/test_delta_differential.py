@@ -135,6 +135,53 @@ def _build_bash(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _build_tcl(repo: GitRepo) -> list[str]:
+    """9 valid commits: proc add/remove, call retarget, source add/drop, a test file's top-level
+    calls, a namespaced proc, file rename, a second definition of a called name, a sourced file
+    appearing."""
+    shas = []
+
+    repo.write({
+        "lib.tcl": "proc helper {} {\n    puts hi\n}\n",
+        "app.tcl": "source lib.tcl\n\nproc foo {} {\n    bar\n}\n\nproc bar {} {\n    puts b\n}\n",
+        "t.tcl": "source app.tcl\n\ntest {x} {\n    foo\n}\n",
+    })
+    shas.append(repo.commit("c1 foo->bar; app sources lib; t.tcl's test calls foo"))
+
+    repo.write({"app.tcl": "proc foo {} {\n    baz\n}\n\nproc baz {} {\n    puts z\n}\n"})
+    shas.append(repo.commit("c2 remove bar, add baz; foo->baz; drop source"))
+
+    repo.write({
+        "util.tcl": "namespace eval u {\n    proc util {} {\n        puts u\n    }\n}\n",
+        "app.tcl": "source util.tcl\n\nproc foo {} {\n    baz\n    u::util\n}\n\nproc baz {} {\n    puts z\n}\n",
+    })
+    shas.append(repo.commit("c3 add util.tcl (namespaced); foo also calls u::util; source util"))
+
+    repo.rm("util.tcl")
+    repo.write({"app.tcl": "proc foo {} {\n    baz\n}\n\nproc baz {} {\n    puts z\n}\n"})
+    shas.append(repo.commit("c4 delete util.tcl; foo stops calling util"))
+
+    repo.mv("app.tcl", "main.tcl")
+    shas.append(repo.commit("c5 rename app.tcl->main.tcl"))
+
+    repo.write({"t.tcl": "test {x} {\n    baz\n    helper\n}\n"})
+    shas.append(repo.commit("c6 the test file now calls baz and helper"))
+
+    repo.write({"dup.tcl": "proc helper {} {\n    puts dup\n}\n"})
+    shas.append(repo.commit("c6b a second helper: t.tcl (untouched) now reaches both"))
+
+    repo.write({"t.tcl": "source missing.tcl\n\ntest {x} {\n    baz\n    helper\n}\n"})
+    shas.append(repo.commit("c6c t.tcl sources a file that doesn't exist yet"))
+
+    repo.write({"missing.tcl": "set v 1\n"})
+    shas.append(repo.commit("c6d the sourced file appears (no procs): t.tcl's IMPORTS binds"))
+
+    repo.write({"README.md": "# demo\n"})  # docs-only: no tcl change -> empty delta (noop coverage)
+    shas.append(repo.commit("c7 docs-only (no tcl change)"))
+
+    return shas
+
+
 def _build_typescript(repo: GitRepo) -> list[str]:
     """7 valid commits mirroring the python corpus: cross-file import+call, call retarget, add/delete
     file, rename file (path-keyed ids move), a class + method, and a docs-only no-op. c3 also adds an
@@ -248,9 +295,26 @@ def _build_c(repo: GitRepo) -> list[str]:
     repo.write({"greet_dup.c": "int greet(int v) { return v; }\n"})
     shas.append(repo.commit("c8 second file defines greet (an already-lined caller) -> its edges lose lines"))
 
+    # a callback handed on before any project function has its name (no edge), then defined in a
+    # file of its own: the untouched caller now binds to it (`_value_refs`), as a full resolve does
+    repo.write({"pool.c": "int start(void) { return spawn(worker_main); }\n"})
+    shas.append(repo.commit("c9 start hands on worker_main, defined nowhere yet"))
+    repo.write({"worker.c": "int worker_main(void) { return 0; }\n"})
+    shas.append(repo.commit("c10 worker_main defined: start's reference binds"))
+    # the reference becomes a parameter of that name: the edge goes
+    repo.write({"pool.c": "int start(int worker_main) { return spawn(worker_main); }\n"})
+    shas.append(repo.commit("c11 worker_main shadowed by a parameter"))
+
+    # a callback named before anything declares it, then only a prototype arrives (a header):
+    # a full resolve binds to the prototype, so must the delta
+    repo.write({"loop.c": "int tick(void) { return every(on_tick); }\n"})
+    shas.append(repo.commit("c12 tick hands on on_tick, declared nowhere"))
+    repo.write({"tick.h": "int on_tick(void);\n"})
+    shas.append(repo.commit("c13 a header declares on_tick: tick's reference binds"))
+
     # docs-only: no C change at all -> C delta must be empty
     repo.write({"README.md": "# demo\n"})
-    shas.append(repo.commit("c9 docs-only (no C change)"))
+    shas.append(repo.commit("c14 docs-only (no C change)"))
 
     return shas
 
@@ -1815,6 +1879,7 @@ _CORPORA = {
     "python": (_build_python, "diff_py"),
     "typescript": (_build_typescript, "diff_ts"),
     "bash": (_build_bash, "diff_bash"),
+    "tcl": (_build_tcl, "diff_tcl"),
     "c": (_build_c, "diff_c"),
     "cpp": (_build_cpp, "diff_cpp"),
     "go": (_build_go, "diff_go"),
@@ -1869,10 +1934,9 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
     walk_and_assert(falkordb_connection, repo, cache, refs, project=project, label=f"{lang} adversarial")
 
 
-
 def test_authored_delete_keeps_a_dotted_prefix_sibling(tmp_path, falkordb_connection):
     """Deleting `foo.c` must not delete `foo.c.test.c`, whose File id continues `foo.c`'s past the
-    child separator (the delete honours the present-scope longest-prefix rule)."""
+    child separator (the authored engine's delete honours the present-scope longest-prefix rule)."""
     repo = GitRepo.init(tmp_path / "repo")
     repo.write({
         "foo.c": "static int s(void) { return 1; }\nint f(void) { return s(); }\n",
@@ -1883,6 +1947,7 @@ def test_authored_delete_keeps_a_dotted_prefix_sibling(tmp_path, falkordb_connec
     c2 = repo.commit("c2 delete foo.c")
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [c1, c2], project="diff_c_dotted",
                     label="c dotted sibling")
+
 
 def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
     """The c9-c25 hops are only a meaningful incremental==full check if a full ingest binds what each hop

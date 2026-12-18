@@ -125,3 +125,24 @@ def test_ingest_repository_owns_c(graph, tmp_path):
 
     assert "c" in [r.language for r in report.languages if r.result is not None]
     assert graph.query("MATCH (:Function {name:'shape_area'})-[:CALLS]->(:Function {name:'square'}) RETURN 1").result_set == [[1]]
+
+
+def test_a_body_edit_of_a_callbacks_sole_definer_pulls_no_callers(graph, tmp_path):
+    """`pool.c` hands `worker_main` on; `worker.c` alone defines it. A body-only edit of worker.c
+    re-emits worker.c, whose name was already resolved: pool.c's edge stands, so the displacement
+    hook pulls nothing. Removing worker.c while another file now defines worker_main does pull pool.c."""
+    from auryn.ingestors.c import ids
+    from auryn.ingestors.c.file_parser import parse_source
+    from auryn.ingestors.c.incremental import _c_value_ref_callers
+
+    src = tmp_path / "proj"
+    src.mkdir()
+    (src / "pool.c").write_text("int start(void) { return spawn(worker_main); }\n")
+    (src / "worker.c").write_text("int worker_main(void) { return 0; }\n")
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(src), project_name="prj")
+    proj = ids.project_id("prj")
+    edited = parse_source(b"int worker_main(void) { return 1; }\n", "worker.c")
+    assert _c_value_ref_callers(w, proj, [edited], []) == set()
+    moved = parse_source(b"int worker_main(void) { return 1; }\n", "moved.c")
+    assert _c_value_ref_callers(w, proj, [moved], [ids.file_id(proj, "worker.c")]) == {ids.file_id(proj, "pool.c")}
