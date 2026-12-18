@@ -609,3 +609,23 @@ def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(mo
     full = repo.head.commit.hexsha
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", full, "--json"])
     assert res.exit_code == 0 and json.loads(res.stdout)["run_all"], res.output
+
+
+def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_path):
+    """A recording's failed tests rerun on every pull request: the output names them, not only counts."""
+    from auryn.core import test_collect
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "t.py").write_text("".join(f"def test_{i:02d}():\n    pass\n\n\n" for i in range(23)))
+    _commit_all(_repo(root), "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    failed = [f"t.py::test_{i:02d}" for i in range(23)]
+    res = test_collect.Collected(listed=failed, coverage={f: {} for f in failed}, failed=failed)
+    monkeypatch.setattr(test_collect, "runners", lambda root: [object()])
+    monkeypatch.setattr(test_collect, "collect", lambda *a, **k: res)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code == 0, (out.output, repr(out.exception))
+    line = next(ln for ln in out.output.splitlines() if ln.startswith("failed: "))
+    assert line.startswith("failed: t.py::test_00, t.py::test_01") and line.endswith("(+3 more)")
