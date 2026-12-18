@@ -2451,6 +2451,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                      if live(r) and _runnable(r, listed)]
             if found:
                 sel.add(found, f"{path} changed")
+                if scope in measured_set():
+                    # the folder's code is what the file builds or configures (src/Makefile): every
+                    # test that runs code under it too, wherever that test lives (tests/ beside src/)
+                    sel.add([r for r in covering_under(scope) if live(r) and _runnable(r, listed)],
+                            f"{path} changed (runs code under {scope}/)")
                 return True
             up = posixpath.dirname(scope)
             if up and up not in measured_set() and up not in test_dirs():
@@ -2460,6 +2465,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             scope = up
         sel.run_all.append(path)
         return True
+
+    def covering_under(scope: str) -> list[str]:
+        """Every test a coverage run saw run code under the folder `scope`."""
+        pre = scope + "/"
+        ids = [x.id for f, xs in spans.items() if f.startswith(pre) for x in xs]
+        ids += [m for f, m in modules.items() if f.startswith(pre)]
+        rows = _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                            "RETURN DISTINCT t.test_ids", ids)
+        return list(dict.fromkeys(r for (tids,) in rows for r in (tids or ())))
 
     tests_at: set[str] | None = None
 
