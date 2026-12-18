@@ -1199,6 +1199,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                                tests=tests)
     if dry_run:
         return
+    if res.failed:  # by name (also when the run errs): each reruns on every pull request until it passes
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
