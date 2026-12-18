@@ -2151,3 +2151,17 @@ def test_a_folders_build_file_also_runs_the_tests_of_its_code_elsewhere(graph, t
     sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
     assert "e2e/test_top.py::test_top" in sel.tests and "pkg/tests/test_lib.py::test_area" in sel.tests, sel.tests
     assert sel.run_all == []
+
+
+def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_process(graph, tmp_path):
+    """Code under the folder that runs once per process (at import, shared setup) is credited to the
+    first test only: a build file there runs every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "Makefile").write_text("all:\n\ttrue\n")
+    repo.git.add(A=True)
+    repo.index.commit("mk", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
+    sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
+    assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
