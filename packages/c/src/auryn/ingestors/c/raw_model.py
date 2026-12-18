@@ -120,4 +120,7 @@ class RawFile:
     enums: list[RawEnum] = field(default_factory=list)
     typedefs: list[RawTypedef] = field(default_factory=list)
     globals: list[RawGlobal] = field(default_factory=list)
+    # every object a file-scope declaration names (`int a, b;`, `static int (*cb)(void);`): what a
+    # reference of that name in this file means instead of a function
+    objects: list[str] = field(default_factory=list)
     macros: list[RawMacro] = field(default_factory=list)

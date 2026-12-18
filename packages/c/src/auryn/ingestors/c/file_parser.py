@@ -326,6 +326,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if en is not None:
                 rf.enums.append(en)
         elif kind == "declaration":
+            rf.objects.extend(x for d in child.children_by_field_name("declarator")
+                              if (x := declared_name(d, objects_only=True)))
             decl = child.child_by_field_name("declarator")
             fdecl = find_function_declarator(decl) if decl is not None else None
             if fdecl is not None:

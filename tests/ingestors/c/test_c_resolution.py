@@ -178,3 +178,19 @@ def test_value_refs_union_every_definition_of_a_function():
     nodes = _resolve({"a.c": "int start(void) { return spawn(worker_a); }\n",
                       "z.c": "int start(void) { return spawn(worker_z); }\n"})
     assert _by_name(nodes, "Function", "start").properties["_value_refs"] == ["worker_a", "worker_z"]
+
+
+def test_a_direct_call_in_any_body_makes_the_edge_a_call():
+    edges = _edges({"w.c": "int w(void) { return 0; }\n",
+                    "a.c": "int start(void) { return spawn(w); }\n",
+                    "z.c": "int start(void) { return w(); }\n"})
+    res = [e.properties["resolution"] for e in edges if e.rel_type == "CALLS"
+           and e.from_key["id"].endswith("/start") and e.to_key["id"].endswith("/w")]
+    assert res == ["name"]
+
+
+def test_every_file_scope_object_shadows_a_function_of_its_name():
+    for decl in ("int a, worker;", "static int (*worker)(void);", "int (*worker)[3];"):
+        src = {"w.c": "int worker(void) { return 0; }\n",
+               "b.c": f"{decl}\nint use_it(void) {{ return use(worker); }}\n"}
+        assert "worker" not in _lines_by_target(src, "use_it"), decl
