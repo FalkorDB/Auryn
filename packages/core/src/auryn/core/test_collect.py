@@ -641,7 +641,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
     if dry:
         return
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         data, junit, js = os.path.join(tmp, ".coverage"), os.path.join(tmp, "junit.xml"), os.path.join(tmp, "cov.json")
         run = run_cmd(junit)
         env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1"})  # leave the tree clean
@@ -853,7 +853,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         pkg, name = rid.split("::", 1)
         by_pkg[pkg].append(name)
     log(f"  {len(ids)} tests in {len(by_pkg)} packages; building their test binaries")
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         bins = _go_build_tests(go, module, list(by_pkg), cwd, env, r.timeout, tmp, out.errors, r.name)
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
@@ -1014,7 +1014,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     jobs = [j for j in jobs if r.want(j[0])]
     log(f"  {len(jobs)} tests in {len(binaries)} binaries; running each alone, {r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(repo_root)
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         def one(k_job):
             k, (rid, exe, name, pkg_dir) = k_job
             d = os.path.join(tmp, str(k))
@@ -1100,7 +1100,7 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     jest = _node_bin(repo_root, cwd, "jest", r)
     listing = jest + ["--listTests"]
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         reporter, results = os.path.join(tmp, "auryn-reporter.js"), os.path.join(tmp, "results")
         # the babel provider: per-file coverage is in each result (V8's is merged at the end only);
         # the json report goes to our folder, leaving the project's coverage folder alone
@@ -1198,7 +1198,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     log(f"  {len(ids)} test files {'to run' if r.subset else 'listed'}; running each alone, "
         f"{r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(repo_root)
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         def one(k_id):
             k, rid = k_id
             dest = os.path.join(tmp, str(k))
@@ -1264,7 +1264,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     log(f"  {len(ids)} tests listed; running each alone, {r.jobs or os.cpu_count()} at a time")
     paths = test_impact._RepoPaths(cwd)
     suffix = {"lcov": ".info", "cobertura": ".xml", "go": ".cov"}.get(r.format, ".out")
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         def one(k_id):
             k, rid = k_id
             f = os.path.join(tmp, f"{k}{suffix}")
@@ -1320,7 +1320,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         tool = shlex.split(r.command)
     else:
         tool = _jvm_tool(cwd, gradle, _env(r).get("PATH"))
-    with tempfile.TemporaryDirectory(prefix="auryn-cov-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         rec, init = os.path.join(tmp, "rec"), os.path.join(tmp, "auryn-init.gradle")
         if gradle:
             run = tool + ["test", "--continue", "--init-script", init]
