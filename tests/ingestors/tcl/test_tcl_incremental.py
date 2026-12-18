@@ -199,6 +199,11 @@ CASES: list[Case] = [
          lambda r: _write(r, {"src/ns1.tcl": "proc 1ns::helper {} {}\n"}),
          ChangeSet(added=["src/ns1.tcl"]),
          extra_baseline={"src/use1.tcl": "1ns::helper\n"}),
+    Case("edit_beside_speculative",  # the seed keeps ns::sh speculative: usesh's `sh` still reaches the global sh
+         lambda r: _edit(r, "src/usesh.tcl", "    sh\n", "    sh\n    # edited\n"),
+         ChangeSet(modified=["src/usesh.tcl"]),
+         extra_baseline={"src/spec.tcl": "accept_data {proc ns::sh {} {}}\n", "src/glob.tcl": "proc sh {} {}\n",
+                         "src/usesh.tcl": "namespace eval ns {\n    sh\n}\n"}),
     Case("add_leading_dot_twin",  # `.lib.tcl` is its own file, not `lib.tcl`
          lambda r: _write(r, {"src/.lib.tcl": "proc dotlib {} {}\n"}),
          ChangeSet(added=["src/.lib.tcl"])),
@@ -228,7 +233,7 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 g.delete()
 
 
-@pytest.mark.parametrize("other_name", [_PROJECT + "2", _PROJECT + "/library"])
+@pytest.mark.parametrize("other_name", [_PROJECT + "2", _PROJECT + "/library", _PROJECT + "/file/library"])
 def test_incremental_sees_only_its_own_project(other_name, falkordb_connection, tmp_path):
     """Another project whose name extends this one's (`equiv_tcl2`, or `equiv_tcl/library`) shares
     the graph: an incremental resync must not resolve against its files, as a full one doesn't."""
@@ -276,3 +281,29 @@ def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):
     finally:
         with suppress(Exception):
             g.delete()
+
+
+def test_removing_the_last_tcl_file_empties_its_subgraph(graph, tmp_path):
+    """The last Tcl file going drops Tcl to zero files: the sync still runs and leaves no Tcl node."""
+    import git as _git
+
+    from auryn.core import ingest
+    origin = tmp_path / "lasttcl"
+    origin.mkdir()
+    repo = _git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    (origin / "only.tcl").write_text("proc p {} {}\n")
+    (origin / "README").write_text("x\n")
+    repo.git.add(A=True)
+    a = repo.index.commit("A").hexsha
+    (origin / "only.tcl").unlink()
+    repo.git.add(A=True)
+    b = repo.index.commit("B").hexsha
+    cache = tmp_path / "cache"
+    ingest.ingest_repository(GraphWriter(graph), str(origin), ref=a, project_name="lasttcl", cache_root=cache)
+    assert graph.query("MATCH (n) WHERE n.id STARTS WITH 'tcl://' RETURN count(n)").result_set[0][0] > 0
+    ingest.ingest_repository(GraphWriter(graph), str(origin), ref=b, project_name="lasttcl", cache_root=cache)
+    left = graph.query("MATCH (n) WHERE n.id STARTS WITH 'tcl://' RETURN labels(n), n.id").result_set
+    assert left == [], left

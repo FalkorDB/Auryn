@@ -33,14 +33,10 @@ _CONTAINMENT_RELS = ("HAS_FILE", "HAS_FUNCTION")
 _SYMBOL_REF_RELS = ("CALLS",)
 
 
-def _range(prefix: str) -> tuple[str, str]:
-    return prefix, prefix + chr(0xFFFF)
-
-
-def _project_range(proj_id: str) -> tuple[str, str]:
-    """The id range of exactly this project's Files and Functions: `tcl://app/file/...`, not
-    `tcl://app2/...` nor a project named `app/library` (`tcl://app/library/file/...`)."""
-    return _range(ids.file_id(proj_id, ""))
+# Exactly this project's Files and Functions, by its own HAS_FILE edges: an id range can't tell
+# `tcl://app/file/...` from a project named `app/file/library` (`tcl://app/file/library/file/...`).
+_FILES = "MATCH (:Project {id: $pid})-[:HAS_FILE]->(f:File) "
+_FUNCTIONS = "MATCH (:Project {id: $pid})-[:HAS_FILE]->(o:File)-[:HAS_FUNCTION]->(f:Function) "
 
 
 def _scope_key(path: str) -> str:
@@ -97,16 +93,15 @@ def _tcl_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed
         for (nid,) in ro_rows_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids RETURN n.id",
                                       {"ids": list(table)}, "ids"):
             table.pop(nid, None)  # already in the graph: not new
-    lo, hi = _project_range(proj_id)
     out: set[str] = set()
 
     tails = {name.rsplit("::", 1)[-1] for name in new_fns.values()}
     if tails & BUILTIN_COMMANDS or not all(map(resolution.is_plain_name, new_fns.values())):
         return {fid for (fid,) in writer.ro_query(
-            "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set}
+            _FILES + "RETURN f.id", {"pid": proj_id}).result_set}
     if tails:
         same = [fid for name, fid in writer.ro_query(
-            "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi RETURN f.name, f.id", {"lo": lo, "hi": hi}
+            _FUNCTIONS + "RETURN f.name, f.id", {"pid": proj_id}
         ).result_set if name.rsplit("::", 1)[-1] in tails]
         out |= {x for (x,) in ro_rows_chunked(
             writer, "MATCH (x)-[:CALLS]->(f:Function) WHERE f.id IN $ids RETURN DISTINCT x.id", {"ids": same}, "ids")}
@@ -129,28 +124,29 @@ def read_graph_index(
     which matches by path/suffix/basename) and the project functions whose bare name is in `names`
     (what the blast radius calls). A File is excluded by its exact id and a Function by its owning
     File (HAS_FUNCTION) -- never by id prefix, which would also exclude `lib.tcl.test.tcl` for
-    `lib.tcl`. `extern://` placeholders sort outside the project id range, so the range scan skips
-    them for free, and the range is the project's `file/` tier, so `tcl://app2/...` isn't `app`'s."""
+    `lib.tcl`. Both read through the Project's own HAS_FILE edges: no `extern://` placeholder, and
+    no other project's nodes (`tcl://app2/...`, or a project named `app/file/lib`)."""
     excluded = {ids.file_id(proj_id, k) for k in exclude_keys}
-    lo, hi = _project_range(proj_id)
     index = resolution.GraphIndex()
 
     for path, fid in writer.ro_query(
-        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.path, f.id", {"lo": lo, "hi": hi}
+        _FILES + "RETURN f.path, f.id", {"pid": proj_id}
     ).result_set:
         if fid not in excluded:
             index.files_by_norm.append((_scope_key(path), fid))
 
     # Every project proc, indexed by its name and, for a namespaced one, by its namespace tails
-    # (resolution's fallback). Tcl projects hold few procs, so one range scan is cheap -- and a
+    # (resolution's fallback). Tcl projects hold few procs, so one scan is cheap -- and a
     # `name IN $names` seek can't find `ns::helper` for a call to `helper`.
     wanted = set(names)
-    for name, fid, owner in writer.ro_query(
-        "MATCH (o:File)-[:HAS_FUNCTION]->(f:Function) WHERE f.id >= $lo AND f.id < $hi RETURN f.name, f.id, o.id",
-        {"lo": lo, "hi": hi},
+    for name, fid, owner, spec in writer.ro_query(
+        _FUNCTIONS + "RETURN f.name, f.id, o.id, f._speculative",
+        {"pid": proj_id},
     ).result_set:
         if owner in excluded:
             continue
+        if spec:
+            index.speculative_ids.add(fid)
         if name in wanted:
             index.func_ids_by_name.setdefault(name, []).append(fid)
         for alias in resolution.name_tails(name):

@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.tcl import ids
@@ -44,6 +44,7 @@ class GraphIndex:
     func_ids_by_name: dict[str, list[str]] = field(default_factory=dict)  # name -> [Function id]
     func_ids_by_alias: dict[str, list[str]] = field(default_factory=dict)  # namespace tail -> [Function id]
     files_by_norm: list[tuple[str, str]] = field(default_factory=list)    # (normalized path, File id)
+    speculative_ids: set[str] = field(default_factory=set)  # procs only ever defined in possible data
 
 
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -86,19 +87,23 @@ def _resolve(
     func_id_by: dict[tuple[str, str], str] = {}  # (file path, name) -> function id (emit files only)
     by_name: dict[str, list[str]] = defaultdict(list)  # name -> [function id]
     by_alias: dict[str, list[str]] = defaultdict(list)  # namespace tail (`c`, `b::c` of `a::b::c`) -> [id]
+    speculative: set[str] = set(seed.speculative_ids) if seed else set()
     if seed:
         for name, fids in seed.func_ids_by_name.items():
             by_name[name].extend(fids)
         for name, fids in seed.func_ids_by_alias.items():
             by_alias[name].extend(fids)
+    real_ids: set[str] = set()
     for rf in raw_files:
         for fn in rf.functions:
             fid = ids.function_id(file_ids[rf.path], fn.name)
+            (speculative if fn.speculative else real_ids).add(fid)
             func_id_by[(rf.path, fn.name)] = fid
             by_name[fn.name].append(fid)
             for alias in name_tails(fn.name):
                 by_alias[alias].append(fid)
 
+    speculative -= real_ids  # one real definition of an id makes it real
     # -- pass 1: function nodes + containment (landing nodes for pass 2) --------------------
     for rf in raw_files:
         for fn in rf.functions:
@@ -112,6 +117,7 @@ def _resolve(
                 "line_end": fn.line_end,
                 # ADR 0004: a proc is called by its qualified name from wherever its file is sourced.
                 "linkage_key": ids.extern_function_key(fn.name),
+                "_speculative": True if fid in speculative else None,  # for the incremental seed
             })
             yield GraphEdge("HAS_FUNCTION", "File", {"id": file_ids[rf.path]}, "Function", {"id": fid})
 
@@ -129,7 +135,7 @@ def _resolve(
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:
-                targets = _targets(call, by_name, by_alias)
+                targets = _targets(call, by_name, by_alias, speculative)
                 if targets is None:  # a Tcl built-in (or a non-identifier) no project proc defines
                     continue
                 if targets:  # resolved to a project function (bare-name, project-wide)
@@ -196,17 +202,22 @@ def _resolve(
                             {"resolution": "external"})
 
 
-def _targets(call, by_name: dict[str, list[str]], by_alias: dict[str, list[str]]) -> list[str] | None:
+def _targets(call, by_name: dict[str, list[str]], by_alias: dict[str, list[str]],
+             speculative: set[str] = frozenset()) -> list[str] | None:
     """The project procs a call can reach (sorted), [] for an external command, None for a Tcl
     built-in or a non-identifier name that no project proc defines. The namespace the call runs in
     comes first: inside `ns`, `helper` is `ns::helper` when that exists, wherever the global
     `helper` is defined. Then the exact name; a namespace tail only when nothing has that name
     (so `helper` never mixes the global `helper` with an unrelated `ns::helper`), and never for a
-    rooted `::helper` or for a built-in (`set` isn't `u::set`)."""
+    rooted `::helper` or for a built-in (`set` isn't `u::set`). A namespace proc found only in
+    possible data (`speculative`) shadows nothing: the global one stays a target beside it."""
     if call.namespace:
         qualified = by_name.get(f"{call.namespace}::{call.name}")
         if qualified:
-            return sorted(qualified)
+            if not all(q in speculative for q in qualified):
+                return sorted(qualified)
+            rest = _targets(replace(call, namespace=""), by_name, by_alias, speculative)
+            return sorted(set(qualified) | set(rest or ()))
     exact = by_name.get(call.name)
     if exact:
         return sorted(exact)
@@ -245,6 +256,8 @@ def _resolve_source(raw_path: str, files_by_norm: list[tuple[str, str]]) -> str 
     exact = sorted(fid for (norm, fid) in files_by_norm if norm == target)
     if exact:
         return exact[0]
+    if raw_path.startswith("/") or re.match(r"[A-Za-z]:[\\/]", raw_path):
+        return None  # an absolute path names no file of the checkout: no suffix/basename guess
     suffix = sorted(fid for (norm, fid) in files_by_norm if norm.endswith("/" + target))
     if suffix:
         return suffix[0]

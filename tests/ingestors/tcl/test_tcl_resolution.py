@@ -149,3 +149,20 @@ def test_a_definition_in_list_data_does_not_shadow_the_real_one():
         "t.tcl": "accept_data {proc helper {} {}}\nhelper\n",
     })
     assert (f"{_P}/file/t.tcl", f"{_P}/file/lib.tcl.func.helper") in _calls(edges)
+
+
+def test_a_speculative_namespace_proc_hides_no_global_one():
+    """`accept_data {proc ns::helper {} {}}` may never define `ns::helper`: a `helper` call inside
+    `ns` keeps its edge to the real global `helper` beside it."""
+    _, edges = _graph({
+        "lib.tcl": "proc helper {} {}\n",
+        "t.tcl": "accept_data {proc ns::helper {} {}}\nnamespace eval ns {\n    helper\n}\n",
+    })
+    got = {b for (a, b) in _calls(edges) if a == f"{_P}/file/t.tcl"}
+    assert f"{_P}/file/lib.tcl.func.helper" in got, got
+    assert f"{_P}/file/t.tcl.func.ns::helper" in got, got
+
+
+def test_an_absolute_source_path_binds_no_file_by_basename():
+    _, edges = _graph({"init.tcl": "proc i {} {}\n", "t.tcl": "source /usr/lib/tcl/init.tcl\n"})
+    assert ("IMPORTS", f"{_P}/file/t.tcl", f"{_P}/file/init.tcl") not in edges

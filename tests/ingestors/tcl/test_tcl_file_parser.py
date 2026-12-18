@@ -267,3 +267,10 @@ def test_a_quoted_proc_keeps_its_delimiter_in_its_source():
 
 def test_subst_nocommands_runs_no_command():
     assert _calls(_parse("subst -nocommands {[foo]}\nsubst {[bar]}\n")) == {"bar"}
+
+
+def test_procs_of_a_concatenated_script_keep_their_own_lines():
+    """`namespace eval ns {...} {...}` runs the words concatenated: each proc keeps its own lines."""
+    raw = parse_source(b"namespace eval ns {\n    proc a {} {}\n} {\n    proc b {} {\n    }\n}\n", "x.tcl")
+    spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
+    assert spans == {"ns::a": (2, 2), "ns::b": (4, 5)}, spans

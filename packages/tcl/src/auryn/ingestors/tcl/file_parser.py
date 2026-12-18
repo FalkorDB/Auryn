@@ -51,6 +51,8 @@ Line numbers are 1-based (matching the other ingestors)."""
 
 from __future__ import annotations
 
+import bisect
+
 import re
 from pathlib import Path
 
@@ -334,7 +336,7 @@ def _control_positions(name: str, words) -> tuple[set[int], set[int], int | None
 
 class _Src:
     """The text a script is read from: the file itself, or a script Tcl builds by concatenating
-    static words (`eval a {b c}`), whose calls all carry the line of its first word."""
+    static words (`eval a {b c}`), each offset of which maps back to its word's own line."""
 
     def __init__(self, text: str, line):
         self.reader, self.text, self.line = _Reader(text), text, line
@@ -385,8 +387,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         lits = [_static(k, w) for k, w, _ in ws]
         if len(ws) > 1 and all(lit is not None for lit in lits):
             joined = " ".join(lits)
-            first = src.line(ws[0][2])
-            walk(_Src(joined, lambda _o: first), 0, len(joined), calls, inner_ns, depth + 1, spec)
+            starts, at = [], 0  # each fragment's offset in `joined`, mapped back to its own word
+            for lit in lits:
+                starts.append(at)
+                at += len(lit) + 1
+
+            def line_of(o: int) -> int:
+                i = bisect.bisect_right(starts, o) - 1
+                return src.line(ws[i][2] + min(o - starts[i], len(lits[i])))
+
+            walk(_Src(joined, line_of), 0, len(joined), calls, inner_ns, depth + 1, spec)
             return
         for (k, w, woff), lit in zip(ws, lits):
             if lit is not None:
