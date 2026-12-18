@@ -435,7 +435,14 @@ run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (l
 format = "lcov"
 jobs = 4
 timeout = 600
+always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the repository's root) every `tests-for` selects
 ```
+
+`always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
+test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
+every selection (matched against the runner's list with `--test-list`, else the recorded tests;
+never a test the change deletes). It is read from the side `tests-for` selects -- `--head`'s commit,
+the index with `--staged` -- and a malformed rule is an error, not skipped.
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
