@@ -1409,8 +1409,12 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
         '[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true {id} {coverage_out}"\nalways = ["tests/unit/fuzz*"]\n'
         '[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true"\nalways = "one.tcl"\n')
     from auryn.core import test_collect
-    assert [r.always for r in test_collect.runners(str(tmp_path))] == [["tests/unit/fuzz*"], ["one.tcl"]]
-    (tmp_path / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true"\nalways = [1]\n')
+    text = (tmp_path / ".auryn" / "tests.toml").read_text()
+    assert test_collect.always_patterns(text) == ["tests/unit/fuzz*", "one.tcl"]
+    bad = '[[runner]]\nkind = "command"\nlist = "ls"\nrun = "true {id} {coverage_out}"\nalways = [1]\n'
     import pytest
     with pytest.raises(ValueError, match="always"):
-        test_collect.runners(str(tmp_path))
+        test_collect.always_patterns(bad)
+    # a selection-only rule never blocks recording coverage
+    (tmp_path / ".auryn" / "tests.toml").write_text(bad)
+    assert len(test_collect.runners(str(tmp_path))) == 1
