@@ -139,3 +139,13 @@ def test_a_non_identifier_name_binds_only_to_its_proc():
     _, edges = _graph({"a.tcl": "proc + {a b} {}\n+ 1 2\nlist_head {1 2}\n"})
     a = f"{_P}/file/a.tcl"
     assert {t for s, t in _calls(edges) if s == a} == {f"{a}.func.+", "extern://tcl/list_head"}
+
+
+def test_a_definition_in_list_data_does_not_shadow_the_real_one():
+    """`accept_data {proc helper {} {}}` may never define `helper`: the file's `helper` call also
+    reaches the library's (an extra edge is safe, a missing one is not)."""
+    _, edges = _graph({
+        "lib.tcl": "proc helper {} {}\n",
+        "t.tcl": "accept_data {proc helper {} {}}\nhelper\n",
+    })
+    assert (f"{_P}/file/t.tcl", f"{_P}/file/lib.tcl.func.helper") in _calls(edges)

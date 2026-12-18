@@ -33,6 +33,10 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the `#` comment lines directly above the `proc`
     line_start: int = 0
     line_end: int = 0
+    speculative: bool = False
+    """Defined in a braced argument of a command not known to run it (`test "x" {proc h ...}`, or
+    list data passed to a user proc): it may never be defined, so it doesn't shadow a same-named
+    proc of another file for its own file's calls."""
 
 
 @dataclass

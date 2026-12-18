@@ -17,7 +17,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
 from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.tcl.git_sync import sync_at
@@ -196,6 +195,10 @@ CASES: list[Case] = [
          lambda r: _write(r, {"src/plus.tcl": "proc + {a b} {}\n"}),
          ChangeSet(added=["src/plus.tcl"]),
          extra_baseline={"src/useplus.tcl": "+ 1 2\n"}),
+    Case("add_non_identifier_namespace",  # `1ns::helper` had no edge (no placeholder) until defined
+         lambda r: _write(r, {"src/ns1.tcl": "proc 1ns::helper {} {}\n"}),
+         ChangeSet(added=["src/ns1.tcl"]),
+         extra_baseline={"src/use1.tcl": "1ns::helper\n"}),
     Case("add_leading_dot_twin",  # `.lib.tcl` is its own file, not `lib.tcl`
          lambda r: _write(r, {"src/.lib.tcl": "proc dotlib {} {}\n"}),
          ChangeSet(added=["src/.lib.tcl"])),
@@ -221,15 +224,14 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
         assert not problems, f"incremental != full for {case.id!r}:\n" + "\n".join(problems)
     finally:
         for g in (g_inc, g_full):
-            try:
+            with suppress(Exception):
                 g.delete()
-            except Exception:
-                pass
 
 
-def test_incremental_sees_only_its_own_project(falkordb_connection, tmp_path):
-    """Another project whose name extends this one's (`equiv_tcl2` vs `equiv_tcl`) shares the graph:
-    an incremental resync must not resolve against its files, as a full one doesn't."""
+@pytest.mark.parametrize("other_name", [_PROJECT + "2", _PROJECT + "/library"])
+def test_incremental_sees_only_its_own_project(other_name, falkordb_connection, tmp_path):
+    """Another project whose name extends this one's (`equiv_tcl2`, or `equiv_tcl/library`) shares
+    the graph: an incremental resync must not resolve against its files, as a full one doesn't."""
     other = tmp_path / "other"
     _write(other, {"src/only2.tcl": "proc only2 {} {}\n"})
     root = tmp_path / "own"
@@ -237,7 +239,7 @@ def test_incremental_sees_only_its_own_project(falkordb_connection, tmp_path):
 
     def full_other(graph):
         src = LocalDirectorySource(other)
-        sync_at(GraphWriter(graph), src, src.tree_sha(), project_name=_PROJECT + "2", repo_uri="test://tcl2", ref=None)
+        sync_at(GraphWriter(graph), src, src.tree_sha(), project_name=other_name, repo_uri="test://tcl2", ref=None)
 
     g_inc = falkordb_connection.select_graph(f"equiv_tcl_inc_{uuid4().hex}")
     g_full = falkordb_connection.select_graph(f"equiv_tcl_full_{uuid4().hex}")
@@ -272,7 +274,5 @@ def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):
         assert stats.files_parsed < 6, f"expected a partial re-parse, parsed {stats.files_parsed}/6"
         assert stats.files_cached == 6 - stats.files_parsed
     finally:
-        try:
+        with suppress(Exception):
             g.delete()
-        except Exception:
-            pass

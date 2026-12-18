@@ -20,7 +20,7 @@ from auryn.ingestors.tcl.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.tcl.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.tcl.schema import NODE_SCHEMAS
 
-__all__ = ["ChangeSet", "TCL_SPEC", "read_graph_index", "incremental_tcl_sync"]
+__all__ = ["TCL_SPEC", "ChangeSet", "incremental_tcl_sync", "read_graph_index"]
 
 # Edge classification for the engine (see core/incremental_scoped.read_scoped_fingerprints):
 #  - containment (target-owned): the structural spine. HAS_FILE's target File and HAS_FUNCTION's
@@ -38,8 +38,9 @@ def _range(prefix: str) -> tuple[str, str]:
 
 
 def _project_range(proj_id: str) -> tuple[str, str]:
-    """The id range of exactly this project's nodes: `tcl://app/...`, not `tcl://app2/...`."""
-    return _range(proj_id + "/")
+    """The id range of exactly this project's Files and Functions: `tcl://app/file/...`, not
+    `tcl://app2/...` nor a project named `app/library` (`tcl://app/library/file/...`)."""
+    return _range(ids.file_id(proj_id, ""))
 
 
 def _scope_key(path: str) -> str:
@@ -100,7 +101,7 @@ def _tcl_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed
     out: set[str] = set()
 
     tails = {name.rsplit("::", 1)[-1] for name in new_fns.values()}
-    if tails & BUILTIN_COMMANDS or not all(map(resolution.is_plain_name, tails)):
+    if tails & BUILTIN_COMMANDS or not all(map(resolution.is_plain_name, new_fns.values())):
         return {fid for (fid,) in writer.ro_query(
             "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set}
     if tails:
@@ -129,7 +130,7 @@ def read_graph_index(
     (what the blast radius calls). A File is excluded by its exact id and a Function by its owning
     File (HAS_FUNCTION) -- never by id prefix, which would also exclude `lib.tcl.test.tcl` for
     `lib.tcl`. `extern://` placeholders sort outside the project id range, so the range scan skips
-    them for free, and the range ends at the project's `/` so `tcl://app2/...` isn't `app`'s."""
+    them for free, and the range is the project's `file/` tier, so `tcl://app2/...` isn't `app`'s."""
     excluded = {ids.file_id(proj_id, k) for k in exclude_keys}
     lo, hi = _project_range(proj_id)
     index = resolution.GraphIndex()

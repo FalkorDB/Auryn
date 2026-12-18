@@ -125,7 +125,7 @@ def _resolve(
         edges_by_caller: dict[str, dict[str, GraphEdge]] = {}
         callers = [(func_id_by[(rf.path, fn.name)], "Function", fn.calls) for fn in rf.functions]
         callers.append((file_ids[rf.path], "File", rf.calls))  # the file's own top-level code
-        own_ids = {func_id_by[(rf.path, fn.name)] for fn in rf.functions}
+        own_ids = {func_id_by[(rf.path, fn.name)] for fn in rf.functions if not fn.speculative}
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:

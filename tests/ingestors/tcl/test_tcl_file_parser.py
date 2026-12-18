@@ -218,3 +218,52 @@ def test_braced_data_is_literal_except_in_expr():
 def test_deep_nesting_never_raises():
     rf = _parse("a " + "{a " * 5000 + "}" * 5000 + "\nb " + "[" * 5000 + "\n")
     assert "a" in _calls(rf)
+
+
+def test_tailcall_target_is_a_call():
+    rf = _parse("proc wrapper {} {tailcall helper 1}\n")
+    assert _calls(rf.functions[0]) == {"helper"}
+
+
+def test_eval_uplevel_after_concatenate_their_script_words():
+    rf = _parse("eval {set x 1;} helper\nuplevel 1 {set y 2;} h2\nafter 10 {set z 3;} tick\n"
+                "eval puts hello\n")
+    assert _calls(rf) == {"helper", "h2", "tick"}  # `hello` is an argument of `puts`
+
+
+def test_after_with_a_dynamic_delay_runs_its_script():
+    assert _calls(_parse("after $delay tick\nafter cancel $id\n")) == {"tick"}
+
+
+def test_namespace_eval_concatenates_its_script_words():
+    rf = _parse("namespace eval ns {proc first {} {}; } {proc second {} {}}\n"
+                "namespace eval ns2 {proc} {p {} {helper}}\n")
+    assert [f.name for f in rf.functions] == ["ns::first", "ns::second", "ns2::p"]
+    assert _calls(rf.functions[2]) == {"helper"}
+
+
+def test_switch_branch_bodies_are_scripts_and_patterns_are_not():
+    rf = _parse("switch -- $x {ok helper default fallback}\n"
+                "switch -glob $y {\n    a* {h2}\n    b - c h3\n}\n"
+                "switch $z pat1 h4 {pat 2} {h5} default -\n")
+    assert _calls(rf) == {"helper", "fallback", "h2", "h3", "h4", "h5"}
+
+
+def test_proc_name_and_formals_substitutions_are_the_defining_scopes():
+    rf = _parse("proc [make_name] {} {inner}\nproc p [make_formals] {helper}\n")
+    assert [f.name for f in rf.functions] == ["p"]
+    assert _calls(rf.functions[0]) == {"helper"}
+    assert _calls(rf) == {"make_name", "inner", "make_formals"}
+
+
+def test_a_brace_inside_a_bare_word_of_a_substitution_is_literal():
+    assert _calls(_parse("test [list a{b] {helper}\n")) == {"test", "helper"}
+
+
+def test_a_quoted_proc_keeps_its_delimiter_in_its_source():
+    (fn,) = _parse('"proc" h {} {}\n').functions
+    assert fn.source == '"proc" h {} {}'
+
+
+def test_subst_nocommands_runs_no_command():
+    assert _calls(_parse("subst -nocommands {[foo]}\nsubst {[bar]}\n")) == {"bar"}
