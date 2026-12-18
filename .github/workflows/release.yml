@@ -20,6 +20,12 @@ name: release
 # `claude plugin validate --strict claude-plugin` on Claude Code 2.1.328 or later; older versions
 # reject plugin.json's `network` field as unknown (they still install and load the plugin).
 #
+# The Antigravity Marketplace plugin is also version-pinned. In the same PR, update
+# antigravity-plugin/plugin.json and its `falkordb-auryn[embedded]==` pin in mcp_config.json, then
+# copy and adapt the skill from that release tag. tests/test_antigravity_plugin.py checks the pin
+# and package.
+# Validate it with `agy plugin validate antigravity-plugin`.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.
