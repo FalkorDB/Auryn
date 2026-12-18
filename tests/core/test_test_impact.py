@@ -175,6 +175,81 @@ def test_a_new_function_is_reached_through_its_callers(graph, tmp_path):
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
 
 
+def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(graph, tmp_path):
+    """A `resolution: reference` CALLS edge (a function handed on as a value: a callback, a
+    thread's entry) selects the tests of the function handing it on, but doesn't show it runs:
+    the function stays flagged uncovered (and, in an unmeasured file, the folder fallback still runs)."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ()-[r:CALLS]->(f {name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    assert "handed on as a value" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
+def test_a_reference_alone_keeps_the_folder_fallback(graph, tmp_path):
+    """An unmeasured function whose only caller hands it on as a value: the handing function's
+    tests are selected, but they may never run it -- the folder fallback still runs (the tests
+    around it: test_perimeter, which only the fallback selects)."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "extra").mkdir()
+    (root / "pkg" / "extra" / "cb.py").write_text("def cb():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cb", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (a {name: 'area'}), (c {name: 'cb'}) CREATE (a)-[:CALLS {resolution: 'reference'}]->(c)")
+    sel = test_impact.select_tests(graph, {"pkg/extra/cb.py": [(2, 2)]}, source_root=str(root))
+    assert "may reach cb" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" in sel.tests and len(sel.uncovered) == 1
+
+
+def test_a_reference_path_walks_past_a_covered_caller(graph, tmp_path):
+    """`area` hands new `twice` on, and `perimeter` hands `area` on. test_area saw `area` run, not
+    `twice`, so the walk keeps going: test_perimeter, covering the function that hands `area` on
+    (it may run it later, after its test saw it), is selected too."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ()-[r:CALLS]->(f {name: 'twice'}) SET r.resolution = 'reference'")
+    graph.query("MATCH (p {name: 'perimeter'}), (a {name: 'area'}) CREATE (p)-[:CALLS {resolution: 'reference'}]->(a)")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter",
+                                 "pkg/tests/test_lib.py::test_area"], sel.tests
+
+
+def test_a_real_call_path_found_later_upgrades_a_reference_path(graph, tmp_path):
+    """`area` hands `twice` on (a reference) and also calls new `bridge`, which calls `twice`: the
+    longer all-call path through `bridge` shows `twice` runs, so it isn't flagged uncovered."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = (LIB.replace("return helper(w) * h", "return twice(bridge(helper(w))) * h")
+           + "\n\ndef twice(x):\n    return 2 * x\n\n\ndef bridge(x):\n    return twice(x)\n")
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice, bridge", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ({name: 'area'})-[r:CALLS]->({name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # twice only
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"] and sel.uncovered == []
+
+
 def test_coverage_survives_a_python_resync(graph, tmp_path):
     root, repo = _repo(tmp_path)
     _ingest(graph, root)
