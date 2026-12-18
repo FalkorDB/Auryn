@@ -1409,7 +1409,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not sel.run_all and not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         config = (read(new_rev)(config_path) if new_rev is not None
-                  else ((root / test_collect.CONFIG).read_text() if (root / test_collect.CONFIG).is_file() else None))
+                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
         try:
             always = test_collect.always_patterns(config) if config else []
         except ValueError as e:

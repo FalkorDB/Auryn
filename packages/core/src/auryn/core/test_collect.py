@@ -85,7 +85,6 @@ class Runner:
     want: object = field(default=lambda rid: True, repr=False)  # which listed tests to run
     subset: bool = False            # only some tests run (`want`): listing none of them is fine
     tests: set[str] | None = field(default=None, repr=False)  # the ids `want` keeps, for a subset run
-    always: list[str] = field(default_factory=lambda: [])  # test-id globs every PR runs (`list` is a field)
 
     def describe(self) -> str:
         where = self.root or "."
@@ -149,7 +148,7 @@ def runners(repo_root: str) -> list[Runner]:
                               command=r.get("command"), list=r.get("list"), run=r.get("run"),
                               format=r.get("format", "lcov"), jobs=int(r.get("jobs", 0)),
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
-                              always=_globs(r.get("always", []), i), why=CONFIG))
+                              why=CONFIG))
         return out
     return detect(repo_root)
 
