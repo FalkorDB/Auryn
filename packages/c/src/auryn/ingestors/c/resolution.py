@@ -431,7 +431,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                     if name in file_objects:  # `static int worker;` here: the object, not a function
                         continue
                     target = _resolve_call(name, rf, fid, scope)
-                    if target is None or target == func_id:
+                    if target is None:  # a function handing itself on keeps the edge, as recursion does
                         continue
                     if (func_id, target) not in seen_calls:
                         seen_calls.add((func_id, target))

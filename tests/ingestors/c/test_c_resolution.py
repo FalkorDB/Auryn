@@ -235,3 +235,9 @@ def test_a_prototype_only_function_clears_its_value_refs():
              if type(i).__name__ == "GraphNode" and i.label == "Function"}
     assert "_value_refs" in nodes["worker"] and nodes["worker"]["_value_refs"] is None
     assert nodes["start"]["_value_refs"] == ["worker"]
+
+
+def test_a_function_handing_itself_on_references_itself():
+    """`register_cb(worker)` inside `worker` keeps its reference edge, as a recursive call keeps its own."""
+    got = _lines_by_target({"a.c": "void worker(void) {\n  register_cb(worker);\n}\n"}, "worker")
+    assert got.get("worker") == [2], got
