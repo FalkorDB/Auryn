@@ -195,10 +195,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def value_use(n) -> bool:
         """An identifier in a value position: what a function name there hands on (a callback).
-        Through parentheses and a conditional's branches (`(fn)`, `flag ? a : b`), not its condition."""
+        Through parentheses, a conditional's branches (`(fn)`, `flag ? a : b`), not its condition, and
+        a comma expression's value -- its right operand (`(setup(), fn)`), not the discarded left."""
         par = n.parent
         while par is not None and (par.type == "parenthesized_expression" or (
-                par.type == "conditional_expression" and par.child_by_field_name("condition") != n)):
+                par.type == "conditional_expression" and par.child_by_field_name("condition") != n) or (
+                par.type == "comma_expression" and par.child_by_field_name("right") == n)):
             n, par = par, par.parent
         if par is None:
             return False

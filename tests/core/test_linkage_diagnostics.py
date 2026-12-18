@@ -14,7 +14,7 @@ import logging
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.core.linkage import reconcile_linkages
+from auryn.core.linkage import demote_cross_repo, demote_node, reconcile_linkages
 
 
 class _Result:
@@ -315,3 +315,51 @@ def test_absorbing_a_placeholder_keeps_a_reference_edge_a_reference(graph):
     reconcile_linkages(w, real_linkages=[key], placeholder_ids=[key])
     got = dict(graph.query("MATCH (c)-[e:CALLS]->({id:'real'}) RETURN c.id, e.resolution").result_set)
     assert got == {"hands_on": "reference", "calls_too": "name", "upgraded": "resolved"}, got
+
+
+def _round_trip(graph, demote):
+    """Repo B defines `worker`; repo A's callers point at it -- absorbed from A's placeholder, then
+    demoted when B's definer goes away, then absorbed again when B defines it once more."""
+    w = GraphWriter(graph)
+    key, real = "extern://c/worker", "c://b/worker.c/worker"
+    ph = GraphNode("Function", {"id": key}, {"name": "worker", "linkage_key": key, "resolved": False, "origin": "external"})
+    w.merge_node(GraphNode("Function", {"id": real}, {"name": "worker", "linkage_key": key}))
+    w.merge_node(ph)
+    for c, res in (("c://a/m.c/hands_on", "reference"), ("c://a/m.c/calls", "unresolved"),
+                   ("c://a/m.c/ref_then_call", "reference"), ("c://a/m.c/call_then_ref", "unresolved")):
+        w.merge_node(GraphNode("Function", {"id": c}, {"name": c.rsplit("/", 1)[1]}))
+        w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": key}, {"resolution": res}))
+    reconcile_linkages(w, real_linkages=[key], placeholder_ids=[key])
+    # before B goes away, A's ingest left a fresh placeholder edge beside two of the absorbed ones:
+    # demotion then merges onto it -- a real call on either side wins
+    w.merge_node(ph)
+    for c, res in (("c://a/m.c/ref_then_call", "unresolved"), ("c://a/m.c/call_then_ref", "reference")):
+        w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": key}, {"resolution": res}))
+    demote(w, real)
+    graph.query("MATCH (n {id: $id}) DELETE n", {"id": real})
+    demoted = dict(graph.query(f"MATCH (c)-[e:CALLS]->({{id:'{key}'}}) RETURN c.id, e.resolution").result_set)
+    w.merge_node(GraphNode("Function", {"id": real}, {"name": "worker", "linkage_key": key}))
+    reconcile_linkages(w, real_linkages=[key], placeholder_ids=[key])
+    healed = dict(graph.query(f"MATCH (c)-[e:CALLS]->({{id:'{real}'}}) RETURN c.id, e.resolution").result_set)
+    return demoted, healed
+
+
+_DEMOTED = {"c://a/m.c/hands_on": "reference", "c://a/m.c/calls": "external",
+            "c://a/m.c/ref_then_call": "unresolved", "c://a/m.c/call_then_ref": "external"}
+_HEALED = {"c://a/m.c/hands_on": "reference", "c://a/m.c/calls": "resolved",
+           "c://a/m.c/ref_then_call": "resolved", "c://a/m.c/call_then_ref": "resolved"}
+
+
+def test_demoting_a_node_keeps_a_reference_edge_a_reference(graph):
+    """absorb -> demote_node -> absorb: a callback handed on across repos stays `reference` through
+    the definer's removal and return, so test impact never reads it as a real call."""
+    demoted, healed = _round_trip(graph, lambda w, real: demote_node(w, "c://b", "Function", real))
+    assert demoted == _DEMOTED, demoted
+    assert healed == _HEALED, healed
+
+
+def test_forgetting_a_repo_keeps_a_reference_edge_a_reference(graph):
+    """absorb -> demote_cross_repo (forget) -> absorb: same as `demote_node`."""
+    demoted, healed = _round_trip(graph, lambda w, real: demote_cross_repo(w, ["c://b"]))
+    assert demoted == _DEMOTED, demoted
+    assert healed == _HEALED, healed
