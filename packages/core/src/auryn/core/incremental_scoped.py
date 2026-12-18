@@ -438,7 +438,7 @@ def incremental_sync(
     orphan_candidates: set[tuple[str, str]] = set()
     present_scope_ids = _established_scopes(writer, scope_id_to_key, removed_scope_ids, spec.child_sep,
                                             [scope_id_for(proj_id, p) for p in emit_paths],
-                                            path_to_hash, lambda p: scope_id_for(proj_id, p))
+                                            lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
@@ -735,7 +735,7 @@ def incremental_sync_authored(
     # a removed `foo.c` must not take `foo.c.test.c` along
     present_file_ids = _established_scopes(writer, scope_id_to_key, removed_file_ids, spec.child_sep,
                                            [scope_id_for(proj_id, p) for p in emit_paths],
-                                           path_to_hash, lambda p: scope_id_for(proj_id, p))
+                                           lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
@@ -1195,7 +1195,7 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
 
 # ── closure ──────────────────────────────────────────────────────────────────────────
 def _established_scopes(writer: GraphWriter, scope_ids, removed_ids, sep: str, emitted_ids,
-                        paths, scope_id_of) -> frozenset[str]:
+                        scope_id_of) -> frozenset[str]:
     """The present scopes that own nodes: the graph holds their own node (their last-good state,
     kept even while they fail to parse), or they parsed and are written by this sync. A present file
     with neither -- new, or renamed, and still broken, in any sync since -- must not keep a removed
@@ -1203,14 +1203,27 @@ def _established_scopes(writer: GraphWriter, scope_ids, removed_ids, sep: str, e
     continuing a removed scope's id can shield anything, so only those are looked up. The scope's own
     node is the one at its id that names its file (`path`, or Python's `file_path`): a removed file's
     node of the same id (Python's `foo.class.bar`, beside a file `foo.class.bar.py`) names another."""
-    cands = {s for s in scope_ids for r in removed_ids if s.startswith(r + sep)}
-    cands -= set(emitted_ids)
+    removed = set(removed_ids)
+    if not removed:
+        return frozenset(scope_ids)
+    emitted = set(emitted_ids)
+
+    def continues_a_removed(s: str) -> bool:  # probe s's own separator prefixes: O(depth), not O(removed)
+        i = s.rfind(sep)
+        while i > 0:
+            if s[:i] in removed:
+                return True
+            i = s.rfind(sep, 0, i + len(sep) - 1)
+        return False
+
+    cands = {s for s in scope_ids if s not in emitted and continues_a_removed(s)}
     if not cands:
         return frozenset(scope_ids)
-    path_of = {sid: p for p in paths if (sid := scope_id_of(p)) in cands}
     rows = ro_rows_chunked(writer, f"UNWIND $ids AS id MATCH (n:{SHARED_NODE_LABEL} {{id: id}}) "
                                    "RETURN n.id, coalesce(n.path, n.file_path)", {"ids": sorted(cands)}, "ids")
-    held = {i for i, at in rows if at is not None and at == path_of.get(i)}
+    # the node names its own file: its stored path maps back to its id (whatever spelling a language
+    # stores -- C keeps `.foo.c` as `foo.c`)
+    held = {i for i, at in rows if at is not None and scope_id_of(at) == i}
     return frozenset(s for s in scope_ids if s not in cands or s in held)
 
 

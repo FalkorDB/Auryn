@@ -132,3 +132,13 @@ def test_editing_a_file_keeps_a_sibling_that_continues_its_name(falkordb_connect
           "foo.c.test.c": "static int t(void) { return 2; }\nint g(void) { return t(); }\n"}, []),
         ({"foo.c": "static int s(void) { return 3; }\nint f(void) { return s() + 1; }\n"}, []),
     ], "sib_c_edit")
+
+
+def test_deleting_a_hidden_file_keeps_its_hidden_sibling(falkordb_connection, tmp_path):
+    """`.foo.c` and `.foo.c.test.c`: the sibling's File stores its path without the leading dot, and
+    must still count as established when `.foo.c` goes."""
+    _walk(falkordb_connection, tmp_path, [
+        ({".foo.c": "static int s(void) { return 1; }\nint f(void) { return s(); }\n",
+          ".foo.c.test.c": "static int t(void) { return 2; }\nint g(void) { return t(); }\n"}, []),
+        ({}, [".foo.c"]),
+    ], "sib_c_hidden")
