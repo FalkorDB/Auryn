@@ -386,6 +386,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 fn_id = _func_id(fn, fid, scope.proj_id)
                 definers[fn_id] = definers.get(fn_id, 0) + 1
     edge_lines: dict[tuple[str, str], tuple[GraphEdge, set[int]]] = {}
+    ref_lines: dict[tuple[str, str], set[int]] = {}  # where a pair's target is only handed on
     for rf in files:
         fid = scope.file_ids[rf.path]
         for fn in rf.functions:
@@ -437,7 +438,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                                          {"resolution": "reference"})
                         items.append(edge)
                         edge_lines[(func_id, target)] = (edge, set())
-                    edge_lines[(func_id, target)][1].update(at)
+                    ref_lines.setdefault((func_id, target), set()).update(at)
                     if not single_body:
                         edge_lines[(func_id, target)][0].properties["lines"] = None
             for ref in (fn.return_type, *(p.type for p in fn.params)):
@@ -449,8 +450,12 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
     # An explicit None (not an omitted key) for a caller with no single body: the writer merges with
     # `SET r += props`, which never removes an absent key, so a caller going from one body to two on a
     # later resync would keep its stale lines; a null property is dropped by the graph.
-    for edge, lines_ in edge_lines.values():
+    # a call's lines are its call sites; a reference-only edge's, where the function is handed on
+    # (kept apart, so handoffs never crowd call sites out of the cap)
+    for key, (edge, lines_) in edge_lines.items():
         if "lines" not in edge.properties:
+            if edge.properties.get("resolution") == "reference":
+                lines_ = ref_lines.get(key, set())
             edge.properties["lines"] = sorted(lines_)[:_MAX_CALL_LINES] or None
 
     # REFERENCES from struct/union fields to named types.

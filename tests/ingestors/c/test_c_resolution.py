@@ -143,8 +143,11 @@ def test_a_function_used_as_a_value_is_called_by_the_function_handing_it_on():
 
 
 def test_a_direct_call_and_a_reference_share_one_edge():
+    """One edge; a call's lines are its call sites (handoffs never crowd them out of the cap)."""
     got = _lines_by_target({"a.c": "int f(int x) { return x; }\nint g(void) {\n  register_cb(f);\n  return f(1);\n}\n"}, "g")
-    assert got["f"] == [3, 4]
+    assert got["f"] == [4]
+    many = "int f(int x) { return x; }\nint g(void) {\n" + "  register_cb(f);\n" * 25 + "  return f(1);\n}\n"
+    assert _lines_by_target({"a.c": many}, "g")["f"] == [28]
 
 
 def test_a_parameter_or_local_of_a_functions_name_is_no_reference():
