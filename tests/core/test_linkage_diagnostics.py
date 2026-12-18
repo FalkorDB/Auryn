@@ -363,3 +363,25 @@ def test_forgetting_a_repo_keeps_a_reference_edge_a_reference(graph):
     demoted, healed = _round_trip(graph, lambda w, real: demote_cross_repo(w, ["c://b"]))
     assert demoted == _DEMOTED, demoted
     assert healed == _HEALED, healed
+
+
+def test_an_alias_placeholder_keeps_a_reference_edge_a_reference(graph):
+    """When a re-export alias stops resolving, the caller's edge goes back to the alias placeholder.
+    A callback handed on stays `reference` there; a real call on either side makes it `external`."""
+    from auryn.core.linkage import _alias_placeholder
+
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "real"}, {"name": "worker"}))
+    alias = "extern://pkg::worker"
+    w.merge_node(GraphNode("Function", {"id": alias}, {"name": "worker", "linkage_key": alias,
+                                                        "resolved": False, "origin": "external"}))
+    for c, to_real, to_ph in (("hands_on", "reference", None), ("calls", "name", None),
+                              ("ref_onto_call", "reference", "external"), ("call_onto_ref", "name", "reference")):
+        w.merge_node(GraphNode("Function", {"id": c}, {"name": c}))
+        w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": "real"}, {"resolution": to_real}))
+        if to_ph:
+            w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": alias}, {"resolution": to_ph}))
+        _alias_placeholder(w, c, "real", "Function", alias, [3])
+    got = dict(graph.query(f"MATCH (c)-[e:CALLS]->({{id:'{alias}'}}) RETURN c.id, e.resolution").result_set)
+    assert got == {"hands_on": "reference", "calls": "external", "ref_onto_call": "external",
+                   "call_onto_ref": "external"}, got

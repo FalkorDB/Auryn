@@ -296,7 +296,9 @@ def _alias_placeholder(writer: GraphWriter, caller: str, target: str, label: str
                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
         MERGE (c)-[e2:CALLS]->(ph)
           ON CREATE SET e2 = e
-        SET e2.resolution = 'external', e2.lines = $lines, e2._via_alias = NULL,
+        SET e2.resolution = CASE WHEN e.resolution = 'reference' AND e2.resolution = 'reference'
+                                 THEN 'reference' ELSE 'external' END,
+            e2.lines = $lines, e2._via_alias = NULL,
             e2._alias_lines = NULL, e2._alias_pkgs = NULL, e2._alias_exact = NULL
         """,
         {"c": caller, "t": target, "lk": alias, "name": alias.rsplit("::", 1)[-1], "qname": qname,
@@ -393,6 +395,9 @@ def _revalidate_alias_edges(writer: GraphWriter, real_linkages, present) -> None
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE $al END,
                             e2._alias_pkgs = CASE WHEN $via IS NULL THEN NULL ELSE $pk END
               ON MATCH SET e2.lines = [x IN coalesce(e2.lines, []) WHERE NOT x IN $al] + $al,
+                           e2.resolution = CASE WHEN e2.resolution = 'reference'
+                                                     AND coalesce(e.resolution, '') <> 'reference'
+                                                THEN 'resolved' ELSE e2.resolution END,
                            e2._alias_exact = CASE WHEN $via IS NULL THEN e2._alias_exact ELSE true END,
                            e2._via_alias = coalesce($via, e2._via_alias),
                            e2._alias_lines = CASE WHEN $via IS NULL THEN e2._alias_lines ELSE $al END,
