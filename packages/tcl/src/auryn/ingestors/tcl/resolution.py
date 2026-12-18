@@ -104,6 +104,7 @@ def _resolve(
                 by_alias[alias].append(fid)
 
     speculative -= real_ids  # one real definition of an id makes it real
+    name_of = {fid: name for name, fids in by_name.items() for fid in fids}
     # -- pass 1: function nodes + containment (landing nodes for pass 2) --------------------
     for rf in raw_files:
         for fn in rf.functions:
@@ -142,8 +143,13 @@ def _resolve(
                     # A name several files define resolves at run time to whichever was sourced
                     # last: the caller's own file's when it has one, else any of them -- an edge to
                     # each, so a change to any definition reaches this caller.
-                    own = [t for t in targets if t in own_ids]
-                    for target_id in own or targets:
+                    # ...per name: the caller's own file wins among the definitions of one name,
+                    # never over another name's (a speculative `ns::helper` beside the global one)
+                    chosen: list[str] = []
+                    for group in _by_name(targets, name_of):
+                        own = [t for t in group if t in own_ids]
+                        chosen += own or group
+                    for target_id in chosen:
                         if target_id == from_id:
                             continue
                         if target_id in edges:
@@ -202,6 +208,14 @@ def _resolve(
                             {"resolution": "external"})
 
 
+def _by_name(targets: list[str], name_of: dict[str, str]) -> list[list[str]]:
+    """`targets` grouped by the proc name they define, in order."""
+    groups: dict[str, list[str]] = {}
+    for t in targets:
+        groups.setdefault(name_of.get(t, t), []).append(t)
+    return list(groups.values())
+
+
 def _targets(call, by_name: dict[str, list[str]], by_alias: dict[str, list[str]],
              speculative: set[str] = frozenset()) -> list[str] | None:
     """The project procs a call can reach (sorted), [] for an external command, None for a Tcl
@@ -256,7 +270,7 @@ def _resolve_source(raw_path: str, files_by_norm: list[tuple[str, str]]) -> str 
     exact = sorted(fid for (norm, fid) in files_by_norm if norm == target)
     if exact:
         return exact[0]
-    if raw_path.startswith("/") or re.match(r"[A-Za-z]:[\\/]", raw_path):
+    if raw_path.startswith(("/", "\\")) or re.match(r"[A-Za-z]:[\\/]", raw_path):  # incl. UNC
         return None  # an absolute path names no file of the checkout: no suffix/basename guess
     suffix = sorted(fid for (norm, fid) in files_by_norm if norm.endswith("/" + target))
     if suffix:

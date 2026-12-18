@@ -302,8 +302,14 @@ def test_removing_the_last_tcl_file_empties_its_subgraph(graph, tmp_path):
     repo.git.add(A=True)
     b = repo.index.commit("B").hexsha
     cache = tmp_path / "cache"
+    # another project named beneath it (`lasttcl/library`) is none of its descendants
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "lib.tcl").write_text("proc q {} {}\n")
+    ingest.ingest_directory(GraphWriter(graph), str(nested), project_name="lasttcl/library")
     ingest.ingest_repository(GraphWriter(graph), str(origin), ref=a, project_name="lasttcl", cache_root=cache)
-    assert graph.query("MATCH (n) WHERE n.id STARTS WITH 'tcl://' RETURN count(n)").result_set[0][0] > 0
+    assert graph.query("MATCH (n:Project {id: 'tcl://lasttcl'}) RETURN count(n)").result_set[0][0] == 1
     ingest.ingest_repository(GraphWriter(graph), str(origin), ref=b, project_name="lasttcl", cache_root=cache)
-    left = graph.query("MATCH (n) WHERE n.id STARTS WITH 'tcl://' RETURN labels(n), n.id").result_set
+    left = graph.query("MATCH (n) WHERE n.id STARTS WITH 'tcl://' AND NOT n.id STARTS WITH 'tcl://lasttcl/library' "
+                       "RETURN labels(n), n.id").result_set
     assert left == [], left

@@ -611,8 +611,14 @@ def _ingest_from_source_inner(
                 continue
             # Descendant check on the shared :Entity id index (an index seek), not a label-less
             # `MATCH (n)` all-node scan (confirmed via graph_client's id-range index convention).
+            # ...but another project named beneath this one (`app/library` under `app`) and what it
+            # owns are not this project's descendants
+            theirs = [r[0] for r in writer.ro_query(
+                "MATCH (q:Project) WHERE q.id STARTS WITH $d RETURN q.id", {"d": pid + "/"}).result_set]
             has_descendant = writer.ro_query(
-                "MATCH (n:Entity) WHERE n.id STARTS WITH $d RETURN 1 LIMIT 1", {"d": pid + "/"}).result_set
+                "MATCH (n:Entity) WHERE n.id STARTS WITH $d AND NOT any(q IN $theirs WHERE n.id = q "
+                "OR n.id STARTS WITH q + '/' OR n.id STARTS WITH q + '.') RETURN 1 LIMIT 1",
+                {"d": pid + "/", "theirs": theirs}).result_set
             if not has_descendant:
                 writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": pid})
 

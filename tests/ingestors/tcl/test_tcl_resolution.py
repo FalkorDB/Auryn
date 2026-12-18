@@ -166,3 +166,19 @@ def test_a_speculative_namespace_proc_hides_no_global_one():
 def test_an_absolute_source_path_binds_no_file_by_basename():
     _, edges = _graph({"init.tcl": "proc i {} {}\n", "t.tcl": "source /usr/lib/tcl/init.tcl\n"})
     assert ("IMPORTS", f"{_P}/file/t.tcl", f"{_P}/file/init.tcl") not in edges
+
+
+def test_a_callers_own_global_proc_keeps_a_speculative_namespace_one_beside_it():
+    """The own-file preference picks among the definitions of one name: a.tcl's global `helper`
+    doesn't drop b.tcl's speculative `ns::helper`, which runs if b's data is run."""
+    _, edges = _graph({
+        "a.tcl": "proc helper {} {}\nnamespace eval ns {\n    helper\n}\n",
+        "b.tcl": "accept_data {proc ns::helper {} {}}\n",
+    })
+    got = {b for (a, b) in _calls(edges) if a == f"{_P}/file/a.tcl"}
+    assert got == {f"{_P}/file/a.tcl.func.helper", f"{_P}/file/b.tcl.func.ns::helper"}, got
+
+
+def test_a_unc_source_path_binds_no_file_by_basename():
+    _, edges = _graph({"init.tcl": "proc i {} {}\n", "t.tcl": "source {\\\\srv\\share\\init.tcl}\n"})
+    assert ("IMPORTS", f"{_P}/file/t.tcl", f"{_P}/file/init.tcl") not in edges
