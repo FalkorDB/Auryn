@@ -3,7 +3,7 @@ namespaces, `source`, and the Tcl syntax rules it has to get right to find them.
 
 from __future__ import annotations
 
-from auryn.ingestors.tcl.file_parser import parse_source
+from auryn.ingestors.tcl.file_parser import BUILTIN_COMMANDS, parse_source
 
 
 def _parse(text: str):
@@ -11,7 +11,9 @@ def _parse(text: str):
 
 
 def _calls(fn_or_file) -> set[str]:
-    return {c.name for c in fn_or_file.calls}
+    """The non-built-in command names called (built-ins are kept raw; resolution drops them unless
+    the project replaces one)."""
+    return {c.name for c in fn_or_file.calls} - BUILTIN_COMMANDS
 
 
 def test_proc_and_its_calls():
@@ -105,3 +107,61 @@ def test_unbalanced_input_never_raises():
     rf = _parse("proc broken {} {\n    call_a\n    if {x} {\n")
     assert rf.functions[0].name == "broken"
     assert "call_a" in _calls(rf.functions[0])
+
+
+def test_builtin_calls_are_kept_for_resolution():
+    # `sleep` is a Tclx built-in, but the project may define its own: resolution decides.
+    rf = _parse("proc sleep {ms} {after $ms}\nsleep 1\n")
+    assert [f.name for f in rf.functions] == ["sleep"]
+    assert {c.name for c in rf.calls} == {"sleep"}
+
+
+def test_quoted_bracket_inside_a_command_substitution():
+    rf = _parse('set x [list "] "]\nproc helper {} {}\nhelper\n')
+    assert [f.name for f in rf.functions] == ["helper"]
+    assert _calls(rf) == {"helper"}
+
+
+def test_comment_bracket_inside_a_command_substitution():
+    rf = _parse("set x [\n# a ] in a comment\nfetch]\nafter_it\n")
+    assert _calls(rf) == {"fetch", "after_it"}
+
+
+def test_braced_source_path_is_static():
+    rf = _parse("source {lib.tcl}\nsource {$odd[name].tcl}\n")
+    assert [(s.path, s.is_dynamic) for s in rf.sources] == [("lib.tcl", False), ("$odd[name].tcl", False)]
+
+
+def test_relative_and_absolute_namespace_eval():
+    rf = _parse("namespace eval a {\n    namespace eval ab {\n        proc f {} {}\n    }\n"
+                "    namespace eval ::b {\n        proc g {} {}\n    }\n}\n")
+    assert [f.name for f in rf.functions] == ["a::ab::f", "b::g"]
+
+
+def test_quoted_command_word_is_a_call():
+    assert _calls(_parse('"helper" 1\n"$dyn" 2\n')) == {"helper"}
+
+
+def test_dict_script_subcommands_run_their_last_word():
+    rf = _parse("dict for {k v} $items {helper $v}\ndict map {k v} $d {mapper}\n"
+                "dict with cfg {withed}\ndict update cfg k v {updated}\nset d [dict create {a} {not_a_call}]\n")
+    assert _calls(rf) == {"helper", "mapper", "withed", "updated"}
+
+
+def test_braced_and_quoted_proc_names():
+    rf = _parse('proc {helper} {} {}\nproc "other" {} {}\n')
+    assert [f.name for f in rf.functions] == ["helper", "other"]
+
+
+def test_unbraced_proc_bodies_are_scripts():
+    rf = _parse('proc p {} helper\nproc q {} "other [at_definition]"\n')
+    assert _calls(rf.functions[0]) == {"helper"}
+    assert "other" in _calls(rf.functions[1])
+    assert _calls(rf) == {"at_definition"}  # a quoted body's substitution runs when `proc` does
+
+
+def test_call_namespace_is_the_procs_own():
+    rf = _parse("proc ns::run {} {\n    helper\n    ::glob_one\n}\n"
+                "namespace eval ns {\n    helper\n}\n")
+    assert {(c.namespace, c.name) for c in rf.functions[0].calls} == {("ns", "helper"), ("", "glob_one")}
+    assert {(c.namespace, c.name) for c in rf.calls} == {("ns", "helper")}
