@@ -136,8 +136,9 @@ def _build_bash(repo: GitRepo) -> list[str]:
 
 
 def _build_tcl(repo: GitRepo) -> list[str]:
-    """6 valid commits: proc add/remove, call retarget, source add/drop, a test file's top-level
-    calls, a namespaced proc, file rename."""
+    """9 valid commits: proc add/remove, call retarget, source add/drop, a test file's top-level
+    calls, a namespaced proc, file rename, a second definition of a called name, a sourced file
+    appearing."""
     shas = []
 
     repo.write({
@@ -165,6 +166,15 @@ def _build_tcl(repo: GitRepo) -> list[str]:
 
     repo.write({"t.tcl": "test {x} {\n    baz\n    helper\n}\n"})
     shas.append(repo.commit("c6 the test file now calls baz and helper"))
+
+    repo.write({"dup.tcl": "proc helper {} {\n    puts dup\n}\n"})
+    shas.append(repo.commit("c6b a second helper: t.tcl (untouched) now reaches both"))
+
+    repo.write({"t.tcl": "source missing.tcl\n\ntest {x} {\n    baz\n    helper\n}\n"})
+    shas.append(repo.commit("c6c t.tcl sources a file that doesn't exist yet"))
+
+    repo.write({"missing.tcl": "set v 1\n"})
+    shas.append(repo.commit("c6d the sourced file appears (no procs): t.tcl's IMPORTS binds"))
 
     repo.write({"README.md": "# demo\n"})  # docs-only: no tcl change -> empty delta (noop coverage)
     shas.append(repo.commit("c7 docs-only (no tcl change)"))

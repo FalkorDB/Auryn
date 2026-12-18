@@ -171,6 +171,7 @@ class ScopedSpec:
     # would. Its last argument is the REMOVED files' ids (the graph still holds their definitions when the
     # hook runs), for a displacement a definition's REMOVAL causes. None (the default) disables it -- a language whose resolution has no cross-scope name
     # bias (every other ingestor) is fully covered by the standard closures and sets nothing.
+    # Both engines honour it (the id-prefix engine maps any returned node id to its owning file).
     displaced_caller_files: Callable[[GraphWriter, str, list, list[str]], set[str]] | None = None
     # Optional: containment rels by which a TYPE owns MEMBER NODES that may be authored in a DIFFERENT
     # file than the type's declaration -- Rust `impl` blocks / Go methods on a type, which live in
@@ -409,6 +410,22 @@ def incremental_sync(
                 parsed.append((p, parse_file(source.read_blob(path_to_hash[p]), p)))
         all_emit_paths = all_emit_paths + extra_paths
 
+    # Displacement closure (as in the authored engine's 2c): an emit file's newly-added definition
+    # may out-bias a REAL target an untouched caller is already bound to, which neither standard
+    # closure revisits. The hook names those callers (any node id; mapped to its owning scope).
+    # Disabled (no query) unless the spec opts in.
+    if spec.displaced_caller_files is not None:
+        emit_keys_so_far = {scope_key_for(p) for p in all_emit_paths}
+        disp = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_scope_ids)
+        extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp) if k}
+        extra_paths = [
+            key_to_path[k] for k in sorted(extra_keys)
+            if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
+        ]
+        with phase("parse"):
+            parsed.extend((p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in extra_paths)
+        all_emit_paths = all_emit_paths + extra_paths
+
     broken_files = sorted(p for p, r in parsed if spec.is_broken(r))
     ok = [(p, r) for p, r in parsed if not spec.is_broken(r)]
     emit_paths = [p for p, _ in ok]
@@ -440,7 +457,7 @@ def incremental_sync(
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, scope_id)
-            removed_nodes += _delete_subgraph(writer, spec, scope_id)
+            removed_nodes += _delete_subgraph(writer, spec, scope_id, frozenset(scope_id_to_key))
 
     # 5b. Scoped read-back + diff + write for the emit set.
     emit_scope_ids = [scope_id_for(proj_id, p) for p in emit_paths]
@@ -1333,7 +1350,8 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
     return node_fps, edge_fps
 
 
-def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> int:
+def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
+                     all_scope_ids: frozenset[str] = frozenset()) -> int:
     """DETACH DELETE the node at `scope_id` and every node keyed as a child-separated descendant of
     it (``scope_id`` itself, or ``scope_id + child_sep + …``). ``STARTS WITH scope_id`` is the proven,
     engine-portable prefix read (a two-sided ``[scope_id, scope_id+￿)`` range can trip a FalkorDB
@@ -1341,8 +1359,11 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
     scope whose name merely shares a string prefix (``…module.repocard`` also catching
     ``…module.repocard_data``) -- so filter the ids to the ones this scope actually owns before
     deleting, else a removed/renamed file silently deletes a prefix-sibling's subgraph (an
-    incremental != full-recompute data loss)."""
+    incremental != full-recompute data loss). `all_scope_ids` (every present scope) also keeps a
+    present sibling whose id merely continues this one's past the separator (``…/lib.tcl`` vs
+    ``…/lib.tcl.test.tcl``) -- the longest-prefix rule of `_owns`."""
     sep = spec.child_sep
+    scopes = all_scope_ids | {scope_id}
     removed = 0
     for label in spec.node_labels:
         ids = [
@@ -1350,7 +1371,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
                 f"MATCH (n:{label}) WHERE n.id STARTS WITH $p RETURN n.id", {"p": scope_id}
             ).result_set
         ]
-        owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
+        owned = [i for i in ids if _owns(i, scope_id, scopes, sep)]
         write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed

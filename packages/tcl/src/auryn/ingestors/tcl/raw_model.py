@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 
 @dataclass
 class RawCall:
-    name: str  # the invoked command word (a project proc, or an external command), `::` stripped
+    name: str  # the invoked command word (a project proc, a built-in or an external command), `::` stripped
+    namespace: str = ""  # the namespace the call runs in ("" = global, or an absolute `::name`)
     line_start: int = 0
     lines: list[int] = field(default_factory=list)
     """1-based line of the command word at every call site of this name in the function (one RawCall

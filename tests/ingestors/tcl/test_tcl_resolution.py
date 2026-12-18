@@ -85,3 +85,23 @@ def test_a_name_several_files_define_links_the_callers_own_or_every_definition()
     assert {b for a, b in calls if a == f"{_P}/file/t.tcl"} == {
         f"{_P}/file/a.tcl.func.R", f"{_P}/file/b.tcl.func.R", f"{_P}/file/own.tcl.func.R"}
     assert {b for a, b in calls if a == f"{_P}/file/own.tcl"} == {f"{_P}/file/own.tcl.func.R"}
+
+
+def test_a_call_inside_a_namespace_prefers_the_namespace_proc():
+    """Inside `ns::run`, `helper` is `ns::helper` -- even when the caller's own file defines a
+    global `helper`."""
+    _, edges = _graph({
+        "a.tcl": "proc helper {} {}\nnamespace eval ns {\n    proc run {} {\n        helper\n    }\n}\n",
+        "b.tcl": "namespace eval ns {\n    proc helper {} {}\n}\n",
+    })
+    a, b = f"{_P}/file/a.tcl", f"{_P}/file/b.tcl"
+    assert {t for s, t in _calls(edges) if s == f"{a}.func.ns::run"} == {f"{b}.func.ns::helper"}
+
+
+def test_a_project_proc_replaces_a_builtin_of_its_exact_name():
+    _, edges = _graph({
+        "a.tcl": "proc sleep {ms} {after $ms}\nsleep 1\nputs hi\n",
+        "b.tcl": "namespace eval u {\n    proc set {} {}\n}\nset x 1\n",
+    })
+    a = f"{_P}/file/a.tcl"
+    assert _calls(edges) == {(a, f"{a}.func.sleep")}  # no puts edge; `set` isn't `u::set`

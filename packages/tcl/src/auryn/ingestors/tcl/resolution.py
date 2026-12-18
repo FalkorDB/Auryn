@@ -4,11 +4,12 @@ external command, and each `source` to a project file or an external one.
 
 Name-based only, so every resolved CALLS/IMPORTS edge is stamped `resolution="name"`. A Tcl proc
 is callable from any file that has sourced its definition, so a call resolves by name across the
-whole project: first by its namespace-qualified name (`ns::helper`), then by its last segment
-(`helper`, called from inside `namespace eval ns`). Unresolved-but-nameable references become
-upgradable placeholder nodes (ADR 0004), stamped `resolution="external"`: a command that is no
-project proc -> `extern://tcl/<name>`; a `source`d path that is no project file ->
-`extern://tcl/file/<path>`. Tcl's own commands are dropped upstream.
+whole project: first in the namespace the call runs in (`helper` inside `ns` -> `ns::helper`),
+then by its name, then by its last segment (`helper`, called from inside `namespace eval ns`).
+Unresolved-but-nameable references become upgradable placeholder nodes (ADR 0004), stamped
+`resolution="external"`: a command that is no project proc -> `extern://tcl/<name>`; a `source`d
+path that is no project file -> `extern://tcl/file/<path>`. A call to one of Tcl's own commands
+gets an edge only to a project proc that replaces it by that exact name, else none.
 
 Calls from a file's top-level code come from its File node: in a Tcl test suite that's where the
 tests are, so the test file reaches the helpers they run."""
@@ -21,8 +22,8 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.tcl import ids
+from auryn.ingestors.tcl.file_parser import BUILTIN_COMMANDS
 from auryn.ingestors.tcl.raw_model import RawFile
-
 
 # Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
 _MAX_CALL_LINES = 20
@@ -121,7 +122,9 @@ def _resolve(
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:
-                targets = sorted(func_ids_by_name.get(call.name, [])) or sorted(func_ids_by_name.get(_tail(call.name), []))
+                targets = _targets(call, func_ids_by_name)
+                if targets is None:  # a Tcl built-in no project proc replaces
+                    continue
                 if targets:  # resolved to a project function (bare-name, project-wide)
                     # A name several files define resolves at run time to whichever was sourced
                     # last: the caller's own file's when it has one, else any of them -- an edge to
@@ -184,6 +187,21 @@ def _resolve(
                 })
             yield GraphEdge("IMPORTS", "File", {"id": from_file}, "File", {"id": eid},
                             {"resolution": "external"})
+
+
+def _targets(call, func_ids_by_name: dict[str, list[str]]) -> list[str] | None:
+    """The project procs a call can reach (sorted), [] for an external command, None for a Tcl
+    built-in. The namespace the call runs in comes first: inside `ns`, `helper` is `ns::helper`
+    when that exists, wherever the global `helper` is defined."""
+    if call.namespace:
+        qualified = func_ids_by_name.get(f"{call.namespace}::{call.name}")
+        if qualified:
+            return sorted(qualified)
+    if call.name in BUILTIN_COMMANDS:
+        # only a proc of that exact name replaces a built-in (not one that merely ends `::set`)
+        exact = ids.function_id("", call.name)
+        return sorted(t for t in func_ids_by_name.get(call.name, []) if t.endswith(exact)) or None
+    return sorted(func_ids_by_name.get(call.name, [])) or sorted(func_ids_by_name.get(_tail(call.name), []))
 
 
 # -- source path resolution ----------------------------------------------------------------

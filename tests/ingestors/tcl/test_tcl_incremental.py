@@ -154,6 +154,39 @@ CASES: list[Case] = [
     Case("add_newly_satisfied_namespaced",  # a namespaced definition satisfies a bare-tail call
          lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nnamespace eval z {\n    proc zeta {} {}\n}\n"),
          ChangeSet(modified=[_LIB])),
+    Case("add_missing_sourced_file",  # a sourced file appears (no procs): its importer leaves the placeholder
+         lambda r: _write(r, {"src/missing.tcl": "set v 1\n"}),
+         ChangeSet(added=["src/missing.tcl"]),
+         extra_baseline={"src/needs.tcl": "source src/missing.tcl\n"}),
+    Case("add_basename_twin",  # `source vendor/lib.tcl` bound by unique basename becomes ambiguous
+         lambda r: _write(r, {"x/lib.tcl": ""}),
+         ChangeSet(added=["x/lib.tcl"]),
+         extra_baseline={"src/bn.tcl": "source vendor/lib.tcl\n"}),
+    Case("delete_basename_twin",  # ...and binds again when the twin goes
+         lambda r: (r / "x/lib.tcl").unlink(),
+         ChangeSet(deleted=["x/lib.tcl"]),
+         extra_baseline={"src/bn.tcl": "source vendor/lib.tcl\n", "x/lib.tcl": ""}),
+    Case("dotted_prefix_sibling",  # lib.tcl's emit must not hide the untouched lib.tcl.test.tcl
+         lambda r: (r / _LIB).write_text((r / _LIB).read_text()
+                                         + "\nsource src/lib.tcl.test.tcl\nproc usesdotted {} {\n    dotted\n}\n"),
+         ChangeSet(modified=[_LIB]),
+         extra_baseline={"src/lib.tcl.test.tcl": "proc dotted {} {}\n"}),
+    Case("delete_dotted_prefix_sibling",  # deleting lib2.tcl must not delete lib2.tcl.test.tcl
+         lambda r: (r / "src/lib2.tcl").unlink(),
+         ChangeSet(deleted=["src/lib2.tcl"]),
+         extra_baseline={"src/lib2.tcl": "proc p2 {} {}\n", "src/lib2.tcl.test.tcl": "proc dotted {} {}\n"}),
+    Case("add_second_definition",  # an untouched caller of `h` now reaches both definitions
+         lambda r: _write(r, {"src/b.tcl": "proc h {} {}\n"}),
+         ChangeSet(added=["src/b.tcl"]),
+         extra_baseline={"src/a.tcl": "proc h {} {}\n", "src/t.tcl": "h\n"}),
+    Case("add_namespace_preferred",  # inside ns::run, a new ns::h2 out-ranks the global h2
+         lambda r: _write(r, {"src/b.tcl": "namespace eval ns {\n    proc h2 {} {}\n}\n"}),
+         ChangeSet(added=["src/b.tcl"]),
+         extra_baseline={"src/a.tcl": "proc h2 {} {}\nnamespace eval ns {\n    proc run {} {\n        h2\n    }\n}\n"}),
+    Case("add_builtin_replacement",  # a project `sleep` takes the calls the built-in had (no edge before)
+         lambda r: _write(r, {"src/mysleep.tcl": "proc sleep {ms} {}\n"}),
+         ChangeSet(added=["src/mysleep.tcl"]),
+         extra_baseline={"src/sl.tcl": "sleep 1\n"}),
 ]
 
 
