@@ -295,9 +295,26 @@ def _build_c(repo: GitRepo) -> list[str]:
     repo.write({"greet_dup.c": "int greet(int v) { return v; }\n"})
     shas.append(repo.commit("c8 second file defines greet (an already-lined caller) -> its edges lose lines"))
 
+    # a callback handed on before any project function has its name (no edge), then defined in a
+    # file of its own: the untouched caller now binds to it (`_value_refs`), as a full resolve does
+    repo.write({"pool.c": "int start(void) { return spawn(worker_main); }\n"})
+    shas.append(repo.commit("c9 start hands on worker_main, defined nowhere yet"))
+    repo.write({"worker.c": "int worker_main(void) { return 0; }\n"})
+    shas.append(repo.commit("c10 worker_main defined: start's reference binds"))
+    # the reference becomes a parameter of that name: the edge goes
+    repo.write({"pool.c": "int start(int worker_main) { return spawn(worker_main); }\n"})
+    shas.append(repo.commit("c11 worker_main shadowed by a parameter"))
+
+    # a callback named before anything declares it, then only a prototype arrives (a header):
+    # a full resolve binds to the prototype, so must the delta
+    repo.write({"loop.c": "int tick(void) { return every(on_tick); }\n"})
+    shas.append(repo.commit("c12 tick hands on on_tick, declared nowhere"))
+    repo.write({"tick.h": "int on_tick(void);\n"})
+    shas.append(repo.commit("c13 a header declares on_tick: tick's reference binds"))
+
     # docs-only: no C change at all -> C delta must be empty
     repo.write({"README.md": "# demo\n"})
-    shas.append(repo.commit("c9 docs-only (no C change)"))
+    shas.append(repo.commit("c14 docs-only (no C change)"))
 
     return shas
 

@@ -296,7 +296,9 @@ def _alias_placeholder(writer: GraphWriter, caller: str, target: str, label: str
                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
         MERGE (c)-[e2:CALLS]->(ph)
           ON CREATE SET e2 = e
-        SET e2.resolution = 'external', e2.lines = $lines, e2._via_alias = NULL,
+        SET e2.resolution = CASE WHEN e.resolution = 'reference' AND e2.resolution = 'reference'
+                                 THEN 'reference' ELSE 'external' END,
+            e2.lines = $lines, e2._via_alias = NULL,
             e2._alias_lines = NULL, e2._alias_pkgs = NULL, e2._alias_exact = NULL
         """,
         {"c": caller, "t": target, "lk": alias, "name": alias.rsplit("::", 1)[-1], "qname": qname,
@@ -393,6 +395,9 @@ def _revalidate_alias_edges(writer: GraphWriter, real_linkages, present) -> None
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE $al END,
                             e2._alias_pkgs = CASE WHEN $via IS NULL THEN NULL ELSE $pk END
               ON MATCH SET e2.lines = [x IN coalesce(e2.lines, []) WHERE NOT x IN $al] + $al,
+                           e2.resolution = CASE WHEN e2.resolution = 'reference'
+                                                     AND coalesce(e.resolution, '') <> 'reference'
+                                                THEN 'resolved' ELSE e2.resolution END,
                            e2._alias_exact = CASE WHEN $via IS NULL THEN e2._alias_exact ELSE true END,
                            e2._via_alias = coalesce($via, e2._via_alias),
                            e2._alias_lines = CASE WHEN $via IS NULL THEN e2._alias_lines ELSE $al END,
@@ -702,6 +707,15 @@ def in_projects(var: str, param: str) -> str:
     return f"any(q IN ${param} WHERE {var}.id = q OR {tails})"
 
 
+# A demoted edge (`e` repointed onto the placeholder as `e2`) becomes 'external' -- except a
+# function handed on as a value (`resolution: reference`), which stays a reference so a later
+# absorb doesn't promote it to a real call. Merging onto an existing edge mirrors `_absorb`: a real
+# call on either side wins.
+_DEMOTED_RESOLUTION = "CASE WHEN e.resolution = 'reference' THEN 'reference' ELSE 'external' END"
+_MERGED_DEMOTED_RESOLUTION = ("CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference' "
+                              "THEN 'external' ELSE e2.resolution END")
+
+
 def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()) -> None:
     """Reverse of `_absorb`, run BEFORE a project's subgraph is deleted (`forget`, ADR 0003/0004):
     preserve references from *other* repos into this one. For each externally-visible node in this
@@ -737,7 +751,8 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                           ON CREATE SET ph.name = real.name, ph.linkage_key = real.linkage_key,
                                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
                         MERGE (c)-[e2:{rel}]->(ph)
-                          ON CREATE SET e2 = e, e2.resolution = 'external'
+                          ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+                          ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
                         DELETE e
                         """,
                         {"lo": lo, "hi": hi, "exacts": exacts, "rngs": rngs, "nested": list(nested)},
@@ -796,7 +811,9 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
             MERGE (ph:{label} {{id: $lk}})
               ON CREATE SET ph.name = $name, ph.qualified_name = $qname, ph.linkage_key = $lk,
                             ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
-            MERGE (c)-[e2:{rel}]->(ph) ON CREATE SET e2 = e, e2.resolution = 'external'
+            MERGE (c)-[e2:{rel}]->(ph)
+              ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+              ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
             DELETE e
             """,
             {"id": node_id, "lk": linkage_key, "name": name, "qname": qname, "proj": proj_prefix,
@@ -833,7 +850,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
             MATCH (c)-[e:{rel}]->(p:{SHARED_NODE_LABEL} {{id: $src}})
             MATCH (r:{SHARED_NODE_LABEL} {{id: $canon}})
             MERGE (c)-[e2:{rel}]->(r)
-              ON CREATE SET e2 = e, e2.resolution = 'resolved',
+              ON CREATE SET e2 = e,
+                            e2.resolution = CASE WHEN e.resolution = 'reference' THEN 'reference'
+                                                 ELSE 'resolved' END,
                             e2._via_alias = $via, e2._alias_pkgs = $pkgs,
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE e.lines END,
                             e2._lines_pass = CASE WHEN e.lines IS NULL THEN NULL ELSE $pass END
@@ -861,7 +880,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
                   ELSE e2._alias_exact END,
                 e2._via_alias = coalesce($via, e2._via_alias),
                 e2._alias_pkgs = CASE WHEN $via IS NULL THEN e2._alias_pkgs ELSE $pkgs END,
-                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END
+                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END,
+                e2.resolution = CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference'
+                                     THEN 'resolved' ELSE e2.resolution END
             DELETE e
             """,
             {"src": absorbable_id, "canon": canonical_id, "pass": pass_token, "via": via_alias,

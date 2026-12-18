@@ -453,7 +453,9 @@ def incremental_sync(
     #     must be reclaimed explicitly.
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
-    present_scope_ids = frozenset(scope_id_to_key)
+    present_scope_ids = _established_scopes(writer, scope_id_to_key, removed_scope_ids, spec.child_sep,
+                                            [scope_id_for(proj_id, p) for p in emit_paths],
+                                            lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
@@ -747,7 +749,10 @@ def incremental_sync_authored(
     #     are resolved by the orphan sweep (5c). Capture their extern refs first (DETACH drops them).
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
-    present_file_ids = frozenset(scope_id_to_key)  # a removed `foo.c` must not take `foo.c.test.c` along
+    # a removed `foo.c` must not take `foo.c.test.c` along
+    present_file_ids = _established_scopes(writer, scope_id_to_key, removed_file_ids, spec.child_sep,
+                                           [scope_id_for(proj_id, p) for p in emit_paths],
+                                           lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
@@ -766,7 +771,8 @@ def incremental_sync_authored(
     #     -- yet its stale lateral edges (a call it no longer makes) must still be diffed away.
     emit_file_ids = [scope_id_for(proj_id, p) for p in emit_paths]
     with phase("read_fingerprints"):
-        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, touched_defined_ids)
+        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, touched_defined_ids,
+                                                          present_file_ids)
     delta = compute_delta(cur_nodes, cur_edges, target_items)
 
     # 5c. Shared nodes that lost their LAST definer this sync (in touched_prog, not re-emitted; the
@@ -1031,7 +1037,7 @@ def _foreign_defined(writer: GraphWriter, defn_rels, node_ids: list[str],
 
 
 def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_ids: list[str],
-                               extra_node_ids: list[str] = ()):
+                               extra_node_ids: list[str] = (), all_file_ids: frozenset[str] = frozenset()):
     """(node_fps, edge_fps) for an authored-shared emit set. A file 'owns': its File node +
     file-prefixed nodes (statics/macros), the program-global nodes it DEFINES/DECLARES, and those
     nodes' children. Edges: source-owned lateral + provenance (File→entity), target-owned
@@ -1063,8 +1069,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
                 f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi RETURN n.id, n._fingerprint",
                 {"lo": lo, "hi": hi},
             ).result_set:
-                if nid != fid and not str(nid).startswith(fid + sep):
-                    continue  # a prefix-sibling file, not owned by this one
+                if not _owns(str(nid), fid, all_file_ids, sep):
+                    continue  # a prefix-sibling file (`foo.cpp`, or `foo.c.test.c` continuing `foo.c`), not this one's
                 node_fps[node_key(GraphNode(label, {"id": nid}, {}))] = fp
                 owned_ids.add(str(nid))
 
@@ -1205,6 +1211,39 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
 
 
 # ── closure ──────────────────────────────────────────────────────────────────────────
+def _established_scopes(writer: GraphWriter, scope_ids, removed_ids, sep: str, emitted_ids,
+                        scope_id_of) -> frozenset[str]:
+    """The present scopes that own nodes: the graph holds their own node (their last-good state,
+    kept even while they fail to parse), or they parsed and are written by this sync. A present file
+    with neither -- new, or renamed, and still broken, in any sync since -- must not keep a removed
+    file's node whose id equals or continues its own (the full ingest has no such node). Only scopes
+    continuing a removed scope's id can shield anything, so only those are looked up. The scope's own
+    node is the one at its id that names its file (`path`, or Python's `file_path`): a removed file's
+    node of the same id (Python's `foo.class.bar`, beside a file `foo.class.bar.py`) names another."""
+    removed = set(removed_ids)
+    if not removed:
+        return frozenset(scope_ids)
+    emitted = set(emitted_ids)
+
+    def continues_a_removed(s: str) -> bool:  # probe s's own separator prefixes: O(depth), not O(removed)
+        i = s.rfind(sep)
+        while i > 0:
+            if s[:i] in removed:
+                return True
+            i = s.rfind(sep, 0, i + len(sep) - 1)
+        return False
+
+    cands = {s for s in scope_ids if s not in emitted and continues_a_removed(s)}
+    if not cands:
+        return frozenset(scope_ids)
+    rows = ro_rows_chunked(writer, f"UNWIND $ids AS id MATCH (n:{SHARED_NODE_LABEL} {{id: id}}) "
+                                   "RETURN n.id, coalesce(n.path, n.file_path)", {"ids": sorted(cands)}, "ids")
+    # the node names its own file: its stored path maps back to its id (whatever spelling a language
+    # stores -- C keeps `.foo.c` as `foo.c`)
+    held = {i for i, at in rows if at is not None and scope_id_of(at) == i}
+    return frozenset(s for s in scope_ids if s not in cands or s in held)
+
+
 def _owning_key(node_id: str, scope_id_to_key: dict[str, str], sep: str) -> str | None:
     """The scope key that owns `node_id`: the longest scope id that is a prefix of it (the
     node id equals the scope id, or continues it with the child separator). Robust to scope
@@ -1364,8 +1403,8 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
     ``…module.repocard_data``) -- so filter the ids to the ones this scope actually owns before
     deleting, else a removed/renamed file silently deletes a prefix-sibling's subgraph (an
     incremental != full-recompute data loss). `all_scope_ids` (every present scope) also keeps a
-    present sibling whose id merely continues this one's past the separator (``…/lib.tcl`` vs
-    ``…/lib.tcl.test.tcl``) -- the longest-prefix rule of `_owns`."""
+    present sibling whose id merely continues this one's past the separator (``…/foo.c`` vs
+    ``…/foo.c.test.c``) -- the longest-prefix rule of `_owns`."""
     sep = spec.child_sep
     removed = 0
     for label in spec.node_labels:
