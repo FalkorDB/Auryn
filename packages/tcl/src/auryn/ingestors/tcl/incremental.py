@@ -37,10 +37,15 @@ def _range(prefix: str) -> tuple[str, str]:
     return prefix, prefix + chr(0xFFFF)
 
 
+def _project_range(proj_id: str) -> tuple[str, str]:
+    """The id range of exactly this project's nodes: `tcl://app/...`, not `tcl://app2/...`."""
+    return _range(proj_id + "/")
+
+
 def _scope_key(path: str) -> str:
     """A file's stable scope key = its normalized path -- the exact string `File.path` stores and
     `file_id` is built from, so it agrees with the id-prefix the engine scopes by."""
-    return path.replace("\\", "/").lstrip("./")
+    return ids.norm_path(path)
 
 
 def _tcl_project_node(project_name, repo_uri, proj_id, target_sha, ref) -> GraphNode:
@@ -78,8 +83,9 @@ def _tcl_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed
 
     - a call already bound to a same-named proc now also reaches (or, by namespace, prefers) the
       new one. Every target of a call shares its last segment, so: the callers of every proc with
-      the new one's last segment. A new proc replacing a Tcl built-in (whose calls have no edge at
-      all) re-resolves every file -- rare, and the only way to find those calls.
+      the new one's last segment. A new proc replacing a Tcl built-in, or named by no identifier
+      (`+`) -- calls with no edge at all -- re-resolves every file: rare, and the only way to
+      find those calls.
     - a `source` resolves by path, suffix or unique basename, so a new or removed file can bind, or
       make ambiguous, a `source` of its basename: the importers of every File (project or
       placeholder) with that basename."""
@@ -90,11 +96,11 @@ def _tcl_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed
         for (nid,) in ro_rows_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids RETURN n.id",
                                       {"ids": list(table)}, "ids"):
             table.pop(nid, None)  # already in the graph: not new
-    lo, hi = _range(proj_id)
+    lo, hi = _project_range(proj_id)
     out: set[str] = set()
 
     tails = {name.rsplit("::", 1)[-1] for name in new_fns.values()}
-    if tails & BUILTIN_COMMANDS:
+    if tails & BUILTIN_COMMANDS or not all(map(resolution.is_plain_name, tails)):
         return {fid for (fid,) in writer.ro_query(
             "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set}
     if tails:
@@ -123,9 +129,9 @@ def read_graph_index(
     (what the blast radius calls). A File is excluded by its exact id and a Function by its owning
     File (HAS_FUNCTION) -- never by id prefix, which would also exclude `lib.tcl.test.tcl` for
     `lib.tcl`. `extern://` placeholders sort outside the project id range, so the range scan skips
-    them for free."""
+    them for free, and the range ends at the project's `/` so `tcl://app2/...` isn't `app`'s."""
     excluded = {ids.file_id(proj_id, k) for k in exclude_keys}
-    lo, hi = _range(proj_id)
+    lo, hi = _project_range(proj_id)
     index = resolution.GraphIndex()
 
     for path, fid in writer.ro_query(
@@ -134,7 +140,7 @@ def read_graph_index(
         if fid not in excluded:
             index.files_by_norm.append((_scope_key(path), fid))
 
-    # Every project proc, indexed by its name and, for a namespaced one, its last segment
+    # Every project proc, indexed by its name and, for a namespaced one, by its namespace tails
     # (resolution's fallback). Tcl projects hold few procs, so one range scan is cheap -- and a
     # `name IN $names` seek can't find `ns::helper` for a call to `helper`.
     wanted = set(names)
@@ -144,9 +150,11 @@ def read_graph_index(
     ).result_set:
         if owner in excluded:
             continue
-        for key in {name, name.rsplit("::", 1)[-1]}:
-            if key in wanted:
-                index.func_ids_by_name.setdefault(key, []).append(fid)
+        if name in wanted:
+            index.func_ids_by_name.setdefault(name, []).append(fid)
+        for alias in resolution.name_tails(name):
+            if alias in wanted:
+                index.func_ids_by_alias.setdefault(alias, []).append(fid)
     return index
 
 

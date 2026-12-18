@@ -21,18 +21,25 @@ What it reads off that structure:
 - `proc NAME ARGS BODY`: a Function; its body is a script, and the commands in it are its calls.
   Inside `namespace eval NS {...}` the name is `NS::NAME` (a relative NS nests in the enclosing
   namespace; `::NS` is absolute), and the body runs in the proc's own namespace.
-- a call: a command's first word, bare or quoted, when it is a static name (no `$` variable or
-  `[...]` substitution in it), with the namespace it runs in (resolution prefers `NS::NAME`). A
-  `[...]` substitution anywhere in a word is a script too.
+- a call: a command's first word when it is static (braced, or with no `$` variable, `[...]`
+  substitution or backslash escape in it -- any string, `+` included: Tcl names are arbitrary),
+  with the namespace it runs in (resolution prefers `NS::NAME`) and whether it is rooted (`::x`).
+  A `[...]` substitution anywhere in a non-braced word is a script too. `proc`, `namespace eval`
+  and `source` are recognized by the same static-word test, whatever their delimiters.
 - code outside any proc is the file's own: Tcl test suites (Valkey's, Redis's) run their tests
   at the top level of a file, so the file calls what its tests call.
 - `source PATH`: an include (IMPORTS), when PATH is a static word (a braced word always is).
+- nesting deeper than `_MAX_NESTING` (scripts in scripts, or `[...]` in `[...]`) is not read: a
+  fixed bound, so the result never depends on the Python stack the parse happens to run on.
 
 Control structures take their scripts as braced words (`if {...} {...}`, `foreach x $l {...}`,
 and a suite's own `test "name" {...}` or `start_server {...} {...}`), and a braced script looks
 just like a braced list. So a braced word is read as a script, except as an argument of a built-in
-that takes data or an expression (`set`, `list`, `dict`, `expr`, ...: `_DATA_COMMANDS`), where only
-its `[...]` substitutions are (but `dict for/map/update/with` runs its last word as a script). A
+that takes data or an expression (`set`, `list`, `dict`, `expr`, ...: `_DATA_COMMANDS`), whose braced
+words are literal (only `expr` and `subst` run the `[...]` in them) -- but `dict for/map/update/with`
+runs its last word as a script, and `lsort -command` its callback. A static script given unbraced
+(`catch helper`, `after 100 tick`, `if {$x} "helper"`) is read too, at the built-ins' script
+positions (`_control_positions`). A
 list passed to any other command (a test's braced name, a helper's list argument) still reads as a
 script: an over-approximation that adds edges (to a project proc whose name it happens to start
 with, or to an external-command placeholder), never one that loses one.
@@ -73,14 +80,22 @@ _DATA_COMMANDS = frozenset({
     "global", "incr", "info", "join", "lappend", "lassign", "lindex", "linsert", "list", "llength",
     "lrange", "lrepeat", "lreplace", "lreverse", "lsearch", "lset", "lsort", "puts", "regexp",
     "regsub", "return", "scan", "set", "split", "string", "subst", "throw", "unset", "upvar",
-    "variable", "lpop", "ledit", "lseq", "max", "min",
+    "variable", "lpop", "ledit", "lseq", "max", "min", "source",
 })
+
+# The data built-ins that do run the `[...]` substitutions in their braced words.
+_SUBST_BRACED = frozenset({"expr", "subst"})
 
 # `dict` subcommands whose last argument is a script (`dict for {k v} $d {body}`); the rest of
 # `dict` takes data.
 _DICT_SCRIPT_SUBCOMMANDS = frozenset({"for", "map", "update", "with"})
 
 _BLANK = " \t\r"
+
+# How deep scripts and `[...]` substitutions are read into each other. Real code nests a handful of
+# levels; the bound keeps a pathological file from exhausting the Python stack, and being fixed, it
+# reads a file identically in a full ingest and an incremental one.
+_MAX_NESTING = 64
 
 
 class _Reader:
@@ -145,9 +160,12 @@ class _Reader:
             i += 1
         return end  # unbalanced: the rest of the script
 
-    def _close_bracket(self, i: int, end: int) -> int:
+    def _close_bracket(self, i: int, end: int, depth: int = 0) -> int:
         """The `]` closing the command substitution opened at s[i]. Its body is a script, so a `]`
-        inside one of its quoted words, braced words or comments doesn't close it."""
+        inside one of its quoted words, braced words or comments doesn't close it. Past
+        `_MAX_NESTING` levels the substitution runs to the end (as an unbalanced one does)."""
+        if depth > _MAX_NESTING:
+            return end
         s, i = self.s, i + 1
         word_start = cmd_start = True
         while i < end:
@@ -167,15 +185,15 @@ class _Reader:
             elif c == "{":  # braces inside a substitution hold their brackets literally
                 i = self._close_brace(i, end) + 1
             elif c == "[":
-                i = self._close_bracket(i, end) + 1
+                i = self._close_bracket(i, end, depth + 1) + 1
             elif c == '"' and word_start:
-                i = self._close_quote(i, end) + 1
+                i = self._close_quote(i, end, depth + 1) + 1
             else:
                 i += 1
             word_start = cmd_start = False
         return end
 
-    def _close_quote(self, i: int, end: int) -> int:
+    def _close_quote(self, i: int, end: int, depth: int = 0) -> int:
         s, i = self.s, i + 1
         while i < end:
             c = s[i]
@@ -183,7 +201,7 @@ class _Reader:
                 i += 2
                 continue
             if c == "[":
-                i = self._close_bracket(i, end) + 1
+                i = self._close_bracket(i, end, depth + 1) + 1
                 continue
             if c == '"':
                 return i
@@ -195,6 +213,8 @@ class _Reader:
         while i < end:
             c = s[i]
             if c == "\\":
+                if i + 1 < end and s[i + 1] == "\n":  # a backslash-newline is a blank: the word ends
+                    return i
                 i += 2
                 continue
             if c == "[":
@@ -222,7 +242,55 @@ class _Reader:
             i += 1
 
 
-_STATIC_NAME = re.compile(r"^[A-Za-z_:][\w:.\-]*$")
+def _static(kind: str, text: str) -> str | None:
+    """A word's literal value when it needs no substitution (a braced word, or one with no `$`,
+    `[` or backslash), else None."""
+    if kind == "brace" or not any(c in text for c in "$[\\"):
+        return text
+    return None
+
+
+def _control_positions(name: str, words) -> tuple[set[int], set[int]]:
+    """(scripts, expressions): where a built-in takes a script or a command prefix among its words
+    -- read even when the word isn't braced (`catch helper`; a braced word of a non-data command
+    reads as a script anyway) -- and where it takes an expression (`if {$x > 0}`), of which only
+    the `[...]` substitutions run, so `if {ready}` is no call to `ready`."""
+    n = len(words)
+    lit = [_static(k, w) for k, w, _ in words]
+    if name == "dict":  # `dict for/map/update/with ... SCRIPT`
+        return ({n - 1} if n >= 4 and lit[1] in _DICT_SCRIPT_SUBCOMMANDS else set()), set()
+    if name == "lsort":  # `lsort -command CMD list`
+        return {i + 1 for i in range(1, n - 1) if lit[i] == "-command"}, set()
+    if name in ("catch", "eval", "time"):
+        return {1}, set()
+    if name == "uplevel":
+        return {2 if n > 2 and re.fullmatch(r"#?\d+", lit[1] or "") else 1}, set()
+    if name == "after":  # `after MS|idle SCRIPT...` (not cancel/info)
+        return ({2} if n > 2 and (lit[1] == "idle" or (lit[1] or "").isdigit()) else set()), set()
+    if name in ("foreach", "lmap"):
+        return {n - 1}, set()
+    if name == "while":
+        return {2}, {1}
+    if name == "for":
+        return {1, 3, 4}, {2}
+    if name == "if":  # if COND ?then? BODY ?elseif COND ?then? BODY ...? ?else? ?BODY?
+        scripts, exprs, i = set(), {1}, 2
+        while i < n:
+            if lit[i] == "then":
+                i += 1
+            scripts.add(i)
+            i += 1
+            if i < n and lit[i] == "elseif":
+                exprs.add(i + 1)
+                i += 2
+            elif i < n and lit[i] == "else":
+                scripts.add(i + 1)
+                break
+            elif i < n:  # an implicit else
+                scripts.add(i)
+                break
+        return scripts, exprs
+    return set(), set()
 
 
 def parse_file(path: str) -> RawFile:
@@ -245,67 +313,75 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 hi = mid - 1
         return lo + 1
 
-    def note_call(calls: dict[tuple[str, str], RawCall], name: str, offset: int, ns: str):
-        # `::name` is absolute: it never resolves in the calling namespace.
-        name, ns = (name[2:], "") if name.startswith("::") else (name, ns)
-        if not name or not _STATIC_NAME.match(name):
+    def note_call(calls: dict[tuple[str, str, bool], RawCall], name: str, offset: int, ns: str):
+        # `::name` is rooted: it never resolves in the calling namespace, nor by a namespace tail.
+        rooted = name.startswith("::")
+        name, ns = (name[2:], "") if rooted else (name, ns)
+        if not name:
             return
         line = line_of(offset)
-        call = calls.get((ns, name))
+        call = calls.get((ns, name, rooted))
         if call is None:
-            call = calls[(ns, name)] = RawCall(name=name, namespace=ns, line_start=line)
+            call = calls[(ns, name, rooted)] = RawCall(name=name, namespace=ns, rooted=rooted, line_start=line)
         call.lines.append(line)
 
-    def walk(start: int, end: int, calls: dict[tuple[str, str], RawCall], ns: str):
+    def walk(start: int, end: int, calls: dict[tuple[str, str, bool], RawCall], ns: str, depth: int = 0):
         """Read the script in text[start:end]: calls go to `calls` (the enclosing proc's, or the
         file's), procs it defines become functions of their own."""
+        if depth > _MAX_NESTING:
+            return
         for words in reader.commands(start, end):
             kind, head, off = words[0]
-            name = head[2:] if head.startswith("::") else head
-            if kind == "bare" and name == "proc" and len(words) >= 4:
-                define_proc(words, ns, calls)
+            head_lit = _static(kind, head)
+            name = head_lit[2:] if head_lit and head_lit.startswith("::") else head_lit
+            if name == "proc" and len(words) >= 4:
+                define_proc(words, ns, calls, depth)
                 continue
-            if kind == "bare" and name == "namespace" and len(words) >= 4 and words[1][1] == "eval" \
-                    and words[2][0] == "bare" and _STATIC_NAME.match(words[2][1]) and words[3][0] == "brace":
+            if name == "namespace" and len(words) >= 4 and _static(*words[1][:2]) == "eval" \
+                    and _static(*words[2][:2]):
                 # A relative namespace name is relative to the enclosing one; `::b` is absolute.
-                inner = words[2][1]
+                inner = _static(*words[2][:2])
                 absolute, inner = inner.startswith("::"), inner.strip(":")
                 inner = inner if absolute or not ns else f"{ns}::{inner}"
-                walk(words[3][2], words[3][2] + len(words[3][1]), calls, inner)
-                continue
-            if kind == "bare" and name == "source" and len(words) >= 2:
-                k, path, poff = words[-1]
-                dynamic = k != "brace" and ("$" in path or "[" in path)  # a braced word is literal
-                rf.sources.append(RawSource(path=path, is_dynamic=dynamic, line_start=line_of(poff)))
-            if kind != "brace":  # `"helper" 1` calls helper too; a dynamic name fails _STATIC_NAME
-                note_call(calls, head, off, ns)
-            data = kind == "bare" and name in _DATA_COMMANDS
-            # `dict for/map/update/with ... SCRIPT`: dict's script-taking subcommands run their last word.
-            script_at = len(words) - 1 if kind == "bare" and name == "dict" and len(words) >= 4 \
-                and words[1][1] in _DICT_SCRIPT_SUBCOMMANDS else -1
-            for idx, (k, w, woff) in enumerate(words):
-                if idx == script_at or (k == "brace" and not data):
-                    walk(woff, woff + len(w), calls, ns)
-                else:
+                k, w, woff = words[3]
+                if _static(k, w) is not None:
+                    walk(woff, woff + len(w), calls, inner, depth + 1)
+                else:  # a script built by substitution: only the substitutions run here
                     for a, b in reader.substitutions(woff, woff + len(w)):
-                        walk(a, b, calls, ns)
+                        walk(a, b, calls, ns, depth + 1)
+                continue
+            if name == "source" and len(words) >= 2:
+                k, path, poff = words[-1]
+                rf.sources.append(RawSource(path=path, is_dynamic=_static(k, path) is None, line_start=line_of(poff)))
+            if head_lit is not None:  # a dynamic name (`$cmd`, `[get]`) is no static call
+                note_call(calls, head_lit, off, ns)
+            data = name in _DATA_COMMANDS
+            scripts, exprs = _control_positions(name, words) if name else (set(), set())
+            for idx, (k, w, woff) in enumerate(words):
+                if (idx in scripts and _static(k, w) is not None) or \
+                        (k == "brace" and idx and not data and idx not in exprs):
+                    walk(woff, woff + len(w), calls, ns, depth + 1)
+                elif k != "brace" or name in _SUBST_BRACED or idx in exprs:  # braces are literal, but not in `expr {[x]}`
+                    for a, b in reader.substitutions(woff, woff + len(w)):
+                        walk(a, b, calls, ns, depth + 1)
 
-    def define_proc(words, ns: str, outer_calls: dict[tuple[str, str], RawCall]):
-        _, name, _ = words[1]
+    def define_proc(words, ns: str, outer_calls: dict[tuple[str, str, bool], RawCall], depth: int):
+        name = _static(*words[1][:2])
         body_kind, body, boff = words[3]
         # A literal name may be bare, braced or quoted (`proc {helper} ...`, `proc "helper" ...`).
-        if not _STATIC_NAME.match(name.lstrip(":")):
+        if not name or not name.strip(":"):
             return
         qual = name[2:] if name.startswith("::") else (f"{ns}::{name}" if ns else name)
         # The body runs in the proc's own namespace (`proc ns::run` runs in `ns`).
         body_ns = qual.rsplit("::", 1)[0] if "::" in qual else ""
-        calls: dict[tuple[str, str], RawCall] = {}
-        if body_kind != "brace":
-            # An unbraced body's substitutions run once, when `proc` itself runs: the enclosing
-            # code's calls. Its text is still the proc's script (`proc p {} helper`).
+        calls: dict[tuple[str, str, bool], RawCall] = {}
+        if _static(body_kind, body) is not None:
+            walk(boff, boff + len(body), calls, body_ns, depth + 1)
+        else:
+            # A body built by substitution (`proc p {} [make_body]`): its substitutions run once,
+            # when `proc` itself runs -- the enclosing code's calls; the script they build is unknown.
             for a, b in reader.substitutions(boff, boff + len(body)):
-                walk(a, b, outer_calls, ns)
-        walk(boff, boff + len(body), calls, body_ns)
+                walk(a, b, outer_calls, ns, depth + 1)
         start = words[0][2]
         stop = boff + len(body) + (1 if body_kind != "bare" else 0)
         rf.functions.append(RawFunction(
@@ -317,7 +393,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_end=line_of(max(start, stop - 1)),
         ))
 
-    top: dict[tuple[str, str], RawCall] = {}
+    top: dict[tuple[str, str, bool], RawCall] = {}
     walk(0, len(text), top, "")
     rf.calls = list(top.values())
     return rf

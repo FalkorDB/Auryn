@@ -11,6 +11,7 @@ placeholder-satisfaction closure, and orphan-placeholder reclamation."""
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -187,6 +188,17 @@ CASES: list[Case] = [
          lambda r: _write(r, {"src/mysleep.tcl": "proc sleep {ms} {}\n"}),
          ChangeSet(added=["src/mysleep.tcl"]),
          extra_baseline={"src/sl.tcl": "sleep 1\n"}),
+    Case("add_shorter_tail_of_a_qualified_call",  # `other::qh` stays external when a global qh appears
+         lambda r: _write(r, {"src/qh.tcl": "proc qh {} {}\n"}),
+         ChangeSet(added=["src/qh.tcl"]),
+         extra_baseline={"src/q.tcl": "other::qh\n"}),
+    Case("add_non_identifier_proc",  # `+ 1 2` had no edge at all until a `proc +` appears
+         lambda r: _write(r, {"src/plus.tcl": "proc + {a b} {}\n"}),
+         ChangeSet(added=["src/plus.tcl"]),
+         extra_baseline={"src/useplus.tcl": "+ 1 2\n"}),
+    Case("add_leading_dot_twin",  # `.lib.tcl` is its own file, not `lib.tcl`
+         lambda r: _write(r, {"src/.lib.tcl": "proc dotlib {} {}\n"}),
+         ChangeSet(added=["src/.lib.tcl"])),
 ]
 
 
@@ -213,6 +225,37 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 g.delete()
             except Exception:
                 pass
+
+
+def test_incremental_sees_only_its_own_project(falkordb_connection, tmp_path):
+    """Another project whose name extends this one's (`equiv_tcl2` vs `equiv_tcl`) shares the graph:
+    an incremental resync must not resolve against its files, as a full one doesn't."""
+    other = tmp_path / "other"
+    _write(other, {"src/only2.tcl": "proc only2 {} {}\n"})
+    root = tmp_path / "own"
+    _write(root, {**_BASELINE, "src/needs2.tcl": "source src/only2.tcl\n"})
+
+    def full_other(graph):
+        src = LocalDirectorySource(other)
+        sync_at(GraphWriter(graph), src, src.tree_sha(), project_name=_PROJECT + "2", repo_uri="test://tcl2", ref=None)
+
+    g_inc = falkordb_connection.select_graph(f"equiv_tcl_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_tcl_full_{uuid4().hex}")
+    try:
+        full_other(g_inc)
+        _full(g_inc, root)
+        _edit(root, "src/needs2.tcl", "source", "\nsource")
+        _incremental(g_inc, root, ChangeSet(modified=["src/needs2.tcl"]))
+        full_other(g_full)
+        _full(g_full, root)
+        nf, ef = _dump(g_full)
+        ni, ei = _dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full with a prefix-named project:\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            with suppress(Exception):
+                g.delete()
 
 
 def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):

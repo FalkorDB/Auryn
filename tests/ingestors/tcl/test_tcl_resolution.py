@@ -105,3 +105,37 @@ def test_a_project_proc_replaces_a_builtin_of_its_exact_name():
     })
     a = f"{_P}/file/a.tcl"
     assert _calls(edges) == {(a, f"{a}.func.sleep")}  # no puts edge; `set` isn't `u::set`
+
+
+def test_an_exact_name_wins_over_a_namespace_tail():
+    """`helper` (and a rooted `::helper`) in a.tcl is the global `helper` b.tcl defines -- not a.tcl's
+    own `ns::helper`, which a bare `helper` reaches only when no proc has that exact name."""
+    _, edges = _graph({
+        "a.tcl": "namespace eval ns {\n    proc helper {} {}\n}\nhelper\n::helper\n",
+        "b.tcl": "proc helper {} {}\n",
+    })
+    a, b = f"{_P}/file/a.tcl", f"{_P}/file/b.tcl"
+    assert {t for s, t in _calls(edges) if s == a} == {f"{b}.func.helper"}
+
+
+def test_a_rooted_or_qualified_call_never_binds_by_a_shorter_tail():
+    _, edges = _graph({
+        "lib.tcl": "namespace eval ns {\n    proc only {} {}\n}\nnamespace eval a::b {\n    proc c {} {}\n}\n"
+                   "proc helper {} {}\n",
+        "use.tcl": "::only\nother::helper\nb::c\n",
+    })
+    lib, use = f"{_P}/file/lib.tcl", f"{_P}/file/use.tcl"
+    assert {t for s, t in _calls(edges) if s == use} == {
+        "extern://tcl/only", "extern://tcl/other::helper", f"{lib}.func.a::b::c"}
+
+
+def test_a_leading_dot_is_part_of_a_file_name():
+    nodes, _ = _graph({".helper.tcl": "proc h {} {}\n", "helper.tcl": "proc h {} {}\n", "./x.tcl": ""})
+    files = {k for k, n in nodes.items() if n.label == "File"}
+    assert files == {f"{_P}/file/.helper.tcl", f"{_P}/file/helper.tcl", f"{_P}/file/x.tcl"}
+
+
+def test_a_non_identifier_name_binds_only_to_its_proc():
+    _, edges = _graph({"a.tcl": "proc + {a b} {}\n+ 1 2\nlist_head {1 2}\n"})
+    a = f"{_P}/file/a.tcl"
+    assert {t for s, t in _calls(edges) if s == a} == {f"{a}.func.+", "extern://tcl/list_head"}

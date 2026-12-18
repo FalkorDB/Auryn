@@ -5,17 +5,20 @@ external command, and each `source` to a project file or an external one.
 Name-based only, so every resolved CALLS/IMPORTS edge is stamped `resolution="name"`. A Tcl proc
 is callable from any file that has sourced its definition, so a call resolves by name across the
 whole project: first in the namespace the call runs in (`helper` inside `ns` -> `ns::helper`),
-then by its name, then by its last segment (`helper`, called from inside `namespace eval ns`).
+then by its exact name, and only when nothing has that name, by a namespace tail (`helper` ->
+`ns::helper`, `b::c` -> `a::b::c`; never for a rooted `::helper`).
 Unresolved-but-nameable references become upgradable placeholder nodes (ADR 0004), stamped
 `resolution="external"`: a command that is no project proc -> `extern://tcl/<name>`; a `source`d
 path that is no project file -> `extern://tcl/file/<path>`. A call to one of Tcl's own commands
-gets an edge only to a project proc that replaces it by that exact name, else none.
+gets an edge only to a project proc that replaces it by that exact name, else none; so does a
+call to a name that is no identifier (`+`, `1`: a braced list read as a script yields many).
 
 Calls from a file's top-level code come from its File node: in a Tcl test suite that's where the
 tests are, so the test file reaches the helpers they run."""
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -38,7 +41,8 @@ class GraphIndex:
     cross-file references identically to a full recompute. See core/incremental_scoped.py and
     ADR 0002; correctness is enforced by tests/ingestors/tcl/test_tcl_incremental.py."""
 
-    func_ids_by_name: dict[str, list[str]] = field(default_factory=dict)  # bare name -> [Function id]
+    func_ids_by_name: dict[str, list[str]] = field(default_factory=dict)  # name -> [Function id]
+    func_ids_by_alias: dict[str, list[str]] = field(default_factory=dict)  # namespace tail -> [Function id]
     files_by_norm: list[tuple[str, str]] = field(default_factory=list)    # (normalized path, File id)
 
 
@@ -80,17 +84,20 @@ def _resolve(
     # seed's (other files' functions). sorted()[0] at each call site therefore picks the same
     # project-wide winner the full recompute would.
     func_id_by: dict[tuple[str, str], str] = {}  # (file path, name) -> function id (emit files only)
-    func_ids_by_name: dict[str, list[str]] = defaultdict(list)  # name -> [function id]
+    by_name: dict[str, list[str]] = defaultdict(list)  # name -> [function id]
+    by_alias: dict[str, list[str]] = defaultdict(list)  # namespace tail (`c`, `b::c` of `a::b::c`) -> [id]
     if seed:
         for name, fids in seed.func_ids_by_name.items():
-            func_ids_by_name[name].extend(fids)
+            by_name[name].extend(fids)
+        for name, fids in seed.func_ids_by_alias.items():
+            by_alias[name].extend(fids)
     for rf in raw_files:
         for fn in rf.functions:
             fid = ids.function_id(file_ids[rf.path], fn.name)
             func_id_by[(rf.path, fn.name)] = fid
-            func_ids_by_name[fn.name].append(fid)
-            if "::" in fn.name:  # also callable by its last segment, from inside its namespace
-                func_ids_by_name[_tail(fn.name)].append(fid)
+            by_name[fn.name].append(fid)
+            for alias in name_tails(fn.name):
+                by_alias[alias].append(fid)
 
     # -- pass 1: function nodes + containment (landing nodes for pass 2) --------------------
     for rf in raw_files:
@@ -122,8 +129,8 @@ def _resolve(
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:
-                targets = _targets(call, func_ids_by_name)
-                if targets is None:  # a Tcl built-in no project proc replaces
+                targets = _targets(call, by_name, by_alias)
+                if targets is None:  # a Tcl built-in (or a non-identifier) no project proc defines
                     continue
                 if targets:  # resolved to a project function (bare-name, project-wide)
                     # A name several files define resolves at run time to whichever was sourced
@@ -189,19 +196,41 @@ def _resolve(
                             {"resolution": "external"})
 
 
-def _targets(call, func_ids_by_name: dict[str, list[str]]) -> list[str] | None:
+def _targets(call, by_name: dict[str, list[str]], by_alias: dict[str, list[str]]) -> list[str] | None:
     """The project procs a call can reach (sorted), [] for an external command, None for a Tcl
-    built-in. The namespace the call runs in comes first: inside `ns`, `helper` is `ns::helper`
-    when that exists, wherever the global `helper` is defined."""
+    built-in or a non-identifier name that no project proc defines. The namespace the call runs in
+    comes first: inside `ns`, `helper` is `ns::helper` when that exists, wherever the global
+    `helper` is defined. Then the exact name; a namespace tail only when nothing has that name
+    (so `helper` never mixes the global `helper` with an unrelated `ns::helper`), and never for a
+    rooted `::helper` or for a built-in (`set` isn't `u::set`)."""
     if call.namespace:
-        qualified = func_ids_by_name.get(f"{call.namespace}::{call.name}")
+        qualified = by_name.get(f"{call.namespace}::{call.name}")
         if qualified:
             return sorted(qualified)
-    if call.name in BUILTIN_COMMANDS:
-        # only a proc of that exact name replaces a built-in (not one that merely ends `::set`)
-        exact = ids.function_id("", call.name)
-        return sorted(t for t in func_ids_by_name.get(call.name, []) if t.endswith(exact)) or None
-    return sorted(func_ids_by_name.get(call.name, [])) or sorted(func_ids_by_name.get(_tail(call.name), []))
+    exact = by_name.get(call.name)
+    if exact:
+        return sorted(exact)
+    if call.name in BUILTIN_COMMANDS or not is_plain_name(call.name):
+        return None
+    if call.rooted:
+        return []
+    return sorted(by_alias.get(call.name, []))
+
+
+_PLAIN_NAME = re.compile(r"[A-Za-z_][\w:.\-]*")
+
+
+def is_plain_name(name: str) -> bool:
+    """An identifier-like command name -- one an unresolved call makes a placeholder for. Tcl's
+    names are arbitrary, but a braced list read as a script also yields words like `1` or `-x`:
+    those bind to a project proc of exactly that name, and are dropped otherwise."""
+    return _PLAIN_NAME.fullmatch(name) is not None
+
+
+def name_tails(name: str) -> list[str]:
+    """The proper namespace tails a proc is also reachable by: `a::b::c` -> [`b::c`, `c`]."""
+    parts = name.split("::")
+    return ["::".join(parts[i:]) for i in range(1, len(parts))]
 
 
 # -- source path resolution ----------------------------------------------------------------
@@ -228,12 +257,8 @@ def _resolve_source(raw_path: str, files_by_norm: list[tuple[str, str]]) -> str 
 
 # -- helpers -------------------------------------------------------------------------------
 
-def _tail(name: str) -> str:
-    return name.rsplit("::", 1)[-1]
-
-
 def _norm(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    return ids.norm_path(path)
 
 
 def _basename(path: str) -> str:
