@@ -167,6 +167,15 @@ def test_a_reference_through_parentheses_or_a_conditional_branch():
     assert "flag" not in _lines_by_target({"a.c": src}, "cond")  # a condition is read, not handed on
 
 
+def test_a_reference_through_a_comma_expressions_value():
+    """`(setup(), worker)` evaluates to `worker`: it is handed on; the discarded left operand isn't."""
+    src = ("int worker(void) { return 0; }\nint other(void) { return 1; }\nint setup(void) { return 2; }\n"
+           "int reg(void) {\n  register_cb((setup(), worker));\n  register_cb((other, setup()));\n  return 0;\n}\n")
+    got = _lines_by_target({"a.c": src}, "reg")
+    assert got.get("worker") == [5], got
+    assert "other" not in got, got  # the left operand is evaluated and dropped, not handed on
+
+
 def test_shadowing_and_prototypes_and_file_objects():
     src = {"a.c": ("int worker(void) { return 0; }\n"
                    "int by_fp_param(int (*worker)(void)) { return use(worker); }\n"

@@ -702,6 +702,15 @@ def in_projects(var: str, param: str) -> str:
     return f"any(q IN ${param} WHERE {var}.id = q OR {tails})"
 
 
+# A demoted edge (`e` repointed onto the placeholder as `e2`) becomes 'external' -- except a
+# function handed on as a value (`resolution: reference`), which stays a reference so a later
+# absorb doesn't promote it to a real call. Merging onto an existing edge mirrors `_absorb`: a real
+# call on either side wins.
+_DEMOTED_RESOLUTION = "CASE WHEN e.resolution = 'reference' THEN 'reference' ELSE 'external' END"
+_MERGED_DEMOTED_RESOLUTION = ("CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference' "
+                              "THEN 'external' ELSE e2.resolution END")
+
+
 def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()) -> None:
     """Reverse of `_absorb`, run BEFORE a project's subgraph is deleted (`forget`, ADR 0003/0004):
     preserve references from *other* repos into this one. For each externally-visible node in this
@@ -737,7 +746,8 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                           ON CREATE SET ph.name = real.name, ph.linkage_key = real.linkage_key,
                                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
                         MERGE (c)-[e2:{rel}]->(ph)
-                          ON CREATE SET e2 = e, e2.resolution = 'external'
+                          ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+                          ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
                         DELETE e
                         """,
                         {"lo": lo, "hi": hi, "exacts": exacts, "rngs": rngs, "nested": list(nested)},
@@ -796,7 +806,9 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
             MERGE (ph:{label} {{id: $lk}})
               ON CREATE SET ph.name = $name, ph.qualified_name = $qname, ph.linkage_key = $lk,
                             ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
-            MERGE (c)-[e2:{rel}]->(ph) ON CREATE SET e2 = e, e2.resolution = 'external'
+            MERGE (c)-[e2:{rel}]->(ph)
+              ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
+              ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
             DELETE e
             """,
             {"id": node_id, "lk": linkage_key, "name": name, "qname": qname, "proj": proj_prefix,

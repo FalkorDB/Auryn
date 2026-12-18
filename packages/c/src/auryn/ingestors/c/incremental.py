@@ -118,12 +118,13 @@ def _c_value_ref_callers(writer: GraphWriter, proj_id: str, raws, removed_file_i
     names = sorted({fn.name for rf in raws for fn in rf.functions if not fn.is_static})  # prototypes too
     if not names:
         return set()
-    # a name a surviving file already defines or declares resolved before: no caller changes
-    emit_files = [ids.file_id(proj_id, rf.path) for rf in raws]
+    # a name some file other than a removed one already defines or declares resolved before: its
+    # callers' edges stand, no caller changes. That counts the emit set's own files (read before they
+    # are rewritten): a body-only edit of a callback's sole definer doesn't pull the callback's users
     known = {str(r[0]) for r in writer.ro_query(
         "UNWIND $ids AS id MATCH (f:File)-[:DEFINES|DECLARES]->(fn:Function {id: id}) "
-        "WHERE NOT f.id IN $emit RETURN DISTINCT fn.name",
-        {"ids": [ids.function_id(proj_id, n) for n in names], "emit": emit_files + list(removed_file_ids)}).result_set}
+        "WHERE NOT f.id IN $removed RETURN DISTINCT fn.name",
+        {"ids": [ids.function_id(proj_id, n) for n in names], "removed": list(removed_file_ids)}).result_set}
     names = [n for n in names if n not in known]
     if not names:
         return set()
