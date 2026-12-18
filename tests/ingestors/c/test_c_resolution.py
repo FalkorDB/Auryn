@@ -194,3 +194,10 @@ def test_every_file_scope_object_shadows_a_function_of_its_name():
         src = {"w.c": "int worker(void) { return 0; }\n",
                "b.c": f"{decl}\nint use_it(void) {{ return use(worker); }}\n"}
         assert "worker" not in _lines_by_target(src, "use_it"), decl
+
+
+def test_a_pointer_returning_prototype_is_no_object():
+    src = {"w.c": "void *worker(void *a) { return a; }\n",
+           "b.c": "void *worker(void *);\nint start(void) { return spawn(worker); }\n",
+           "c.c": "int start2(void) { void *worker(void *); return spawn(worker); }\n"}
+    assert "worker" in _lines_by_target(src, "start") and "worker" in _lines_by_target(src, "start2")

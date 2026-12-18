@@ -178,7 +178,7 @@ def test_a_new_function_is_reached_through_its_callers(graph, tmp_path):
 def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(graph, tmp_path):
     """A `resolution: reference` CALLS edge (a function handed on as a value: a callback, a
     thread's entry) selects the tests of the function handing it on, but doesn't show it runs:
-    the function stays flagged uncovered -- and the walk still stops there (no folder climb)."""
+    the function stays flagged uncovered (and, in an unmeasured file, the folder fallback still runs)."""
     root, repo = _repo(tmp_path)
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE)
@@ -193,6 +193,23 @@ def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
     assert "handed on as a value" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
     assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
+def test_a_reference_alone_keeps_the_folder_fallback(graph, tmp_path):
+    """An unmeasured function whose only caller hands it on as a value: the handing function's
+    tests are selected, but they may never run it -- the folder fallback still runs (the tests
+    around it: test_perimeter, which only the fallback selects)."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "extra").mkdir()
+    (root / "pkg" / "extra" / "cb.py").write_text("def cb():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cb", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (a {name: 'area'}), (c {name: 'cb'}) CREATE (a)-[:CALLS {resolution: 'reference'}]->(c)")
+    sel = test_impact.select_tests(graph, {"pkg/extra/cb.py": [(2, 2)]}, source_root=str(root))
+    assert "may reach cb" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" in sel.tests and len(sel.uncovered) == 1
 
 
 def test_a_real_call_path_found_later_upgrades_a_reference_path(graph, tmp_path):
