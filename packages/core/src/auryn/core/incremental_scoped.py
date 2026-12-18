@@ -436,7 +436,8 @@ def incremental_sync(
     #     must be reclaimed explicitly.
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
-    present_scope_ids = frozenset(scope_id_to_key)
+    present_scope_ids = _established_scopes(scope_id_to_key, changes, broken_files,
+                                            lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
@@ -730,7 +731,9 @@ def incremental_sync_authored(
     #     are resolved by the orphan sweep (5c). Capture their extern refs first (DETACH drops them).
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
-    present_file_ids = frozenset(scope_id_to_key)  # a removed `foo.c` must not take `foo.c.test.c` along
+    # a removed `foo.c` must not take `foo.c.test.c` along
+    present_file_ids = _established_scopes(scope_id_to_key, changes, broken_files,
+                                           lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
@@ -1188,6 +1191,16 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
 
 
 # ── closure ──────────────────────────────────────────────────────────────────────────
+def _established_scopes(scope_ids, changes: ChangeSet, broken_files: list[str], scope_id_of) -> frozenset[str]:
+    """The present scopes that own nodes in the graph, or will once this sync writes: every scope of
+    the target revision except a file new in this sync (added, or a rename's new path) that failed
+    to parse. That one has no last-good state, so it must not keep a removed file's node whose id
+    happens to equal or continue its own."""
+    new = set(changes.added) | {n for _, n in changes.renamed}
+    unestablished = {scope_id_of(p) for p in broken_files if p in new}
+    return frozenset(s for s in scope_ids if s not in unestablished)
+
+
 def _owning_key(node_id: str, scope_id_to_key: dict[str, str], sep: str) -> str | None:
     """The scope key that owns `node_id`: the longest scope id that is a prefix of it (the
     node id equals the scope id, or continues it with the child separator). Robust to scope

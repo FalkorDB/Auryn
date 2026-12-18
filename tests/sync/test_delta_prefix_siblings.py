@@ -68,3 +68,16 @@ def test_authored_prefix_sibling_file_not_swept(falkordb_connection, tmp_path):
         edit={"mod.c": "static int modhelper(void){ return 100; }\nint mod_entry(void){ return modhelper(); }\n"},
         project="sib_c",
     )
+
+
+def test_a_new_file_that_fails_to_parse_protects_nothing():
+    """A present scope keeps a removed file's node whose id continues (or equals) its own only once
+    it owns nodes: a file new in this sync (added, or a rename's new path) that failed to parse has no
+    last-good state, so a removed file's node of its id is deleted as the full ingest would."""
+    from auryn.core.incremental_scoped import ChangeSet, _established_scopes
+
+    ids = {"p/a.py": "a", "p/b.py": "b", "p/c.py": "c", "p/d.py": "d"}
+    changes = ChangeSet(modified=["a.py"], added=["b.py"], renamed=[("old.py", "c.py")])
+    got = _established_scopes(ids, changes, broken_files=["a.py", "b.py", "c.py"], scope_id_of=lambda p: f"p/{p}")
+    # a.py was there before (its last-good nodes stay); b.py and c.py are new and broken; d.py untouched
+    assert got == frozenset({"p/a.py", "p/d.py"})
