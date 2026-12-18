@@ -1437,7 +1437,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             if test_impact.in_project(tid, project)]
         known = sum(len(ids or []) for ids, _ in rows)
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "time": _selection_time(rows, sel),
+                                "known_tests": known, "time": _selection_time(rows, sel, listed),
                                 "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
@@ -1455,19 +1455,24 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise SystemExit(2)
 
 
-def _selection_time(rows, sel) -> dict | None:
+def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
     """`tests-for --json`'s "time": the seconds the last recording measured, for the known tests
     that have a time (`timed_tests`, `all_s`) and the selected ones among them (`selected_timed`,
     `selected_s`; all of them on a full run). None when no test has a time.
 
     A time is a whole test's, every parameter case of it. A test only some of whose cases are
     selected is left out of both sums: its cases' share is unknown, and counting it either way
-    could make the time saved (`all_s - selected_s`) look larger than it is."""
+    could make the time saved (`all_s - selected_s`) look larger than it is. With the runner's own
+    list (`listed`, `--test-list`), only its tests count: a test removed since the recording would
+    count as time saved."""
     from auryn.core import test_impact
 
     secs: dict[str, float] = {}
     for ids, s in rows:
         secs.update(test_impact.test_seconds(ids, s))
+    if listed is not None:
+        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        secs = {rid: v for rid, v in secs.items() if rid in runnable}
     chosen: dict[str, float] = {}
     if sel.run_all:
         chosen = dict(secs)

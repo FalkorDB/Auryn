@@ -2240,3 +2240,7 @@ def test_a_selections_time_counts_the_timed_tests_only():
     # one case of a parameterized test selected: its family's time is neither saved nor spent
     sel = test_impact.Selection(tests={PERIM + "[1]": ["always"]})
     assert _selection_time(known, sel) == {"timed_tests": 1, "all_s": 2.0, "selected_timed": 0, "selected_s": 0}
+    # the runner's own list: a timed test it no longer lists (removed) is no time saved
+    sel = test_impact.Selection(tests={AREA: ["why"]})
+    assert _selection_time(known, sel, listed=[AREA, "t::untimed"]) == \
+        {"timed_tests": 1, "all_s": 2.0, "selected_timed": 1, "selected_s": 2.0}

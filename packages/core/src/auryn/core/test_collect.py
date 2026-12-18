@@ -107,16 +107,18 @@ class Collected:
     durations: dict[str, float] = field(default_factory=dict)
 
 
-def _family_times(listed: list[str], measured: dict[str, float]) -> dict[str, float]:
+def _family_times(listed: list[str], measured) -> dict[str, float]:
     """Each test's time, as `Collected.durations` holds it: by its id without a parameter case, the
     sum of its cases' times -- only when as many of its cases were measured as were listed. (By
     count: a case id built from an object's repr can differ from the listing to the run.) A family
-    with a case that failed, was skipped or ran unmeasured gets none: its time would be too short."""
+    with a case that failed, was skipped or ran unmeasured gets none: its time would be too short.
+    `measured`: {id: seconds}, or (id, seconds) pairs when one id runs more than once (a Rust test
+    module built into a library and a binary): each run is counted.)"""
     want: dict[str, int] = defaultdict(int)
     for rid in listed:
         want[test_impact._PARAMS.sub("", rid)] += 1
     got: dict[str, list[float]] = defaultdict(list)
-    for rid, secs in measured.items():
+    for rid, secs in (measured.items() if isinstance(measured, dict) else measured):
         got[test_impact._PARAMS.sub("", rid)].append(secs)
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
@@ -908,12 +910,14 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             prof = os.path.join(tmp, f"{re.sub(r'\W', '_', pkg)}.{name}.cov")
             start = time.monotonic()
             try:
-                res = _sh([bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1",
+                res = _sh([bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
                            f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), _env(r), r.timeout)
                 ok = res.returncode == 0
+                # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
+                passed = ok and re.search(rf"^\s*--- PASS: {re.escape(name)} ", res.stdout, re.M) is not None
             except subprocess.TimeoutExpired:
-                ok = False
-            return f"{pkg}::{name}", prof, ok, time.monotonic() - start
+                ok = passed = False
+            return f"{pkg}::{name}", prof, ok, time.monotonic() - start if passed else None
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
@@ -923,7 +927,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if os.path.exists(prof):
                 cov = test_impact.read_coverage_file(prof, paths)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
-                if ok:  # its own run of the package's test binary
+                if secs is not None:  # its own run of the package's test binary, passed
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
@@ -1074,9 +1078,12 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 res = _sh([exe, "--exact", name, "--test-threads=1"], pkg_dir,
                           _env(r, {"LLVM_PROFILE_FILE": os.path.join(d, "%p-%m.profraw")}), r.timeout)
                 ok = res.returncode == 0
+                # the test binary's run alone, not the export below; only when the test ran and
+                # passed (an `#[ignore]` one exits 0 having run nothing)
+                passed = ok and re.search(r"test result: ok\. 1 passed", res.stdout) is not None
             except subprocess.TimeoutExpired:
-                ok = False
-            secs = time.monotonic() - start  # the test binary's run alone, not the export below
+                ok = passed = False
+            secs = time.monotonic() - start if passed else None
             raws = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".profraw")]
             if not raws:
                 if ok:  # it passed but wrote no profile: empty coverage would replace what it covered
@@ -1098,12 +1105,12 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             return rid, cov, ok, secs
 
         failed = 0
-        measured: dict[str, float] = {}
+        measured: list[tuple[str, float]] = []  # an id built into two binaries runs twice: both count
         for rid, cov, ok, secs in _parallel(one, list(enumerate(jobs)), r.jobs, log):
             out.coverage[rid] = cov
-            if ok:
-                measured[rid] = secs
-            else:
+            if ok and secs is not None:
+                measured.append((rid, secs))
+            if not ok:
                 out.failed.append(rid)
                 failed += 1
         out.durations.update(_family_times([j[0] for j in jobs], measured))
@@ -1135,7 +1142,8 @@ class AurynReporter {
   onTestResult(test, r) {
     fs.writeFileSync(path.join(this.dir, `${this.n++}.json`), JSON.stringify({
       test: r.testFilePath, failed: !!(r.numFailingTests || r.testExecError), coverage: r.coverage || {},
-      secs: r.perfStats && r.perfStats.runtime != null ? r.perfStats.runtime / 1000 : null}));
+      secs: r.perfStats && r.perfStats.runtime != null ? r.perfStats.runtime / 1000 : null,
+      skipped: !!r.skipped, passing: r.numPassingTests || 0}));
   }
 }
 module.exports = AurynReporter;
@@ -1164,7 +1172,9 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         run = jest + ["--ci", "--coverage", "--coverageProvider=babel", "--coverageReporters=json",
                       f"--coverageDirectory={os.path.join(tmp, 'all')}", "--reporters=default",
                       f"--reporters={reporter}",
-                     "--coverageThreshold={}"] + ([f"--maxWorkers={r.jobs}"] if r.jobs else [])
+                     # every file runs, in every project: a `bail` stop would leave a file's second
+                     # project run out and its time short
+                     "--coverageThreshold={}", "--bail=0"] + ([f"--maxWorkers={r.jobs}"] if r.jobs else [])
         out.commands += [shlex.join(listing), shlex.join(run)]
         if dry:
             return
@@ -1196,7 +1206,9 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if rid is None:  # a test file outside the repository (a `roots` entry): not ours to record
                 continue
             lines = test_impact.istanbul_lines(d["coverage"], paths)
-            secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) else None
+            # a file whose tests were all skipped ran none: its time is not the file's
+            secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) and not d.get("skipped") \
+                and (d.get("passing") or 0) > 0 else None
             if rid in got:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)

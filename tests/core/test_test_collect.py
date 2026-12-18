@@ -118,6 +118,52 @@ def test_pytest_one_run_with_every_test_apart(tmp_path):
     assert list(out.durations) == ["tests/test_lib.py::test_one"] and out.durations["tests/test_lib.py::test_one"] >= 0
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_skipped_test_has_no_time(tmp_path):
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tOne()\n}\n\n'
+                       'func TestSkip(t *testing.T) {\n\tOne()\n\tt.Skip("not here")\n}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and sorted(res.coverage) == [".::TestOne", ".::TestSkip"]
+    assert list(res.durations) == [".::TestOne"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
+    """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library
+    and a binary is one id run twice: both runs make its time."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    msgs = []
+    for n in ("lib-0123abcd", "bin-4567ef01"):
+        exe = tmp_path / n
+        exe.write_text('#!/bin/sh\nif [ "$1" = --list ]; then printf "t: test\\nu: test\\n"; exit 0; fi\n'
+                       'touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"\n'
+                       'if [ "$2" = u ]; then echo "test result: ok. 0 passed; 0 failed; 1 ignored"\n'
+                       'else echo "test result: ok. 1 passed; 0 failed; 0 ignored"; fi\n')
+        exe.chmod(0o755)
+        msgs.append({"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+                     "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")})
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, "".join(_json.dumps(m) + "\n" for m in msgs), "")
+        return real(cmd, cwd, env, timeout)
+
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: "true")
+    out = tc.Collected()
+    tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), out, False, lambda *_: None)
+    assert [rid.rsplit("::", 1)[1] for rid in out.durations] == ["t"]
+
+
 def test_family_times_need_every_listed_case():
     listed = ["t.py::a[1]", "t.py::a[2]", "t.py::b"]
     assert test_collect._family_times(listed, {"t.py::a[1]": 1.0, "t.py::a[2]": 0.5, "t.py::b": 2.0}) == \
@@ -126,6 +172,8 @@ def test_family_times_need_every_listed_case():
     assert test_collect._family_times(listed, {"t.py::a[1]": 4.0}) == {}
     # case ids that changed since the listing (an object's repr) still count, by number
     assert test_collect._family_times(listed, {"t.py::a[x1]": 1.0, "t.py::a[x2]": 1.0}) == {"t.py::a": 2.0}
+    # one id run twice (two binaries): both runs, as pairs
+    assert test_collect._family_times(["x", "x"], [("x", 1.0), ("x", 2.0)]) == {"x": 3.0}
 
 
 def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
@@ -942,13 +990,17 @@ sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)
 
 @_POSIX_ONLY
 def test_jest_each_passing_files_time_as_jest_reports_it(tmp_path):
-    fake = _FAKE_JEST.replace('"failed": t.endswith("b.test.js"),', '"failed": t.endswith("b.test.js"), "secs": 0.25,')
+    # c.test.js: every test of it skipped (it ran none); and the run never bails early
+    fake = _FAKE_JEST.replace('"failed": t.endswith("b.test.js"),',
+                              '"failed": t.endswith("b.test.js"), "secs": 0.25, "skipped": t.endswith("c.test.js"), '
+                              '"passing": 0 if t.endswith("c.test.js") else 1,')
+    fake = fake.replace('assert "--coverageProvider=babel" in sys.argv', 'assert "--bail=0" in sys.argv and "--coverageProvider=babel" in sys.argv')
     _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
                       "fakejest.py": fake})
     runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
     out = test_collect.Collected()
     test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
-    assert out.durations == {"src/a.test.js": 0.25, "src/c.test.js": 0.25}
+    assert out.durations == {"src/a.test.js": 0.25}
 
 
 @_POSIX_ONLY
