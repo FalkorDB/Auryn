@@ -411,6 +411,22 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                         edge_lines[(func_id, eid)] = (edge, set(fn.call_lines.get(callee, ())))
                         if not single_body:
                             edge.properties["lines"] = None
+                # a project function used as a value (a callback, a thread's entry): it runs on
+                # this function's behalf -- a CALLS edge; a name that is no project function
+                # (a variable, a libc symbol) is no edge, never a placeholder
+                for name, at in fn.refs.items():
+                    target = _resolve_call(name, rf, fid, scope)
+                    if target is None or target == func_id:
+                        continue
+                    if (func_id, target) not in seen_calls:
+                        seen_calls.add((func_id, target))
+                        edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target},
+                                         {"resolution": "reference"})
+                        items.append(edge)
+                        edge_lines[(func_id, target)] = (edge, set())
+                    edge_lines[(func_id, target)][1].update(at)
+                    if not single_body:
+                        edge_lines[(func_id, target)][0].properties["lines"] = None
             for ref in (fn.return_type, *(p.type for p in fn.params)):
                 hit = scope.type_index.get(_bare(ref))
                 if hit is not None:
