@@ -2240,3 +2240,87 @@ def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_proces
     graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
     sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
     assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
+
+
+AREA, PERIM = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+
+
+def _secs(graph):
+    return {name: test_impact.test_seconds(ids, secs) or None for name, ids, secs in graph.query(
+        "MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_ids, t.test_secs").result_set}
+
+
+def test_test_times_are_kept_by_id_and_survive_reruns_and_resyncs(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)  # no times measured: none stored
+    assert _secs(graph) == {"test_area": None, "test_perimeter": None}
+    assert graph.query("MATCH (t) WHERE t.test_secs IS NOT NULL RETURN count(t)").result_set == [[0]]
+    test_impact.ingest_coverage(graph, COVERAGE, durations={AREA: 1.5})
+    assert _secs(graph) == {"test_area": {AREA: 1.5}, "test_perimeter": None}
+    # re-recorded without a time, or failed: the last measured time stays
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]})
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]}, failed=[AREA], durations={AREA: 0.01})
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+    test_impact.ingest_coverage(graph, COVERAGE, durations={AREA: 2.0, PERIM: 3.0})
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+    # the runner's list marks the tests again: each id keeps its time
+    test_impact.mark_tests(graph, [AREA, PERIM], str(root))
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+    # a resync that rebuilds the test file
+    (root / "pkg" / "tests" / "test_lib.py").write_text("import os\n" + TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+
+
+def test_a_time_stays_with_the_id_it_measured_whatever_rewrites_the_ids(graph, tmp_path):
+    """Another writer of `test_ids` (an older Auryn, a re-mark) may reorder or replace them without
+    knowing `test_secs`: no id then reads another id's time."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]}, durations={AREA: 2.0})
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other::id', $a]", {"a": AREA})
+    assert _secs(graph)["test_area"] == {AREA: 2.0}
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other::id']")
+    assert _secs(graph)["test_area"] is None
+    # a list of bare numbers (beside the ids, by position) names no id: not read
+    assert test_impact.test_seconds(["a", "b"], [1.0, 2.0]) == {}
+
+
+def test_a_parameterized_tests_time_is_its_whole_familys(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    cov = {AREA + "[1]": COVERAGE[AREA], AREA + "[2]": COVERAGE[AREA]}
+    test_impact.ingest_coverage(graph, cov, durations={AREA: 1.5})  # the collector's sum of both cases
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+    # one case re-recorded: the collector has no time for the family, the last one stays
+    test_impact.ingest_coverage(graph, {AREA + "[1]": COVERAGE[AREA]}, durations={})
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+
+
+def test_a_selections_time_counts_the_timed_tests_only():
+    from auryn.cli import _selection_time
+
+    def rows(*pairs):
+        return [([rid], [f"{secs} {rid}"] if secs is not None else None) for rid, secs in pairs]
+
+    known = rows((AREA, 2.0), (PERIM, 3.0), ("t::untimed", None))
+    sel = test_impact.Selection(tests={AREA: ["why"], "t::untimed": ["why"]})
+    assert _selection_time(known, sel) == {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 2.0}
+    sel.run_all = ["setup.cfg"]
+    assert _selection_time(known, sel)["selected_s"] == 5.0
+    assert _selection_time(rows(("t::untimed", None)), sel) is None
+    # one case of a parameterized test selected: its family's time is neither saved nor spent
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"]})
+    assert _selection_time(known, sel) == {"timed_tests": 1, "all_s": 2.0, "selected_timed": 0, "selected_s": 0}
+    # the runner's own list: a timed test it no longer lists (removed) is no time saved
+    sel = test_impact.Selection(tests={AREA: ["why"]})
+    assert _selection_time(known, sel, listed=[AREA, "t::untimed"]) == \
+        {"timed_tests": 1, "all_s": 2.0, "selected_timed": 1, "selected_s": 2.0}
+    # every case the runner lists selected, by case: the whole family's time is spent
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"], PERIM + "[2]": ["always"]})
+    listed = [AREA, PERIM + "[1]", PERIM + "[2]"]
+    assert _selection_time(known, sel, listed=listed) == \
+        {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}
