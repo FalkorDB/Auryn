@@ -587,3 +587,7 @@ def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_pa
     assert out.exit_code == 0, (out.output, repr(out.exception))
     line = next(ln for ln in out.output.splitlines() if ln.startswith("failed: "))
     assert line.startswith("failed: t.py::test_00, t.py::test_01") and line.endswith("(+3 more)")
+    # a run that errs (most tests failed: the wrong environment?) still names them
+    res.errors.append("pytest: 23 of 23 tests failed")
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code != 0 and "failed: t.py::test_00" in out.output
