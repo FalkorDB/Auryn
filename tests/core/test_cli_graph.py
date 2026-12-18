@@ -567,3 +567,69 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     assert res.exit_code == 0, res.output
     out = json.loads(res.stdout)
     assert "deps/dep" in out["run_all"]
+
+
+def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(monkeypatch, graph, tmp_path):
+    """`always` comes from the side tests-for selects (--head's commit), not the working tree; a
+    malformed rule fails the command instead of silently running without it."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 1\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_a.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    (root / "tests" / "test_fuzz.py").write_text("from pkg.lib import b\n\n\ndef test_fuzz():\n    b()\n")
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "pytest"\nalways = ["tests/test_fuzz.py"]\n')
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 2\n\n\ndef b():\n    return 1\n")
+    head = _commit_all(repo, "change a, fuzz always")
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\n')  # not committed
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_a.py::test_a": {"pkg/lib.py": {2}},
+                                        "tests/test_fuzz.py::test_fuzz": {"pkg/lib.py": {6}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    tests = json.loads(res.stdout)["tests"]
+    assert "tests/test_fuzz.py::test_fuzz" in tests and "tests/test_a.py::test_a" in tests
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\nalways = [1]\n')
+    repo.git.add(A=True)
+    repo.git.commit("-m", "bad rule", author="T <t@example.com>")
+    bad = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
+    assert res.exit_code != 0 and "always" in res.output
+    # a change that needs every test anyway: the bad rule can't block that answer
+    (root / "pyproject.toml").write_text("[project]\nname = 'r'\n")
+    repo.git.add(A=True)
+    repo.git.commit("-m", "build file", author="T <t@example.com>")
+    full = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", full, "--json"])
+    assert res.exit_code == 0 and json.loads(res.stdout)["run_all"], res.output
+
+
+def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_path):
+    """A recording's failed tests rerun on every pull request: the output names them, not only counts."""
+    from auryn.core import test_collect
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "t.py").write_text("".join(f"def test_{i:02d}():\n    pass\n\n\n" for i in range(23)))
+    _commit_all(_repo(root), "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    failed = [f"t.py::test_{i:02d}" for i in range(23)]
+    res = test_collect.Collected(listed=failed, coverage={f: {} for f in failed}, failed=failed)
+    monkeypatch.setattr(test_collect, "runners", lambda root: [object()])
+    monkeypatch.setattr(test_collect, "collect", lambda *a, **k: res)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code == 0, (out.output, repr(out.exception))
+    line = next(ln for ln in out.output.splitlines() if ln.startswith("failed: "))
+    assert line.startswith("failed: t.py::test_00, t.py::test_01") and line.endswith("(+3 more)")
+    # a run that errs (most tests failed: the wrong environment?) still names them
+    res.errors.append("pytest: 23 of 23 tests failed")
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code != 0 and "failed: t.py::test_00" in out.output

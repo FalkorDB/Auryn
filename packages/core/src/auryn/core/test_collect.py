@@ -113,6 +113,24 @@ def _tail(text: str, lines: int = 25) -> str:
 
 # -- detection ---------------------------------------------------------------------------------
 
+def _globs(value, i: int) -> list[str]:
+    """A runner's `always`: test-id patterns (fnmatch) as a list, or one as a string."""
+    value = [value] if isinstance(value, str) else value
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{CONFIG}: runner {i}: `always` is a list of test-id patterns")
+    return value
+
+
+def always_patterns(text: str) -> list[str]:
+    """Every runner's `always` patterns, from the text of a `.auryn/tests.toml`. A malformed file or
+    pattern raises ValueError: a safety rule is never dropped silently."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"{CONFIG}: {e}") from e
+    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get("always", []), i)]
+
+
 def runners(repo_root: str) -> list[Runner]:
     """The repository's runners: `.auryn/tests.toml` if it has one, else detected."""
     cfg = os.path.join(repo_root, CONFIG)
@@ -129,7 +147,8 @@ def runners(repo_root: str) -> list[Runner]:
             out.append(Runner(name=r.get("name", f"{kind}{i}"), kind=kind, root=r.get("root", "").strip("/"),
                               command=r.get("command"), list=r.get("list"), run=r.get("run"),
                               format=r.get("format", "lcov"), jobs=int(r.get("jobs", 0)),
-                              timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})), why=CONFIG))
+                              timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
+                              why=CONFIG))
         return out
     return detect(repo_root)
 

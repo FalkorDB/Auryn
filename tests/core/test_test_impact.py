@@ -2162,3 +2162,30 @@ def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
     assert not test_impact._is_submodule(str(tmp_path), "deps/other")
     assert test_impact._config_value('"deps/a "  ; c') == "deps/a "  # quoted edge space is kept
     assert test_impact._config_value('  deps/x  ') == "deps/x"
+
+
+def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
+    """A fuzzer's coverage differs run to run, so one recording can't bound what it reaches: the
+    runner's `always` patterns add it to every selection (but never turn one into a full run)."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    test_impact.add_always(graph, sel, ["pkg/tests/test_lib.py::test_a*"])
+    assert sel.tests["pkg/tests/test_lib.py::test_area"] == ["always runs (pkg/tests/test_lib.py::test_a*)"]
+    by_file = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"])
+    assert sorted(by_file.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    listed_only = test_impact.add_always(graph, test_impact.Selection(), ["tests/unit/fuzz*"],
+                                         test_list=["tests/unit/fuzzer.tcl", "tests/unit/other.tcl"])
+    assert list(listed_only.tests) == ["tests/unit/fuzzer.tcl"]
+    # with the runner's list, only listed ids; a test the change deletes never comes back
+    listed = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"],
+                                    test_list=["pkg/tests/test_lib.py::test_area"])
+    assert list(listed.tests) == ["pkg/tests/test_lib.py::test_area"]
+    # an exact rule matches the runner's parametrized ids too
+    params = test_impact.add_always(graph, test_impact.Selection(), ["t.py::test_random"],
+                                    test_list=["t.py::test_random[seed1]", "t.py::test_random[seed2]", "t.py::test_x"])
+    assert sorted(params.tests) == ["t.py::test_random[seed1]", "t.py::test_random[seed2]"]
+    deleted = test_impact.Selection(removed_tests={"pkg/tests/test_lib.py": []})
+    assert test_impact.add_always(graph, deleted, ["pkg/tests/*"]).tests == {}

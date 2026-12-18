@@ -1199,6 +1199,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                                tests=tests)
     if dry_run:
         return
+    if res.failed:  # by name (also when the run errs): each reruns on every pull request until it passes
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
@@ -1401,6 +1405,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # (the index's, with --staged: a staged lockfile bump must be read from there)
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev))
+    # a runner's `always` tests join every selection: read from the side selected (head's commit,
+    # the index with --staged), like the code; a malformed rule is an error, never dropped
+    # (a full run needs none of it, so a bad file can't block that)
+    from auryn.core import test_collect
+    always: list[str] = []
+    if not sel.run_all and not missing:
+        config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
+        config = (read(new_rev)(config_path) if new_rev is not None
+                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
+        try:
+            always = test_collect.always_patterns(config) if config else []
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
+    test_impact.add_always(graph, sel, always, listed, project)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
