@@ -308,6 +308,12 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
     defined: set[str] = set()
     # External functions DEFINED anywhere in THIS batch (so a prototype for one still needs no node).
     local_def_funcs = {fn.name for rf in files for fn in rf.functions if fn.is_definition and not fn.is_static}
+    # the names every definition of an id hands on (two files may define one external function)
+    value_refs: dict[str, set[str]] = {}
+    for rf in files:
+        for fn in rf.functions:
+            if fn.is_definition:
+                value_refs.setdefault(_func_id(fn, scope.file_ids[rf.path], scope.proj_id), set()).update(fn.refs)
 
     for rf in files:
         fid = scope.file_ids[rf.path]
@@ -326,7 +332,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 **_loc(rf.path, fn.line_start, fn.line_end),
             }
             if fn.is_definition:  # resync bookkeeping: the names it hands on, for one defined later
-                props["_value_refs"] = sorted(fn.refs) or None
+                props["_value_refs"] = sorted(value_refs.get(func_id, ())) or None
             if not fn.is_static:  # external linkage -> cross-repo key (ADR 0004); statics can't cross
                 props["linkage_key"] = ids.extern_function_key(fn.name)
             if fn.is_definition:
@@ -416,7 +422,10 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 # a project function used as a value (a callback, a thread's entry): it runs on
                 # this function's behalf -- a CALLS edge; a name that is no project function
                 # (a variable, a libc symbol) is no edge, never a placeholder
+                file_objects = {g.name for g in rf.globals}
                 for name, at in fn.refs.items():
+                    if name in file_objects:  # `static int worker;` here: the object, not a function
+                        continue
                     target = _resolve_call(name, rf, fid, scope)
                     if target is None or target == func_id:
                         continue

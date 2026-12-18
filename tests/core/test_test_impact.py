@@ -175,6 +175,26 @@ def test_a_new_function_is_reached_through_its_callers(graph, tmp_path):
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
 
 
+def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(graph, tmp_path):
+    """A `resolution: reference` CALLS edge (a function handed on as a value: a callback, a
+    thread's entry) selects the tests of the function handing it on, but doesn't show it runs:
+    the function stays flagged uncovered -- and the walk still stops there (no folder climb)."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ()-[r:CALLS]->(f {name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    assert "handed on as a value" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
 def test_coverage_survives_a_python_resync(graph, tmp_path):
     root, repo = _repo(tmp_path)
     _ingest(graph, root)

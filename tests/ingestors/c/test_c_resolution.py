@@ -162,3 +162,19 @@ def test_a_reference_through_parentheses_or_a_conditional_branch():
            "int cond(void) { return use(flag ? 1 : 2); }\n")
     assert {"first", "second"} <= set(_lines_by_target({"a.c": src}, "pick"))
     assert "flag" not in _lines_by_target({"a.c": src}, "cond")  # a condition is read, not handed on
+
+
+def test_shadowing_and_prototypes_and_file_objects():
+    src = {"a.c": ("int worker(void) { return 0; }\n"
+                   "int by_fp_param(int (*worker)(void)) { return use(worker); }\n"
+                   "int by_proto(void) { int worker(void); return use(worker); }\n"),
+           "b.c": "static int worker;\nint by_object(void) { return use(worker); }\n"}
+    assert "worker" not in _lines_by_target(src, "by_fp_param")
+    assert "worker" in _lines_by_target(src, "by_proto")  # a prototype declares the function itself
+    assert "worker" not in _lines_by_target(src, "by_object")  # this file's object of that name
+
+
+def test_value_refs_union_every_definition_of_a_function():
+    nodes = _resolve({"a.c": "int start(void) { return spawn(worker_a); }\n",
+                      "z.c": "int start(void) { return spawn(worker_z); }\n"})
+    assert _by_name(nodes, "Function", "start").properties["_value_refs"] == ["worker_a", "worker_z"]
