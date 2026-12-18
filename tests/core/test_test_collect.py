@@ -84,6 +84,8 @@ def test_a_command_runner_runs_each_test_and_reads_its_coverage(tmp_path):
     res = test_collect.collect(str(tmp_path))
     assert (res.listed, res.failed, res.errors) == (["t1", "t2"], ["t2"], [])
     assert res.coverage == {"t1": {"lib.py": {1}}, "t2": {"lib.py": {2}}}
+    # each passing test's own run is timed; a failed one's time is not its own
+    assert list(res.durations) == ["t1"] and res.durations["t1"] > 0
 
 
 def test_pytest_one_run_with_every_test_apart(tmp_path):
@@ -112,6 +114,8 @@ def test_pytest_one_run_with_every_test_apart(tmp_path):
     assert 6 in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
     assert 2 not in out.coverage["tests/test_lib.py::TestTwo::test_two"]["pkg/lib.py"]
     assert out.failed == ["tests/test_lib.py::TestTwo::test_two"]
+    # the junit report's time of each passing test
+    assert list(out.durations) == ["tests/test_lib.py::test_one"] and out.durations["tests/test_lib.py::test_one"] >= 0
 
 
 def test_pytest_code_without_a_source_file_is_skipped_not_fatal(tmp_path):
@@ -417,6 +421,7 @@ def test_go_each_test_alone_from_one_binary(tmp_path):
     assert res.coverage[".::TestOne"] in ({"lib.go": {3, 4, 5}}, {"lib.go": {4, 5}})
     assert res.coverage[".::TestTwo"] in ({"lib.go": {7, 8, 9}}, {"lib.go": {8, 9}})
     assert res.failed == [".::TestTwo"]
+    assert sorted(res.durations) == [".::TestOne", "sub::TestSub"]  # passing tests' own runs, timed
 
 
 def _llvm_tools():
@@ -889,6 +894,17 @@ for n, t in enumerate(run):
             "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}, fh)
 sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)
 '''
+
+
+@_POSIX_ONLY
+def test_jest_each_passing_files_time_as_jest_reports_it(tmp_path):
+    fake = _FAKE_JEST.replace('"failed": t.endswith("b.test.js"),', '"failed": t.endswith("b.test.js"), "secs": 0.25,')
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": fake})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.durations == {"src/a.test.js": 0.25, "src/c.test.js": 0.25}
 
 
 @_POSIX_ONLY

@@ -100,6 +100,10 @@ class Collected:
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
     skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
+    # runner id -> seconds its passing run took, where the runner measures it (pytest's junit report,
+    # Jest's and Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown
+    # (JVM runners, a failed run): never a share of a total.
+    durations: dict[str, float] = field(default_factory=dict)
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -735,6 +739,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                              f"(e.g. {missing[0]}): the run stopped early (--stepwise, --exitfirst in addopts?) "
                              f"or ran other tests: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
+        times, failing = _junit_times(junit), set(failed)
+        for i in ids:  # a failed run's time is not the test's: it stopped early
+            if _junit_key(i) in times and _prefix(r.root, i) not in failing:
+                out.durations[_prefix(r.root, i)] = times[_junit_key(i)]
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
         out.coverage.update(cov)
@@ -748,6 +756,19 @@ def _junit_cases(path: str) -> set[tuple[str, str]]:
     if not os.path.exists(path):
         return set()
     return {(c.get("classname"), c.get("name")) for c in ET.parse(path).iter("testcase")}
+
+
+def _junit_times(path: str) -> dict[tuple[str, str], float]:
+    """The seconds pytest's junit report gives each test case (setup, call and teardown), by
+    (classname, name). A case reported twice (a rerun plugin) adds up."""
+    out: dict[tuple[str, str], float] = {}
+    if not os.path.exists(path):
+        return out
+    for c in ET.parse(path).iter("testcase"):
+        with contextlib.suppress(TypeError, ValueError):
+            key = (c.get("classname"), c.get("name"))
+            out[key] = out.get(key, 0.0) + float(c.get("time"))
+    return out
 
 
 def _junit_key(nodeid: str) -> tuple[str, str]:
@@ -861,21 +882,24 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         def one(job):
             pkg, name = job
             prof = os.path.join(tmp, f"{re.sub(r'\W', '_', pkg)}.{name}.cov")
+            start = time.monotonic()
             try:
                 res = _sh([bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1",
                            f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), _env(r), r.timeout)
                 ok = res.returncode == 0
             except subprocess.TimeoutExpired:
                 ok = False
-            return f"{pkg}::{name}", prof, ok
+            return f"{pkg}::{name}", prof, ok, time.monotonic() - start
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
-        for rid, prof, ok in _parallel(one, jobs, r.jobs, log):
+        for rid, prof, ok, secs in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
             if os.path.exists(prof):
                 cov = test_impact.read_coverage_file(prof, paths)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+                if ok:  # its own run of the package's test binary
+                    out.durations[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
@@ -1019,17 +1043,19 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             k, (rid, exe, name, pkg_dir) = k_job
             d = os.path.join(tmp, str(k))
             os.makedirs(d)
+            start = time.monotonic()
             try:
                 res = _sh([exe, "--exact", name, "--test-threads=1"], pkg_dir,
                           _env(r, {"LLVM_PROFILE_FILE": os.path.join(d, "%p-%m.profraw")}), r.timeout)
                 ok = res.returncode == 0
             except subprocess.TimeoutExpired:
                 ok = False
+            secs = time.monotonic() - start  # the test binary's run alone, not the export below
             raws = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".profraw")]
             if not raws:
                 if ok:  # it passed but wrote no profile: empty coverage would replace what it covered
                     raise ValueError(f"{rid} passed but wrote no coverage profile")
-                return rid, {}, ok
+                return rid, {}, ok, secs
             merged = os.path.join(d, "t.profdata")
             # either step failing leaves no coverage: an error, not a test that ran nothing
             merge = _sh([profdata, "merge", "-sparse", *raws, "-o", merged], d, env, r.timeout)
@@ -1043,11 +1069,13 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 fh.write(lcov.stdout)
             cov = test_impact.read_coverage_file(f, paths) if lcov.stdout.strip() else {}
             shutil.rmtree(d, ignore_errors=True)
-            return rid, cov, ok
+            return rid, cov, ok, secs
 
         failed = 0
-        for rid, cov, ok in _parallel(one, list(enumerate(jobs)), r.jobs, log):
+        for rid, cov, ok, secs in _parallel(one, list(enumerate(jobs)), r.jobs, log):
             out.coverage[rid] = cov
+            if ok:
+                out.durations[rid] = secs
             if not ok:
                 out.failed.append(rid)
                 failed += 1
@@ -1078,7 +1106,8 @@ class AurynReporter {
   constructor() { this.dir = process.env.AURYN_JEST_DIR; this.n = 0; }
   onTestResult(test, r) {
     fs.writeFileSync(path.join(this.dir, `${this.n++}.json`), JSON.stringify({
-      test: r.testFilePath, failed: !!(r.numFailingTests || r.testExecError), coverage: r.coverage || {}}));
+      test: r.testFilePath, failed: !!(r.numFailingTests || r.testExecError), coverage: r.coverage || {},
+      secs: r.perfStats && r.perfStats.runtime != null ? r.perfStats.runtime / 1000 : null}));
   }
 }
 module.exports = AurynReporter;
@@ -1139,12 +1168,15 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if rid is None:  # a test file outside the repository (a `roots` entry): not ours to record
                 continue
             lines = test_impact.istanbul_lines(d["coverage"], paths)
+            secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) else None
             if rid in got:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)
                 got[rid]["failed"] = got[rid]["failed"] or d["failed"]
+                # run twice (two `projects`): both runs' time, unknown if either's is
+                got[rid]["secs"] = None if got[rid]["secs"] is None or secs is None else got[rid]["secs"] + secs
             else:
-                got[rid] = {"lines": lines, "failed": d["failed"]}
+                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs}
         if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
             raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
                              f"it listed: {_tail(res.stderr or res.stdout)}")
@@ -1158,6 +1190,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
+            elif got[rid]["secs"] is not None:  # the file's own run time, as Jest reports it
+                out.durations[rid] = got[rid]["secs"]
         if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
             raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
                              f"{_tail(res.stderr or res.stdout)}")
@@ -1203,12 +1237,12 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             k, rid = k_id
             dest = os.path.join(tmp, str(k))
             if not os.path.exists(os.path.join(repo_root, rid)):  # removed since the listing
-                return rid, None, True, "gone"
+                return rid, None, True, "gone", None
             try:
                 res = _sh(run_cmd(os.path.join(repo_root, rid), dest), cwd, env, r.timeout)
             except subprocess.TimeoutExpired:
-                return rid, {}, False, ""
-            ok = res.returncode == 0
+                return rid, {}, False, "", None
+            ok, secs = res.returncode == 0, None
             with contextlib.suppress(OSError, ValueError):  # this file's own outcome, when reported
                 with open(os.path.join(dest, "results.json")) as fh:
                     results = json.load(fh).get("testResults", [])
@@ -1220,15 +1254,18 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 if mine and (res.returncode == 0 or others_failed):
                     ok = all(t.get("status") == "passed" for t in mine)
                 elif not mine and results:  # a prefix sibling ran instead: neither outcome nor coverage is its
-                    return rid, None, True, "gone"
+                    return rid, None, True, "gone", None
+                # the file's own run, as Vitest reports it (start to end, in ms); not the process's
+                if mine and all(isinstance(t.get(k), (int, float)) for t in mine for k in ("startTime", "endTime")):
+                    secs = sum(t["endTime"] - t["startTime"] for t in mine) / 1000
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
-                return rid, None if ok else {}, ok, res.stdout + res.stderr
+                return rid, None if ok else {}, ok, res.stdout + res.stderr, secs
             with open(f) as fh:
-                return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, ""
+                return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, "", secs
 
         failed, missing, why = 0, [], ""
-        for rid, cov, ok, text in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
+        for rid, cov, ok, text, secs in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
             if text == "gone":
                 log(f"  {rid}: not run (removed, or a prefix sibling ran); its coverage is left as it was")
                 out.skipped.append(rid)
@@ -1237,6 +1274,8 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 missing.append(rid)
             else:
                 out.coverage[rid] = cov
+                if ok and secs is not None:
+                    out.durations[rid] = secs
             if not ok:
                 out.failed.append(rid)
                 failed += 1
@@ -1269,22 +1308,26 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             k, rid = k_id
             f = os.path.join(tmp, f"{k}{suffix}")
             cmd = r.run.replace("{id}", shlex.quote(rid)).replace("{coverage_out}", shlex.quote(f))
+            start = time.monotonic()
             try:
                 ok = _sh(cmd, cwd, _env(r, {"TMPDIR": tmp}), r.timeout).returncode == 0
             except subprocess.TimeoutExpired:
                 ok = False
+            secs = time.monotonic() - start
             if not os.path.exists(f):  # failed: added to nothing (still marked failed); passed: a broken `run`
-                return rid, {} if not ok else None, ok
-            return rid, test_impact.read_coverage_file(f, paths), ok
+                return rid, {} if not ok else None, ok, secs
+            return rid, test_impact.read_coverage_file(f, paths), ok, secs
 
         failed = 0
         missing = []
-        for rid, cov, ok in _parallel(one, list(enumerate(ids)), r.jobs, log):
+        for rid, cov, ok, secs in _parallel(one, list(enumerate(ids)), r.jobs, log):
             full = _prefix(r.root, rid)
             if cov is None:
                 missing.append(full)
             else:
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
+                if ok:  # the whole `run` command: what running this test alone takes
+                    out.durations[full] = secs
             if not ok:
                 out.failed.append(full)
                 failed += 1

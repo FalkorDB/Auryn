@@ -1213,7 +1213,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
     complete = not only and tests is None
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
-                                      complete=complete, project=project)
+                                      complete=complete, project=project, durations=res.durations)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -1432,11 +1432,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        known = sum(int(n or 0) for tid, n in graph.ro_query(
-            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, size(coalesce(t.test_ids, []))").result_set
-            if test_impact.in_project(tid, project))
+        rows = [(ids, secs) for tid, ids, secs in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs").result_set
+            if test_impact.in_project(tid, project)]
+        known = sum(len(ids or []) for ids, _ in rows)
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "run_all_reason": run_all_reason,
+                                "known_tests": known, "time": _selection_time(rows, sel),
+                                "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
@@ -1451,6 +1453,26 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selection_time(rows, sel) -> dict | None:
+    """`tests-for --json`'s "time": the seconds the last recording measured, for the known tests
+    that have a time (`timed_tests`, `all_s`) and the selected ones among them (`selected_timed`,
+    `selected_s`; all of them on a full run). None when no test has a time."""
+    from auryn.core import test_impact
+
+    secs: dict[str, float] = {}
+    for ids, s in rows:
+        secs.update(test_impact.test_seconds(ids, s))
+    if not secs:
+        return None
+    if sel.run_all:
+        chosen = list(secs.values())
+    else:
+        bare = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
+        chosen = [s for rid, s in secs.items() if rid in sel.tests or rid in bare]
+    return {"timed_tests": len(secs), "all_s": round(sum(secs.values()), 3),
+            "selected_timed": len(chosen), "selected_s": round(sum(chosen), 3)}
 
 
 def _seconds(text: str) -> int:

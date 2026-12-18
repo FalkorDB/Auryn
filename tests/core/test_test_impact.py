@@ -2165,3 +2165,55 @@ def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_proces
     graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
     sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
     assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
+
+
+AREA, PERIM = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+
+
+def _secs(graph):
+    return dict(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_secs").result_set)
+
+
+def test_test_times_are_kept_beside_the_ids_and_survive_reruns_and_resyncs(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)  # no times measured: no list at all
+    assert _secs(graph) == {"test_area": None, "test_perimeter": None}
+    test_impact.ingest_coverage(graph, COVERAGE, durations={AREA: 1.5})
+    assert _secs(graph) == {"test_area": [1.5], "test_perimeter": None}
+    # re-recorded without a time, or failed: the last measured time stays
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]})
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]}, failed=[AREA], durations={AREA: 0.01})
+    assert _secs(graph)["test_area"] == [1.5]
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA], PERIM: COVERAGE[PERIM]}, durations={AREA: 2.0, PERIM: 3.0})
+    assert _secs(graph) == {"test_area": [2.0], "test_perimeter": [3.0]}
+    # the runner's list marks the tests again: each id keeps its time
+    test_impact.mark_tests(graph, [AREA, PERIM], str(root))
+    assert _secs(graph) == {"test_area": [2.0], "test_perimeter": [3.0]}
+    # a resync that rebuilds the test file
+    (root / "pkg" / "tests" / "test_lib.py").write_text("import os\n" + TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert _secs(graph) == {"test_area": [2.0], "test_perimeter": [3.0]}
+
+
+def test_parameter_cases_time_adds_up_only_when_every_case_has_one(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    cov = {AREA + "[1]": COVERAGE[AREA], AREA + "[2]": COVERAGE[AREA]}
+    test_impact.ingest_coverage(graph, cov, durations={AREA + "[1]": 1.0, AREA + "[2]": 0.5})
+    assert _secs(graph)["test_area"] == [1.5]
+    test_impact.ingest_coverage(graph, cov, durations={AREA + "[1]": 4.0})  # one case unmeasured
+    assert _secs(graph)["test_area"] == [1.5]
+
+
+def test_a_selections_time_counts_the_timed_tests_only():
+    from auryn.cli import _selection_time
+
+    rows = [([AREA], [2.0]), ([PERIM], [3.0]), (["t::untimed"], None), (["a", "b"], [1.0])]  # misaligned: unread
+    sel = test_impact.Selection(tests={AREA: ["why"], "t::untimed": ["why"]})
+    assert _selection_time(rows, sel) == {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 2.0}
+    sel.run_all = ["setup.cfg"]
+    assert _selection_time(rows, sel)["selected_s"] == 5.0
+    assert _selection_time([(["t::untimed"], None)], sel) is None
