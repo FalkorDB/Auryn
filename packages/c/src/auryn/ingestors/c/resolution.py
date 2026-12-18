@@ -400,6 +400,8 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                             edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target}, {"resolution": "name"})
                             items.append(edge)
                             edge_lines[(func_id, target)] = (edge, set())
+                        else:  # another body of this id only handed it on: a direct call wins
+                            edge_lines[(func_id, target)][0].properties["resolution"] = "name"
                         edge_lines[(func_id, target)][1].update(fn.call_lines.get(callee, ()))
                         if not single_body:
                             edge_lines[(func_id, target)][0].properties["lines"] = None
@@ -422,7 +424,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 # a project function used as a value (a callback, a thread's entry): it runs on
                 # this function's behalf -- a CALLS edge; a name that is no project function
                 # (a variable, a libc symbol) is no edge, never a placeholder
-                file_objects = {g.name for g in rf.globals}
+                file_objects = set(rf.objects) | {g.name for g in rf.globals}
                 for name, at in fn.refs.items():
                     if name in file_objects:  # `static int worker;` here: the object, not a function
                         continue

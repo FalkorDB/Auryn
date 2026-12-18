@@ -195,6 +195,24 @@ def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(
     assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
 
 
+def test_a_real_call_path_found_later_upgrades_a_reference_path(graph, tmp_path):
+    """`area` hands `twice` on (a reference) and also calls new `bridge`, which calls `twice`: the
+    longer all-call path through `bridge` shows `twice` runs, so it isn't flagged uncovered."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = (LIB.replace("return helper(w) * h", "return twice(bridge(helper(w))) * h")
+           + "\n\ndef twice(x):\n    return 2 * x\n\n\ndef bridge(x):\n    return twice(x)\n")
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice, bridge", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ({name: 'area'})-[r:CALLS]->({name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # twice only
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"] and sel.uncovered == []
+
+
 def test_coverage_survives_a_python_resync(graph, tmp_path):
     root, repo = _repo(tmp_path)
     _ingest(graph, root)

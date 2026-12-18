@@ -1819,7 +1819,10 @@ def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
     comes with whether its path holds only real calls: a `resolution: reference` edge (a function
     handed on as a value -- a callback, a thread's entry) says it may run, not that it does."""
     found: list[tuple[list[str], bool]] = []
-    seen, frontier = {fid}, {fid: True}  # id -> reached over real calls only
+    # id -> the best path found to it (True: real calls only); a reference-only visit is revisited
+    # when a real-call path reaches it later
+    seen: dict[str, bool] = {fid: True}
+    frontier = {fid: True}
     for _ in range(_STATIC_DEPTH):
         if not frontier:
             break
@@ -1831,14 +1834,14 @@ def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
                 "OPTIONAL MATCH (k:Entity)-[:HAS_METHOD]->(c) WHERE k.is_test = true "
                 "RETURN c.id, id, is_ref, c.is_test, coalesce(c.test_ids, k.test_ids), covering, k IS NOT NULL",
                 {"ids": list(frontier)}).result_set:
-            if cid in seen:
-                continue
             real = frontier[callee] and not is_ref
+            if cid in seen and (seen[cid] or not real):
+                continue
             if cid not in best or (real and not best[cid][0]):
                 best[cid] = (real, is_test, tids, covering, in_test_class)
         nxt: dict[str, bool] = {}
         for cid, (real, is_test, tids, covering, in_test_class) in best.items():
-            seen.add(cid)
+            seen[cid] = real
             if is_test or in_test_class:
                 found.append((tids, real))
             elif covering:
