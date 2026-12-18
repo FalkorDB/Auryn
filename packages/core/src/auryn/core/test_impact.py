@@ -1815,7 +1815,9 @@ def _is_new(span: Span, ranges: list[tuple[int, int]], inert: set[int] | None = 
 def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
     """Tests that may now run `fid`, which no coverage run has seen run: walk its callers back over
     CALLS, stopping at the first caller a test is known to run -- that test runs everything the
-    caller runs, so going further back only adds tests that reach `fid` through it anyway. Each
+    caller runs, so going further back only adds tests that reach `fid` through it anyway. On a path
+    through a handed-on value that no longer holds (the caller's tests saw the caller run, not the
+    value), so the walk goes on past it. Each
     comes with whether its path holds only real calls: a `resolution: reference` edge (a function
     handed on as a value -- a callback, a thread's entry) says it may run, not that it does."""
     found: list[tuple[list[str], bool]] = []
@@ -1846,6 +1848,8 @@ def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
                 found.append((tids, real))
             elif covering:
                 found.extend((t, real) for t in covering)
+                if not real:  # its tests saw it run, not the handed-on function: its callers may
+                    nxt[cid] = real  # run that later (async, after the test) -- keep walking
             else:
                 nxt[cid] = real
         frontier = nxt
