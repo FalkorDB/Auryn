@@ -204,6 +204,11 @@ CASES: list[Case] = [
          ChangeSet(modified=["src/usesh.tcl"]),
          extra_baseline={"src/spec.tcl": "accept_data {proc ns::sh {} {}}\n", "src/glob.tcl": "proc sh {} {}\n",
                          "src/usesh.tcl": "namespace eval ns {\n    sh\n}\n"}),
+    Case("edit_own_file_beside_an_aliased_twin",  # a.tcl's bare `h` keeps only its own ns::h, as in full
+         lambda r: _edit(r, "src/oa.tcl", "    h\n", "    h\n    # edited\n"),
+         ChangeSet(modified=["src/oa.tcl"]),
+         extra_baseline={"src/oa.tcl": "namespace eval ns {\n    proc h {} {}\n}\nproc top {} {\n    h\n}\n",
+                         "src/ob.tcl": "namespace eval ns {\n    proc h {} {}\n}\n"}),
     Case("add_leading_dot_twin",  # `.lib.tcl` is its own file, not `lib.tcl`
          lambda r: _write(r, {"src/.lib.tcl": "proc dotlib {} {}\n"}),
          ChangeSet(added=["src/.lib.tcl"])),

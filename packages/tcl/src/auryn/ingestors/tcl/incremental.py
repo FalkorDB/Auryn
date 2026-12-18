@@ -147,11 +147,13 @@ def read_graph_index(
             continue
         if spec:
             index.speculative_ids.add(fid)
-        if name in wanted:
-            index.func_ids_by_name.setdefault(name, []).append(fid)
+        aliased = False
         for alias in resolution.name_tails(name):
             if alias in wanted:
                 index.func_ids_by_alias.setdefault(alias, []).append(fid)
+                aliased = True
+        if name in wanted or aliased:  # by its own name too: resolution groups targets by it
+            index.func_ids_by_name.setdefault(name, []).append(fid)
     return index
 
 
