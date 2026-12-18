@@ -111,6 +111,21 @@ def _c_satisfied_linkage_keys(raws) -> set[str]:
     return {ids.extern_function_key(fn.name) for rf in raws for fn in rf.functions if not fn.is_static}
 
 
+def _c_value_ref_callers(writer: GraphWriter, proj_id: str, raws, removed_file_ids) -> set[str]:
+    """The files of functions that hand on (as a value) a name the emit set now defines externally:
+    an unresolved callback name binds once its function exists, as a full resolve would bind it.
+    Statics bind only within their own file, which is in the emit set already."""
+    names = sorted({fn.name for rf in raws for fn in rf.functions if fn.is_definition and not fn.is_static})
+    if not names:
+        return set()
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    rows = writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(fn:Function) WHERE fn.id >= $lo AND fn.id < $hi "
+        "AND fn._value_refs IS NOT NULL AND any(n IN fn._value_refs WHERE n IN $names) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "names": names}).result_set
+    return {str(r[0]) for r in rows}
+
+
 def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.CGraphIndex:
     """Reconstruct C's resolution symbol tables from the graph for every file EXCEPT `exclude_keys`
     (the emit + removed set), so `resolve_incremental` resolves an emit file's cross-file references
@@ -211,6 +226,7 @@ C_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_c_project_node,
     satisfied_linkage_keys=_c_satisfied_linkage_keys,
+    displaced_caller_files=_c_value_ref_callers,  # a callback name defined later binds its users
     provenance_rels=_PROVENANCE_RELS,
     definition_rels=("DEFINES",),  # DECLARES owns only the declares edge, not the symbol's def data
     linkable_labels=("Function",),

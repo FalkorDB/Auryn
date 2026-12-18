@@ -145,3 +145,20 @@ def test_a_function_used_as_a_value_is_called_by_the_function_handing_it_on():
 def test_a_direct_call_and_a_reference_share_one_edge():
     got = _lines_by_target({"a.c": "int f(int x) { return x; }\nint g(void) {\n  register_cb(f);\n  return f(1);\n}\n"}, "g")
     assert got["f"] == [3, 4]
+
+
+def test_a_parameter_or_local_of_a_functions_name_is_no_reference():
+    src = ("int worker(void) { return 0; }\n"
+           "int by_param(int worker) { return use(worker); }\n"
+           "int by_local(void) { int worker = 1; return use(worker); }\n"
+           "int by_ptr(void) { int (*worker)(void) = 0; return use(worker); }\n")
+    for caller in ("by_param", "by_local", "by_ptr"):
+        assert "worker" not in _lines_by_target({"a.c": src}, caller), caller
+
+
+def test_a_reference_through_parentheses_or_a_conditional_branch():
+    src = ("int first(void) { return 1; }\nint second(void) { return 2; }\nint flag(void) { return 0; }\n"
+           "int pick(int f) { register_cb((first)); return use(f ? second : first); }\n"
+           "int cond(void) { return use(flag ? 1 : 2); }\n")
+    assert {"first", "second"} <= set(_lines_by_target({"a.c": src}, "pick"))
+    assert "flag" not in _lines_by_target({"a.c": src}, "cond")  # a condition is read, not handed on
