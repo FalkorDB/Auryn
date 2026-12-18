@@ -295,3 +295,23 @@ def test_definition_first_exact_key_ambiguity_blocks_suffix_resolution():
     stats = reconcile_linkages(writer, real_linkages=[suffix_def], placeholder_ids=[])
     assert stats.absorbed == 0
     assert ph in stats.ambiguous and stats.resolved_near_misses == []
+
+
+def test_absorbing_a_placeholder_keeps_a_reference_edge_a_reference(graph):
+    """Repo A hands on a callback it only declares; repo B defines it. The edge folded onto the real
+    function stays `reference` (handing a function on doesn't show it runs); a direct call folded
+    onto the same pair makes it a call."""
+    w = GraphWriter(graph)
+    key = "extern://c/worker"
+    w.merge_node(GraphNode("Function", {"id": "real"}, {"name": "worker", "linkage_key": key}))
+    w.merge_node(GraphNode("Function", {"id": key},
+                           {"name": "worker", "linkage_key": key, "resolved": False, "origin": "external"}))
+    for c, to_ph, to_real in (("hands_on", "reference", None), ("calls_too", "reference", "name"),
+                              ("upgraded", "unresolved", "reference")):
+        w.merge_node(GraphNode("Function", {"id": c}, {"name": c}))
+        w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": key}, {"resolution": to_ph}))
+        if to_real:
+            w.merge_edge(GraphEdge("CALLS", "Function", {"id": c}, "Function", {"id": "real"}, {"resolution": to_real}))
+    reconcile_linkages(w, real_linkages=[key], placeholder_ids=[key])
+    got = dict(graph.query("MATCH (c)-[e:CALLS]->({id:'real'}) RETURN c.id, e.resolution").result_set)
+    assert got == {"hands_on": "reference", "calls_too": "name", "upgraded": "resolved"}, got

@@ -331,8 +331,9 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 "doc": fn.doc,
                 **_loc(rf.path, fn.line_start, fn.line_end),
             }
-            if fn.is_definition:  # resync bookkeeping: the names it hands on, for one defined later
-                props["_value_refs"] = sorted(value_refs.get(func_id, ())) or None
+            # resync bookkeeping: the names it hands on, for one defined later -- an explicit None on a
+            # node no definition backs (one that became a prototype must not keep its former names)
+            props["_value_refs"] = sorted(value_refs.get(func_id, ())) or None
             if not fn.is_static:  # external linkage -> cross-repo key (ADR 0004); statics can't cross
                 props["linkage_key"] = ids.extern_function_key(fn.name)
             if fn.is_definition:
