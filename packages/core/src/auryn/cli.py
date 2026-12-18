@@ -1458,21 +1458,30 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
 def _selection_time(rows, sel) -> dict | None:
     """`tests-for --json`'s "time": the seconds the last recording measured, for the known tests
     that have a time (`timed_tests`, `all_s`) and the selected ones among them (`selected_timed`,
-    `selected_s`; all of them on a full run). None when no test has a time."""
+    `selected_s`; all of them on a full run). None when no test has a time.
+
+    A time is a whole test's, every parameter case of it. A test only some of whose cases are
+    selected is left out of both sums: its cases' share is unknown, and counting it either way
+    could make the time saved (`all_s - selected_s`) look larger than it is."""
     from auryn.core import test_impact
 
     secs: dict[str, float] = {}
     for ids, s in rows:
         secs.update(test_impact.test_seconds(ids, s))
+    chosen: dict[str, float] = {}
+    if sel.run_all:
+        chosen = dict(secs)
+    else:
+        cases = {test_impact._PARAMS.sub("", rid) for rid in sel.tests if test_impact._PARAMS.sub("", rid) != rid}
+        for rid, s in list(secs.items()):
+            if rid in sel.tests:
+                chosen[rid] = s
+            elif rid in cases:  # some of its cases only
+                del secs[rid]
     if not secs:
         return None
-    if sel.run_all:
-        chosen = list(secs.values())
-    else:
-        bare = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
-        chosen = [s for rid, s in secs.items() if rid in sel.tests or rid in bare]
     return {"timed_tests": len(secs), "all_s": round(sum(secs.values()), 3),
-            "selected_timed": len(chosen), "selected_s": round(sum(chosen), 3)}
+            "selected_timed": len(chosen), "selected_s": round(sum(chosen.values()), 3)}
 
 
 def _seconds(text: str) -> int:

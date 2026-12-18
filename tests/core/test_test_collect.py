@@ -118,6 +118,50 @@ def test_pytest_one_run_with_every_test_apart(tmp_path):
     assert list(out.durations) == ["tests/test_lib.py::test_one"] and out.durations["tests/test_lib.py::test_one"] >= 0
 
 
+def test_family_times_need_every_listed_case():
+    listed = ["t.py::a[1]", "t.py::a[2]", "t.py::b"]
+    assert test_collect._family_times(listed, {"t.py::a[1]": 1.0, "t.py::a[2]": 0.5, "t.py::b": 2.0}) == \
+        {"t.py::a": 1.5, "t.py::b": 2.0}
+    # a case missing (failed, skipped, a part run): no time for the family, never a part of it
+    assert test_collect._family_times(listed, {"t.py::a[1]": 4.0}) == {}
+    # case ids that changed since the listing (an object's repr) still count, by number
+    assert test_collect._family_times(listed, {"t.py::a[x1]": 1.0, "t.py::a[x2]": 1.0}) == {"t.py::a": 2.0}
+
+
+def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            import os
+
+            import pytest
+
+            from pkg.lib import one
+
+
+            @pytest.mark.parametrize("x", [1, 2], ids=lambda x: f"{x}-{os.getpid()}")
+            def test_cases(x):
+                assert one() == 1
+
+
+            def test_skips():
+                one()
+                pytest.skip("not here")
+
+
+            def test_passes():
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.durations) == ["tests/test_lib.py::test_cases", "tests/test_lib.py::test_passes"]
+
+
 def test_pytest_code_without_a_source_file_is_skipped_not_fatal(tmp_path):
     # attrs' tests exec generated code under a made-up file name inside the repository
     pytest.importorskip("pytest_cov")

@@ -4,8 +4,8 @@ A coverage run records, for each test, the lines it executed. `ingest_coverage` 
 to the graph's functions and methods (by the line spans the ingestors store) and records:
 
   * on the test's own Function/Method node: `is_test = true` and `test_ids`, the ids the test
-    runner knows it by (`path::Class::test_x` for pytest, `dir::TestX` for Go), and `test_secs`
-    beside them (see `test_seconds`);
+    runner knows it by (`path::Class::test_x` for pytest, `dir::TestX` for Go), and `test_secs`,
+    the time each took when last measured (see `_secs_entries`);
   * one `COVERS` edge from the test to every function or method its run executed.
 
 `COVERS` is not `CALLS`: it says "ran while this test ran", observed, not "calls". A test's edges
@@ -36,6 +36,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -79,37 +80,31 @@ _NON_CODE_NAME = re.compile(
 # Every query that writes runs with this timeout (ms), like the ingest writes (#857).
 _WRITE_TIMEOUT_MS = 30_000
 
-# `test_secs`: the seconds each of a test's runner ids took the last time a run measured it, in the
-# order of `test_ids` (a property holds no map), -1 for one never measured (nor null: an array holds
-# none). It is written with `test_ids`, each id keeping the time it had: a run that measures no time
-# (an ingested coverage file, a failed run) leaves the last measured one, which stays the estimate.
-# A list whose length is not `test_ids`'s (written by a version that did not keep it) is not read.
-_UNTIMED = -1.0
+# `test_secs`: the seconds each of a test's runner ids took the last time a run measured it, as
+# "<seconds> <runner id>" strings (a property holds no map): each time names the id it measured,
+# whatever writes `test_ids` (another Auryn version, a re-mark), so an id never reads another's
+# time. An id not in `test_ids` is not read, and is dropped when coverage is next ingested. A run
+# that measures no time for an id (an ingested coverage file, a failed run) keeps its last one.
+def _secs_entries(raw) -> dict[str, float]:
+    """`test_secs` -> {runner id: seconds}; anything else in it is not read."""
+    out = {}
+    for e in raw or ():
+        if isinstance(e, str):
+            secs, _, rid = e.partition(" ")
+            with contextlib.suppress(ValueError):
+                if rid and float(secs) >= 0:
+                    out[rid] = float(secs)
+    return out
 
 
-def _with_secs(ids: str, fresh: str | None = None) -> str:
-    """Cypher: after `UNWIND $rows AS r MATCH (t ...)`, a `WITH` binding `ids` (the test's new runner
-    ids, the expression `ids`) and `secs` (`test_secs` for them: from `fresh`, a list beside `ids`
-    of the times just measured, else the time each id had)."""
-    old = ("coalesce(head([j IN range(0, size(old) - 1) WHERE old[j] = ids[k] AND j < size(was) | was[j]]), "
-           f"{_UNTIMED})")
-    pick = f"CASE WHEN {fresh}[k] >= 0 THEN {fresh}[k] ELSE {old} END" if fresh else old
-    return (f"WITH t, r, {ids} AS ids, coalesce(t.test_ids, []) AS old, "
-            "CASE WHEN size(coalesce(t.test_secs, [])) = size(coalesce(t.test_ids, [])) "
-            "THEN coalesce(t.test_secs, []) ELSE [] END AS was "
-            f"WITH t, r, ids, [k IN range(0, size(ids) - 1) | {pick}] AS secs ")
-
-
-# Set with _with_secs: no list at all when no id has a time
-_SET_SECS = "t.test_secs = CASE WHEN size([x IN secs WHERE x >= 0]) > 0 THEN secs END"
+def _secs_list(times: dict[str, float]) -> list[str] | None:
+    return [f"{round(secs, 3)} {rid}" for rid, secs in sorted(times.items())] or None
 
 
 def test_seconds(test_ids, test_secs) -> dict[str, float]:
     """{runner id: seconds} of a test node's measured ids, from its `test_ids` and `test_secs`."""
-    ids, secs = list(test_ids or []), list(test_secs or [])
-    if len(ids) != len(secs):
-        return {}
-    return {i: float(s) for i, s in zip(ids, secs) if isinstance(s, (int, float)) and s >= 0}
+    ids = set(test_ids or ())
+    return {rid: secs for rid, secs in _secs_entries(test_secs).items() if rid in ids}
 
 
 # -- the graph's callables, by file ------------------------------------------------------------
@@ -636,9 +631,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `project`: the project the coverage is of, in a graph shared by several repositories.
 
-    `durations` ({runner_id: seconds}): how long each test's run took, kept as `test_secs`. A test
-    id run under parameter cases takes their sum, and has no new time unless every case has one; a
-    failed run's time is not kept (it stopped early). An id with no new time keeps its last one."""
+    `durations` ({runner id without a parameter case: seconds}): how long each test took, all its
+    cases (`test_collect.Collected.durations`), kept in `test_secs`. A failed test's time is not
+    kept (it stopped early); an id with no new time keeps its last one."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -652,8 +647,6 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     ids_of: dict[str, set[str]] = defaultdict(set)
     cases: set[str] = set()  # nodes run under parameter cases: which of them were recorded before is not kept
     failed = set(failed)
-    timed: dict[tuple[str, str], float] = {}  # (test node, runner id) -> seconds this run measured
-    untimed: set[tuple[str, str]] = set()
     for runner_id, files in coverage.items():
         node_id = resolver.resolve(runner_id)
         if node_id is None:
@@ -663,15 +656,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if _PARAMS.sub("", runner_id) != runner_id:
             cases.add(node_id)
         runs[node_id].append(files)
-        key = (node_id, _PARAMS.sub("", runner_id))
-        secs = (durations or {}).get(runner_id)
-        if secs is None or secs < 0 or runner_id in failed:
-            untimed.add(key)
-        else:
-            timed[key] = timed.get(key, 0.0) + secs
-    known = dict(graph.ro_query(
-        "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids",
-        {"ids": list(ids_of)}).result_set)
+    known, known_secs = {}, {}
+    for n, tids, secs in graph.ro_query(
+            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs",
+            {"ids": list(ids_of)}).result_set:
+        known[n], known_secs[n] = tids, secs
     # a failed run's coverage is partial (it stopped early): it adds to what the test covered and
     # replaces nothing, and the test is marked so the next selection runs it again
     failed_ids = {_PARAMS.sub("", r) for r in failed}
@@ -681,9 +670,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                and (complete or n not in cases)]
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing}
             for n in ids_of]
-    for row in rows:
-        row["secs"] = [round(timed[(row["id"], i)], 3) if (row["id"], i) in timed and (row["id"], i) not in untimed
-                       else _UNTIMED for i in row["test_ids"]]
+    for row in rows:  # each id's new time, else its last one
+        times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
+        times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
+                      if i not in failed_ids and (durations or {}).get(i, -1) >= 0})
+        row["secs"] = _secs_list(times)
     # The writes go out from a thread of their own, in order, while the lines are mapped to functions
     # here: the server writes one graph serially, but it needn't wait for the mapping, nor it for them.
     covered: set[str] = set()
@@ -707,9 +698,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true, "
                        "n._import_time = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
         for chunk in _chunks(rows):
-            writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) " + _with_secs("r.test_ids", "r.secs")
-                       + f"SET t.is_test = true, t.test_ids = ids, t.last_failed = r.failed, {_SET_SECS}",
-                       {"rows": chunk})
+            writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
+                       "t.test_ids = r.test_ids, t.last_failed = r.failed, t.test_secs = r.secs", {"rows": chunk})
         for chunk in _chunks(replace):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         # A replaced test's edges were all deleted just above (the writes run in order), and a test's
@@ -775,9 +765,9 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     # Some of the runners only (`unmark` False): a test's ids from the runners not run stay, added to.
     ids = "r.test_ids" if unmark else \
         "[x IN coalesce(t.test_ids, []) WHERE NOT x IN r.test_ids] + r.test_ids"
-    for chunk in _chunks(rows):  # each id keeps its time
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) " + _with_secs(ids)
-               + f"SET t.is_test = true, t.test_ids = ids, {_SET_SECS}", {"rows": chunk})
+    for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
+        _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
+               {"rows": chunk})
     path_of = {sp.id: sp.path for ss in spans.values() for sp in ss}
     path_of.update({mid: path for path, mid in listed.resolver_modules.items()})  # file-level tests
     stale = [] if not unmark else [(nid, tids) for nid, tids in graph.ro_query(
@@ -875,7 +865,7 @@ def set_coverage_commit(graph, sha: str | None, project: str | None = None) -> N
 @dataclass
 class CoverageSnapshot:
     tests: dict[str, list[str]] = field(default_factory=dict)  # test node id -> runner ids
-    secs: dict[str, list[float]] = field(default_factory=dict)  # test node id -> its `test_secs`
+    secs: dict[str, dict[str, float]] = field(default_factory=dict)  # test node id -> its times, by runner id
     edges: set[tuple[str, str]] = field(default_factory=set)
     failed: set[str] = field(default_factory=set)              # tests whose last run failed
     where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
@@ -914,8 +904,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
             return snap
         raise
     snap.tests = {tid: list(ids or []) for tid, ids, _, is_test, _ in rows if is_test}
-    snap.secs = {tid: list(secs) for tid, ids, _, is_test, secs in rows
-                 if is_test and secs and len(secs) == len(ids or [])}
+    snap.secs = {tid: test_seconds(ids, secs) for tid, ids, _, is_test, secs in rows if is_test and secs}
     snap.failed = {tid for tid, _, failed, is_test, _ in rows if failed and is_test}
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
@@ -1001,7 +990,9 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     lost = [tid for tid, _ in graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test IS NULL RETURN t.id, 0",
         {"ids": list(tests)}).result_set]
-    secs = {remap.get(t, t): s for t, s in snap.secs.items()}  # a renamed test's ids keep their order
+    # a renamed test's times go with its renamed ids
+    secs = {remap.get(t, t): _secs_list({(_rename_ids([rid], *renamed[t])[0] if t in renamed else rid): v
+                                         for rid, v in times.items()}) for t, times in snap.secs.items()}
     for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed, "secs": secs.get(t)} for t in lost]):
         _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
                       "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed, "

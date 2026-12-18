@@ -100,10 +100,25 @@ class Collected:
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
     skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
-    # runner id -> seconds its passing run took, where the runner measures it (pytest's junit report,
-    # Jest's and Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown
-    # (JVM runners, a failed run): never a share of a total.
+    # runner id (without a parameter case: `t.py::test_x`) -> the seconds its passing run took, every
+    # listed case of it added up, where the runner measures it (pytest's junit report, Jest's and
+    # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
+    # runners; a case failed, skipped or unmeasured): never a share of a total. See `_family_times`.
     durations: dict[str, float] = field(default_factory=dict)
+
+
+def _family_times(listed: list[str], measured: dict[str, float]) -> dict[str, float]:
+    """Each test's time, as `Collected.durations` holds it: by its id without a parameter case, the
+    sum of its cases' times -- only when as many of its cases were measured as were listed. (By
+    count: a case id built from an object's repr can differ from the listing to the run.) A family
+    with a case that failed, was skipped or ran unmeasured gets none: its time would be too short."""
+    want: dict[str, int] = defaultdict(int)
+    for rid in listed:
+        want[test_impact._PARAMS.sub("", rid)] += 1
+    got: dict[str, list[float]] = defaultdict(list)
+    for rid, secs in measured.items():
+        got[test_impact._PARAMS.sub("", rid)].append(secs)
+    return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -739,10 +754,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                              f"(e.g. {missing[0]}): the run stopped early (--stepwise, --exitfirst in addopts?) "
                              f"or ran other tests: {_tail(res.stdout + res.stderr)}")
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
-        times, failing = _junit_times(junit), set(failed)
-        for i in ids:  # a failed run's time is not the test's: it stopped early
-            if _junit_key(i) in times and _prefix(r.root, i) not in failing:
-                out.durations[_prefix(r.root, i)] = times[_junit_key(i)]
+        # each passing case's time, by the id its run recorded (a case's id may differ from the listing's)
+        times, base = _junit_times(junit), (r.root + "/" if r.root else "")
+        measured = {rid: times[_junit_key(rid[len(base):])] for rid in cov
+                    if rid.startswith(base) and _junit_key(rid[len(base):]) in times}
+        out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
         out.coverage.update(cov)
@@ -759,15 +775,23 @@ def _junit_cases(path: str) -> set[tuple[str, str]]:
 
 
 def _junit_times(path: str) -> dict[tuple[str, str], float]:
-    """The seconds pytest's junit report gives each test case (setup, call and teardown), by
-    (classname, name). A case reported twice (a rerun plugin) adds up."""
+    """The seconds pytest's junit report gives each test case that passed (setup, call and
+    teardown), by (classname, name). A failed, errored or skipped case stopped early: its time is
+    not the test's. A name reported twice (a rerun) is left out: which time is the test's is unclear."""
     out: dict[tuple[str, str], float] = {}
+    seen: set[tuple[str, str]] = set()
     if not os.path.exists(path):
         return out
     for c in ET.parse(path).iter("testcase"):
+        key = (c.get("classname"), c.get("name"))
+        if key in seen:
+            out.pop(key, None)
+            continue
+        seen.add(key)
+        if any(c.find(k) is not None for k in ("failure", "error", "skipped")):
+            continue
         with contextlib.suppress(TypeError, ValueError):
-            key = (c.get("classname"), c.get("name"))
-            out[key] = out.get(key, 0.0) + float(c.get("time"))
+            out[key] = float(c.get("time"))
     return out
 
 
@@ -893,19 +917,21 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
+        measured: dict[str, float] = {}
         for rid, prof, ok, secs in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
             if os.path.exists(prof):
                 cov = test_impact.read_coverage_file(prof, paths)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
                 if ok:  # its own run of the package's test binary
-                    out.durations[full] = secs
+                    measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
+        out.durations.update(_family_times([_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured))
         _check_runs(r, len(ids), failed, out)
 
 
@@ -1072,13 +1098,15 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             return rid, cov, ok, secs
 
         failed = 0
+        measured: dict[str, float] = {}
         for rid, cov, ok, secs in _parallel(one, list(enumerate(jobs)), r.jobs, log):
             out.coverage[rid] = cov
             if ok:
-                out.durations[rid] = secs
-            if not ok:
+                measured[rid] = secs
+            else:
                 out.failed.append(rid)
                 failed += 1
+        out.durations.update(_family_times([j[0] for j in jobs], measured))
     _check_runs(r, len(jobs), failed, out)
 
 
@@ -1190,8 +1218,9 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
-            elif got[rid]["secs"] is not None:  # the file's own run time, as Jest reports it
-                out.durations[rid] = got[rid]["secs"]
+        # each passing file's own run time, as Jest reports it
+        out.durations.update(_family_times(ids, {rid: got[rid]["secs"] for rid in ids
+                                                 if not got[rid]["failed"] and got[rid]["secs"] is not None}))
         if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
             raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
                              f"{_tail(res.stderr or res.stdout)}")
@@ -1265,6 +1294,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, "", secs
 
         failed, missing, why = 0, [], ""
+        measured: dict[str, float] = {}
         for rid, cov, ok, text, secs in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
             if text == "gone":
                 log(f"  {rid}: not run (removed, or a prefix sibling ran); its coverage is left as it was")
@@ -1275,11 +1305,12 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             else:
                 out.coverage[rid] = cov
                 if ok and secs is not None:
-                    out.durations[rid] = secs
+                    measured[rid] = secs
             if not ok:
                 out.failed.append(rid)
                 failed += 1
                 why = why or text
+    out.durations.update(_family_times(ids, measured))
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
     m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
@@ -1320,6 +1351,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 
         failed = 0
         missing = []
+        measured: dict[str, float] = {}
         for rid, cov, ok, secs in _parallel(one, list(enumerate(ids)), r.jobs, log):
             full = _prefix(r.root, rid)
             if cov is None:
@@ -1327,10 +1359,11 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             else:
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
                 if ok:  # the whole `run` command: what running this test alone takes
-                    out.durations[full] = secs
+                    measured[full] = secs
             if not ok:
                 out.failed.append(full)
                 failed += 1
+    out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)
