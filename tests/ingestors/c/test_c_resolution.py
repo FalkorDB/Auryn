@@ -109,3 +109,39 @@ def test_calls_edge_has_no_lines_when_two_files_define_the_caller():
         "b.c": "int helper(void);\nint dup(void) {\n  return helper();\n}\n",
     }, "dup")
     assert got == {"helper": None}
+
+
+def test_a_function_used_as_a_value_is_called_by_the_function_handing_it_on():
+    """A thread's entry, a callback argument, a handler stored in a struct, `&fn`, `return fn`:
+    the function runs on behalf of the one handing it on -- a CALLS edge (`resolution: reference`)
+    at the lines it is named, so a change to it reaches that function's callers and tests. A
+    variable or a libc name in the same positions is no edge and no placeholder."""
+    src = ("void *worker(void *arg) { return arg; }\n"                   # 1
+           "int on_event(int x) { return x; }\n"                         # 2
+           "int on_close(int x) { return x; }\n"                         # 3
+           "typedef int (*handler)(int);\n"                              # 4
+           "struct ops { handler h; };\n"                                # 5
+           "int start(void) {\n"                                         # 6
+           "    int local = 0;\n"                                        # 7
+           "    pthread_create(0, 0, worker, &local);\n"                 # 8
+           "    struct ops o = { .h = on_event };\n"                     # 9
+           "    handler h2 = &on_close;\n"                               # 10
+           "    h2 = on_close;\n"                                        # 11
+           "    qsort(0, 0, 0, free);\n"                                 # 12
+           "    return o.h(local) + h2(1);\n"                            # 13
+           "}\n"
+           "handler pick(void) { return on_event; }\n")                  # 15
+    got = _lines_by_target({"a.c": src}, "start")
+    assert got["worker"] == [8] and got["on_event"] == [9] and got["on_close"] == [10, 11]
+    # no edge for `local` or `free` (h2 is called through the pointer: an ordinary call, as before)
+    assert set(got) == {"pthread_create", "worker", "on_event", "on_close", "qsort", "h2"}, got
+    by = {(e.to_key["id"].rsplit("/", 1)[-1]): e.properties["resolution"] for e in _edges({"a.c": src})
+          if e.rel_type == "CALLS" and e.from_key["id"].endswith("/start")}
+    assert by["worker"] == by["on_event"] == "reference" and by["pthread_create"] == "external"
+    assert _lines_by_target({"a.c": src}, "pick") == {"on_event": [15]}
+    assert not any(n.properties.get("name") in ("free", "local") for n in _resolve({"a.c": src}))
+
+
+def test_a_direct_call_and_a_reference_share_one_edge():
+    got = _lines_by_target({"a.c": "int f(int x) { return x; }\nint g(void) {\n  register_cb(f);\n  return f(1);\n}\n"}, "g")
+    assert got["f"] == [3, 4]

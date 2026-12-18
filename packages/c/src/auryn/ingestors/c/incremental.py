@@ -62,6 +62,7 @@ def _c_referenced_names(rf) -> set[str]:
     names: set[str] = set()
     for fn in rf.functions:
         names.update(fn.calls)
+        names.update(fn.refs)
         names.add(resolution._bare(fn.return_type))
         for p in fn.params:
             names.add(resolution._bare(p.type))
