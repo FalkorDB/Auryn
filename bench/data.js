@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797596693233,
+  "lastUpdate": 1797598193545,
   "repoUrl": "https://github.com/FalkorDB/Auryn",
   "entries": {
     "Auryn benchmarks": [
@@ -33109,6 +33109,380 @@ window.BENCHMARK_DATA = {
           {
             "name": "TIA: tests-for per change — Wall time (not gated)",
             "value": 22.1247,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "swilly22@users.noreply.github.com",
+            "name": "Roi Lipman",
+            "username": "swilly22"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1463ffaec88b7ded21247c29a901708124b9d1fc",
+          "message": "fix(c): a function used as a value is called by the function handing it on (#1088)\n\n* fix(c): a function used as a value is called by the function handing it on\n\nA thread entry, a callback argument, a handler in a struct initializer,\nan assignment, &fn and return fn had no edge: the function looked\nuncalled, so test-impact analysis climbed to every test. Found on Valkey,\nwhere a change to the benchmark's fuzzer (run as a pthread) ran the whole\nsuite. Each such use of a project function is now a CALLS edge with\nresolution \"reference\" at its lines; other names add nothing.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): references skip shadowed names, see through parens/conditionals, and heal incrementally\n\n- a parameter or local of a function's name (incl. int (*f)(void)) is no reference\n- (fn) and cond ? a : b count; a conditional's condition doesn't\n- definitions keep the names they hand on (_value_refs, hidden); when a\n  file now defines one of them externally, its users re-resolve (the\n  engine's displaced_caller_files hook), so incremental == full\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): reference edge cases; a reference selects but doesn't prove a run\n\n- function-pointer parameters (int (*f)(void)) shadow; a block-scope\n  prototype doesn't; a file-scope object of the name wins\n- _value_refs unions every definition of an id\n- the incremental hook counts prototypes and skips names a surviving\n  file already defines or declares\n- test impact: tests reached only over a reference edge are selected\n  ('may reach ... handed on as a value') but the function stays flagged\n  uncovered; the folder climb still stops there\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: a real-call path upgrades a reference one; every file-scope object shadows\n\n- tests-for: a caller first reached through a reference is revisited\n  when a longer real-call path reaches it\n- C: a direct call in any body of a caller id makes its edge a call\n- C: file-scope objects from every declarator (int a, worker;\n  static int (*worker)(void);) block a reference of that name\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix: reference-only evidence keeps the folder fallback; pointer-returning prototypes\n\n- tests-for: a test reached only through a reference edge is selected\n  but no longer stands in for the folder fallback (it may never run the\n  function)\n- C: void *worker(void *); (file or block scope) is a prototype, not an\n  object shadowing the function\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): a call edge's lines are its call sites; handoff lines only on reference edges\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): enum constants shadow; prototype-only nodes clear _value_refs; absorption keeps reference edges\n\n- block-local and file-scope enum constants (named, anonymous, typedef'd)\n  shadow a function of their name\n- a function no definition backs writes an explicit null _value_refs\n- cross-repo linkage absorption keeps a reference edge a reference; a\n  call folded onto the same pair makes it a call\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): references survive demotion, comma-expression values, no caller pull on a body edit\n\n- linkage: demote_node / demote_cross_repo keep a `reference` edge a reference (and merge onto an\n  existing placeholder edge as _absorb does: a real call on either side wins), so a definer's\n  removal and return never promotes a callback handoff to a real call.\n- file_parser: value_use walks through a comma expression's right operand (its value), not the\n  discarded left one: `register_cb((setup(), worker))` hands on worker.\n- incremental: _c_value_ref_callers counts definitions from re-emitted files as pre-existing\n  (only removed files are excluded), so a body-only edit of a callback's sole definer no longer\n  pulls the callback's users.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(c): a function handing itself on keeps its reference edge\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(linkage): re-export alias healing keeps a reference edge a reference\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* fix(tia): a path through a handed-on value walks past a covered caller\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-18T14:44:35+02:00",
+          "tree_id": "d3fa91e099419ac6873c149bb581abbe046a15c3",
+          "url": "https://github.com/FalkorDB/Auryn/commit/1463ffaec88b7ded21247c29a901708124b9d1fc"
+        },
+        "date": 1797598192616,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "Deep pass (SCIP) — DB read queries",
+            "value": 166,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB records read",
+            "value": 16334,
+            "unit": "records"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB items written",
+            "value": 717,
+            "unit": "items"
+          },
+          {
+            "name": "Deep pass (SCIP) — DB write queries",
+            "value": 71,
+            "unit": "queries"
+          },
+          {
+            "name": "Deep pass (SCIP) — CPU instructions",
+            "value": 2408554890,
+            "unit": "instr"
+          },
+          {
+            "name": "Deep pass (SCIP) — Python peak memory",
+            "value": 3829902,
+            "unit": "bytes"
+          },
+          {
+            "name": "Deep pass (SCIP) — Wall time (not gated)",
+            "value": 1.0832,
+            "unit": "s"
+          },
+          {
+            "name": "Embeddings — DB read queries",
+            "value": 38,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — DB records read",
+            "value": 7507,
+            "unit": "records"
+          },
+          {
+            "name": "Embeddings — DB items written",
+            "value": 1075,
+            "unit": "items"
+          },
+          {
+            "name": "Embeddings — DB write queries",
+            "value": 110,
+            "unit": "queries"
+          },
+          {
+            "name": "Embeddings — CPU instructions",
+            "value": 340360593,
+            "unit": "instr"
+          },
+          {
+            "name": "Embeddings — Python peak memory",
+            "value": 3107180,
+            "unit": "bytes"
+          },
+          {
+            "name": "Embeddings — Wall time (not gated)",
+            "value": 0.2315,
+            "unit": "s"
+          },
+          {
+            "name": "Cold ingest — DB read queries",
+            "value": 286,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — DB records read",
+            "value": 24292,
+            "unit": "records"
+          },
+          {
+            "name": "Cold ingest — DB items written",
+            "value": 51622,
+            "unit": "items"
+          },
+          {
+            "name": "Cold ingest — DB write queries",
+            "value": 309,
+            "unit": "queries"
+          },
+          {
+            "name": "Cold ingest — CPU instructions",
+            "value": 6880551386,
+            "unit": "instr"
+          },
+          {
+            "name": "Cold ingest — Python peak memory",
+            "value": 24929448,
+            "unit": "bytes"
+          },
+          {
+            "name": "Cold ingest — Wall time (not gated)",
+            "value": 3.3986,
+            "unit": "s"
+          },
+          {
+            "name": "Agent queries (MCP) — Answer size",
+            "value": 109205,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — DB read queries",
+            "value": 210,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — DB records read",
+            "value": 49562,
+            "unit": "records"
+          },
+          {
+            "name": "Agent queries (MCP) — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "Agent queries (MCP) — DB write queries",
+            "value": 0,
+            "unit": "queries"
+          },
+          {
+            "name": "Agent queries (MCP) — CPU instructions",
+            "value": 531476487,
+            "unit": "instr"
+          },
+          {
+            "name": "Agent queries (MCP) — Python peak memory",
+            "value": 4114758,
+            "unit": "bytes"
+          },
+          {
+            "name": "Agent queries (MCP) — Wall time (not gated)",
+            "value": 0.3656,
+            "unit": "s"
+          },
+          {
+            "name": "One-commit resync — DB read queries",
+            "value": 195,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — DB records read",
+            "value": 28298,
+            "unit": "records"
+          },
+          {
+            "name": "One-commit resync — DB items written",
+            "value": 73,
+            "unit": "items"
+          },
+          {
+            "name": "One-commit resync — DB write queries",
+            "value": 81,
+            "unit": "queries"
+          },
+          {
+            "name": "One-commit resync — CPU instructions",
+            "value": 1882057140,
+            "unit": "instr"
+          },
+          {
+            "name": "One-commit resync — Python peak memory",
+            "value": 3463807,
+            "unit": "bytes"
+          },
+          {
+            "name": "One-commit resync — Wall time (not gated)",
+            "value": 0.8563,
+            "unit": "s"
+          },
+          {
+            "name": "No-op resync — DB read queries",
+            "value": 31,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — DB records read",
+            "value": 65,
+            "unit": "records"
+          },
+          {
+            "name": "No-op resync — DB items written",
+            "value": 0,
+            "unit": "items"
+          },
+          {
+            "name": "No-op resync — DB write queries",
+            "value": 1,
+            "unit": "queries"
+          },
+          {
+            "name": "No-op resync — CPU instructions",
+            "value": 808610399,
+            "unit": "instr"
+          },
+          {
+            "name": "No-op resync — Python peak memory",
+            "value": 224066,
+            "unit": "bytes"
+          },
+          {
+            "name": "No-op resync — Wall time (not gated)",
+            "value": 0.0797,
+            "unit": "s"
+          },
+          {
+            "name": "Hook startup — CPU instructions",
+            "value": 997235594,
+            "unit": "instr"
+          },
+          {
+            "name": "Hook startup — Wall time (not gated)",
+            "value": 0.1791,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: coverage collect — DB read queries",
+            "value": 2521,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — DB records read",
+            "value": 4210177,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: coverage collect — DB items written",
+            "value": 24079,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: coverage collect — DB write queries",
+            "value": 28,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: coverage collect — CPU instructions",
+            "value": 4232152772,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Python peak memory",
+            "value": 12216032,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: coverage collect — Test-runner CPU instructions",
+            "value": 112237676930,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: coverage collect — Tests run",
+            "value": 190,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: coverage collect — Wall time (not gated)",
+            "value": 33.4568,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB read queries",
+            "value": 250,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB records read",
+            "value": 16496,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB items written",
+            "value": 73131,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: ingest at a commit — DB write queries",
+            "value": 379,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: ingest at a commit — CPU instructions",
+            "value": 9085883484,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: ingest at a commit — Python peak memory",
+            "value": 23509814,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: ingest at a commit — Wall time (not gated)",
+            "value": 4.6402,
+            "unit": "s"
+          },
+          {
+            "name": "TIA: tests-for per change — DB read queries",
+            "value": 2195,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — DB records read",
+            "value": 684904,
+            "unit": "records"
+          },
+          {
+            "name": "TIA: tests-for per change — DB items written",
+            "value": 12038,
+            "unit": "items"
+          },
+          {
+            "name": "TIA: tests-for per change — DB write queries",
+            "value": 758,
+            "unit": "queries"
+          },
+          {
+            "name": "TIA: tests-for per change — CPU instructions",
+            "value": 19258895398,
+            "unit": "instr"
+          },
+          {
+            "name": "TIA: tests-for per change — Python peak memory",
+            "value": 42318158,
+            "unit": "bytes"
+          },
+          {
+            "name": "TIA: tests-for per change — Failing tests not selected",
+            "value": 0,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Tests selected",
+            "value": 410,
+            "unit": "tests"
+          },
+          {
+            "name": "TIA: tests-for per change — Wall time (not gated)",
+            "value": 13.9356,
             "unit": "s"
           }
         ]
