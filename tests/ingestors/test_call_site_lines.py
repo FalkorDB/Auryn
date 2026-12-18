@@ -34,6 +34,7 @@ _CASES = {
     "cuda": ("m.cu", "__device__ int helper() { return 1; }\n\n__global__ void caller(int *o) {\n  o[0] = helper();\n"
              "  o[1] = helper();\n}\n", [4, 5]),
     "bash": ("m.sh", "helper() {\n  echo hi\n}\n\ncaller() {\n  helper\n  helper\n}\n", [6, 7]),
+    "tcl": ("m.tcl", "proc helper {} {\n  return 1\n}\n\nproc caller {} {\n  set a [helper]\n  helper\n}\n", [6, 7]),
     "julia": ("m.jl", "function helper()\n    1\nend\n\nfunction caller()\n    a = helper()\n    a + helper()\nend\n",
               [6, 7]),
     "ruby": ("m.rb", "def helper\n  1\nend\n\ndef caller\n  a = helper()\n  a + helper()\nend\n", [6, 7]),

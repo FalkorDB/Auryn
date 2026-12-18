@@ -171,6 +171,7 @@ class ScopedSpec:
     # would. Its last argument is the REMOVED files' ids (the graph still holds their definitions when the
     # hook runs), for a displacement a definition's REMOVAL causes. None (the default) disables it -- a language whose resolution has no cross-scope name
     # bias (every other ingestor) is fully covered by the standard closures and sets nothing.
+    # Both engines honour it (the id-prefix engine maps any returned node id to its owning file).
     displaced_caller_files: Callable[[GraphWriter, str, list, list[str]], set[str]] | None = None
     # Optional: containment rels by which a TYPE owns MEMBER NODES that may be authored in a DIFFERENT
     # file than the type's declaration -- Rust `impl` blocks / Go methods on a type, which live in
@@ -407,6 +408,22 @@ def incremental_sync(
             for i, p in enumerate(extra_paths, 1):
                 progress.log_file(logger, p, len(all_emit_paths) + i, len(all_emit_paths) + len(extra_paths))
                 parsed.append((p, parse_file(source.read_blob(path_to_hash[p]), p)))
+        all_emit_paths = all_emit_paths + extra_paths
+
+    # Displacement closure (as in the authored engine's 2c): an emit file's newly-added definition
+    # may out-bias a REAL target an untouched caller is already bound to, which neither standard
+    # closure revisits. The hook names those callers (any node id; mapped to its owning scope).
+    # Disabled (no query) unless the spec opts in.
+    if spec.displaced_caller_files is not None:
+        emit_keys_so_far = {scope_key_for(p) for p in all_emit_paths}
+        disp = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_scope_ids)
+        extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp) if k}
+        extra_paths = [
+            key_to_path[k] for k in sorted(extra_keys)
+            if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
+        ]
+        with phase("parse"):
+            parsed.extend((p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in extra_paths)
         all_emit_paths = all_emit_paths + extra_paths
 
     broken_files = sorted(p for p, r in parsed if spec.is_broken(r))
