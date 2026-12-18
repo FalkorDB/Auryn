@@ -1869,6 +1869,21 @@ def test_backward_and_leap_walk_matches_full(corpus, falkordb_connection):
     walk_and_assert(falkordb_connection, repo, cache, refs, project=project, label=f"{lang} adversarial")
 
 
+
+def test_authored_delete_keeps_a_dotted_prefix_sibling(tmp_path, falkordb_connection):
+    """Deleting `foo.c` must not delete `foo.c.test.c`, whose File id continues `foo.c`'s past the
+    child separator (the delete honours the present-scope longest-prefix rule)."""
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({
+        "foo.c": "static int s(void) { return 1; }\nint f(void) { return s(); }\n",
+        "foo.c.test.c": "static int t(void) { return 2; }\nint g(void) { return t(); }\n",
+    })
+    c1 = repo.commit("c1 foo.c + its dotted-prefix sibling")
+    repo.rm("foo.c")
+    c2 = repo.commit("c2 delete foo.c")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [c1, c2], project="diff_c_dotted",
+                    label="c dotted sibling")
+
 def test_cpp_member_call_corpus_binds_as_claimed(tmp_path, falkordb_connection):
     """The c9-c25 hops are only a meaningful incremental==full check if a full ingest binds what each hop
     claims; an implementation that drops every receiver-typed edge would otherwise pass vacuously."""

@@ -436,18 +436,17 @@ def incremental_sync(
     #     must be reclaimed explicitly.
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
+    present_scope_ids = frozenset(scope_id_to_key)
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, scope_id)
-            removed_nodes += _delete_subgraph(writer, spec, scope_id)
+            removed_nodes += _delete_subgraph(writer, spec, scope_id, present_scope_ids)
 
     # 5b. Scoped read-back + diff + write for the emit set.
     emit_scope_ids = [scope_id_for(proj_id, p) for p in emit_paths]
     with phase("read_fingerprints"):
-        cur_nodes, cur_edges = read_scoped_fingerprints(
-            writer, spec, emit_scope_ids, frozenset(scope_id_to_key)
-        )
+        cur_nodes, cur_edges = read_scoped_fingerprints(writer, spec, emit_scope_ids, present_scope_ids)
     delta = compute_delta(cur_nodes, cur_edges, target_items)
     for _rel, _from_label, _from_key, to_label, to_key in delta.edges_to_remove:
         tid = str(to_key.get("id", ""))
@@ -731,11 +730,12 @@ def incremental_sync_authored(
     #     are resolved by the orphan sweep (5c). Capture their extern refs first (DETACH drops them).
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
+    present_file_ids = frozenset(scope_id_to_key)  # a removed `foo.c` must not take `foo.c.test.c` along
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, fid)
-            removed_nodes += _delete_subgraph(writer, spec, fid)
+            removed_nodes += _delete_subgraph(writer, spec, fid, present_file_ids)
         # A `type_impl_rels` edge (Rust IMPLEMENTS) is sourced at a TYPE node that often lives in a
         # DIFFERENT, surviving file than the `impl` that authored it, and a methodless impl leaves no
         # node whose removal drops it -- so the DETACH DELETE above never reaches it. Delete these edges
@@ -1192,13 +1192,17 @@ def _owning_key(node_id: str, scope_id_to_key: dict[str, str], sep: str) -> str 
     """The scope key that owns `node_id`: the longest scope id that is a prefix of it (the
     node id equals the scope id, or continues it with the child separator). Robust to scope
     keys that contain the separator (nested packages, dotted filenames) -- only real scope ids
-    are candidates, and the longest wins."""
-    best: str | None = None
-    for sid in scope_id_to_key:
-        if node_id == sid or node_id.startswith(sid + sep):
-            if best is None or len(sid) > len(best):
-                best = sid
-    return scope_id_to_key[best] if best is not None else None
+    are candidates, and the longest wins. Probes the node id itself, then each prefix ending just
+    before a separator, longest first: O(separators in the id), not O(scopes)."""
+    if node_id in scope_id_to_key:
+        return scope_id_to_key[node_id]
+    i = node_id.rfind(sep)
+    while i > 0:
+        key = scope_id_to_key.get(node_id[:i])
+        if key is not None:
+            return key
+        i = node_id.rfind(sep, 0, i + len(sep) - 1)  # (an occurrence may overlap the last one)
+    return None
 
 
 def _symbols_under(writer: GraphWriter, spec: ScopedSpec, scope_ids: list[str]) -> dict[str, list[str]]:
@@ -1333,7 +1337,8 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
     return node_fps, edge_fps
 
 
-def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> int:
+def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
+                     all_scope_ids: frozenset[str] = frozenset()) -> int:
     """DETACH DELETE the node at `scope_id` and every node keyed as a child-separated descendant of
     it (``scope_id`` itself, or ``scope_id + child_sep + …``). ``STARTS WITH scope_id`` is the proven,
     engine-portable prefix read (a two-sided ``[scope_id, scope_id+￿)`` range can trip a FalkorDB
@@ -1341,7 +1346,9 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
     scope whose name merely shares a string prefix (``…module.repocard`` also catching
     ``…module.repocard_data``) -- so filter the ids to the ones this scope actually owns before
     deleting, else a removed/renamed file silently deletes a prefix-sibling's subgraph (an
-    incremental != full-recompute data loss)."""
+    incremental != full-recompute data loss). `all_scope_ids` (every present scope) also keeps a
+    present sibling whose id merely continues this one's past the separator (``…/foo.c`` vs
+    ``…/foo.c.test.c``) -- the longest-prefix rule of `_owns`."""
     sep = spec.child_sep
     removed = 0
     for label in spec.node_labels:
@@ -1350,7 +1357,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
                 f"MATCH (n:{label}) WHERE n.id STARTS WITH $p RETURN n.id", {"p": scope_id}
             ).result_set
         ]
-        owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
+        owned = [i for i in ids if _owns(i, scope_id, all_scope_ids, sep)]
         write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed
