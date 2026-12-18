@@ -273,6 +273,28 @@ def test_pytest_a_run_that_breaks_down_is_an_error_not_empty_coverage(tmp_path, 
         test_collect._pytest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
 
 
+def test_a_temp_folder_that_cannot_be_removed_hides_no_result(tmp_path, monkeypatch):
+    """A process the run started can still be writing into Auryn's temp folder as it is removed
+    (seen after pytest broke down): that cleanup error must not replace the run's own outcome."""
+    import shutil as _shutil
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    real = _shutil.rmtree
+
+    def busy(path, *a, onexc=None, **kw):
+        if "auryn-cov-" in str(path) and onexc is not None:
+            onexc(os.rmdir, path, OSError(39, "Directory not empty", path))
+            return real(path, ignore_errors=True)
+        return real(path, *a, onexc=onexc, **kw)
+
+    monkeypatch.setattr(_shutil, "rmtree", busy)
+    _write(tmp_path, {"pytest.ini": "[pytest]\n", "tests/test_lib.py": "def test_one():\n    pass\n"})
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.coverage) == ["tests/test_lib.py::test_one"]
+
+
 def test_pytest_fail_fast_in_addopts_still_runs_every_test(tmp_path, monkeypatch):
     # `-x` in addopts would stop at the first failure and leave the rest of the suite unrecorded
     pytest.importorskip("pytest_cov")
