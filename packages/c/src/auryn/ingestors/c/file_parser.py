@@ -176,10 +176,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         """The name a declarator declares, through `= value`, `*`, `[]`, `(...)` and `(*name)(...)`.
         `objects_only`: "" for a function prototype (`int f(void);` declares the function, which a
         reference may still name), not for a pointer to one (`int (*f)(void)`)."""
-        if objects_only and d is not None and d.type == "function_declarator":
-            inner = d.child_by_field_name("declarator")
-            if inner is not None and inner.type in _NAME_LEAVES:
-                return ""
+        if objects_only:  # through `*`: `void *worker(void *);` is a prototype too
+            f = d
+            while f is not None and f.type == "pointer_declarator":
+                f = f.child_by_field_name("declarator")
+            if f is not None and f.type == "function_declarator":
+                inner = f.child_by_field_name("declarator")
+                if inner is not None and inner.type in _NAME_LEAVES:
+                    return ""
         while d is not None:
             if d.type in _NAME_LEAVES:
                 return txt(d)

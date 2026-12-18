@@ -2740,7 +2740,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for tids, real in walked:
             sel.add(tids, f"reaches {s.name} over CALLS" if real else f"may reach {s.name} (handed on as a value)")
         # a test reached only through a function handed on as a value selects, but doesn't show
-        # `fid` runs: like an import, it leaves the flag on
+        # `fid` runs: like an import, it leaves the flag on -- and the folder fallback below
         reached = [tids for tids, real in walked if real]
         if not measured(s.path):
             # calls through a value the fast pass can't type are missing from CALLS; an import
@@ -2751,7 +2751,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # it stays flagged uncovered (--fail-on-uncovered)
             if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
                 reached = True
-            elif not walked and not importing:  # nothing calls or imports it (run as a process,
+            elif not reached and not importing:  # nothing calls or imports it (run as a process,
                 # loaded by a tool):
                 # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
                 by_folder(s.path, _non_code_scope(s.path))
