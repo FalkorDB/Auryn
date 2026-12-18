@@ -833,7 +833,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
             MATCH (c)-[e:{rel}]->(p:{SHARED_NODE_LABEL} {{id: $src}})
             MATCH (r:{SHARED_NODE_LABEL} {{id: $canon}})
             MERGE (c)-[e2:{rel}]->(r)
-              ON CREATE SET e2 = e, e2.resolution = 'resolved',
+              ON CREATE SET e2 = e,
+                            e2.resolution = CASE WHEN e.resolution = 'reference' THEN 'reference'
+                                                 ELSE 'resolved' END,
                             e2._via_alias = $via, e2._alias_pkgs = $pkgs,
                             e2._alias_lines = CASE WHEN $via IS NULL THEN NULL ELSE e.lines END,
                             e2._lines_pass = CASE WHEN e.lines IS NULL THEN NULL ELSE $pass END
@@ -861,7 +863,9 @@ def _absorb(writer: GraphWriter, absorbable_id: str, canonical_id: str, pass_tok
                   ELSE e2._alias_exact END,
                 e2._via_alias = coalesce($via, e2._via_alias),
                 e2._alias_pkgs = CASE WHEN $via IS NULL THEN e2._alias_pkgs ELSE $pkgs END,
-                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END
+                e2._lines_pass = CASE WHEN e.lines IS NULL THEN e2._lines_pass ELSE $pass END,
+                e2.resolution = CASE WHEN e2.resolution = 'reference' AND coalesce(e.resolution, '') <> 'reference'
+                                     THEN 'resolved' ELSE e2.resolution END
             DELETE e
             """,
             {"src": absorbable_id, "canon": canonical_id, "pass": pass_token, "via": via_alias,

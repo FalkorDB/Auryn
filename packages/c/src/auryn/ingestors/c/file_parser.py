@@ -229,6 +229,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     site_lines.setdefault(txt(fn), []).append(fn.start_point[0] + 1)
             elif n.type == "identifier" and value_use(n):
                 refs.setdefault(txt(n), []).append(n.start_point[0] + 1)
+            elif n.type == "enumerator":  # a block-local enum constant: `enum { worker = 1 };`
+                name = n.child_by_field_name("name")
+                if name is not None:
+                    local.add(txt(name))
             elif n.type == "declaration":  # a local: `int worker = 0;`, `int (*cb)(void);`
                 for d in n.children_by_field_name("declarator"):
                     leaf = declared_name(d, objects_only=True)
@@ -388,4 +392,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         )
                     )
 
+    # file-scope enum constants (named or anonymous enums, in a typedef or a declaration) shadow a
+    # function of their name like any file-scope object; a function body's own are its locals
+    stack = list(tree.root_node.children)
+    while stack:
+        n = stack.pop()
+        if n.type == "function_definition":
+            continue
+        if n.type == "enumerator" and (name := n.child_by_field_name("name")) is not None:
+            rf.objects.append(txt(name))
+        stack.extend(n.children)
     return rf

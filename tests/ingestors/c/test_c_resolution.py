@@ -143,8 +143,11 @@ def test_a_function_used_as_a_value_is_called_by_the_function_handing_it_on():
 
 
 def test_a_direct_call_and_a_reference_share_one_edge():
+    """One edge; a call's lines are its call sites (handoffs never crowd them out of the cap)."""
     got = _lines_by_target({"a.c": "int f(int x) { return x; }\nint g(void) {\n  register_cb(f);\n  return f(1);\n}\n"}, "g")
-    assert got["f"] == [3, 4]
+    assert got["f"] == [4]
+    many = "int f(int x) { return x; }\nint g(void) {\n" + "  register_cb(f);\n" * 25 + "  return f(1);\n}\n"
+    assert _lines_by_target({"a.c": many}, "g")["f"] == [28]
 
 
 def test_a_parameter_or_local_of_a_functions_name_is_no_reference():
@@ -201,3 +204,25 @@ def test_a_pointer_returning_prototype_is_no_object():
            "b.c": "void *worker(void *);\nint start(void) { return spawn(worker); }\n",
            "c.c": "int start2(void) { void *worker(void *); return spawn(worker); }\n"}
     assert "worker" in _lines_by_target(src, "start") and "worker" in _lines_by_target(src, "start2")
+
+
+def test_enum_constants_shadow_a_function_of_their_name():
+    """`worker` as an enum constant, block-local or file-scope (named or anonymous), is no reference
+    to the function `worker`."""
+    block = {"a.c": "int worker(void) { return 0; }\n"
+                    "int start(void) {\n  enum { worker = 1 };\n  return use(worker);\n}\n"}
+    assert "worker" not in _lines_by_target(block, "start")
+    for enum in ("enum Mode { worker = 1 };", "enum { worker = 1 };", "typedef enum { worker } mode_t;"):
+        files = {"a.c": "int worker(void) { return 0; }\n",
+                 "b.c": enum + "\nint start(void) {\n  return use(worker);\n}\n"}
+        assert "worker" not in _lines_by_target(files, "start"), enum
+
+
+def test_a_prototype_only_function_clears_its_value_refs():
+    """A function no definition backs carries an explicit null `_value_refs`: one whose definition
+    became a prototype must not keep the names it used to hand on (writes merge properties)."""
+    raw = [parse_source(b"int worker(void);\nint start(void) { return use(worker); }\n", "a.c")]
+    nodes = {i.key["id"].rsplit("/", 1)[-1]: i.properties for i in resolution.resolve(raw, _PROJ)
+             if type(i).__name__ == "GraphNode" and i.label == "Function"}
+    assert "_value_refs" in nodes["worker"] and nodes["worker"]["_value_refs"] is None
+    assert nodes["start"]["_value_refs"] == ["worker"]
