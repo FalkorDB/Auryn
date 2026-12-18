@@ -1199,6 +1199,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                                tests=tests)
     if dry_run:
         return
+    if res.failed:  # by name (also when the run errs): each reruns on every pull request until it passes
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
@@ -1219,10 +1223,6 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
-    if res.failed:  # by name: each reruns on every pull request until a recording sees it pass
-        shown = sorted(res.failed)[:20]
-        click.echo("failed: " + ", ".join(shown)
-                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
 
 
 def _git(root, *args, env: dict | None = None) -> str | None:

@@ -172,9 +172,24 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             pos += 1
         return out
 
+    def declared_name(d) -> str:
+        """The name a declarator declares, through `= value`, `*`, `[]`, `(...)` and `(*name)(...)`."""
+        while d is not None:
+            if d.type in _NAME_LEAVES:
+                return txt(d)
+            nxt = d.child_by_field_name("declarator")
+            if nxt is None and d.type == "parenthesized_declarator":
+                nxt = next((c for c in d.named_children), None)
+            d = nxt
+        return ""
+
     def value_use(n) -> bool:
-        """An identifier in a value position: what a function name there hands on (a callback)."""
+        """An identifier in a value position: what a function name there hands on (a callback).
+        Through parentheses and a conditional's branches (`(fn)`, `flag ? a : b`), not its condition."""
         par = n.parent
+        while par is not None and (par.type == "parenthesized_expression" or (
+                par.type == "conditional_expression" and par.child_by_field_name("condition") != n)):
+            n, par = par, par.parent
         if par is None:
             return False
         if par.type in ("argument_list", "initializer_list", "return_statement"):
@@ -185,13 +200,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                  "cast_expression": "value"}.get(par.type)
         return field is not None and par.child_by_field_name(field) == n
 
-    def collect_calls(body) -> tuple[list[str], dict[str, list[int]], dict[str, list[int]]]:
+    def collect_calls(body, params=()) -> tuple[list[str], dict[str, list[int]], dict[str, list[int]]]:
         """(callee names de-duplicated in order, callee name -> 1-based line of the callee identifier at
         every call site, sorted -- the identifier is the token SCIP anchors a reference to; names
-        used as values -> their lines)."""
+        used as values -> their lines, less the function's parameters and locals, which shadow a
+        function of that name)."""
         names: list[str] = []
         site_lines: dict[str, list[int]] = {}
         refs: dict[str, list[int]] = {}
+        local: set[str] = set(params)
         stack = list(body.children)
         while stack:
             n = stack.pop()
@@ -202,7 +219,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     site_lines.setdefault(txt(fn), []).append(fn.start_point[0] + 1)
             elif n.type == "identifier" and value_use(n):
                 refs.setdefault(txt(n), []).append(n.start_point[0] + 1)
+            elif n.type == "declaration":  # a local: `int worker = 0;`, `int (*cb)(void);`
+                for d in n.children_by_field_name("declarator"):
+                    leaf = declared_name(d)
+                    if leaf:
+                        local.add(leaf)
             stack.extend(n.children)
+        refs = {k: v for k, v in refs.items() if k not in local}
         # de-dup, preserve order
         seen: set[str] = set()
         return ([x for x in names if not (x in seen or seen.add(x))], {k: sorted(v) for k, v in site_lines.items()},
@@ -331,13 +354,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 name = name_of(fdecl.child_by_field_name("declarator"))
                 if name:
                     body = child.child_by_field_name("body")
-                    calls, call_lines, refs = collect_calls(body) if body is not None else ([], {}, {})
+                    params = parameters(fdecl)
+                    calls, call_lines, refs = (collect_calls(body, [p.name for p in params if p.name])
+                                               if body is not None else ([], {}, {}))
                     ls, le = lines(child)
                     rf.functions.append(
                         RawFunction(
                             name=name,
                             return_type=type_text(child.child_by_field_name("type")),
-                            params=parameters(fdecl),
+                            params=params,
                             is_static=is_static(child),
                             is_definition=True,
                             calls=calls, call_lines=call_lines, refs=refs,
