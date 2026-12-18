@@ -115,7 +115,16 @@ def _c_value_ref_callers(writer: GraphWriter, proj_id: str, raws, removed_file_i
     """The files of functions that hand on (as a value) a name the emit set now defines externally:
     an unresolved callback name binds once its function exists, as a full resolve would bind it.
     Statics bind only within their own file, which is in the emit set already."""
-    names = sorted({fn.name for rf in raws for fn in rf.functions if fn.is_definition and not fn.is_static})
+    names = sorted({fn.name for rf in raws for fn in rf.functions if not fn.is_static})  # prototypes too
+    if not names:
+        return set()
+    # a name a surviving file already defines or declares resolved before: no caller changes
+    emit_files = [ids.file_id(proj_id, rf.path) for rf in raws]
+    known = {str(r[0]) for r in writer.ro_query(
+        "UNWIND $ids AS id MATCH (f:File)-[:DEFINES|DECLARES]->(fn:Function {id: id}) "
+        "WHERE NOT f.id IN $emit RETURN DISTINCT fn.name",
+        {"ids": [ids.function_id(proj_id, n) for n in names], "emit": emit_files + list(removed_file_ids)}).result_set}
+    names = [n for n in names if n not in known]
     if not names:
         return set()
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)

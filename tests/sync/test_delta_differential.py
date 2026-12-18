@@ -258,9 +258,16 @@ def _build_c(repo: GitRepo) -> list[str]:
     repo.write({"pool.c": "int start(int worker_main) { return spawn(worker_main); }\n"})
     shas.append(repo.commit("c11 worker_main shadowed by a parameter"))
 
+    # a callback named before anything declares it, then only a prototype arrives (a header):
+    # a full resolve binds to the prototype, so must the delta
+    repo.write({"loop.c": "int tick(void) { return every(on_tick); }\n"})
+    shas.append(repo.commit("c12 tick hands on on_tick, declared nowhere"))
+    repo.write({"tick.h": "int on_tick(void);\n"})
+    shas.append(repo.commit("c13 a header declares on_tick: tick's reference binds"))
+
     # docs-only: no C change at all -> C delta must be empty
     repo.write({"README.md": "# demo\n"})
-    shas.append(repo.commit("c12 docs-only (no C change)"))
+    shas.append(repo.commit("c14 docs-only (no C change)"))
 
     return shas
 

@@ -172,8 +172,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             pos += 1
         return out
 
-    def declared_name(d) -> str:
-        """The name a declarator declares, through `= value`, `*`, `[]`, `(...)` and `(*name)(...)`."""
+    def declared_name(d, objects_only=False) -> str:
+        """The name a declarator declares, through `= value`, `*`, `[]`, `(...)` and `(*name)(...)`.
+        `objects_only`: "" for a function prototype (`int f(void);` declares the function, which a
+        reference may still name), not for a pointer to one (`int (*f)(void)`)."""
+        if objects_only and d is not None and d.type == "function_declarator":
+            inner = d.child_by_field_name("declarator")
+            if inner is not None and inner.type in _NAME_LEAVES:
+                return ""
         while d is not None:
             if d.type in _NAME_LEAVES:
                 return txt(d)
@@ -221,7 +227,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 refs.setdefault(txt(n), []).append(n.start_point[0] + 1)
             elif n.type == "declaration":  # a local: `int worker = 0;`, `int (*cb)(void);`
                 for d in n.children_by_field_name("declarator"):
-                    leaf = declared_name(d)
+                    leaf = declared_name(d, objects_only=True)
                     if leaf:
                         local.add(leaf)
             stack.extend(n.children)
@@ -355,7 +361,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if name:
                     body = child.child_by_field_name("body")
                     params = parameters(fdecl)
-                    calls, call_lines, refs = (collect_calls(body, [p.name for p in params if p.name])
+                    plist = fdecl.child_by_field_name("parameters")
+                    shadow = [declared_name(p.child_by_field_name("declarator"))
+                              for p in (plist.children if plist is not None else ())
+                              if p.type == "parameter_declaration" and p.child_by_field_name("declarator") is not None]
+                    calls, call_lines, refs = (collect_calls(body, [x for x in shadow if x])
                                                if body is not None else ([], {}, {}))
                     ls, le = lines(child)
                     rf.functions.append(

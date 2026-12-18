@@ -1812,31 +1812,39 @@ def _is_new(span: Span, ranges: list[tuple[int, int]], inert: set[int] | None = 
     return all(k in inert or any(lo <= k <= hi for lo, hi in ranges) for k in range(span.lo, span.hi + 1))
 
 
-def _tests_reaching(graph, fid: str) -> list[list[str]]:
+def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
     """Tests that may now run `fid`, which no coverage run has seen run: walk its callers back over
     CALLS, stopping at the first caller a test is known to run -- that test runs everything the
-    caller runs, so going further back only adds tests that reach `fid` through it anyway."""
-    found: list[list[str]] = []
-    seen, frontier = {fid}, [fid]
+    caller runs, so going further back only adds tests that reach `fid` through it anyway. Each
+    comes with whether its path holds only real calls: a `resolution: reference` edge (a function
+    handed on as a value -- a callback, a thread's entry) says it may run, not that it does."""
+    found: list[tuple[list[str], bool]] = []
+    seen, frontier = {fid}, {fid: True}  # id -> reached over real calls only
     for _ in range(_STATIC_DEPTH):
         if not frontier:
             break
-        nxt = []
-        for cid, is_test, tids, covering, in_test_class in graph.ro_query(
-                "UNWIND $ids AS id MATCH (c)-[:CALLS]->(:Entity {id: id}) WITH DISTINCT c "
-                f"OPTIONAL MATCH (t)-[:{COVERS}]->(c) WITH c, collect(t.test_ids) AS covering "
+        best: dict[str, tuple] = {}
+        for cid, callee, is_ref, is_test, tids, covering, in_test_class in graph.ro_query(
+                "UNWIND $ids AS id MATCH (c)-[r:CALLS]->(:Entity {id: id}) "
+                "WITH c, id, coalesce(r.resolution = 'reference', false) AS is_ref "
+                f"OPTIONAL MATCH (t)-[:{COVERS}]->(c) WITH c, id, is_ref, collect(t.test_ids) AS covering "
                 "OPTIONAL MATCH (k:Entity)-[:HAS_METHOD]->(c) WHERE k.is_test = true "
-                "RETURN c.id, c.is_test, coalesce(c.test_ids, k.test_ids), covering, k IS NOT NULL",
-                {"ids": frontier}).result_set:
+                "RETURN c.id, id, is_ref, c.is_test, coalesce(c.test_ids, k.test_ids), covering, k IS NOT NULL",
+                {"ids": list(frontier)}).result_set:
             if cid in seen:
                 continue
+            real = frontier[callee] and not is_ref
+            if cid not in best or (real and not best[cid][0]):
+                best[cid] = (real, is_test, tids, covering, in_test_class)
+        nxt: dict[str, bool] = {}
+        for cid, (real, is_test, tids, covering, in_test_class) in best.items():
             seen.add(cid)
             if is_test or in_test_class:
-                found.append(tids)
+                found.append((tids, real))
             elif covering:
-                found.extend(covering)
+                found.extend((t, real) for t in covering)
             else:
-                nxt.append(cid)
+                nxt[cid] = real
         frontier = nxt
     return found
 
@@ -2724,10 +2732,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # process, while the run recorded the application's) -- so its callers say who runs it
         # only tests that will run count as reaching it: a deleted or unlisted caller must not stand
         # in for the fallbacks below
-        reached = [kept for tids in _tests_reaching(graph, fid)
-                   if (kept := [r for r in tids if live(r) and _runnable(r, listed)])]
-        for tids in reached:
-            sel.add(tids, f"reaches {s.name} over CALLS")
+        walked = [(kept, real) for tids, real in _tests_reaching(graph, fid)
+                  if (kept := [r for r in tids if live(r) and _runnable(r, listed)])]
+        for tids, real in walked:
+            sel.add(tids, f"reaches {s.name} over CALLS" if real else f"may reach {s.name} (handed on as a value)")
+        # a test reached only through a function handed on as a value selects, but doesn't show
+        # `fid` runs: like an import, it leaves the flag on
+        reached = [tids for tids, real in walked if real]
         if not measured(s.path):
             # calls through a value the fast pass can't type are missing from CALLS; an import
             # isn't: every test whose file imports this one, directly or through others
@@ -2737,7 +2748,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # it stays flagged uncovered (--fail-on-uncovered)
             if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
                 reached = True
-            elif not reached and not importing:  # nothing calls or imports it (run as a process,
+            elif not walked and not importing:  # nothing calls or imports it (run as a process,
                 # loaded by a tool):
                 # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
                 by_folder(s.path, _non_code_scope(s.path))
