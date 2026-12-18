@@ -168,9 +168,9 @@ class _DbMeter:
                 "db_write_queries": self.write_queries, "db_write_items": self.write_items}
 
 
-# Properties that differ between two identical runs: timestamps, and Auryn's internal `_`-prefixed
-# bookkeeping (a `_fingerprint` hashes the absolute source path).
-_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime)$")
+# Properties that differ between two identical runs: timestamps, measured test times (`test_secs`),
+# and Auryn's internal `_`-prefixed bookkeeping (a `_fingerprint` hashes the absolute source path).
+_VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime|_secs)$")
 
 
 def _graph_hash(graph, roots: tuple[str, ...]) -> str:
