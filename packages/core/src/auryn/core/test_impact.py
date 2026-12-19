@@ -2139,7 +2139,8 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     text = _read(source_root, ".gitmodules")
     if text is None:
         return False
-    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M)
+    text = re.sub(r"\\\r?\n", "", text)
+    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M | re.I)
     return path.rstrip("/") in {_config_value(p).rstrip("/") for p in paths}
 
 
@@ -2528,7 +2529,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if tests_at is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= {r.split("::", 1)[0] for r in (listed.ids if listed else ())}
-            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f)}  # named as tests
+            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f) or _TEST_FILE.search(f)}  # named as tests
             out: set[str] = set()
             for f in files:
                 while f:
@@ -2549,7 +2550,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
-        if deleted and (tids or named or looks_like_test_file(path)):
+        if deleted and (tids or named or looks_like_test_file(path) or _TEST_FILE.search(path)):
             # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
             # the code it ran is reported, as a resync reports a removed test
             gone.update(tids or [path])
@@ -2636,8 +2637,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
-                sel.add(live_importers(path),
-                        f"imports {path}, which no coverage run measured")
+                importing = live_importers(path)
+                if importing:
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                elif not _is_doc(path):
+                    scope = _non_code_scope(path)
+                    if scope:
+                        by_folder(path, scope)
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
                 # code in a function, the tests whose files import it -- and with none (a runner's
