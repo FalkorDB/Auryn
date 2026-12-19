@@ -19,8 +19,12 @@ No-orphan guarantees (the daemon must never linger):
    only exists while there is work.
 2. **flock run-lock.** Held for the daemon's whole life, so a second daemon can't start (and the
    OS drops the lock automatically on any death -- even a crash -- so single-flight self-heals).
+   Deleting the lock file (wiping AURYN_HOME) would let the next ingest lock a new one beside a
+   live daemon, so a daemon whose lock file is gone or replaced exits at its next poll.
 3. **Reparent + reap.** Spawned detached and never `wait()`-ed, so on the producer's exit it
    reparents to init and is reaped -- never a zombie.
+4. **`auryn stop`.** Stops the daemon before the local FalkorDB; a daemon left running would start
+   the server again through `ensure_server()` for its next queued request.
 
 CONNECTION. Background embedding only runs against the *configured* backend (the shared local
 daemon or a configured remote), so the daemon reconnects independently via
@@ -48,6 +52,7 @@ from auryn.core.home import (
     embed_log_path,
     embed_pid_path,
     embed_requests_dir,
+    holds_lock_file,
     run_dir,
 )
 
@@ -63,6 +68,9 @@ _POLL_SECONDS = float(os.environ.get("AURYN_EMBED_DAEMON_POLL", "") or 2.0)
 
 _IDLE_GRACE_SECONDS = float(os.environ.get("AURYN_EMBED_DAEMON_IDLE", "") or 60.0)
 """How long the queue must stay empty before the daemon self-terminates (the no-orphan guard)."""
+
+_STOP_WAIT_SECONDS = 5.0
+"""How long `stop_*_daemon()` waits for the daemon to exit after SIGTERM."""
 
 _MAX_ATTEMPTS = 3
 """Per-graph embed attempts before a request is dropped -- rides out a transient DB blip without
@@ -147,7 +155,7 @@ def ensure_embed_daemon() -> bool:
     embed_dir().mkdir(parents=True, exist_ok=True)
     log = open(embed_log_path(), "ab")  # noqa: SIM115 -- handed to the detached child
     subprocess.Popen(
-        [sys.executable, "-m", "auryn", "embed-daemon"],
+        [sys.executable, "-P", "-m", "auryn", "embed-daemon"],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
     )
     logger.info("Spawned background embed daemon")
@@ -156,20 +164,29 @@ def ensure_embed_daemon() -> bool:
 
 def stop_embed_daemon() -> bool:
     """Signal a running embed daemon to stop (it also idle-exits on its own). Returns False if
-    nothing was running. Mainly for tests and a clean `auryn` teardown."""
+    nothing was running. Waits up to `_STOP_WAIT_SECONDS`; a daemon in the middle of a
+    request finishes it first and keeps its pidfile, so `is_daemon_running()` afterwards says
+    whether it is gone yet. `auryn stop` calls it via
+    `server_manager.stop_background_daemons()`."""
     pid = _read_pid()
     if not _pid_alive(pid):
-        with contextlib.suppress(OSError):
-            embed_pid_path().unlink()
+        _drop_pidfile_of(pid)
         return False
     with contextlib.suppress(ProcessLookupError):
         os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + _STOP_WAIT_SECONDS
     while time.monotonic() < deadline and _pid_alive(pid):
         time.sleep(0.05)
-    with contextlib.suppress(OSError):
-        embed_pid_path().unlink()
+    if not _pid_alive(pid):  # one still finishing its current request keeps its pidfile until it exits
+        _drop_pidfile_of(pid)
     return True
+
+
+def _drop_pidfile_of(pid: int | None) -> None:
+    """Remove the pidfile if it still names `pid` -- not one a replacement daemon wrote meanwhile."""
+    if pid and _read_pid() == pid:
+        with contextlib.suppress(OSError):
+            embed_pid_path().unlink()
 
 
 # ── daemon side ─────────────────────────────────────────────────────────────────────────────
@@ -196,10 +213,11 @@ def run_embed_daemon() -> None:
     stop = _install_signal_handlers()
     embed_pid_path().write_text(str(os.getpid()))
     try:
-        _drain_loop(stop)
+        _drain_loop(stop, lock_file)
     finally:
-        with contextlib.suppress(OSError):
-            embed_pid_path().unlink()
+        if _read_pid() == os.getpid():  # a daemon that lost its lock file leaves the new one's pidfile
+            with contextlib.suppress(OSError):
+                embed_pid_path().unlink()
         with contextlib.suppress(Exception):
             fcntl.flock(lock_file, fcntl.LOCK_UN)
         lock_file.close()
@@ -226,25 +244,36 @@ def _recover_inflight() -> None:
             os.replace(inflight, inflight.with_suffix(".json"))
 
 
-def _drain_loop(stop: dict) -> None:
-    from auryn.core.embeddings import get_embedder
+def _drain_loop(stop: dict, lock_file=None) -> None:
+    from auryn.core.embeddings import embedder_identity, get_embedder
+
+    def done() -> bool:
+        if stop["flag"]:
+            return True
+        if lock_file is not None and not holds_lock_file(lock_file, embed_lock_path()):
+            logger.warning("Embed daemon lock file %s was removed or replaced; exiting", embed_lock_path())
+            return True
+        return False
 
     _recover_inflight()  # re-queue anything a prior daemon crashed on before we start draining
-    # One embedder per model id, loaded on first use and reused -- requests carry their model so a
-    # custom-model graph is embedded with its own model, not the daemon's ambient one.
-    embedders: dict[str | None, object] = {}
+    # One embedder per model, loaded on first use and reused -- requests carry their model so a
+    # custom-model graph is embedded with its own model, not the daemon's ambient one. A request
+    # with no model uses the configured embedding API (or the built-in model); keyed by what that
+    # resolves to, so an `auryn embedder set` while the daemon runs takes effect on the next request.
+    embedders: dict[object, object] = {}
 
     def embedder_for(model: str | None):
-        if model not in embedders:
-            embedders[model] = get_embedder(model)
-        return embedders[model]
+        key = embedder_identity(model)
+        if key not in embedders:
+            embedders[key] = get_embedder(model)
+        return embedders[key]
 
     attempts: dict[str, int] = {}
     client = None  # resolved lazily; cached across requests, dropped on a connection error
     idle_since: float | None = None
 
     logger.info("Embed daemon up (poll=%.1fs idle-grace=%.1fs)", _POLL_SECONDS, _IDLE_GRACE_SECONDS)
-    while not stop["flag"]:
+    while not done():
         requests = sorted(embed_requests_dir().glob("*.json"))
         if not requests:
             if idle_since is None:
@@ -256,7 +285,7 @@ def _drain_loop(stop: dict) -> None:
 
         idle_since = None
         for req in requests:
-            if stop["flag"]:
+            if done():
                 return
             client = _process_request(req, embedder_for, client, attempts)
         time.sleep(_POLL_SECONDS)  # breathe between passes so a failing+requeued request can't hot-spin
@@ -299,7 +328,15 @@ def _process_request(req: Path, embedder_for, client, attempts: dict[str, int]):
         logger.info("Embedded graph %r: %d embedded, %d scanned", graph_name, stats.embedded, stats.scanned)
         inflight.unlink(missing_ok=True)
         attempts.pop(graph_name, None)
-    except Exception:
+    except Exception as exc:
+        if _is_permanent(exc):
+            # Retrying can't help (a rejected key, a used-up quota, a graph embedded with another
+            # model): say why once, drop the request. The nodes stay pending; the next ingest after
+            # the user fixes the setting asks again.
+            logger.error("Not embedding graph %r: %s", graph_name, exc)
+            inflight.unlink(missing_ok=True)
+            attempts.pop(graph_name, None)
+            return client
         attempts[graph_name] = attempts.get(graph_name, 0) + 1
         n = attempts[graph_name]
         if n < _MAX_ATTEMPTS:
@@ -312,6 +349,17 @@ def _process_request(req: Path, embedder_for, client, attempts: dict[str, int]):
             attempts.pop(graph_name, None)
         client = None  # a DB error may have poisoned the client -- re-resolve next time
     return client
+
+
+def _is_permanent(exc: Exception) -> bool:
+    """A failure a retry can't fix: the embedding API refused us for good, or the graph holds
+    another model's vectors."""
+    from auryn.core.embeddings.http import EmbeddingAPIError
+    from auryn.core.embeddings.worker import EmbedModelMismatch
+
+    if isinstance(exc, EmbedModelMismatch):
+        return True
+    return isinstance(exc, EmbeddingAPIError) and not exc.retryable
 
 
 def _connect():

@@ -11,10 +11,9 @@ dependencies = [
     "click>=8.1",
     "flask>=3.1.3",
     "gitpython>=3.1.57",
-    # <2.1 deliberately: mcp 2.1 masks tool exceptions as a generic "Error executing
-    # tool X", dropping our helpful ValueError messages (missing-node id, "call
-    # locate() first"). Revisit as its own task -- see MCP error-surfacing follow-up.
-    "mcp>=1.2,<2.1",
+    # 2.2: fixes advisories in the SDK's OAuth/HTTP client and StreamableHTTP sessions. Tool
+    # errors reach the agent as ToolError (mcp/server.py), which mcp passes through.
+    "mcp>=2.2",
     "tomli-w>=1.0",  # write ~/.auryn/config.toml (install manifest); reads use stdlib tomllib
 ]
 
@@ -51,6 +50,7 @@ swift = ["auryn-swift==0.1.0"]
 julia = ["auryn-julia==0.1.0"]
 lean = ["auryn-lean==0.1.0"]                   # Lean 4 (deep pass needs elan/lake)
 bash = ["auryn-bash==0.1.0"]
+tcl = ["auryn-tcl==0.1.0"]
 # database schemas
 sql = ["auryn-sql==0.1.0"]                     # relational-DB schemas (SQLAlchemy; SQLite works out of the box)
 sql-all = ["auryn-sql[all]==0.1.0"]            # + postgres/mysql/oracle DBAPI drivers
@@ -88,6 +88,7 @@ all = [
     "auryn-julia==0.1.0",
     "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
+    "auryn-tcl==0.1.0",
     "auryn-sql[all]==0.1.0",
     "auryn-oracle[live]==0.1.0",
     "auryn-http==0.1.0",

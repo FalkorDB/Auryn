@@ -33,9 +33,9 @@ def _isolated_home(monkeypatch, tmp_path):
 def _seed(graph) -> None:
     graph.query(
         """
-        CREATE (a:Procedure {id: 'a', name: 'TransferEmployee'}),
-               (b:Procedure {id: 'b', name: 'LogChange'}),
-               (t:Table {id: 't', name: 'AUDIT_LOG'})
+        CREATE (a:Procedure:Entity {id: 'a', name: 'TransferEmployee'}),
+               (b:Procedure:Entity {id: 'b', name: 'LogChange'}),
+               (t:Table:Entity {id: 't', name: 'AUDIT_LOG'})
         CREATE (a)-[:CALLS]->(b), (b)-[:WRITES]->(t)
         """
     )
@@ -89,6 +89,61 @@ def test_locate_finds_seeded_node(falkordb_connection, graph):
     assert result.is_error is False
     assert result.structured_content["graph"] == graph.name
     assert result.structured_content["results"][0]["name"] == "TransferEmployee"
+
+
+def test_locate_takes_kind_in_any_case_and_hints_at_an_unknown_one(falkordb_connection, graph):
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    params = {"name": "Transfer", "format": "json"}
+    found = _call_tool(server, "locate", {**params, "kind": "procedure"}).structured_content
+    assert [r["name"] for r in found["results"]] == ["TransferEmployee"] and "hint" not in found
+    assert "TransferEmployee" in _call_tool(server, "locate", {"name": "Transfer", "kind": "procedure"}).content[0].text
+
+    unknown = _call_tool(server, "locate", {**params, "kind": "Entity"}).structured_content
+    assert unknown["results"] == []
+    assert unknown["hint"] == "no node kind 'Entity' in this graph -- its kinds: Procedure, Table"
+    text = _call_tool(server, "locate", {"name": "Transfer", "kind": "Entity"}).content[0].text
+    assert text == unknown["hint"]
+
+
+def test_json_locate_ranks_the_exact_name_first(falkordb_connection, graph):
+    # Regression: the JSON answer read in storage order, so `limit` dropped an exact name stored
+    # after longer names that contain it.
+    graph.query(
+        """
+        CREATE (:Function:Entity {id: 'python://pay/charges', name: 'charges'}),
+               (:Function:Entity {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+               (:Function:Entity {id: 'python://pay/charge', name: 'charge'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    got = _call_tool(server, "locate", {"name": "charge", "limit": 1, "format": "json"}).structured_content
+    assert [r["id"] for r in got["results"]] == ["python://pay/charge"]
+
+
+@pytest.mark.parametrize("name, expected", [
+    # an exact-name placeholder stored first must not displace the real definition
+    ("charge", "python://pay/charge"),
+    # no exact name: the prefix match beats a substring match stored first
+    ("charg", "python://pay/charges"),
+])
+def test_json_locate_uses_the_text_ranking_before_the_limit(falkordb_connection, graph, name, expected):
+    # Regression: JSON locate kept name_search's storage order (exact, then id), so `limit=1`
+    # returned an extern:// placeholder or `submit_charge` where the text answer ranks first.
+    graph.query(
+        """
+        CREATE (:Function:Entity {id: 'extern://python/pay::charge', name: 'charge', resolved: false}),
+               (:Function:Entity {id: 'python://pay/submit_charge', name: 'submit_charge'}),
+               (:Function:Entity {id: 'python://pay/charges', name: 'charges'}),
+               (:Function:Entity {id: 'python://pay/charge', name: 'charge'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    for include_tests in (True, False):
+        got = _call_tool(server, "locate", {"name": name, "limit": 1, "format": "json",
+                                            "include_tests": include_tests}).structured_content
+        assert [r["id"] for r in got["results"]] == [expected]
 
 
 def _seed_probe_flood(graph, tests: int) -> None:
@@ -496,7 +551,7 @@ def test_invalid_direction_surfaces_as_a_tool_error(falkordb_connection, graph):
 
 def _seed_named(conn, name: str, proc: str):
     g = conn.select_graph(name)
-    g.query("CREATE (:Procedure {id:'x', name:$n})", {"n": proc})
+    g.query("CREATE (:Procedure:Entity {id:'x', name:$n})", {"n": proc})  # :Entity, as the writer sets
     return g
 
 
@@ -715,6 +770,36 @@ def test_index_repository_takes_its_turn_with_the_repos_syncs(falkordb_connectio
 
     assert result.is_error is False
     assert events == [("lock", resolve_project_root(str(root)), False), "ingest", "unlock"]
+
+
+def test_index_repository_embeds_after_releasing_the_lock(falkordb_connection, graph, tmp_path, monkeypatch):
+    """The vector pass is inline on an ad-hoc `--host` server and can be slow, so it runs only once
+    the per-repo lock is released (#910) -- with the server's embed mode, which the ingest itself
+    also still gets (it steers the git-info and deepen decisions)."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from auryn.core import ingest
+
+    events = []
+
+    @contextlib.contextmanager
+    def recorded(local_dir, *, queue_one=True):
+        events.append("lock")
+        yield True
+        events.append("unlock")
+
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", recorded)
+    monkeypatch.setattr(ingest, "ingest_directory", lambda *a, **k: events.append(
+        ("ingest", k["embed"], k.get("defer_embed"))) or SimpleNamespace(to_dict=dict))
+    monkeypatch.setattr(ingest, "embed_after_ingest", lambda w, deep, embed=None: events.append(("embed", deep, embed)))
+    monkeypatch.setattr("auryn.mcp.server.lifecycle.wire_trigger", lambda *a, **k: None)
+
+    server = create_server(falkordb_connection, graph.name, embed="inline")
+    result = _call_tool(server, "index_repository", {"path": str(tmp_path)})
+
+    assert result.is_error is False
+    assert events == ["lock", ("ingest", "inline", True), "unlock", ("embed", "inline", "inline")]
 
 
 def test_index_repository_keeps_the_lock_until_a_background_deep_pass_is_done(falkordb_connection, graph, tmp_path, monkeypatch):
@@ -1082,3 +1167,37 @@ def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, gr
     server = create_server(falkordb_connection, graph.name, tools="all")
     note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
     assert note["project_ids"] == ["python://demo"]
+
+
+def _error_text(result) -> str:
+    assert result.is_error is True
+    return " ".join(c.text for c in result.content if getattr(c, "type", "") == "text")
+
+
+def test_a_tool_error_message_reaches_the_agent(falkordb_connection, graph):
+    # Since mcp 2.1 a tool exception other than ToolError reaches the client as a bare
+    # "Error executing tool X". Auryn's messages say how to recover, so they must get through.
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    missing = _call_tool(server, "path_between", {"from_id": "a", "to_id": "no-such-id"})
+    assert "no symbol 'no-such-id'" in _error_text(missing) and "locate(" in _error_text(missing)
+
+    from redis.exceptions import ResponseError
+
+    with pytest.raises(ResponseError) as direct:
+        graph.ro_query("MATCH (n RETURN n")
+    bad_cypher = _call_tool(server, "run_cypher", {"query": "MATCH (n RETURN n"})
+    assert str(direct.value) in _error_text(bad_cypher)  # FalkorDB's own diagnostic, word for word
+
+
+def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connection, graph, monkeypatch):
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the backend went away")
+
+    monkeypatch.setattr(gq, "graph_schema", boom)
+    text = _error_text(_call_tool(server, "get_schema", {}))
+    assert "RuntimeError: the backend went away" in text

@@ -261,3 +261,13 @@ def test_path_missing_node_is_404(tmp_path, graph, falkordb_connection):
     )
 
     assert resp.status_code == 404
+
+
+def test_query_refuses_json_booleans_as_page_bounds(tmp_path, graph, falkordb_connection):
+    # isinstance(False, int) is True: `"limit": false` would have meant "every row"
+    client, graph_name = _seeded_client(tmp_path, graph, falkordb_connection)
+    for bad in ({"limit": False}, {"offset": True}):
+        resp = client.post(f"/api/graphs/{graph_name}/query", json={"cypher": "MATCH (n) RETURN n", **bad})
+        assert resp.status_code == 400, bad
+    ok = client.post(f"/api/graphs/{graph_name}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0})
+    assert ok.status_code == 200

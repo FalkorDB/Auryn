@@ -29,7 +29,8 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.graph_client import (
-    SHARED_NODE_LABEL, GraphWriter, detach_delete, ro_rows_chunked, semantic_label, write_chunked,
+    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
+    write_chunked,
 )
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
@@ -170,6 +171,7 @@ class ScopedSpec:
     # would. Its last argument is the REMOVED files' ids (the graph still holds their definitions when the
     # hook runs), for a displacement a definition's REMOVAL causes. None (the default) disables it -- a language whose resolution has no cross-scope name
     # bias (every other ingestor) is fully covered by the standard closures and sets nothing.
+    # Both engines honour it (the id-prefix engine maps any returned node id to its owning file).
     displaced_caller_files: Callable[[GraphWriter, str, list, list[str]], set[str]] | None = None
     # Optional: containment rels by which a TYPE owns MEMBER NODES that may be authored in a DIFFERENT
     # file than the type's declaration -- Rust `impl` blocks / Go methods on a type, which live in
@@ -408,6 +410,22 @@ def incremental_sync(
                 parsed.append((p, parse_file(source.read_blob(path_to_hash[p]), p)))
         all_emit_paths = all_emit_paths + extra_paths
 
+    # Displacement closure (as in the authored engine's 2c): an emit file's newly-added definition
+    # may out-bias a REAL target an untouched caller is already bound to, which neither standard
+    # closure revisits. The hook names those callers (any node id; mapped to its owning scope).
+    # Disabled (no query) unless the spec opts in.
+    if spec.displaced_caller_files is not None:
+        emit_keys_so_far = {scope_key_for(p) for p in all_emit_paths}
+        disp = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_scope_ids)
+        extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp) if k}
+        extra_paths = [
+            key_to_path[k] for k in sorted(extra_keys)
+            if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
+        ]
+        with phase("parse"):
+            parsed.extend((p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in extra_paths)
+        all_emit_paths = all_emit_paths + extra_paths
+
     broken_files = sorted(p for p, r in parsed if spec.is_broken(r))
     ok = [(p, r) for p, r in parsed if not spec.is_broken(r)]
     emit_paths = [p for p, _ in ok]
@@ -435,18 +453,19 @@ def incremental_sync(
     #     must be reclaimed explicitly.
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
+    present_scope_ids = _established_scopes(writer, scope_id_to_key, removed_scope_ids, spec.child_sep,
+                                            [scope_id_for(proj_id, p) for p in emit_paths],
+                                            lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, scope_id)
-            removed_nodes += _delete_subgraph(writer, spec, scope_id)
+            removed_nodes += _delete_subgraph(writer, spec, scope_id, present_scope_ids)
 
     # 5b. Scoped read-back + diff + write for the emit set.
     emit_scope_ids = [scope_id_for(proj_id, p) for p in emit_paths]
     with phase("read_fingerprints"):
-        cur_nodes, cur_edges = read_scoped_fingerprints(
-            writer, spec, emit_scope_ids, frozenset(scope_id_to_key)
-        )
+        cur_nodes, cur_edges = read_scoped_fingerprints(writer, spec, emit_scope_ids, present_scope_ids)
     delta = compute_delta(cur_nodes, cur_edges, target_items)
     for _rel, _from_label, _from_key, to_label, to_key in delta.edges_to_remove:
         tid = str(to_key.get("id", ""))
@@ -730,11 +749,15 @@ def incremental_sync_authored(
     #     are resolved by the orphan sweep (5c). Capture their extern refs first (DETACH drops them).
     removed_nodes = 0
     orphan_candidates: set[tuple[str, str]] = set()
+    # a removed `foo.c` must not take `foo.c.test.c` along
+    present_file_ids = _established_scopes(writer, scope_id_to_key, removed_file_ids, spec.child_sep,
+                                           [scope_id_for(proj_id, p) for p in emit_paths],
+                                           lambda p: scope_id_for(proj_id, p))
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, fid)
-            removed_nodes += _delete_subgraph(writer, spec, fid)
+            removed_nodes += _delete_subgraph(writer, spec, fid, present_file_ids)
         # A `type_impl_rels` edge (Rust IMPLEMENTS) is sourced at a TYPE node that often lives in a
         # DIFFERENT, surviving file than the `impl` that authored it, and a methodless impl leaves no
         # node whose removal drops it -- so the DETACH DELETE above never reaches it. Delete these edges
@@ -748,7 +771,8 @@ def incremental_sync_authored(
     #     -- yet its stale lateral edges (a call it no longer makes) must still be diffed away.
     emit_file_ids = [scope_id_for(proj_id, p) for p in emit_paths]
     with phase("read_fingerprints"):
-        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, touched_defined_ids)
+        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, touched_defined_ids,
+                                                          present_file_ids)
     delta = compute_delta(cur_nodes, cur_edges, target_items)
 
     # 5c. Shared nodes that lost their LAST definer this sync (in touched_prog, not re-emitted; the
@@ -1013,7 +1037,7 @@ def _foreign_defined(writer: GraphWriter, defn_rels, node_ids: list[str],
 
 
 def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_ids: list[str],
-                               extra_node_ids: list[str] = ()):
+                               extra_node_ids: list[str] = (), all_file_ids: frozenset[str] = frozenset()):
     """(node_fps, edge_fps) for an authored-shared emit set. A file 'owns': its File node +
     file-prefixed nodes (statics/macros), the program-global nodes it DEFINES/DECLARES, and those
     nodes' children. Edges: source-owned lateral + provenance (File→entity), target-owned
@@ -1045,8 +1069,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
                 f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi RETURN n.id, n._fingerprint",
                 {"lo": lo, "hi": hi},
             ).result_set:
-                if nid != fid and not str(nid).startswith(fid + sep):
-                    continue  # a prefix-sibling file, not owned by this one
+                if not _owns(str(nid), fid, all_file_ids, sep):
+                    continue  # a prefix-sibling file (`foo.cpp`, or `foo.c.test.c` continuing `foo.c`), not this one's
                 node_fps[node_key(GraphNode(label, {"id": nid}, {}))] = fp
                 owned_ids.add(str(nid))
 
@@ -1146,6 +1170,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
             #     is ambiguous if those authors are split across emit/non-emit files.
             if rel in impl_rels and src not in emit_set:
                 continue
+            if not ingestor_owns_edge(rel, tid):
+                continue  # a seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS)
             edge_fps[edge_key(GraphEdge(rel, fl, {"id": fid}, tl, {"id": tid}, {}))] = fp
     # ... and the converse: a `type_impl_rels` edge an EMIT file authored is that file's to re-author,
     # even when its source type is owned by a file outside the emit set. Editing `impl Marker for Pool {}`
@@ -1185,17 +1211,54 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
 
 
 # ── closure ──────────────────────────────────────────────────────────────────────────
+def _established_scopes(writer: GraphWriter, scope_ids, removed_ids, sep: str, emitted_ids,
+                        scope_id_of) -> frozenset[str]:
+    """The present scopes that own nodes: the graph holds their own node (their last-good state,
+    kept even while they fail to parse), or they parsed and are written by this sync. A present file
+    with neither -- new, or renamed, and still broken, in any sync since -- must not keep a removed
+    file's node whose id equals or continues its own (the full ingest has no such node). Only scopes
+    continuing a removed scope's id can shield anything, so only those are looked up. The scope's own
+    node is the one at its id that names its file (`path`, or Python's `file_path`): a removed file's
+    node of the same id (Python's `foo.class.bar`, beside a file `foo.class.bar.py`) names another."""
+    removed = set(removed_ids)
+    if not removed:
+        return frozenset(scope_ids)
+    emitted = set(emitted_ids)
+
+    def continues_a_removed(s: str) -> bool:  # probe s's own separator prefixes: O(depth), not O(removed)
+        i = s.rfind(sep)
+        while i > 0:
+            if s[:i] in removed:
+                return True
+            i = s.rfind(sep, 0, i + len(sep) - 1)
+        return False
+
+    cands = {s for s in scope_ids if s not in emitted and continues_a_removed(s)}
+    if not cands:
+        return frozenset(scope_ids)
+    rows = ro_rows_chunked(writer, f"UNWIND $ids AS id MATCH (n:{SHARED_NODE_LABEL} {{id: id}}) "
+                                   "RETURN n.id, coalesce(n.path, n.file_path)", {"ids": sorted(cands)}, "ids")
+    # the node names its own file: its stored path maps back to its id (whatever spelling a language
+    # stores -- C keeps `.foo.c` as `foo.c`)
+    held = {i for i, at in rows if at is not None and scope_id_of(at) == i}
+    return frozenset(s for s in scope_ids if s not in cands or s in held)
+
+
 def _owning_key(node_id: str, scope_id_to_key: dict[str, str], sep: str) -> str | None:
     """The scope key that owns `node_id`: the longest scope id that is a prefix of it (the
     node id equals the scope id, or continues it with the child separator). Robust to scope
     keys that contain the separator (nested packages, dotted filenames) -- only real scope ids
-    are candidates, and the longest wins."""
-    best: str | None = None
-    for sid in scope_id_to_key:
-        if node_id == sid or node_id.startswith(sid + sep):
-            if best is None or len(sid) > len(best):
-                best = sid
-    return scope_id_to_key[best] if best is not None else None
+    are candidates, and the longest wins. Probes the node id itself, then each prefix ending just
+    before a separator, longest first: O(separators in the id), not O(scopes)."""
+    if node_id in scope_id_to_key:
+        return scope_id_to_key[node_id]
+    i = node_id.rfind(sep)
+    while i > 0:
+        key = scope_id_to_key.get(node_id[:i])
+        if key is not None:
+            return key
+        i = node_id.rfind(sep, 0, i + len(sep) - 1)  # (an occurrence may overlap the last one)
+    return None
 
 
 def _symbols_under(writer: GraphWriter, spec: ScopedSpec, scope_ids: list[str]) -> dict[str, list[str]]:
@@ -1315,7 +1378,9 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
                     f"AND type(r) IN $lat RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint",
                     {**params, "lat": lat},
                 ).result_set:
-                    if owned(from_id):
+                    # A seam hook's edge of a shared type (graph_client.INGESTOR_OWNED_TARGETS) is not
+                    # re-emitted by this resolve, so it must not be diffed (compute_delta would delete it).
+                    if owned(from_id) and ingestor_owns_edge(rel, to_id):
                         edge_fps[edge_key(GraphEdge(rel, label, {"id": from_id}, to_label, {"id": to_id}, {}))] = fp
             if con:
                 for rel, from_label, from_id, to_id, fp in writer.ro_query(
@@ -1328,7 +1393,8 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
     return node_fps, edge_fps
 
 
-def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> int:
+def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
+                     all_scope_ids: frozenset[str] = frozenset()) -> int:
     """DETACH DELETE the node at `scope_id` and every node keyed as a child-separated descendant of
     it (``scope_id`` itself, or ``scope_id + child_sep + …``). ``STARTS WITH scope_id`` is the proven,
     engine-portable prefix read (a two-sided ``[scope_id, scope_id+￿)`` range can trip a FalkorDB
@@ -1336,7 +1402,9 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
     scope whose name merely shares a string prefix (``…module.repocard`` also catching
     ``…module.repocard_data``) -- so filter the ids to the ones this scope actually owns before
     deleting, else a removed/renamed file silently deletes a prefix-sibling's subgraph (an
-    incremental != full-recompute data loss)."""
+    incremental != full-recompute data loss). `all_scope_ids` (every present scope) also keeps a
+    present sibling whose id merely continues this one's past the separator (``…/foo.c`` vs
+    ``…/foo.c.test.c``) -- the longest-prefix rule of `_owns`."""
     sep = spec.child_sep
     removed = 0
     for label in spec.node_labels:
@@ -1345,7 +1413,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> in
                 f"MATCH (n:{label}) WHERE n.id STARTS WITH $p RETURN n.id", {"p": scope_id}
             ).result_set
         ]
-        owned = [i for i in ids if i == scope_id or i.startswith(scope_id + sep)]
+        owned = [i for i in ids if _owns(i, scope_id, all_scope_ids, sep)]
         write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed
@@ -1432,21 +1500,26 @@ def _reclaim_orphans(writer: GraphWriter, candidates: set[tuple[str, str]]) -> i
     read/diff never sees the node itself; `candidates` are the placeholders whose last inbound edge
     this resync may have removed (from the delta) or DETACH-deleted (from a removed file).
 
-    Each check/delete is an id-indexed seek over the bounded candidate set -- no scan, and a no-op
-    unless a reference was genuinely the last. reconcile_linkages runs first, so a placeholder
-    already folded into a real definer is gone and simply isn't found here."""
-    reclaimed = 0
+    The no-referrer check and the delete are ONE statement per slice: FalkorDB runs one write per graph
+    at a time, so a placeholder that gains an edge (another repo's concurrent resync -- different repo
+    roots take different sync locks) is either seen as referenced and kept, or deleted before that edge
+    can exist; it is never deleted on a stale count, taking the new edge with it. An id-indexed seek over
+    the bounded candidate set, chunked (#975), and a no-op unless a reference was genuinely the last.
+    reconcile_linkages runs first, so a placeholder already folded into a real definer is gone and
+    simply isn't matched here."""
+    by_label: dict[str, list[str]] = {}
     for eid, label in candidates:
-        # count(r) reflects the post-write state (the removed/detached edge is already gone). 0 rows
-        # -> the node no longer exists (absorbed by reconcile); one row with count 0 -> a genuine
-        # orphan to delete; count>0 -> still referenced elsewhere, keep.
-        rows = writer.ro_query(
-            f"MATCH (n:{label}) WHERE n.id = $id OPTIONAL MATCH ()-[r]->(n) RETURN count(r)",
-            {"id": eid},
-        ).result_set
-        if rows and rows[0][0] == 0:
-            writer.query(f"MATCH (n:{label}) WHERE n.id = $id DETACH DELETE n", {"id": eid})
-            reclaimed += 1
+        by_label.setdefault(label, []).append(eid)
+    reclaimed = 0
+    for label, ids in by_label.items():
+        rows = write_chunked(
+            writer,
+            f"MATCH (n:{label}) WHERE n.id IN $ids AND NOT ()-->(n) "
+            "WITH n, n.id AS nid DETACH DELETE n RETURN count(nid)",
+            {"ids": sorted(set(ids))},
+            "ids",
+        )
+        reclaimed += sum(r[0] for r in rows)
     return reclaimed
 
 

@@ -203,6 +203,97 @@ def test_stitch_gcs_orphaned_endpoint(graph):
     assert graph.query("MATCH (e:APIEndpoint {route:'/widgets/list'}) RETURN count(e)").result_set == [[1]]
 
 
+def test_stitch_gcs_endpoint_whose_last_caller_is_gone(graph):
+    # Regression: the GC ran after resolving, so the EXPOSES edge this hook had just re-added to the
+    # handler kept an endpoint alive once its caller was removed (or its repo forgotten).
+    eid = _seed_caller(graph)
+    _seed_controller(graph)
+    assert stitch(GraphWriter(graph))["resolved"] == 1
+
+    graph.query("MATCH (f:Function {id:'ts://ui/module/api.js.func.load'}) DETACH DELETE f")
+    report = stitch(GraphWriter(graph))
+
+    assert report["orphans_removed"] == 1 and report["exposes_edges"] == 0
+    assert graph.query("MATCH (e:APIEndpoint {id:$eid}) RETURN count(e)", {"eid": eid}).result_set == [[0]]
+
+
+def test_stitch_keeps_an_endpoint_an_ingress_still_routes(graph):
+    # An Ingress whose backend workload isn't in the graph ROUTES to the endpoint with no SERVES. Its
+    # caller gone, the stitch-matched handler kept it alive while the GC ran after resolving; now the
+    # GC runs first, so the Ingress's ROUTES edge has to count as a referrer.
+    eid = _seed_caller(graph)
+    _seed_controller(graph)
+    graph.query(
+        "MATCH (e:APIEndpoint {id:$eid}) CREATE (:Ingress {id:'k8s://ops/ingress/web'})"
+        "-[:ROUTES {provenance:'k8s-stitch'}]->(e)",
+        {"eid": eid},
+    )
+    graph.query("MATCH (f:Function {id:'ts://ui/module/api.js.func.load'}) DETACH DELETE f")
+
+    report = stitch(GraphWriter(graph))
+
+    assert report["orphans_removed"] == 0
+    assert graph.query("MATCH (:Ingress)-[:ROUTES]->(e:APIEndpoint {id:$eid}) RETURN count(e)",
+                       {"eid": eid}).result_set == [[1]]
+
+
+def test_stitch_keeps_declared_edge_when_convention_also_matches(graph):
+    # A route that is BOTH an exact-route declaration (merged node) and an MVC `/Controller/Action`
+    # convention match for the same handler. The convention match must not MERGE an `http-stitch` edge
+    # over the declared one (that would hand it to the next _clear), so the declaration -- and its
+    # endpoint -- survive the caller going away.
+    eid = "extern://http/GET:/api/widgets/get"
+    graph.query(
+        "CREATE (caller:Function {id:'ts://ui/load', name:'load'}) "
+        "CREATE (c:Class {id:'csharp://svc/wc', name:'WidgetsController'}) "
+        "CREATE (m:Method {id:'csharp://svc/get', name:'Get'}) "
+        "CREATE (e:APIEndpoint {id:$eid, route:'/api/widgets/get', http_method:'GET', provenance:'http-derived'}) "
+        "CREATE (c)-[:HAS_METHOD]->(m) "
+        "CREATE (m)-[:EXPOSES_ENDPOINT]->(e) "
+        "CREATE (caller)-[:CALLS_API]->(e)",
+        {"eid": eid},
+    )
+    for _ in range(2):
+        report = stitch(GraphWriter(graph))
+        assert report["resolved"] == 1 and report["exposes_edges"] == 0
+    assert graph.query(
+        "MATCH (:Method {name:'Get'})-[r:EXPOSES_ENDPOINT]->(:APIEndpoint {id:$eid}) "
+        "RETURN coalesce(r.provenance, 'none')", {"eid": eid}
+    ).result_set == [["none"]]
+
+    graph.query("MATCH (f:Function {id:'ts://ui/load'}) DETACH DELETE f")
+    report = stitch(GraphWriter(graph))
+    assert report["orphans_removed"] == 0
+    assert graph.query(
+        "MATCH (:Method {name:'Get'})-[:EXPOSES_ENDPOINT]->(e:APIEndpoint {id:$eid}) RETURN e.resolved",
+        {"eid": eid},
+    ).result_set == [[True]]
+
+
+def test_stitch_keeps_ingress_routed_endpoint_without_backend(graph):
+    # An Ingress whose backend workload isn't indexed ROUTES to its endpoint with no SERVES. That is
+    # still deployment exposure: the GC (which runs before resolving) must not delete the endpoint,
+    # so a code handler whose route template matches still gets stitched to it.
+    eid = "extern://http/ANY:/api/widgets/{id}"
+    graph.query(
+        "CREATE (ing:Ingress {id:'k8s://deploy/ingress.web', name:'web'}) "
+        "CREATE (e:APIEndpoint {id:'extern://http/ANY:/api/widgets/5', route:'/api/widgets/5', "
+        "http_method:'ANY', provenance:'http-derived'}) "
+        "CREATE (m:Method {id:'csharp://svc/get', name:'Get'}) "
+        "CREATE (d:APIEndpoint {id:$eid, route:'/api/widgets/{id}', http_method:'GET'}) "
+        "CREATE (m)-[:EXPOSES_ENDPOINT]->(d) "
+        "CREATE (ing)-[:ROUTES {provenance:'k8s-stitch'}]->(e)",
+        {"eid": eid},
+    )
+    report = stitch(GraphWriter(graph))
+
+    assert report["orphans_removed"] == 0 and report["resolved"] == 1
+    assert graph.query(
+        "MATCH (:Ingress)-[:ROUTES]->(e:APIEndpoint {resolved:true})<-[:EXPOSES_ENDPOINT]-(:Method {name:'Get'}) "
+        "RETURN e.route"
+    ).result_set == [["/api/widgets/5"]]
+
+
 def _seed_python_endpoint(graph, route="/charge", method="POST", proj="python://platform"):
     """A pyframework-style DECLARED endpoint: a Function handler (not a Method) EXPOSES a
     `pyapi://` APIEndpoint. This is how Python FastAPI/Flask routes land in the graph."""

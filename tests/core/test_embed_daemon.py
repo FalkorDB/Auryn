@@ -13,7 +13,7 @@ import pytest
 import auryn.core.embeddings.daemon as daemon
 import auryn.core.embeddings.worker as worker_mod
 from auryn.core.embeddings.worker import EmbedStats
-from auryn.core.home import embed_lock_path, embed_pid_path, embed_requests_dir
+from auryn.core.home import embed_lock_path, embed_pid_path, embed_requests_dir, holds_lock_file
 
 try:
     import fcntl
@@ -207,6 +207,142 @@ def test_run_embed_daemon_is_single_flight():
     finally:
         fcntl.flock(held, fcntl.LOCK_UN)
         held.close()
+
+
+@pytest.mark.skipif(fcntl is None, reason="Windows can't delete a file that is still open")
+def test_holds_lock_file_until_it_is_removed_or_replaced():
+    embed_lock_path().parent.mkdir(parents=True, exist_ok=True)
+    with open(embed_lock_path(), "w") as held:
+        assert holds_lock_file(held, embed_lock_path())
+        embed_lock_path().unlink()
+        assert not holds_lock_file(held, embed_lock_path())
+        embed_lock_path().write_text("")  # a new file at the same path: another daemon's lock
+        assert not holds_lock_file(held, embed_lock_path())
+
+
+@pytest.mark.skipif(fcntl is None, reason="POSIX fcntl required for the run-lock")
+def test_run_embed_daemon_exits_when_a_second_daemon_takes_its_lock_path(monkeypatch, tmp_path):
+    """Regression: wiping AURYN_HOME under a live daemon deleted its lock file, so the next ingest
+    started a second daemon while the first kept draining the same queue. The first now exits at
+    its next poll and leaves the pidfile the second one wrote."""
+    monkeypatch.setattr(daemon, "_IDLE_GRACE_SECONDS", 999.0)  # would never idle-exit
+    monkeypatch.setattr(daemon, "_POLL_SECONDS", 0.01)
+    done = threading.Event()
+    threading.Thread(target=lambda: (daemon.run_embed_daemon(), done.set()), daemon=True).start()
+    deadline = time.monotonic() + 3.0
+    while not embed_pid_path().exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert embed_pid_path().exists(), "daemon did not start"
+
+    # The second daemon's pidfile and lock file, each moved in whole (pidfile first, as the second
+    # daemon writes it before this one can notice the new lock).
+    (tmp_path / "second.pid").write_text("4242")
+    (tmp_path / "second.lock").write_text("")
+    (tmp_path / "second.pid").replace(embed_pid_path())
+    (tmp_path / "second.lock").replace(embed_lock_path())
+    assert done.wait(timeout=3.0), "daemon kept running after its lock file was replaced"
+    assert embed_pid_path().read_text() == "4242"
+
+
+# ── auryn stop ────────────────────────────────────────────────────────────────────────────────
+def _fake_stops(monkeypatch, running: bool) -> list[str]:
+    """Record the order `auryn stop` stops things in; each reports `running`."""
+    import auryn.core.deepen.daemon as deepen_daemon
+    import auryn.core.server_manager as server_manager
+
+    calls: list[str] = []
+    for module, name, label in (
+        (deepen_daemon, "stop_deepen_daemon", "deepen"),
+        (daemon, "stop_embed_daemon", "embed"),
+        (server_manager, "stop_server", "server"),
+    ):
+        monkeypatch.setattr(module, name, lambda label=label: calls.append(label) or running)
+    return calls
+
+
+def test_stop_stops_the_background_daemons_before_the_server(monkeypatch):
+    """Regression: `auryn stop` stopped only the local FalkorDB; the embed daemon kept running and
+    its `_connect()` started the server again for the next queued request."""
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    calls = _fake_stops(monkeypatch, running=True)
+    res = CliRunner().invoke(cli, ["stop"])
+    assert res.exit_code == 0, res.output
+    assert calls == ["deepen", "embed", "server"]
+    assert res.output.splitlines() == [
+        "Stopped the background deepen daemon.",
+        "Stopped the background embed daemon.",
+        "Stopped the local FalkorDB.",
+    ]
+
+
+def test_stop_with_nothing_running_prints_only_the_server_line(monkeypatch):
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    _fake_stops(monkeypatch, running=False)
+    res = CliRunner().invoke(cli, ["stop"])
+    assert res.exit_code == 0, res.output
+    assert res.output == "No local FalkorDB running.\n"
+
+
+def test_stop_says_so_when_a_daemon_is_still_finishing_a_request(monkeypatch):
+    """A daemon in the middle of a request outlives the stop wait: `auryn stop` must not claim it
+    stopped (review feedback on the first version of this fix)."""
+    import auryn.core.deepen.daemon as deepen_daemon
+    from click.testing import CliRunner
+
+    from auryn.cli import cli
+
+    _fake_stops(monkeypatch, running=True)
+    monkeypatch.setattr(deepen_daemon, "is_daemon_running", lambda: True)
+    res = CliRunner().invoke(cli, ["stop"])
+    assert res.exit_code == 0, res.output
+    assert res.output.splitlines()[:2] == [
+        "Asked the background deepen daemon to stop; it exits after its current request.",
+        "Stopped the background embed daemon.",
+    ]
+
+
+def test_stop_embed_daemon_keeps_the_pidfile_of_a_daemon_that_has_not_exited(monkeypatch):
+    """Regression: after the stop wait the pidfile was removed even if the daemon was still alive,
+    so nothing could tell it was still running."""
+    embed_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    embed_pid_path().write_text("4242")
+    monkeypatch.setattr(daemon, "_STOP_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: True)  # ignores SIGTERM for now
+    monkeypatch.setattr(daemon.os, "kill", lambda pid, sig: None)
+    assert daemon.stop_embed_daemon() is True
+    assert daemon.is_daemon_running() and embed_pid_path().read_text() == "4242"
+
+
+def test_stop_embed_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):
+    """Regression: a daemon started while the stopper waited for the old one to exit had its
+    pidfile removed by the stopper, so the next `auryn stop` couldn't find it."""
+    embed_pid_path().parent.mkdir(parents=True, exist_ok=True)
+    embed_pid_path().write_text("4242")
+    alive = {4242: True, 4343: True}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: alive.get(pid, False))
+
+    def kill(pid, sig):  # the old daemon exits; a new one starts and writes its own pid
+        alive[pid] = False
+        embed_pid_path().write_text("4343")
+
+    monkeypatch.setattr(daemon.os, "kill", kill)
+    assert daemon.stop_embed_daemon() is True
+    assert embed_pid_path().read_text() == "4343"
+
+
+def test_uninstall_stops_the_background_daemons_before_the_server(monkeypatch):
+    """`uninstall` stopped only the server; a daemon left running restarted it for its next request."""
+    from auryn.core import install
+
+    calls = _fake_stops(monkeypatch, running=True)
+    install.do_uninstall(adapters=[])
+    assert calls == ["deepen", "embed", "server"]
 
 
 # ── end-to-end: real drain -> real embed_graph -> real FalkorDB vector index ───────────────────

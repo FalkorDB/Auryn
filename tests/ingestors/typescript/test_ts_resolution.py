@@ -285,3 +285,292 @@ def test_http_client_call_emits_route_keyed_apiendpoint_placeholder():
     calls_api = {e.to_key["id"] for e in edges if e.rel_type == "CALLS_API"}
     assert calls_api == set(endpoints)
     assert all(e.properties.get("provenance") == "http-derived" for e in edges if e.rel_type == "CALLS_API")
+
+
+def test_same_named_namespace_members_are_distinct_nodes():
+    # `Range.from(value)` and `Position.from(value)` (VS Code) plus a top-level `from(value)`: one id each,
+    # keyed by the namespace path, so no node merges two bodies and their callers. `name` stays simple.
+    nodes, edges = _resolve({"src/a.ts": (
+        "export function from(value: number) { return top(); }\n"
+        "export namespace Range { export function from(value: number) { return r(); } function r() {} }\n"
+        "export namespace Position { export function from(value: number) { return p(); } function p() {} }\n"
+        "export namespace Range.Deep { export class C {} }\n"
+        "function top() {}\n"
+    )})
+    froms = {n.key["id"].replace(_PROJ + "/module/", ""): n.properties for n in nodes
+             if n.label == "Function" and n.properties["name"] == "from"}
+    assert set(froms) == {"src/a.ts.func.from(value)", "src/a.ts.func.Range.from(value)",
+                          "src/a.ts.func.Position.from(value)"}
+    assert froms["src/a.ts.func.Range.from(value)"]["namespace"] == "Range"
+    assert "namespace" not in froms["src/a.ts.func.from(value)"]
+    assert any(n.key["id"].endswith("src/a.ts.class.Range.Deep.C") for n in nodes if n.label == "Class")
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {("src/a.ts.func.from(value)", "src/a.ts.func.top()"),
+                     ("src/a.ts.func.Range.from(value)", "src/a.ts.func.Range.r()"),
+                     ("src/a.ts.func.Position.from(value)", "src/a.ts.func.Position.p()")}
+
+
+def test_a_bare_name_reaches_a_namespace_member_only_from_inside_its_namespace():
+    # A namespace member is not in scope outside its namespace: a module-scope or other-file `parseInt(...)`
+    # is the global one, never `Hidden.parseInt`. Inside the namespace (nested ones too, walking outward) a
+    # bare call does reach it, and a namespace member shadows a same-named top-level function there.
+    _, edges = _resolve({
+        "src/a.ts": (
+            "namespace Hidden {\n"
+            "  function parseInt(v: string) { return 0; }\n"
+            "  export function use() { return parseInt('1') + shadow(); }\n"
+            "  function shadow() { return 1; }\n"
+            "  export namespace Inner { export function deep() { return parseInt('2'); } }\n"
+            "  export class W { run() { return new Box(); } }\n"
+            "  class Box {}\n"
+            "}\n"
+            "function shadow() { return 2; }\n"
+            "const result = parseInt('42');\n"
+            "export function outside() { return parseInt('3') + shadow(); }\n"
+        ),
+        "src/b.ts": "export function other() { return parseInt('4'); }\nconst b = new Box();\n",
+    })
+    calls = set(_edges(edges, "CALLS"))
+    assert calls == {
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.Hidden.use()", "src/a.ts.func.Hidden.shadow()"),
+        ("src/a.ts.func.Hidden.Inner.deep()", "src/a.ts.func.Hidden.parseInt(v)"),
+        ("src/a.ts.func.outside()", "src/a.ts.func.shadow()"),
+    }  # no edge from module scope, `outside`, or b.ts to Hidden.parseInt / Hidden.Box
+
+
+def test_heritage_inside_a_namespace_prefers_the_namespace_then_the_file_import():
+    # Inside `namespace N`, `extends Base` is N's own `Base` (innermost namespace first), never the imported or
+    # top-level one; a name N doesn't declare follows the file's import / same file as at top level. A
+    # top-level `extends Base` never reaches `N.Base`. Merged `class I` + `interface I` in N: implements -> I.
+    _, edges = _resolve({
+        "src/lib.ts": "export class Base {}\nexport class Shared {}",
+        "src/other.ts": "export class Shared {}",
+        "src/w.ts": ('import { Base, Shared } from "./lib";\n'
+                     "namespace N {\n"
+                     "  class Base {}\n"
+                     "  class I {}\n  interface I {}\n"
+                     "  export class A extends Base implements I {}\n"
+                     "  export class S extends Shared {}\n"
+                     "  export namespace Inner { export class D extends Base {} }\n"
+                     "}\n"
+                     "export class Top extends Base {}\n"),
+    })
+    ext = set(_edges(edges, "EXTENDS"))
+    assert ("src/w.ts.class.N.A", "src/w.ts.class.N.Base") in ext
+    assert ("src/w.ts.class.N.Inner.D", "src/w.ts.class.N.Base") in ext  # walks outward to N
+    assert ("src/w.ts.class.N.S", "src/lib.ts.class.Shared") in ext  # not in N -> the file's import
+    assert ("src/w.ts.class.Top", "src/lib.ts.class.Base") in ext  # top level never sees N.Base
+    assert ("src/w.ts.class.N.A", "src/w.ts.iface.N.I") in set(_edges(edges, "IMPLEMENTS"))
+
+
+def test_base_class_resolves_through_the_import_when_its_name_is_not_unique():
+    # Two modules declare `Disposable`; `extends Disposable` follows the file's import, or the same file.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { dispose() {} }\nexport interface IDisposable {}",
+        "src/other.ts": "export class Disposable {}\nexport interface IDisposable {}",
+        "src/w.ts": 'import { Disposable, IDisposable } from "./lifecycle";\n'
+                    "export class W extends Disposable implements IDisposable {}",
+        "src/local.ts": "class Disposable {}\nexport class L extends Disposable {}",
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.class.Disposable") in ext
+    assert ("src/local.ts.class.L", "src/local.ts.class.Disposable") in ext  # same-file base first
+    assert ("src/w.ts.class.W", "src/lifecycle.ts.iface.IDisposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(b.startswith("src/other.ts") for _, b in ext)
+
+
+def test_super_follows_the_imported_base_class():
+    # Two modules declare `Disposable`; `super()` / `super.dispose()` reach the one the file imports.
+    _, edges = _resolve({
+        "src/lifecycle.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/other.ts": "export class Disposable { constructor() {} dispose() {} }",
+        "src/w.ts": 'import { Disposable } from "./lifecycle";\n'
+                    "export class W extends Disposable { constructor() { super(); } dispose() { super.dispose(); } }",
+        "src/local.ts": "class Disposable { constructor() {} }\nexport class L extends Disposable { constructor() { super(); } }",
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/w.ts.class.W.method.constructor()", "src/lifecycle.ts.class.Disposable.method.constructor()") in calls
+    assert ("src/w.ts.class.W.method.dispose()", "src/lifecycle.ts.class.Disposable.method.dispose()") in calls
+    assert ("src/local.ts.class.L.method.constructor()", "src/local.ts.class.Disposable.method.constructor()") in calls
+    assert not any(b.startswith("src/other.ts") for _, b in calls)
+
+
+def test_renamed_import_qualified_base_and_merged_declaration():
+    # `{ Real as Base }`: the base is the module's `Real`, not a `Base` it (or another module) also declares.
+    # `implements X` takes the Interface of a merged `class X` + `interface X`. A qualified `extends m.Base`
+    # / `Outer.Nested` names no bare type, so no edge (never the qualifier's class).
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}\nexport class Outer {}",
+        "src/other.ts": "export class Base {}\nexport class Real {}",
+        "src/w.ts": 'import { Real as Base } from "./a";\nexport class W extends Base {}',
+        "src/m.ts": "export class Disposable {}\nexport interface Disposable { dispose(): void }",
+        "src/x.ts": 'import { Disposable } from "./m";\nexport class X implements Disposable {}',
+        "src/q.ts": 'import { Outer } from "./a";\nexport class Q extends Outer.Nested {}',
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Real") in ext
+    assert not any(a == "src/w.ts.class.W" and b != "src/a.ts.class.Real" for a, b in ext)
+    assert ("src/x.ts.class.X", "src/m.ts.iface.Disposable") in _edges(edges, "IMPLEMENTS")
+    assert not any(a == "src/q.ts.class.Q" for a, _ in ext)
+
+
+def test_only_a_super_constructor_call_is_deep_blind():
+    # `_deep_blind` (hidden) marks the calls scip-typescript can't see: `super(...)`. A `new X()` reaching the
+    # same constructor makes it visible (None, so a resync clears a stale flag); `super.m()` gets no key.
+    edges = resolution.resolve([parse_source(src.encode(), path) for path, src in {
+        "src/a.ts": ("export class B { constructor() {} m() {} }\n"
+                     "export class C extends B { constructor() { super(); } m() { super.m(); } }\n"
+                     "export class D extends B { constructor() { super(); new B(); } }"),
+    }.items()], project_id("p"))
+    blind = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]): e.properties.get("_deep_blind", "absent")
+             for e in edges if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert blind[("a.ts.class.C.method.constructor()", "a.ts.class.B.method.constructor()")] is True
+    assert blind[("a.ts.class.C.method.m()", "a.ts.class.B.method.m()")] == "absent"
+    assert blind[("a.ts.class.D.method.constructor()", "a.ts.class.B.method.constructor()")] is None
+
+
+def test_super_never_guesses_and_ignores_a_nested_class_super():
+    # `super.flush()` with no `flush` on the base: no edge (not the project's only `flush`). A `super()` in a
+    # class declared inside a method belongs to that nested class, not to the outer class's base.
+    _, edges = _resolve({
+        "src/a.ts": ("export class G { constructor() {} }\nexport class Other { constructor() {} }\n"
+                     "export class Unrelated { flush() {} }\n"
+                     "export class C extends G {\n  run() { super.flush(); }\n"
+                     "  make() { class Inner extends Other { constructor() { super(); } } return new Inner(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert not any(b.endswith("Unrelated.method.flush()") for _, b in calls)
+    assert ("src/a.ts.class.C.method.make()", "src/a.ts.class.G.method.constructor()") not in calls
+
+
+def test_parenthesized_bare_base_keeps_its_edge():
+    # `extends (Base)` is a bare base in parentheses -- as `extends Base`; a parenthesized qualified base or a
+    # mixin call still names no bare type.
+    _, edges = _resolve({
+        "src/a.ts": "export class Base {}\nexport class Outer {}",
+        "src/w.ts": ('import { Base, Outer } from "./a";\nexport class W extends (Base) {}\n'
+                     "export class V extends ((Base)) {}\nexport class Q extends (Outer.Nested) {}\n"
+                     "export class M extends (Mixin(Base)) {}"),
+    })
+    ext = _edges(edges, "EXTENDS")
+    assert ("src/w.ts.class.W", "src/a.ts.class.Base") in ext
+    assert ("src/w.ts.class.V", "src/a.ts.class.Base") in ext
+    assert not any(a in ("src/w.ts.class.Q", "src/w.ts.class.M") for a, _ in ext)
+
+
+def test_aliased_import_from_a_package_does_not_fall_back_to_its_exported_name():
+    # `{ Real as Base } from "pkg"` names the package's `Real`; an unrelated project class `Real` (or `Base`)
+    # is not it, so no edge.
+    _, edges = _resolve({
+        "src/a.ts": "export class Real {}\nexport class Base {}",
+        "src/w.ts": 'import { Real as Base } from "pkg";\nexport class W extends Base {}',
+    })
+    assert not any(a == "src/w.ts.class.W" for a, _ in _edges(edges, "EXTENDS"))
+
+
+def test_esm_js_specifier_resolves_to_the_ts_source():
+    # ESM-style TS names the emitted file: `from "./util.js"` for util.ts (VS Code, NodeNext projects).
+    _, edges = _resolve({
+        "src/index.ts": ('import { y } from "./util.js";\nimport { C } from "./c.jsx";\n'
+                         'import { D } from "./d.jsx";\nimport { j } from "./both.js";'),
+        "src/util.ts": "export function y() {}",
+        "src/c.tsx": "export class C {}",
+        "src/d.d.ts": "export declare class D {}",
+        "src/both.js": "export function j() {}",
+        "src/both.ts": "export function j() {}",
+    })
+    imports = _edges(edges, "IMPORTS")
+    assert ("src/index.ts", "src/util.ts") in imports
+    assert ("src/index.ts", "src/c.tsx") in imports
+    assert ("src/index.ts", "src/d.d.ts") in imports  # `.jsx` -> its declaration file
+    assert ("src/index.ts", "src/both.js") in imports  # a real `.js` file still wins
+    assert ("src/index.ts", "src/both.ts") not in imports
+
+
+def test_super_in_a_namespace_reaches_the_namespace_base():
+    # A namespace member's `extends B` / `super()` take the namespace's `B` over a same-named top-level one.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { constructor() {} }\nexport namespace N {\n"
+                     "  export class B { constructor() {} }\n"
+                     "  export class C extends B { constructor() { super(); } }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.N.B.method.constructor()") in calls
+    assert ("src/a.ts.class.N.C.method.constructor()", "src/a.ts.class.B.method.constructor()") not in calls
+
+
+def test_super_method_takes_the_callers_static_or_instance_kind():
+    # `super.m()` in a static method is the base's static `m`, in an instance method its instance `m`; with
+    # no base method of that kind there is no edge (not the other kind's).
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static m(x: number) {} m() {} static only() {} inst() {} }\n"
+                     "export class C extends B {\n"
+                     "  static s() { super.m(1); super.inst(); }\n"
+                     "  i() { super.m(); super.only(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m(x)") in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m()") in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.m()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.m(x)") not in calls
+    assert ("src/a.ts.class.C.method.s()", "src/a.ts.class.B.method.inst()") not in calls
+    assert ("src/a.ts.class.C.method.i()", "src/a.ts.class.B.method.only()") not in calls
+
+
+def test_this_method_takes_the_callers_static_or_instance_kind():
+    # In a static method `this` is the constructor, so `this.m()` is the static `m`; in an instance method the
+    # instance `m`. Own class first, then the base; with no method of that kind there is no edge.
+    _, edges = _resolve({
+        "src/a.ts": ("export class B { static bs() {} bi() {} }\n"
+                     "export class C extends B {\n"
+                     "  static m(x: number) {}\n  m() {}\n  static onlyStatic() {}\n  onlyInst() {}\n"
+                     "  static s() { this.m(1); this.bs(); this.onlyInst(); this.bi(); }\n"
+                     "  i() { this.m(); this.bi(); this.onlyStatic(); this.bs(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c = "src/a.ts.class.C.method."
+    b = "src/a.ts.class.B.method."
+    assert (c + "s()", c + "m(x)") in calls and (c + "s()", c + "m()") not in calls
+    assert (c + "i()", c + "m()") in calls and (c + "i()", c + "m(x)") not in calls
+    assert (c + "s()", b + "bs()") in calls and (c + "i()", b + "bi()") in calls
+    assert (c + "s()", c + "onlyInst()") not in calls and (c + "s()", b + "bi()") not in calls
+    assert (c + "i()", c + "onlyStatic()") not in calls and (c + "i()", b + "bs()") not in calls
+
+
+def test_this_method_inherited_from_a_grandparent_keeps_its_edge():
+    # Neither the own class nor the direct base has `g`: `this.g()` falls through to the unique-name lookup, as
+    # before, and reaches the grandparent's `g`. Only a candidate of the wrong kind is discarded there.
+    _, edges = _resolve({
+        "src/a.ts": ("export class A { g() {} static sg() {} }\nexport class B extends A {}\n"
+                     "export class C extends B {\n  i() { this.g(); this.sg(); }\n  static s() { this.sg(); this.g(); }\n}"),
+    })
+    calls = _edges(edges, "CALLS")
+    c, a = "src/a.ts.class.C.method.", "src/a.ts.class.A.method."
+    assert (c + "i()", a + "g()") in calls
+    assert (c + "s()", a + "sg()") in calls
+    assert (c + "i()", a + "sg()") not in calls and (c + "s()", a + "g()") not in calls
+
+
+def test_esm_and_commonjs_typescript_files():
+    """`.mts`/`.cts` (and their `.d.mts`) are TypeScript: the plain grammar (a `<T>x` cast parses),
+    and an import of `./a.mjs` names the emitted file of `a.mts`."""
+    from auryn.ingestors.typescript import grammar
+    from auryn.ingestors.typescript.plugin import FILE_SUFFIXES
+    assert {".mts", ".cts"} <= set(FILE_SUFFIXES) and grammar.is_declaration("x.d.mts")
+    assert not grammar.new_parser("a.mts").parse(b"export const f = (x: unknown) => <number>x;\n").root_node.has_error
+    nodes, edges = _resolve({
+        "src/a.mts": "export function f(x: number) {\n  return x + 1;\n}\n",
+        "src/b.cts": "import { f } from './a.mjs';\nexport function g() {\n  return f(1);\n}\n",
+    })
+    mods = {n.properties["path"]: n.properties for n in nodes if n.label == "Module"}
+    assert mods["src/a.mts"]["dialect"] == "ts" and mods["src/b.cts"]["dialect"] == "ts"
+    assert any(a.startswith("src/b.cts") and b.startswith("src/a.mts") for a, b in _edges(edges, "IMPORTS"))
+
+
+def test_an_extensionless_import_never_picks_mts():
+    """TypeScript never omits `.mts`/`.cts`: `./a` beside a.js and a.mts is a.js."""
+    nodes, edges = _resolve({"src/a.js": "export function f() {}\n", "src/a.mts": "export function f() {}\n",
+                             "src/b.ts": "import { f } from './a';\nf();\n"})
+    targets = [b for a, b in _edges(edges, "IMPORTS") if a.startswith("src/b.ts")]
+    assert targets and all(t.startswith("src/a.js") for t in targets)

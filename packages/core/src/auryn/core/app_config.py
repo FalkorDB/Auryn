@@ -17,8 +17,10 @@ before ``install`` has ever run. Reading uses stdlib ``tomllib``; writing uses `
 from __future__ import annotations
 
 import contextlib
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
+from urllib.parse import parse_qsl, urlsplit
 
 from auryn.core.home import config_path
 
@@ -57,6 +59,62 @@ class Backend:
     username: str | None = None
     password: str | None = None
     ssl: bool = False
+
+
+@dataclass(frozen=True)
+class EmbedEndpoint:
+    """The user's own embedding API (the ``[embeddings]`` url/model keys), used instead of the
+    built-in local model. Any server that answers the common ``POST {url}/embeddings`` request
+    (``{"model", "input"}`` -> ``data[].embedding``) fits: OpenAI, Ollama, vLLM, LM Studio, Hugging
+    Face TEI, or a LiteLLM proxy in front of anything else. The key is never stored here: only the
+    NAME of the environment variable that holds it."""
+
+    url: str
+    model: str
+    dim: int | None = None  # filled in by `auryn embedder set` from a test call
+    api_key_env: str | None = None
+    query_prefix: str = ""  # some models expect a marker on questions (e.g. "search_query: ")
+    document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
+
+
+# Query parameter names that carry a credential: never saved to config.toml. Matched on whole
+# words of the name (api-key, access_token, X-Amz-Signature), so `author` or `design` pass.
+_SECRET_QUERY_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd", "pwd", "auth",
+                                 "authorization", "sig", "signature", "credential", "credentials"})
+
+
+# All-lowercase compounds (accesstoken, clientsecret) carry no word break; match their endings.
+_COMPOUND_SECRET_ENDINGS = ("apikey", "token", "secret", "password", "passwd", "signature", "credential", "credentials")
+
+
+def _is_secret_query_key(name: str) -> bool:
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)  # accessToken -> access Token
+    words = re.split(r"[^a-z0-9]+", spaced.lower())
+    joined = re.sub(r"[^a-z0-9]", "", name.lower())  # apikey, accesstoken, clientsecret
+    return any(w in _SECRET_QUERY_WORDS for w in words) or any(joined.endswith(w) for w in _COMPOUND_SECRET_ENDINGS)
+
+
+def endpoint_url_problem(url: str) -> str | None:
+    """Why `url` can't be an embedding API's URL, or None when it can: an ``http(s)://`` URL with a
+    host (and, if given, a valid port)."""
+    try:
+        parts = urlsplit(url.strip())
+        parts.port  # noqa: B018 -- raises ValueError on a bad port
+    except ValueError as exc:
+        return f"not a valid URL ({exc})"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "it must start with http:// or https://"
+    if not parts.hostname:
+        return "it names no host"
+    if "@" in parts.netloc:  # urllib can't send it anyway, and it would put a secret in config.toml
+        return "it holds a user:password@ part -- pass the key with --api-key-env instead"
+    if parts.fragment:  # never sent, and a pasted `#access_token=...` would be saved in config.toml
+        return "it has a #fragment, which is never sent -- remove it"
+    secret = next((k for k, _ in parse_qsl(parts.query, keep_blank_values=True)
+                   if _is_secret_query_key(k)), None)
+    if secret:  # it would be saved verbatim in config.toml
+        return f"its query holds {secret}=, which looks like a credential -- pass the key with --api-key-env instead"
+    return None
 
 
 @dataclass(frozen=True)
@@ -118,6 +176,7 @@ class Config:
     repos: tuple[RepoRegistration, ...] = ()
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off machine-wide (see core/registry.py)
     embed_mode: str = "background"  # inline | background | off -- how the always-on embed runs (see embedder.embed_mode)
+    embed_endpoint: EmbedEndpoint | None = None  # the user's own embedding API; None = the built-in model
     git_info_enabled: bool = False  # collect local git history and public GitHub metadata on ingest
     ingest_deps: bool = False  # machine-wide default: also ingest dependency source (vendor, node_modules, ...).
     # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
@@ -126,6 +185,28 @@ class Config:
     # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
     # warns about them once (see schema_migration).
     schema_version: int = 0
+
+
+def _parse_endpoint(section: object) -> EmbedEndpoint | None:
+    """The ``[embeddings]`` endpoint keys, or None when they are absent or unusable. A config the
+    user hand-edited into a bad shape must never break an ingest: it falls back to the built-in model."""
+    if not isinstance(section, dict):
+        return None
+    url, model = section.get("url"), section.get("model")
+    if not (isinstance(url, str) and url.strip() and isinstance(model, str) and model.strip()):
+        return None
+    if endpoint_url_problem(url) is not None:
+        return None
+    dim = section.get("dim")
+    key_env = section.get("api_key_env")
+    return EmbedEndpoint(
+        url=url.strip(),
+        model=model.strip(),
+        dim=dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None,
+        api_key_env=key_env.strip() if isinstance(key_env, str) and key_env.strip() else None,
+        query_prefix=str(section.get("query_prefix") or ""),
+        document_prefix=str(section.get("document_prefix") or ""),
+    )
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -179,7 +260,9 @@ def load_config() -> Config:
         if r.get("local_dir") and isinstance(r["local_dir"], str)  # a folder: `local_dir = 123` names none
     )
     disabled_hooks = tuple(data.get("hooks", {}).get("disabled", []))
-    embed_mode = str(data.get("embeddings", {}).get("mode", "background")).strip().lower()
+    embeddings = data.get("embeddings", {})
+    embed_mode = str(embeddings.get("mode", "background") if isinstance(embeddings, dict) else "background").strip().lower()
+    embed_endpoint = _parse_endpoint(embeddings)
     if embed_mode not in ("inline", "background", "off"):
         embed_mode = "background"  # a stray value must never break an ingest; fall back to the default
     # Robust against a malformed config: `git_info = false` (a bare value, not a table) would make
@@ -194,7 +277,7 @@ def load_config() -> Config:
     except (TypeError, ValueError, OverflowError):
         schema_version = 0  # a stray value (text, inf, …) must never break an ingest
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
-                  disabled_hooks=disabled_hooks, embed_mode=embed_mode,
+                  disabled_hooks=disabled_hooks, embed_mode=embed_mode, embed_endpoint=embed_endpoint,
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
                   schema_version=schema_version)
 
@@ -239,8 +322,21 @@ def save_config(config: Config) -> None:
         doc["resync"] = {"trigger": config.resync_trigger}
     if config.disabled_hooks:
         doc["hooks"] = {"disabled": list(config.disabled_hooks)}
+    embeddings: dict = {}
     if config.embed_mode and config.embed_mode != "background":
-        doc["embeddings"] = {"mode": config.embed_mode}  # only persist a non-default mode
+        embeddings["mode"] = config.embed_mode  # only persist a non-default mode
+    ep = config.embed_endpoint
+    if ep is not None:
+        embeddings.update({k: v for k, v in {
+            "url": ep.url,
+            "model": ep.model,
+            "dim": ep.dim,
+            "api_key_env": ep.api_key_env,
+            "query_prefix": ep.query_prefix or None,
+            "document_prefix": ep.document_prefix or None,
+        }.items() if v is not None})
+    if embeddings:
+        doc["embeddings"] = embeddings
     if config.git_info_enabled:
         doc["git_info"] = {"enabled": True}
     if config.ingest_deps:
@@ -298,6 +394,14 @@ def set_embed_mode(mode: str) -> None:
     save_config(replace(load_config(), embed_mode=mode))
 
 
+def set_embed_endpoint(endpoint: EmbedEndpoint | None) -> None:
+    """Persist the user's own embedding API (None = back to the built-in local model). Every Auryn
+    process reads it from here -- the CLI, the MCP server, the embed daemon and the hooks -- so they
+    all embed with the same model. Locked read-modify-write, like the registry helpers."""
+    with _config_lock():
+        save_config(replace(load_config(), embed_endpoint=endpoint))
+
+
 def set_git_info_enabled(enabled: bool) -> None:
     """Enable or disable local Git and public GitHub metadata collection."""
     save_config(replace(load_config(), git_info_enabled=bool(enabled)))
@@ -331,6 +435,14 @@ def unregister_repo(local_dir: str) -> RepoRegistration | None:
 
 def get_repo(local_dir: str) -> RepoRegistration | None:
     return next((r for r in load_config().repos if r.local_dir == local_dir), None)
+
+
+def registered_project_name(reg: RepoRegistration) -> str:
+    """The project a registered repo is ingested as: the stored `project_name`, else the folder's
+    own name -- what `ingest_directory` uses when no name was given, the case where none is stored."""
+    from pathlib import Path
+
+    return reg.project_name or Path(reg.local_dir).name or "repo"
 
 
 def effective_trigger(reg: RepoRegistration | None) -> str:

@@ -19,7 +19,7 @@
 [project]
 name = "falkordb-auryn"
 version = "0.1.0"
-description = "Extracts structural metadata from source code (and SQL databases) into a FalkorDB knowledge graph for AI agent consumption. Umbrella package; language support ships as auryn-<lang> plugins."
+description = "Auryn: the codegraph for your coding agents. Turns any codebase (and SQL databases) into a queryable FalkorDB codegraph your agent traverses over MCP. Umbrella package; language support ships as auryn-<lang> plugins."
 readme = "README.md"
 authors = [{ name = "Roi Lipman", email = "roi.lipman@falkordb.com" }]
 requires-python = ">=3.12"
@@ -68,6 +68,7 @@ dependencies = [
     "auryn-julia==0.1.0",
     "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
+    "auryn-tcl==0.1.0",
     # database schemas (file-based; the live-DB drivers are the extras below)
     "auryn-sql==0.1.0",
     "auryn-oracle==0.1.0",
@@ -156,6 +157,7 @@ auryn-ruby = { workspace = true }
 auryn-kotlin = { workspace = true }
 auryn-swift = { workspace = true }
 auryn-bash = { workspace = true }
+auryn-tcl = { workspace = true }
 
 [dependency-groups]
 # `uv sync` installs these by default -> the whole workspace, editable, for dev/CI.
@@ -191,6 +193,7 @@ dev = [
     "auryn-kotlin",
     "auryn-swift",
     "auryn-bash",
+    "auryn-tcl",
     # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI. Only where
     # falkordblite ships wheels (Linux, Apple-silicon macOS): `uv sync` still works elsewhere.
     "falkordblite>=0.13.1; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",

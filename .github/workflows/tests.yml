@@ -1,4 +1,8 @@
-name: tests
+name: full suite
+
+# The whole test suite, on every commit landing on main (and before a release, called from
+# release.yml). On a pull request only `package-install` and `delta-sync-perf` run here: the PR's
+# tests are the ones Auryn selects, run by the `selected-tests` check (test-impact.yml).
 
 on:
   push:
@@ -30,9 +34,13 @@ env:
     tests/ingestors/csharp/test_roslyn.py
 
 jobs:
-  # Fast signal on every push/PR: the whole workspace suite on the embedded FalkorDB backend,
-  # no Docker, no .NET. This is the bulk of the 700+ tests.
+  # The whole workspace suite on the embedded FalkorDB backend, no Docker, no .NET. Runs on every
+  # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
+    name: full-suite
+    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
+    # runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
@@ -54,7 +62,7 @@ jobs:
       # plugin pins, so fetch that one tag (the checkout above is shallow and has no tags).
       - name: Fetch the release tag the Claude Code plugin pins
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/.mcp.json | cut -d= -f3)
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
           git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
 
       - name: Install uv (with cache)
@@ -150,15 +158,16 @@ jobs:
 
   # Dedicated performance-regression gate. The whole value of delta-sync is that editing one file
   # re-parses ~one file, not the repo -- a change that drags a file's whole package/module back in is
-  # still node-for-node correct (the `test` job passes) but slow. `test_delta_blast_radius.py` catches
+  # still node-for-node correct (the `full-suite` job passes) but slow. `test_delta_blast_radius.py` catches
   # exactly that by asserting on FILES RE-PARSED (deterministic -- no wall-clock flake on a shared
-  # runner), across every delta-capable language. It already runs inside the `test` job, but that job
+  # runner), across every delta-capable language. It already runs inside the `full-suite` job, but that job
   # is `-n auto` (parallel), where the in-process embedded backend can exhaust memory and fail for
   # reasons unrelated to perf; running the guard here SERIALLY (-n0) gives a clean, isolated signal so a
   # real blast-radius regression is an unambiguous red check, not noise lost in a parallel-suite flake.
   # (The benchmarks/ suite measures wall-clock throughput and clones real repos -- useful locally, too
   # flaky/slow to GATE CI, so it stays out of here by design.)
   perf:
+    name: delta-sync-perf
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -178,6 +187,10 @@ jobs:
   # The container/SDK-backed integration tests, isolated so their slower setup can't hold up
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
+    name: full-suite-integration
+    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
+    # runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -221,6 +234,10 @@ jobs:
   #
   # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
   windows:
+    name: full-suite-windows
+    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
+    # runs everything.
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -229,7 +246,7 @@ jobs:
       - name: Fetch the release tag the Claude Code plugin pins
         shell: bash
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/.mcp.json | cut -d= -f3)
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
           git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
 
       - name: Install uv (with cache)

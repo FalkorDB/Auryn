@@ -36,6 +36,7 @@ def test_catalog_covers_bundled_languages_and_has_no_phantom_packages():
     assert pp.get(".kt") == "auryn-kotlin"
     assert pp.get(".swift") == "auryn-swift"
     assert pp.get(".sh") == "auryn-bash"
+    assert pp.get(".tcl") == "auryn-tcl"
     assert pp.get(".js") == "auryn-typescript" and pp.get(".jsx") == "auryn-typescript"  # TS owns JS
     assert "auryn-javascript" not in set(pp.values())
     # every catalog target maps to a real packages/<lang>/ workspace member (auryn-<dir>)
@@ -43,6 +44,24 @@ def test_catalog_covers_bundled_languages_and_has_no_phantom_packages():
     members = {f"auryn-{p.name}" for p in pkg_root.iterdir() if p.is_dir()}
     phantom = set(pp.values()) - members
     assert not phantom, f"catalog references non-existent packages: {sorted(phantom)}"
+
+
+def test_catalog_lists_every_suffix_a_language_plugin_reads():
+    # A suffix missing here is never auto-installed for, and a lean install that picks plugins
+    # from this catalog (the test-impact action) leaves those files out (.mts, .ipp, .cshtml were).
+    from importlib.metadata import entry_points
+
+    from auryn.core.registry import discover_git_languages
+
+    languages = discover_git_languages()
+    missing = {
+        f"{ep.dist.name}: {suffix}"
+        for ep in entry_points(group="auryn.languages")
+        if ep.dist.name in set(plugins.PLUGIN_PACKAGES.values()) and ep.name in languages
+        for suffix in languages[ep.name].file_suffixes
+        if suffix not in plugins.PLUGIN_PACKAGES
+    }
+    assert not missing, sorted(missing)
 
 
 def test_csharp_is_catalogued():
@@ -139,7 +158,7 @@ def test_install_command_pip_fallback_targets_sys_executable(monkeypatch):
     # no uv: fall back to the interpreter's own pip, which always targets the running interpreter.
     monkeypatch.setattr(plugins.shutil, "which", lambda name: None)
     cmd = plugins._install_command("pkg")
-    assert cmd == [plugins.sys.executable, "-m", "pip", "install", "pkg"]
+    assert cmd == [plugins.sys.executable, "-P", "-m", "pip", "install", "pkg"]
 
 
 class _FakePip:

@@ -85,6 +85,10 @@ def _ts_referenced_names(rf) -> set[str]:
         for p in c.params:
             names.update(p.type_refs)
 
+    for imp in rf.imports:
+        # heritage resolves `{ Real as Base }` by the EXPORTED name, so the provider's `Real` must be in the
+        # seed index too (the local `Base` is seeded where it is used)
+        names.update(getattr(imp, "renamed", {}).values())
     for fn in rf.functions:
         callable_(fn)
     for cls in rf.classes:
@@ -130,10 +134,14 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     if not name_list:
         return index
 
+    # Namespace members (`namespace` set) are left out of the type/function tables, as _index_file leaves them
+    # out of the project-wide ones: only their own file binds them, and that file is in the emit set.
+
     for label in ("Class", "Interface", "Enum", "TypeAlias"):
         for name, nid in ro_rows_chunked(
             writer,
-            f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names RETURN t.name, t.id",
+            f"MATCH (t:{label}) WHERE t.id >= $lo AND t.id < $hi AND t.name IN $names AND t.namespace IS NULL "
+            "RETURN t.name, t.id",
             {"lo": lo, "hi": hi, "names": name_list},
             "names",
         ):
@@ -144,7 +152,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
 
     for name, nid in ro_rows_chunked(
         writer,
-        "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
+        "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names AND f.namespace IS NULL "
+        "RETURN f.name, f.id",
         {"lo": lo, "hi": hi, "names": name_list},
         "names",
     ):
@@ -153,15 +162,16 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
 
     # methods_of_class / method_index cover CLASS methods only (interface methods aren't call
     # targets) -- exactly what _build_scope collects -- so read them via Class-[:HAS_METHOD].
-    for cid, mname, mid in ro_rows_chunked(
+    # `is_static` too: a class's static and instance `m` are distinct lookup keys (methods_of_class).
+    for cid, mname, mid, is_static in ro_rows_chunked(
         writer,
         "MATCH (c:Class)-[:HAS_METHOD]->(m:Method) WHERE c.id >= $lo AND c.id < $hi AND m.name IN $names "
-        "RETURN c.id, m.name, m.id",
+        "RETURN c.id, m.name, m.id, m.is_static = true",
         {"lo": lo, "hi": hi, "names": name_list},
         "names",
     ):
         if not excluded(cid):
-            index.methods.append((cid, mname, mid))
+            index.methods.append((cid, mname, mid, bool(is_static)))
     return index
 
 
@@ -193,7 +203,8 @@ TS_SPEC = ScopedSpec(
     file_suffixes=tuple(_FILE_SUFFIXES),
     excluded_dir_names=frozenset(_EXCLUDED_DIR_NAMES),
     symbol_ref_rels=_SYMBOL_REF_RELS,
-    lateral_rels=_SYMBOL_REF_RELS + ("IMPORTS",),
+    # CALLS_API (ADR 0006) is source-owned like a call: a file that drops a fetch() must diff its edge away.
+    lateral_rels=_SYMBOL_REF_RELS + ("IMPORTS", "CALLS_API"),
     containment_rels=_CONTAINMENT_RELS,
     targetable_labels=("Class", "Interface", "Enum", "TypeAlias", "Function", "Method"),
     import_rel="IMPORTS",
