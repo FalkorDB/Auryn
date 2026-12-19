@@ -486,12 +486,12 @@ def test_related_covers_callers_and_callees(falkordb_connection, graph):
     server = create_server(falkordb_connection, graph.name)
 
     callers = _call_tool(
-        server, "related", {"node_id": "b", "direction": "in", "edge_types": ["CALLS"]}
+        server, "related", {"node_id": "b", "direction": "in", "edge_types": ["CALLS"], "format": "json"}
     ).structured_content
     assert {r["name"] for r in callers["related"]} == {"TransferEmployee"}
 
     callees = _call_tool(
-        server, "related", {"node_id": "a", "direction": "out", "edge_types": ["CALLS"]}
+        server, "related", {"node_id": "a", "direction": "out", "edge_types": ["CALLS"], "format": "json"}
     ).structured_content
     assert {r["name"] for r in callees["related"]} == {"LogChange"}
 
@@ -881,12 +881,12 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
     )
     server = create_server(falkordb_connection, graph.name)
 
-    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
+    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in", "format": "json"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
     assert "deepening" in _call_tool(server, "auryn_status", {}).structured_content
 
     graph.query("MATCH (p:Project {id:'py://demo'}) SET p.depth = 'deep'")
-    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
+    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in", "format": "json"}).structured_content
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
@@ -1065,7 +1065,7 @@ def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_co
     compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
     assert "CSharp still at 'fast' depth" in compact
     assert "TS still at" not in compact
-    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runCs", "format": "json"}).structured_content["deepening"]
     assert note["projects"] == ["CSharp"]
     assert note["project_ids"] == ["csharp://Solution/Library"]
 
@@ -1092,7 +1092,7 @@ def test_deepening_keeps_shallow_projects_observed_during_traversal(
 
     monkeypatch.setattr(gq, "related", related)
     server = create_server(falkordb_connection, graph.name)
-    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out", "format": "json"}).structured_content["deepening"]
     assert note["projects"] == ["Go", "TS"]
     assert note["project_ids"] == ["go://demo", "ts://demo"]
 
@@ -1105,7 +1105,7 @@ def test_deepening_owns_ids_that_extend_the_project_id_with_a_dot(falkordb_conne
         "(:Function {id:'cpp://demo.func.main()', name:'main'})"
     )
     server = create_server(falkordb_connection, graph.name, tools="all")
-    note = _call_tool(server, "related", {"node_id": "main"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "main", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["cpp://demo"]
     assert "Cpp still at 'fast' depth" in _call_tool(server, "ask", {"query": "main"}).content[0].text
 
@@ -1152,7 +1152,7 @@ def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connec
 
     monkeypatch.setattr(gq, "related", related)
     server = create_server(falkordb_connection, graph.name)
-    note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runGo", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["go://demo"]
 
 
@@ -1165,7 +1165,7 @@ def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, gr
         "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
     )
     server = create_server(falkordb_connection, graph.name, tools="all")
-    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "GET /items", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["python://demo"]
 
 

@@ -633,3 +633,136 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
         h.depth = i  # keep the relevance order through render()'s ranking
     return render(head, shown, budget=budget, show_label=True, show_test=include_tests,
                   extra_dropped=len(rest), narrow="kind=, a longer name, or limit=")
+
+
+# -- related: one line per node, nothing cut ---------------------------------------------------
+
+RELATED_DEFAULT_EDGES = ("CALLS",)
+_RELATED_ALL = 10 ** 6  # render() budget for `related`: big enough that no line is ever cut
+
+_SITES_IN = ("MATCH (m:Entity)-[r:CALLS]->(t:Entity) WHERE m.id IN $ids AND (t.id = $cid OR t.name = $cname) "
+             "RETURN m.id, r.lines, m.source, m.line_start, t.id = $cid")
+_SITES_OUT = ("MATCH (c:Entity {id: $cid})-[r:CALLS]->(t:Entity) WHERE t.id IN $ids "
+              "RETURN t.id, r.lines, c.source, c.line_start, true")
+_OTHER_IN = "MATCH (n:Entity {id: $id})<-[r]-() WHERE type(r) <> 'CALLS' RETURN type(r), count(*)"
+_OTHER_OUT = "MATCH (n:Entity {id: $id})-[r]->() WHERE type(r) <> 'CALLS' RETURN type(r), count(*)"
+
+
+def _related_call_sites(graph, center: Hit, hits: list[Hit], direction: str) -> None:
+    """The call line(s) and code for each DIRECT caller/callee. A call to the center itself wins; a
+    caller with no such call (reached through an interface/base method) gets its call to a method of
+    the same name."""
+    direct = [h for h in hits if h.depth <= 1 and not h.external]
+    if not direct or direction not in ("in", "out"):
+        return
+    by_id = {h.id: h for h in direct}
+    ids = list(by_id)
+    cypher = _SITES_IN if direction == "in" else _SITES_OUT
+    for i in range(0, len(ids), 500):
+        rows = graph.ro_query(cypher, {"ids": ids[i:i + 500], "cid": center.id,
+                                       "cname": center.props.get("name") or ""},
+                              timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+        for hid, lines, source, line_start, _exact in sorted(rows, key=lambda r: not r[4]):
+            h = by_id.get(hid)
+            if h is None or h.call_lines:
+                continue
+            ls = sorted({int(x) for x in lines or [] if isinstance(x, int)})
+            if ls:
+                h.call_lines = ls
+                h.call_code = gq._source_line(source, line_start, ls[0])
+
+
+def _other_links(graph, node_id: str, direction: str) -> str | None:
+    """The links `related` did not follow (it follows calls unless told otherwise), counted by type,
+    so a node that is used another way (imported, extended, referenced) does not read as unused."""
+    counts: Counter = Counter()
+    for d, cypher in (("in", _OTHER_IN), ("out", _OTHER_OUT)):
+        if direction in (d, "both"):
+            for t, n in graph.ro_query(cypher, {"id": node_id}, timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+                counts[str(t)] += int(n)
+    if not counts:
+        return None
+    listed = ", ".join(f"{t} {n}" for t, n in counts.most_common(6))
+    return f"other links here, not followed: {listed} -- pass edge_types=[...] to follow them"
+
+
+_MEMBER_EDGES = "HAS_METHOD|HAS_FUNCTION|HAS_NESTED_FUNCTION|DEFINES"
+_MEMBERS = (f"MATCH (c:Entity {{id: $id}})-[:{_MEMBER_EDGES}]->(m:Entity) "
+            "WHERE any(l IN labels(m) WHERE l IN $callable) RETURN DISTINCT m.id, m.name")
+
+
+def member_calls(graph, result: dict, *, direction: str, max_depth: int, limit: int) -> dict:
+    """Calls of a class / struct / interface / file / module: the callers (or callees) of its
+    methods and functions, each tagged with the member it reaches (`member`). Calls between its
+    own members are left out. `result` is the empty calls-only answer for the container; it is
+    filled in place and returned. Unchanged when the node has no callable members."""
+    members = graph.ro_query(_MEMBERS, {"id": result["center"]["id"], "callable": list(gq.CALLABLE_LABELS)},
+                             timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set
+    if not members:
+        return result
+    own = {str(mid) for mid, _ in members}
+    seen: dict[str, dict] = {}
+    truncated = False
+    for mid, mname in sorted(members, key=lambda r: str(r[1] or "")):
+        sub = gq.related(graph, str(mid), direction, ["CALLS"], max_depth, limit)
+        truncated = truncated or bool(sub and sub.get("truncated"))
+        for rec in (sub or {}).get("related", []):
+            if rec["id"] in own:
+                continue
+            prev = seen.get(rec["id"])
+            if prev is None:
+                if len(seen) >= limit:
+                    truncated = True
+                    break
+                seen[rec["id"]] = {**rec, "members": [str(mname)]}
+            else:
+                if str(mname) not in prev["members"]:
+                    prev["members"].append(str(mname))
+                if (rec.get("hop") or 1) < (prev.get("hop") or 1):
+                    prev["hop"] = rec.get("hop")
+    result["related"] = sorted(seen.values(), key=lambda r: (r.get("name") or ""))
+    result["total"] = len(result["related"])
+    result["truncated"] = truncated
+    result["through_members"] = len(members)
+    return result
+
+
+def related(graph, result: dict, *, direction: str, default_edges: bool) -> str:
+    """`related` as text: every node found, one line each (`L<line>  name(signature)`) under its
+    file, direct callers/callees with their call line, deeper ones tagged `(hop N)`, tests last and
+    tagged. Nothing is cut: a walk that hit `limit` says so. Hops (`hop`) and interface/base
+    dispatch (`via_dispatch`) are shown when the walk recorded them."""
+    center, _ = resolve(graph, result["center"]["id"])
+    edge_types = list(result.get("edge_types") or [])
+    calls_only = [str(t).upper() for t in edge_types] == ["CALLS"]
+    # A plain walk returns the set it reached, not how far away each node is: say nothing about hops then.
+    hops_known = any("hop" in rec for rec in result["related"])
+    max_depth = int(result.get("max_depth") or 1) if hops_known else 1
+    pairs = []
+    for rec in result["related"]:
+        tags = (["via interface"] if rec.get("via_dispatch") else []) + (
+            [("calls " if direction == "in" else "called by ") + ", ".join(rec["members"][:3])
+             + (f" +{len(rec['members']) - 3}" if len(rec["members"]) > 3 else "")] if rec.get("members") else [])
+        pairs.append((rec, {"depth": int(rec.get("hop") or 1), "via": "; ".join(tags)}))
+    hits = make_hits(graph, pairs)
+    if calls_only and not result.get("through_members"):
+        _related_call_sites(graph, center, hits, direction)
+    if calls_only:
+        noun = {"in": "callers", "out": "callees"}.get(direction, "callers and callees")
+        title = f"{noun} of {center_line(center)}"
+    else:
+        noun = "nodes"
+        title = f"{'/'.join(edge_types) or 'any'} links ({direction}) of {center_line(center)}"
+    head = [title, _count_line(noun, hits, 0, max_depth if calls_only and direction == "in" else 1)]
+    if result.get("through_members"):
+        head[-1] += f"; through its {result['through_members']} methods/functions (calls between them left out)"
+    if not hits:
+        head[-1] = f"no {noun} in the graph"
+    if result.get("truncated"):
+        head.append(f"(walk stopped at limit={len(result['related'])} nodes -- raise `limit` to see the rest)")
+    if default_edges:
+        other = _other_links(graph, center.id, direction)
+        if other:
+            head.append(other)
+    return render(head, hits, budget=_RELATED_ALL, show_depth=max_depth > 1,
+                  show_label=not calls_only, show_test=True)
