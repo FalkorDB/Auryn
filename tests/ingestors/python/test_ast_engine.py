@@ -567,3 +567,43 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
         "    inner()\n"
     )
     assert m.local_names == ["Base", "cached", "conf", "db", "fetch", "i", "w"]
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_root_initializer_has_a_package_node(mode):
+    texts = {
+        "__init__.py": "from .helper import work\n\ndef exported():\n    return work()\n\nwork()\n",
+        "helper.py": "def work():\n    return 1\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    modules = [load(path, None) for path in texts]
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            modules[:1], _PROJ, resolution.GraphIndex(
+                module_dotteds={"helper"},
+                callable_by_qname={"helper.work": (f"{_PROJ}/module/helper.func.work()", "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve(modules, _PROJ))
+
+    root = f"{_PROJ}/package/"
+    package = _node(items, root)
+    assert package.label == "Package"
+    assert package.properties["file_path"] == "__init__.py"
+    assert not package.properties.get("linkage_key")
+    assert any(e.from_key["id"] == _PROJ and e.to_key["id"] == root
+               for e in _edges_of(items, "HAS_PACKAGE"))
+    for rel, target in [
+        ("HAS_FUNCTION", f"{root}.func.exported()"),
+        ("IMPORTS", f"{_PROJ}/module/helper"),
+        ("CALLS", f"{_PROJ}/module/helper.func.work()"),
+    ]:
+        assert any(e.from_key["id"] == root and e.to_key["id"] == target
+                   for e in _edges_of(items, rel))

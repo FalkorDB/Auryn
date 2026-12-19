@@ -304,3 +304,29 @@ def test_incremental_seeds_class_init_for_constructor_resolution(graph, tmp_path
         GraphWriter(graph), "python://demo", exclude_keys={"app"}, names={"Service", "boot"}
     )
     assert "svc.Service.__init__" in idx.callable_by_qname
+
+
+def test_ingest_directory_writes_root_package_edges(graph, tmp_path):
+    (tmp_path / "__init__.py").write_text(
+        "from .helper import work\n\ndef exported():\n    return work()\n\nwork()\n"
+    )
+    (tmp_path / "helper.py").write_text("def work():\n    return 1\n")
+
+    ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="rootpkg")
+
+    assert graph.query(
+        "MATCH (:Project {id:'python://rootpkg'})-[:HAS_PACKAGE]->"
+        "(p:Package {id:'python://rootpkg/package/'}) RETURN p.file_path"
+    ).result_set == [["__init__.py"]]
+    assert graph.query(
+        "MATCH (:Package {id:'python://rootpkg/package/'})-[:HAS_FUNCTION]->"
+        "(f:Function) RETURN f.name"
+    ).result_set == [["exported"]]
+    assert graph.query(
+        "MATCH (:Package {id:'python://rootpkg/package/'})-[:IMPORTS]->"
+        "(m:Module) RETURN m.dotted_path"
+    ).result_set == [["helper"]]
+    assert graph.query(
+        "MATCH (:Package {id:'python://rootpkg/package/'})-[:CALLS]->"
+        "(f:Function) RETURN f.name"
+    ).result_set == [["work"]]
