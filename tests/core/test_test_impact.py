@@ -175,6 +175,81 @@ def test_a_new_function_is_reached_through_its_callers(graph, tmp_path):
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
 
 
+def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(graph, tmp_path):
+    """A `resolution: reference` CALLS edge (a function handed on as a value: a callback, a
+    thread's entry) selects the tests of the function handing it on, but doesn't show it runs:
+    the function stays flagged uncovered (and, in an unmeasured file, the folder fallback still runs)."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ()-[r:CALLS]->(f {name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
+    assert "handed on as a value" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
+def test_a_reference_alone_keeps_the_folder_fallback(graph, tmp_path):
+    """An unmeasured function whose only caller hands it on as a value: the handing function's
+    tests are selected, but they may never run it -- the folder fallback still runs (the tests
+    around it: test_perimeter, which only the fallback selects)."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "extra").mkdir()
+    (root / "pkg" / "extra" / "cb.py").write_text("def cb():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cb", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (a {name: 'area'}), (c {name: 'cb'}) CREATE (a)-[:CALLS {resolution: 'reference'}]->(c)")
+    sel = test_impact.select_tests(graph, {"pkg/extra/cb.py": [(2, 2)]}, source_root=str(root))
+    assert "may reach cb" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert "pkg/tests/test_lib.py::TestShapes::test_perimeter" in sel.tests and len(sel.uncovered) == 1
+
+
+def test_a_reference_path_walks_past_a_covered_caller(graph, tmp_path):
+    """`area` hands new `twice` on, and `perimeter` hands `area` on. test_area saw `area` run, not
+    `twice`, so the walk keeps going: test_perimeter, covering the function that hands `area` on
+    (it may run it later, after its test saw it), is selected too."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = LIB.replace("return helper(w) * h", "return twice(helper(w)) * h") + "\n\ndef twice(x):\n    return 2 * x\n"
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ()-[r:CALLS]->(f {name: 'twice'}) SET r.resolution = 'reference'")
+    graph.query("MATCH (p {name: 'perimeter'}), (a {name: 'area'}) CREATE (p)-[:CALLS {resolution: 'reference'}]->(a)")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter",
+                                 "pkg/tests/test_lib.py::test_area"], sel.tests
+
+
+def test_a_real_call_path_found_later_upgrades_a_reference_path(graph, tmp_path):
+    """`area` hands `twice` on (a reference) and also calls new `bridge`, which calls `twice`: the
+    longer all-call path through `bridge` shows `twice` runs, so it isn't flagged uncovered."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = (LIB.replace("return helper(w) * h", "return twice(bridge(helper(w))) * h")
+           + "\n\ndef twice(x):\n    return 2 * x\n\n\ndef bridge(x):\n    return twice(x)\n")
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("add twice, bridge", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    graph.query("MATCH ({name: 'area'})-[r:CALLS]->({name: 'twice'}) SET r.resolution = 'reference'")
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # twice only
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"] and sel.uncovered == []
+
+
 def test_coverage_survives_a_python_resync(graph, tmp_path):
     root, repo = _repo(tmp_path)
     _ingest(graph, root)
@@ -668,7 +743,10 @@ def test_the_runners_list_says_which_functions_are_tests(graph, tmp_path):
                                  "pkg/tests/test_lib.py::TestShapes::test_perimeter"]
     n = len(TESTS.splitlines())
     helper = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}, test_list=listed)
-    assert helper.tests == {} and len(helper.uncovered) == 1
+    # not a test itself: nothing calls it, and no coverage run measured the test file, so the tests
+    # beside it run instead
+    assert "pkg/tests/test_lib.py::test_helper_not_collected" not in helper.tests
+    assert set(helper.tests) <= set(listed) and helper.tests and len(helper.uncovered) == 1  # still flagged
     assert "pkg/tests/test_lib.py::test_helper_not_collected" in test_impact.select_tests(
         graph, {"pkg/tests/test_lib.py": [(n + 7, n + 8)]}).tests  # guessed from its name, without the list
     js = test_impact.select_tests(graph, {"spec/ui.test.js": [(3, 3)]}, test_list=listed)
@@ -965,7 +1043,9 @@ def test_a_shared_graph_selects_only_this_projects_tests(graph, tmp_path):
     rep = test_impact.ingest_coverage(graph, COVERAGE, project="aa")
     assert (rep.nodes, rep.unresolved) == (2, [])  # without a project, every test is ambiguous
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="bb")
-    assert sel.tests == {}  # b's helper: no coverage recorded for b
+    # b's helper: no coverage recorded for b, so nothing says who runs it -- b's tests that import it
+    assert sel.tests == {t: ["imports pkg/lib.py, which no coverage run measured"]
+                         for t in ("pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area")}
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(2, 2)]}, project="aa")
     assert list(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
     graph.query("MATCH (t:Entity) WHERE t.is_test = true SET t.last_failed = true")
@@ -1849,3 +1929,398 @@ def test_a_lifecycle_hook_added_to_a_base_selects_its_subclasses_tests(graph, tm
     lo = text[:at].count("\n") + 2
     sel = test_impact.select_tests(graph, {"src/test/java/org/ex/BaseTest.java": [(lo, lo + 2)]}, str(root), old_root=old)
     assert "src/test/java/org/ex/LibTest.java::LibTest::doubles" in sel.tests
+
+
+def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests(graph, tmp_path):
+    """A stylesheet or data file the application loads, its tests kept in a folder apart: its own
+    folder holds no tests, so it selects those of the nearest folder above that does -- and every
+    test when only the repository root does. A file in a folder with tests keeps that folder's."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])                 # widened to pkg/
+    (root / "web" / "static").mkdir(parents=True)
+    (root / "web" / "views.py").write_text("def index():\n    return open('static/app.css').read()\n")
+    (root / "ci" / "scripts").mkdir(parents=True)
+    (root / "ci" / "scripts" / "gate.py").write_text("def gate():\n    return 0\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_lib.py::test_area": {
+        **COVERAGE["pkg/tests/test_lib.py::test_area"], "web/views.py": {2}}})
+    sel = test_impact.select_tests(graph, {"web/static/app.css": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, ["web/static/app.css"])        # among code tests run: up to the root
+    # among code no test runs (CI scripts): no folder it climbs to is read by a test run
+    sel = test_impact.select_tests(graph, {"ci/scripts/gate.yml": [(1, 1)]})
+    assert (sel.tests, sel.run_all) == ({}, [])
+    # a folder with no code and no tests (CI, deployment): read by no test run
+    for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
+        sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+        assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
+    """A test helper the coverage never saw run (it runs in the test runner's own process, the run
+    measured the application's): its callers may be missing from CALLS (a call through an untyped
+    value), so the tests whose files import it, directly or through another file, are selected.
+    Code in a file the run did measure, which no test entered, is still only flagged."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text("export function seed(x: number) {\n  return x * 2;\n}\n")
+    (root / "src" / "page.ts").write_text("import { seed } from './helper';\nexport const page = { seed };\n")
+    (root / "src" / "other.test.ts").write_text(
+        "import { mul } from './other';\nimport { page } from './page';\n\n"
+        "it('multiplies', () => {\n  expect(mul(page.seed(1), 3)).toBe(6);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helpers", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/helper.ts": [(2, 2)]}, source_root=str(root))
+    assert list(sel.tests) == ["src/other.test.ts"]
+    assert "which no coverage run measured" in sel.tests["src/other.test.ts"][0]
+    # an import picks the candidates but doesn't show `seed` runs: it stays flagged
+    assert sel.uncovered == ["ts://proj/module/src/helper.ts.func.seed(x)"]
+
+
+def test_unmeasured_helpers_reach_callback_only_specs_and_module_level_changes(graph, tmp_path):
+    """Review cases: a spec of callbacks only, not marked by any coverage run, is still found among
+    an unmeasured helper's importers by its name; and a changed constant in an unmeasured file that
+    also defines functions selects the importers too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "helper.ts").write_text(
+        "export const LIMIT = 3;\nexport function seed(x: number) {\n  return x * LIMIT;\n}\n")
+    (root / "src" / "fresh.test.ts").write_text(
+        "import { seed } from './helper';\n\nit('seeds', () => {\n  expect(seed(1)).toBe(3);\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))  # fresh.test.ts never ran
+    for lines in ([(3, 3)], [(1, 1)]):  # in the function; the module-level constant
+        sel = test_impact.select_tests(graph, {"src/helper.ts": lines}, source_root=str(root))
+        assert list(sel.tests) == ["src/fresh.test.ts"], lines
+
+
+def test_the_folder_climb_skips_tests_the_runner_does_not_list(graph, tmp_path):
+    """A widened folder whose only test is one the runner's list no longer has does not stop the
+    climb with nothing to run: the search goes on to the root, everything."""
+    root, _ = _repo(tmp_path)
+    (root / "other").mkdir()
+    (root / "other" / "test_x.py").write_text("def test_x():\n    pass\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    listed = ["other/test_x.py::test_x"]  # pkg's recorded tests are gone from the runner's list
+    sel = test_impact.select_tests(graph, {"pkg/assets/style.css": [(1, 1)]}, test_list=listed)
+    assert sel.run_all == ["pkg/assets/style.css"]
+
+
+def test_a_test_suites_own_data_selects_its_tests_when_only_the_code_under_test_is_measured(graph, tmp_path):
+    """Valkey's shape: Tcl tests drive a C server, and the coverage names only the server's code --
+    never a line of the test tree. A config or data file under the tests' own folder
+    (tests/assets/default.conf, read by every server the tests start) climbs to the folder holding
+    the tests, measured or not."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    only_code = {t: {p: ls for p, ls in cov.items() if not p.startswith("pkg/tests/")} for t, cov in COVERAGE.items()}
+    test_impact.ingest_coverage(graph, only_code)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/assets/default.conf": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_helper_the_tests_run_as_a_process_selects_the_tests_beside_it(graph, tmp_path):
+    """A script the suite starts as its own process (Valkey's `exec tclsh tests/helpers/gen_write_load.tcl`)
+    is neither called nor imported by any test, and no coverage run measures it: a change to it
+    falls back to the tests of the folder holding it, rather than to nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "helpers").mkdir()
+    (root / "pkg" / "tests" / "helpers" / "gen_load.py").write_text("def main():\n    return 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("helper", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    both = ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/helpers/gen_load.py": [(2, 2)]})
+    assert (sorted(sel.tests), sel.run_all) == (both, [])
+
+
+def test_a_deleted_spec_does_not_stop_the_folder_climb(graph, tmp_path):
+    """The folder's only spec was deleted in the same change (the graph still has it): the climb
+    passes it by and reaches the tests above, rather than selecting it and then dropping it."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text("test('only', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/style.css": [(1, 1)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 1)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_suite_known_only_by_its_file_names_is_reached_by_the_climb(graph, tmp_path):
+    """No coverage and no marks for the e2e suite: a change to its data still finds its specs by name."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e" / "assets").mkdir(parents=True)
+    (root / "e2e" / "fresh.spec.ts").write_text("test('x', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"e2e/assets/data.json": [(1, 1)]})
+    assert sel.run_all == [] and any(t.startswith("e2e/fresh.spec.ts") for t in sel.tests)
+
+
+def test_a_helper_inside_a_changed_spec_runs_only_that_spec(graph, tmp_path):
+    """The test runner's own process is unmeasured (Playwright), so a spec's helper function is
+    code no coverage saw; the spec changed, so its tests run -- no wider climb."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e").mkdir()
+    (root / "e2e" / "a.spec.ts").write_text("function setup() {\n  return 1;\n}\ntest('a', () => setup());\n")
+    (root / "e2e" / "b.spec.ts").write_text("test('b', () => {});\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for line in (2, 4):  # in the helper, and in a test's callback (module-level to the graph)
+        sel = test_impact.select_tests(graph, {"e2e/a.spec.ts": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [] and not any(t.startswith("e2e/b.spec.ts") for t in sel.tests), line
+        assert any(t.startswith("e2e/a.spec.ts") for t in sel.tests), line
+
+
+def test_a_deleted_importer_does_not_stand_in_for_the_folder_fallback(graph, tmp_path):
+    """An unmeasured helper's only importing spec is deleted in the same change (the graph still has
+    it): the selection falls back to the live tests, rather than to the deleted spec and then nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "helper.ts").write_text("export function h() {\n  return 1;\n}\n")
+    (root / "pkg" / "tests" / "sub" / "only.test.ts").write_text(
+        "import { h } from './helper';\ntest('only', () => h());\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the spec is gone
+        f = root / path
+        return None if path.endswith("only.test.ts") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.ts": [(2, 2)],
+                                           "pkg/tests/sub/only.test.ts": [(1, 2)]}, source_root=head)
+    assert not any(t.startswith("pkg/tests/sub/only.test.ts") for t in sel.tests)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_caller_does_not_stand_in_for_the_fallback(graph, tmp_path):
+    """An unmeasured helper's only CALLS caller is a test this change deletes: the walk finds no
+    test that will run, so the folder fallback selects the live tests instead of nothing."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "sub").mkdir()
+    (root / "pkg" / "tests" / "sub" / "__init__.py").write_text("")
+    (root / "pkg" / "tests" / "sub" / "helper.py").write_text("def h():\n    return 1\n")
+    (root / "pkg" / "tests" / "sub" / "test_only.py").write_text(
+        "from pkg.tests.sub.helper import h\n\n\ndef test_only():\n    h()\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    # it ran (a marked test) but no coverage run measured the helper
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/sub/test_only.py::test_only": {"pkg/lib.py": {2}}})
+    listed = ["pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter",
+              "pkg/tests/sub/test_only.py::test_only"]  # the list still names it (stale)
+
+    def head(path):  # the change's new side: the test file is gone
+        f = root / path
+        return None if path.endswith("test_only.py") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/sub/helper.py": [(2, 2)],
+                                           "pkg/tests/sub/test_only.py": [(1, 5)]},
+                                   source_root=head, test_list=listed)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    assert sel.run_all == [] and len(sel.uncovered) == 1  # nearby tests run; none known to reach h
+
+
+def test_a_package_runner_config_with_importers_still_reaches_its_folder(graph, tmp_path):
+    """A runner's config (jest.config.ts) is loaded for every test of its package: a spec importing
+    it doesn't bound its reach, so the folder's tests run too."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text("export default { testTimeout: 5000 };\n")
+    (root / "src" / "cfg.test.ts").write_text(
+        "import cfg from './jest.config';\n\nit('reads', () => {\n  expect(cfg).toBeTruthy();\n});\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, TS_COVERAGE, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(1, 1)]}, source_root=str(root))
+    assert "src/cfg.test.ts" in sel.tests and len(sel.tests) > 1, sel.tests
+
+
+def test_a_runner_config_that_defines_a_function_still_reaches_its_folder(graph, tmp_path):
+    """The same config with a helper in it, which one test's coverage saw run: the change still
+    reaches every test of its folder, not just that one."""
+    root, repo = _ts_repo(tmp_path)
+    (root / "src" / "jest.config.ts").write_text(
+        "function timeout() {\n  return 5000;\n}\nexport default { testTimeout: timeout() };\n")
+    repo.git.add(A=True)
+    repo.index.commit("cfg", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {**TS_COVERAGE, "src/other.test.ts": {**TS_COVERAGE["src/other.test.ts"], "src/jest.config.ts": {1, 2}}}
+    test_impact.ingest_coverage(graph, cov, source_root=str(root))
+    sel = test_impact.select_tests(graph, {"src/jest.config.ts": [(2, 2)]}, source_root=str(root))
+    assert {"src/math.test.ts", "src/other.test.ts", "src/table.test.ts"} <= set(sel.tests), sel.tests
+
+
+def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
+    """git-config syntax lets .gitmodules quote a path (one with a space, say): its change is
+    still a dependency change, which runs every test."""
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "a b"]\n\tpath = "deps/a b"\n\turl = ../ab\n'
+        '[submodule "plain"]\n\tpath = deps/plain ; a comment\n\turl = ../p\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/a b")
+    assert test_impact._is_submodule(str(tmp_path), "deps/plain")
+    assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+    assert test_impact._config_value('"deps/a "  ; c') == "deps/a "  # quoted edge space is kept
+    assert test_impact._config_value('  deps/x  ') == "deps/x"
+
+
+def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
+    """A fuzzer's coverage differs run to run, so one recording can't bound what it reaches: the
+    runner's `always` patterns add it to every selection (but never turn one into a full run)."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(15, 15)]})
+    assert list(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter"]
+    test_impact.add_always(graph, sel, ["pkg/tests/test_lib.py::test_a*"])
+    assert sel.tests["pkg/tests/test_lib.py::test_area"] == ["always runs (pkg/tests/test_lib.py::test_a*)"]
+    by_file = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"])
+    assert sorted(by_file.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+    listed_only = test_impact.add_always(graph, test_impact.Selection(), ["tests/unit/fuzz*"],
+                                         test_list=["tests/unit/fuzzer.tcl", "tests/unit/other.tcl"])
+    assert list(listed_only.tests) == ["tests/unit/fuzzer.tcl"]
+    # with the runner's list, only listed ids; a test the change deletes never comes back
+    listed = test_impact.add_always(graph, test_impact.Selection(), ["pkg/tests/test_lib.py"],
+                                    test_list=["pkg/tests/test_lib.py::test_area"])
+    assert list(listed.tests) == ["pkg/tests/test_lib.py::test_area"]
+    # an exact rule matches the runner's parametrized ids too
+    params = test_impact.add_always(graph, test_impact.Selection(), ["t.py::test_random"],
+                                    test_list=["t.py::test_random[seed1]", "t.py::test_random[seed2]", "t.py::test_x"])
+    assert sorted(params.tests) == ["t.py::test_random[seed1]", "t.py::test_random[seed2]"]
+    deleted = test_impact.Selection(removed_tests={"pkg/tests/test_lib.py": []})
+    assert test_impact.add_always(graph, deleted, ["pkg/tests/*"]).tests == {}
+
+
+def test_a_folders_build_file_also_runs_the_tests_of_its_code_elsewhere(graph, tmp_path):
+    """`pkg/Makefile` builds pkg's code: besides the tests under pkg/, every test that runs that code
+    is selected, wherever it lives -- Valkey's src/Makefile with C++ unit tests in src/unit and the
+    Tcl suite, which runs the server, in tests/."""
+    root, repo = _repo(tmp_path)
+    (root / "e2e").mkdir()
+    (root / "e2e" / "test_top.py").write_text("from pkg.lib import area\n\n\ndef test_top():\n    area(1, 2)\n")
+    (root / "pkg" / "Makefile").write_text("all:\n\ttrue\n")
+    repo.git.add(A=True)
+    repo.index.commit("e2e", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "e2e/test_top.py::test_top": {"pkg/lib.py": {6}}})
+    sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
+    assert "e2e/test_top.py::test_top" in sel.tests and "pkg/tests/test_lib.py::test_area" in sel.tests, sel.tests
+    assert sel.run_all == []
+
+
+def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_process(graph, tmp_path):
+    """Code under the folder that runs once per process (at import, shared setup) is credited to the
+    first test only: a build file there runs every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "Makefile").write_text("all:\n\ttrue\n")
+    repo.git.add(A=True)
+    repo.index.commit("mk", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
+    sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
+    assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
+
+
+AREA, PERIM = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
+
+
+def _secs(graph):
+    return {name: test_impact.test_seconds(ids, secs) or None for name, ids, secs in graph.query(
+        "MATCH (t) WHERE t.is_test = true RETURN t.name, t.test_ids, t.test_secs").result_set}
+
+
+def test_test_times_are_kept_by_id_and_survive_reruns_and_resyncs(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)  # no times measured: none stored
+    assert _secs(graph) == {"test_area": None, "test_perimeter": None}
+    assert graph.query("MATCH (t) WHERE t.test_secs IS NOT NULL RETURN count(t)").result_set == [[0]]
+    test_impact.ingest_coverage(graph, COVERAGE, durations={AREA: 1.5})
+    assert _secs(graph) == {"test_area": {AREA: 1.5}, "test_perimeter": None}
+    # re-recorded without a time, or failed: the last measured time stays
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]})
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]}, failed=[AREA], durations={AREA: 0.01})
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+    test_impact.ingest_coverage(graph, COVERAGE, durations={AREA: 2.0, PERIM: 3.0})
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+    # the runner's list marks the tests again: each id keeps its time
+    test_impact.mark_tests(graph, [AREA, PERIM], str(root))
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+    # a resync that rebuilds the test file
+    (root / "pkg" / "tests" / "test_lib.py").write_text("import os\n" + TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    assert _secs(graph) == {"test_area": {AREA: 2.0}, "test_perimeter": {PERIM: 3.0}}
+
+
+def test_a_time_stays_with_the_id_it_measured_whatever_rewrites_the_ids(graph, tmp_path):
+    """Another writer of `test_ids` (an older Auryn, a re-mark) may reorder or replace them without
+    knowing `test_secs`: no id then reads another id's time."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {AREA: COVERAGE[AREA]}, durations={AREA: 2.0})
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other::id', $a]", {"a": AREA})
+    assert _secs(graph)["test_area"] == {AREA: 2.0}
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = ['other::id']")
+    assert _secs(graph)["test_area"] is None
+    # a list of bare numbers (beside the ids, by position) names no id: not read
+    assert test_impact.test_seconds(["a", "b"], [1.0, 2.0]) == {}
+
+
+def test_a_parameterized_tests_time_is_its_whole_familys(graph, tmp_path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    cov = {AREA + "[1]": COVERAGE[AREA], AREA + "[2]": COVERAGE[AREA]}
+    test_impact.ingest_coverage(graph, cov, durations={AREA: 1.5})  # the collector's sum of both cases
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+    # one case re-recorded: the collector has no time for the family, the last one stays
+    test_impact.ingest_coverage(graph, {AREA + "[1]": COVERAGE[AREA]}, durations={})
+    assert _secs(graph)["test_area"] == {AREA: 1.5}
+
+
+def test_a_selections_time_counts_the_timed_tests_only():
+    from auryn.cli import _selection_time
+
+    def rows(*pairs):
+        return [([rid], [f"{secs} {rid}"] if secs is not None else None) for rid, secs in pairs]
+
+    known = rows((AREA, 2.0), (PERIM, 3.0), ("t::untimed", None))
+    sel = test_impact.Selection(tests={AREA: ["why"], "t::untimed": ["why"]})
+    assert _selection_time(known, sel) == {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 2.0}
+    sel.run_all = ["setup.cfg"]
+    assert _selection_time(known, sel)["selected_s"] == 5.0
+    assert _selection_time(rows(("t::untimed", None)), sel) is None
+    # one case of a parameterized test selected: its family's time is neither saved nor spent
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"]})
+    assert _selection_time(known, sel) == {"timed_tests": 1, "all_s": 2.0, "selected_timed": 0, "selected_s": 0}
+    # the runner's own list: a timed test it no longer lists (removed) is no time saved
+    sel = test_impact.Selection(tests={AREA: ["why"]})
+    assert _selection_time(known, sel, listed=[AREA, "t::untimed"]) == \
+        {"timed_tests": 1, "all_s": 2.0, "selected_timed": 1, "selected_s": 2.0}
+    # every case the runner lists selected, by case: the whole family's time is spent
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"], PERIM + "[2]": ["always"]})
+    listed = [AREA, PERIM + "[1]", PERIM + "[2]"]
+    assert _selection_time(known, sel, listed=listed) == \
+        {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}

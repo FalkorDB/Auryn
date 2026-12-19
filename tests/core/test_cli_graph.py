@@ -4,6 +4,7 @@ CI job uses to give a pull request its own graph."""
 from __future__ import annotations
 
 import json
+import subprocess
 from uuid import uuid4
 
 import git
@@ -204,8 +205,8 @@ def _commit_all(repo, msg):
 
 def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, tmp_path):
     """The coverage was recorded at M0; main's M1 added f and its test, not recorded yet (or the
-    branch was rebased onto it). A branch off M1 edits f: from M1, f looks untested and no test
-    runs; from M0, the coverage's commit, test_f is a new test and runs."""
+    branch was rebased onto it). A branch off M1 edits f: from M0, the coverage's commit, test_f is
+    a new test and runs; from M1 it runs only because no coverage run measured f.py."""
     root = tmp_path / "r"
     (root / "pkg").mkdir(parents=True)
     (root / "pkg" / "__init__.py").write_text("")
@@ -235,7 +236,9 @@ def test_tests_for_diffs_from_the_commit_the_coverage_is_of(monkeypatch, graph, 
     test_impact.set_coverage_commit(graph, m1)
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,
                                                   "--json"]).stdout)
-    assert out["diffed_from"] == m1 and out["tests"] == {}
+    # f.py was never measured (added after the coverage run): the test importing it still runs
+    assert out["diffed_from"] == m1 and out["tests"] == {"tests/test_f.py::test_f": [
+        "imports pkg/f.py, which no coverage run measured"]}
     # a commit this clone lacks: run everything rather than guess
     test_impact.set_coverage_commit(graph, "1" * 40)
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", m1, "--head", pr,
@@ -521,3 +524,112 @@ def test_a_commit_check_never_fetches(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake)
     assert cli._commit(tmp_path, "deadbeef") is None
     assert seen["env"]["GIT_NO_LAZY_FETCH"] == "1"
+
+
+def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, graph, tmp_path):
+    """CI checks out with `--filter=blob:none`. A change that adds a submodule puts a gitlink in
+    the diff; asked for it, `git cat-file` would fetch the submodule's commit from this repository's
+    remote ("not our ref") and the whole selection would fail. The gitlink has no text: the
+    submodule runs everything, as a dependency change does, and nothing is fetched for it."""
+    dep = tmp_path / "dep"
+    dep.mkdir()
+    (dep / "x.c").write_text("int x(void) { return 0; }\n")
+    _commit_all(_repo(dep), "dep")
+    src = tmp_path / "src"
+    (src / "pkg").mkdir(parents=True)
+    (src / "pkg" / "__init__.py").write_text("")
+    (src / "pkg" / "lib.py").write_text("def a():\n    return 1\n")
+    (src / "tests").mkdir()
+    (src / "tests" / "test_lib.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    repo = _repo(src)
+    base = _commit_all(repo, "base")
+    repo.git.execute(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(dep), "deps/dep"])
+    (src / "pkg" / "lib.py").write_text("def a():\n    return 2\n")
+    repo.git.add(A=True)
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"x\n", cwd=src,
+                          capture_output=True, check=True).stdout.decode().strip()
+    # a tracked name that isn't UTF-8 (git keeps raw bytes; APFS won't create one, so index it directly)
+    subprocess.run(["git", "update-index", "--index-info"],  # the raw name on stdin, not argv (Windows)
+                   input=b"100644 " + blob.encode() + b"\todd-\xff.txt\n", cwd=src, check=True)
+    repo.git.commit("-m", "add a submodule", author="T <t@example.com>")  # not add -A: keeps the odd name
+    head = repo.head.commit.hexsha
+    repo.git.config("uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    cl = git.Repo.clone_from(f"file://{src}", str(clone), multi_options=["--filter=blob:none", "--no-checkout"])
+    cl.git.config("core.quotePath", "true")  # git_diff decodes the names: keep them quoted, whatever the user's config
+    cl.git.reset("-q")  # the index of HEAD; the tree has only the code (macOS can't write the odd name)
+    cl.git.checkout("HEAD", "--", "pkg", "tests")
+    ingest.ingest_directory(GraphWriter(graph), str(clone), project_name="c", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (clone, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(clone), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.stdout)
+    assert "deps/dep" in out["run_all"]
+
+
+def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(monkeypatch, graph, tmp_path):
+    """`always` comes from the side tests-for selects (--head's commit), not the working tree; a
+    malformed rule fails the command instead of silently running without it."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 1\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_a.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    (root / "tests" / "test_fuzz.py").write_text("from pkg.lib import b\n\n\ndef test_fuzz():\n    b()\n")
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "pytest"\nalways = ["tests/test_fuzz.py"]\n')
+    (root / "pkg" / "lib.py").write_text("def a():\n    return 2\n\n\ndef b():\n    return 1\n")
+    head = _commit_all(repo, "change a, fuzz always")
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\n')  # not committed
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_a.py::test_a": {"pkg/lib.py": {2}},
+                                        "tests/test_fuzz.py::test_fuzz": {"pkg/lib.py": {6}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    tests = json.loads(res.stdout)["tests"]
+    assert "tests/test_fuzz.py::test_fuzz" in tests and "tests/test_a.py::test_a" in tests
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\nalways = [1]\n')
+    repo.git.add(A=True)
+    repo.git.commit("-m", "bad rule", author="T <t@example.com>")
+    bad = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
+    assert res.exit_code != 0 and "always" in res.output
+    # a change that needs every test anyway: the bad rule can't block that answer
+    (root / "pyproject.toml").write_text("[project]\nname = 'r'\n")
+    repo.git.add(A=True)
+    repo.git.commit("-m", "build file", author="T <t@example.com>")
+    full = repo.head.commit.hexsha
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", full, "--json"])
+    assert res.exit_code == 0 and json.loads(res.stdout)["run_all"], res.output
+
+
+def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_path):
+    """A recording's failed tests rerun on every pull request: the output names them, not only counts."""
+    from auryn.core import test_collect
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "t.py").write_text("".join(f"def test_{i:02d}():\n    pass\n\n\n" for i in range(23)))
+    _commit_all(_repo(root), "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    failed = [f"t.py::test_{i:02d}" for i in range(23)]
+    res = test_collect.Collected(listed=failed, coverage={f: {} for f in failed}, failed=failed)
+    monkeypatch.setattr(test_collect, "runners", lambda root: [object()])
+    monkeypatch.setattr(test_collect, "collect", lambda *a, **k: res)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code == 0, (out.output, repr(out.exception))
+    line = next(ln for ln in out.output.splitlines() if ln.startswith("failed: "))
+    assert line.startswith("failed: t.py::test_00, t.py::test_01") and line.endswith("(+3 more)")
+    # a run that errs (most tests failed: the wrong environment?) still names them
+    res.errors.append("pytest: 23 of 23 tests failed")
+    out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
+    assert out.exit_code != 0 and "failed: t.py::test_00" in out.output

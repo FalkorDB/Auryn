@@ -33,6 +33,9 @@ class RawFunction:
     is_definition: bool = False  # True = has a body (function_definition); False = prototype
     calls: list[str] = field(default_factory=list)  # callee names seen in the body (definitions only)
     call_lines: dict[str, list[int]] = field(default_factory=dict)  # callee name -> sorted 1-based lines of its call sites
+    # names used as values in the body -- a callback argument, `p = fn`, `.cb = fn`, `&fn`,
+    # `return fn`: a function passed on runs from here (a thread, a handler), name -> lines
+    refs: dict[str, list[int]] = field(default_factory=dict)
     signature: str = ""  # header exactly as written: return type + name + precise param list, no body
     source: str = ""  # the entity's source text (as C#/PL/SQL store it) -- get_context returns it
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
@@ -117,4 +120,7 @@ class RawFile:
     enums: list[RawEnum] = field(default_factory=list)
     typedefs: list[RawTypedef] = field(default_factory=list)
     globals: list[RawGlobal] = field(default_factory=list)
+    # every object a file-scope declaration names (`int a, b;`, `static int (*cb)(void);`): what a
+    # reference of that name in this file means instead of a function
+    objects: list[str] = field(default_factory=list)
     macros: list[RawMacro] = field(default_factory=list)

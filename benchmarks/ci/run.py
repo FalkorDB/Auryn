@@ -35,10 +35,12 @@ _LONGEST_FIRST = ("tia_collect", "ingest_cold", "tia_select", "deep", "resync_ed
 # Stages whose child processes are measured too: tia_collect's test runs (pytest with coverage, Auryn's
 # plugins, the coverage reader). Every child runs under valgrind with instrumentation off; Python ones
 # switch it on themselves (tia_child/sitecustomize.py). Programs that never do are skipped outright,
-# for speed: git, the Go toolchain and Go's test binaries, shells, and the embedded database.
+# for speed: git, the Go toolchain and Go's test binaries, shells, the embedded database, and Maven
+# with the JVMs it starts (a JVM under valgrind takes too long; tia.py says what that leaves out).
 _TIA_STAGES = ("tia_ingest", "tia_collect", "tia_select")
 _TRACE_CHILDREN = ("tia_collect",)
-_CHILD_SKIP = "*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cli,*/sh,*/bash,*/dash,*/uname,*/env"
+_CHILD_SKIP = ("*/git,*/git-*,*/go,*/pkg/tool/*,*.test,*/redis-server,*/redis-cli,*/sh,*/bash,*/dash,*/uname,*/env,"
+               "*/mvn,*/mvnw,*/java,*/javac")
 # The startup probe: what an agent pays on EVERY tool call, since the PreToolUse hook is a fresh
 # `auryn` process each time. Run from a directory no graph covers, so it measures the floor every
 # call pays -- interpreter, imports, CLI dispatch, the "nothing to add" exit -- not a graph lookup
