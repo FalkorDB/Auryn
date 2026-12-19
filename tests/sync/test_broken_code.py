@@ -72,10 +72,19 @@ def _roundtrip(conn, repo, rel, broken, fixed, project, lang):
         drop(g)
 
 
-def test_python_broken_save_preserves_last_good(falkordb_connection, tmp_path):
-    repo = GitRepo.init(tmp_path / "py").write(PY_BASE)
+@pytest.mark.parametrize("source", ["tracked", "tracked_with_deps", "ignored_dependency"])
+def test_python_broken_save_preserves_last_good(falkordb_connection, tmp_path, monkeypatch, source):
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "0" if source == "tracked" else "1")
+    base = dict(PY_BASE)
+    rel = "app/util.py"
+    if source == "ignored_dependency":
+        base[".gitignore"] = "vendor/\n"
+        base["main.py"] = "from vendor.util import helper\n\ndef run():\n    return helper(1)\n"
+        base["vendor/util.py"] = base.pop(rel)
+        rel = "vendor/util.py"
+    repo = GitRepo.init(tmp_path / "py").write(base)
     repo.commit("v1")
-    _roundtrip(falkordb_connection, repo, "app/util.py", PY_BROKEN, PY_FIXED, "brk_py", "python")
+    _roundtrip(falkordb_connection, repo, rel, PY_BROKEN, PY_FIXED, "brk_py", "python")
 
 
 def test_typescript_unrecoverable_save_preserves_last_good(falkordb_connection, tmp_path):

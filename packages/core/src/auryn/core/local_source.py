@@ -221,12 +221,11 @@ class WorkingTreeSource(LocalDirectorySource):
         return git.Repo(str(self._root))
 
     def _iter_candidate_files(self) -> Iterator[Path]:
-        """Only git-visible files: tracked + untracked-but-not-ignored (`git ls-files --cached
-        --others --exclude-standard`), so `.gitignore`d trees -- `.venv`, `node_modules`, `build/`,
-        `dist/` -- are never walked, read, or hashed. (A plain `os.walk` would read+sha256 the whole
-        `.venv` on every ingest, even though the per-language dir filter drops it afterwards.) This
-        also keeps `tree_sha` -- and thus the re-ingest no-op check -- keyed on exactly the working
-        set we ingest. Falls back to the base full walk if git can't answer."""
+        """List git-visible files, plus ignored dependency sources when enabled.
+
+        Unrelated ignored trees are not read or hashed. Fall back to the base walk if git
+        cannot enumerate the working tree.
+        """
         try:
             repo = self._repo()
             # tracked + untracked-but-not-ignored (the default, gitignore honored)
@@ -236,10 +235,7 @@ class WorkingTreeSource(LocalDirectorySource):
                 # a gitignored vendor/, .venv, ...) -- NOT every ignored build/output tree, so
                 # `_entries`/tree_sha stay meaningful. Deps are usually gitignored, so this is what
                 # makes --include-deps actually see them.
-                ignored = repo.git.ls_files("--others", "-z").split("\0")
-                seen = set(rels)
-                rels.extend(r for r in ignored if r and r not in seen
-                            and DEPENDENCY_DIR_NAMES & set(r.split("/")[:-1]))
+                rels.extend(self._ignored_dependency_paths(repo))
         except Exception as e:  # git missing / corrupt repo / unusual worktree -> don't lose the ingest
             logger.warning("git ls-files failed (%s); walking the full directory instead", e)
             yield from super()._iter_candidate_files()
@@ -251,6 +247,12 @@ class WorkingTreeSource(LocalDirectorySource):
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file
                 yield path
+
+    @staticmethod
+    def _ignored_dependency_paths(repo) -> Iterator[str]:
+        for rel in repo.git.ls_files("--others", "--ignored", "--exclude-standard", "-z").split("\0"):
+            if rel and DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]):
+                yield rel
 
     def head(self) -> str:
         """The current HEAD commit sha -- the base a save-triggered resync diffs against."""
@@ -272,4 +274,16 @@ class WorkingTreeSource(LocalDirectorySource):
         for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
             if rel and rel.endswith(suffix) and is_storable_path(rel) and not _under_root_skipped_dir(rel):
                 changes["added"].append(rel)
+        if ingest_deps_enabled():
+            # Git has no baseline for these files. Treat currently eligible ones as dirty so
+            # they are refreshed, and so stamp_worktree remembers them for future deletions.
+            visible = {rel for rel, _ in self.list_files(base_commit, suffix, set())}
+            ignored = set(self._ignored_dependency_paths(repo))
+            for rel in sorted(visible):
+                if rel in ignored:
+                    changes["added"].append(rel)
+                elif DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]) and not (self._root / rel).is_file():
+                    # Retain a dependency read from the snapshot if it vanished before stamping.
+                    # The next incremental sync will classify the persisted path as deleted.
+                    changes["deleted"].append(rel)
         return changes
