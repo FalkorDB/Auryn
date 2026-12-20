@@ -305,3 +305,27 @@ def test_eval_trims_fragments_and_preserves_line_numbers():
     raw = parse_source(b"eval {\n    proc a {} {\n    }\n} {   } {\n    proc b {} {}\n}\n", "e.tcl")
     spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
     assert spans == {"a": (2, 3), "b": (5, 5)}, spans
+
+
+def test_expanded_list_elements_stay_literal():
+    """`{*}{[helper]}` expands to the literal word `[helper]`: no command substitution runs."""
+    rf = _parse("proc go {} { puts {*}{[helper]} }\n")
+    assert "helper" not in _calls(rf.functions[0])
+
+
+def test_a_try_fall_through_marker_is_no_script():
+    """A handler body of `-` falls through to the next handler's: no call named `-`."""
+    rf = _parse("proc go {} { try {work} on error {} - on ok {} helper }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
+
+
+def test_an_escaped_trailing_blank_survives_the_concat():
+    """`eval {switch $x \\ } {helper}`: the escaped blank is the pattern, so `helper` is the body."""
+    rf = _parse("proc go {x} { eval {switch $x \\ } {helper} }\n")
+    assert "helper" in _calls(rf.functions[0])
+
+
+def test_a_quoted_switch_body_keeps_its_quote_time_substitutions():
+    """`switch $x p "set x {[fetch]}"`: `fetch` runs while the quoted body is built."""
+    rf = _parse('proc go {x} { switch $x p "set x {[fetch]}" }\n')
+    assert "fetch" in _calls(rf.functions[0])

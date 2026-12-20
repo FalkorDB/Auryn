@@ -170,7 +170,10 @@ class _Reader:
                     kind, wtext, wstart = "bare", s[i:j], w0
                     i = j
                 if expanded and _static(kind, wtext) is not None:
-                    words.extend(self.list_words(wstart, wstart + len(wtext)))
+                    # a static list's elements are literal values: no substitution runs in them, so
+                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word
+                    words.extend(("bare" if _static("bare", t) is not None else "brace", t, o)
+                                 for _, t, o in self.list_words(wstart, wstart + len(wtext)))
                 else:
                     words.append((kind, wtext, wstart))
             if words:
@@ -341,7 +344,8 @@ def _control_positions(name: str, words) -> tuple[set[int], set[int], int | None
                 if i + 2 < n:
                     exprs.add(i + 2)
                 if i + 3 < n:
-                    scripts.add(i + 3)
+                    if lit[i + 3] != "-":  # `-`: falls through to the next handler's body
+                        scripts.add(i + 3)
                     i += 4
                 else:
                     break
@@ -448,10 +452,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             frags: list[tuple[int, str]] = []
             for (_, _, woff), lit in zip(ws, lits):
                 assert lit is not None
-                trimmed = lit.strip(_BLANK)
+                lead = len(lit) - len(lit.lstrip(_BLANK))
+                body = lit[lead:].rstrip(_BLANK)
+                if len(body) < len(lit) - lead and (len(body) - len(body.rstrip("\\"))) % 2:
+                    body = lit[lead:lead + len(body) + 1]  # an escaped blank stays (Tcl's concat)
+                trimmed = body
                 if not trimmed:
                     continue
-                lead = len(lit) - len(lit.lstrip(_BLANK))
                 frags.append((woff + lead, trimmed))
             if not frags:
                 return
@@ -517,6 +524,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     and (_static(k, w) is not None or (name == "switch" and k == "quote"))
                     and not (name == "switch" and w == "-")
                 ):
+                    if _static(k, w) is None:  # a quoted body: its substitutions run first, as it's built
+                        subst(src, (k, w, woff), calls, ns, depth, spec)
                     walk(src, woff, woff + len(w), calls, ns, depth + 1, spec)
                 elif k == "brace" and idx and not data and idx not in exprs:
                     walk(src, woff, woff + len(w), calls, ns, depth + 1, True)
