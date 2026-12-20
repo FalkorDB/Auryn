@@ -28,7 +28,7 @@ layout. Bracketed notes are for the designer, not body copy.*
 Consider a subtle live/animated force-directed graph in the same palette.]
 
 **Under the hero (trust strip):**
-`Open source` · `Runs on your machine` · `Real graph database, real Cypher` · `17 languages` · `Works with Claude Code`
+`Open source` · `Runs on your machine` · `Real graph database, real Cypher` · `18 languages` · `Works with Claude Code`
 
 ---
 
@@ -65,7 +65,7 @@ structural answer with ids and file paths, without pulling whole files into cont
   complete-by-construction — not the top-k nearest vectors.
 - **Every call is sourced.** Call edges are tagged by provenance (e.g. `resolved`, `inferred`, `name`, `external`); types as
   `annotated`, `inferred`, or `unresolved`. The agent trusts the strong ones and tells you when it's guessing.
-- **17 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash, Lean 4 and PL/SQL — auto-detected
+- **18 languages, one graph.** Python, TypeScript/JavaScript, C#, Java, Kotlin, C, C++, CUDA, Go, Rust, PHP, Julia, Ruby, Swift, Bash, Tcl, Lean 4 and PL/SQL — auto-detected
   and ingested in a single pass. Live SQL schemas are one more command (`auryn run --graph-name <the repo's graph> sql`; it defaults to a graph named `auryn`).
 - **Deep where it counts.** Real semantic analysis — Roslyn (C#, incl. DI resolution), Jedi (Python),
   rust-analyzer and SCIP indexers (Rust, TypeScript/JS, Go, Java, C++), Lean itself (`lake`), an ANTLR
