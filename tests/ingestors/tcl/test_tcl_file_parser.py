@@ -274,3 +274,86 @@ def test_procs_of_a_concatenated_script_keep_their_own_lines():
     raw = parse_source(b"namespace eval ns {\n    proc a {} {}\n} {\n    proc b {} {\n    }\n}\n", "x.tcl")
     spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
     assert spans == {"ns::a": (2, 2), "ns::b": (4, 5)}, spans
+
+
+def test_static_argument_expansion_splits_braced_words():
+    rf = _parse("{*}{helper 1} arg\ncmd {*}{}\n")
+    assert _calls(rf) == {"helper", "cmd"}
+
+
+def test_coroutine_fileevent_and_try_script_positions():
+    rf = _parse(
+        "coroutine c helper 1\n"
+        "fileevent $ch readable on_read\n"
+        "fileevent $ch readable\n"
+        "try do_work on error {msg opts} {handle_err} finally cleanup\n"
+    )
+    assert _calls(rf) == {"helper", "on_read", "do_work", "handle_err", "cleanup"}
+
+
+def test_crlf_line_continuations_and_bracket_comment_continuation():
+    rf = _parse("call_one a \\\r\n    not_a_cmd\r\n# comment \\\r\n    still_comment\r\nset x [\\\n# comment ]\nfetch]\nafter_it\n")
+    assert _calls(rf) == {"call_one", "fetch", "after_it"}
+
+
+def test_switch_quoted_branch_bodies_with_variable_substitutions():
+    rf = _parse('switch $x {\n    a "helper $val"\n    b "$dyn $val"\n    c {other}\n}\nswitch $y p "multi $val"\n')
+    assert _calls(rf) == {"helper", "other", "multi"}
+
+
+def test_eval_trims_fragments_and_preserves_line_numbers():
+    raw = parse_source(b"eval {\n    proc a {} {\n    }\n} {   } {\n    proc b {} {}\n}\n", "e.tcl")
+    spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
+    assert spans == {"a": (2, 3), "b": (5, 5)}, spans
+
+
+def test_expanded_list_elements_stay_literal():
+    """`{*}{[helper]}` expands to the literal word `[helper]`: no command substitution runs."""
+    rf = _parse("proc go {} { puts {*}{[helper]} }\n")
+    assert "helper" not in _calls(rf.functions[0])
+
+
+def test_a_try_fall_through_marker_is_no_script():
+    """A handler body of `-` falls through to the next handler's: no call named `-`."""
+    rf = _parse("proc go {} { try {work} on error {} - on ok {} helper }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
+    rf = _parse("proc go {} { try {work} on error {} {-} on ok {} helper }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
+
+
+def test_an_escaped_trailing_blank_survives_the_concat():
+    """`eval {switch $x \\ } {helper}`: the escaped blank is the pattern, so `helper` is the body."""
+    rf = _parse("proc go {x} { eval {switch $x \\ } {helper} }\n")
+    assert "helper" in _calls(rf.functions[0])
+
+
+def test_a_quoted_switch_body_keeps_its_quote_time_substitutions():
+    """`switch $x p "set x {[fetch]}"`: `fetch` runs while the quoted body is built."""
+    rf = _parse('proc go {x} { switch $x p "set x {[fetch]}" }\n')
+    assert "fetch" in _calls(rf.functions[0])
+
+
+def test_an_escaped_expanded_element_stays_dynamic():
+    """`proc {*}{hel\\x70er {} {work}}`: the list decodes the escape, so the name isn't the raw text."""
+    rf = _parse("proc {*}{hel\\x70er {} {work}}\n")
+    assert not any(f.name == "hel\\x70er" for f in rf.functions)
+
+
+def test_a_braced_expanded_element_keeps_its_body():
+    """`proc {*}{go {} {helper \\n}}`: the body is a braced element, its backslash literal: still a script."""
+    rf = _parse("proc {*}{go {} {helper \\n}}\n")
+    go = [f for f in rf.functions if f.name.endswith("go")]
+    assert go and "helper" in _calls(go[0])
+
+
+def test_try_variable_lists_are_data():
+    """A braced variable list (`{[x]}` is a variable's name there) runs no command."""
+    rf = _parse("proc go {} { try {work} on error {[nope]} {helper} }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
+
+
+def test_an_expanded_list_with_an_escape_is_not_expanded():
+    """`puts {*}{a\\x20[helper]}`: the list decodes the escape, so its elements aren't read as literals or code."""
+    rf = _parse("proc go {} { puts {*}{a\\x20[helper]} }\n")
+    assert "helper" not in _calls(rf.functions[0])
+
