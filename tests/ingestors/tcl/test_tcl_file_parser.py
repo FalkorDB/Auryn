@@ -274,3 +274,34 @@ def test_procs_of_a_concatenated_script_keep_their_own_lines():
     raw = parse_source(b"namespace eval ns {\n    proc a {} {}\n} {\n    proc b {} {\n    }\n}\n", "x.tcl")
     spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
     assert spans == {"ns::a": (2, 2), "ns::b": (4, 5)}, spans
+
+
+def test_static_argument_expansion_splits_braced_words():
+    rf = _parse("{*}{helper 1} arg\ncmd {*}{}\n")
+    assert _calls(rf) == {"helper", "cmd"}
+
+
+def test_coroutine_fileevent_and_try_script_positions():
+    rf = _parse(
+        "coroutine c helper 1\n"
+        "fileevent $ch readable on_read\n"
+        "fileevent $ch readable\n"
+        "try do_work on error {msg opts} {handle_err} finally cleanup\n"
+    )
+    assert _calls(rf) == {"helper", "on_read", "do_work", "handle_err", "cleanup"}
+
+
+def test_crlf_line_continuations_and_bracket_comment_continuation():
+    rf = _parse("call_one a \\\r\n    not_a_cmd\r\n# comment \\\r\n    still_comment\r\nset x [\\\n# comment ]\nfetch]\nafter_it\n")
+    assert _calls(rf) == {"call_one", "fetch", "after_it"}
+
+
+def test_switch_quoted_branch_bodies_with_variable_substitutions():
+    rf = _parse('switch $x {\n    a "helper $val"\n    b "$dyn $val"\n    c {other}\n}\nswitch $y p "multi $val"\n')
+    assert _calls(rf) == {"helper", "other", "multi"}
+
+
+def test_eval_trims_fragments_and_preserves_line_numbers():
+    raw = parse_source(b"eval {\n    proc a {} {\n    }\n} {   } {\n    proc b {} {}\n}\n", "e.tcl")
+    spans = {fn.name: (fn.line_start, fn.line_end) for fn in raw.functions}
+    assert spans == {"a": (2, 3), "b": (5, 5)}, spans
