@@ -117,6 +117,12 @@ _KNOWN_UNSUPPORTED: dict[str, str] = {
     ".razor": "blazor",
     ".rb": "ruby",
 }
+# Languages whose prior subgraph is cleaned up when the source drops to zero files of them (their sync
+# runs anyway, recomputing to empty), keyed to their Project id scheme. A language missing here keeps its
+# old nodes when its last file goes (incremental != full).
+_FILELESS_CLEANUP_SCHEMES = {"c": "c://", "cpp": "cpp://", "helm": "helm://", "kustomize": "kustomize://",
+                             "ci": "ci://", "tcl": "tcl://", "docs": DOCS_ID_PREFIX}
+
 _UNSUPPORTED_SCAN_EXCLUDES = {"node_modules", "bin", "obj", "dist", "build", "packages", "vendor"}
 
 
@@ -554,16 +560,14 @@ def _ingest_from_source_inner(
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
-            # `Chart.yaml`/`values.yaml` drops helm to zero, and removing the last documentation file
-            # drops docs to zero. Skipping would strand that language's prior nodes (incremental !=
-            # full). So if it has NO files now but THIS project already has that language's subgraph,
-            # still run its sync -- it recomputes to empty and deletes the stale subgraph. A fresh or
-            # genuinely-absent language has none, so it still skips (no wasted engine import). Checked
-            # by this project's Project node (an index seek), not by scanning the graph for the
-            # scheme: that read every node -- other repos' too -- on every sync, and let another
-            # repo's nodes trigger this one's cleanup (#928).
-            scheme = {"c": "c://", "cpp": "cpp://", "helm": "helm://",
-                      "kustomize": "kustomize://", "ci": "ci://", "docs": DOCS_ID_PREFIX}.get(lang.language)
+            # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
+            # nodes (incremental != full). So if it has NO files now but THIS project already has that
+            # language's subgraph, still run its sync -- it recomputes to empty and deletes the stale
+            # subgraph. A fresh or genuinely-absent language has none, so it still skips (no wasted
+            # engine import). Checked by this project's Project node (an index seek), not by scanning
+            # the graph for the scheme: that read every node -- other repos' too -- on every sync, and
+            # let another repo's nodes trigger this one's cleanup (#928).
+            scheme = _FILELESS_CLEANUP_SCHEMES.get(lang.language)
             has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
             if not has_stale:
                 logger.info("No %s files in this source -- skipping", lang.language)
@@ -589,19 +593,17 @@ def _ingest_from_source_inner(
                                                 async_eligible=async_eligible, embed=embed,
                                                 deep_errors=deep_errors)
 
-    # A C/C++ cleanup sync (above) deletes a now-fileless language's symbols but leaves its Project node,
-    # which a full recompute of the same state never creates. Sweep a c:// / cpp:// Project that has NO
+    # A cleanup sync (above) deletes a now-fileless language's symbols but leaves its Project node,
+    # which a full recompute of the same state never creates. Sweep that language's Project when it has NO
     # id-descendants left (everything it owned is gone). Checked by id-prefix, NOT by out-edges -- a C
     # Project legitimately has zero outgoing edges (its files are id-descendants, not edge children), so an
     # edge test would wrongly delete every live C project. Per-project + `/`-bounded, so a real project
     # (with descendants) and sibling projects in a multi-repo graph are untouched.
-    if "c" in languages or "cpp" in languages:
-        # Scope to THIS project's own c:// / cpp:// ids (id == scheme+project_name), not every C/C++
-        # Project in the graph -- an unrelated repo's project must not be swept while syncing this one.
-        for scheme in ("c://", "cpp://"):
-            if scheme[:-3] not in cleaned:
-                continue  # that language synced real files (or was absent): nothing became fileless
-            pid = f"{scheme}{project_name}"
+    if cleaned:
+        # Scope to THIS project's own ids (id == scheme+project_name), not every Project of the language
+        # in the graph -- an unrelated repo's project must not be swept while syncing this one.
+        for language in sorted(cleaned):  # only languages that became fileless; the rest synced real files
+            pid = f"{_FILELESS_CLEANUP_SCHEMES[language]}{project_name}"
             try:
                 exists = writer.ro_query("MATCH (p:Project {id: $id}) RETURN 1", {"id": pid}).result_set
             except Exception:
@@ -610,8 +612,14 @@ def _ingest_from_source_inner(
                 continue
             # Descendant check on the shared :Entity id index (an index seek), not a label-less
             # `MATCH (n)` all-node scan (confirmed via graph_client's id-range index convention).
+            # ...but another project named beneath this one (`app/library` under `app`) and what it
+            # owns are not this project's descendants
+            theirs = [r[0] for r in writer.ro_query(
+                "MATCH (q:Project) WHERE q.id STARTS WITH $d RETURN q.id", {"d": pid + "/"}).result_set]
             has_descendant = writer.ro_query(
-                "MATCH (n:Entity) WHERE n.id STARTS WITH $d RETURN 1 LIMIT 1", {"d": pid + "/"}).result_set
+                "MATCH (n:Entity) WHERE n.id STARTS WITH $d AND NOT any(q IN $theirs WHERE n.id = q "
+                "OR n.id STARTS WITH q + '/' OR n.id STARTS WITH q + '.') RETURN 1 LIMIT 1",
+                {"d": pid + "/", "theirs": theirs}).result_set
             if not has_descendant:
                 writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": pid})
 

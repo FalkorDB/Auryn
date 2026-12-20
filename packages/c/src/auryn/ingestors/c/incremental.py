@@ -62,6 +62,7 @@ def _c_referenced_names(rf) -> set[str]:
     names: set[str] = set()
     for fn in rf.functions:
         names.update(fn.calls)
+        names.update(fn.refs)
         names.add(resolution._bare(fn.return_type))
         for p in fn.params:
             names.add(resolution._bare(p.type))
@@ -108,6 +109,31 @@ def _c_satisfied_linkage_keys(raws) -> set[str]:
     pointing at `extern://c/<name>` should be re-resolved onto a just-defined external function of
     that name. Drives the engine's placeholder-satisfaction closure (bare-name resolution)."""
     return {ids.extern_function_key(fn.name) for rf in raws for fn in rf.functions if not fn.is_static}
+
+
+def _c_value_ref_callers(writer: GraphWriter, proj_id: str, raws, removed_file_ids) -> set[str]:
+    """The files of functions that hand on (as a value) a name the emit set now defines externally:
+    an unresolved callback name binds once its function exists, as a full resolve would bind it.
+    Statics bind only within their own file, which is in the emit set already."""
+    names = sorted({fn.name for rf in raws for fn in rf.functions if not fn.is_static})  # prototypes too
+    if not names:
+        return set()
+    # a name some file other than a removed one already defines or declares resolved before: its
+    # callers' edges stand, no caller changes. That counts the emit set's own files (read before they
+    # are rewritten): a body-only edit of a callback's sole definer doesn't pull the callback's users
+    known = {str(r[0]) for r in writer.ro_query(
+        "UNWIND $ids AS id MATCH (f:File)-[:DEFINES|DECLARES]->(fn:Function {id: id}) "
+        "WHERE NOT f.id IN $removed RETURN DISTINCT fn.name",
+        {"ids": [ids.function_id(proj_id, n) for n in names], "removed": list(removed_file_ids)}).result_set}
+    names = [n for n in names if n not in known]
+    if not names:
+        return set()
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    rows = writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(fn:Function) WHERE fn.id >= $lo AND fn.id < $hi "
+        "AND fn._value_refs IS NOT NULL AND any(n IN fn._value_refs WHERE n IN $names) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "names": names}).result_set
+    return {str(r[0]) for r in rows}
 
 
 def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.CGraphIndex:
@@ -210,6 +236,7 @@ C_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_c_project_node,
     satisfied_linkage_keys=_c_satisfied_linkage_keys,
+    displaced_caller_files=_c_value_ref_callers,  # a callback name defined later binds its users
     provenance_rels=_PROVENANCE_RELS,
     definition_rels=("DEFINES",),  # DECLARES owns only the declares edge, not the symbol's def data
     linkable_labels=("Function",),

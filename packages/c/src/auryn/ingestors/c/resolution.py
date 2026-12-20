@@ -308,6 +308,12 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
     defined: set[str] = set()
     # External functions DEFINED anywhere in THIS batch (so a prototype for one still needs no node).
     local_def_funcs = {fn.name for rf in files for fn in rf.functions if fn.is_definition and not fn.is_static}
+    # the names every definition of an id hands on (two files may define one external function)
+    value_refs: dict[str, set[str]] = {}
+    for rf in files:
+        for fn in rf.functions:
+            if fn.is_definition:
+                value_refs.setdefault(_func_id(fn, scope.file_ids[rf.path], scope.proj_id), set()).update(fn.refs)
 
     for rf in files:
         fid = scope.file_ids[rf.path]
@@ -325,6 +331,9 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 "doc": fn.doc,
                 **_loc(rf.path, fn.line_start, fn.line_end),
             }
+            # resync bookkeeping: the names it hands on, for one defined later -- an explicit None on a
+            # node no definition backs (one that became a prototype must not keep its former names)
+            props["_value_refs"] = sorted(value_refs.get(func_id, ())) or None
             if not fn.is_static:  # external linkage -> cross-repo key (ADR 0004); statics can't cross
                 props["linkage_key"] = ids.extern_function_key(fn.name)
             if fn.is_definition:
@@ -378,6 +387,7 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                 fn_id = _func_id(fn, fid, scope.proj_id)
                 definers[fn_id] = definers.get(fn_id, 0) + 1
     edge_lines: dict[tuple[str, str], tuple[GraphEdge, set[int]]] = {}
+    ref_lines: dict[tuple[str, str], set[int]] = {}  # where a pair's target is only handed on
     for rf in files:
         fid = scope.file_ids[rf.path]
         for fn in rf.functions:
@@ -392,6 +402,8 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                             edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target}, {"resolution": "name"})
                             items.append(edge)
                             edge_lines[(func_id, target)] = (edge, set())
+                        else:  # another body of this id only handed it on: a direct call wins
+                            edge_lines[(func_id, target)][0].properties["resolution"] = "name"
                         edge_lines[(func_id, target)][1].update(fn.call_lines.get(callee, ()))
                         if not single_body:
                             edge_lines[(func_id, target)][0].properties["lines"] = None
@@ -411,6 +423,25 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
                         edge_lines[(func_id, eid)] = (edge, set(fn.call_lines.get(callee, ())))
                         if not single_body:
                             edge.properties["lines"] = None
+                # a project function used as a value (a callback, a thread's entry): it runs on
+                # this function's behalf -- a CALLS edge; a name that is no project function
+                # (a variable, a libc symbol) is no edge, never a placeholder
+                file_objects = set(rf.objects) | {g.name for g in rf.globals}
+                for name, at in fn.refs.items():
+                    if name in file_objects:  # `static int worker;` here: the object, not a function
+                        continue
+                    target = _resolve_call(name, rf, fid, scope)
+                    if target is None:  # a function handing itself on keeps the edge, as recursion does
+                        continue
+                    if (func_id, target) not in seen_calls:
+                        seen_calls.add((func_id, target))
+                        edge = GraphEdge("CALLS", "Function", {"id": func_id}, "Function", {"id": target},
+                                         {"resolution": "reference"})
+                        items.append(edge)
+                        edge_lines[(func_id, target)] = (edge, set())
+                    ref_lines.setdefault((func_id, target), set()).update(at)
+                    if not single_body:
+                        edge_lines[(func_id, target)][0].properties["lines"] = None
             for ref in (fn.return_type, *(p.type for p in fn.params)):
                 hit = scope.type_index.get(_bare(ref))
                 if hit is not None:
@@ -420,8 +451,12 @@ def _emit_functions(files: list[RawFile], scope: _Scope, items: list) -> None:
     # An explicit None (not an omitted key) for a caller with no single body: the writer merges with
     # `SET r += props`, which never removes an absent key, so a caller going from one body to two on a
     # later resync would keep its stale lines; a null property is dropped by the graph.
-    for edge, lines_ in edge_lines.values():
+    # a call's lines are its call sites; a reference-only edge's, where the function is handed on
+    # (kept apart, so handoffs never crowd call sites out of the cap)
+    for key, (edge, lines_) in edge_lines.items():
         if "lines" not in edge.properties:
+            if edge.properties.get("resolution") == "reference":
+                lines_ = ref_lines.get(key, set())
             edge.properties["lines"] = sorted(lines_)[:_MAX_CALL_LINES] or None
 
     # REFERENCES from struct/union fields to named types.

@@ -1199,6 +1199,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                                tests=tests)
     if dry_run:
         return
+    if res.failed:  # by name (also when the run errs): each reruns on every pull request until it passes
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
@@ -1209,7 +1213,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
     complete = not only and tests is None
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
-                                      complete=complete, project=project)
+                                      complete=complete, project=project, durations=res.durations)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -1340,6 +1344,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         file per function in it), and a commit's files come from one `git cat-file --batch`."""
         texts: dict[str, str | None] = {}
         batch: list[subprocess.Popen] = []
+        gitlinks: list[set[str]] = []
+
+        def submodules() -> set[str]:
+            """The submodule paths at `rev`. Their tree entries name a commit of another repository:
+            asked for it, `cat-file` would fetch it from this one's remote in a partial clone (a
+            `--filter=blob:none` CI checkout), which fails and ends the batch."""
+            if not gitlinks:
+                gitlinks.append(set())
+                listing = subprocess.run(["git", "-C", str(root), *(["ls-tree", "-r", "-z", rev] if rev
+                                                                     else ["ls-files", "-s", "-z"])],  # the index
+                                         capture_output=True)  # raw bytes: names need not be UTF-8
+                for entry in listing.stdout.split(b"\0"):
+                    meta, _, name = entry.partition(b"\t")
+                    if meta.startswith(b"160000 "):
+                        gitlinks[0].add(os.fsdecode(name))
+            return gitlinks[0]
 
         def at(path):
             if path in texts:
@@ -1347,6 +1367,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             if rev is None:  # the working tree
                 p = root / path
                 text = p.read_text(errors="replace") if p.is_file() else None
+            elif path.rstrip("/") in submodules():  # a commit of another repository: no text
+                text = None
             else:
                 if not batch:
                     batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
@@ -1383,6 +1405,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # (the index's, with --staged: a staged lockfile bump must be read from there)
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev))
+    # a runner's `always` tests join every selection: read from the side selected (head's commit,
+    # the index with --staged), like the code; a malformed rule is an error, never dropped
+    # (a full run needs none of it, so a bad file can't block that)
+    from auryn.core import test_collect
+    always: list[str] = []
+    if not sel.run_all and not missing:
+        config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
+        config = (read(new_rev)(config_path) if new_rev is not None
+                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
+        try:
+            always = test_collect.always_patterns(config) if config else []
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
+    test_impact.add_always(graph, sel, always, listed, project)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
@@ -1396,11 +1432,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        known = sum(int(n or 0) for tid, n in graph.ro_query(
-            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, size(coalesce(t.test_ids, []))").result_set
-            if test_impact.in_project(tid, project))
+        rows = [(ids, secs) for tid, ids, secs in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs").result_set
+            if test_impact.in_project(tid, project)]
+        known = sum(len(ids or []) for ids, _ in rows)
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "run_all_reason": run_all_reason,
+                                "known_tests": known, "time": _selection_time(rows, sel, listed),
+                                "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                                 "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
@@ -1415,6 +1453,47 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
+    """`tests-for --json`'s "time": the seconds the last recording measured, for the known tests
+    that have a time (`timed_tests`, `all_s`) and the selected ones among them (`selected_timed`,
+    `selected_s`; all of them on a full run). None when no test has a time.
+
+    A time is a whole test's, every parameter case of it. A test only some of whose cases are
+    selected is left out of both sums: its cases' share is unknown, and counting it either way
+    could make the time saved (`all_s - selected_s`) look larger than it is. With the runner's own
+    list (`listed`, `--test-list`), only its tests count: a test removed since the recording would
+    count as time saved."""
+    from auryn.core import test_impact
+
+    secs: dict[str, float] = {}
+    for ids, s in rows:
+        secs.update(test_impact.test_seconds(ids, s))
+    if listed is not None:
+        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        secs = {rid: v for rid, v in secs.items() if rid in runnable}
+    chosen: dict[str, float] = {}
+    if sel.run_all:
+        chosen = dict(secs)
+    else:
+        def cases(ids):  # bare id -> its parameter cases among `ids`
+            out: dict[str, set[str]] = {}
+            for rid in ids:
+                if test_impact._PARAMS.sub("", rid) != rid:
+                    out.setdefault(test_impact._PARAMS.sub("", rid), set()).add(rid)
+            return out
+        picked, known_cases = cases(sel.tests), cases(listed or ())
+        for rid, s in list(secs.items()):
+            # the test itself, or every case the runner lists of it
+            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
+                chosen[rid] = s
+            elif rid in picked:  # some of its cases only
+                del secs[rid]
+    if not secs:
+        return None
+    return {"timed_tests": len(secs), "all_s": round(sum(secs.values()), 3),
+            "selected_timed": len(chosen), "selected_s": round(sum(chosen.values()), 3)}
 
 
 def _seconds(text: str) -> int:

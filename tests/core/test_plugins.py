@@ -36,6 +36,7 @@ def test_catalog_covers_bundled_languages_and_has_no_phantom_packages():
     assert pp.get(".kt") == "auryn-kotlin"
     assert pp.get(".swift") == "auryn-swift"
     assert pp.get(".sh") == "auryn-bash"
+    assert pp.get(".tcl") == "auryn-tcl"
     assert pp.get(".js") == "auryn-typescript" and pp.get(".jsx") == "auryn-typescript"  # TS owns JS
     assert "auryn-javascript" not in set(pp.values())
     # every catalog target maps to a real packages/<lang>/ workspace member (auryn-<dir>)
