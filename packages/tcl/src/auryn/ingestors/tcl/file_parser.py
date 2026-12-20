@@ -171,8 +171,9 @@ class _Reader:
                     i = j
                 if expanded and _static(kind, wtext) is not None:
                     # a static list's elements are literal values: no substitution runs in them, so
-                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word
-                    words.extend(("bare" if _static("bare", t) is not None else "brace", t, o)
+                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word; one with a
+                    # backslash escape, which the list decodes, stays dynamic (no literal to read)
+                    words.extend(("bare" if _static("bare", t) is not None or "\\" in t else "brace", t, o)
                                  for _, t, o in self.list_words(wstart, wstart + len(wtext)))
                 else:
                     words.append((kind, wtext, wstart))
@@ -344,8 +345,10 @@ def _control_positions(name: str, words) -> tuple[set[int], set[int], int | None
                 if i + 2 < n:
                     exprs.add(i + 2)
                 if i + 3 < n:
-                    if lit[i + 3] != "-":  # `-`: falls through to the next handler's body
+                    if lit[i + 3] != "-":  # `-` (or `{-}`): falls through to the next handler's body
                         scripts.add(i + 3)
+                    else:
+                        exprs.add(i + 3)  # read for its substitutions only, never as a script
                     i += 4
                 else:
                     break

@@ -317,6 +317,8 @@ def test_a_try_fall_through_marker_is_no_script():
     """A handler body of `-` falls through to the next handler's: no call named `-`."""
     rf = _parse("proc go {} { try {work} on error {} - on ok {} helper }\n")
     assert _calls(rf.functions[0]) == {"work", "helper"}
+    rf = _parse("proc go {} { try {work} on error {} {-} on ok {} helper }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
 
 
 def test_an_escaped_trailing_blank_survives_the_concat():
@@ -329,3 +331,10 @@ def test_a_quoted_switch_body_keeps_its_quote_time_substitutions():
     """`switch $x p "set x {[fetch]}"`: `fetch` runs while the quoted body is built."""
     rf = _parse('proc go {x} { switch $x p "set x {[fetch]}" }\n')
     assert "fetch" in _calls(rf.functions[0])
+
+
+def test_an_escaped_expanded_element_stays_dynamic():
+    """`proc {*}{hel\\x70er {} {work}}`: the list decodes the escape, so the name isn't the raw text."""
+    rf = _parse("proc {*}{hel\\x70er {} {work}}\n")
+    assert not any(f.name == "hel\\x70er" for f in rf.functions)
+
