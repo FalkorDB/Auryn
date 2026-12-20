@@ -210,6 +210,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Tcl reader (`auryn-tcl`): static `{*}{...}` expansion, `try`/`coroutine`/`fileevent` scripts, quoted `switch` bodies, CRLF continuations, and `walk_concat` trimming (#1092).** Expand static `{*}{...}` lists when extracting commands, track script positions for `coroutine`, `fileevent`, and `try` handlers/variables, scan quoted `switch` branch bodies containing `$`, handle `\r\n` line continuations and `[` comments in the reader, and clamp/trim non-empty fragments in `walk_concat`.
 - Benchmark gate: the graph digest that checks a repeated run builds the same graph now skips `test_secs`. Measured test times differ between runs, so the `tia_collect` stage failed its repeat check on every run.
 - `auryn coverage collect`: a temp folder that can't be removed (a process the test run started still writing into it) no longer replaces the run's own outcome with an `OSError` (#1095).
 - **Deleting `foo.c` no longer deletes `foo.c.test.c` in a C, C++, Go, Java or Rust delta sync.** A file whose id continued the deleted one's past the separator lost its file-scoped nodes (C statics and macros) until the next full ingest; the delete now keeps every node a present file owns, as the other languages' delta already did.
