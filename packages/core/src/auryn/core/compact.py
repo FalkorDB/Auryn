@@ -619,7 +619,8 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
     hits, hidden, capped = gq.read_past_tests(
-        lambda after, size: gq.name_search(graph, name, kind, size, after),
+        # A docs placeholder is not code, as in locate_nodes: listed only when asked for by its label.
+        lambda after, size: gq.name_search(graph, name, kind, size, after, placeholders=kind == "CodeRef"),
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
         limit, gq.locate_candidates(limit), include_tests=include_tests,
     )

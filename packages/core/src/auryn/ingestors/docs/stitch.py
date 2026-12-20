@@ -235,7 +235,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     changes = _apply(writer, schema, placeholders, edges)
     logger.info("docs stitch: %d LINKS_TO edge(s) from %d document node(s); names %s; writes %s",
                 len(edges), len(docs), outcome, changes)
-    return {"mentions_edges": len(edges), "names": len(refs), **outcome, **changes}
+    return {"links_to_edges": len(edges), "names": len(refs), **outcome, **changes}
 
 
 def _all_kinds() -> bool:

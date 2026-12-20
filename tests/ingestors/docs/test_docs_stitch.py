@@ -540,6 +540,9 @@ def test_locate_shows_the_symbol_a_document_names_not_its_placeholder(graph, tmp
     assert [n["id"] for n in locate_nodes(graph, None, "charge_card")[0]] == [
         "python://demo/module/pkg.billing.func.charge_card()"]
     assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")[0]] == ["extern://doc/demo/charge_card_v2"]
+    # The text answer (locate's default format) lists the same: no placeholder as an "external" name.
+    assert "charge_card_v2" not in compact.locate(graph, "charge_card")
+    assert "charge_card_v2" in compact.locate(graph, "charge_card", "CodeRef")
 
 
 def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(graph, tmp_path):
