@@ -2184,6 +2184,63 @@ def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
     assert test_impact._config_value('  deps/x  ') == "deps/x"
 
 
+def test_gitmodules_paths_in_any_case_and_continued_are_submodules(tmp_path):
+    """git-config keys are case-insensitive and a value may continue after a backslash; a comment
+    line ending in a backslash doesn't continue, and an escaped backslash ends nothing."""
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "a"]\n\tPATH = deps/a\n'
+        '[submodule "b"]\n\tpath = deps/\\\nb\n'
+        '[submodule "c"]\n\t# a note \\\n\tpath = deps/c\n'
+        '[submodule "d"]\r\n\tpath = deps/d\\\\\r\n\turl = ../d\r\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/a")
+    assert test_impact._is_submodule(str(tmp_path), "deps/b")
+    assert test_impact._is_submodule(str(tmp_path), "deps/c")
+    assert test_impact._is_submodule(str(tmp_path), "deps/d\\")
+    assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+    # a comment holds the backslash (no continuation); lines split at newlines only
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "e"]\n\turl = ../e # note \\\n\tpath = deps/e\n'
+        '[submodule "f"]\n\tpath = "deps/f\u2028g"\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/e")
+    assert test_impact._is_submodule(str(tmp_path), "deps/f\u2028g")
+
+
+def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path):
+    """A data file under tests/ is no test file: deleting it runs the tests of its folder, as a
+    change to it does, rather than counting as a deleted test that leaves nothing to run."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "data").mkdir()
+    (root / "pkg" / "tests" / "data" / "graph.csv").write_text("a,b\n")
+    repo.git.add(A=True)
+    repo.index.commit("data", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the fixture is gone
+        f = root / path
+        return None if path.endswith("graph.csv") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/data/graph.csv": [(1, 1)]}, source_root=head)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):
+    """`test_input.py` holding only data (no function) is named like a test but isn't one: deleting
+    it runs its folder's tests."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "data").mkdir()
+    (root / "pkg" / "tests" / "data" / "test_input.py").write_text("ROWS = [1, 2]\n")
+    repo.git.add(A=True)
+    repo.index.commit("data", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):
+        f = root / path
+        return None if path.endswith("test_input.py") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/data/test_input.py": [(1, 1)]}, source_root=head)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
 def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
     """A fuzzer's coverage differs run to run, so one recording can't bound what it reaches: the
     runner's `always` patterns add it to every selection (but never turn one into a full run)."""
@@ -2324,3 +2381,21 @@ def test_a_selections_time_counts_the_timed_tests_only():
     listed = [AREA, PERIM + "[1]", PERIM + "[2]"]
     assert _selection_time(known, sel, listed=listed) == \
         {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}
+
+
+def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_path):
+    """A module of types (no function) that no coverage run measured and nothing imports: its
+    folder's tests run -- and at the top of the repository, where the folder is everything, all."""
+    root, repo = _repo(tmp_path)
+    (root / "kinds.py").write_text("class Kind:\n    A = 1\n")
+    (root / "pkg" / "kinds.py").write_text("class Kind:\n    A = 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("kinds", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    top = test_impact.select_tests(graph, {"kinds.py": [(2, 2)]}, source_root=str(root))
+    assert top.run_all == ["kinds.py"], (top.run_all, top.tests)
+    inner = test_impact.select_tests(graph, {"pkg/kinds.py": [(2, 2)]}, source_root=str(root))
+    assert inner.run_all == [] and sorted(inner.tests) == [
+        "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
