@@ -401,6 +401,9 @@ _TEST_FILE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py
 
 # A JavaScript/TypeScript test file, as Jest's and Vitest's default patterns find them: its runner
 # id is its path (the runner runs the file as a whole).
+# a test file by its own name (test_x.py, x_test.py, x_test.go): unlike _TEST_FILE, not every file
+# under tests/, which also holds fixtures and data
+_TEST_FILE_NAME = re.compile(r"(^|/)test_[^/]*\.py$|_test\.(py|go)$")
 _JS_TEST_FILE = re.compile(r"(^|/)__tests__/.*\.[cm]?[jt]sx?$|(^|[./])(test|spec)\.[cm]?[jt]sx?$")
 
 
@@ -2139,8 +2142,44 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     text = _read(source_root, ".gitmodules")
     if text is None:
         return False
-    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M)
+    paths = [m.group(1) for line in _config_lines(text)
+             if (m := re.match(r"\s*path\s*=\s*(.+?)\s*$", line, re.I))]
     return path.rstrip("/") in {_config_value(p).rstrip("/") for p in paths}
+
+
+def _config_comment(line: str) -> bool:
+    """Whether a git-config line holds a comment: a `#` or `;` outside double quotes, not escaped."""
+    quoted, i = False, 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            quoted = not quoted
+        elif c in "#;" and not quoted:
+            return True
+        i += 1
+    return False
+
+
+def _config_lines(text: str) -> list[str]:
+    """A git-config file's logical lines: a line ending in an odd number of backslashes continues on
+    the next (an even number is escaped backslashes), unless a comment (`#` or `;` outside quotes)
+    holds that backslash, since a comment ends at its newline. Lines end at newlines only."""
+    out: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        line = line.removesuffix("\r")
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2 and not _config_comment(cur + line):
+            cur += line[:-1]
+            continue
+        out.append(cur + line)
+        cur = ""
+    if cur:
+        out.append(cur)
+    return out
 
 
 def _config_value(raw: str) -> str:
@@ -2528,7 +2567,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if tests_at is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= {r.split("::", 1)[0] for r in (listed.ids if listed else ())}
-            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f)}  # named as tests
+            files |= {f for f in set(spans) | set(modules) if looks_like_test_file(f) or _TEST_FILE.search(f)}  # named as tests
             out: set[str] = set()
             for f in files:
                 while f:
@@ -2549,7 +2588,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
-        if deleted and (tids or named or looks_like_test_file(path)):
+        # named like a test (test_x.py, x_test.go) counts only with code in it: a fixture so named isn't one
+        if deleted and (tids or named or looks_like_test_file(path)
+                        or (_TEST_FILE_NAME.search(path) and bool(spans.get(path)))):
             # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
             # the code it ran is reported, as a resync reports a removed test
             gone.update(tids or [path])
@@ -2636,8 +2677,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
-                sel.add(live_importers(path),
-                        f"imports {path}, which no coverage run measured")
+                importing = live_importers(path)
+                if importing:
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                elif not _is_doc(path):  # no importer: its folder's tests, or all at the top
+                    scope = _non_code_scope(path)
+                    if scope:
+                        by_folder(path, scope)
+                    else:
+                        sel.run_all.append(path)
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
                 # code in a function, the tests whose files import it -- and with none (a runner's
