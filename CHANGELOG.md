@@ -210,6 +210,7 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+- **Test-impact analysis: `.gitmodules` edge cases, deleted test files, unmeasured type-only modules.** A `.gitmodules` `path` key in any case, or continued with a backslash, still marks a submodule (a comment line or a comment holding the backslash doesn't continue). A deleted `test_x.py`, `x_test.py` or `x_test.go` is recognized as a deleted test by its name, while a deleted fixture under `tests/` still selects its folder's tests. A changed module with only non-callable symbols (an enum, a type) that no coverage run measured and nothing imports now selects its folder's tests, or the whole suite at the top of the repository, instead of nothing.
 - Benchmark gate: the graph digest that checks a repeated run builds the same graph now skips `test_secs`. Measured test times differ between runs, so the `tia_collect` stage failed its repeat check on every run.
 - `auryn coverage collect`: a temp folder that can't be removed (a process the test run started still writing into it) no longer replaces the run's own outcome with an `OSError` (#1095).
 - **Deleting `foo.c` no longer deletes `foo.c.test.c` in a C, C++, Go, Java or Rust delta sync.** A file whose id continued the deleted one's past the separator lost its file-scoped nodes (C statics and macros) until the next full ingest; the delete now keeps every node a present file owns, as the other languages' delta already did.

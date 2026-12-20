@@ -2147,17 +2147,32 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     return path.rstrip("/") in {_config_value(p).rstrip("/") for p in paths}
 
 
+def _config_comment(line: str) -> bool:
+    """Whether a git-config line holds a comment: a `#` or `;` outside double quotes, not escaped."""
+    quoted, i = False, 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            quoted = not quoted
+        elif c in "#;" and not quoted:
+            return True
+        i += 1
+    return False
+
+
 def _config_lines(text: str) -> list[str]:
     """A git-config file's logical lines: a line ending in an odd number of backslashes continues on
-    the next (an even number is escaped backslashes); a comment line ends at its newline."""
+    the next (an even number is escaped backslashes), unless a comment (`#` or `;` outside quotes)
+    holds that backslash, since a comment ends at its newline. Lines end at newlines only."""
     out: list[str] = []
     cur = ""
-    for line in text.splitlines():
-        if not cur and line.lstrip().startswith(("#", ";")):
-            out.append(line)
-            continue
+    for line in text.split("\n"):
+        line = line.removesuffix("\r")
         trailing = len(line) - len(line.rstrip("\\"))
-        if trailing % 2:
+        if trailing % 2 and not _config_comment(cur + line):
             cur += line[:-1]
             continue
         out.append(cur + line)
@@ -2663,10 +2678,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                elif not _is_doc(path):
+                elif not _is_doc(path):  # no importer: its folder's tests, or all at the top
                     scope = _non_code_scope(path)
                     if scope:
                         by_folder(path, scope)
+                    else:
+                        sel.run_all.append(path)
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
                 # code in a function, the tests whose files import it -- and with none (a runner's
