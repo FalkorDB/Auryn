@@ -338,3 +338,22 @@ def test_an_escaped_expanded_element_stays_dynamic():
     rf = _parse("proc {*}{hel\\x70er {} {work}}\n")
     assert not any(f.name == "hel\\x70er" for f in rf.functions)
 
+
+def test_a_braced_expanded_element_keeps_its_body():
+    """`proc {*}{go {} {helper \\n}}`: the body is a braced element, its backslash literal: still a script."""
+    rf = _parse("proc {*}{go {} {helper \\n}}\n")
+    go = [f for f in rf.functions if f.name.endswith("go")]
+    assert go and "helper" in _calls(go[0])
+
+
+def test_try_variable_lists_are_data():
+    """A braced variable list (`{[x]}` is a variable's name there) runs no command."""
+    rf = _parse("proc go {} { try {work} on error {[nope]} {helper} }\n")
+    assert _calls(rf.functions[0]) == {"work", "helper"}
+
+
+def test_an_expanded_list_with_an_escape_is_not_expanded():
+    """`puts {*}{a\\x20[helper]}`: the list decodes the escape, so its elements aren't read as literals or code."""
+    rf = _parse("proc go {} { puts {*}{a\\x20[helper]} }\n")
+    assert "helper" not in _calls(rf.functions[0])
+

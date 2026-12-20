@@ -169,12 +169,13 @@ class _Reader:
                     j = self._bare_end(i, end)
                     kind, wtext, wstart = "bare", s[i:j], w0
                     i = j
-                if expanded and _static(kind, wtext) is not None:
+                elems = self.list_words(wstart, wstart + len(wtext)) if expanded and _static(kind, wtext) is not None else None
+                if elems is not None and not any(k != "brace" and "\\" in t for k, t, _ in elems):
                     # a static list's elements are literal values: no substitution runs in them, so
-                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word; one with a
-                    # backslash escape, which the list decodes, stays dynamic (no literal to read)
-                    words.extend(("bare" if _static("bare", t) is not None or "\\" in t else "brace", t, o)
-                                 for _, t, o in self.list_words(wstart, wstart + len(wtext)))
+                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word. A list
+                    # with a backslash escape outside braces (decoded by the list) isn't expanded.
+                    words.extend(("bare" if k != "brace" and _static("bare", t) is not None else "brace", t, o)
+                                 for k, t, o in elems)
                 else:
                     words.append((kind, wtext, wstart))
             if words:
@@ -342,13 +343,9 @@ def _control_positions(name: str, words) -> tuple[set[int], set[int], int | None
         i = 2
         while i < n:
             if lit[i] in ("on", "trap"):
-                if i + 2 < n:
-                    exprs.add(i + 2)
                 if i + 3 < n:
                     if lit[i + 3] != "-":  # `-` (or `{-}`): falls through to the next handler's body
                         scripts.add(i + 3)
-                    else:
-                        exprs.add(i + 3)  # read for its substitutions only, never as a script
                     i += 4
                 else:
                     break
@@ -511,7 +508,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 rf.sources.append(RawSource(path=path, is_dynamic=_static(k, path) is None, line_start=src.line(poff)))
             if head_lit is not None:  # a dynamic name (`$cmd`, `[get]`) is no static call
                 note_call(calls, head_lit, src.line(off), ns)
-            data = name in _DATA_COMMANDS or name == "switch"
+            # try: only its bodies are scripts; a pattern, a variable list or `-` is data
+            data = name in _DATA_COMMANDS or name in ("switch", "try")
             scripts, exprs, tail = _control_positions(name, words) if name else (set(), set(), None)
             if name == "switch" and min(scripts) < 0:  # `switch ?opts? STRING {PAT BODY ...}`
                 k, w, woff = words[-1]
