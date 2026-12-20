@@ -251,6 +251,27 @@ def test_an_empty_graph_has_nothing_to_stitch_and_any_other_failure_is_raised(gr
         stitch(_FailingGraph("Query timed out"))
 
 
+def test_a_graph_with_no_documents_reads_no_edges(graph, tmp_path):
+    """Code alone: the stitch reads the documents (none) and the placeholders, nothing else -- no schema and no
+    edge read, which on a graph that never had the layer's edge index scans every node."""
+    _ingest(graph, tmp_path, {"app/__init__.py": "", "app/billing.py": _BILLING})
+    reads: list[str] = []
+    writer = GraphWriter(graph)
+    read = writer.ro_query
+    writer.ro_query = lambda q, *a, **k: (reads.append(q), read(q, *a, **k))[1]
+    assert stitch(writer) is None
+    assert reads and not [q for q in reads if "LINKS_TO" in q or "db." in q]
+
+
+def test_the_last_document_going_removes_its_placeholders(graph, tmp_path):
+    _ingest(graph, tmp_path, {"app/__init__.py": "", "README.md": "# Readme\nCall `settle_invoice()`.\n"})
+    assert graph.query("MATCH (p:CodeRef) RETURN count(p)").result_set == [[1]]
+    (tmp_path / "README.md").unlink()
+    _ingest(graph, tmp_path)
+    assert graph.query("MATCH (p:CodeRef) RETURN count(p)").result_set == [[0]]
+    assert graph.query("MATCH ()-[r:LINKS_TO]->() RETURN count(r)").result_set == [[0]]
+
+
 def test_a_rename_drops_the_edge(graph, tmp_path):
     _ingest(graph, tmp_path, _FILES)
     _write(tmp_path, {"app/billing.py": _BILLING.replace("def charge_card", "def charge_cc")})

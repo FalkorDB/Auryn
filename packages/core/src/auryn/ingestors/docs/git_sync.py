@@ -6,7 +6,7 @@
   Each rebuilt document's nodes and its own edges (HAS_SECTION, LINKS_TO between documents) are replaced;
   the stitch's LINKS_TO into code are the stitch's to keep. Every other document is untouched, so links
   into it are kept. A translation (copies.py) is known by its path alone, so the copy filter only ever
-  looks at the paths a commit changed.
+  looks at the paths a commit changed. A commit that changes no document lists and reads nothing.
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
 
@@ -84,8 +84,9 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
          "doc_copies": mode, "ingest_deps": deps,
          **_worktree_record(source)},
     )
-    # A git diff never lists the dependency files a new policy adds or drops: the full path reads them.
-    if current_sha and current_sha != target_sha and same_deps:
+    # A git diff never lists the dependency files or translations a new setting adds or drops: the full
+    # path reads them.
+    if current_sha and current_sha != target_sha and same_deps and current_mode == mode:
         stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
         if stats is not None:
             return stats
@@ -192,17 +193,24 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     changes = _changes(writer, source, target_sha, current_sha, proj_id)
     if changes is None:
         return None
-    listed = _list_documents(source, target_sha)
     suffixes = file_suffixes()
     changed = {p for p in changes.present_paths()
                if p.endswith(suffixes) and not _excluded(p) and not _left_out(p)}
-    removed = {p for p in changes.removed_paths() if p.endswith(suffixes) and not _excluded(p)} - changed
+    removed = {p for p in changes.removed_paths()
+               if p.endswith(suffixes) and not _excluded(p) and not _left_out(p)} - changed
+    if not changed and not removed:
+        # A commit that touches no document the docs read: nothing to list, read or rebuild. Only the
+        # Project stamp moves (and a working tree's base with it).
+        writer.merge_nodes([project_node])
+        elapsed = time.monotonic() - started
+        logger.info("docs: no document changed since %s, in %.2fs", current_sha[:12], elapsed)
+        return SyncStats(commit_sha=target_sha, elapsed_seconds=elapsed)
 
+    listed = _list_documents(source, target_sha)
     prefix = proj_id + "/"
-    stored = writer.ro_query(
-        "MATCH (d) WHERE (d:Document OR d:Section) AND d.id STARTS WITH $p RETURN d.path, d.id, d.links",
-        {"p": prefix},
-    ).result_set
+    stored = [row for label in ("Document", "Section") for row in writer.ro_query(
+        f"MATCH (d:{label}) WHERE d.id STARTS WITH $p RETURN d.path, d.id, d.links", {"p": prefix},
+    ).result_set]
     keys: dict[str, set[str]] = defaultdict(set)
     linked_to_change: set[str] = set()
     for path, nid, links in stored:
@@ -243,8 +251,9 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     nodes = [n for n in target if isinstance(n, GraphNode)]
     edges = [e for e in target if isinstance(e, GraphEdge)]
     gone_paths = sorted(removed | rebuild)
-    current = {str(r[0]) for r in writer.ro_query(
-        "MATCH (n) WHERE (n:Document OR n:Section) AND n.path IN $paths AND n.id STARTS WITH $p RETURN n.id",
+    current = {str(r[0]) for label in ("Document", "Section") for r in writer.ro_query(
+        # One label per read: both index `path`, and a label test in WHERE scans every node instead.
+        f"MATCH (n:{label}) WHERE n.path IN $paths AND n.id STARTS WITH $p RETURN n.id",
         {"paths": gone_paths, "p": prefix},
     ).result_set} if gone_paths else set()
     wanted = {str(n.key["id"]) for n in nodes}

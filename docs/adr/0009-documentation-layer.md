@@ -128,9 +128,12 @@ alone decides, so a doc's status changes only when its path does. English and ve
 
 - A commit re-reads only the docs it changed, plus the docs that link into them (a target heading may
   have appeared or gone). The same change detection as code (ADR 0002): commit diffs and working-tree
-  saves. The copy filter looks only at the changed paths.
+  saves. The copy filter looks only at the changed paths. A commit that changes no doc lists nothing
+  and reads nothing: only the stamp moves. A changed `AURYN_DOC_COPIES` reads every doc again, as a
+  first sync does: a diff never lists the translations it adds or drops.
 - The stitch computes its layer in memory and writes only the edges and placeholders whose
-  fingerprint changed. A sync with no relevant change writes nothing.
+  fingerprint changed. A sync with no relevant change writes nothing. On a graph with no docs it reads
+  only that there are none.
 - Docs first or code first ends in the same graph: every run resolves each name against the code as it
   is then, and a `not_found` placeholder links by itself when the code appears.
 - A test walks commits forward, back and repeated, and checks the synced graph equals a full rebuild.

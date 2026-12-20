@@ -69,7 +69,7 @@ def test_an_edit_to_a_copy_changes_nothing_and_an_ordinary_edit_stays_incrementa
         repo.write({"docs/zh/guide.md": "# 指南\n重试最多五次。\n"})
         result = lang_report(ingest_dir(GraphWriter(g), repo.root, project="wt"), "docs").result
         assert _docs(g) == ["README.md", *sorted(ENGLISH)]
-        assert (result.files_parsed, result.files_cached > 0) == (0, True)  # incremental, nothing to read
+        assert result.files_parsed == 0  # a change to no document the docs read: nothing is read
 
         repo.write({"docs/en/guide.md": "# Guide\nRetries are capped at five.\n"})
         report = ingest_dir(GraphWriter(g), repo.root, project="wt")
@@ -91,5 +91,21 @@ def test_changing_the_copies_setting_rereads_the_docs_at_the_same_commit(repo, f
         monkeypatch.delenv("AURYN_DOC_COPIES")
         ingest_dir(GraphWriter(g), repo.root, project="wt")
         assert _docs(g) == ["README.md", *sorted(ENGLISH)]
+    finally:
+        drop(g)
+
+
+def test_changing_the_copies_setting_with_a_new_commit_reads_the_docs_in_full(repo, falkordb_connection, monkeypatch):
+    """A new commit's diff never lists the translations a changed setting adds or drops: the sync reads every
+    document, as a first sync would."""
+    repo.write(ENGLISH).commit("en")
+    g = fresh_graph(falkordb_connection, "copies")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        repo.write({"docs/en/setup.md": "# Setup\nRun it twice.\n"}).commit("edit")
+        monkeypatch.setenv("AURYN_DOC_COPIES", "keep")
+        ingest_dir(GraphWriter(g), repo.root, project="wt")
+        assert _docs(g) == sorted({**BASE, **ENGLISH})
+        _same_as_full(falkordb_connection, g, repo.root, "keep at a new commit")
     finally:
         drop(g)

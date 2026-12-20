@@ -28,8 +28,8 @@ All notable changes to Auryn are documented here. The format is based on
   - Translated docs, under a folder or with a file name ending in a non-English locale code
     (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them.
   - Incremental: a commit re-reads the docs it changed and the docs that link into them, and the
-    stitch writes only the edges and placeholders that changed. Walking commits forward, back and
-    repeated gives the same graph as a full ingest.
+    stitch writes only the edges and placeholders that changed. A commit that changes no doc reads no
+    doc. Walking commits forward, back and repeated gives the same graph as a full ingest.
   - Agents reach the docs with `related` over `LINKS_TO`: the sections that name a symbol (`in`), and
     the code and docs a section points at (`out`).
   - A heading named like a symbol (`## Ledger` next to `class Ledger`) leaves the name one match for

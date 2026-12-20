@@ -91,6 +91,38 @@ def test_a_reread_document_keeps_the_stitchs_links_into_code(falkordb_connection
         drop(g)
 
 
+def test_a_commit_that_touches_no_document_reads_no_document(falkordb_connection, tmp_path, monkeypatch):
+    """The docs phase of a code-only commit neither lists the tree nor reads the stored documents: only its
+    stamp moves."""
+    from auryn.ingestors.docs import git_sync
+
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({"app/core.py": "def settle():\n    return 1\n",
+                "docs/guide.md": "# Guide\nRun `settle()`.\n"}).commit("base")
+    g = fresh_graph(falkordb_connection, "md_code_only")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'docs://' RETURN p.commit_sha"
+        before = g.ro_query(stamp).result_set
+        repo.write({"app/core.py": "def settle():\n    return 2\n"}).commit("code")
+
+        def listed(*_args, **_kwargs):
+            raise AssertionError("the docs phase listed the tree")
+
+        reads: list[str] = []
+        read = GraphWriter.ro_query
+        monkeypatch.setattr(git_sync, "_list_documents", listed)
+        monkeypatch.setattr(GraphWriter, "ro_query", lambda self, q, *a, **k: (reads.append(q), read(self, q, *a, **k))[1])
+        report = ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert lang_report(report, "docs").error is None
+        assert lang_report(report, "docs").result.files_parsed == 0
+        assert not [q for q in reads if "RETURN d.path, d.id, d.links" in q]
+        after = g.ro_query(stamp).result_set
+        assert len(after) == 1 and after != before  # the stamp moved to the new commit
+    finally:
+        drop(g)
+
+
 def test_a_docs_write_that_fails_leaves_no_commit_stamp(falkordb_connection, tmp_path, monkeypatch):
     """The stamp is cleared before the first write and set after the last, so a sync that fails between
     is never taken for done: the next one recomputes in full."""

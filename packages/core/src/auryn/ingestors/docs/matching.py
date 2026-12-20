@@ -157,13 +157,13 @@ def read_symbols(writer: GraphWriter, schema: Schema, owners: Owners,
               if label in schema.labels]
     if not names or not labels:
         return out
-    rows = writer.ro_query(
-        by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND NOT n.id STARTS WITH 'extern://' "
-                         "AND NOT n.id STARTS WITH $docs_prefix AND coalesce(n.resolved, true) <> false "
-                         "RETURN '{label}' AS label, n.id AS id, n.name AS name, "
-                         "coalesce(n.qualified_name, n.dotted_path) AS qualified"),
-        {"names": sorted(names), "docs_prefix": ID_PREFIX},
-    ).result_set
+    query = by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND NOT n.id STARTS WITH 'extern://' "
+                             "AND NOT n.id STARTS WITH $docs_prefix AND coalesce(n.resolved, true) <> false "
+                             "RETURN '{label}' AS label, n.id AS id, n.name AS name, "
+                             "coalesce(n.qualified_name, n.dotted_path) AS qualified")
+    ordered = sorted(names)  # in chunks: one list of every name is the read #975 saw time out
+    rows = [row for i in range(0, len(ordered), CHUNK)
+            for row in writer.ro_query(query, {"names": ordered[i:i + CHUNK], "docs_prefix": ID_PREFIX}).result_set]
     for label, nid, name, qname in rows:
         cand = Candidate(str(label), str(nid), str(name), normalize_qualified(str(qname or "")))
         for proj in owners.of(cand.id):

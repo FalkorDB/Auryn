@@ -202,16 +202,18 @@ def stitch(writer: GraphWriter) -> dict | None:
        only added, changed and removed edges and placeholders are written, so a sync that changed no
        document and no named symbol writes nothing."""
     try:
-        schema = read_schema(writer)
         docs = _documents(writer)
     except Exception as e:
         if "empty key" in str(e).lower():
             return None  # an empty graph -> nothing to stitch
         raise  # anything else is a failure: reported, so the next sync retries
     if not docs:
-        changes = _apply(writer, schema, {}, {})  # the last document went: remove what the layer left behind
-        return changes if any(changes.values()) else None
+        # Every edge of the layer starts at a document, and a document goes with its edges: with none
+        # left, only placeholders can remain. A graph that never had documents reads nothing more.
+        removed = _remove_placeholders(writer)
+        return {"placeholders_removed": removed} if removed else None
 
+    schema = read_schema(writer)
     owners = read_owners(writer, schema, {project_of(d[1]) for d in docs})
     # Each edge keeps its position in the documents: when two references reach one target, the first one
     # is recorded.
@@ -522,7 +524,8 @@ def _module_symbol_files(writer: GraphWriter, schema: Schema, symbols, refs) -> 
         return {}
     files = symbol_files(writer, schema, ids)
     unexported = {str(row[0]) for i in range(0, len(ids), CHUNK) for row in writer.ro_query(
-        "MATCH (n) WHERE n.id IN $ids AND n.is_exported = false RETURN n.id", {"ids": ids[i:i + CHUNK]}
+        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids AND n.is_exported = false RETURN n.id",
+        {"ids": ids[i:i + CHUNK]}
     ).result_set}
     return {nid: path for nid, path in files.items() if nid not in unexported}
 
@@ -647,12 +650,12 @@ def _external_names(writer: GraphWriter, schema: Schema, refs: list[_Ref]) -> tu
     labels = [label for label in (*_EXTERN_LABELS, *CONTAINER_LABELS) if label in schema.labels]
     if not names or not labels:
         return modules, symbols
-    rows = writer.ro_query(
-        by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND n.id STARTS WITH 'extern://' "
-                         f"AND NOT n.id STARTS WITH '{PLACEHOLDER_SCHEME}' "
-                         "RETURN '{label}' AS label, n.id AS id, n.name AS name"),
-        {"names": sorted(names)},
-    ).result_set
+    query = by_label(labels, "MATCH (n:{label}) WHERE n.name IN $names AND n.id STARTS WITH 'extern://' "
+                             f"AND NOT n.id STARTS WITH '{PLACEHOLDER_SCHEME}' "
+                             "RETURN '{label}' AS label, n.id AS id, n.name AS name")
+    ordered = sorted(names)  # in chunks, as every lookup by a list of names (#975)
+    rows = [row for i in range(0, len(ordered), CHUNK)
+            for row in writer.ro_query(query, {"names": ordered[i:i + CHUNK]}).result_set]
     for label, nid, name in rows:
         symbols.add(str(name))
         if label in CONTAINER_LABELS:
@@ -670,6 +673,18 @@ def _is_external(ref: _Ref, external: tuple[set[str], set[str]]) -> bool:
     if len(parts) > 1:
         return parts[0] in modules
     return ref.name in symbols
+
+
+def _remove_placeholders(writer: GraphWriter) -> int:
+    """Delete every placeholder the layer left, returning how many: a read first, so a graph that has
+    none (or never had the label) costs no write."""
+    ids = [str(r[0]) for r in writer.ro_query(
+        f"MATCH (p:{PLACEHOLDER_LABEL}) WHERE p.id STARTS WITH $s RETURN p.id", {"s": PLACEHOLDER_SCHEME},
+    ).result_set]
+    for i in range(0, len(ids), CHUNK):
+        writer.query(f"UNWIND $ids AS i MATCH (p:{PLACEHOLDER_LABEL} {{id: i}}) DETACH DELETE p",
+                     {"ids": ids[i:i + CHUNK]})
+    return len(ids)
 
 
 def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
