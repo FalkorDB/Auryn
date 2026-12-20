@@ -2184,6 +2184,39 @@ def test_a_submodule_path_quoted_in_gitmodules_is_still_a_submodule(tmp_path):
     assert test_impact._config_value('  deps/x  ') == "deps/x"
 
 
+def test_gitmodules_paths_in_any_case_and_continued_are_submodules(tmp_path):
+    """git-config keys are case-insensitive and a value may continue after a backslash; a comment
+    line ending in a backslash doesn't continue, and an escaped backslash ends nothing."""
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "a"]\n\tPATH = deps/a\n'
+        '[submodule "b"]\n\tpath = deps/\\\nb\n'
+        '[submodule "c"]\n\t# a note \\\n\tpath = deps/c\n'
+        '[submodule "d"]\r\n\tpath = deps/d\\\\\r\n\turl = ../d\r\n')
+    assert test_impact._is_submodule(str(tmp_path), "deps/a")
+    assert test_impact._is_submodule(str(tmp_path), "deps/b")
+    assert test_impact._is_submodule(str(tmp_path), "deps/c")
+    assert test_impact._is_submodule(str(tmp_path), "deps/d\\")
+    assert not test_impact._is_submodule(str(tmp_path), "deps/other")
+
+
+def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path):
+    """A data file under tests/ is no test file: deleting it runs the tests of its folder, as a
+    change to it does, rather than counting as a deleted test that leaves nothing to run."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "data").mkdir()
+    (root / "pkg" / "tests" / "data" / "graph.csv").write_text("a,b\n")
+    repo.git.add(A=True)
+    repo.index.commit("data", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):  # the change's new side: the fixture is gone
+        f = root / path
+        return None if path.endswith("graph.csv") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/data/graph.csv": [(1, 1)]}, source_root=head)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
 def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
     """A fuzzer's coverage differs run to run, so one recording can't bound what it reaches: the
     runner's `always` patterns add it to every selection (but never turn one into a full run)."""

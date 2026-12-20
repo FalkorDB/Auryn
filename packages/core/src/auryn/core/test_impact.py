@@ -401,6 +401,9 @@ _TEST_FILE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py
 
 # A JavaScript/TypeScript test file, as Jest's and Vitest's default patterns find them: its runner
 # id is its path (the runner runs the file as a whole).
+# a test file by its own name (test_x.py, x_test.py, x_test.go): unlike _TEST_FILE, not every file
+# under tests/, which also holds fixtures and data
+_TEST_FILE_NAME = re.compile(r"(^|/)test_[^/]*\.py$|_test\.(py|go)$")
 _JS_TEST_FILE = re.compile(r"(^|/)__tests__/.*\.[cm]?[jt]sx?$|(^|[./])(test|spec)\.[cm]?[jt]sx?$")
 
 
@@ -2139,9 +2142,29 @@ def _is_submodule(source_root: str | None, path: str) -> bool:
     text = _read(source_root, ".gitmodules")
     if text is None:
         return False
-    text = re.sub(r"\\\r?\n", "", text)
-    paths = re.findall(r"^\s*path\s*=\s*(.+?)\s*$", text, re.M | re.I)
+    paths = [m.group(1) for line in _config_lines(text)
+             if (m := re.match(r"\s*path\s*=\s*(.+?)\s*$", line, re.I))]
     return path.rstrip("/") in {_config_value(p).rstrip("/") for p in paths}
+
+
+def _config_lines(text: str) -> list[str]:
+    """A git-config file's logical lines: a line ending in an odd number of backslashes continues on
+    the next (an even number is escaped backslashes); a comment line ends at its newline."""
+    out: list[str] = []
+    cur = ""
+    for line in text.splitlines():
+        if not cur and line.lstrip().startswith(("#", ";")):
+            out.append(line)
+            continue
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2:
+            cur += line[:-1]
+            continue
+        out.append(cur + line)
+        cur = ""
+    if cur:
+        out.append(cur)
+    return out
 
 
 def _config_value(raw: str) -> str:
@@ -2550,7 +2573,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
-        if deleted and (tids or named or looks_like_test_file(path) or _TEST_FILE.search(path)):
+        if deleted and (tids or named or looks_like_test_file(path) or _TEST_FILE_NAME.search(path)):
             # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
             # the code it ran is reported, as a resync reports a removed test
             gone.update(tids or [path])
