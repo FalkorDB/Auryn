@@ -2588,7 +2588,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
-        if deleted and (tids or named or looks_like_test_file(path) or _TEST_FILE_NAME.search(path)):
+        # named like a test (test_x.py, x_test.go) counts only with code in it: a fixture so named isn't one
+        if deleted and (tids or named or looks_like_test_file(path)
+                        or (_TEST_FILE_NAME.search(path) and bool(spans.get(path)))):
             # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
             # the code it ran is reported, as a resync reports a removed test
             gone.update(tids or [path])

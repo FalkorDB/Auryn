@@ -2223,6 +2223,24 @@ def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
 
 
+def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):
+    """`test_input.py` holding only data (no function) is named like a test but isn't one: deleting
+    it runs its folder's tests."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "data").mkdir()
+    (root / "pkg" / "tests" / "data" / "test_input.py").write_text("ROWS = [1, 2]\n")
+    repo.git.add(A=True)
+    repo.index.commit("data", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+
+    def head(path):
+        f = root / path
+        return None if path.endswith("test_input.py") or not f.is_file() else f.read_text()
+    sel = test_impact.select_tests(graph, {"pkg/tests/data/test_input.py": [(1, 1)]}, source_root=head)
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
 def test_a_runners_always_tests_join_every_selection(graph, tmp_path):
     """A fuzzer's coverage differs run to run, so one recording can't bound what it reaches: the
     runner's `always` patterns add it to every selection (but never turn one into a full run)."""
