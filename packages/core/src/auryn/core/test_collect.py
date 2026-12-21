@@ -1401,9 +1401,16 @@ _JAVA_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)", re.M)
 _GRADLE_INIT = """\
 allprojects {
     tasks.withType(Test).configureEach {
-        jvmArgs(%s)
-        // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
-        doFirst { def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false }
+        // a provider, not added jvmArgs: a build that assigns `jvmArgs = [...]` after this runs
+        // (Kafka's does) would drop the agents, and its tests would record nothing
+        def aurynArgs = [%s]
+        jvmArgumentProviders.add({ aurynArgs } as CommandLineArgumentProvider)
+        doFirst {
+            // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
+            def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false
+            // again here: the build may set its own after this configuration
+            ignoreFailures = true
+        }
         ignoreFailures = true
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
@@ -1653,15 +1660,19 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
 
 
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
-    """The modules (the nearest folder with a pom.xml or build.gradle) of `test_files` -- tests that
-    ran -- none of `class_dirs` belongs to: built somewhere we don't read, so their coverage would
-    be lost. Modules the run didn't include (a profile, an example) aren't checked."""
+    """The modules of `test_files` -- tests that ran -- none of `class_dirs` belongs to: built
+    somewhere we don't read, so their coverage would be lost. A module is the nearest folder with a
+    pom.xml or build.gradle, or whose `src/` holds the test: a Gradle build can configure every
+    module from the root's build file (Kafka's does). Modules the run didn't include (a profile, an
+    example) aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
     for f in test_files:
-        d = os.path.dirname(os.path.abspath(f))
+        f = os.path.abspath(f)
+        d = os.path.dirname(f)
         while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
-                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")) \
+                and not f.startswith(os.path.join(d, "src") + os.sep):
             d = os.path.dirname(d)
         if not d.startswith(top):
             continue

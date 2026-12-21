@@ -1589,3 +1589,26 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     # a selection-only rule never blocks recording coverage
     (tmp_path / ".auryn" / "tests.toml").write_text(bad)
     assert len(test_collect.runners(str(tmp_path))) == 1
+
+
+def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
+    """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
+    jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
+    failures are ignored again when the task runs."""
+    init = test_collect._GRADLE_INIT % "'-javaagent:a.jar'"
+    assert "jvmArgumentProviders.add(" in init
+    assert "jvmArgs(" not in init
+    assert init.index("ignoreFailures = true") > init.index("doFirst {")
+
+
+def test_a_module_without_a_build_file_of_its_own_is_the_folder_holding_src(tmp_path):
+    """Kafka's root build.gradle configures every module; `raft/` has no build file. Its tests'
+    classes are under raft/build, which is the module's, not the root's."""
+    (tmp_path / "build.gradle").write_text("")
+    test = tmp_path / "raft/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "raft/build/classes/java/test"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(test)}) == ["raft"]
