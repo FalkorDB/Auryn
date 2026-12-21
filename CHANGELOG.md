@@ -210,6 +210,16 @@ All notable changes to Auryn are documented here. The format is based on
   `mcp__auryn__*` after `auryn install` and `mcp__plugin_auryn_auryn__*` from the plugin.
 
 ### Fixed
+
+- **Test impact: Jest coverage of transformed code lands on the right lines.** Jest instruments the
+  output of a transformer that can't instrument (SWC, as Backstage's CLI uses) and keeps the
+  transform's source map in each file's coverage as `inputSourceMap`. Auryn read those positions
+  as the file's own, but the generated code has other lines (types and comments are gone), so
+  coverage went to the wrong lines and functions: on Backstage, every recorded file was off, and a
+  change to a tested function could select no test. Positions now go back through the map first,
+  as istanbul-lib-source-maps does (a new dependency-free reader in `auryn.core.sourcemap`); a
+  location that doesn't map is left out. Checked on Backstage: each test file's lines now equal
+  Jest's own remapped report.
 - **Tcl reader (`auryn-tcl`): static `{*}{...}` expansion, `try`/`coroutine`/`fileevent` scripts, quoted `switch` bodies, CRLF continuations, and `walk_concat` trimming (#1092).** Expand static `{*}{...}` lists when extracting commands, track script positions for `coroutine`, `fileevent`, and `try` handlers/variables, scan quoted `switch` branch bodies containing `$`, handle `\r\n` line continuations and `[` comments in the reader, and clamp/trim non-empty fragments in `walk_concat`.
 - **Test-impact analysis: `.gitmodules` edge cases, deleted test files, unmeasured type-only modules.** A `.gitmodules` `path` key in any case, or continued with a backslash, still marks a submodule (a comment line or a comment holding the backslash doesn't continue). A deleted `test_x.py`, `x_test.py` or `x_test.go` is recognized as a deleted test by its name, while a deleted fixture under `tests/` still selects its folder's tests. A changed module with only non-callable symbols (an enum, a type) that no coverage run measured and nothing imports now selects its folder's tests, or the whole suite at the top of the repository, instead of nothing.
 - Benchmark gate: the graph digest that checks a repeated run builds the same graph now skips `test_secs`. Measured test times differ between runs, so the `tia_collect` stage failed its repeat check on every run.
