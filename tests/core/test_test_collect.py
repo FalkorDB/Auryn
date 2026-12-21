@@ -1624,3 +1624,17 @@ def test_a_package_named_src_is_not_a_module(tmp_path):
     classes = tmp_path / "target/test-classes"
     classes.mkdir(parents=True)
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_test_sources_another_project_compiles_are_not_a_module(tmp_path):
+    """A root project that compiles `shared/src/test/java` (srcDirs) into its own build/, and a
+    package path shaped like a source root (`org/src/util/java`): the root's classes count."""
+    (tmp_path / "build.gradle").write_text("")
+    classes = tmp_path / "build/classes/java/test"
+    classes.mkdir(parents=True)
+    tests = [tmp_path / "shared/src/test/java/org/x/FooTest.java",
+             tmp_path / "src/test/java/org/src/util/java/BarTest.java"]
+    for t in tests:
+        t.parent.mkdir(parents=True)
+        t.write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], set(map(str, tests))) == []

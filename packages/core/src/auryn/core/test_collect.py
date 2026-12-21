@@ -1668,24 +1668,32 @@ def _jvm_source_root_of(d: str, f: str) -> bool:
 
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
     """The modules of `test_files` -- tests that ran -- none of `class_dirs` belongs to: built
-    somewhere we don't read, so their coverage would be lost. A module is the nearest folder with a
-    pom.xml or build.gradle, or whose `src/` holds the test: a Gradle build can configure every
-    module from the root's build file (Kafka's does). Modules the run didn't include (a profile, an
-    example) aren't checked."""
+    somewhere we don't read, so their coverage would be lost. A test's classes may be in the build
+    folder (build/ or target/) of the nearest folder with a pom.xml or build.gradle, or of the folder
+    whose `src/<set>/<language>/` holds it: a Gradle build can configure every module from the
+    root's build file (Kafka's does). Either one is enough, so an unusual layout (a package named
+    `src`, test sources compiled by another project) is never rejected. Modules the run didn't
+    include (a profile, an example) aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
+
+    def builds_in(d: str) -> bool:
+        return any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
+                   for c in class_dirs)
+
     for f in test_files:
         f = os.path.abspath(f)
+        holders = []  # the folders the test's classes may be built in, nearest first
         d = os.path.dirname(f)
-        while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
-                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")) \
-                and not _jvm_source_root_of(d, f):
+        while d.startswith(top):
+            if _jvm_source_root_of(d, f) and not holders:
+                holders.append(d)
+            if any(os.path.exists(os.path.join(d, b)) for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+                holders.append(d)
+                break
             d = os.path.dirname(d)
-        if not d.startswith(top):
-            continue
-        if not any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
-                   for c in class_dirs):
-            out.add(os.path.relpath(d, top))
+        if holders and not any(builds_in(h) for h in holders):
+            out.add(os.path.relpath(holders[0], top))
     return sorted(out)
 
 
