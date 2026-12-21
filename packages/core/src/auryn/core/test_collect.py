@@ -1401,9 +1401,16 @@ _JAVA_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)", re.M)
 _GRADLE_INIT = """\
 allprojects {
     tasks.withType(Test).configureEach {
-        jvmArgs(%s)
-        // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
-        doFirst { def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false }
+        // a provider, not added jvmArgs: a build that assigns `jvmArgs = [...]` after this runs
+        // (Kafka's does) would drop the agents, and its tests would record nothing
+        def aurynArgs = [%s]
+        jvmArgumentProviders.add({ aurynArgs } as CommandLineArgumentProvider)
+        doFirst {
+            // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
+            def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false
+            // again here: the build may set its own after this configuration
+            ignoreFailures = true
+        }
         ignoreFailures = true
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
@@ -1652,22 +1659,48 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
         or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
+# a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a
+# false match only names a class file that won't be there
+_JVM_TYPE = re.compile(r"\b(?:class|interface|enum|record|object|trait)\s+([\w$]+)")
+_JVM_SOURCE_ROOT = re.compile(r"(^|/)src/[^/]+/(java|kotlin|scala|groovy)/")
+
+
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
-    """The modules (the nearest folder with a pom.xml or build.gradle) of `test_files` -- tests that
-    ran -- none of `class_dirs` belongs to: built somewhere we don't read, so their coverage would
-    be lost. Modules the run didn't include (a profile, an example) aren't checked."""
+    """The modules of `test_files` -- tests that ran -- whose compiled classes none of
+    `class_dirs` holds: built somewhere we don't read, so their coverage would be lost. A test is
+    found by a class file of a type it declares (its package and type name, in any class
+    directory), whatever the layout: a module configured from the root's build file (Kafka's), test
+    sources another project compiles, a package named `src`. Failing that, a class directory in the
+    build folder (build/ or target/) of any folder above the test counts. Tests outside `cwd`, or
+    the run didn't include, aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
+    roots = [os.path.abspath(c) for c in class_dirs]
     for f in test_files:
-        d = os.path.dirname(os.path.abspath(f))
-        while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
-                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
-            d = os.path.dirname(d)
-        if not d.startswith(top):
+        f = os.path.abspath(f)
+        if not f.startswith(top + os.sep):
             continue
-        if not any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
-                   for c in class_dirs):
-            out.add(os.path.relpath(d, top))
+        text = ""
+        with contextlib.suppress(OSError):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        m = re.search(r"^\s*package\s+([\w.]+)", text, re.M)
+        pkg = m.group(1).split(".") if m else []
+        names = set(_JVM_TYPE.findall(text)) | {os.path.splitext(os.path.basename(f))[0]}
+        if any(os.path.exists(os.path.join(c, *pkg, n + ".class")) for c in roots for n in names):
+            continue
+        # else a class directory in the build folder of a folder on the way up to, and including,
+        # the nearest one with a build file (a root build file may configure the module below it)
+        d, owned = os.path.dirname(f), False
+        while d.startswith(top) and not owned:
+            owned = any(c.startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep)) for c in roots)
+            if any(os.path.exists(os.path.join(d, b)) for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+                break
+            d = os.path.dirname(d)
+        if not owned:  # named by its module: the folder holding its outermost src/<set>/<language>/
+            rel = os.path.relpath(f, top).replace(os.sep, "/")
+            m = _JVM_SOURCE_ROOT.search(rel)
+            out.add(rel[:m.start()] or "." if m else os.path.dirname(rel) or ".")
     return sorted(out)
 
 

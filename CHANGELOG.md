@@ -211,6 +211,7 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 
+- **Test impact on Gradle builds that set their own test JVM arguments or configure every module from the root.** A build that assigns `jvmArgs = [...]` on its test tasks (Kafka's does) dropped the JaCoCo and Auryn agents, so its tests ran but recorded nothing; the agents now ride on `jvmArgumentProviders`, and failures are ignored again when the task runs. A module without a build file of its own is the folder whose `src/` holds its tests, so its classes under `<module>/build` are found. On Kafka's `raft` module: 842 tests recorded, and a planted quorum bug selects 106, 7 of which fail.
 - **Test impact: Jest coverage of transformed code lands on the right lines.** Jest instruments the
   output of a transformer that can't instrument (SWC, as Backstage's CLI uses) and keeps the
   transform's source map in each file's coverage as `inputSourceMap`. Auryn read those positions
