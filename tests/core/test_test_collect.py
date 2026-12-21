@@ -1779,3 +1779,28 @@ def test_the_source_set_a_class_was_compiled_for_picks_its_source(tmp_path):
     assert test_collect._jvm_source(src, index, str(tmp_path)) == "streams/src/testFixtures/java/org/x/Smoke.java"
     with pytest.raises(ValueError, match="could be any of"):  # two test source sets: still can't tell
         test_collect._jvm_source(f"{tmp_path}/streams/build/classes/java/test!{rel}", index, str(tmp_path))
+
+
+def test_package_folders_name_neither_a_resource_folder_nor_a_source_set(tmp_path):
+    """Only the folder a package path starts in says where a source is: a package `org.src.test.resources`
+    or `org.src.main` is just a package."""
+    rel = "org/src/test/resources/Foo.java"
+    index = {rel: [f"a/src/main/java/{rel}", f"b/src/main/java/{rel}"]}
+    src = f"{tmp_path}/a/build/classes/java/main!{rel}"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == f"a/src/main/java/{rel}"
+    rel = "org/src/main/Foo.java"
+    index = {rel: [f"m/src/main/java/{rel}", f"m/src/test/java/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/m/build/classes/java/main!{rel}", index, str(tmp_path)) \
+        == f"m/src/main/java/{rel}"
+    assert test_collect._jvm_unread_project_classes(
+        ["org/src/test/resources/Foo"], {"org/src/test/resources/Foo.java": [f"a/src/main/java/org/src/test/resources/Foo.java"]}) \
+        == ["org/src/test/resources/Foo"]
+
+
+@pytest.mark.parametrize(("classdir", "source_set"), [
+    ("m/build/classes/java/testFixtures", "testFixtures"), ("m/build/classes/kotlin/main/", "main"),
+    ("m/target/classes", "main"), ("m/target/test-classes", "test"), ("target/classes", "main"),
+    ("m/out/classes", None), ("m/build/custom", None)])
+def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set):
+    """Maven's `target/classes` holds `src/main`, not a `src/classes`; an unknown layout names none."""
+    assert test_collect._jvm_source_set(classdir) == source_set

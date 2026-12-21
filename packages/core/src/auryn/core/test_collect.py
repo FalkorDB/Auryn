@@ -1582,7 +1582,7 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     paths = index.get(rel, [])
     # a copy kept as a test resource (Kafka's test plugins copy real classes) is data, not what the
     # build compiled: the real source wins
-    paths = [p for p in paths if not _JVM_RESOURCE.search(p)] or paths
+    paths = [p for p in paths if not _jvm_resource(p, rel)] or paths
     if len(paths) <= 1 or not classdir:
         return paths[0] if len(paths) == 1 else None
     where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")
@@ -1596,8 +1596,8 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
         # several modules under the same parent (Kafka's streams/upgrade-system-tests-NN/src/test/...
         # beside streams/src/testFixtures/...): the build's source-set directory names the source set
         # it compiled (build/classes/java/testFixtures -> src/testFixtures/)
-        source_set = os.path.basename(os.path.normpath(classdir))
-        named = [p for p in found if f"/src/{source_set}/" in f"/{p}" or p.startswith(f"src/{source_set}/")]
+        source_set = _jvm_source_set(classdir)
+        named = [p for p in found if source_set and f"/src/{source_set}/" in "/" + _jvm_source_root(p, rel)]
         found = named or found
     if len(found) > 1:
         raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
@@ -1669,12 +1669,41 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
 _JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
 
 
+def _jvm_source_root(path: str, key: str) -> str:
+    """The folder a JVM source's package path starts in (`m/src/main/java/` for `org/x/Foo.java`):
+    what names its source set or a resource folder, never its package's own folders. By name alone
+    (`*/Foo.java`), its folder."""
+    rel = key[2:] if key.startswith("*/") else key
+    if key.startswith("*/") or not path.endswith(rel):
+        return path.rpartition("/")[0] + "/"
+    return path[:len(path) - len(rel)]
+
+
+def _jvm_resource(path: str, key: str) -> bool:
+    return bool(_JVM_RESOURCE.search(_jvm_source_root(path, key)))
+
+
+# the source set a class directory holds: Gradle's build/classes/<language>/<set>, Maven's
+# target/classes and target/test-classes
+_JVM_CLASSDIR_SET = re.compile(r"(?:^|/)build/classes/[^/]+/([^/]+)/?$")
+_MAVEN_CLASSDIR_SET = {"classes": "main", "test-classes": "test"}
+
+
+def _jvm_source_set(classdir: str) -> str | None:
+    norm = classdir.replace(os.sep, "/").rstrip("/")
+    m = _JVM_CLASSDIR_SET.search(norm)
+    if m:
+        return m.group(1)
+    parent, _, last = norm.rpartition("/")
+    return _MAVEN_CLASSDIR_SET.get(last) if parent.rpartition("/")[2] == "target" else None
+
+
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     """The classes that ran without a class file read whose source is the project's: built somewhere
     not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
     those compiled at run time from sources kept as test resources."""
     def project(key):
-        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
+        return any(not _jvm_resource(p, key) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
         any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
         or (n.endswith("Kt") and project(n[:-2] + ".kt"))))
