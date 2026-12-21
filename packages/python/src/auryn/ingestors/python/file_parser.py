@@ -155,7 +155,9 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                 elif isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith)) or type(node).__name__ == "TryStar":
                     # a guarded import at module level (`try: import x`, `if TYPE_CHECKING:`) is one too
                     for inner in _guarded_imports(node):
-                        module.imports.extend(_imports(inner, dotted, module.is_package))
+                        for imp in _imports(inner, dotted, module.is_package):
+                            imp.guarded = True
+                            module.imports.append(imp)
                 elif isinstance(node, ast.ClassDef):
                     module.classes.append(_class(node, src, http_imports))
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

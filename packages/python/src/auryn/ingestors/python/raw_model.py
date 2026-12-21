@@ -32,6 +32,9 @@ class RawImport:
     target: str
     is_module: bool
     aliased: bool = False
+    # inside a module-level `if` / `try` / `with`: an import edge, but a binding an unguarded
+    # import of the same name wins (`if TYPE_CHECKING: from stub import f` beside the real one)
+    guarded: bool = False
 
 
 @dataclass

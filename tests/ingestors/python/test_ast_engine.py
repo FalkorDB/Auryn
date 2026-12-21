@@ -579,3 +579,14 @@ def test_guarded_module_level_imports_are_imports():
         "    def g():\n        import re\n",
         "pkg/m.py")
     assert [i.target for i in module.imports] == ["os", "tests.test_a.LIMIT", "json", "csv"]
+
+
+def test_a_guarded_import_does_not_rebind_a_name_the_real_import_binds():
+    """`if TYPE_CHECKING: from pkg.stub import helper` beside `from pkg.real import helper`: both
+    are import edges, but `helper()` calls the real one, whichever comes last."""
+    module = parse_module("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.stub import helper\n"
+                          "from pkg.real import helper\n", "pkg/m.py")
+    assert [(i.target, i.guarded) for i in module.imports] == [
+        ("typing.TYPE_CHECKING", False), ("pkg.stub.helper", True), ("pkg.real.helper", False)]
+    binding = {imp.local: imp for imp in sorted(module.imports, key=lambda i: not i.guarded)}
+    assert binding["helper"].target == "pkg.real.helper"
