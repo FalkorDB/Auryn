@@ -2342,7 +2342,7 @@ def test_gitmodules_paths_in_any_case_and_continued_are_submodules(tmp_path):
     # a comment holds the backslash (no continuation); lines split at newlines only
     (tmp_path / ".gitmodules").write_text(
         '[submodule "e"]\n\turl = ../e # note \\\n\tpath = deps/e\n'
-        '[submodule "f"]\n\tpath = "deps/f\u2028g"\n')
+        '[submodule "f"]\n\tpath = "deps/f\u2028g"\n', encoding="utf-8")
     assert test_impact._is_submodule(str(tmp_path), "deps/e")
     assert test_impact._is_submodule(str(tmp_path), "deps/f\u2028g")
 
