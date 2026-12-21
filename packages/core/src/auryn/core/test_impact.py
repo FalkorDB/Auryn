@@ -2094,7 +2094,10 @@ def _source_files(root) -> list[str] | None:
         return None
     if callable(root):
         files = getattr(root, "files", None)
-        return list(files()) if files else None
+        try:
+            return list(files()) if files else None
+        except Exception:  # noqa: BLE001 -- a side that can't be listed: unknown, not a failure
+            return None
     try:  # a checkout: its files, tracked or not (ignored ones aside), wherever they are
         env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
         listing = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -2171,6 +2174,98 @@ def _string_lines(text: str) -> set[int]:
     return out
 
 
+def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
+    """Whether changed lines of a Cython or Python module can run while it's imported: a change
+    inside a function that what runs at import reaches by name -- module-level statements, a
+    `def` header (its defaults), a decorator, a class body, transitively through the bodies of the
+    functions they name (`initialize()`, `FUNCS = [f]`) -- or to a C declaration one of those names.
+    Names are matched as written, whatever they refer to: more is reached, never less. None if it
+    can't be read."""
+    import io
+    import tokenize
+
+    narrowable = _function_lines(text)
+    if narrowable is None:
+        return None
+    logical: list[tuple[int, int, int, list[str]]] = []  # (first line, last line, indentation, its names)
+    try:
+        cur: list[tokenize.TokenInfo] = []
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING):
+                continue
+            if tok.type == tokenize.ENDMARKER:
+                break
+            if tok.type == tokenize.NEWLINE:
+                if cur:
+                    logical.append((cur[0].start[0], tok.start[0], cur[0].start[1],
+                                    [t.string for t in cur if t.type == tokenize.NAME]))
+                cur = []
+            else:
+                cur.append(tok)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    lines = text.split("\n")
+    owner: dict[int, str] = {}       # a line of a function's body (or header) -> that function's name
+    defined_by: dict[int, str] = {}  # a function's header line -> the name it defines
+    body_names: dict[str, set[str]] = defaultdict(set)
+    reached: set[str] = set()
+    stack: list[tuple[int, str | None]] = []  # enclosing blocks: (indentation, the function's name, if one)
+    for lo, hi, col, names in logical:
+        while stack and stack[-1][0] >= col:
+            stack.pop()
+        fn = next((n for _, n in reversed(stack) if n), None)
+        header = _CYTHON_FUNCTION.match(lines[lo - 1]) or (
+            names[:1] == ["cdef"] and "(" in " ".join(lines[lo - 1:hi]) and lines[hi - 1].rstrip().endswith(":"))
+        name = None
+        if header:
+            code = " ".join(lines[lo - 1:hi])
+            name = (re.findall(r"(\w+)\s*\(", code) or [None])[0]
+        for n in range(lo, hi + 1):
+            if fn:
+                owner[n] = fn
+            elif name:
+                defined_by[n] = name
+        if fn:
+            body_names[fn].update(names)
+        elif lo not in narrowable:  # runs at import (a def header's defaults too): what it names is reached
+            reached.update(x for x in names if x != name)
+        if lines[hi - 1].rstrip().endswith(":") or re.search(r":\s*(#.*)?$", lines[hi - 1]):
+            stack.append((col, name if header else None))
+    todo = list(reached)
+    while todo:
+        for x in body_names.get(todo.pop(), ()):
+            if x not in reached:
+                reached.add(x)
+                todo.append(x)
+    for n in changed:
+        if owner.get(n) in reached or defined_by.get(n) in reached:
+            return True
+        if n not in owner and n not in defined_by and n in narrowable:  # a C declaration
+            words = re.findall(r"[A-Za-z_]\w*", lines[n - 1].split("#")[0]) if n <= len(lines) else []
+            if reached & set(words):
+                return True
+    return False
+
+
+def _includes(text: str) -> list[str] | None:
+    """The files a Cython source `include`s (the string after an `include` at a line's start,
+    however the line is continued). None if it can't be tokenized."""
+    import io
+    import tokenize
+
+    out: list[str] = []
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT)]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    for i, t in enumerate(toks[:-1]):
+        if t.type == tokenize.NAME and t.string == "include" and (i == 0 or toks[i - 1].type == tokenize.NEWLINE) \
+                and toks[i + 1].type == tokenize.STRING:
+            out.append(toks[i + 1].string.strip("\"'"))
+    return out
+
+
 def _names_in_code(text: str) -> set[str] | None:
     """The names a Cython or Python file uses in its code -- not in its comments or strings, where a
     module's name may be an ordinary word ("histogram"). None if it can't be tokenized."""
@@ -2228,10 +2323,12 @@ def _python_use_at_import(text: str, dotted: str, package_init: bool = False) ->
                     member_names.add(a.asname or a.name)
                 elif a.name == stem:  # `from pkg import _fast`
                     names.add(a.asname or a.name)
+                    member_names.add(a.asname or a.name)
         elif isinstance(node, ast.Import):
             for a in node.names:
                 if a.name == dotted or a.name.endswith("." + stem):
                     names.add(a.asname or a.name.split(".")[0])
+                    member_names.add(a.asname or a.name.split(".")[0])
     for node in ast.walk(tree):  # `importlib.import_module("pkg._fast")`: a use no import names
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and (
                 node.value in (stem, dotted) or node.value.endswith("." + stem)):
@@ -2263,8 +2360,9 @@ def _python_use_at_import(text: str, dotted: str, package_init: bool = False) ->
             todo.extend(node.decorator_list + node.bases + node.keywords + node.body)
             continue
         for sub in ast.walk(node):
-            if isinstance(sub, ast.Call) and root(sub.func) in names:
-                return "called", member_names
+            if isinstance(sub, ast.Call) and (root(sub.func) in names or any(
+                    isinstance(n, ast.Name) and n.id in names for n in ast.walk(sub.func))):
+                return "called", member_names  # `enet(1)`, `getattr(_fast, "enet")(1)`
             if isinstance(sub, ast.Name) and sub.id in names:
                 use = "passed"
             if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in names:  # `__all__`
@@ -2273,10 +2371,11 @@ def _python_use_at_import(text: str, dotted: str, package_init: bool = False) ->
 
 
 
-def _imported_from(path: str, names: set[str], files: list[str], root) -> bool:
+def _imported_from(path: str, names: set[str] | None, files: list[str], root) -> bool:
     """Whether another Python file imports one of `names` from module `path` (`from pkg.solver
-    import enet`), or may reach it through the module (`import pkg.solver` / `from pkg import
-    solver`, then `solver.enet`). A file that can't be parsed: it may."""
+    import enet`, `from pkg.solver import *`), or may reach it through the module (`import
+    pkg.solver` / `from pkg import solver`, then `solver.enet`). `names` None: any import of the
+    module at all. A file that can't be parsed: it may."""
     import ast
 
     stem = posixpath.splitext(posixpath.basename(path))[0]
@@ -2286,7 +2385,7 @@ def _imported_from(path: str, names: set[str], files: list[str], root) -> bool:
         if g == path or not g.endswith(".py"):
             continue
         text = _read(root, g) or ""
-        if stem not in text or not any(n in text for n in names):
+        if stem not in text:
             continue
         try:
             tree = ast.parse(text)
@@ -2297,13 +2396,13 @@ def _imported_from(path: str, names: set[str], files: list[str], root) -> bool:
             if isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 if mod == stem or mod.endswith("." + stem):
-                    if any(a.name in names or a.name == "*" for a in node.names):
+                    if names is None or any(a.name in names or a.name == "*" for a in node.names):
                         return True
                 aliases |= {a.asname or a.name for a in node.names if a.name == stem}
             elif isinstance(node, ast.Import):
                 aliases |= {a.asname or a.name.split(".")[0] for a in node.names
                             if a.name == stem or a.name.endswith("." + stem)}
-        if aliases and any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(tree)):
+        if aliases and (names is None or any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(tree))):
             return True
     return False
 
@@ -2327,21 +2426,24 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
     olds, news = _changed_lines(old, new)
     if not (olds or news) or not olds <= old_fn or not news <= new_fn:
         return None
+    if _changes_reached_at_import(old, olds) is not False or _changes_reached_at_import(new, news) is not False:
+        return None  # what its import runs reaches what changed
     files = _source_files(source_root)
     if files is None:
         return None
     dotted = _CYTHON_SOURCE.sub("", path).replace("/", ".")
     stem = dotted.rsplit(".", 1)[-1]
     word = re.compile(rf"\b{re.escape(stem)}\b")
-    base = posixpath.basename(path)
+    bases = {posixpath.basename(path), posixpath.basename(path).removesuffix(".tp")}
     for f in files:
         if _CYTHON_SOURCE.search(f) and _CYTHON_SOURCE.sub("", f) != _CYTHON_SOURCE.sub("", path):
             text = _read(source_root, f) or ""
             if not word.search(text):
                 continue
             names = _names_in_code(text)  # a `cimport` names it in code; an `include` by its file name
-            if names is None or stem in names or re.search(
-                    rf"""^[ \t]*include[ \t]+["'][^"']*\b{re.escape(base)}["']""", text, re.M):
+            included = _includes(text)
+            if names is None or included is None or stem in names or any(
+                    posixpath.basename(i) in bases for i in included):
                 return None
     # the graph's name for it: the dotted path, less any folders above the package (src/)
     parts, mid = dotted.split("."), None
@@ -2370,7 +2472,9 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
         if not spans.get(f) and use is not None:
             return None  # imports it but has no code selection can take as changed
         if members and _imported_from(f, members, files, source_root):
-            return None  # a member it imported is imported from it in turn: not followed
+            return None  # a name it bound to it is imported from it in turn: not followed
+        if use == "passed" and _imported_from(f, None, files, source_root):
+            return None  # a test file handing it to a value another module may import
         users.update((s.id, s) for s in spans.get(f, ()))
     for cid, is_module in graph.ro_query(
             "MATCH (c:Entity)-[:CALLS]->(f:Entity) WHERE f.id = $id OR f.id STARTS WITH $prefix "

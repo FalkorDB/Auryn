@@ -2664,6 +2664,19 @@ def test_cython_function_bodies_are_told_from_code_run_at_import():
     assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is narrowable
 
 
+@pytest.mark.parametrize(("source", "changed", "reached"), [
+    # a function the module's import calls, directly or through another: its body runs at import
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = initialize()\n", 2, True),
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = 1\n", 2, False),
+    ("def f():\n    return 1\n\n\nFUNCS = [f]\n", 2, True),                     # handed on at import
+    ("def f(x=None):\n    return 1\n\n\ndef g(y=f()):\n    return y\n", 2, True),  # a default calls it
+    ("cdef enum:\n    FREQ = 10\n\nN = FREQ * 2\n", 2, True),                       # a C constant used at import
+    ("cdef enum:\n    FREQ = 10\n\n\ndef f():\n    return FREQ\n", 2, False),       # used only when called
+])
+def test_a_cython_change_the_import_reaches_runs_at_import(source, changed, reached):
+    assert test_impact._changes_reached_at_import(source, {changed}) is reached
+
+
 def _cython_project(tmp_path):
     old, new = tmp_path / "old", tmp_path / "new"
     for root in (old, new):
@@ -2755,6 +2768,21 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
     assert not narrowed(run(reader))
     reader.files = lambda: test_impact._source_files(str(root))
     assert narrowed(run(reader))
+
+    def broken():
+        raise OSError("git ls-tree failed")
+
+    reader.files = broken  # a listing that fails: not narrowed, no error
+    assert not narrowed(run(reader))
+    # a function the module's own import calls: not narrowed
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text() + "\nSTATE = enet(0)\n")
+    assert not narrowed(run())
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text().replace("\nSTATE = enet(0)\n", ""))
+    assert narrowed(run())
     # a change run at import: not narrowed
     _change(root, "cdef int N = 5\n", "cdef int N = 6\n")
     n = _CYTHON.split("\n").index("cdef int N = 5") + 1
@@ -2777,7 +2805,8 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
                     ("pkg/other.py", "import importlib\n\n\ndef other(x):\n    return importlib.import_module('pkg._fast')\n"),
                     ("pkg/__init__.py", "from pkg._fast import enet\n"),
                     ("pkg/__init__.py", "from . import _fast as extension\n"),
-                    ("pkg/consumer.py", "from pkg.solver import enet\n")):  # solver's import, re-exported
+                    ("pkg/consumer.py", "from pkg.solver import enet\n"),  # solver's import, re-exported
+                    ("pkg/consumer.py", "from pkg.solver import *\n")):    # ... through a wildcard
         (root / f).write_text(text)
         assert not narrowed(run()), text
         if plain[f] is None:
@@ -2785,21 +2814,35 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
         else:
             (root / f).write_text(plain[f])
     assert narrowed(run())
+    # the module itself bound under another name: followed too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast as backend\n\n\ndef other(x):\n    return x\n")
+    assert narrowed(run())
+    (root / "pkg" / "consumer.py").write_text("from pkg.other import backend\n")
+    assert not narrowed(run())
+    (root / "pkg" / "consumer.py").unlink()
+    (root / "pkg" / "other.py").write_text(plain["pkg/other.py"])
     # a test file naming it at import (`parametrize`) hands it to its own tests: still narrowed;
     # one running it at import makes a value other test files may import: not narrowed
     test_file = root / "pkg" / "tests" / "test_solver.py"
     kept = test_file.read_text()
     test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nLIMIT = enet(1)\n")
     assert not narrowed(run())
+    test_file.write_text(kept + "\n\nfrom pkg import _fast\nLIMIT = getattr(_fast, 'enet')(1)\n")
+    assert not narrowed(run())
     test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nFUNCS = [enet]\n")
     assert narrowed(run())
+    more = root / "pkg" / "tests" / "test_more.py"  # ... unless another module imports from that test file
+    more.write_text("from pkg.tests.test_solver import FUNCS\n")
+    assert not narrowed(run())
+    more.unlink()
     # another Cython source naming it in a comment or a string: still narrowed
     (root / "pkg" / "_other.pyx").write_text("# unlike _fast, this one\ncdef str NOTE = 'see _fast'\n")
     assert narrowed(run())
     # naming it in code (a cimport) or including its file: not narrowed
     (root / "pkg" / "_other.pyx").write_text("# see _fast.pyx\n")  # its file name in a comment
     assert narrowed(run())
-    for text in ("from pkg._fast cimport clip\n", "from pkg cimport _fast\n", 'include "_fast.pyx"\n'):
+    for text in ("from pkg._fast cimport clip\n", "from pkg cimport _fast\n", 'include "_fast.pyx"\n',
+                 'include \\\n    "_fast.pyx"\n'):
         (root / "pkg" / "_other.pyx").write_text(text)
         assert not narrowed(run()), text
 
