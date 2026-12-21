@@ -1666,12 +1666,13 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
-# Where a JVM source sits, from the folders above its package path (`key` names that path:
-# `org/x/Foo.java`): a resource folder (src/<set>/resources/, at any depth above it: Kafka's test
-# plugins keep copies of real classes there as data) or a source set's root (src/<set>/<language>/
-# right above it). Neither for anything else -- a custom root, a file found by name alone
-# (`*/Foo.kt`), a file outside its package's folders: unknown, so no tie-break drops it.
-_JVM_RESOURCE_ROOT = re.compile(r"(?:^|/)src/[^/]+/resources/")
+# Where a JVM source sits: the first standard root above its package path (or anywhere in its path,
+# for a file outside its package's folders or found by name alone): src/<set>/<language>/ for a
+# source set's code, src/<set>/resources/ for data -- Kafka's test plugins keep copies of real
+# classes there, compiled while tests run. Folders below a root (a package's own, `org/src/main/`)
+# are never read as one. The source-set tie-break needs a language root right above the package
+# path: any other layout (a custom root) leaves the ambiguity.
+_JVM_SOURCE_LAYOUT = re.compile(r"(?:^|/)src/([^/]+)/(java|kotlin|scala|groovy|resources)/")
 _JVM_LANGUAGE_ROOT = re.compile(r"(?:^|/)src/([^/]+)/(?:java|kotlin|scala|groovy)/$")
 
 
@@ -1682,9 +1683,10 @@ def _jvm_above_package(path: str, key: str) -> str | None:
 
 
 def _jvm_resource(path: str, key: str) -> bool:
-    """A copy kept in a resource folder above its package path."""
+    """A copy kept as data: the first standard root above its package path is a resource folder."""
     above = _jvm_above_package(path, key)
-    return above is not None and bool(_JVM_RESOURCE_ROOT.search(above))
+    m = _JVM_SOURCE_LAYOUT.search(path if above is None else above)
+    return bool(m and m.group(2) == "resources")
 
 
 def _jvm_source_set_of(path: str, key: str) -> str | None:

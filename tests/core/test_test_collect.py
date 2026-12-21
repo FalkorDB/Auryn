@@ -1805,6 +1805,14 @@ def test_package_folders_name_neither_a_resource_folder_nor_a_source_set(tmp_pat
         ["resources/Foo"], {"resources/Foo.java": ["m/src/test/resources/Foo.java"]}) == ["resources/Foo"]
     assert test_collect._jvm_unread_project_classes(
         ["org/x/Foo"], {"org/x/Foo.java": ["m/src/test/resources/plugins/org/x/Foo.java"]}) == []
+    # a flat fixture: a resource file outside its package's folders
+    assert test_collect._jvm_unread_project_classes(
+        ["org/x/Foo"], {"org/x/Foo.java": ["m/src/test/resources/Foo.java"]}) == []
+    # a `resources` folder below a Kotlin root is the package's, not a resource folder
+    rel = "org/x/Foo.kt"
+    index = {rel: [f"a/src/main/kotlin/src/test/resources/{rel}", f"b/src/main/kotlin/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/kotlin/main!{rel}", index, str(tmp_path)) \
+        == f"a/src/main/kotlin/src/test/resources/{rel}"
 
 
 def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
