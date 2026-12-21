@@ -102,6 +102,12 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+Google Antigravity users can install the plugin from an Auryn checkout with
+`agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
+from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
+setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
+from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
+
 Restart your agent and ask:
 
 > **You:** What breaks if I change the signature of `charge_card`?
