@@ -665,7 +665,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
         data, junit, js = os.path.join(tmp, ".coverage"), os.path.join(tmp, "junit.xml"), os.path.join(tmp, "cov.json")
         run = run_cmd(junit)
-        env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1"})  # leave the tree clean
+        # COVERAGE_CORE=ctrace: coverage.py's sys.monitoring core (the default from Python 3.14, or a
+        # project's own COVERAGE_CORE=sysmon) records a line once per process, so with per-test
+        # contexts only the first test to run a line would be credited with it
+        env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1",  # leave the tree clean
+                       "COVERAGE_CORE": "ctrace"})
         lst = _sh(listing, cwd, env, r.timeout)
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")

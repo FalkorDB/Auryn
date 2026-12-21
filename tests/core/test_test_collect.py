@@ -216,6 +216,37 @@ def test_family_times_need_every_listed_case():
     assert test_collect._family_times(["x", "x"], [("x", 1.0), ("x", 2.0)]) == {"x": 3.0}
 
 
+def test_pytest_credits_a_shared_line_to_every_test_that_runs_it(tmp_path, monkeypatch):
+    """coverage.py's sys.monitoring core (Python 3.14's default, or a project's COVERAGE_CORE)
+    records a line once: only the first test running it would be credited."""
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("COVERAGE_CORE", "sysmon")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            from pkg.lib import one
+
+
+            def test_a():
+                assert one() == 1
+
+
+            def test_b():
+                assert one() == 1
+
+
+            def test_c():
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
+
+
 def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
     pytest.importorskip("pytest_cov")
     monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
