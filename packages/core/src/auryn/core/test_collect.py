@@ -1440,7 +1440,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         sources = _jvm_source_index(repo_root)
         includes = _jvm_includes(repo_root, cwd)
         # JaCoCo's agent first: Auryn's wraps the classes JaCoCo instrumented (see Wrap.java)
-        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes}",
+        # classdumpdir: the bytes each class ran as, for a class rewritten after compiling (a shadow
+        # jar's relocation), whose compiled file no longer matches the run (see Analyze)
+        dump = os.path.join(tmp, "dump")
+        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes},classdumpdir={dump}",
                 f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}",
                 # one test at a time: coverage is read from probes every test shares (a system
                 # property overrides junit-platform.properties)
@@ -1483,6 +1486,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
             fh.writelines(f"events {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".events"))
+            fh.write(f"dump {dump}\n")
         ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
         if ana.returncode != 0:
             raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")

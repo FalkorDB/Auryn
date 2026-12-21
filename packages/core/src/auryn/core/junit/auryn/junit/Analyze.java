@@ -37,7 +37,10 @@ import org.jacoco.core.data.ExecutionDataStore;
  *   java -cp ... auryn.junit.Analyze SPEC OUT.json
  *
  * SPEC lists one `classes DIR` (compiled classes of the project: the only ones analyzed), `exec
- * FILE` or `events FILE` (the Listener's: `P` records, and `L` for the tests' classes) per line.
+ * FILE` or `events FILE` (the Listener's: `P` records, and `L` for the tests' classes), or `dump DIR`
+ * (JaCoCo's classdumpdir: the bytes each class ran as) per line. A class whose bytes differ from its
+ * compiled file -- rewritten after compiling, as a shadow jar's relocation does -- is analyzed from
+ * the bytes it ran as, and credited to the class directory that compiled it.
  * OUT.json is `{"tests": {id: {"DIR!pkg/Source.java": [lines]}}, "classes": {testClass: ["DIR!pkg/Source.java"]}}`:
  * a source named by the class directory its class file came from and its package path, as class files
  * name it, so two modules' same-named classes stay apart; `classes` gives each test class's source file
@@ -64,6 +67,7 @@ public final class Analyze {
         List<File> classDirs = new ArrayList<>();
         List<File> execs = new ArrayList<>();
         List<File> eventFiles = new ArrayList<>();
+        List<File> dumpDirs = new ArrayList<>();
         for (String line : Files.readAllLines(new File(args[0]).toPath(), StandardCharsets.UTF_8)) {
             if (line.startsWith("classes ")) {
                 classDirs.add(new File(line.substring(8)));
@@ -71,6 +75,8 @@ public final class Analyze {
                 execs.add(new File(line.substring(5)));
             } else if (line.startsWith("events ")) {
                 eventFiles.add(new File(line.substring(7)));
+            } else if (line.startsWith("dump ")) {
+                dumpDirs.add(new File(line.substring(5)));
             }
         }
         Map<String, List<File>> classFiles = new HashMap<>();
@@ -117,6 +123,20 @@ public final class Analyze {
                         Lines l = analyze(d, f, rootOf.get(f));
                         if (l != null) {  // null: no debug info
                             found.add(l);
+                        }
+                    }
+                    if (found.isEmpty()) {  // rewritten after compiling: the bytes it ran as
+                        for (File f : dumpedFor(d, dumpDirs)) {
+                            Set<File> roots = new java.util.LinkedHashSet<>();
+                            for (File c : classFiles.getOrDefault(d.getName(), new ArrayList<>())) {
+                                roots.add(rootOf.get(c));
+                            }
+                            for (File root : roots) {
+                                Lines l = analyze(d, f, root);
+                                if (l != null) {
+                                    found.add(l);
+                                }
+                            }
                         }
                     }
                     if (!found.isEmpty()) {
@@ -336,6 +356,20 @@ public final class Analyze {
             }
             if (id == d.getId()) {
                 out.add(f);
+            }
+        }
+        return out;
+    }
+
+    /** The class as it ran, dumped by JaCoCo as `pkg/Name.<16 hex digits of its id>.class`. */
+    private static List<File> dumpedFor(ExecutionData d, List<File> dumpDirs) {
+        List<File> out = new ArrayList<>();
+        String name = String.format("%s.%016x.class", d.getName(), d.getId());
+        for (File dir : dumpDirs) {
+            File f = new File(dir, name);
+            if (f.isFile()) {
+                out.add(f);
+                break;  // the same id is the same bytes
             }
         }
         return out;
