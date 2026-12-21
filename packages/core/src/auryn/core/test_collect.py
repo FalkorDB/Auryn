@@ -1659,41 +1659,35 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
         or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
-def _jvm_source_root_of(d: str, f: str) -> bool:
-    """`f` is under `d/src/<source set>/<language>/`: `d` is the module that holds it. A package
-    named `src` (`org/src/FooTest.java`) isn't followed by a source set and a language."""
-    parts = os.path.relpath(f, d).split(os.sep)
-    return len(parts) > 3 and parts[0] == "src" and parts[2] in ("java", "kotlin", "scala", "groovy")
-
-
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
-    """The modules of `test_files` -- tests that ran -- none of `class_dirs` belongs to: built
-    somewhere we don't read, so their coverage would be lost. A test's classes may be in the build
-    folder (build/ or target/) of the nearest folder with a pom.xml or build.gradle, or of the folder
-    whose `src/<set>/<language>/` holds it: a Gradle build can configure every module from the
-    root's build file (Kafka's does). Either one is enough, so an unusual layout (a package named
-    `src`, test sources compiled by another project) is never rejected. Modules the run didn't
-    include (a profile, an example) aren't checked."""
+    """The folders of `test_files` -- tests that ran -- whose compiled classes none of
+    `class_dirs` holds: built somewhere we don't read, so their coverage would be lost. A test is
+    found by its own class file (its package and file name, in any class directory), whatever the
+    layout: a module configured from the root's build file (Kafka's), test sources another project
+    compiles, a package named `src`. Failing that, a class directory in the build folder (build/
+    or target/) of any folder above the test counts. Tests the run didn't include aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
-
-    def builds_in(d: str) -> bool:
-        return any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
-                   for c in class_dirs)
-
+    roots = [os.path.abspath(c) for c in class_dirs]
     for f in test_files:
         f = os.path.abspath(f)
-        holders = []  # the folders the test's classes may be built in, nearest first
-        d = os.path.dirname(f)
-        while d.startswith(top):
-            if _jvm_source_root_of(d, f) and not holders:
-                holders.append(d)
-            if any(os.path.exists(os.path.join(d, b)) for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
-                holders.append(d)
-                break
+        stem = os.path.splitext(os.path.basename(f))[0]
+        pkg = ""
+        with contextlib.suppress(OSError):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                m = re.search(r"^\s*package\s+([\w.]+)", fh.read(), re.M)
+                pkg = m.group(1) if m else ""
+        rel = os.path.join(*pkg.split("."), stem + ".class") if pkg else stem + ".class"
+        if any(os.path.exists(os.path.join(c, rel)) for c in roots):
+            continue
+        d, owned = os.path.dirname(f), False
+        while d.startswith(top) and not owned:
+            owned = any(c.startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep)) for c in roots)
             d = os.path.dirname(d)
-        if holders and not any(builds_in(h) for h in holders):
-            out.add(os.path.relpath(holders[0], top))
+        if not owned:  # named by its module: the folder holding its `src/`, else the test's own
+            i = f.replace(os.sep, "/").rfind("/src/")
+            mod = f[:i] if i >= len(top) else os.path.dirname(f)
+            out.add(os.path.relpath(mod, top))
     return sorted(out)
 
 

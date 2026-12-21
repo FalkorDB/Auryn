@@ -1638,3 +1638,16 @@ def test_test_sources_another_project_compiles_are_not_a_module(tmp_path):
         t.parent.mkdir(parents=True)
         t.write_text("")
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], set(map(str, tests))) == []
+
+
+def test_a_test_is_found_by_its_own_class_file_whatever_the_layout(tmp_path):
+    """A settings-only root whose app/ compiles ../shared/src/test/java: no folder above the test
+    builds anything, but its class file is in app's classes."""
+    test = tmp_path / "shared/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == ["shared"]
+    (classes / "org/x/FooTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
