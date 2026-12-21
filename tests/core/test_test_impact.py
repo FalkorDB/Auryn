@@ -368,6 +368,30 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
     assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
 
 
+def test_a_test_modules_own_import_time_lines_are_its_tests(tmp_path):
+    """Importing a test module always imports its own file first: its top-level lines (an import,
+    a constant) belong to its tests, not to every test. A library module first imported under it
+    still counts for every test (it runs once, under whichever test module comes first)."""
+    (tmp_path / "pkg" / "tests").mkdir(parents=True)
+    (tmp_path / "pkg" / "lib.py").write_text("A = 1\n")
+    (tmp_path / "pkg" / "tests" / "test_a.py").write_text("import pkg.lib\nN = 2\n\n\ndef test_x():\n    pass\n")
+    mod = "pkg/tests/test_a.py"
+    test = mod + "::test_x"
+    files = {str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [""]}},
+             str(tmp_path / mod): {"contexts": {"1": [""], "2": [""], "6": [f"{test}|run"]}}}
+    cov = tmp_path / "cov.json"
+    cov.write_text(json.dumps({"files": files}))
+    imports = tmp_path / "imports.json"
+    imports.write_text(json.dumps({"files": {
+        str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [f"{mod}|import"]}},
+        str(tmp_path / mod): {"contexts": {"1": [f"{mod}|import"], "2": [f"{mod}|import"]}}}}))
+    everywhere: dict[str, set[int]] = {}
+    out = test_impact.read_pytest_json(str(cov), str(tmp_path), str(imports),
+                                       first_imports={mod: {mod, "pkg/lib.py"}}, everywhere=everywhere)
+    assert out == {test: {mod: {1, 2, 6}}}
+    assert everywhere == {"pkg/lib.py": {1}, mod: set()}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 
@@ -2101,6 +2125,31 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
         assert (sel.tests, sel.run_all) == ({}, []), path
 
 
+def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(graph, tmp_path):
+    """A changed import or constant at a test module's top level, or a function it runs there
+    (`LIMIT = make_limit()`): its own tests (its import ran it) and the tests of a test module
+    importing it (that import found it loaded: coverage can't tell), not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        "import os\n" + TESTS + "\n\ndef make_limit():\n    return 3\n\n\nLIMIT = make_limit()\n")
+    (root / "pkg" / "tests" / "test_uses.py").write_text(
+        "from pkg.tests.test_lib import LIMIT\n\n\ndef test_limit():\n    assert LIMIT == 3\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n")
+    repo.git.add(A=True)
+    repo.index.commit("tests", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    # test_lib.py's import ran lines 1, 2, 15 (make_limit's body) and 18: its own test's (read_pytest_json)
+    cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 6, 15, 18}},
+           "pkg/tests/test_uses.py::test_limit": {"pkg/tests/test_uses.py": {1, 5}},
+           "pkg/tests/test_other.py::test_other": {"pkg/tests/test_other.py": {2}}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    for line in (1, 15, 18):  # the import, the helper's body, the constant
+        sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [], line
+        assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit"} <= set(sel.tests), line
+        assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests), line
+
+
 def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
     """A test helper the coverage never saw run (it runs in the test runner's own process, the run
     measured the application's): its callers may be missing from CALLS (a call through an untyped
@@ -2540,4 +2589,267 @@ def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_pa
     inner = test_impact.select_tests(graph, {"pkg/kinds.py": [(2, 2)]}, source_root=str(root))
     assert inner.run_all == [] and sorted(inner.tests) == [
         "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+_CYTHON = """\
+cimport numpy as cnp
+import numpy as np
+DOC = \"\"\"
+# data, not a comment
+\"\"\"
+FDOC = f\"\"\"{DOC}
+# formatted data
+\"\"\"
+
+cnp.import_array()
+cdef int N = 5
+
+if N > 3:
+    LIMIT = 2
+
+cdef extern from "math.h":
+    double fabs(double x)
+
+cdef enum:
+    CHECK_FREQ = 10
+
+ctypedef double DTYPE_t
+cdef double SCRATCH
+cpdef double scale(double x, double f=2.0):
+    return x * f
+
+cdef inline double clip(
+    double x,  # x = the value, unbounded
+) noexcept nogil:
+    if x > 0:
+        return x
+    return 0.0
+
+
+cdef class Solver:
+    cdef double tol
+    SCALE = 2
+
+    def run(self, double x):
+        with nogil:
+            x = clip(x)
+        return x * (
+            self.tol
+        )
+
+
+def enet(double x):
+    \"\"\"A docstring
+    spread over lines.\"\"\"
+    return x + 1
+"""
+
+
+def test_cython_function_bodies_are_told_from_code_run_at_import():
+    """From the block structure (indentation, brackets, strings over lines): a function's body, and
+    C-only declarations (a `cdef` function's header, C enums, extern blocks, `ctypedef`, a C
+    variable without a value), change only what the compiled code does when called; a `def` or
+    `cpdef` header (its defaults), a class body, a block at the top (`if`), a value assigned at the
+    top, run at import."""
+    lines = _CYTHON.split("\n")
+    narrowable = {lines[n - 1].strip() for n in test_impact._function_lines(_CYTHON)}
+    assert {"if x > 0:", "return x", "return 0.0", "with nogil:", "x = clip(x)", "return x * (", "self.tol",
+            ")", "return x + 1", "spread over lines.\"\"\"", "return x * f",
+            'cdef extern from "math.h":', "double fabs(double x)", "cdef enum:", "CHECK_FREQ = 10",
+            "ctypedef double DTYPE_t", "cdef double SCRATCH", "cdef inline double clip(", "double x,  # x = the value, unbounded",
+            ") noexcept nogil:", "cdef double tol"} <= narrowable
+    for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "SCALE = 2", "cdef class Solver:",
+                      "def run(self, double x):", "def enet(double x):", "cpdef double scale(double x, double f=2.0):"):
+        assert at_import not in narrowable, at_import
+    assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is narrowable
+
+
+@pytest.mark.parametrize(("source", "changed", "reached"), [
+    # a function the module's import calls, directly or through another: its body runs at import
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = initialize()\n", 2, True),
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = 1\n", 2, False),
+    ("def f():\n    return 1\n\n\nFUNCS = [f]\n", 2, True),                     # handed on at import
+    ("def f(x=None):\n    return 1\n\n\ndef g(y=f()):\n    return y\n", 2, True),  # a default calls it
+    ("cdef enum:\n    FREQ = 10\n\nN = FREQ * 2\n", 2, True),                       # a C constant used at import
+    ("cdef enum:\n    FREQ = 10\n\n\ndef f():\n    return FREQ\n", 2, False),       # used only when called
+    # C code in an extern block: what it declares (`fetch`) counts, not every word in it (`x`)
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "def f(x):\n    return x\n", 3, False),
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "fetch(NULL)\n", 3, True),
+    # an extern block's own keywords aren't names it declares (`from` is in the import too)
+    ('from libc.math import sqrt\n\ncdef extern from "lib.h":\n    int count\n', 4, False),
+])
+def test_a_cython_change_the_import_reaches_runs_at_import(source, changed, reached):
+    assert test_impact._changes_reached_at_import(source, {changed}) is reached
+
+
+def _cython_project(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root in (old, new):
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
+        (root / "pkg" / "solver.py").write_text(
+            "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef scale(x):\n    return 2 * x\n")
+        (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    return old, new
+
+
+def _change(root, old, new):
+    p = root / "pkg" / "_fast.pyx"
+    p.write_text(p.read_text().replace(old, new))
+
+
+@pytest.mark.parametrize(("old", "new", "narrowed"), [
+    ("    return x + 1\n", "    return x + 2\n", True),                 # inside a function
+    ("            self.tol\n", "            self.tol * 2\n", True),     # a method, mid-expression
+    ("    return x + 1\n", "    x += 1\n    return x\n", True),        # lines added in a body
+    ("cdef int N = 5\n", "cdef int N = 6\n", False),                    # run at import
+    ("    LIMIT = 2\n", "    LIMIT = 3\n", False),                      # indented, still at import
+    ("    SCALE = 2\n", "    SCALE = 3\n", False),                      # a class body
+    ("def enet(double x):", "def enet(double x, double y=0):", False),  # a header: defaults run at import
+    ("    CHECK_FREQ = 10\n", "    CHECK_FREQ = 20\n", True),            # a C enum's value: compiled in
+    (") noexcept nogil:", ") except -1 nogil:", True),                  # a cdef function's header
+    ("cnp.import_array()\n", "", False),                                # removed at import: the old side's
+    ("# data, not a comment", "# other data", False),                  # a string's line, not a comment
+    ("# formatted data", "# other formatted data", False),            # an f-string's line, at import
+    ("    return x + 1\n", "    return x + 1\n# a note\n", None),       # nothing that runs changed
+])
+def test_a_cython_change_is_narrowed_only_inside_function_bodies(tmp_path, old, new, narrowed):
+    old_root, new_root = _cython_project(tmp_path)
+    _change(new_root, old, new)
+    olds, news = test_impact._changed_lines((old_root / "pkg/_fast.pyx").read_text(),
+                                            (new_root / "pkg/_fast.pyx").read_text())
+    if narrowed is None:
+        assert not (olds or news)
+        return
+    inside = (olds <= test_impact._function_lines((old_root / "pkg/_fast.pyx").read_text())
+              and news <= test_impact._function_lines((new_root / "pkg/_fast.pyx").read_text()))
+    assert inside is narrowed
+
+
+def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph, tmp_path):
+    """Coverage can't see into a compiled module; the graph knows who runs it. A change inside a
+    `.pyx` function selects as if the Python code calling or importing it had changed -- not the
+    folder's or every test. Anything that may run at import, another Cython source naming it, or a
+    side whose files can't be listed: the rules for a file nothing covers, as before."""
+    root, repo = _repo(tmp_path)
+    old_root = tmp_path / "old"
+    (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
+    (root / "pkg" / "solver.py").write_text(
+        "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef twice(x):\n    return 2 * x\n")
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    (root / "pkg" / "tests" / "test_solver.py").write_text(
+        "from pkg.solver import solve, twice\nfrom pkg.other import other\n\n\n"
+        "def test_solve():\n    assert solve(1) == 2\n\n\ndef test_twice():\n    assert twice(1) == 2\n\n\n"
+        "def test_other():\n    assert other(1) == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cython", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = dict(COVERAGE)
+    cov["pkg/tests/test_solver.py::test_solve"] = {"pkg/solver.py": {5}, "pkg/tests/test_solver.py": {6}}
+    cov["pkg/tests/test_solver.py::test_twice"] = {"pkg/solver.py": {9}, "pkg/tests/test_solver.py": {10}}
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {2}, "pkg/tests/test_solver.py": {14}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    import shutil
+    shutil.copytree(root, old_root, ignore=shutil.ignore_patterns(".git"))
+    _change(root, "    return x + 1\n", "    return x + 2\n")
+    line = _CYTHON.split("\n").index("    return x + 1") + 1
+    run = lambda src=str(root): test_impact.select_tests(graph, {"pkg/_fast.pyx": [(line, line)]},  # noqa: E731
+                                                         source_root=src, old_root=str(old_root))
+    users = ["pkg/tests/test_solver.py::test_solve", "pkg/tests/test_solver.py::test_twice"]
+
+    def narrowed(sel) -> bool:
+        """Selected through the code running it; not by the rules for a file nothing covers (whose
+        reasons name the .pyx). Either way, every user's tests."""
+        assert set(users) <= set(sel.tests) or sel.run_all, sel
+        return not sel.run_all and not any("_fast.pyx" in r for rs in sel.tests.values() for r in rs)
+    sel = run()
+    assert narrowed(sel) and sorted(sel.tests) == users
+    # a Python file with the word in a comment only: not a user
+    (root / "pkg" / "other.py").write_text("# faster than _fast\ndef other(x):\n    return x\n")
+    assert narrowed(run()) and sorted(run().tests) == users
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    # the CLI's reader of a commit lists its files; one that can't: not narrowed
+    reader = lambda p: test_impact._read(str(root), p)  # noqa: E731
+    assert not narrowed(run(reader))
+    reader.files = lambda: test_impact._source_files(str(root))
+    assert narrowed(run(reader))
+
+    def broken():
+        raise OSError("git ls-tree failed")
+
+    reader.files = broken  # a listing that fails: not narrowed, no error
+    assert not narrowed(run(reader))
+    # a function the module's own import calls: not narrowed
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text() + "\nSTATE = enet(0)\n")
+    assert not narrowed(run())
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text().replace("\nSTATE = enet(0)\n", ""))
+    assert narrowed(run())
+    # a change run at import: not narrowed
+    _change(root, "cdef int N = 5\n", "cdef int N = 6\n")
+    n = _CYTHON.split("\n").index("cdef int N = 5") + 1
+    assert not narrowed(test_impact.select_tests(graph, {"pkg/_fast.pyx": [(n, n)]}, source_root=str(root),
+                                                 old_root=str(old_root)))
+    _change(root, "cdef int N = 6\n", "cdef int N = 5\n")
+    assert narrowed(run())
+    # a Python file importing it another way (`from pkg import _fast`, `getattr`): its functions too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast\n\n\ndef other(x):\n    return getattr(_fast, 'enet')(x)\n")
+    _ingest(graph, root)
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {5}, "pkg/tests/test_solver.py": {14}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    sel = run()
+    assert narrowed(sel) and sorted(sel.tests) == sorted([*users, "pkg/tests/test_solver.py::test_other"])
+    # ... used at import (a default), or re-exported by a package: not narrowed
+    plain = {"pkg/other.py": "def other(x):\n    return x\n", "pkg/__init__.py": "", "pkg/consumer.py": None}
+    for f, text in (("pkg/other.py", "from pkg import _fast\n\n\ndef other(x, f=_fast.enet):\n    return f(x)\n"),
+                    ("pkg/other.py", "from pkg import _fast\n\n\ndef other(x) -> _fast.enet(1):\n    return x\n"),
+                    ("pkg/other.py", "from pkg._fast import *\n\n\ndef other(x):\n    return x\n"),
+                    ("pkg/other.py", "import importlib\n\n\ndef other(x):\n    return importlib.import_module('pkg._fast')\n"),
+                    ("pkg/__init__.py", "from pkg._fast import enet\n"),
+                    ("pkg/__init__.py", "from . import _fast as extension\n"),
+                    ("pkg/consumer.py", "from pkg.solver import enet\n"),  # solver's import, re-exported
+                    ("pkg/consumer.py", "from pkg.solver import *\n")):    # ... through a wildcard
+        (root / f).write_text(text)
+        assert not narrowed(run()), text
+        if plain[f] is None:
+            (root / f).unlink()
+        else:
+            (root / f).write_text(plain[f])
+    assert narrowed(run())
+    # the module itself bound under another name: followed too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast as backend\n\n\ndef other(x):\n    return x\n")
+    assert narrowed(run())
+    (root / "pkg" / "consumer.py").write_text("from pkg.other import backend\n")
+    assert not narrowed(run())
+    (root / "pkg" / "consumer.py").unlink()
+    (root / "pkg" / "other.py").write_text(plain["pkg/other.py"])
+    # a test file naming it at import (`parametrize`) hands it to its own tests: still narrowed;
+    # one running it at import makes a value other test files may import: not narrowed
+    test_file = root / "pkg" / "tests" / "test_solver.py"
+    kept = test_file.read_text()
+    test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nLIMIT = enet(1)\n")
+    assert not narrowed(run())
+    test_file.write_text(kept + "\n\nfrom pkg import _fast\nLIMIT = getattr(_fast, 'enet')(1)\n")
+    assert not narrowed(run())
+    test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nFUNCS = [enet]\n")
+    assert narrowed(run())
+    more = root / "pkg" / "tests" / "test_more.py"  # ... unless another module imports from that test file
+    more.write_text("from pkg.tests.test_solver import FUNCS\n")
+    assert not narrowed(run())
+    more.unlink()
+    # another Cython source naming it in a comment or a string: still narrowed
+    (root / "pkg" / "_other.pyx").write_text("# unlike _fast, this one\ncdef str NOTE = 'see _fast'\n")
+    assert narrowed(run())
+    # naming it in code (a cimport) or including its file: not narrowed
+    (root / "pkg" / "_other.pyx").write_text("# see _fast.pyx\n")  # its file name in a comment
+    assert narrowed(run())
+    for text in ("from pkg._fast cimport clip\n", "from pkg cimport _fast\n", 'include "_fast.pyx"\n',
+                 'include \\\n    "_fast.pyx"\n'):
+        (root / "pkg" / "_other.pyx").write_text(text)
+        assert not narrowed(run()), text
 
