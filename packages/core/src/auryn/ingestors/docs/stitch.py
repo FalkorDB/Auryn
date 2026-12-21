@@ -47,28 +47,45 @@ link to a code file links by default, and so does a qualified name, a variable's
 or an import that matches one symbol.
 
 Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced LINKS_TO edges and the
-`extern://doc/` placeholders), rebuilt from the current graph each run, so docs-first vs code-first
-ingestion converge and a resync self-corrects. A document that still names a renamed symbol keeps a
-`not_found` placeholder -- a stale mention."""
+`extern://doc/` placeholders), computed from the current graph, so docs-first vs code-first ingestion
+converge and a resync self-corrects. A document that still names a renamed symbol keeps a `not_found`
+placeholder -- a stale mention.
+
+A sync re-reads only the documents its changes reach (`_affected`): one the sync changed; one whose names
+look up a name a changed file now gives a symbol (a function added or renamed); and one whose names
+matched code in a changed file, or whose paths name one (a function removed or moved). Each read document
+records those names and files (`RESOLUTION_REFS`, indexed), and the docs sync records the paths every sync
+changed (`STITCH_PATHS`), so finding them is a lookup. A name resolves from its own document and the code
+alone -- an import and a code span of the same name are two names -- so a document read alone links as it
+would with every other. When the changes aren't known (a first or a full docs read, a language of the
+project that didn't finish, another `AURYN_DOC_LINKS` or other rules), every document is read."""
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import itertools
+import json
 import logging
 import os
 import posixpath
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import fingerprint
-from auryn.ingestors.docs.ids import ID_PREFIX
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
+from auryn.ingestors.docs.ids import ID_PREFIX, project_id
 from auryn.ingestors.docs.links import DOCUMENT_SUFFIXES, is_external, line_range, resolve_path, split_target
 from auryn.ingestors.docs.matching import (
     CHUNK,
     CONST_LABELS,
+    CONTAINER_HOPS,
     CONTAINER_LABELS,
+    MACRO_LABELS,
     MAX_LINKED_CANDIDATES,
     MEMBER_LABELS,
     PROVENANCE,
@@ -90,7 +107,7 @@ from auryn.ingestors.docs.matching import (
     symbol_files,
     symbol_keys,
 )
-from auryn.ingestors.docs.schema import STITCH_EDGE_SCHEMAS
+from auryn.ingestors.docs.schema import STITCH_EDGE_SCHEMAS, STITCH_PATHS
 
 __all__ = ["ALL_LINKS_ENV", "MAX_LINKED_CANDIDATES", "PLACEHOLDER_LABEL", "PLACEHOLDER_SCHEME", "PROVENANCE",
            "run", "stitch"]
@@ -132,6 +149,10 @@ _IN_LINES = (  # the symbol holds the whole range, not just a part of it
     f"AND {semantic_label('n')} IN $labels RETURN n.id, {semantic_label('n')}, n.line_start, n.line_end"
 )
 _NOT_SCOPE = " OR ".join(f"x:{label}" for label in SCOPE_LABELS)
+# What the layer was built with, on the docs `Project`: the `AURYN_DOC_LINKS` setting and these rules.
+_STITCH_STATE = "_stitch_state"
+# The labels a name looks up (matching.read_symbols).
+_LOOKUP_LABELS = (*SYMBOL_LABELS, *MACRO_LABELS, *CONTAINER_LABELS, *MEMBER_LABELS, *CONST_LABELS)
 
 
 def _line_queries() -> tuple[str, ...]:
@@ -161,9 +182,11 @@ _LINE_QUERIES = _line_queries()
 @dataclass
 class _Ref:
     """One name the documents of a project write as code: the placeholder that stands for it until it
-    resolves, and every mention of it -- (order, document label, document id, text, via). A JavaScript
-    import names its symbol in one module: `module_files` are the project's files that module is (none
-    when it is not one of them), and the name is only that module's."""
+    resolves (`pid`), and every mention of it -- (order, document label, document id, text, via). An
+    import and a code span writing the same name are two names, each resolved by its own rules, so a
+    name resolves the same whichever documents are read. A JavaScript import names its symbol in one
+    module: `module_files` are the project's files that module is (none when it is not one of them), and
+    the name is only that module's."""
 
     proj: str
     name: str
@@ -171,26 +194,31 @@ class _Ref:
     imported: bool = False  # named by an import in a code block: explicit, so no shape filter
     mentions: list[tuple[int, str, str, str, str]] = field(default_factory=list)
     module_files: frozenset[str] | None = None
+    pid: str = ""
 
 
-# A name that links to no symbol, by placeholder id: the name, how many distinct symbols matched it, and
-# whether it is held back only because its kind of mention is off by default.
-_Unresolved = dict[str, tuple[_Ref, int, bool]]
+# A name that links to no symbol, by its key in the names: the name, how many distinct symbols matched
+# it, and whether it is held back only because its kind of mention is off by default.
+_Unresolved = dict[tuple[str, bool], tuple[_Ref, int, bool]]
 
 
 def run(writer: GraphWriter, repo, target_sha: str) -> dict | None:
-    """GraphEnrichment entrypoint. `repo`/`target_sha` are unused -- the stitch reads only the
-    finished graph. Returns None when there's nothing to do (no documents / no mention resolved)."""
-    return stitch(writer)
+    """GraphEnrichment entrypoint. `repo` is unused -- the stitch reads only the finished graph and the
+    paths the docs sync recorded. It re-reads only the documents a sync's changes reach; with no
+    `target_sha` (a rerun after `auryn forget`) every document. Returns None when there's nothing to do
+    (no documents)."""
+    return stitch(writer, full=not target_sha)
 
 
-def stitch(writer: GraphWriter) -> dict | None:
-    """Rebuild the docs layer's code seam in three steps, as ADR 0004 links code across repos:
+def stitch(writer: GraphWriter, *, full: bool = True) -> dict | None:
+    """Rebuild the docs layer's code seam in four steps, as ADR 0004 links code across repos:
 
-    1. **Placeholders.** Every name a document writes as code -- an inline code span, or an import in a
-       code block -- becomes a placeholder (`extern://doc/<project>/<name>`, `resolved: false`), and each
-       document or section naming it links to it. Paths and links to code files are explicit references,
-       not names: they link directly or not at all.
+    0. **What to read.** With `full`, every document. Otherwise, per project, only the documents the
+       changes since the stitch last ran reach (`_affected`), or all of them when those aren't known.
+    1. **Placeholders.** Every name a read document writes as code -- an inline code span, or an import
+       in a code block -- becomes a placeholder (`extern://doc/<project>/<name>`, `resolved: false`),
+       and each document or section naming it links to it. Paths and links to code files are explicit
+       references, not names: they link directly or not at all.
     2. **Reconcile.** A placeholder whose name matches exactly one symbol of the project is folded into
        it: its links move to the real symbol and the placeholder goes. A name 2..MAX_LINKED_CANDIDATES
        symbols share links to every one of them (`resolution: several`, `candidates` on each edge). A
@@ -198,44 +226,66 @@ def stitch(writer: GraphWriter) -> dict | None:
        defines keeps its placeholder (`reason: not_found`). Every other name that does not link is only
        counted, by why: `kind_off` (a kind of mention that is off by default), `ambiguous` (more symbols
        than that) or `external` (a library the code imports, not this project's code).
-    3. **Delta.** The target layer is computed in memory and diffed against the graph by fingerprint;
-       only added, changed and removed edges and placeholders are written, so a sync that changed no
-       document and no named symbol writes nothing."""
+    3. **Delta.** The read documents' edges are computed in memory and diffed against theirs in the graph
+       by fingerprint; only added, changed and removed edges and placeholders are written, and a
+       placeholder no document links to any more goes. A sync that changed no document and no named
+       symbol writes nothing."""
     try:
-        docs = _documents(writer)
+        state = _layer_state()
+        groups = _docs_projects(writer, state)
     except Exception as e:
         if "empty key" in str(e).lower():
             return None  # an empty graph -> nothing to stitch
         raise  # anything else is a failure: reported, so the next sync retries
-    if not docs:
+    if not groups:
         # Every edge of the layer starts at a document, and a document goes with its edges: with none
         # left, only placeholders can remain. A graph that never had documents reads nothing more.
         removed = _remove_placeholders(writer)
         return {"placeholders_removed": removed} if removed else None
 
     schema = read_schema(writer)
-    owners = read_owners(writer, schema, {project_of(d[1]) for d in docs})
-    # Each edge keeps its position in the documents: when two references reach one target, the first one
-    # is recorded.
-    order = itertools.count()
-    found, refs = _document_names(writer, schema, docs, owners, order)
+    existing = _existing_placeholders(writer, schema)
+    whole = sorted(proj for proj, g in groups.items() if full or not g.known(state))
+    everything = len(whole) == len(groups)
+    chosen: set[str] = set()
+    for proj, g in groups.items():
+        if proj not in whole:
+            chosen |= _affected(writer, schema, proj, g.paths or set(), existing)
+    prefixes = [ID_PREFIX] if everything else [f"{project_id(proj)}/" for proj in whole]
+    docs = _documents(writer, prefixes, sorted(chosen))
 
-    # One batched lookup of every name, then the containers of the candidates whose match depends on them.
-    symbols = read_symbols(writer, schema, owners, _lookup_names(refs.values()))
-    containers = read_containers(writer, schema, _container_ids(refs.values(), symbols))
     outcome = {"resolved": 0, "linked_to_several": 0, "kind_off": 0, "ambiguous": 0, "external": 0,
                "not_found": 0}
-    unresolved = _reconcile(refs, symbols, containers, _module_symbol_files(writer, schema, symbols, refs),
-                            found, outcome)
-    placeholders = _placeholders(writer, schema, unresolved, found, outcome)
+    found: list[tuple[int, GraphEdge]] = []
+    refs: dict[tuple[str, bool], _Ref] = {}
+    keys: dict[str, set[str]] = defaultdict(set)
+    placeholders: dict[str, dict] = {}
+    if docs:
+        owners = read_owners(writer, schema, {project_of(d[1]) for d in docs})
+        # Each edge keeps its position in the documents: when two references reach one target, the first
+        # one is recorded.
+        order = itertools.count()
+        found, refs = _document_names(writer, schema, docs, owners, order, keys)
+
+        # One batched lookup of every name, then the containers of the candidates whose match depends on
+        # them.
+        symbols = read_symbols(writer, schema, owners, _lookup_names(refs.values()))
+        containers = read_containers(writer, schema, _container_ids(refs.values(), symbols))
+        unresolved = _reconcile(refs, symbols, containers, _module_symbol_files(writer, schema, symbols, refs),
+                                found, outcome)
+        placeholders = _placeholders(writer, schema, unresolved, found, outcome)
+        _code_keys(writer, schema, refs, symbols, keys)
 
     edges: dict[tuple[str, str], GraphEdge] = {}
     for _seq, e in sorted(found, key=lambda f: f[0]):
         edges.setdefault((e.from_key["id"], e.to_key["id"]), e)
-    changes = _apply(writer, schema, placeholders, edges)
-    logger.info("docs stitch: %d LINKS_TO edge(s) from %d document node(s); names %s; writes %s",
-                len(edges), len(docs), outcome, changes)
-    return {"links_to_edges": len(edges), "names": len(refs), **outcome, **changes}
+    changes = _apply(writer, schema, {d[1] for d in docs}, everything, placeholders, edges, existing)
+    _write_keys(writer, docs, keys)
+    _record(writer, groups, state)
+    logger.info("docs stitch: read %d document node(s) (%s); %d LINKS_TO edge(s) from them; names %s; writes %s",
+                len(docs), "all" if everything else f"all of {len(whole)} project(s)" if whole else "changed",
+                len(edges), outcome, changes)
+    return {"documents": len(docs), "links_to_edges": len(edges), "names": len(refs), **outcome, **changes}
 
 
 def _all_kinds() -> bool:
@@ -246,53 +296,67 @@ def _all_kinds() -> bool:
 # -- document names and links ---------------------------------------------------------------------------
 
 
-def _documents(writer: GraphWriter) -> list[tuple[str, str, str, list, list, list]]:
-    """The label, id, path, code spans, links and imports of every document and section."""
+def _documents(writer: GraphWriter, prefixes: list[str], ids: list[str]) -> list[tuple]:
+    """The label, id, path, code spans, links, imports and stored keys (`RESOLUTION_REFS`) of the documents
+    and sections under `prefixes` and of those with `ids`."""
+    ret = f"RETURN d.id, d.path, d.code_spans, d.links, d.imports, d.{RESOLUTION_REFS}"
     out = []
     for label in ("Document", "Section"):
-        rows = writer.ro_query(
-            f"MATCH (d:{label}) WHERE d.id STARTS WITH $docs_prefix "
-            "RETURN d.id, d.path, d.code_spans, d.links, d.imports",
-            {"docs_prefix": ID_PREFIX},
-        ).result_set
-        out.extend((label, str(did), str(path or ""), spans or [], links or [], imports or [])
-                   for did, path, spans, links, imports in rows)
+        rows = [row for prefix in prefixes for row in writer.ro_query(
+            f"MATCH (d:{label}) WHERE d.id STARTS WITH $p {ret}", {"p": prefix}).result_set]
+        if ids:  # on the shared id index
+            rows += ro_rows_chunked(writer, f"MATCH (d:{SHARED_NODE_LABEL}) WHERE d.id IN $ids AND d:{label} {ret}",
+                                    {"ids": ids}, "ids")
+        seen: set[str] = set()
+        for did, path, spans, links, imports, stored in rows:
+            if str(did) not in seen:
+                seen.add(str(did))
+                out.append((label, str(did), str(path or ""), spans or [], links or [], imports or [], stored))
     return out
 
 
-def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners,
-                    order) -> tuple[list[tuple[int, GraphEdge]], dict[str, _Ref]]:
+def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, order,
+                    keys: dict[str, set[str]]) -> tuple[list[tuple[int, GraphEdge]], dict[tuple[str, bool], _Ref]]:
     """The edges the documents' links and paths make directly, each with its position, and every name
-    they write as code, by placeholder id."""
+    they write as code, by placeholder id and whether an import writes it. Adds to `keys` the file name
+    (`b:`) of every path a document writes, found or not: a change to that file re-reads the document."""
     paths = _code_paths(writer, owners) if docs else {}
     found: list[tuple[int, GraphEdge]] = []
-    refs: dict[str, _Ref] = {}
-    for label, did, path, spans, links, imports in docs:
+    refs: dict[tuple[str, bool], _Ref] = {}
+    for label, did, path, spans, links, imports, _stored in docs:
         proj = project_of(did)
         # Links first: `[`billing.py`](../src/billing.py)` names one file twice, and the link is the
         # explicit reference, so it is the one recorded.
         for href in links:
+            target = None if is_external(href) else split_target(href)[0]
+            resolved = resolve_path(path, target) if target else None
+            if resolved and not resolved.endswith(DOCUMENT_SUFFIXES):
+                keys[did].add(f"b:{posixpath.basename(resolved)}")
             for target, how in _resolve_link(writer, schema, href, path, proj, paths, owners):
                 found.append((next(order), edge(label, did, target, "link", how, href)))
         for span in spans:
-            file_hit = _match_path(span.strip(), proj, paths) if " " not in span.strip() else None
+            text = span.strip()
+            if " " not in text and ("/" in text or "." in text):  # a path _match_path looks up
+                keys[did].add(f"b:{posixpath.basename(text.removeprefix('./'))}")
+            file_hit = _match_path(text, proj, paths) if " " not in text else None
             if file_hit:
                 found.append((next(order), edge(label, did, file_hit, "code_span", "path", span)))
                 continue
             token = _symbol_token(span)
             if not token or not _names_a_symbol(*token):
                 continue
-            ref = refs.setdefault(_placeholder_id(proj, token[0]), _Ref(proj, token[0], token[1]))
+            pid = _placeholder_id(proj, token[0])
+            ref = refs.setdefault((pid, False), _Ref(proj, token[0], token[1], pid=pid))
             ref.mentions.append((next(order), label, did, span, "code_span"))
         for entry in imports:  # an import in a code block names one symbol by its module path
             module, sep, name = entry.rpartition("::")
             if sep:  # a JavaScript import names the module it comes from, which the document resolves
                 key, files = _module_files(module, path, proj, paths)
-                ref = refs.setdefault(_placeholder_id(proj, f"{key}::{name}"),
-                                      _Ref(proj, name, False, module_files=files))
+                pid = _placeholder_id(proj, f"{key}::{name}")
+                ref = refs.setdefault((pid, True), _Ref(proj, name, False, True, module_files=files, pid=pid))
             else:
-                ref = refs.setdefault(_placeholder_id(proj, entry), _Ref(proj, entry, False))
-            ref.imported = True
+                pid = _placeholder_id(proj, entry)
+                ref = refs.setdefault((pid, True), _Ref(proj, entry, False, True, pid=pid))
             ref.mentions.append((next(order), label, did, name, "import"))
     return found, refs
 
@@ -477,13 +541,13 @@ def _container_ids(refs, symbols) -> list[str]:
     return sorted(ids)
 
 
-def _reconcile(refs: dict[str, _Ref], symbols, containers: Containers, files: dict[str, str],
+def _reconcile(refs: dict[tuple[str, bool], _Ref], symbols, containers: Containers, files: dict[str, str],
                found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> _Unresolved:
     """Link each name the documents write to the symbols it matches, adding the edges to `found` and the
     counts to `outcome`; return the names that link to no symbol."""
     all_kinds = _all_kinds()
     unresolved: _Unresolved = {}
-    for pid, ref in refs.items():
+    for pid, ref in refs.items():  # pid: the name's key (its placeholder id, and whether an import writes it)
         pool, how = _candidates(ref, symbols, containers, files)
         symbols_of, keys = symbol_keys(pool, containers)
         distinct = len(keys)
@@ -609,16 +673,16 @@ def _placeholders(writer: GraphWriter, schema: Schema, unresolved: _Unresolved,
     reason; only a `not_found` one is written, as the stale-doc signal."""
     external = _external_names(writer, schema, [ref for ref, n, _off in unresolved.values() if n == 0])
     placeholders: dict[str, dict] = {}
-    for pid, (ref, distinct, off) in unresolved.items():
+    for ref, distinct, off in unresolved.values():
         reason = _reason(ref, distinct, off, external)
         if reason == "not_found" and _not_code(ref.name):
             continue
         outcome[reason] += 1
         if reason != "not_found":
             continue
-        placeholders[pid] = {"name": ref.name, "resolved": False, "reason": reason}
+        placeholders[ref.pid] = {"name": ref.name, "resolved": False, "reason": reason}
         for seq, label, did, text, via in ref.mentions:
-            found.append((seq, edge(label, did, (PLACEHOLDER_LABEL, pid), via, "placeholder", text)))
+            found.append((seq, edge(label, did, (PLACEHOLDER_LABEL, ref.pid), via, "placeholder", text)))
     return placeholders
 
 
@@ -687,30 +751,44 @@ def _remove_placeholders(writer: GraphWriter) -> int:
     return len(ids)
 
 
-def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
-           edges: dict[tuple[str, str], GraphEdge]) -> dict:
-    """Diff the target layer against the graph and write the difference: edges and placeholders compare
-    by endpoint ids and the `_fingerprint` every write stores, so an unchanged one is never rewritten."""
-    have_edges = {
-        (str(a), str(b)): fp for a, b, fp in writer.ro_query(
+def _existing_placeholders(writer: GraphWriter, schema: Schema) -> dict[str, tuple[str, str | None, set[str]]]:
+    """Every placeholder the layer holds: its name, fingerprint, and the documents that link to it."""
+    if PLACEHOLDER_LABEL not in schema.labels:
+        return {}
+    rows = writer.ro_query(
+        f"MATCH (p:{PLACEHOLDER_LABEL}) WHERE p.id STARTS WITH $s OPTIONAL MATCH (d)-[r:LINKS_TO]->(p) "
+        "WHERE r.provenance = $prov RETURN p.id, p.name, p._fingerprint, collect(d.id)",
+        {"s": PLACEHOLDER_SCHEME, "prov": PROVENANCE},
+    ).result_set
+    return {str(pid): (str(name), fp, {str(d) for d in docs if d is not None}) for pid, name, fp, docs in rows}
+
+
+def _apply(writer: GraphWriter, schema: Schema, read: set[str], everything: bool, placeholders: dict[str, dict],
+           edges: dict[tuple[str, str], GraphEdge], existing) -> dict:
+    """Diff the read documents' edges against theirs in the graph (every edge of the layer when every
+    document was read) and write the difference: edges and placeholders compare by endpoint ids and the
+    `_fingerprint` every write stores, so an unchanged one is never rewritten. A placeholder no document
+    links to any more goes."""
+    if everything:
+        rows = writer.ro_query(
             "MATCH (d)-[r:LINKS_TO]->(t) WHERE r.provenance = $p RETURN d.id, t.id, r._fingerprint",
             {"p": PROVENANCE},
         ).result_set
-    }
-    have_nodes: dict[str, str] = {}
-    if PLACEHOLDER_LABEL in schema.labels:
-        have_nodes = {
-            str(pid): fp for pid, fp in writer.ro_query(
-                f"MATCH (p:{PLACEHOLDER_LABEL}) WHERE p.id STARTS WITH $s RETURN p.id, p._fingerprint",
-                {"s": PLACEHOLDER_SCHEME},
-            ).result_set
-        }
+    else:
+        rows = ro_rows_chunked(
+            writer, f"MATCH (d:{SHARED_NODE_LABEL})-[r:LINKS_TO]->(t) WHERE d.id IN $ids AND r.provenance = $p "
+            "RETURN d.id, t.id, r._fingerprint", {"ids": sorted(read), "p": PROVENANCE}, "ids") if read else []
+    have_edges = {(str(a), str(b)): fp for a, b, fp in rows}
 
     stale_edges = [list(k) for k in have_edges if k not in edges]
     write_edges = [e for k, e in edges.items() if have_edges.get(k) != fingerprint(e.properties)]
-    stale_nodes = [pid for pid in have_nodes if pid not in placeholders]
+    linked = {pid: docs - read for pid, (_name, _fp, docs) in existing.items()}  # by the documents not read
+    for a, b in edges:
+        if b in placeholders:
+            linked.setdefault(b, set()).add(a)
+    stale_nodes = [pid for pid in existing if not linked.get(pid)]
     write_nodes = [GraphNode(PLACEHOLDER_LABEL, {"id": pid}, props) for pid, props in placeholders.items()
-                   if have_nodes.get(pid) != fingerprint(props)]
+                   if existing.get(pid, ("", None, set()))[1] != fingerprint(props)]
 
     for i in range(0, len(stale_edges), CHUNK):
         writer.query(
@@ -731,3 +809,150 @@ def _apply(writer: GraphWriter, schema: Schema, placeholders: dict[str, dict],
         "edges_written": len(write_edges), "edges_removed": len(stale_edges),
         "placeholders_written": len(write_nodes), "placeholders_removed": len(stale_nodes),
     }
+
+
+# -- what changed ---------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Group:
+    """The docs `Project` node(s) of one project (`project_of`): what each records (STITCH_PATHS and
+    _STITCH_STATE, by id), the paths changed since the stitch last ran (None: not known), and whether
+    every language of the project is at the documents' commit."""
+
+    current: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    paths: set[str] | None = field(default_factory=set)
+    settled: bool = True
+
+    def known(self, state: str) -> bool:
+        """Whether reading only the documents its changes reach is enough: the changes are known, the code
+        is where they took it, and the layer was built with this setting and these rules."""
+        return self.paths is not None and self.settled and all(st == state for _p, st in self.current.values())
+
+
+def _docs_projects(writer: GraphWriter, state: str) -> dict[str, _Group]:
+    """Every project with documents, with what its docs `Project` records. A language whose sync didn't
+    finish leaves its `Project` unstamped (graph_sync.SYNC_MARKER): its code may be anywhere, so the
+    project's every document is read until its languages are back at one commit."""
+    rows = writer.ro_query(
+        f"MATCH (p:Project) RETURN p.id, p.name, p.commit_sha, p.{STITCH_PATHS}, p.{_STITCH_STATE}").result_set
+    shas: dict[str, set] = defaultdict(set)
+    for _pid, name, sha, _paths, _state in rows:
+        shas[name].add(sha)
+    groups: dict[str, _Group] = {}
+    for pid, name, sha, paths, st in rows:
+        if not str(pid).startswith(ID_PREFIX):
+            continue
+        group = groups.setdefault(project_of(str(pid)), _Group())
+        group.current[str(pid)] = (paths, st)
+        group.settled = group.settled and sha is not None and shas[name] == {sha}
+        if group.paths is not None:
+            try:
+                group.paths |= set(json.loads(paths))
+            except (TypeError, ValueError):
+                group.paths = None
+    return groups
+
+
+def _affected(writer: GraphWriter, schema: Schema, proj: str, paths: set[str], existing) -> set[str]:
+    """The documents and sections of `proj` that changed `paths` reach: one at a changed path; one whose
+    names look up a name a changed file now gives a symbol (`n:`); one whose names matched code in a
+    changed file (`f:`) or whose paths name one (`b:`); and one linking to a placeholder whose name a
+    library now defines (an import added, or a deeper pass)."""
+    prefix = f"{project_id(proj)}/"
+    ids: set[str] = set()
+    if paths:
+        ordered = sorted(paths)
+        keys = ({f"f:{p}" for p in ordered} | {f"b:{posixpath.basename(p)}" for p in ordered}
+                | {f"n:{name.lower()}" for name in _defined_names(writer, schema, ordered)})
+        for label in ("Document", "Section"):
+            ids.update(str(r[0]) for r in ro_rows_chunked(
+                writer, f"MATCH (d:{label}) WHERE d.path IN $paths AND d.id STARTS WITH $p RETURN d.id",
+                {"paths": ordered, "p": prefix}, "paths"))
+            ids.update(str(r[0]) for r in ro_rows_chunked(
+                writer, f"UNWIND $keys AS k MATCH (d:{label}) WHERE k IN d.{RESOLUTION_REFS} "
+                "AND d.id STARTS WITH $p RETURN d.id", {"keys": sorted(keys), "p": prefix}, "keys"))
+    mine = {pid: (name, docs) for pid, (name, _fp, docs) in existing.items()
+            if pid.startswith(_placeholder_id(proj, ""))}
+    if mine:
+        refs = {pid: _Ref(proj, name, False) for pid, (name, _docs) in mine.items()}
+        external = _external_names(writer, schema, list(refs.values()))
+        ids.update(d for pid, ref in refs.items() if _is_external(ref, external) for d in mine[pid][1])
+    return {i for i in ids if i.startswith(prefix)}
+
+
+def _defined_names(writer: GraphWriter, schema: Schema, paths: list[str]) -> set[str]:
+    """The names of the symbols a name can look up that the files at `paths` now hold -- each symbol
+    matching.symbol_files places there: its own `file_path` (or `file`) is one of them, or a File there
+    DEFINES it, or it is a member under one of those."""
+    labels = [label for label in _LOOKUP_LABELS if label in schema.labels]
+    down = (f"MATCH pt = (m)-[:{schema.has}*0..{CONTAINER_HOPS}]->(n) "
+            f"WHERE none(x IN tail(nodes(pt)) WHERE {_NOT_SCOPE}) RETURN DISTINCT n.name"
+            if schema.has else "RETURN DISTINCT m.name")
+    queries = []
+    if labels:
+        queries.append(by_label(labels, "MATCH (m:{label}) WHERE m.file_path IN $paths OR m.file IN $paths " + down))
+    if "File" in schema.labels and "DEFINES" in schema.rel_types:
+        not_scope = " OR ".join(f"m:{label}" for label in SCOPE_LABELS)
+        queries.append(f"MATCH (f:File)-[:DEFINES]->(m) WHERE f.path IN $paths AND NOT ({not_scope}) " + down)
+    return {str(r[0]) for q in queries for r in ro_rows_chunked(writer, q, {"paths": paths}, "paths") if r[0]}
+
+
+def _code_keys(writer: GraphWriter, schema: Schema, refs: dict[tuple[str, bool], _Ref], symbols,
+               keys: dict[str, set[str]]) -> None:
+    """Add to each read document's keys what its names' resolution read: every name it looked up (`n:`)
+    and the file of every symbol one of them found (`f:`), whether it linked or not -- a removed one can
+    change what a name resolves to."""
+    looked: dict[tuple[str, bool], tuple[set[str], set[str]]] = {}
+    for key, ref in refs.items():
+        names = {ref.name.rsplit(".", 1)[-1].lower()}
+        if ref.imported:
+            names.add(ref.name.split(".", 1)[0].lower())
+        looked[key] = (names, {c.id for n in names for c in symbols.get(ref.proj, {}).get(n, ())})
+    ids = sorted({i for _names, found in looked.values() for i in found})
+    files = symbol_files(writer, schema, ids) if ids else {}
+    for key, ref in refs.items():
+        names, found = looked[key]
+        read = {f"n:{n}" for n in names} | {f"f:{files[i]}" for i in found if i in files}
+        for _seq, _label, did, _text, _via in ref.mentions:
+            keys[did] |= read
+
+
+def _write_keys(writer: GraphWriter, docs, keys: dict[str, set[str]]) -> None:
+    """Store each read document's keys (`RESOLUTION_REFS`) where they changed."""
+    rows = []
+    for _label, did, *_rest, stored in docs:
+        new = resolution_refs_value(keys.get(did, ()))
+        if (sorted(stored) if stored else None) != new:
+            rows.append({"id": did, "refs": new})
+    for i in range(0, len(rows), CHUNK):
+        writer.query(f"UNWIND $rows AS r MATCH (d:{SHARED_NODE_LABEL} {{id: r.id}}) SET d.{RESOLUTION_REFS} = r.refs",
+                     {"rows": rows[i:i + CHUNK]})
+
+
+def _record(writer: GraphWriter, groups: dict[str, _Group], state: str) -> None:
+    """Mark each project's changes read ("[]") and the layer built with `state`; a project whose languages
+    aren't at one commit keeps None, so the next sync reads all of its documents again."""
+    rows = []
+    for group in groups.values():
+        want = "[]" if group.settled else None
+        rows += [{"id": pid, "paths": want, "state": state} for pid, (paths, st) in group.current.items()
+                 if paths != want or st != state]
+    if rows:
+        writer.query(f"UNWIND $rows AS r MATCH (p:Project {{id: r.id}}) "
+                     f"SET p.{STITCH_PATHS} = r.paths, p.{_STITCH_STATE} = r.state", {"rows": rows})
+
+
+@functools.cache
+def _rules() -> str:
+    """A digest of the modules whose code decides what links: new rules re-read every document."""
+    here = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in ("stitch.py", "matching.py", "links.py"):
+        digest.update((here / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _layer_state() -> str:
+    """What the layer is built with: the `AURYN_DOC_LINKS` setting and these rules."""
+    return f"{'all' if _all_kinds() else 'default'}:{_rules()}"

@@ -257,7 +257,7 @@ def edge(label: str, did: str, target: tuple[str, str], via: str, how: str, text
 
 
 # How far up a symbol with no file of its own looks for one (a field -> its struct -> its file).
-_CONTAINER_HOPS = 3
+CONTAINER_HOPS = 3
 
 
 def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, str]:
@@ -285,12 +285,12 @@ def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[st
 
 def _container_files(writer: GraphWriter, ids: list[str], has: str) -> dict[str, str]:
     """The file of each symbol that has none of its own (a Rust enum variant, a Go struct field): the
-    nearest container up to `_CONTAINER_HOPS` levels up with a `file_path`, else the nearest one a File
+    nearest container up to `CONTAINER_HOPS` levels up with a `file_path`, else the nearest one a File
     DEFINES. One level per query: a variable-length walk over every containment type, for every symbol,
     runs for minutes on a large graph."""
     ups: dict[str, list[tuple[str | None, str | None]]] = defaultdict(list)  # id -> containers, nearest first
     frontier = {i: {i} for i in ids}
-    for _hop in range(_CONTAINER_HOPS):
+    for _hop in range(CONTAINER_HOPS):
         current = sorted({n for nodes in frontier.values() for n in nodes})
         if not current:
             break

@@ -10,12 +10,17 @@
 - **Full recompute** (first sync, plain directory, or any fallback): the whole documentation subgraph at
   `target_sha`, diffed onto the graph (graph_sync.stream_apply) -- the model every file-based ingestor uses.
 
+Either way the `Project` keeps, for the stitch (stitch.py), every path -- code too -- a sync changed since the
+stitch last ran (`STITCH_PATHS`), so the stitch re-reads only the documents those changes reach. A full
+recompute clears it: the stitch then reads every document.
+
 Registered as the `docs` GitLanguage by the import-light plugin.py, so this module is imported
 only when a source has supported documentation or a prior documentation subgraph to clean up."""
 
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import time
 from collections import defaultdict
@@ -40,9 +45,13 @@ from auryn.ingestors.docs.schema import (
     NODE_SCHEMAS,
     OWNED_LABELS,
     STITCH_EDGE_SCHEMAS,
+    STITCH_PATHS,
 )
 
 logger = logging.getLogger(__name__)
+
+# More changed paths than this since the stitch last ran: it reads every document instead.
+_MAX_STITCH_PATHS = 1000
 
 
 @dataclass
@@ -72,9 +81,10 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     # So does the dependency policy (`auryn ingest --include-deps`): `vendor/...` documents come or go.
     deps = dep_policy.ingest_deps_enabled()
     rows = writer.ro_query(
-        "MATCH (p:Project {id: $id}) RETURN p.commit_sha, p.doc_copies, p.ingest_deps", {"id": proj_id},
+        f"MATCH (p:Project {{id: $id}}) RETURN p.commit_sha, p.doc_copies, p.ingest_deps, p.{STITCH_PATHS}",
+        {"id": proj_id},
     ).result_set
-    current_sha, current_mode, current_deps = rows[0] if rows else (None, None, None)
+    current_sha, current_mode, current_deps, stitch_paths = rows[0] if rows else (None, None, None, None)
     same_deps = bool(current_deps) == deps  # a graph from before this stamp was read without dependencies
     if current_sha == target_sha and current_mode == mode and same_deps:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
@@ -82,12 +92,14 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         "Project", {"id": proj_id},
         {"name": project_name, "repo_uri": repo_uri, "commit_sha": target_sha, "ref": ref,
          "doc_copies": mode, "ingest_deps": deps,
+         STITCH_PATHS: None,  # a full read: the stitch reads every document (an incremental one sets it)
          **_worktree_record(source)},
     )
     # A git diff never lists the dependency files or translations a new setting adds or drops: the full
     # path reads them.
     if current_sha and current_sha != target_sha and same_deps and current_mode == mode:
-        stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started)
+        stats = _incremental(writer, source, target_sha, current_sha, proj_id, project_node, started,
+                             stitch_paths)
         if stats is not None:
             return stats
 
@@ -136,13 +148,14 @@ def _list_documents(source, target_sha: str):
 
 
 def _changes(writer, source, target_sha: str, current_sha: str, proj_id: str) -> ChangeSet | None:
-    """The documents that differ between the graph's commit and the target, from whichever git producer
-    the source offers (ADR 0002): a working tree (diff against the stamped base + the files dirty last
-    time) or a clone (commit-to-commit diff). None when the source can't diff."""
+    """The paths that differ between the graph's commit and the target -- every path, code too: the stitch
+    needs the code a commit changed -- from whichever git producer the source offers (ADR 0002): a
+    working tree (diff against the stamped base + the files dirty last time) or a clone (commit-to-commit
+    diff). None when the source can't diff."""
     from auryn.core.incremental_scoped import _multi_suffix_diff, _prev_dirty, _worktree_changeset
     from auryn.core.local_source import WorkingTreeSource
 
-    suffixes = file_suffixes()
+    suffixes = ("",)  # every path
     try:
         if isinstance(source, WorkingTreeSource):
             base = writer.get_property("Project", {"id": proj_id}, "base_commit")
@@ -188,11 +201,13 @@ def _left_out(path: str) -> bool:
 
 
 def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str,
-                 project_node: GraphNode, started: float) -> SyncStats | None:
+                 project_node: GraphNode, started: float, stitch_paths: str | None) -> SyncStats | None:
     """Rebuild only the documents a commit touched; None to fall back to the full recompute."""
     changes = _changes(writer, source, target_sha, current_sha, proj_id)
     if changes is None:
         return None
+    project_node = GraphNode(project_node.label, project_node.key,
+                             {**project_node.properties, STITCH_PATHS: _stitch_paths(stitch_paths, changes)})
     suffixes = file_suffixes()
     changed = {p for p in changes.present_paths()
                if p.endswith(suffixes) and not _excluded(p) and not _left_out(p)}
@@ -287,6 +302,19 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     )
 
 
+def _stitch_paths(pending: str | None, changes: ChangeSet) -> str | None:
+    """The paths changed since the stitch last ran: the ones it hasn't read yet, and this sync's. None
+    stays None (the stitch reads every document), and so does a list too long to be worth a partial read."""
+    if pending is None:
+        return None
+    try:
+        paths = set(json.loads(pending))
+    except (TypeError, ValueError):
+        return None
+    paths.update(changes.present_paths(), changes.removed_paths())
+    return json.dumps(sorted(paths)) if len(paths) <= _MAX_STITCH_PATHS else None
+
+
 def _worktree_record(source) -> dict:
     """A working tree's base commit and saved-but-uncommitted files, for the next save-triggered sync
     to diff against. They go on the Project node with its commit stamp, in the same write: a stamp
@@ -297,8 +325,8 @@ def _worktree_record(source) -> dict:
 
     if not isinstance(source, WorkingTreeSource):
         return {}
-    try:
-        return worktree_record(source, file_suffixes())
+    try:  # every dirty path, code too: the stitch reads what the next save changes (_changes)
+        return worktree_record(source, ("",))
     except Exception as e:  # noqa: BLE001
         logger.info("docs: working-tree base unavailable (%s); the next sync recomputes in full", e)
         return {"base_commit": None, "dirty_paths": None}

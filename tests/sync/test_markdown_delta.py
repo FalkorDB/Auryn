@@ -13,6 +13,7 @@ from ._helpers import (
     dump,
     fresh_graph,
     ingest_dir,
+    ingest_repo,
     lang_report,
     walk_and_assert,
 )
@@ -244,3 +245,114 @@ def test_a_repository_with_no_commit_yet_still_gets_its_documents(falkordb_conne
     finally:
         drop(g)
 
+
+
+# -- the stitch reads only the documents a change reaches ------------------------------------------------
+
+def _stitched(report) -> dict:
+    """The docs stitch's report of one ingest."""
+    return report.enrichments["docs"]
+
+
+def _code_repo(tmp_path):
+    """Documents with no heading (one node each), each naming different code, and commits that change the
+    code they name: an edit, an add, a removal, a move, a line shift under a line link, a library import,
+    and code no document names."""
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "app/__init__.py": "",
+        "app/core.py": "class Ledger:\n    def post(self):\n        return 1\n\n\ndef settle():\n    return 1\n",
+        "app/other.py": "def unrelated():\n    return 1\n",
+        "docs/a.md": "Call `Ledger.post` and `settle()`; see [the ledger](../app/core.py#L2).\n",
+        "docs/b.md": "Later: `refund()`, and `anyio.to_thread.run_sync`.\n",
+        "docs/c.md": "Use `unrelated()`.\n",
+    }).commit("base")]
+    refs.append(repo.write({"app/other.py": "def unrelated():\n    return 2\n"}).commit("edit other"))
+    refs.append(repo.write({"app/core.py": "class Ledger:\n    def post(self):\n        return 1\n\n\n"
+                                           "def settle():\n    return 1\n\n\ndef refund():\n    return 2\n"}).commit("add"))
+    refs.append(repo.write({"app/core.py": "\n\nclass Ledger:\n    def post(self):\n        return 1\n\n\n"
+                                           "def refund():\n    return 2\n"}).commit("remove settle, shift lines"))
+    refs.append(repo.mv("app/core.py", "app/books.py").commit("move"))
+    refs.append(repo.write({"app/other.py": "import anyio\n\n\ndef unrelated():\n    return anyio\n"}).commit("import"))
+    refs.append(repo.write({"app/lonely.py": "def lonely():\n    return 1\n"}).commit("unnamed code"))
+    refs.append(repo.write({"docs/c.md": "Use `unrelated()` and `lonely()`.\n"}).commit("doc only"))
+    return repo, refs
+
+
+def test_the_stitch_equals_a_full_recompute_across_code_changes(falkordb_connection, tmp_path, monkeypatch):
+    """Every hop -- forward, backward, a leap -- re-reads only some documents, and the layer (edges,
+    placeholders, each document's keys) equals the one a fresh full ingest builds; with every kind of
+    mention on too."""
+    repo, refs = _code_repo(tmp_path)
+    walk = [*refs, refs[2], refs[0], refs[-1], refs[3]]
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", walk, project="demo", label="stitch")
+    from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
+
+    monkeypatch.setenv(ALL_LINKS_ENV, "all")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache2", walk, project="demo", label="stitch, all kinds")
+
+
+def test_the_stitch_reads_only_the_documents_a_change_reaches(falkordb_connection, tmp_path):
+    repo, refs = _code_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "stitch_reads")
+    try:
+        read = [_stitched(ingest_repo(GraphWriter(g), repo, ref, tmp_path / "cache", "demo"))["documents"]
+                for ref in refs]
+    finally:
+        drop(g)
+    assert read == [
+        3,  # the first sync reads every document
+        1,  # other.py edited: c.md, which names its `unrelated`
+        2,  # `refund` added to core.py: b.md names it, a.md names code in core.py
+        2,  # `settle` removed from core.py: a.md named it; b.md names `refund` there
+        2,  # core.py moved: a.md and b.md named code in it
+        2,  # other.py imports anyio: c.md names code in it; b.md's `anyio.to_thread.run_sync` now names a library
+        0,  # a file no document names: nothing to read
+        1,  # c.md edited
+    ]
+
+
+def test_a_new_setting_or_unsettled_code_reads_every_document(falkordb_connection, tmp_path, monkeypatch):
+    """Another `AURYN_DOC_LINKS` re-reads every document at the same commit, and so does a language whose
+    sync didn't finish (its Project unstamped) -- until every language is back at the documents' commit."""
+    from auryn.ingestors.docs.stitch import ALL_LINKS_ENV, stitch
+
+    repo, refs = _code_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "stitch_full")
+    try:
+        ingest_repo(GraphWriter(g), repo, refs[0], tmp_path / "cache", "demo")
+        assert stitch(GraphWriter(g), full=False)["documents"] == 0  # nothing changed
+        monkeypatch.setenv(ALL_LINKS_ENV, "all")
+        assert stitch(GraphWriter(g), full=False)["documents"] == 3
+        assert stitch(GraphWriter(g), full=False)["documents"] == 0
+
+        g.query("MATCH (p:Project {id: 'python://demo'}) SET p.commit_sha = NULL")
+        assert stitch(GraphWriter(g), full=False)["documents"] == 3
+        assert stitch(GraphWriter(g), full=False)["documents"] == 3  # still not at one commit
+        g.query("MATCH (p:Project {id: 'python://demo'}) SET p.commit_sha = $s", {"s": refs[0]})
+        assert stitch(GraphWriter(g), full=False)["documents"] == 3  # the paths of the gap aren't known
+        assert stitch(GraphWriter(g), full=False)["documents"] == 0
+    finally:
+        drop(g)
+
+
+def test_a_saved_code_file_re_reads_the_documents_naming_it(falkordb_connection, tmp_path):
+    """A working tree: a saved, uncommitted code edit reaches the documents that name its code, and the layer
+    equals a full read of the same files."""
+    repo, _refs = _code_repo(tmp_path)
+    incr = fresh_graph(falkordb_connection, "stitch_save_incr")
+    full = fresh_graph(falkordb_connection, "stitch_save_full")
+    try:
+        ingest_dir(GraphWriter(incr), repo.root, "demo")
+        repo.write({"app/other.py": "def unrelated():\n    return 3\n\n\ndef refund():\n    return 1\n"})
+        assert _stitched(ingest_dir(GraphWriter(incr), repo.root, "demo"))["documents"] == 2  # b.md, c.md
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(incr), "saved code file")
+        repo.write({"app/other.py": "def unrelated():\n    return 3\n"})  # and back
+        assert _stitched(ingest_dir(GraphWriter(incr), repo.root, "demo"))["documents"] == 2
+        drop(full)
+        full = fresh_graph(falkordb_connection, "stitch_save_full")
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(incr), "saved code file, reverted")
+    finally:
+        drop(incr, full)

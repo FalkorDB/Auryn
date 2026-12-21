@@ -131,9 +131,17 @@ alone decides, so a doc's status changes only when its path does. English and ve
   saves. The copy filter looks only at the changed paths. A commit that changes no doc lists nothing
   and reads nothing: only the stamp moves. A changed `AURYN_DOC_COPIES` reads every doc again, as a
   first sync does: a diff never lists the translations it adds or drops.
-- The stitch computes its layer in memory and writes only the edges and placeholders whose
-  fingerprint changed. A sync with no relevant change writes nothing. On a graph with no docs it reads
-  only that there are none.
+- The stitch re-reads only the docs a sync's changes reach. Each doc and section keeps a hidden,
+  indexed list (`_resolution_refs`, as the code layers' resolutions keep): the names its code
+  mentions looked up, the files of the code they could mean, and the file names of the paths it
+  writes. The docs step records every path a sync changed, code too, on the docs `Project`. The
+  stitch then reads the changed docs, plus the docs whose list holds a changed file, a changed file's
+  name, or a name a changed file now defines. So a symbol added, removed or renamed re-reads only the
+  docs that name it or code beside it. It reads every doc again when the changed paths aren't known
+  (a first sync, a full docs pass), when a language's sync didn't finish (its code may be anywhere),
+  or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
+- It writes only the edges and placeholders whose fingerprint changed. A sync with no relevant change
+  writes nothing. On a graph with no docs it reads only that there are none.
 - Docs first or code first ends in the same graph: every run resolves each name against the code as it
   is then, and a `not_found` placeholder links by itself when the code appears.
 - A test walks commits forward, back and repeated, and checks the synced graph equals a full rebuild.
@@ -153,8 +161,9 @@ No new tool. With main's tool set:
 
 - One new dependency, the standard Markdown parser: pyromark (`auryn-core`). No language package
   changes.
-- The stitch reads the whole docs layer on every run (it writes only what changed). Reconciling by
-  name, only for the names a commit touched, is the next step if it shows in sync times.
+- The stitch reads only what a sync's changes reach. One case it doesn't see: when the code drops its
+  last import of a library, a doc naming that library gets its `not_found` placeholder only once the
+  doc is read again (an edit, a change to code it names) or the graph is rebuilt.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
   visible.
 

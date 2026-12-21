@@ -10,11 +10,21 @@ needs the finished code graph. Every `LINKS_TO` says how its target was written 
 from __future__ import annotations
 
 from auryn.core.graph_model import EdgeSchema, NodeSchema
+from auryn.core.incremental_scoped import RESOLUTION_REFS
+
+# What the stitch reads when only some documents need it (stitch.py):
+# - on a document or section, `RESOLUTION_REFS` (core's resync handle for a resolution that rests on
+#   names): the names its code mentions look up and the files the code they could mean lives in.
+#   Indexed: "which documents name `Ledger`" is a lookup, not a read of every document.
+# - on the docs `Project`, STITCH_PATHS: the paths every sync since the stitch last ran changed, as a
+#   JSON list ("[]" once the stitch has run). None when they aren't known -- a first or a full read -- and
+#   the stitch then reads every document.
+STITCH_PATHS = "_stitch_paths"
 
 NODE_SCHEMAS = [
     NodeSchema(label="Project", indexed_properties=("name",)),
-    NodeSchema(label="Document", indexed_properties=("path",)),
-    NodeSchema(label="Section", indexed_properties=("name", "path")),
+    NodeSchema(label="Document", indexed_properties=("path", RESOLUTION_REFS)),
+    NodeSchema(label="Section", indexed_properties=("name", "path", RESOLUTION_REFS)),
 ]
 
 # Every label this producer writes lives under its `docs://<project>` prefix and is diffed on resync.
