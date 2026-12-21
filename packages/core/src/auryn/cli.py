@@ -1386,6 +1386,16 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                     text = None
             texts[path] = text
             return text
+
+        def files() -> list[str]:
+            """Every file of this side (a compiled source's users may be anywhere)."""
+            out = subprocess.run(["git", "-C", str(root), *(["ls-tree", "-r", "-z", "--name-only", rev] if rev
+                                                             else ["ls-files", "-z"])],  # the index
+                                 capture_output=True, check=True).stdout
+            return [os.fsdecode(f) for f in out.split(b"\0") if f]
+
+        if rev is not None:
+            at.files = files
         return at
 
     # The diff's two sides, as git_diff takes them: base..head, base or HEAD vs the index (`:path`,
