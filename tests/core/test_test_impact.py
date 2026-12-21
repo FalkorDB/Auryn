@@ -2619,7 +2619,7 @@ cpdef double scale(double x, double f=2.0):
     return x * f
 
 cdef inline double clip(
-    double x,
+    double x,  # x = the value, unbounded
 ) noexcept nogil:
     if x > 0:
         return x
@@ -2656,7 +2656,7 @@ def test_cython_function_bodies_are_told_from_code_run_at_import():
     assert {"if x > 0:", "return x", "return 0.0", "with nogil:", "x = clip(x)", "return x * (", "self.tol",
             ")", "return x + 1", "spread over lines.\"\"\"", "return x * f",
             'cdef extern from "math.h":', "double fabs(double x)", "cdef enum:", "CHECK_FREQ = 10",
-            "ctypedef double DTYPE_t", "cdef double SCRATCH", "cdef inline double clip(", "double x,",
+            "ctypedef double DTYPE_t", "cdef double SCRATCH", "cdef inline double clip(", "double x,  # x = the value, unbounded",
             ") noexcept nogil:", "cdef double tol"} <= narrowable
     for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "SCALE = 2", "cdef class Solver:",
                       "def run(self, double x):", "def enet(double x):", "cpdef double scale(double x, double f=2.0):"):

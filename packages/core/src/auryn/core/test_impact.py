@@ -2118,9 +2118,10 @@ def _function_lines(text: str) -> set[int] | None:
     import io
     import tokenize
 
-    starts: list[tuple[int, int, int]] = []  # each logical line: (first line, last line, its indentation)
+    # each logical line: (first line, last line, its indentation, its code without comments)
+    starts: list[tuple[int, int, int, str]] = []
     try:
-        first = None
+        first, code = None, []
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
             if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING):
                 continue
@@ -2129,21 +2130,22 @@ def _function_lines(text: str) -> set[int] | None:
             if first is None:
                 first = tok.start
             if tok.type == tokenize.NEWLINE:
-                starts.append((first[0], tok.start[0], first[1]))
-                first = None
+                starts.append((first[0], tok.start[0], first[1], " ".join(code)))
+                first, code = None, []
+            else:
+                code.append(tok.string)
     except (tokenize.TokenError, IndentationError, SyntaxError):
         return None
     lines = text.split("\n")
     out: set[int] = set()
     stack: list[tuple[int, bool]] = []  # enclosing blocks: (indentation, whether what it holds is narrowable)
-    for lo, hi, col in starts:
+    for lo, hi, col, code in starts:
         while stack and stack[-1][0] >= col:
             stack.pop()
-        logical = " ".join(line.strip() for line in lines[lo - 1:hi])
-        c_only = bool(_CYTHON_C_ONLY.match(logical))
+        c_only = bool(_CYTHON_C_ONLY.match(code))
         if any(inner for _, inner in stack) or c_only:
             out.update(range(lo, hi + 1))
-        if re.search(r":\s*(#.*)?$", lines[hi - 1]):
+        if code.endswith(":"):
             stack.append((col, c_only or bool(_CYTHON_FUNCTION.match(lines[lo - 1]))))
     return out
 
