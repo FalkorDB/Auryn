@@ -2610,6 +2610,14 @@ if N > 3:
 cdef extern from "math.h":
     double fabs(double x)
 
+cdef enum:
+    CHECK_FREQ = 10
+
+ctypedef double DTYPE_t
+cdef double SCRATCH
+cpdef double scale(double x, double f=2.0):
+    return x * f
+
 cdef inline double clip(
     double x,
 ) noexcept nogil:
@@ -2638,17 +2646,22 @@ def enet(double x):
 
 
 def test_cython_function_bodies_are_told_from_code_run_at_import():
-    """From the block structure (indentation, brackets, strings over lines): a function's body runs
-    when called; its header, a class body, a block at the top (`if`, `cdef extern`) run at import."""
+    """From the block structure (indentation, brackets, strings over lines): a function's body, and
+    C-only declarations (a `cdef` function's header, C enums, extern blocks, `ctypedef`, a C
+    variable without a value), change only what the compiled code does when called; a `def` or
+    `cpdef` header (its defaults), a class body, a block at the top (`if`), a value assigned at the
+    top, run at import."""
     lines = _CYTHON.split("\n")
-    body = {lines[n - 1].strip() for n in test_impact._function_lines(_CYTHON)}
+    narrowable = {lines[n - 1].strip() for n in test_impact._function_lines(_CYTHON)}
     assert {"if x > 0:", "return x", "return 0.0", "with nogil:", "x = clip(x)", "return x * (", "self.tol",
-            ")", "return x + 1", "spread over lines.\"\"\""} <= body
-    for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "double fabs(double x)",
-                      "cdef inline double clip(", "double x,", ") noexcept nogil:", "cdef double tol", "SCALE = 2",
-                      "def run(self, double x):", "def enet(double x):"):
-        assert at_import not in body, at_import
-    assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is a body
+            ")", "return x + 1", "spread over lines.\"\"\"", "return x * f",
+            'cdef extern from "math.h":', "double fabs(double x)", "cdef enum:", "CHECK_FREQ = 10",
+            "ctypedef double DTYPE_t", "cdef double SCRATCH", "cdef inline double clip(", "double x,",
+            ") noexcept nogil:", "cdef double tol"} <= narrowable
+    for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "SCALE = 2", "cdef class Solver:",
+                      "def run(self, double x):", "def enet(double x):", "cpdef double scale(double x, double f=2.0):"):
+        assert at_import not in narrowable, at_import
+    assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is narrowable
 
 
 def _cython_project(tmp_path):
@@ -2675,6 +2688,8 @@ def _change(root, old, new):
     ("    LIMIT = 2\n", "    LIMIT = 3\n", False),                      # indented, still at import
     ("    SCALE = 2\n", "    SCALE = 3\n", False),                      # a class body
     ("def enet(double x):", "def enet(double x, double y=0):", False),  # a header: defaults run at import
+    ("    CHECK_FREQ = 10\n", "    CHECK_FREQ = 20\n", True),            # a C enum's value: compiled in
+    (") noexcept nogil:", ") except -1 nogil:", True),                  # a cdef function's header
     ("cnp.import_array()\n", "", False),                                # removed at import: the old side's
     ("# data, not a comment", "# other data", False),                  # a string's line, not a comment
     ("# formatted data", "# other formatted data", False),            # an f-string's line, at import

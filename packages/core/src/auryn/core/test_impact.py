@@ -2077,6 +2077,14 @@ _CYTHON_MODULE = re.compile(r"\.pyx(\.tp)?$")  # a source compiled into a module
 # the header of a Cython or Python function: its body runs when called, not at import
 _CYTHON_FUNCTION = re.compile(r"^\s*(async\s+def|def|cpdef|cdef)\b(?!\s+(class|struct|union|enum|extern|packed|"
                               r"public\s+(class|struct|enum)|readonly)\b)[^:]*\(")
+# C-only declarations: they shape what the compiled code does when called and run nothing at import
+# (no Python object is made): a `cdef` function's header (not `def`/`cpdef`: their defaults are
+# evaluated at import), a C enum/struct/union, an extern block, a `ctypedef`, a `DEF`, and a C
+# variable or field declared without a value
+_CYTHON_C_ONLY = re.compile(
+    r"^\s*(ctypedef\b|DEF\b|cdef\s+(packed\s+)?(enum|struct|union)\b|cdef\s+extern\b"
+    r"|cdef\b(?!\s+(class|public|api|readonly)\b)[^=:]*\([^=]*\)[^=]*:\s*(#.*)?$"  # a cdef function's header
+    r"|cdef\b(?!\s+(class|public|api|readonly|enum|struct|union|extern)\b)[^=(:]*$)")  # cdef int N
 
 
 def _source_files(root) -> list[str] | None:
@@ -2102,9 +2110,11 @@ def _source_files(root) -> list[str] | None:
 
 
 def _function_lines(text: str) -> set[int] | None:
-    """The lines of `text` (Cython or Python) that run only when a function is called: a function's
-    body, its own header excluded. Read from the block structure the tokenizer gives (indentation,
-    brackets and strings spanning lines), not guessed per line. None if it can't be read."""
+    """The lines of `text` (Cython or Python) whose change can only alter what its functions do when
+    called, never what importing it does: a function's body (its own header excluded, unless a
+    `cdef` function's), and C-only declarations (see `_CYTHON_C_ONLY`) with what their blocks hold.
+    Read from the block structure the tokenizer gives (indentation, brackets and strings spanning
+    lines), not guessed per line. None if it can't be read."""
     import io
     import tokenize
 
@@ -2125,15 +2135,16 @@ def _function_lines(text: str) -> set[int] | None:
         return None
     lines = text.split("\n")
     out: set[int] = set()
-    stack: list[tuple[int, bool]] = []  # enclosing blocks: (indentation, a function's)
+    stack: list[tuple[int, bool]] = []  # enclosing blocks: (indentation, whether what it holds is narrowable)
     for lo, hi, col in starts:
         while stack and stack[-1][0] >= col:
             stack.pop()
-        if any(fn for _, fn in stack):
+        logical = " ".join(line.strip() for line in lines[lo - 1:hi])
+        c_only = bool(_CYTHON_C_ONLY.match(logical))
+        if any(inner for _, inner in stack) or c_only:
             out.update(range(lo, hi + 1))
-        header = "\n".join(lines[lo - 1:hi]).rstrip()
-        if header.endswith(":") or re.search(r":\s*(#.*)?$", lines[hi - 1]):
-            stack.append((col, bool(_CYTHON_FUNCTION.match(lines[lo - 1]))))
+        if re.search(r":\s*(#.*)?$", lines[hi - 1]):
+            stack.append((col, c_only or bool(_CYTHON_FUNCTION.match(lines[lo - 1]))))
     return out
 
 
