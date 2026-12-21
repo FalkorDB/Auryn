@@ -1582,7 +1582,7 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     paths = index.get(rel, [])
     # a copy kept as a test resource (Kafka's test plugins copy real classes) is data, not what the
     # build compiled: the real source wins
-    paths = [p for p in paths if not _jvm_resource(p)] or paths
+    paths = [p for p in paths if not _jvm_resource(p, rel)] or paths
     if len(paths) <= 1 or not classdir:
         return paths[0] if len(paths) == 1 else None
     where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")
@@ -1597,7 +1597,8 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
         # beside streams/src/testFixtures/...): the build's source-set directory names the source set
         # it compiled (build/classes/java/testFixtures -> src/testFixtures/)
         source_set = _jvm_source_set(classdir)
-        named = [p for p in found if source_set and _jvm_in_source_set(p, source_set)]
+        sets = [_jvm_source_set_of(p, rel) for p in found]
+        named = [p for p, s in zip(found, sets) if s == source_set] if source_set and None not in sets else []
         found = named or found
     if len(found) > 1:
         raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
@@ -1665,20 +1666,31 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
-# where a JVM source's package path starts, in the standard layout: src/<source set>/<language or
-# resources>/ -- the first such folders, so a package's own folders (`org/src/test/resources/`) never
-# count. A source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
-_JVM_SOURCE_LAYOUT = re.compile(r"(?:^|/)src/([^/]+)/(java|kotlin|scala|groovy|resources)/")
+# Where a JVM source sits, from the folders above its package path (`key` names that path:
+# `org/x/Foo.java`): a resource folder (src/<set>/resources/, at any depth above it: Kafka's test
+# plugins keep copies of real classes there as data) or a source set's root (src/<set>/<language>/
+# right above it). Neither for anything else -- a custom root, a file found by name alone
+# (`*/Foo.kt`), a file outside its package's folders: unknown, so no tie-break drops it.
+_JVM_RESOURCE_ROOT = re.compile(r"(?:^|/)src/[^/]+/resources/")
+_JVM_LANGUAGE_ROOT = re.compile(r"(?:^|/)src/([^/]+)/(?:java|kotlin|scala|groovy)/$")
 
 
-def _jvm_resource(path: str) -> bool:
-    m = _JVM_SOURCE_LAYOUT.search(path)
-    return bool(m and m.group(2) == "resources")
+def _jvm_above_package(path: str, key: str) -> str | None:
+    if key.startswith("*/") or not (path == key or path.endswith("/" + key)):
+        return None
+    return path[:len(path) - len(key)]
 
 
-def _jvm_in_source_set(path: str, source_set: str) -> bool:
-    m = _JVM_SOURCE_LAYOUT.search(path)
-    return bool(m and m.group(1) == source_set)
+def _jvm_resource(path: str, key: str) -> bool:
+    """A copy kept in a resource folder above its package path."""
+    above = _jvm_above_package(path, key)
+    return above is not None and bool(_JVM_RESOURCE_ROOT.search(above))
+
+
+def _jvm_source_set_of(path: str, key: str) -> str | None:
+    above = _jvm_above_package(path, key)
+    m = _JVM_LANGUAGE_ROOT.search(above) if above is not None else None
+    return m.group(1) if m else None
 
 
 # the source set a class directory holds: Gradle's build/classes/<language>/<set>, Maven's
@@ -1701,7 +1713,7 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
     those compiled at run time from sources kept as test resources."""
     def project(key):
-        return any(not _jvm_resource(p) for p in sources.get(key, ()))
+        return any(not _jvm_resource(p, key) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
         any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
         or (n.endswith("Kt") and project(n[:-2] + ".kt"))))

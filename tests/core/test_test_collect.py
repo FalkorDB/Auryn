@@ -1799,9 +1799,25 @@ def test_package_folders_name_neither_a_resource_folder_nor_a_source_set(tmp_pat
     index = {"*/Foo.kt": ["a/src/main/kotlin/src/test/resources/Foo.kt", "b/src/main/kotlin/Foo.kt"]}
     assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/kotlin/main!*/Foo.kt", index, str(tmp_path)) \
         == "a/src/main/kotlin/src/test/resources/Foo.kt"
-    # a resource copy whose package is `resources`: still a resource copy
+    # a file right where its package folder would be (`package resources;` in src/test/resources/):
+    # the layout doesn't tell, so it counts as the project's
     assert test_collect._jvm_unread_project_classes(
-        ["resources/Foo"], {"resources/Foo.java": ["m/src/test/resources/Foo.java"]}) == []
+        ["resources/Foo"], {"resources/Foo.java": ["m/src/test/resources/Foo.java"]}) == ["resources/Foo"]
+    assert test_collect._jvm_unread_project_classes(
+        ["org/x/Foo"], {"org/x/Foo.java": ["m/src/test/resources/plugins/org/x/Foo.java"]}) == []
+
+
+def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
+    """A source in a root of its own (`srcDirs = ['java']`) isn't known to be a resource copy or
+    another source set's: it stays a candidate, and an ambiguity stays an error."""
+    rel = "org/src/test/resources/Foo.java"
+    index = {rel: [f"a/java/{rel}", f"b/src/main/java/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/java/main!{rel}", index, str(tmp_path)) \
+        == f"a/java/{rel}"
+    rel = "org/x/Foo.java"
+    index = {rel: [f"m/custom/{rel}", f"m/other/src/main/java/{rel}"]}
+    with pytest.raises(ValueError, match="could be any of"):
+        test_collect._jvm_source(f"{tmp_path}/m/build/classes/java/main!{rel}", index, str(tmp_path))
 
 
 @pytest.mark.parametrize(("classdir", "source_set"), [
