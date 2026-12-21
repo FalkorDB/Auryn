@@ -2594,6 +2594,9 @@ def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_pa
 _CYTHON = """\
 cimport numpy as cnp
 import numpy as np
+DOC = \"\"\"
+# data, not a comment
+\"\"\"
 
 cnp.import_array()
 cdef int N = 5
@@ -2670,6 +2673,7 @@ def _change(root, old, new):
     ("    SCALE = 2\n", "    SCALE = 3\n", False),                      # a class body
     ("def enet(double x):", "def enet(double x, double y=0):", False),  # a header: defaults run at import
     ("cnp.import_array()\n", "", False),                                # removed at import: the old side's
+    ("# data, not a comment", "# other data", False),                  # a string's line, not a comment
     ("    return x + 1\n", "    return x + 1\n# a note\n", None),       # nothing that runs changed
 ])
 def test_a_cython_change_is_narrowed_only_inside_function_bodies(tmp_path, old, new, narrowed):
@@ -2715,9 +2719,14 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
     run = lambda src=str(root): test_impact.select_tests(graph, {"pkg/_fast.pyx": [(line, line)]},  # noqa: E731
                                                          source_root=src, old_root=str(old_root))
     users = ["pkg/tests/test_solver.py::test_solve", "pkg/tests/test_solver.py::test_twice"]
-    narrowed = lambda sel: sorted(sel.tests) == users and not sel.run_all  # noqa: E731
+
+    def narrowed(sel) -> bool:
+        """Selected through the code running it; not by the rules for a file nothing covers (whose
+        reasons name the .pyx). Either way, every user's tests."""
+        assert set(users) <= set(sel.tests) or sel.run_all, sel
+        return not sel.run_all and not any("_fast.pyx" in r for rs in sel.tests.values() for r in rs)
     sel = run()
-    assert narrowed(sel) and "covers" in sel.tests[users[0]][0]
+    assert narrowed(sel) and sorted(sel.tests) == users
     # the CLI's reader of a commit lists its files; one that can't: not narrowed
     reader = lambda p: test_impact._read(str(root), p)  # noqa: E731
     assert not narrowed(run(reader))
@@ -2725,10 +2734,29 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
     assert narrowed(run(reader))
     # a change run at import: not narrowed
     _change(root, "cdef int N = 5\n", "cdef int N = 6\n")
-    assert not narrowed(test_impact.select_tests(graph, {"pkg/_fast.pyx": [(5, 5)]}, source_root=str(root),
+    n = _CYTHON.split("\n").index("cdef int N = 5") + 1
+    assert not narrowed(test_impact.select_tests(graph, {"pkg/_fast.pyx": [(n, n)]}, source_root=str(root),
                                                  old_root=str(old_root)))
     _change(root, "cdef int N = 6\n", "cdef int N = 5\n")
     assert narrowed(run())
+    # a Python file importing it another way (`from pkg import _fast`, `getattr`): its functions too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast\n\n\ndef other(x):\n    return getattr(_fast, 'enet')(x)\n")
+    _ingest(graph, root)
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {5}, "pkg/tests/test_solver.py": {14}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    sel = run()
+    assert narrowed(sel) and sorted(sel.tests) == sorted([*users, "pkg/tests/test_solver.py::test_other"])
+    # ... used at import (a default), or re-exported by a package: not narrowed
+    for f, text in (("pkg/other.py", "from pkg import _fast\n\n\ndef other(x, f=_fast.enet):\n    return f(x)\n"),
+                    ("pkg/__init__.py", "from pkg._fast import enet\n")):
+        (root / f).write_text(text)
+        assert not narrowed(run()), f
+        (root / f).write_text("" if f.endswith("__init__.py") else "def other(x):\n    return x\n")
+    assert narrowed(run())
+    # a test file naming it at import (`parametrize`) hands it to its own tests: still narrowed
+    (root / "pkg" / "tests" / "test_solver.py").write_text(
+        (root / "pkg" / "tests" / "test_solver.py").read_text() + "\n\nfrom pkg._fast import enet\nFUNCS = [enet]\n")
+    assert not run().run_all
     # another Cython source naming it may cimport it: not narrowed
     (root / "pkg" / "_other.pyx").write_text("from pkg._fast cimport clip\n")
     assert not narrowed(run())

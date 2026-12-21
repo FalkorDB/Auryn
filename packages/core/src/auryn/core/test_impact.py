@@ -43,6 +43,7 @@ import os
 import posixpath
 import queue
 import re
+import subprocess
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -2076,7 +2077,6 @@ _CYTHON_MODULE = re.compile(r"\.pyx(\.tp)?$")  # a source compiled into a module
 # the header of a Cython or Python function: its body runs when called, not at import
 _CYTHON_FUNCTION = re.compile(r"^\s*(async\s+def|def|cpdef|cdef)\b(?!\s+(class|struct|union|enum|extern|packed|"
                               r"public\s+(class|struct|enum)|readonly)\b)[^:]*\(")
-_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", "build", ".venv", "venv", ".tox", ".nox"})
 
 
 def _source_files(root) -> list[str] | None:
@@ -2087,9 +2087,15 @@ def _source_files(root) -> list[str] | None:
     if callable(root):
         files = getattr(root, "files", None)
         return list(files()) if files else None
+    try:  # a checkout: its files, tracked or not (ignored ones aside), wherever they are
+        listing = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                 capture_output=True, check=True).stdout
+        return [os.fsdecode(f) for f in listing.split(b"\0") if f]
+    except (OSError, subprocess.CalledProcessError):
+        pass
     out: list[str] = []
     for top, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        dirs[:] = [d for d in dirs if d != ".git"]
         out += [os.path.relpath(os.path.join(top, f), root).replace(os.sep, "/") for f in names]
     return out
 
@@ -2130,21 +2136,88 @@ def _function_lines(text: str) -> set[int] | None:
     return out
 
 
+def _string_lines(text: str) -> set[int]:
+    """The lines inside a string spanning several lines (data, however they look)."""
+    import io
+    import tokenize
+
+    out: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+                out.update(range(tok.start[0], tok.end[0] + 1))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return out
+
+
 def _changed_lines(old: str, new: str) -> tuple[set[int], set[int]]:
     """The lines a change touches on each side: (old's, new's). Blank and comment-only lines can
-    change nothing and are left out."""
+    change nothing and are left out -- not inside a string, where they are data."""
     import difflib
 
     a, b = old.split("\n"), new.split("\n")
     inert = re.compile(r"^\s*(#.*)?$")
+    in_a, in_b = _string_lines(old), _string_lines(new)
     olds: set[int] = set()
     news: set[int] = set()
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag == "equal":
             continue
-        olds |= {i + 1 for i in range(i1, i2) if not inert.match(a[i])}
-        news |= {j + 1 for j in range(j1, j2) if not inert.match(b[j])}
+        olds |= {i + 1 for i in range(i1, i2) if i + 1 in in_a or not inert.match(a[i])}
+        news |= {j + 1 for j in range(j1, j2) if j + 1 in in_b or not inert.match(b[j])}
     return olds, news
+
+
+def _python_use_at_import(text: str, dotted: str, package_init: bool = False) -> str | None:
+    """How a Python file that may import compiled module `dotted` uses it outside its function
+    bodies -- at import: "bound" (no use beyond binding it inside functions), "passed" (a name of it
+    named at import: a decorator, a default, a module-level value, `__all__`, a re-export from a
+    package's `__init__`) or "unknown" (unreadable). None: it doesn't import it."""
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return "unknown"
+    pkg, _, stem = dotted.rpartition(".")
+    names: set[str] = set()
+    members = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for a in node.names:
+                if mod == dotted or mod.endswith("." + stem) or mod == stem:  # its members
+                    names.add(a.asname or a.name)
+                    members = True
+                elif a.name == stem:  # `from pkg import _fast`
+                    names.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == dotted or a.name.endswith("." + stem):
+                    names.add(a.asname or a.name.split(".")[0])
+    if not names:
+        return None
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            todo.extend([*getattr(node, "decorator_list", []), *args.defaults, *(d for d in args.kw_defaults if d),
+                         *(a.annotation for a in args.args + args.kwonlyargs if a.annotation)])
+            continue
+        if isinstance(node, ast.ClassDef):
+            todo.extend(node.decorator_list + node.bases + node.keywords + node.body)
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id in names:
+                return "passed"
+            if isinstance(sub, ast.Constant) and sub.value in names:  # `__all__ = ["enet"]`
+                return "passed"
+    return "passed" if members and package_init else "bound"  # a package's __init__ re-exports
+
 
 
 def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list[Span]],
@@ -2187,6 +2260,20 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
         return None  # no Python code the graph knows imports it
     by_id = {s.id: s for ss in spans.values() for s in ss}
     users: dict[str, Span] = {}
+    # Every Python file naming the module (whatever the import form, `getattr` too): its functions
+    # are users. One that uses it at import, or passes it on from there, isn't followed: not narrowed.
+    for f in files:
+        if not f.endswith(".py"):
+            continue
+        src = _read(source_root, f) or ""
+        if not word.search(src):
+            continue
+        use = _python_use_at_import(src, dotted, posixpath.basename(f) == "__init__.py")
+        if use in ("passed", "unknown") and not _tests_in_files(graph, spans, [f], None, project):
+            return None  # a test file naming it at import (`parametrize`) hands it to its own tests
+        if not spans.get(f) and use is not None:
+            return None  # imports it but has no code selection can take as changed
+        users.update((s.id, s) for s in spans.get(f, ()))
     for cid, is_module in graph.ro_query(
             "MATCH (c:Entity)-[:CALLS]->(f:Entity) WHERE f.id = $id OR f.id STARTS WITH $prefix "
             "RETURN DISTINCT c.id, c:Module", {"id": mid, "prefix": mid + "::"}).result_set:
@@ -2196,11 +2283,6 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
             if cid not in by_id:
                 return None  # a caller selection can't take as changed code
             users[cid] = by_id[cid]
-    for (f,) in graph.ro_query(
-            "MATCH (m:Entity)-[:IMPORTS]->(x:Entity) WHERE x.id = $id OR x.id STARTS WITH $prefix "
-            "RETURN DISTINCT coalesce(m.path, m.file_path)", {"id": mid, "prefix": mid + "::"}).result_set:
-        if f:
-            users.update((s.id, s) for s in spans.get(f, ()))  # whatever the file does with it, its functions do
     return list(users.values()) or None
 
 
