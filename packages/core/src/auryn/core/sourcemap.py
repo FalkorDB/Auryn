@@ -1,0 +1,63 @@
+"""Source maps (version 3), read just far enough to move a position in generated code back to the
+source it came from: what istanbul-lib-source-maps does before it reports coverage.
+
+Coverage that a tool records on transformed code (Jest instruments the output of a transformer that
+can't instrument, such as SWC, and attaches the transform's map as `inputSourceMap`) has the
+generated code's lines; this maps them back to the file's own.
+"""
+
+from __future__ import annotations
+
+import bisect
+import posixpath
+
+_B64 = {c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")}
+
+
+def _vlq(segment: str) -> list[int]:
+    """A Base64 VLQ segment -> its numbers."""
+    out, value, shift = [], 0, 0
+    for ch in segment:
+        digit = _B64[ch]
+        value += (digit & 31) << shift
+        if digit & 32:
+            shift += 5
+            continue
+        out.append(-(value >> 1) if value & 1 else value >> 1)
+        value, shift = 0, 0
+    return out
+
+
+class SourceMap:
+    """A decoded map: for each generated line, its segments as (generated column, source index,
+    original line, original column), lines and columns from 0, sorted by generated column."""
+
+    def __init__(self, data: dict):
+        root = data.get("sourceRoot") or ""
+        self.sources = [posixpath.join(root, s) if root and s and not posixpath.isabs(s) else s
+                        for s in (data.get("sources") or [])]
+        self.lines: list[list[tuple[int, int, int, int]]] = []
+        src = oline = ocol = 0
+        for text in (data.get("mappings") or "").split(";"):
+            gcol, segs = 0, []
+            for seg in text.split(","):
+                if not seg:
+                    continue
+                n = _vlq(seg)
+                gcol += n[0]
+                if len(n) >= 4:  # a segment that names no source position maps nothing
+                    src, oline, ocol = src + n[1], oline + n[2], ocol + n[3]
+                    segs.append((gcol, src, oline, ocol))
+            segs.sort()
+            self.lines.append(segs)
+
+    def original(self, line: int, column: float) -> tuple[int, int, int] | None:
+        """Generated (line from 1, column from 0) -> (source index, original line from 1, original
+        column from 0): the segment at or before the column on that line, else the line's first
+        one after it; None when the line maps nothing."""
+        segs = self.lines[line - 1] if 0 < line <= len(self.lines) else []
+        if not segs:
+            return None
+        i = bisect.bisect_right(segs, (column, float("inf"))) - 1
+        g = segs[i] if i >= 0 else segs[0]
+        return g[1], g[2] + 1, g[3]

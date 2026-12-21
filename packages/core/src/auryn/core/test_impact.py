@@ -1222,6 +1222,8 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
     module to the test."""
     out: dict[str, set[int]] = defaultdict(set)
     for name, fc in data.items():
+        if (fc or {}).get("inputSourceMap"):
+            fc = _remapped(fc, name)
         rel = paths.rel((fc or {}).get("path") or name)
         if not rel:
             continue
@@ -1245,6 +1247,51 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
                 continue
             out[rel].add(line)
     return {k: v for k, v in out.items() if v}
+
+
+def _remapped(fc: dict, name: str) -> dict:
+    """A file's coverage recorded on transformed code (its `inputSourceMap` set: Jest instruments a
+    transformer's output, such as SWC's, and keeps the transform's map) with every location moved to
+    the original source, as istanbul-lib-source-maps reports it. Lines of the generated code are
+    not the file's: SWC drops types and comments, so they would credit the wrong functions. A
+    location that doesn't map, or maps to another file or backwards, is left out."""
+    from auryn.core.sourcemap import SourceMap
+    try:
+        sm = SourceMap(fc["inputSourceMap"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {**fc, "statementMap": {}, "fnMap": {}, "s": {}, "f": {}}  # unreadable: claim nothing
+    path = fc.get("path") or name
+    srcs: set[int] = set()
+
+    def move(loc: dict | None) -> dict | None:
+        start, end = (loc or {}).get("start") or {}, (loc or {}).get("end") or {}
+        if start.get("line") is None:
+            return None
+        a = sm.original(int(start["line"]), float(start.get("column") or 0))
+        e_line = int(end.get("line") or start["line"])
+        e_col = end.get("column")
+        b = sm.original(e_line, max(float(e_col) - 1, 0) if e_col is not None else float("inf"))
+        if a is None or b is None or a[0] != b[0] or (b[1], b[2]) < (a[1], a[2]):
+            return None
+        srcs.add(a[0])
+        return {"start": {"line": a[1], "column": a[2]}, "end": {"line": b[1], "column": b[2] + 1}}
+
+    smap, s = {}, {}
+    for k, loc in (fc.get("statementMap") or {}).items():
+        if (m := move(loc)) is not None:
+            smap[k], s[k] = m, (fc.get("s") or {}).get(k, 0)
+    fmap, f = {}, {}
+    for k, fn in (fc.get("fnMap") or {}).items():
+        loc, decl = move(fn.get("loc")), move(fn.get("decl"))
+        if loc is not None or decl is not None:
+            fmap[k], f[k] = {**fn, "loc": loc or decl, "decl": decl or loc}, (fc.get("f") or {}).get(k, 0)
+    # the original file: the map's one source, where the generated file's folder says it is
+    if len(srcs) == 1 and (src := sm.sources[next(iter(srcs))] if next(iter(srcs)) < len(sm.sources) else None):
+        if not os.path.isabs(src) and "://" not in src:
+            src = os.path.normpath(os.path.join(os.path.dirname(path), src))
+        if os.path.isabs(src):
+            path = src
+    return {**fc, "path": path, "statementMap": smap, "s": s, "fnMap": fmap, "f": f}
 
 
 def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple[int, float]]:

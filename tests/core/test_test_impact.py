@@ -1387,6 +1387,77 @@ def test_istanbul_counts_a_function_entered_without_statements():
     assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.js": {2}}
 
 
+_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def _vlq(*nums: int) -> str:
+    out = ""
+    for n in nums:
+        v = (-n << 1) | 1 if n < 0 else n << 1
+        while True:
+            d, v = v & 31, v >> 5
+            out += _B64[d | (32 if v else 0)]
+            if not v:
+                break
+    return out
+
+
+def _map(*lines: list[tuple[int, int, int]]) -> dict:
+    """A source map: per generated line, segments (generated column, original line, original
+    column), lines from 0, all in source 0."""
+    text, pline, pcol = [], 0, 0
+    for segs in lines:
+        gcol, parts = 0, []
+        for g, ol, oc in segs:
+            parts.append(_vlq(g - gcol, 0, ol - pline, oc - pcol))
+            gcol, pline, pcol = g, ol, oc
+        text.append(",".join(parts))
+    return {"version": 3, "sources": ["a.ts"], "mappings": ";".join(text)}
+
+
+def test_a_source_map_moves_positions_back_to_the_source():
+    from auryn.core.sourcemap import SourceMap
+    sm = SourceMap(_map([(0, 4, 0), (6, 4, 8)], [], [(2, 9, 2)]))
+    assert sm.original(1, 0) == (0, 5, 0)
+    assert sm.original(1, 7) == (0, 5, 8)      # the segment at or before the column
+    assert sm.original(2, 0) is None           # a line that maps nothing
+    assert sm.original(3, 0) == (0, 10, 2)     # before the line's first segment: that one
+    assert sm.original(9, 0) is None
+
+
+def test_istanbul_coverage_of_transformed_code_is_moved_to_the_source():
+    """Jest instruments SWC's output and keeps the transform's map as `inputSourceMap`: the
+    generated code's lines are not the file's (types and comments are gone), so they go back
+    through the map. A statement that maps nowhere is left out."""
+    sm = _map([(0, 9, 0)], [(2, 10, 2)], [(0, 20, 0)], [])
+    data = {"/r/src/a.ts": {"path": "/r/src/a.ts", "inputSourceMap": sm,
+                            "statementMap": {"0": {"start": {"line": 2, "column": 2}, "end": {"line": 2, "column": 9}},
+                                             "1": {"start": {"line": 3, "column": 0}, "end": {"line": 3, "column": 5}},
+                                             "2": {"start": {"line": 4, "column": 0}, "end": {"line": 4, "column": 5}}},
+                            "fnMap": {"0": {"name": "f", "decl": {"start": {"line": 1, "column": 9}, "end": {"line": 1, "column": 10}},
+                                            "loc": {"start": {"line": 1, "column": 0}, "end": {"line": 2, "column": 11}}}},
+                            "s": {"0": 1, "1": 1, "2": 1}, "f": {"0": 1}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.ts": {10, 11, 21}}
+
+
+def test_a_function_that_never_ran_still_hides_its_statements_after_the_map():
+    sm = _map([(0, 4, 0)], [(2, 5, 2)], [(0, 7, 0)])
+    data = {"/r/a.ts": {"path": "/r/a.ts", "inputSourceMap": sm,
+                        "statementMap": {"0": {"start": {"line": 2, "column": 2}, "end": {"line": 2, "column": 9}},
+                                         "1": {"start": {"line": 3, "column": 0}, "end": {"line": 3, "column": 4}}},
+                        "fnMap": {"0": {"name": "g", "decl": {"start": {"line": 1, "column": 9}, "end": {"line": 1, "column": 10}},
+                                        "loc": {"start": {"line": 1, "column": 0}, "end": {"line": 2, "column": 11}}}},
+                        "s": {"0": 1, "1": 1}, "f": {"0": 0}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"a.ts": {8}}
+
+
+def test_an_unreadable_source_map_claims_no_lines():
+    data = {"/r/a.ts": {"path": "/r/a.ts", "inputSourceMap": {"mappings": "!!"},
+                        "statementMap": {"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 3}}},
+                        "fnMap": {}, "s": {"0": 1}, "f": {}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {}
+
+
 def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
     """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
     TABLE still run."""
