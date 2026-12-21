@@ -1692,3 +1692,12 @@ def test_the_type_scan_is_linear_on_many_imports():
 def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
     assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
     assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]
+
+
+def test_jvm_coverage_dumps_the_bytes_classes_ran_as(monkeypatch, tmp_path):
+    """A class rewritten after compiling (a shadow jar's relocation) is read from the bytes it ran as:
+    JaCoCo's classdumpdir is on, and Analyze is told where."""
+    import inspect
+    src = inspect.getsource(test_collect._jvm)
+    assert "classdumpdir={dump}" in src
+    assert 'fh.write(f"dump {dump}\\n")' in src
