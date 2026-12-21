@@ -1795,6 +1795,13 @@ def test_package_folders_name_neither_a_resource_folder_nor_a_source_set(tmp_pat
     assert test_collect._jvm_unread_project_classes(
         ["org/src/test/resources/Foo"], {"org/src/test/resources/Foo.java": [f"a/src/main/java/org/src/test/resources/Foo.java"]}) \
         == ["org/src/test/resources/Foo"]
+    # a Kotlin file in folders other than its package's, found by name alone
+    index = {"*/Foo.kt": ["a/src/main/kotlin/src/test/resources/Foo.kt", "b/src/main/kotlin/Foo.kt"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/kotlin/main!*/Foo.kt", index, str(tmp_path)) \
+        == "a/src/main/kotlin/src/test/resources/Foo.kt"
+    # a resource copy whose package is `resources`: still a resource copy
+    assert test_collect._jvm_unread_project_classes(
+        ["resources/Foo"], {"resources/Foo.java": ["m/src/test/resources/Foo.java"]}) == []
 
 
 @pytest.mark.parametrize(("classdir", "source_set"), [
