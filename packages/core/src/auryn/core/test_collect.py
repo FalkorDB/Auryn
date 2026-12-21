@@ -1655,12 +1655,19 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
+# a source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
+_JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
+
+
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     """The classes that ran without a class file read whose source is the project's: built somewhere
-    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't."""
+    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
+    those compiled at run time from sources kept as test resources."""
+    def project(key):
+        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
-        any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
-        or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
+        any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
+        or (n.endswith("Kt") and project(n[:-2] + ".kt"))))
 
 
 # a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a

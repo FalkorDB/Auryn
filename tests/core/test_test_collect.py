@@ -1752,3 +1752,12 @@ def test_jvm_coverage_dumps_the_bytes_classes_ran_as(monkeypatch, tmp_path):
     src = inspect.getsource(test_collect._jvm)
     assert "classdumpdir={dump}" in src
     assert 'fh.write(f"dump {dump}\\n")' in src
+def test_classes_compiled_from_test_resources_while_tests_run_are_data():
+    """A test that compiles plugins from sources kept as resources (Kafka's TestPlugins) runs classes
+    no build directory holds: they are test data, not project code whose coverage would be lost.
+    The same class name with a source in the code too still counts."""
+    sources = {"test/plugins/Aliased.java": ["connect/src/testFixtures/resources/test-plugins/a/test/plugins/Aliased.java"],
+               "org/x/Foo.java": ["core/src/main/java/org/x/Foo.java"],
+               "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
+    assert test_collect._jvm_unread_project_classes(
+        ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
