@@ -1687,3 +1687,8 @@ def test_the_type_scan_is_linear_on_many_imports():
     t0 = time.perf_counter()
     assert test_collect._JVM_TYPE.findall(text) == ["K"]
     assert time.perf_counter() - t0 < 0.5
+
+
+def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
+    assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
+    assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]

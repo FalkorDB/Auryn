@@ -1661,7 +1661,7 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
 
 # a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a
 # false match only names a class file that won't be there
-_JVM_TYPE = re.compile(r"\b(?:class|interface|enum|record|object|trait)[ \t]+(\w+)")
+_JVM_TYPE = re.compile(r"\b(?:class|interface|enum|record|object|trait)\s+([\w$]+)")
 _JVM_SOURCE_ROOT = re.compile(r"(^|/)src/[^/]+/(java|kotlin|scala|groovy)/")
 
 
