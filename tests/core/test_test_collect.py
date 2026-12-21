@@ -245,6 +245,17 @@ def test_pytest_credits_a_shared_line_to_every_test_that_runs_it(tmp_path, monke
     test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
     for name in ("test_a", "test_b", "test_c"):
         assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
+    # coverage.py without its C extension: the Python tracer, which credits every test too
+    _write(tmp_path, {"shadow/coverage/tracer.py": "raise ImportError('no C tracer')\n"})
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "shadow"))
+    import coverage
+    (tmp_path / "shadow" / "coverage" / "__init__.py").write_text(
+        f"__path__ = [{os.path.dirname(coverage.__file__)!r}, {str(tmp_path / 'shadow' / 'coverage')!r}][::-1]\n"
+        f"exec(open({coverage.__file__!r}).read())\n")
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
 
 
 def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
