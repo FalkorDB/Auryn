@@ -11,6 +11,8 @@ import sys
 import textwrap
 import time
 
+from pathlib import Path
+
 import pytest
 from auryn.core import test_collect
 
@@ -1703,6 +1705,8 @@ def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_
     credited to the compiled source -- for the run's probes and for a method an exception left."""
     from auryn.core import junit_tools
     t = junit_tools.tools(dict(os.environ))
+    # the JDK that runs them compiles them: a newer javac on PATH would write classes it can't load
+    javac = str(Path(t.java).with_name("javac.exe" if os.name == "nt" else "javac"))
     foo = textwrap.dedent("""\
         package p;
         import {pkg}.Box;
@@ -1717,7 +1721,7 @@ def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_
         src = tmp_path / f"{name}-src"
         _write(src, {"p/Foo.java": foo.format(pkg=pkg),
                      f"{pkg.replace('.', '/')}/Box.java": f"package {pkg};\npublic class Box {{ public int v = 1; }}\n"})
-        subprocess.run(["javac", "-d", str(tmp_path / name), *map(str, src.rglob("*.java"))], check=True)
+        subprocess.run([javac, "-d", str(tmp_path / name), *map(str, src.rglob("*.java"))], check=True)
     exec_, dump = tmp_path / "run.exec", tmp_path / "dump"
     subprocess.run([t.java, f"-javaagent:{t.jacoco_agent}=destfile={exec_},sessionid=T1,includes=p.*,"
                             f"classdumpdir={dump}", "-cp", str(tmp_path / "run"), "p.Foo"], check=True)
