@@ -2591,77 +2591,145 @@ def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_pa
         "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
 
 
+_CYTHON = """\
+cimport numpy as cnp
+import numpy as np
 
-def test_cython_sources_reach_their_module_and_every_cimporter():
-    """A `.pyx` reaches its own compiled module; a `.pxd` (and the `.pyx` it declares) every module
-    cimporting it, by any spelling (relative, absolute, `from pkg cimport mod`); a `.pxi` the files
-    including it; a `.tp` template is its module's source."""
-    sources = {
-        "pkg/utils/_blas.pyx": "cdef double _dot(int n): pass\n",
-        "pkg/utils/_blas.pxd": "cdef double _dot(int n)\n",
-        "pkg/linear/_cd.pyx": "from ..utils._blas cimport _dot\ninclude \"_common.pxi\"\n",
-        "pkg/linear/_common.pxi": "cdef int helper(): pass\n",
-        "pkg/svm/_lib.pyx": "from pkg.utils cimport _blas\n",
-        "pkg/cluster/_km.pyx.tp": "cimport pkg.utils._blas\n",
-        "pkg/other/_x.pyx": "from pkg.utils cimport _other\n",
-    }
-    reached = test_impact._cython_reached
-    assert reached("pkg/linear/_cd.pyx", sources) == {"pkg.linear._cd"}
-    assert reached("pkg/linear/_common.pxi", sources) == {"pkg.linear._cd"}
-    assert reached("pkg/utils/_blas.pxd", sources) == {"pkg.utils._blas", "pkg.linear._cd", "pkg.svm._lib", "pkg.cluster._km"}
-    assert reached("pkg/cluster/_km.pyx.tp", sources) == {"pkg.cluster._km"}
+cnp.import_array()
+cdef int N = 5
+
+if N > 3:
+    LIMIT = 2
+
+cdef extern from "math.h":
+    double fabs(double x)
+
+cdef inline double clip(
+    double x,
+) noexcept nogil:
+    if x > 0:
+        return x
+    return 0.0
 
 
-@pytest.mark.parametrize(("line", "at_import"), [
-    ("    w[j] = tmp - alpha", False),                  # a function's body
-    ("cdef inline bint is_constant(", False),          # a definition's header ...
-    (") noexcept nogil:", False),                      # ... spread over lines
-    ("cdef extern from *:", False),
-    ("ctypedef double DTYPE_t", False),
-    ("cdef int N", False),                             # a declaration without a value
-    ("{{for name in dtypes}}", False),                 # a Tempita directive
-    ("# a comment", False),
-    ("cdef int N = 5", True),                          # runs at import
-    ("np.import_array()", True),
-    ("TABLE = build()", True),
+cdef class Solver:
+    cdef double tol
+    SCALE = 2
+
+    def run(self, double x):
+        with nogil:
+            x = clip(x)
+        return x * (
+            self.tol
+        )
+
+
+def enet(double x):
+    \"\"\"A docstring
+    spread over lines.\"\"\"
+    return x + 1
+"""
+
+
+def test_cython_function_bodies_are_told_from_code_run_at_import():
+    """From the block structure (indentation, brackets, strings over lines): a function's body runs
+    when called; its header, a class body, a block at the top (`if`, `cdef extern`) run at import."""
+    lines = _CYTHON.split("\n")
+    body = {lines[n - 1].strip() for n in test_impact._function_lines(_CYTHON)}
+    assert {"if x > 0:", "return x", "return 0.0", "with nogil:", "x = clip(x)", "return x * (", "self.tol",
+            ")", "return x + 1", "spread over lines.\"\"\""} <= body
+    for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "double fabs(double x)",
+                      "cdef inline double clip(", "double x,", ") noexcept nogil:", "cdef double tol", "SCALE = 2",
+                      "def run(self, double x):", "def enet(double x):"):
+        assert at_import not in body, at_import
+    assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is a body
+
+
+def _cython_project(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root in (old, new):
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
+        (root / "pkg" / "solver.py").write_text(
+            "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef scale(x):\n    return 2 * x\n")
+        (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    return old, new
+
+
+def _change(root, old, new):
+    p = root / "pkg" / "_fast.pyx"
+    p.write_text(p.read_text().replace(old, new))
+
+
+@pytest.mark.parametrize(("old", "new", "narrowed"), [
+    ("    return x + 1\n", "    return x + 2\n", True),                 # inside a function
+    ("            self.tol\n", "            self.tol * 2\n", True),     # a method, mid-expression
+    ("    return x + 1\n", "    x += 1\n    return x\n", True),        # lines added in a body
+    ("cdef int N = 5\n", "cdef int N = 6\n", False),                    # run at import
+    ("    LIMIT = 2\n", "    LIMIT = 3\n", False),                      # indented, still at import
+    ("    SCALE = 2\n", "    SCALE = 3\n", False),                      # a class body
+    ("def enet(double x):", "def enet(double x, double y=0):", False),  # a header: defaults run at import
+    ("cnp.import_array()\n", "", False),                                # removed at import: the old side's
+    ("    return x + 1\n", "    return x + 1\n# a note\n", None),       # nothing that runs changed
 ])
-def test_a_cython_change_at_import_is_told_from_one_in_a_function(line, at_import):
-    text = "import numpy as np\n\n" + line + "\n"
-    assert test_impact._cython_module_code_changed(text, [(3, 3)]) is at_import
+def test_a_cython_change_is_narrowed_only_inside_function_bodies(tmp_path, old, new, narrowed):
+    old_root, new_root = _cython_project(tmp_path)
+    _change(new_root, old, new)
+    olds, news = test_impact._changed_lines((old_root / "pkg/_fast.pyx").read_text(),
+                                            (new_root / "pkg/_fast.pyx").read_text())
+    if narrowed is None:
+        assert not (olds or news)
+        return
+    inside = (olds <= test_impact._function_lines((old_root / "pkg/_fast.pyx").read_text())
+              and news <= test_impact._function_lines((new_root / "pkg/_fast.pyx").read_text()))
+    assert inside is narrowed
 
 
-def test_python_names_of_a_compiled_module_and_how_the_file_uses_them_at_import():
-    names = test_impact._python_names_of
-    src = "from ._cd import enet as e\nfrom . import _cd as cd\n\n\ndef f():\n    return e(1) + cd.g()\n"
-    assert names(src, "pkg.linear._cd") == ({"e", "cd"}, None)
-    assert names("import pytest\nfrom pkg._h import build\n\n\n@pytest.mark.parametrize('f', [build])\n"
-                 "def test_x(f):\n    f()\n", "pkg._h") == ({"build"}, "ref")
-    assert names("from pkg._h import build\n\nTABLE = build()\n", "pkg._h") == ({"build"}, "call")
-    assert names("import numpy\n", "pkg._h") == (set(), None)
-
-
-def test_a_cython_change_selects_the_tests_running_the_python_code_calling_it(graph, tmp_path):
-    """Coverage can't see into a compiled module; the graph knows who calls it. A change inside a
-    `.pyx` function selects the tests that ran its Python callers (and a file handing it to its
-    tests), not the folder's or every test; a change to its top-level code, which runs at import,
-    falls back to the folder rules."""
+def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph, tmp_path):
+    """Coverage can't see into a compiled module; the graph knows who runs it. A change inside a
+    `.pyx` function selects as if the Python code calling or importing it had changed -- not the
+    folder's or every test. Anything that may run at import, another Cython source naming it, or a
+    side whose files can't be listed: the rules for a file nothing covers, as before."""
     root, repo = _repo(tmp_path)
-    (root / "pkg" / "_fast.pyx").write_text("cdef int N\n\ndef enet(double x):\n    return x + 1\n")
+    old_root = tmp_path / "old"
+    (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
     (root / "pkg" / "solver.py").write_text(
-        "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef other(x):\n    return x\n")
+        "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef twice(x):\n    return 2 * x\n")
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
     (root / "pkg" / "tests" / "test_solver.py").write_text(
-        "from pkg.solver import solve, other\n\n\ndef test_solve():\n    assert solve(1) == 2\n\n\n"
+        "from pkg.solver import solve, twice\nfrom pkg.other import other\n\n\n"
+        "def test_solve():\n    assert solve(1) == 2\n\n\ndef test_twice():\n    assert twice(1) == 2\n\n\n"
         "def test_other():\n    assert other(1) == 1\n")
     repo.git.add(A=True)
     repo.index.commit("cython", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     _ingest(graph, root)
     cov = dict(COVERAGE)
-    cov["pkg/tests/test_solver.py::test_solve"] = {"pkg/solver.py": {5}, "pkg/tests/test_solver.py": {5}}
-    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/solver.py": {9}, "pkg/tests/test_solver.py": {9}}
+    cov["pkg/tests/test_solver.py::test_solve"] = {"pkg/solver.py": {5}, "pkg/tests/test_solver.py": {6}}
+    cov["pkg/tests/test_solver.py::test_twice"] = {"pkg/solver.py": {9}, "pkg/tests/test_solver.py": {10}}
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {2}, "pkg/tests/test_solver.py": {14}}
     test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
-    sel = test_impact.select_tests(graph, {"pkg/_fast.pyx": [(4, 4)]}, source_root=str(root))
-    assert (list(sel.tests), sel.run_all) == (["pkg/tests/test_solver.py::test_solve"], [])
-    assert "compiled" in sel.tests["pkg/tests/test_solver.py::test_solve"][0]
-    (root / "pkg" / "_fast.pyx").write_text("cdef int N = 5\n\ndef enet(double x):\n    return x + 1\n")
-    sel = test_impact.select_tests(graph, {"pkg/_fast.pyx": [(1, 1)]}, source_root=str(root))
-    assert "pkg/tests/test_solver.py::test_other" in sel.tests or sel.run_all  # the folder rules: more
+    import shutil
+    shutil.copytree(root, old_root, ignore=shutil.ignore_patterns(".git"))
+    _change(root, "    return x + 1\n", "    return x + 2\n")
+    line = _CYTHON.split("\n").index("    return x + 1") + 1
+    run = lambda src=str(root): test_impact.select_tests(graph, {"pkg/_fast.pyx": [(line, line)]},  # noqa: E731
+                                                         source_root=src, old_root=str(old_root))
+    users = ["pkg/tests/test_solver.py::test_solve", "pkg/tests/test_solver.py::test_twice"]
+    narrowed = lambda sel: sorted(sel.tests) == users and not sel.run_all  # noqa: E731
+    sel = run()
+    assert narrowed(sel) and "covers" in sel.tests[users[0]][0]
+    # the CLI's reader of a commit lists its files; one that can't: not narrowed
+    reader = lambda p: test_impact._read(str(root), p)  # noqa: E731
+    assert not narrowed(run(reader))
+    reader.files = lambda: test_impact._source_files(str(root))
+    assert narrowed(run(reader))
+    # a change run at import: not narrowed
+    _change(root, "cdef int N = 5\n", "cdef int N = 6\n")
+    assert not narrowed(test_impact.select_tests(graph, {"pkg/_fast.pyx": [(5, 5)]}, source_root=str(root),
+                                                 old_root=str(old_root)))
+    _change(root, "cdef int N = 6\n", "cdef int N = 5\n")
+    assert narrowed(run())
+    # another Cython source naming it may cimport it: not narrowed
+    (root / "pkg" / "_other.pyx").write_text("from pkg._fast cimport clip\n")
+    assert not narrowed(run())
+
