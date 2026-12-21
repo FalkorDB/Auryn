@@ -211,6 +211,7 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 
+- **`locate` finds a name written with `_` or `-` when the code writes it another way.** `search_and_geocode_tool` and `search-and-geocode-tool` found nothing when the class is `SearchAndGeocodeTool`, and `SearchAndGeocode` missed `search_and_geocode`: the match ignored case, but not `_` or `-`. An agent took the empty answer to mean the code was not indexed. When the lookup as typed finds nothing to show (no match, or only tests the answer hides), `locate` (text and `format="json"`) now matches again with `_` and `-` left out of both sides, and ranks and counts exact names the same way. `.` and `::` still count. A lookup with a match to show as typed gets the same answer as before.
 - **Test impact on Gradle builds that set their own test JVM arguments or configure every module from the root.** A build that assigns `jvmArgs = [...]` on its test tasks (Kafka's does) dropped the JaCoCo and Auryn agents, so its tests ran but recorded nothing; the agents now ride on `jvmArgumentProviders`, and failures are ignored again when the task runs. A module without a build file of its own is the folder whose `src/` holds its tests, so its classes under `<module>/build` are found. On Kafka's `raft` module: 842 tests recorded, and a planted quorum bug selects 106, 7 of which fail.
 - **Test impact: Jest coverage of transformed code lands on the right lines.** Jest instruments the
   output of a transformer that can't instrument (SWC, as Backstage's CLI uses) and keeps the

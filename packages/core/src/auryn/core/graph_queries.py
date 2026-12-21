@@ -526,22 +526,39 @@ def read_past_tests(
     return kept, hidden, True
 
 
+def locate_matches(
+    graph: Graph, q: str, label: str | None,
+    classify: Callable[[list[Any]], list[tuple[Any, bool]]], limit: int, *, include_tests: bool,
+) -> tuple[list[Any], int, bool]:
+    """read_past_tests over name_search, as both `locate` answers read their matches. `q` is matched
+    as typed first. When that keeps nothing to show and saw every match (none, or only tests the
+    answer hides), a second try leaves `_` and `-` out of both sides (loose_name) and its answer
+    stands: `search_and_geocode_tool` finds `SearchAndGeocodeTool`, and `search_and_geocode` finds
+    a class `SearchAndGeocode` past a hidden test `test_search_and_geocode`. A name with a match to
+    show is answered as typed, so the second read is paid only by an answer that would be empty."""
+
+    def read(loose: bool) -> Callable[[tuple | None, int], list[tuple[Node, tuple]]]:
+        return lambda after, size: name_search(graph, q, label, size, after, loose=loose)
+
+    size = locate_candidates(limit)
+    found = read_past_tests(read(False), classify, limit, size, include_tests=include_tests)
+    kept, _hidden, capped = found
+    if kept or capped or not loose_name(q):  # a `q` of only `_` and `-` would match every name
+        return found
+    return read_past_tests(read(True), classify, limit, size, include_tests=include_tests)
+
+
 def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> tuple[list[dict], bool]:
     """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
-    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
+    (locate_matches candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
     the limit applies, reading past them as the text answer does (read_past_tests). Returns the
     nodes and whether the read cap stopped the search with nothing kept."""
-
-    def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # A name search reads the text answer's candidates (name_search, locate_candidates) and
-        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
-        return name_search(graph, q, label, size, cursor)
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
@@ -572,11 +589,15 @@ def locate_nodes(
                 for n, p, f in zip(nodes, props, files)]
 
     try:
-        size = limit if include_tests and q is None else locate_candidates(limit)
-        kept, _hidden, capped = read_past_tests(
-            read if q is None else ranked, classify, limit, size, include_tests=include_tests,
-            first_ordered=q is not None)
-        if q is not None:
+        if q is None:
+            size = limit if include_tests else locate_candidates(limit)
+            kept, _hidden, capped = read_past_tests(
+                read, classify, limit, size, include_tests=include_tests, first_ordered=False)
+        else:
+            # The text answer's candidates (locate_matches), ordered by its locate_rank, so both
+            # answers keep the same `limit` matches.
+            kept, _hidden, capped = locate_matches(
+                graph, q, label, classify, limit, include_tests=include_tests)
             kept.sort(key=lambda nf: locate_rank(
                 q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
         nodes = [n for n, _file in kept]
@@ -2144,13 +2165,30 @@ def is_external(props: dict) -> bool:
 _LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
 
 
+def loose_name(name: str) -> str:
+    """The form locate_matches' second try compares: lower case, with `_` and `-` left out, so
+    `search_and_geocode_tool`, `search-and-geocode-tool` and `SearchAndGeocodeTool` all read
+    `searchandgeocodetool`. `.` and `::` stay: they qualify a name."""
+    return name.lower().replace("_", "").replace("-", "")
+
+
+def name_match(q: str, name: str) -> int:
+    """How a `locate` match's `name` matches `q`, ignoring case: 0 the same name, 1 a name starting
+    with `q`, 2 one holding it. A name that holds `q` only in loose_name form (locate_matches' second
+    try) is compared in that form, so `SearchAndGeocodeTool` is the same name as
+    `search_and_geocode_tool`."""
+    bare, low = name.lower(), q.lower()
+    if low not in bare:
+        bare, low = loose_name(bare), loose_name(low)
+    return 0 if bare == low else 1 if bare.startswith(low) else 2
+
+
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
     """`locate`'s order, shared by its text and JSON answers: real definitions before external
-    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
-    callables/types before modules before the rest; then by file and line."""
-    bare, low = str(props.get("name") or "").lower(), q.lower()
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring
+    (name_match); then callables/types before modules before the rest; then by file and line."""
     return (is_external(props), label in ("Parameter", "Attribute"),
-            0 if bare == low else 1 if bare.startswith(low) else 2,
+            name_match(q, str(props.get("name") or "")),
             _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
             path or "~", node_line(props) or 0)
 
@@ -2368,22 +2406,31 @@ def get_node(graph: Graph, node_id: str) -> Node | None:
     return rows[0][0] if rows else None
 
 
+# loose_name's `_` and `-` removal in Cypher, around an expression already lower-cased by toLower
+_LOOSE_NAME = "replace(replace({}, '_', ''), '-', '')"
+
+
 def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
+    *, loose: bool = False,
 ) -> list[tuple[Node, tuple]]:
     """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
-    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page."""
+    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
+    `loose` compares the name and `q` in loose_name form instead (locate_matches' second try)."""
+    name, low = "toLower(n.name)", "toLower($q)"
+    if loose:
+        name, low = _LOOSE_NAME.format(name), _LOOSE_NAME.format(low)
     page = "" if after is None else (
-        "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
-        " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
+        f"AND (CASE WHEN {name} = {low} THEN 0 ELSE 1 END > $rank"
+        f" OR (CASE WHEN {name} = {low} THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
     )
     rows = graph.ro_query(
         f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+          AND n.name IS NOT NULL AND {name} CONTAINS {low}
           {page}
-        RETURN n, toLower(n.name) = toLower($q) AS exact
+        RETURN n, {name} = {low} AS exact
         ORDER BY exact DESC, id(n)
         LIMIT $limit
         """,
