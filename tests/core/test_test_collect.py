@@ -1589,3 +1589,106 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     # a selection-only rule never blocks recording coverage
     (tmp_path / ".auryn" / "tests.toml").write_text(bad)
     assert len(test_collect.runners(str(tmp_path))) == 1
+
+
+def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
+    """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
+    jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
+    failures are ignored again when the task runs."""
+    init = test_collect._GRADLE_INIT % "'-javaagent:a.jar'"
+    assert "jvmArgumentProviders.add(" in init
+    assert "jvmArgs(" not in init
+    first = init[init.index("doFirst {"):]
+    first = first[:first.index("\n        }")]  # the doFirst block
+    assert "ignoreFailures = true" in first
+
+
+def test_a_module_without_a_build_file_of_its_own_is_the_folder_holding_src(tmp_path):
+    """Kafka's root build.gradle configures every module; `raft/` has no build file. Its tests'
+    classes are under raft/build, which is the module's, not the root's."""
+    (tmp_path / "build.gradle").write_text("")
+    test = tmp_path / "raft/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "raft/build/classes/java/test"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(test)}) == ["raft"]
+
+
+def test_a_package_named_src_is_not_a_module(tmp_path):
+    (tmp_path / "pom.xml").write_text("<project/>")
+    test = tmp_path / "src/test/java/org/src/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "target/test-classes"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_test_sources_another_project_compiles_are_not_a_module(tmp_path):
+    """A root project that compiles `shared/src/test/java` (srcDirs) into its own build/, and a
+    package path shaped like a source root (`org/src/util/java`): the root's classes count."""
+    (tmp_path / "build.gradle").write_text("")
+    classes = tmp_path / "build/classes/java/test"
+    classes.mkdir(parents=True)
+    tests = [tmp_path / "shared/src/test/java/org/x/FooTest.java",
+             tmp_path / "src/test/java/org/src/util/java/BarTest.java"]
+    for t in tests:
+        t.parent.mkdir(parents=True)
+        t.write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], set(map(str, tests))) == []
+
+
+def test_a_test_is_found_by_its_own_class_file_whatever_the_layout(tmp_path):
+    """A settings-only root whose app/ compiles ../shared/src/test/java: no folder above the test
+    builds anything, but its class file is in app's classes."""
+    test = tmp_path / "shared/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == ["shared"]
+    (classes / "org/x/FooTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_a_test_file_is_found_by_the_types_it_declares_and_outside_tests_are_skipped(tmp_path):
+    test = tmp_path / "shared/src/test/java/org/x/Specs.java"
+    test.parent.mkdir(parents=True)
+    test.write_text('package org.x;\n\n@Tag("unit-test") final class ParamTest {}\n')
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    (classes / "org/x/ParamTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    outside = tmp_path.parent / (tmp_path.name + "-other") / "src/test/java/YTest.java"
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(outside)}) == []
+    deep = tmp_path / "raft/src/test/java/org/src/util/java/FooTest.java"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("package org.src.util.java;\nclass FooTest {}\n")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(deep)}) == ["raft"]
+
+
+def test_unrelated_root_output_does_not_hide_a_module_built_elsewhere(tmp_path):
+    (tmp_path / "build.gradle").write_text("")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b/build.gradle").write_text("")
+    test = tmp_path / "b/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    root_out = tmp_path / "build/classes/java/main"
+    root_out.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(root_out)], {str(test)}) == ["b"]
+
+
+def test_the_type_scan_is_linear_on_many_imports():
+    import time
+    text = "".join(f"import a.b.C{i}\n" for i in range(5000)) + '@Suppress("UNUSED", "NAME")\nclass K\n'
+    t0 = time.perf_counter()
+    assert test_collect._JVM_TYPE.findall(text) == ["K"]
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
+    assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
+    assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "auryn",
+  "displayName": "Auryn",
+  "version": "1.8.1",
+  "description": "Index a repository into a FalkorDB code graph and trace definitions, callers, dependencies, and change impact with your coding agent.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Find a function and show its direct callers in this repository.",
+    "Trace a call path from an entry point to its main handler.",
+    "What could break if I change a public function signature?"
+  ],
+  "author": {
+    "name": "FalkorDB",
+    "url": "https://www.falkordb.com"
+  },
+  "homepage": "https://github.com/FalkorDB/Auryn",
+  "repository": "https://github.com/FalkorDB/Auryn",
+  "license": "MIT",
+  "keywords": [
+    "code-graph",
+    "code-intelligence",
+    "static-analysis",
+    "impact-analysis",
+    "falkordb",
+    "mcp"
+  ]
+}
