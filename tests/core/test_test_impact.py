@@ -2126,25 +2126,28 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
 
 
 def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(graph, tmp_path):
-    """A changed import or constant at a test module's top level: its own tests (its import ran
-    it) and the tests of a test module importing it (that import found it loaded: coverage can't
-    tell), not every test."""
+    """A changed import or constant at a test module's top level, or a function it runs there
+    (`LIMIT = make_limit()`): its own tests (its import ran it) and the tests of a test module
+    importing it (that import found it loaded: coverage can't tell), not every test."""
     root, repo = _repo(tmp_path)
-    (root / "pkg" / "tests" / "test_lib.py").write_text("import os\n" + TESTS + "\nLIMIT = 3\n")
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        "import os\n" + TESTS + "\n\ndef make_limit():\n    return 3\n\n\nLIMIT = make_limit()\n")
     (root / "pkg" / "tests" / "test_uses.py").write_text(
         "from pkg.tests.test_lib import LIMIT\n\n\ndef test_limit():\n    assert LIMIT == 3\n")
     (root / "pkg" / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n")
     repo.git.add(A=True)
     repo.index.commit("tests", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     _ingest(graph, root)
-    cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 15, 6}},
+    # test_lib.py's import ran lines 1, 2, 15 (make_limit's body) and 18: its own test's (read_pytest_json)
+    cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 6, 15, 18}},
            "pkg/tests/test_uses.py::test_limit": {"pkg/tests/test_uses.py": {1, 5}},
            "pkg/tests/test_other.py::test_other": {"pkg/tests/test_other.py": {2}}}
     test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
-    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(15, 15)]}, source_root=str(root))
-    assert sel.run_all == []
-    assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit"} <= set(sel.tests)
-    assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests)
+    for line in (1, 15, 18):  # the import, the helper's body, the constant
+        sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [], line
+        assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit"} <= set(sel.tests), line
+        assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests), line
 
 
 def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):

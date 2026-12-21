@@ -2599,6 +2599,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
 
+    is_test_module: dict[str, bool] = {}
+
+    def test_module(path: str) -> bool:
+        """A file defining tests: its own import-time code is credited to its tests alone (see
+        read_pytest_json), so the test modules importing it are selected with them."""
+        if path not in is_test_module:
+            is_test_module[path] = path in test_files or bool(_tests_in_files(graph, spans, [path], listed, project))
+        return is_test_module[path]
+
     def by_folder(path: str, scope: str) -> bool:
         """The tests of the changed file's folder. A folder with none but with code the tests run
         (an app's stylesheet or data file, which that code may load, its tests kept apart in tests/
@@ -2743,8 +2752,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if outside:
                 for tids in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
-                if path in test_files or _tests_in_files(graph, spans, [path], listed, project):
-                    # a test module's: its own import ran it, once -- another test module may read it too
+                if test_module(path):  # its own import ran it, once: another test module may read it too
                     sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
                 continue
@@ -2793,6 +2801,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
         file_changed = any(hits.values())
+        if file_changed and test_module(path):
+            # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
+            # its own tests: a test module importing it found it loaded, so coverage can't show it
+            sel.add(live_importers(path), f"imports {path}, which changed")
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
