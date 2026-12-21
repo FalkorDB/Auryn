@@ -24,8 +24,12 @@ and Python 3.12 or later first. The pinned embedded backend extra supports Apple
 Linux with glibc 2.34 or newer. On first use, ask Antigravity a structural question or select a
 suggested prompt; Auryn indexes the current repository when needed.
 
-On native Windows, Intel macOS, or older Linux, configure a remote FalkorDB backend first with
-`auryn install --backend remote`.
+On native Windows, Intel macOS, or older Linux, configure a remote FalkorDB backend first, with
+the same pinned release the plugin runs (`--no-agents` keeps it from registering a second server):
+
+```bash
+uvx --from 'falkordb-auryn[embedded]==1.8.1' auryn install --backend remote --no-agents
+```
 
 The default `commit` resync trigger installs Git hooks in an indexed repository so its graph stays
 current. Choose the `manual` trigger if you do not want Auryn to add repository hooks. Index only

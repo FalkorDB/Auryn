@@ -38,6 +38,13 @@ def test_marketplace_plugin_runs_the_exact_manifest_version():
     assert "env" not in server
 
 
+def test_readme_pins_the_same_release_as_the_server():
+    version = _json(PLUGIN / "plugin.json")["version"]
+    pins = re.findall(r"falkordb-auryn\[embedded\]==([0-9.]+)", (PLUGIN / "README.md").read_text())
+
+    assert pins and set(pins) == {version}
+
+
 def test_plugin_skill_uses_antigravity_tool_names():
     skill = (PLUGIN / "skills" / "auryn" / "SKILL.md").read_text()
 

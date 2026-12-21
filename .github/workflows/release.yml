@@ -21,7 +21,7 @@ name: release
 # reject plugin.json's `network` field as unknown (they still install and load the plugin).
 #
 # The Antigravity Marketplace plugin is also version-pinned. In the same PR, update
-# antigravity-plugin/plugin.json and its `falkordb-auryn[embedded]==` pin in mcp_config.json, then
+# antigravity-plugin/plugin.json and its `falkordb-auryn[embedded]==` pins in mcp_config.json and README.md, then
 # copy and adapt the skill from that release tag. tests/test_antigravity_plugin.py checks the pin
 # and package.
 # Validate it with `agy plugin validate antigravity-plugin`.
