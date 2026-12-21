@@ -2134,9 +2134,11 @@ def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(gra
         "import os\n" + TESTS + "\n\ndef make_limit():\n    return 3\n\n\nLIMIT = make_limit()\n")
     (root / "pkg" / "tests" / "test_uses.py").write_text(
         "from pkg.tests.test_lib import LIMIT\n\n\ndef test_limit():\n    assert LIMIT == 3\n")
-    (root / "pkg" / "tests" / "test_guarded.py").write_text(  # imported under a guard: still an importer
+    (root / "pkg" / "tests" / "test_guarded.py").write_text(  # imported under a guard: still a reader
         "try:\n    from pkg.tests.test_lib import LIMIT\nexcept ImportError:\n    LIMIT = 0\n\n\n"
         "def test_guarded():\n    assert LIMIT == 3\n")
+    (root / "pkg" / "tests" / "test_late.py").write_text(  # imported in a test, by its package: too
+        "def test_late():\n    from pkg.tests import test_lib\n    assert test_lib.LIMIT == 3\n")
     (root / "pkg" / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n")
     repo.git.add(A=True)
     repo.index.commit("tests", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
@@ -2145,13 +2147,14 @@ def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(gra
     cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 6, 15, 18}},
            "pkg/tests/test_uses.py::test_limit": {"pkg/tests/test_uses.py": {1, 5}},
            "pkg/tests/test_guarded.py::test_guarded": {"pkg/tests/test_guarded.py": {1, 2, 8}},
+           "pkg/tests/test_late.py::test_late": {"pkg/tests/test_late.py": {2, 3}},
            "pkg/tests/test_other.py::test_other": {"pkg/tests/test_other.py": {2}}}
     test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
     for line in (1, 15, 18):  # the import, the helper's body, the constant
         sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(line, line)]}, source_root=str(root))
         assert sel.run_all == [], line
         assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit",
-                "pkg/tests/test_guarded.py::test_guarded"} <= set(sel.tests), line
+                "pkg/tests/test_guarded.py::test_guarded", "pkg/tests/test_late.py::test_late"} <= set(sel.tests), line
         assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests), line
 
 

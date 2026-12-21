@@ -2600,6 +2600,26 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
 
     is_test_module: dict[str, bool] = {}
+    texts: dict[str, str] | None = None
+
+    def readers(path: str) -> list[str]:
+        """The tests of every file that may import test module `path`: its importers, and any file
+        naming its module (`from tests import test_a`, an import inside a function or a loop,
+        `importlib`) -- a module already loaded runs no line coverage could record, and the import
+        graph can't see every way Python imports. More selected, never less."""
+        nonlocal texts
+        if texts is None:
+            texts = {}
+            if isinstance(source_root, (str, os.PathLike)):  # a tree to walk (else a reader: the graph's importers)
+                for top, dirs, files in os.walk(source_root):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
+                    for f in files:
+                        if f.endswith(".py"):
+                            rel = os.path.relpath(os.path.join(top, f), source_root).replace(os.sep, "/")
+                            texts[rel] = _read(source_root, rel) or ""
+        name = re.compile(r"\b" + re.escape(posixpath.splitext(posixpath.basename(path))[0]) + r"\b")
+        files = [f for f, text in texts.items() if f != path and name.search(text)]
+        return live_importers(path) + [r for r in _tests_in_files(graph, spans, files, listed, project) if live(r)]
 
     def test_module(path: str) -> bool:
         """A file defining tests: its own import-time code is credited to its tests alone (see
@@ -2753,7 +2773,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for tids in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
                 if test_module(path):  # its own import ran it, once: another test module may read it too
-                    sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
+                    sel.add(readers(path), f"may import {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
                 continue
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
@@ -2804,7 +2824,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
-            sel.add(live_importers(path), f"imports {path}, which changed")
+            sel.add(readers(path), f"may import {path}, which changed")
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s

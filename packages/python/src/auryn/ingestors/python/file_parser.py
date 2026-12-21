@@ -118,22 +118,6 @@ class _Source:
         return leading_comment_from_source(self.text, top_line, lines=self._lines)
 
 
-def _guarded_imports(node: ast.AST) -> list[ast.Import | ast.ImportFrom]:
-    """The imports in a module-level `if` / `try` / `with` block, however nested in such blocks;
-    not those inside a function or class defined there (they run when it does)."""
-    out: list[ast.Import | ast.ImportFrom] = []
-    todo = [node]
-    while todo:
-        n = todo.pop()
-        for child in ast.iter_child_nodes(n):
-            if isinstance(child, (ast.Import, ast.ImportFrom)):
-                out.append(child)
-            elif isinstance(child, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.ExceptHandler)) \
-                    or type(child).__name__ == "TryStar":
-                todo.append(child)
-    return sorted(out, key=lambda i: i.lineno)
-
-
 def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | None = None) -> RawModule:
     dotted = ids.dotted_module_path(path, package_dirs)
     module = RawModule(path=path, dotted=dotted, is_package=ids.is_package_init(path))
@@ -152,12 +136,6 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
             for node in tree.body:
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     module.imports.extend(_imports(node, dotted, module.is_package))
-                elif isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith)) or type(node).__name__ == "TryStar":
-                    # a guarded import at module level (`try: import x`, `if TYPE_CHECKING:`) is one too
-                    for inner in _guarded_imports(node):
-                        for imp in _imports(inner, dotted, module.is_package):
-                            imp.guarded = True
-                            module.imports.append(imp)
                 elif isinstance(node, ast.ClassDef):
                     module.classes.append(_class(node, src, http_imports))
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
