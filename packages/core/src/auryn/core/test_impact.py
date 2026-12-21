@@ -1223,7 +1223,7 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
     to its source files first."""
     out: dict[str, set[int]] = defaultdict(set)
     for name, fc in data.items():
-        files = _remapped(fc, name) if (fc or {}).get("inputSourceMap") else [fc]
+        files = _remapped(fc, name) if (fc or {}).get("inputSourceMap") is not None else [fc]
         for fc in files:
             rel = paths.rel((fc or {}).get("path") or name)
             if not rel:
@@ -1284,24 +1284,40 @@ def _remapped(fc: dict, name: str) -> list[dict]:
     for k, loc in (fc.get("statementMap") or {}).items():
         if (m := move(loc)) is not None:
             of(m[0])["statementMap"][k], of(m[0])["s"][k] = m[1], (fc.get("s") or {}).get(k, 0)
+    # generated functions that map to one source function (a helper inlined twice): one function,
+    # entered if either copy was, so an unentered copy can't hide the lines of one that ran
+    seen: dict[tuple, str] = {}
     for k, fn in (fc.get("fnMap") or {}).items():
         loc, decl = move(fn.get("loc")), move(fn.get("decl"))
         if loc is not None and decl is not None and loc[0] != decl[0]:
             continue
-        if (m := loc or decl) is not None:
-            of(m[0])["fnMap"][k] = {**fn, "loc": (loc or decl)[1], "decl": (decl or loc)[1]}
-            of(m[0])["f"][k] = (fc.get("f") or {}).get(k, 0)
+        if (m := loc or decl) is None:
+            continue
+        loc, decl = (loc or decl)[1], (decl or loc)[1]
+        n = (fc.get("f") or {}).get(k, 0) or 0
+        key = (m[0], json.dumps(loc, sort_keys=True), json.dumps(decl, sort_keys=True))
+        if key in seen:
+            of(m[0])["f"][seen[key]] += n
+            continue
+        seen[key] = k
+        of(m[0])["fnMap"][k] = {**fn, "loc": loc, "decl": decl}
+        of(m[0])["f"][k] = n
     out = []
     for src, cov in by_src.items():
-        # the source, where the generated file's folder says it is (relative stays relative: the
-        # repository's paths resolve it)
-        where = sm.sources[src] or path
-        if "://" in where:  # a bundler's own name (webpack://...): not a path of the repository
-            if len(by_src) > 1:
+        name_ = sm.sources[src]
+        if name_.startswith("file://"):  # a local file URL: its path
+            from urllib.parse import unquote, urlparse
+            name_ = unquote(urlparse(name_).path)
+        if not name_:  # no name: the generated file itself
+            where = path
+        elif "://" in name_:  # a bundler's own name (webpack://...): not a path of the repository
+            if len(sm.sources) > 1:
                 continue
             where = path
-        elif not posixpath.isabs(where) and not os.path.isabs(where):
-            where = os.path.normpath(os.path.join(os.path.dirname(path), where))
+        elif posixpath.isabs(name_) or os.path.isabs(name_):
+            where = name_
+        else:  # beside the generated file (relative stays relative: the repository's paths resolve it)
+            where = os.path.normpath(os.path.join(os.path.dirname(path), name_))
         out.append({**fc, **cov, "path": where})
     return out
 

@@ -1496,6 +1496,38 @@ def test_a_relative_source_resolves_beside_the_generated_file():
     assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.ts": {5}}
 
 
+def test_an_empty_source_map_claims_no_lines():
+    data = {"/r/a.ts": {"path": "/r/a.ts", "inputSourceMap": {}, "statementMap": {"0": _stmt(1, 0, 3)},
+                        "fnMap": {}, "s": {"0": 1}, "f": {}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {}
+
+
+def test_a_file_url_source_is_its_path():
+    sm = {"version": 3, "sources": ["file:///r/src/a.ts"], "mappings": "AAIA"}
+    data = {"/r/dist/a.js": {"path": "/r/dist/a.js", "inputSourceMap": sm, "statementMap": {"0": _stmt(1, 0, 3)},
+                             "fnMap": {}, "s": {"0": 1}, "f": {}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.ts": {5}}
+
+
+def test_two_generated_copies_of_one_function_count_as_one():
+    """Lines 1-3 and 4-6 both map to source lines 10-12: one copy entered, the other not. The
+    source function ran, so its lines count."""
+    sm = {"version": 3, "sources": ["a.ts"], "mappings": "AASA;AACA;AACA;AAFA;AACA;AACA"}
+    fn = lambda a, b: {"name": "h", "decl": _stmt(a, 0, 1), "loc": {"start": {"line": a, "column": 0},  # noqa: E731
+                                                              "end": {"line": b, "column": 1}}}
+    data = {"/r/a.ts": {"path": "/r/a.ts", "inputSourceMap": sm,
+                        "statementMap": {"0": _stmt(2, 0, 1)}, "s": {"0": 1},
+                        "fnMap": {"0": fn(1, 3), "1": fn(4, 6)}, "f": {"0": 1, "1": 0}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"a.ts": {10, 11}}
+
+
+def test_an_unnamed_source_is_the_generated_file_once():
+    sm = {"version": 3, "sources": [""], "mappings": "AAIA"}
+    data = {"dist/a.js": {"path": "dist/a.js", "inputSourceMap": sm, "statementMap": {"0": _stmt(1, 0, 3)},
+                          "fnMap": {}, "s": {"0": 1}, "f": {}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"dist/a.js": {5}}
+
+
 def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
     """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
     TABLE still run."""
