@@ -2677,6 +2677,8 @@ def test_cython_function_bodies_are_told_from_code_run_at_import():
      "def f(x):\n    return x\n", 3, False),
     ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
      "fetch(NULL)\n", 3, True),
+    # an extern block's own keywords aren't names it declares (`from` is in the import too)
+    ('from libc.math import sqrt\n\ncdef extern from "lib.h":\n    int count\n', 4, False),
 ])
 def test_a_cython_change_the_import_reaches_runs_at_import(source, changed, reached):
     assert test_impact._changes_reached_at_import(source, {changed}) is reached
