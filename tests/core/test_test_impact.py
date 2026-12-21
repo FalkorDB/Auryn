@@ -1521,8 +1521,9 @@ def test_two_generated_copies_of_one_function_count_as_one():
     assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"a.ts": {10, 11}}
 
 
-def test_an_unnamed_source_is_the_generated_file_once():
-    sm = {"version": 3, "sources": [""], "mappings": "AAIA"}
+@pytest.mark.parametrize("name", ["", None])
+def test_an_unnamed_source_is_the_generated_file_once(name):
+    sm = {"version": 3, "sources": [name], "mappings": "AAIA"}
     data = {"dist/a.js": {"path": "dist/a.js", "inputSourceMap": sm, "statementMap": {"0": _stmt(1, 0, 3)},
                           "fnMap": {}, "s": {"0": 1}, "f": {}}}
     assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"dist/a.js": {5}}

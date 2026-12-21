@@ -38,8 +38,10 @@ class SourceMap:
 
     def __init__(self, data: dict):
         root = data.get("sourceRoot") or ""
-        self.sources = [posixpath.join(root, s) if root and s and not posixpath.isabs(s) else s
-                        for s in (data.get("sources") or [])]
+        # a source without a name (null, as the format allows): "", the generated file itself
+        names = [s if isinstance(s, str) else "" for s in (data.get("sources") or [])]
+        self.sources = [posixpath.join(root, s) if isinstance(root, str) and root and s and not posixpath.isabs(s)
+                        else s for s in names]
         self.lines: list[list[tuple[int, int, int, int]]] = []
         src = oline = ocol = 0
         for text in (data.get("mappings") or "").split(";"):
