@@ -567,3 +567,15 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
         "    inner()\n"
     )
     assert m.local_names == ["Base", "cached", "conf", "db", "fetch", "i", "w"]
+
+
+def test_guarded_module_level_imports_are_imports():
+    """`try: import x`, `if TYPE_CHECKING:` and `with` at module level import too (however nested
+    in such blocks); an import inside a function defined there runs only when it does."""
+    module = parse_module(
+        "import os\n"
+        "try:\n    from tests.test_a import LIMIT\nexcept ImportError:\n    import json as LIMIT\n"
+        "if True:\n    with open('x'):\n        import csv\n"
+        "    def g():\n        import re\n",
+        "pkg/m.py")
+    assert [i.target for i in module.imports] == ["os", "tests.test_a.LIMIT", "json", "csv"]

@@ -211,6 +211,7 @@ All notable changes to Auryn are documented here. The format is based on
 
 ### Fixed
 
+- **Python: imports guarded at module level are imports.** `try: import x`, `if TYPE_CHECKING:` and `with` blocks at a module's top level now produce IMPORTS edges like any other import (an import inside a function defined there still doesn't).
 - **Test impact: a change at a test module's top level no longer runs every test.** Importing a test module always imports its own file first, so the import pass counted the module's own top-level lines (its imports, its constants) as code every test depends on: adding an import to one test file ran the whole suite. Those lines now belong to the module's tests, plus the tests of any test module that imports it. On scikit-learn, 3 of 25 recent PRs went from the full suite to a few tests.
 - **Test impact on Gradle builds that set their own test JVM arguments or configure every module from the root.** A build that assigns `jvmArgs = [...]` on its test tasks (Kafka's does) dropped the JaCoCo and Auryn agents, so its tests ran but recorded nothing; the agents now ride on `jvmArgumentProviders`, and failures are ignored again when the task runs. A module without a build file of its own is the folder whose `src/` holds its tests, so its classes under `<module>/build` are found. On Kafka's `raft` module: 842 tests recorded, and a planted quorum bug selects 106, 7 of which fail.
 - **Test impact: Jest coverage of transformed code lands on the right lines.** Jest instruments the
