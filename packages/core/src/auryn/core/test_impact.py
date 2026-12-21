@@ -1219,32 +1219,107 @@ def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
     report counts it; a statement's last line can be deep inside a function it defines). The lines
     of a function that never ran are not: V8's coverage (Vitest's default) counts the line that
     declares it as run when the module loads, which would credit every function of an imported
-    module to the test."""
+    module to the test. Coverage recorded on transformed code (`inputSourceMap` set) is moved back
+    to its source files first."""
     out: dict[str, set[int]] = defaultdict(set)
     for name, fc in data.items():
-        rel = paths.rel((fc or {}).get("path") or name)
-        if not rel:
-            continue
-        smap, fmap = fc.get("statementMap") or {}, fc.get("fnMap") or {}
-        never = [_span(fn.get("loc") or {}, fn.get("decl")) for k, n in (fc.get("f") or {}).items()
-                 if not n and (fn := fmap.get(k)) and fn.get("loc")]
-        for k, n in (fc.get("f") or {}).items():  # a function entered (an empty one has no statement)
-            if n and (fn := fmap.get(k)) and (fn.get("loc") or fn.get("decl")):
-                out[rel].add(_span(fn.get("loc") or fn.get("decl"), fn.get("decl"))[0][0])
-        for k, n in (fc.get("s") or {}).items():
-            loc = smap.get(k)
-            if not n or not loc:
+        files = _remapped(fc, name) if (fc or {}).get("inputSourceMap") is not None else [fc]
+        for fc in files:
+            rel = paths.rel((fc or {}).get("path") or name)
+            if not rel:
                 continue
-            st = _span(loc)
-            line = st[0][0]
-            # a statement inside a function that never ran; or V8's whole-line statement on a line
-            # such a function spans (it marks the line declaring one as run): not this test's
-            if any(f[0] <= st[0] and st[1] <= f[1] for f in never) or (
-                    st[0][1] == 0 and st[0][0] == st[1][0]
-                    and any(f[0][0] <= line < f[1][0] for f in never)):
-                continue
-            out[rel].add(line)
+            smap, fmap = fc.get("statementMap") or {}, fc.get("fnMap") or {}
+            never = [_span(fn.get("loc") or {}, fn.get("decl")) for k, n in (fc.get("f") or {}).items()
+                     if not n and (fn := fmap.get(k)) and fn.get("loc")]
+            for k, n in (fc.get("f") or {}).items():  # a function entered (an empty one has no statement)
+                if n and (fn := fmap.get(k)) and (fn.get("loc") or fn.get("decl")):
+                    out[rel].add(_span(fn.get("loc") or fn.get("decl"), fn.get("decl"))[0][0])
+            for k, n in (fc.get("s") or {}).items():
+                loc = smap.get(k)
+                if not n or not loc:
+                    continue
+                st = _span(loc)
+                line = st[0][0]
+                # a statement inside a function that never ran; or V8's whole-line statement on a line
+                # such a function spans (it marks the line declaring one as run): not this test's
+                if any(f[0] <= st[0] and st[1] <= f[1] for f in never) or (
+                        st[0][1] == 0 and st[0][0] == st[1][0]
+                        and any(f[0][0] <= line < f[1][0] for f in never)):
+                    continue
+                out[rel].add(line)
     return {k: v for k, v in out.items() if v}
+
+
+def _remapped(fc: dict, name: str) -> list[dict]:
+    """A file's coverage recorded on transformed code (its `inputSourceMap` set: Jest instruments a
+    transformer's output, such as SWC's, and keeps the transform's map) as the coverage of each
+    source the map names, every location moved there, as istanbul-lib-source-maps reports it.
+    Lines of the generated code are not the file's: SWC drops types and comments, so they would
+    credit the wrong functions. A location that doesn't map, or whose ends map to two sources or
+    backwards, is left out; an unreadable map claims nothing."""
+    from auryn.core.sourcemap import SourceMap
+    try:
+        sm = SourceMap(fc["inputSourceMap"])
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return []
+    path = fc.get("path") or name
+
+    def move(loc: dict | None) -> tuple[int, dict] | None:
+        start, end = (loc or {}).get("start") or {}, (loc or {}).get("end") or {}
+        if start.get("line") is None:
+            return None
+        a = sm.original(int(start["line"]), float(start.get("column") or 0))
+        e_line = int(end.get("line") or start["line"])
+        e_col = end.get("column")
+        b = sm.original(e_line, max(float(e_col) - 1, 0) if e_col is not None else float("inf"))
+        if a is None or b is None or a[0] != b[0] or (b[1], b[2]) < (a[1], a[2]):
+            return None
+        return a[0], {"start": {"line": a[1], "column": a[2]}, "end": {"line": b[1], "column": b[2] + 1}}
+
+    by_src: dict[int, dict] = {}
+
+    def of(src: int) -> dict:
+        return by_src.setdefault(src, {"statementMap": {}, "s": {}, "fnMap": {}, "f": {}})
+
+    for k, loc in (fc.get("statementMap") or {}).items():
+        if (m := move(loc)) is not None:
+            of(m[0])["statementMap"][k], of(m[0])["s"][k] = m[1], (fc.get("s") or {}).get(k, 0)
+    # generated functions that map to one source function (a helper inlined twice): one function,
+    # entered if either copy was, so an unentered copy can't hide the lines of one that ran
+    seen: dict[tuple, str] = {}
+    for k, fn in (fc.get("fnMap") or {}).items():
+        loc, decl = move(fn.get("loc")), move(fn.get("decl"))
+        if loc is not None and decl is not None and loc[0] != decl[0]:
+            continue
+        if (m := loc or decl) is None:
+            continue
+        loc, decl = (loc or decl)[1], (decl or loc)[1]
+        n = (fc.get("f") or {}).get(k, 0) or 0
+        key = (m[0], json.dumps(loc, sort_keys=True), json.dumps(decl, sort_keys=True))
+        if key in seen:
+            of(m[0])["f"][seen[key]] += n
+            continue
+        seen[key] = k
+        of(m[0])["fnMap"][k] = {**fn, "loc": loc, "decl": decl}
+        of(m[0])["f"][k] = n
+    out = []
+    for src, cov in by_src.items():
+        name_ = sm.sources[src]
+        if name_.startswith("file://"):  # a local file URL: its path
+            from urllib.parse import unquote, urlparse
+            name_ = unquote(urlparse(name_).path)
+        if not name_:  # no name: the generated file itself
+            where = path
+        elif "://" in name_:  # a bundler's own name (webpack://...): not a path of the repository
+            if len(sm.sources) > 1:
+                continue
+            where = path
+        elif posixpath.isabs(name_) or os.path.isabs(name_):
+            where = name_
+        else:  # beside the generated file (relative stays relative: the repository's paths resolve it)
+            where = os.path.normpath(os.path.join(os.path.dirname(path), name_))
+        out.append({**fc, **cov, "path": where})
+    return out
 
 
 def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple[int, float]]:
