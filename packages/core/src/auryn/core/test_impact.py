@@ -2174,6 +2174,28 @@ def _string_lines(text: str) -> set[int]:
     return out
 
 
+# the words of a C declaration that aren't the name it declares
+_C_DECLARATION_WORDS = frozenset(
+    "cdef ctypedef DEF const volatile extern from struct union enum packed public api readonly inline "
+    "nogil noexcept except with gil".split())
+
+
+def _names_called(toks) -> list[str]:
+    """The names a logical line's tokens put before a `(`, past any string between (a Cython
+    declaration's C name: `void fetch "FETCH"(...)`)."""
+    import tokenize
+
+    out = []
+    for i, t in enumerate(toks):
+        if t.type == tokenize.OP and t.string == "(":
+            j = i - 1
+            while j >= 0 and toks[j].type == tokenize.STRING:
+                j -= 1
+            if j >= 0 and toks[j].type == tokenize.NAME:
+                out.append(toks[j].string)
+    return out
+
+
 def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
     """Whether changed lines of a Cython or Python module can run while it's imported: a change
     inside a function that what runs at import reaches by name -- module-level statements, a
@@ -2187,7 +2209,7 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
     narrowable = _function_lines(text)
     if narrowable is None:
         return None
-    logical: list[tuple[int, int, int, list[str]]] = []  # (first line, last line, indentation, its names)
+    logical: list[tuple[int, int, int, list[str], list[str]]] = []  # (first, last line, indent, names, names called)
     try:
         cur: list[tokenize.TokenInfo] = []
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
@@ -2198,7 +2220,8 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
             if tok.type == tokenize.NEWLINE:
                 if cur:
                     logical.append((cur[0].start[0], tok.start[0], cur[0].start[1],
-                                    [t.string for t in cur if t.type == tokenize.NAME]))
+                                    [t.string for t in cur if t.type == tokenize.NAME],
+                                    _names_called(cur)))
                 cur = []
             else:
                 cur.append(tok)
@@ -2212,17 +2235,16 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
     declares: dict[int, set[str]] = defaultdict(set)  # a C declaration's first line, or its block's -> names declared
     decl_of: dict[int, int] = {}  # a line of a C declaration -> the key in `declares` it belongs to
     stack: list[tuple[int, str | None, int | None]] = []  # enclosing blocks: (indentation, function's name, C block)
-    for lo, hi, col, names in logical:
+    for lo, hi, col, names, called in logical:
         while stack and stack[-1][0] >= col:
             stack.pop()
         fn = next((n for _, n, _b in reversed(stack) if n), None)
         block = next((b for _, _n, b in reversed(stack) if b), None)
         if not fn and lo in narrowable:  # a C declaration: what it declares, by its own name
-            code = re.sub(r'"[^"]*"', "", " ".join(lines[lo - 1:hi]).split("#")[0])
-            words = [w for w in re.findall(r"[A-Za-z_]\w*", code) if w not in ("cdef", "ctypedef", "DEF", "const")]
-            called = re.findall(r"([A-Za-z_]\w*)\s*\(", code)
+            words = [w for w in names if w not in _C_DECLARATION_WORDS]
             key = block or lo
-            declares[key].update(called[:1] if called else words[:1] if "=" in code else words[-1:])
+            assigns = "=" in " ".join(lines[lo - 1:hi]).split("#")[0]
+            declares[key].update(called[:1] if called else words[:1] if assigns else words[-1:])
             for n in range(lo, hi + 1):
                 decl_of[n] = key
         header = _CYTHON_FUNCTION.match(lines[lo - 1]) or (
