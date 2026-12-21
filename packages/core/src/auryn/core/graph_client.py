@@ -43,42 +43,62 @@ logger = logging.getLogger(__name__)
 
 
 @functools.cache
-def _type_members() -> tuple[frozenset[str], tuple[str, ...]]:
+def _embedding_membership() -> tuple[frozenset[str], tuple[str, ...], frozenset[str], frozenset[str]]:
     # Imported lazily: the embeddings package imports this module.
-    from auryn.core.embeddings.documents import TYPE_LABELS, TYPE_MEMBER_RELATIONS
+    from auryn.core.embeddings.documents import (
+        CALLABLE_LABELS,
+        CONTAINER_LABELS,
+        TYPE_LABELS,
+        TYPE_MEMBER_RELATIONS,
+    )
 
-    return TYPE_LABELS, TYPE_MEMBER_RELATIONS
+    return TYPE_LABELS, TYPE_MEMBER_RELATIONS, CONTAINER_LABELS, CALLABLE_LABELS | TYPE_LABELS
 
 
-def _invalidate_type_vector(var: str) -> str:
-    """SET items that send type `var` back to the embed worker after its member list changed: drop
-    the vector (its document lists the members) and bump the member revision write_embeddings checks,
-    so a vector computed from the old members can't land after this write. The marker label stays, so
-    lexical search still sees the type while it is pending."""
+def _invalidate_member_vector(var: str) -> str:
+    """SET items that send type or container `var` back to the embed worker after its member list
+    changed: drop the vector (its document lists the members) and bump the member revision
+    write_embeddings checks, so a vector computed from the old members can't land after this write.
+    The marker label stays, so lexical search still sees the node while it is pending."""
     return f"{var}._embedding_member_rev = coalesce({var}._embedding_member_rev, 0) + 1, {var}.embedding = NULL"
 
 
-def _type_member_change(rel_type: str, from_label: str) -> str:
-    """`SET` clause invalidating the owner `a` when the edge being written or deleted is a type-member
-    edge, so the vector goes stale in the same write as the membership; "" for any other edge."""
-    type_labels, member_rels = _type_members()
-    if rel_type not in member_rels or from_label not in type_labels:
-        return ""
-    return f"SET {_invalidate_type_vector('a')} "
+def _member_edge_change(rel_type: str, from_label: str, to_label: str) -> str:
+    """`SET` clause invalidating the owner endpoint (`a` and/or `b`) when the edge being written or
+    deleted changes a type's or container's member list, so its vector goes stale in the same write
+    as the membership; "" for any other edge."""
+    type_labels, member_rels, container_labels, container_member_labels = _embedding_membership()
+    items: list[str] = []
+    if (rel_type in member_rels and from_label in type_labels) or (
+        from_label in container_labels and to_label in container_member_labels
+    ):
+        items.append(_invalidate_member_vector("a"))
+    if rel_type == "DEFINED_IN" and to_label in container_labels:
+        items.append(_invalidate_member_vector("b"))
+    return f"SET {', '.join(items)} " if items else ""
 
 
 def detach_delete(var: str = "n") -> str:
-    """`DETACH DELETE var`, first invalidating every type that lists `var` as a member. Deleting a
-    node drops its membership edges without going through delete_edges, so a surviving owner (a Go
-    struct whose method went away, a Rust type whose impl file was deleted) would keep a vector that
-    still lists the member. Every node delete that can remove a type member goes through this."""
-    type_labels, member_rels = _type_members()
-    labels = ", ".join(f"'{label}'" for label in sorted(type_labels))
+    """`DETACH DELETE var`, first invalidating every type or container that lists `var` as a member.
+    Deleting a node drops its membership edges without going through delete_edges, so a surviving
+    owner (a Go struct whose method went away, a Rust type whose impl file was deleted, or a
+    File/Module/Package whose child symbol was removed) would keep a vector that still lists the
+    member. Every node delete that can remove a type or container member goes through this."""
+    type_labels, member_rels, container_labels, container_member_labels = _embedding_membership()
+    t_labels = ", ".join(f"'{label}'" for label in sorted(type_labels))
+    t_rels = ", ".join(f"'{rel}'" for rel in member_rels)
+    c_labels = ", ".join(f"'{label}'" for label in sorted(container_labels))
+    m_labels = ", ".join(f"'{label}'" for label in sorted(container_member_labels))
     return (
-        f"OPTIONAL MATCH (owner)-[:{'|'.join(member_rels)}]->({var}) "
-        f"WHERE any(l IN labels(owner) WHERE l IN [{labels}]) "
-        f"WITH {var}, collect(owner) AS owners "
-        f"FOREACH (owner IN owners | SET {_invalidate_type_vector('owner')}) "
+        f"OPTIONAL MATCH (owner)-[r]->({var}) "
+        f"WHERE (type(r) IN [{t_rels}] AND any(l IN labels(owner) WHERE l IN [{t_labels}])) "
+        f"OR (any(l IN labels({var}) WHERE l IN [{m_labels}]) AND any(l IN labels(owner) WHERE l IN [{c_labels}])) "
+        f"WITH {var}, collect(DISTINCT owner) AS owners "
+        f"OPTIONAL MATCH ({var})-[:DEFINED_IN]->(container) "
+        f"WHERE any(l IN labels(container) WHERE l IN [{c_labels}]) "
+        f"WITH {var}, owners, collect(DISTINCT container) AS containers "
+        f"FOREACH (owner IN owners | SET {_invalidate_member_vector('owner')}) "
+        f"FOREACH (container IN containers | SET {_invalidate_member_vector('container')}) "
         f"DETACH DELETE {var}"
     )
 
@@ -1028,7 +1048,7 @@ class GraphWriter:
         set_clause = " SET " + ", ".join(f"r.{k} = ${k}" for k in extra)
         params.update(extra)
 
-        invalidate = _type_member_change(edge.rel_type, edge.from_label)
+        invalidate = _member_edge_change(edge.rel_type, edge.from_label, edge.to_label)
         on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         query = (
             f"MATCH (a:{edge.from_label} {{{from_clause}}}), (b:{edge.to_label} {{{to_clause}}}) "
@@ -1101,7 +1121,7 @@ class GraphWriter:
         from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
         to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
         intern = _INTERN_EDGE_PROPS if _interning_enabled() else frozenset()
-        invalidate = _type_member_change(rel_type, from_label)
+        invalidate = _member_edge_change(rel_type, from_label, to_label)
         on_create = f" ON CREATE {invalidate.rstrip()}" if invalidate else ""
         for chunk in _chunked(edges, _WRITE_BATCH_SIZE):
             rows = []
@@ -1238,7 +1258,7 @@ class GraphWriter:
         to_params = {f"to_{k}": v for k, v in to_key.items()}
         from_clause = ", ".join(f"{k}: $from_{k}" for k in from_key)
         to_clause = ", ".join(f"{k}: $to_{k}" for k in to_key)
-        invalidate = _type_member_change(rel_type, from_label)
+        invalidate = _member_edge_change(rel_type, from_label, to_label)
         query = (
             f"MATCH (a:{from_label} {{{from_clause}}})-[r:{rel_type}]->(b:{to_label} {{{to_clause}}}) "
             f"{invalidate}DELETE r"
@@ -1271,7 +1291,7 @@ class GraphWriter:
             to_cols = list(pairs[0][1])
             from_clause = ", ".join(f"{k}: row.from_key.{k}" for k in from_cols)
             to_clause = ", ".join(f"{k}: row.to_key.{k}" for k in to_cols)
-            invalidate = _type_member_change(rel_type, from_label)
+            invalidate = _member_edge_change(rel_type, from_label, to_label)
             for chunk in _chunked(pairs, _WRITE_BATCH_SIZE):
                 rows = [{"from_key": dict(from_key), "to_key": dict(to_key)} for from_key, to_key in chunk]
                 query = (
@@ -1427,8 +1447,9 @@ class GraphWriter:
         concurrent resync re-merged it (new `_fingerprint`) and cleared its embedding -- the match
         fails and the now-stale vector is dropped rather than marking the node done, so it stays
         pending for the next pass. (Nodes written without a fingerprint, e.g. in tests, compare
-        '' = '' and still take the vector.) For type documents, also check the membership revision
-        captured before gathering edges, so a vector computed during a membership change stays pending.
+        '' = '' and still take the vector.) For type and container documents, also check the
+        membership revision captured before gathering edges, so a vector computed during a
+        membership change stays pending.
         Return the number of accepted writes."""
         written = 0
         member_revisions = member_revisions or {}
@@ -1446,7 +1467,7 @@ class GraphWriter:
                 ]
                 member_guard = ""
                 revs = [member_revisions.get((kind_label, row["id"])) for row in rows]
-                if any(rev is not None for rev in revs):  # type rows: -1 = no revision captured, skip the check
+                if any(rev is not None for rev in revs):  # type/container rows: -1 = no revision captured, skip the check
                     for row, rev in zip(rows, revs):
                         row["rev"] = -1 if rev is None else rev
                     member_guard = "AND (row.rev = -1 OR coalesce(n._embedding_member_rev, 0) = row.rev) "

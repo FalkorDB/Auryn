@@ -140,3 +140,133 @@ def test_embedding_built_before_membership_changed_remains_pending(writer):
     assert _class_embedding(writer, "p/untouched") is not None
     assert embed_graph(writer, FakeEmbedder()).embedded == 1
     assert _class_embedding(writer, "p/type") is not None
+
+
+def _container_embedding(writer, label, node_id):
+    return writer.ro_query(f"MATCH (n:{label} {{id: $id}}) RETURN n.embedding", {"id": node_id}).result_set[0][0]
+
+
+@pytest.mark.parametrize(
+    "container_label, rel_type, member_label, direction",
+    [
+        ("Module", "HAS_FUNCTION", "Function", "out"),
+        ("Package", "HAS_TYPE", "Class", "out"),
+        ("File", "DEFINES", "Function", "out"),
+        ("Namespace", "HAS_FUNCTION", "Function", "out"),
+        ("File", "DEFINED_IN", "Function", "in"),
+        ("File", "DEFINED_IN", "Const", "in"),
+    ],
+)
+@pytest.mark.parametrize("bulk", [False, True])
+def test_container_member_edges_only_refresh_the_owning_container(
+    writer, container_label, rel_type, member_label, direction, bulk
+):
+    owner = GraphNode(container_label, {"id": "p/owner"}, {"name": "pkg", "doc": "Owner container."})
+    untouched = GraphNode(container_label, {"id": "p/untouched"}, {"name": "other", "doc": "Other container."})
+    member = GraphNode(member_label, {"id": "p/member"}, {"name": "compute_thing"})
+    writer.merge_nodes([owner, untouched, member])
+    if direction == "out":
+        edge = GraphEdge(rel_type, container_label, owner.key, member_label, member.key, {})
+    else:
+        edge = GraphEdge(rel_type, member_label, member.key, container_label, owner.key, {})
+    delete = (edge.rel_type, edge.from_label, edge.from_key, edge.to_label, edge.to_key)
+
+    embed_graph(writer, FakeEmbedder())
+    original = _container_embedding(writer, container_label, "p/owner")
+    untouched_vec = _container_embedding(writer, container_label, "p/untouched")
+    assert original is not None and untouched_vec is not None
+
+    (writer.merge_edges([edge]) if bulk else writer.merge_edge(edge))
+    assert _container_embedding(writer, container_label, "p/owner") is None
+    assert _container_embedding(writer, container_label, "p/untouched") == untouched_vec
+    assert embed_graph(writer, FakeEmbedder()).embedded >= 1
+    with_member = _container_embedding(writer, container_label, "p/owner")
+    assert with_member is not None and with_member != original
+
+    (writer.merge_edges([edge]) if bulk else writer.merge_edge(edge))
+    assert _container_embedding(writer, container_label, "p/owner") == with_member  # idempotent merge
+
+    (writer.delete_edges([delete]) if bulk else writer.delete_edge(*delete))
+    assert _container_embedding(writer, container_label, "p/owner") is None
+    assert _container_embedding(writer, container_label, "p/untouched") == untouched_vec
+    assert embed_graph(writer, FakeEmbedder()).embedded >= 1
+    assert _container_embedding(writer, container_label, "p/owner") == original
+
+
+def test_container_non_member_edge_keeps_embedding(writer):
+    a = GraphNode("Module", {"id": "p/a"}, {"name": "a", "doc": "Module A."})
+    b = GraphNode("Module", {"id": "p/b"}, {"name": "b", "doc": "Module B."})
+    edge = GraphEdge("IMPORTS", "Module", a.key, "Module", b.key, {})
+    writer.merge_nodes([a, b])
+    embed_graph(writer, FakeEmbedder())
+    vec_a = _container_embedding(writer, "Module", "p/a")
+    vec_b = _container_embedding(writer, "Module", "p/b")
+
+    writer.merge_edge(edge)
+    assert _container_embedding(writer, "Module", "p/a") == vec_a
+    assert _container_embedding(writer, "Module", "p/b") == vec_b
+
+    writer.delete_edge(edge.rel_type, edge.from_label, edge.from_key, edge.to_label, edge.to_key)
+    assert _container_embedding(writer, "Module", "p/a") == vec_a
+    assert _container_embedding(writer, "Module", "p/b") == vec_b
+
+
+@pytest.mark.parametrize("direction", ["out", "in"])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_deleting_member_node_invalidates_owning_container(writer, direction, bulk):
+    owner = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})
+    untouched = GraphNode("File", {"id": "p/other"}, {"name": "b.py", "doc": "Other file."})
+    member = GraphNode("Function", {"id": "p/fn"}, {"name": "helper"})
+    writer.merge_nodes([owner, untouched, member])
+    if direction == "out":
+        writer.merge_edge(GraphEdge("DEFINES", "File", owner.key, "Function", member.key, {}))
+    else:
+        writer.merge_edge(GraphEdge("DEFINED_IN", "Function", member.key, "File", owner.key, {}))
+    embed_graph(writer, FakeEmbedder())
+    untouched_vec = _container_embedding(writer, "File", "p/other")
+    assert _container_embedding(writer, "File", "p/file") is not None
+
+    if bulk:
+        writer.delete_nodes([("Function", member.key)])
+    else:
+        writer.delete_node("Function", member.key)
+
+    assert _container_embedding(writer, "File", "p/file") is None
+    assert _container_embedding(writer, "File", "p/other") == untouched_vec
+
+
+@pytest.mark.parametrize("owner_first", [False, True])
+def test_deleting_container_and_member_together_succeeds(writer, owner_first):
+    owner = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})
+    member = GraphNode("Function", {"id": "p/fn"}, {"name": "helper"})
+    writer.merge_nodes([owner, member])
+    writer.merge_edge(GraphEdge("DEFINES", "File", owner.key, "Function", member.key, {}))
+    writer.merge_edge(GraphEdge("DEFINED_IN", "Function", member.key, "File", owner.key, {}))
+    items = [("File", owner.key), ("Function", member.key)]
+    if not owner_first:
+        items.reverse()
+    writer.delete_nodes(items)
+    assert writer.ro_query("MATCH (n) RETURN count(n)").result_set[0][0] == 0
+
+
+@pytest.mark.parametrize("direction", ["out", "in"])
+def test_container_embedding_built_before_membership_changed_remains_pending(writer, direction):
+    owner = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})
+    untouched = GraphNode("File", {"id": "p/other"}, {"name": "b.py", "doc": "Other file."})
+    member = GraphNode("Function", {"id": "p/fn"}, {"name": "helper"})
+    writer.merge_nodes([owner, untouched, member])
+    if direction == "out":
+        edge = GraphEdge("DEFINES", "File", owner.key, "Function", member.key, {})
+    else:
+        edge = GraphEdge("DEFINED_IN", "Function", member.key, "File", owner.key, {})
+
+    class ChangeMembershipWhileEmbedding(FakeEmbedder):
+        def embed(self, texts):
+            writer.merge_edges([edge])
+            return super().embed(texts)
+
+    embed_graph(writer, ChangeMembershipWhileEmbedding())
+    assert _container_embedding(writer, "File", "p/file") is None
+    assert _container_embedding(writer, "File", "p/other") is not None
+    assert embed_graph(writer, FakeEmbedder()).embedded == 1
+    assert _container_embedding(writer, "File", "p/file") is not None
