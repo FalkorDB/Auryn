@@ -8,6 +8,8 @@ empty result when no vector index exists yet.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 pytest.importorskip("redislite.falkordb_client", reason="falkordblite (embedded extra) not installed")
@@ -74,6 +76,12 @@ def test_drop_vector_index_then_search_degrades(writer):
     writer.create_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY, dim=3)
     writer.write_embeddings([("Function", "f1", [1.0, 0.0, 0.0], None)])
     writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)
+    # FalkorDB answers DROP VECTOR INDEX before the index is gone: a background job removes it
+    # a moment later, and a vector query in between still reads the dropped index. Wait for that
+    # job -- bounded, so a drop that never lands still fails here.
+    deadline = time.monotonic() + 5.0
+    while writer.knn_search([1.0, 0.0, 0.0], 5) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert writer.knn_search([1.0, 0.0, 0.0], 5) == []
     writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)  # idempotent
 
