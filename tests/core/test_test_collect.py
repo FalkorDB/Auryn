@@ -3,12 +3,15 @@ on tiny projects, one per runner kind (each skipped when its toolchain is missin
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import textwrap
 import time
+
+from pathlib import Path
 
 import pytest
 from auryn.core import test_collect
@@ -1692,3 +1695,63 @@ def test_the_type_scan_is_linear_on_many_imports():
 def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
     assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
     assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]
+
+
+
+@pytest.mark.skipif(not (shutil.which("javac") and shutil.which("java")), reason="needs a JDK")
+def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_as(tmp_path):
+    """A shadow jar's relocation rewrites a class (its references to `dep.Box` become `shaded.dep.Box`):
+    its id no longer matches the compiled file. JaCoCo's dump of the bytes it ran as gives its lines,
+    credited to the compiled source -- for the run's probes and for a method an exception left."""
+    from auryn.core import junit_tools
+    t = junit_tools.tools(dict(os.environ))
+    # the JDK that runs them compiles them: a newer javac on PATH would write classes it can't load
+    javac = Path(t.java).resolve().with_name("javac.exe" if os.name == "nt" else "javac")  # past a `java` link
+    javac = str(javac) if javac.exists() else shutil.which("javac")
+    foo = textwrap.dedent("""\
+        package p;
+        import {pkg}.Box;
+        public class Foo {{
+            public static int f(Box b) {{
+                return b.v + 1;
+            }}
+            public static void main(String[] a) {{ System.exit(f(new Box()) == 2 ? 0 : 1); }}
+        }}
+        """)
+    for name, pkg in (("build", "dep"), ("run", "shaded.dep")):
+        src = tmp_path / f"{name}-src"
+        _write(src, {"p/Foo.java": foo.format(pkg=pkg),
+                     f"{pkg.replace('.', '/')}/Box.java": f"package {pkg};\npublic class Box {{ public int v = 1; }}\n"})
+        subprocess.run([javac, "-d", str(tmp_path / name), *map(str, src.rglob("*.java"))], check=True)
+    exec_, dump = tmp_path / "run.exec", tmp_path / "dump"
+    subprocess.run([t.java, f"-javaagent:{t.jacoco_agent}=destfile={exec_},sessionid=T1,includes=p.*,"
+                            f"classdumpdir={dump}", "-cp", str(tmp_path / "run"), "p.Foo"], check=True)
+    (tmp_path / "run.events").write_text("P p/Foo.f(Lshaded/dep/Box;)I\tT2\n")
+    build = tmp_path / "build"
+
+    def analyze(with_dump):
+        spec, out = tmp_path / "spec", tmp_path / "out.json"
+        spec.write_text(f"classes {build}\nexec {exec_}\nevents {tmp_path / 'run.events'}\n"
+                        + (f"dump {dump}\n" if with_dump else ""))
+        subprocess.run([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", str(spec),
+                        str(out)], check=True)
+        return json.loads(out.read_text())
+
+    src = f"{build}!p/Foo.java"
+    got = analyze(True)
+    assert 5 in got["tests"]["T1"][src] and 7 in got["tests"]["T1"][src]
+    assert got["tests"]["T2"] == {src: [5]}  # f's first line, found in the bytes it ran as
+    assert got["unmatched"] == []
+    without = analyze(False)  # no dump: nothing to read it from, and it says so
+    assert without["unmatched"] == ["p/Foo"] and src not in without["tests"]["T1"]
+
+
+def test_classes_compiled_from_test_resources_while_tests_run_are_data():
+    """A test that compiles plugins from sources kept as resources (Kafka's TestPlugins) runs classes
+    no build directory holds: they are test data, not project code whose coverage would be lost.
+    The same class name with a source in the code too still counts."""
+    sources = {"test/plugins/Aliased.java": ["connect/src/testFixtures/resources/test-plugins/a/test/plugins/Aliased.java"],
+               "org/x/Foo.java": ["core/src/main/java/org/x/Foo.java"],
+               "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
+    assert test_collect._jvm_unread_project_classes(
+        ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
