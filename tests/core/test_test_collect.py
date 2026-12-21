@@ -1759,12 +1759,23 @@ def test_classes_compiled_from_test_resources_while_tests_run_are_data():
 
 def test_a_resource_copy_of_a_class_does_not_compete_with_its_source(tmp_path):
     """Kafka's test plugins keep copies of real classes as resources: the class the build compiled
-    is the real source's; still ambiguous between two real ones."""
+    is the real source's."""
     index = {"org/x/Conv.java": ["connect/runtime/src/main/java/org/x/Conv.java",
                                  "connect/runtime/src/testFixtures/resources/test-plugins/a/org/x/Conv.java"]}
     src = f"{tmp_path}/connect/runtime/build/classes/java/main!org/x/Conv.java"
     assert test_collect._jvm_source(src, index, str(tmp_path)) == "connect/runtime/src/main/java/org/x/Conv.java"
     assert test_collect._jvm_source("org/x/Conv.java", index) == "connect/runtime/src/main/java/org/x/Conv.java"
-    index["org/x/Conv.java"].append("connect/runtime/src/test/java/org/x/Conv.java")
-    with pytest.raises(ValueError, match="could be any of"):
-        test_collect._jvm_source(f"{tmp_path}/connect/runtime/build/classes/java/main!org/x/Conv.java", index, str(tmp_path))
+    index["org/x/Conv.java"].append("connect/runtime/src/test/java/org/x/Conv.java")  # the source set tells
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "connect/runtime/src/main/java/org/x/Conv.java"
+
+
+def test_the_source_set_a_class_was_compiled_for_picks_its_source(tmp_path):
+    """Kafka keeps `SmokeTestUtil.java` in streams/src/testFixtures and in 23 upgrade-system-tests
+    modules under streams/: compiled into streams/build/classes/java/testFixtures, it's the first."""
+    rel = "org/x/Smoke.java"
+    index = {rel: ["streams/src/testFixtures/java/org/x/Smoke.java",
+                   *(f"streams/upgrade-system-tests-{n}/src/test/java/org/x/Smoke.java" for n in (22, 23, 40))]}
+    src = f"{tmp_path}/streams/build/classes/java/testFixtures!{rel}"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "streams/src/testFixtures/java/org/x/Smoke.java"
+    with pytest.raises(ValueError, match="could be any of"):  # two test source sets: still can't tell
+        test_collect._jvm_source(f"{tmp_path}/streams/build/classes/java/test!{rel}", index, str(tmp_path))

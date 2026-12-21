@@ -1593,6 +1593,13 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     best = max(shared(p) for p in paths)
     found = [p for p in paths if shared(p) == best]
     if len(found) > 1:
+        # several modules under the same parent (Kafka's streams/upgrade-system-tests-NN/src/test/...
+        # beside streams/src/testFixtures/...): the build's source-set directory names the source set
+        # it compiled (build/classes/java/testFixtures -> src/testFixtures/)
+        source_set = os.path.basename(os.path.normpath(classdir))
+        named = [p for p in found if f"/src/{source_set}/" in f"/{p}" or p.startswith(f"src/{source_set}/")]
+        found = named or found
+    if len(found) > 1:
         raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
     return found[0]
 
