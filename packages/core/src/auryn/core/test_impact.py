@@ -2088,8 +2088,9 @@ def _source_files(root) -> list[str] | None:
         files = getattr(root, "files", None)
         return list(files()) if files else None
     try:  # a checkout: its files, tracked or not (ignored ones aside), wherever they are
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
         listing = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                                 capture_output=True, check=True).stdout
+                                 capture_output=True, check=True, env=env).stdout
         return [os.fsdecode(f) for f in listing.split(b"\0") if f]
     except (OSError, subprocess.CalledProcessError):
         pass
@@ -2142,9 +2143,15 @@ def _string_lines(text: str) -> set[int]:
     import tokenize
 
     out: set[int] = set()
+    fstring_start, fstring_end = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_END", -1)
+    opened: list[int] = []  # Python 3.12 splits an f-string into tokens: from its start to its end
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+            if tok.type == fstring_start:
+                opened.append(tok.start[0])
+            elif tok.type == fstring_end and opened:
+                out.update(range(opened.pop(), tok.end[0] + 1))
+            elif tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
                 out.update(range(tok.start[0], tok.end[0] + 1))
     except (tokenize.TokenError, IndentationError, SyntaxError):
         pass
@@ -2181,35 +2188,52 @@ def _changed_lines(old: str, new: str) -> tuple[set[int], set[int]]:
     return olds, news
 
 
-def _python_use_at_import(text: str, dotted: str, package_init: bool = False) -> str | None:
+def _python_use_at_import(text: str, dotted: str, package_init: bool = False) -> tuple[str | None, set[str]]:
     """How a Python file that may import compiled module `dotted` uses it outside its function
     bodies -- at import: "bound" (no use beyond binding it inside functions), "passed" (a name of it
-    named at import: a decorator, a default, a module-level value, `__all__`, a re-export from a
-    package's `__init__`) or "unknown" (unreadable). None: it doesn't import it."""
+    named at import: a decorator, a default, an annotation, a module-level value, `__all__`, a
+    re-export from a package's `__init__`), "called" (it runs at import) or "unknown" (unreadable,
+    a `*` import, its name in a string: an `importlib` import). None: it doesn't import it. With
+    the names it binds to the module's members, which other modules may import from it."""
     import ast
 
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return "unknown"
+        return "unknown", set()
     pkg, _, stem = dotted.rpartition(".")
     names: set[str] = set()
-    members = False
+    member_names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             for a in node.names:
                 if mod == dotted or mod.endswith("." + stem) or mod == stem:  # its members
+                    if a.name == "*":
+                        return "unknown", set()
                     names.add(a.asname or a.name)
-                    members = True
+                    member_names.add(a.asname or a.name)
                 elif a.name == stem:  # `from pkg import _fast`
                     names.add(a.asname or a.name)
         elif isinstance(node, ast.Import):
             for a in node.names:
                 if a.name == dotted or a.name.endswith("." + stem):
                     names.add(a.asname or a.name.split(".")[0])
+    for node in ast.walk(tree):  # `importlib.import_module("pkg._fast")`: a use no import names
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                node.value in (stem, dotted) or node.value.endswith("." + stem)):
+            return "unknown", set()
     if not names:
-        return None
+        return None, set()
+    if package_init:
+        return "passed", member_names  # re-exported by the package: whoever imports it isn't followed
+
+    def root(e):
+        while isinstance(e, (ast.Attribute, ast.Subscript, ast.Call)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    use = "bound"
     todo = list(tree.body)
     while todo:
         node = todo.pop()
@@ -2217,19 +2241,58 @@ def _python_use_at_import(text: str, dotted: str, package_init: bool = False) ->
             continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
+            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a)]
             todo.extend([*getattr(node, "decorator_list", []), *args.defaults, *(d for d in args.kw_defaults if d),
-                         *(a.annotation for a in args.args + args.kwonlyargs if a.annotation)])
+                         *(a.annotation for a in every if a.annotation),
+                         *([node.returns] if getattr(node, "returns", None) else [])])
             continue
         if isinstance(node, ast.ClassDef):
             todo.extend(node.decorator_list + node.bases + node.keywords + node.body)
             continue
         for sub in ast.walk(node):
+            if isinstance(sub, ast.Call) and root(sub.func) in names:
+                return "called", member_names
             if isinstance(sub, ast.Name) and sub.id in names:
-                return "passed"
-            if isinstance(sub, ast.Constant) and sub.value in names:  # `__all__ = ["enet"]`
-                return "passed"
-    return "passed" if members and package_init else "bound"  # a package's __init__ re-exports
+                use = "passed"
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in names:  # `__all__`
+                use = "passed"
+    return use, member_names
 
+
+
+def _imported_from(path: str, names: set[str], files: list[str], root) -> bool:
+    """Whether another Python file imports one of `names` from module `path` (`from pkg.solver
+    import enet`), or may reach it through the module (`import pkg.solver` / `from pkg import
+    solver`, then `solver.enet`). A file that can't be parsed: it may."""
+    import ast
+
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if stem == "__init__":
+        stem = posixpath.basename(posixpath.dirname(path))
+    for g in files:
+        if g == path or not g.endswith(".py"):
+            continue
+        text = _read(root, g) or ""
+        if stem not in text or not any(n in text for n in names):
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return True
+        aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == stem or mod.endswith("." + stem):
+                    if any(a.name in names or a.name == "*" for a in node.names):
+                        return True
+                aliases |= {a.asname or a.name for a in node.names if a.name == stem}
+            elif isinstance(node, ast.Import):
+                aliases |= {a.asname or a.name.split(".")[0] for a in node.names
+                            if a.name == stem or a.name.endswith("." + stem)}
+        if aliases and any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(tree)):
+            return True
+    return False
 
 
 def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list[Span]],
@@ -2264,7 +2327,8 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
             if not word.search(text):
                 continue
             names = _names_in_code(text)  # a `cimport` names it in code; an `include` by its file name
-            if names is None or stem in names or base in text:
+            if names is None or stem in names or re.search(
+                    rf"""^[ \t]*include[ \t]+["'][^"']*\b{re.escape(base)}["']""", text, re.M):
                 return None
     # the graph's name for it: the dotted path, less any folders above the package (src/)
     parts, mid = dotted.split("."), None
@@ -2285,13 +2349,15 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
         src = _read(source_root, f) or ""
         if not word.search(src):
             continue
-        use = _python_use_at_import(src, dotted, posixpath.basename(f) == "__init__.py")
+        use, members = _python_use_at_import(src, dotted, posixpath.basename(f) == "__init__.py")
         if use is None and stem not in (_names_in_code(src) or {stem}):
             continue  # the word in a comment or a string, not the module
-        if use in ("passed", "unknown") and not _tests_in_files(graph, spans, [f], None, project):
-            return None  # a test file naming it at import (`parametrize`) hands it to its own tests
+        if use in ("called", "unknown") or (use == "passed" and not _tests_in_files(graph, spans, [f], None, project)):
+            return None  # but a test file naming it at import (`parametrize`) hands it to its own tests
         if not spans.get(f) and use is not None:
             return None  # imports it but has no code selection can take as changed
+        if members and _imported_from(f, members, files, source_root):
+            return None  # a member it imported is imported from it in turn: not followed
         users.update((s.id, s) for s in spans.get(f, ()))
     for cid, is_module in graph.ro_query(
             "MATCH (c:Entity)-[:CALLS]->(f:Entity) WHERE f.id = $id OR f.id STARTS WITH $prefix "
