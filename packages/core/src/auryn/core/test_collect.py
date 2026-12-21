@@ -1659,6 +1659,13 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
         or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
+def _jvm_source_root_of(d: str, f: str) -> bool:
+    """`f` is under `d/src/<source set>/<language>/`: `d` is the module that holds it. A package
+    named `src` (`org/src/FooTest.java`) isn't followed by a source set and a language."""
+    parts = os.path.relpath(f, d).split(os.sep)
+    return len(parts) > 3 and parts[0] == "src" and parts[2] in ("java", "kotlin", "scala", "groovy")
+
+
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
     """The modules of `test_files` -- tests that ran -- none of `class_dirs` belongs to: built
     somewhere we don't read, so their coverage would be lost. A module is the nearest folder with a
@@ -1672,7 +1679,7 @@ def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: se
         d = os.path.dirname(f)
         while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
                                             for b in ("pom.xml", "build.gradle", "build.gradle.kts")) \
-                and not f.startswith(os.path.join(d, "src") + os.sep):
+                and not _jvm_source_root_of(d, f):
             d = os.path.dirname(d)
         if not d.startswith(top):
             continue

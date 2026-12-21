@@ -1598,7 +1598,9 @@ def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
     init = test_collect._GRADLE_INIT % "'-javaagent:a.jar'"
     assert "jvmArgumentProviders.add(" in init
     assert "jvmArgs(" not in init
-    assert init.index("ignoreFailures = true") > init.index("doFirst {")
+    first = init[init.index("doFirst {"):]
+    first = first[:first.index("\n        }")]  # the doFirst block
+    assert "ignoreFailures = true" in first
 
 
 def test_a_module_without_a_build_file_of_its_own_is_the_folder_holding_src(tmp_path):
@@ -1612,3 +1614,13 @@ def test_a_module_without_a_build_file_of_its_own_is_the_folder_holding_src(tmp_
     classes.mkdir(parents=True)
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(test)}) == ["raft"]
+
+
+def test_a_package_named_src_is_not_a_module(tmp_path):
+    (tmp_path / "pom.xml").write_text("<project/>")
+    test = tmp_path / "src/test/java/org/src/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "target/test-classes"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
