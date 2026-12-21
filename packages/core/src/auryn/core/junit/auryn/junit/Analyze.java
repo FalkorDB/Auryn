@@ -279,16 +279,18 @@ public final class Analyze {
                 out.add(at);
             }
         }
-        if (out.isEmpty()) {  // rewritten after compiling (relocated types in its descriptor): as it ran
-            for (File f : dumpedAs(owner, dumpDirs)) {
-                for (File root : rootsOf(owner, classFiles, rootOf)) {
-                    String[] at = firstLine(f, owner, name, desc, root);
-                    if (at != null) {
-                        out.add(at);
-                    }
-                }
-                if (!out.isEmpty()) {
-                    break;
+        // and every copy as it ran: an exception event names no class id, and a copy rewritten after
+        // compiling (relocated types in its descriptor) may differ from the compiled one -- each
+        // first line, credited to each class directory compiling that class: more, never less
+        Set<String> seen = new java.util.HashSet<>();
+        for (String[] at : out) {
+            seen.add(at[0] + ":" + at[1]);
+        }
+        for (File f : dumpedAs(owner, dumpDirs)) {
+            for (File root : rootsOf(owner, classFiles, rootOf)) {
+                String[] at = firstLine(f, owner, name, desc, root);
+                if (at != null && seen.add(at[0] + ":" + at[1])) {
+                    out.add(at);
                 }
             }
         }
