@@ -1580,6 +1580,9 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     file isn't the project's. Raises when it can't tell which: dropping it would lose coverage."""
     classdir, _, rel = src.rpartition("!")
     paths = index.get(rel, [])
+    # a copy kept as a test resource (Kafka's test plugins copy real classes) is data, not what the
+    # build compiled: the real source wins
+    paths = [p for p in paths if not _jvm_resource(p, rel)] or paths
     if len(paths) <= 1 or not classdir:
         return paths[0] if len(paths) == 1 else None
     where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")
@@ -1589,6 +1592,14 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
 
     best = max(shared(p) for p in paths)
     found = [p for p in paths if shared(p) == best]
+    if len(found) > 1:
+        # several modules under the same parent (Kafka's streams/upgrade-system-tests-NN/src/test/...
+        # beside streams/src/testFixtures/...): the build's source-set directory names the source set
+        # it compiled (build/classes/java/testFixtures -> src/testFixtures/)
+        source_set = _jvm_source_set(classdir)
+        sets = [_jvm_source_set_of(p, rel) for p in found]
+        named = [p for p, s in zip(found, sets) if s == source_set] if source_set and None not in sets else []
+        found = named or found
     if len(found) > 1:
         raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
     return found[0]
@@ -1655,8 +1666,48 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
-# a source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
-_JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
+# Where a JVM source sits: the first standard root above its package path (or anywhere in its path,
+# for a file outside its package's folders or found by name alone): src/<set>/<language>/ for a
+# source set's code, src/<set>/resources/ for data -- Kafka's test plugins keep copies of real
+# classes there, compiled while tests run. Folders below a root (a package's own, `org/src/main/`)
+# are never read as one. The source-set tie-break needs a language root right above the package
+# path: any other layout (a custom root) leaves the ambiguity.
+_JVM_SOURCE_LAYOUT = re.compile(r"(?:^|/)src/([^/]+)/(java|kotlin|scala|groovy|resources)/")
+_JVM_LANGUAGE_ROOT = re.compile(r"(?:^|/)src/([^/]+)/(?:java|kotlin|scala|groovy)/$")
+
+
+def _jvm_above_package(path: str, key: str) -> str | None:
+    if key.startswith("*/") or not (path == key or path.endswith("/" + key)):
+        return None
+    return path[:len(path) - len(key)]
+
+
+def _jvm_resource(path: str, key: str) -> bool:
+    """A copy kept as data: the first standard root above its package path is a resource folder."""
+    above = _jvm_above_package(path, key)
+    m = _JVM_SOURCE_LAYOUT.search(path if above is None else above)
+    return bool(m and m.group(2) == "resources")
+
+
+def _jvm_source_set_of(path: str, key: str) -> str | None:
+    above = _jvm_above_package(path, key)
+    m = _JVM_LANGUAGE_ROOT.search(above) if above is not None else None
+    return m.group(1) if m else None
+
+
+# the source set a class directory holds: Gradle's build/classes/<language>/<set>, Maven's
+# target/classes and target/test-classes
+_JVM_CLASSDIR_SET = re.compile(r"(?:^|/)build/classes/[^/]+/([^/]+)/?$")
+_MAVEN_CLASSDIR_SET = {"classes": "main", "test-classes": "test"}
+
+
+def _jvm_source_set(classdir: str) -> str | None:
+    norm = classdir.replace(os.sep, "/").rstrip("/")
+    m = _JVM_CLASSDIR_SET.search(norm)
+    if m:
+        return m.group(1)
+    parent, _, last = norm.rpartition("/")
+    return _MAVEN_CLASSDIR_SET.get(last) if parent.rpartition("/")[2] == "target" else None
 
 
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
@@ -1664,7 +1715,7 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
     those compiled at run time from sources kept as test resources."""
     def project(key):
-        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
+        return any(not _jvm_resource(p, key) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
         any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
         or (n.endswith("Kt") and project(n[:-2] + ".kt"))))

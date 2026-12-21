@@ -1755,3 +1755,83 @@ def test_classes_compiled_from_test_resources_while_tests_run_are_data():
                "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
     assert test_collect._jvm_unread_project_classes(
         ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
+
+
+def test_a_resource_copy_of_a_class_does_not_compete_with_its_source(tmp_path):
+    """Kafka's test plugins keep copies of real classes as resources: the class the build compiled
+    is the real source's."""
+    index = {"org/x/Conv.java": ["connect/runtime/src/main/java/org/x/Conv.java",
+                                 "connect/runtime/src/testFixtures/resources/test-plugins/a/org/x/Conv.java"]}
+    src = f"{tmp_path}/connect/runtime/build/classes/java/main!org/x/Conv.java"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "connect/runtime/src/main/java/org/x/Conv.java"
+    assert test_collect._jvm_source("org/x/Conv.java", index) == "connect/runtime/src/main/java/org/x/Conv.java"
+    index["org/x/Conv.java"].append("connect/runtime/src/test/java/org/x/Conv.java")  # the source set tells
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "connect/runtime/src/main/java/org/x/Conv.java"
+
+
+def test_the_source_set_a_class_was_compiled_for_picks_its_source(tmp_path):
+    """Kafka keeps `SmokeTestUtil.java` in streams/src/testFixtures and in 23 upgrade-system-tests
+    modules under streams/: compiled into streams/build/classes/java/testFixtures, it's the first."""
+    rel = "org/x/Smoke.java"
+    index = {rel: ["streams/src/testFixtures/java/org/x/Smoke.java",
+                   *(f"streams/upgrade-system-tests-{n}/src/test/java/org/x/Smoke.java" for n in (22, 23, 40))]}
+    src = f"{tmp_path}/streams/build/classes/java/testFixtures!{rel}"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "streams/src/testFixtures/java/org/x/Smoke.java"
+    with pytest.raises(ValueError, match="could be any of"):  # two test source sets: still can't tell
+        test_collect._jvm_source(f"{tmp_path}/streams/build/classes/java/test!{rel}", index, str(tmp_path))
+
+
+def test_package_folders_name_neither_a_resource_folder_nor_a_source_set(tmp_path):
+    """Only the folder a package path starts in says where a source is: a package `org.src.test.resources`
+    or `org.src.main` is just a package."""
+    rel = "org/src/test/resources/Foo.java"
+    index = {rel: [f"a/src/main/java/{rel}", f"b/src/main/java/{rel}"]}
+    src = f"{tmp_path}/a/build/classes/java/main!{rel}"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == f"a/src/main/java/{rel}"
+    rel = "org/src/main/Foo.java"
+    index = {rel: [f"m/src/main/java/{rel}", f"m/src/test/java/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/m/build/classes/java/main!{rel}", index, str(tmp_path)) \
+        == f"m/src/main/java/{rel}"
+    assert test_collect._jvm_unread_project_classes(
+        ["org/src/test/resources/Foo"], {"org/src/test/resources/Foo.java": [f"a/src/main/java/org/src/test/resources/Foo.java"]}) \
+        == ["org/src/test/resources/Foo"]
+    # a Kotlin file in folders other than its package's, found by name alone
+    index = {"*/Foo.kt": ["a/src/main/kotlin/src/test/resources/Foo.kt", "b/src/main/kotlin/Foo.kt"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/kotlin/main!*/Foo.kt", index, str(tmp_path)) \
+        == "a/src/main/kotlin/src/test/resources/Foo.kt"
+    # a file right where its package folder would be (`package resources;` in src/test/resources/):
+    # the layout doesn't tell, so it counts as the project's
+    assert test_collect._jvm_unread_project_classes(
+        ["resources/Foo"], {"resources/Foo.java": ["m/src/test/resources/Foo.java"]}) == ["resources/Foo"]
+    assert test_collect._jvm_unread_project_classes(
+        ["org/x/Foo"], {"org/x/Foo.java": ["m/src/test/resources/plugins/org/x/Foo.java"]}) == []
+    # a flat fixture: a resource file outside its package's folders
+    assert test_collect._jvm_unread_project_classes(
+        ["org/x/Foo"], {"org/x/Foo.java": ["m/src/test/resources/Foo.java"]}) == []
+    # a `resources` folder below a Kotlin root is the package's, not a resource folder
+    rel = "org/x/Foo.kt"
+    index = {rel: [f"a/src/main/kotlin/src/test/resources/{rel}", f"b/src/main/kotlin/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/kotlin/main!{rel}", index, str(tmp_path)) \
+        == f"a/src/main/kotlin/src/test/resources/{rel}"
+
+
+def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
+    """A source in a root of its own (`srcDirs = ['java']`) isn't known to be a resource copy or
+    another source set's: it stays a candidate, and an ambiguity stays an error."""
+    rel = "org/src/test/resources/Foo.java"
+    index = {rel: [f"a/java/{rel}", f"b/src/main/java/{rel}"]}
+    assert test_collect._jvm_source(f"{tmp_path}/a/build/classes/java/main!{rel}", index, str(tmp_path)) \
+        == f"a/java/{rel}"
+    rel = "org/x/Foo.java"
+    index = {rel: [f"m/custom/{rel}", f"m/other/src/main/java/{rel}"]}
+    with pytest.raises(ValueError, match="could be any of"):
+        test_collect._jvm_source(f"{tmp_path}/m/build/classes/java/main!{rel}", index, str(tmp_path))
+
+
+@pytest.mark.parametrize(("classdir", "source_set"), [
+    ("m/build/classes/java/testFixtures", "testFixtures"), ("m/build/classes/kotlin/main/", "main"),
+    ("m/target/classes", "main"), ("m/target/test-classes", "test"), ("target/classes", "main"),
+    ("m/out/classes", None), ("m/build/custom", None)])
+def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set):
+    """Maven's `target/classes` holds `src/main`, not a `src/classes`; an unknown layout names none."""
+    assert test_collect._jvm_source_set(classdir) == source_set
