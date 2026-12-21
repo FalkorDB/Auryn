@@ -1659,35 +1659,42 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
         or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
+_JVM_TYPE = re.compile(r"^\s*(?:[\w@.()\"]+\s+)*?(?:class|interface|enum|record|object|trait)\s+(\w+)", re.M)
+_JVM_SOURCE_ROOT = re.compile(r"(^|/)src/[^/]+/(java|kotlin|scala|groovy)/")
+
+
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
-    """The folders of `test_files` -- tests that ran -- whose compiled classes none of
+    """The modules of `test_files` -- tests that ran -- whose compiled classes none of
     `class_dirs` holds: built somewhere we don't read, so their coverage would be lost. A test is
-    found by its own class file (its package and file name, in any class directory), whatever the
-    layout: a module configured from the root's build file (Kafka's), test sources another project
-    compiles, a package named `src`. Failing that, a class directory in the build folder (build/
-    or target/) of any folder above the test counts. Tests the run didn't include aren't checked."""
+    found by a class file of a type it declares (its package and type name, in any class
+    directory), whatever the layout: a module configured from the root's build file (Kafka's), test
+    sources another project compiles, a package named `src`. Failing that, a class directory in the
+    build folder (build/ or target/) of any folder above the test counts. Tests outside `cwd`, or
+    the run didn't include, aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
     roots = [os.path.abspath(c) for c in class_dirs]
     for f in test_files:
         f = os.path.abspath(f)
-        stem = os.path.splitext(os.path.basename(f))[0]
-        pkg = ""
+        if not f.startswith(top + os.sep):
+            continue
+        text = ""
         with contextlib.suppress(OSError):
             with open(f, encoding="utf-8", errors="replace") as fh:
-                m = re.search(r"^\s*package\s+([\w.]+)", fh.read(), re.M)
-                pkg = m.group(1) if m else ""
-        rel = os.path.join(*pkg.split("."), stem + ".class") if pkg else stem + ".class"
-        if any(os.path.exists(os.path.join(c, rel)) for c in roots):
+                text = fh.read()
+        m = re.search(r"^\s*package\s+([\w.]+)", text, re.M)
+        pkg = m.group(1).split(".") if m else []
+        names = set(_JVM_TYPE.findall(text)) | {os.path.splitext(os.path.basename(f))[0]}
+        if any(os.path.exists(os.path.join(c, *pkg, n + ".class")) for c in roots for n in names):
             continue
         d, owned = os.path.dirname(f), False
         while d.startswith(top) and not owned:
             owned = any(c.startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep)) for c in roots)
             d = os.path.dirname(d)
-        if not owned:  # named by its module: the folder holding its `src/`, else the test's own
-            i = f.replace(os.sep, "/").rfind("/src/")
-            mod = f[:i] if i >= len(top) else os.path.dirname(f)
-            out.add(os.path.relpath(mod, top))
+        if not owned:  # named by its module: the folder holding its outermost src/<set>/<language>/
+            rel = os.path.relpath(f, top).replace(os.sep, "/")
+            m = _JVM_SOURCE_ROOT.search(rel)
+            out.add(rel[:m.start()] or "." if m else os.path.dirname(rel) or ".")
     return sorted(out)
 
 

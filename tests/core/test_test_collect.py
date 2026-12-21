@@ -1651,3 +1651,19 @@ def test_a_test_is_found_by_its_own_class_file_whatever_the_layout(tmp_path):
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == ["shared"]
     (classes / "org/x/FooTest.class").write_text("")
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_a_test_file_is_found_by_the_types_it_declares_and_outside_tests_are_skipped(tmp_path):
+    test = tmp_path / "shared/src/test/java/org/x/Specs.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\n\nfinal class ParamTest {}\n")
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    (classes / "org/x/ParamTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    outside = tmp_path.parent / (tmp_path.name + "-other") / "src/test/java/YTest.java"
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(outside)}) == []
+    deep = tmp_path / "raft/src/test/java/org/src/util/java/FooTest.java"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("package org.src.util.java;\nclass FooTest {}\n")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(deep)}) == ["raft"]
