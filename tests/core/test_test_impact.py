@@ -1458,6 +1458,44 @@ def test_an_unreadable_source_map_claims_no_lines():
     assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {}
 
 
+def test_a_broken_source_map_does_not_decode():
+    import pytest
+    from auryn.core.sourcemap import SourceMap
+    with pytest.raises(ValueError):  # an unfinished VLQ
+        SourceMap({"sources": ["a.ts"], "mappings": "g"})
+    with pytest.raises(ValueError):  # a source index out of range
+        SourceMap({"sources": ["a.ts"], "mappings": "AFAA"})
+
+
+def test_a_segment_without_a_source_starts_a_region_that_maps_nowhere():
+    from auryn.core.sourcemap import SourceMap
+    sm = SourceMap({"sources": ["a.ts"], "mappings": "AASA,K"})  # col 0 -> line 10; col 5 -> nothing
+    assert sm.original(1, 2) == (0, 10, 0)
+    assert sm.original(1, 6) is None
+
+
+def _stmt(line, c0, c1):
+    return {"start": {"line": line, "column": c0}, "end": {"line": line, "column": c1}}
+
+
+def test_coverage_of_one_generated_file_goes_to_each_source_the_map_names():
+    """A bundle of two sources: each statement goes to its own file, and a function that never ran
+    in one hides nothing in the other."""
+    sm = {"version": 3, "sources": ["a.ts", "b.ts"], "mappings": "AASA;ACTA"}  # a.ts:10, b.ts:1
+    data = {"/r/out.js": {"path": "/r/out.js", "inputSourceMap": sm,
+                          "statementMap": {"0": _stmt(1, 0, 4), "1": _stmt(2, 0, 4)},
+                          "fnMap": {"0": {"name": "g", "decl": _stmt(2, 0, 1), "loc": _stmt(2, 0, 9)}},
+                          "s": {"0": 1, "1": 0}, "f": {"0": 0}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"a.ts": {10}}
+
+
+def test_a_relative_source_resolves_beside_the_generated_file():
+    sm = {"version": 3, "sources": ["../src/a.ts"], "mappings": "AAIA"}  # line 5
+    data = {"dist/a.js": {"path": "dist/a.js", "inputSourceMap": sm, "statementMap": {"0": _stmt(1, 0, 3)},
+                          "fnMap": {}, "s": {"0": 1}, "f": {}}}
+    assert test_impact.istanbul_lines(data, test_impact._RepoPaths("/r")) == {"src/a.ts": {5}}
+
+
 def test_a_commented_out_constant_beside_a_changed_function(graph, tmp_path):
     """Commenting out `TABLE` (line 1) while editing `add` (line 3): the tests that only loaded
     TABLE still run."""
