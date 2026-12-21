@@ -337,8 +337,10 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
 
     ctx = _ModCtx(
         idx=idx,
-        # an unguarded import's binding wins over a guarded one of the same name (see RawImport)
-        import_map={imp.local: imp for imp in sorted(m.imports, key=lambda i: not i.guarded)},
+        # an unguarded import's binding wins over a guarded one of the same name, and a guarded one
+        # never hides a function or class the module defines (`if TYPE_CHECKING:` stubs; see RawImport)
+        import_map={imp.local: imp for imp in sorted(m.imports, key=lambda i: not i.guarded)
+                    if not (imp.guarded and imp.local in ({f.name for f in m.functions} | {c.name for c in m.classes}))},
         local_funcs={fn.name for fn in m.functions},
         rebound=frozenset(m.local_names),
         module_path=m.path,

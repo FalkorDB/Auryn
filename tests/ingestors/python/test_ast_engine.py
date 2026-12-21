@@ -590,3 +590,22 @@ def test_a_guarded_import_does_not_rebind_a_name_the_real_import_binds():
         ("typing.TYPE_CHECKING", False), ("pkg.stub.helper", True), ("pkg.real.helper", False)]
     binding = {imp.local: imp for imp in sorted(module.imports, key=lambda i: not i.guarded)}
     assert binding["helper"].target == "pkg.real.helper"
+
+
+
+def test_a_guarded_stub_import_does_not_hide_the_modules_own_definitions():
+    """`if TYPE_CHECKING: from pkg.stub import f, Base` beside a module's own `def f` and `class
+    Base`: a call to `f()` and a subclass of `Base` resolve to the module's own, not the stub's."""
+    sources = {
+        "pkg/__init__.py": "",
+        "pkg/stub.py": "def f():\n    pass\n\n\nclass Base:\n    pass\n",
+        "pkg/m.py": "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.stub import f, Base\n\n\n"
+                    "def f():\n    return 1\n\n\nclass Base:\n    pass\n\n\nclass Child(Base):\n    pass\n\n\n"
+                    "def run():\n    return f()\n",
+    }
+    items = list(resolution.resolve([parse_module(src, p) for p, src in sources.items()], _PROJ))
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "CALLS")]
+    inherits = [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "EXTENDS")]
+    assert any(a.endswith("pkg.m.func.run()") and b.endswith("pkg.m.func.f()") for a, b in calls), calls
+    assert any(a.endswith("pkg.m.class.child") and b.endswith("pkg.m.class.base") for a, b in inherits), inherits
+    assert not any("stub" in b for _, b in calls + inherits), (calls, inherits)
