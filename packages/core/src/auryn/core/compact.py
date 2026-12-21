@@ -615,15 +615,14 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    hits, hidden, capped = gq.read_past_tests(
-        lambda after, size: gq.name_search(graph, name, kind, size, after),
+    hits, hidden, capped = gq.locate_matches(
+        graph, name, kind,
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
-        limit, gq.locate_candidates(limit), include_tests=include_tests,
+        limit, include_tests=include_tests,
     )
-    low = name.lower()
     hits.sort(key=lambda h: gq.locate_rank(name, h.props, h.label, h.path))
     shown, rest = hits[:limit], hits[limit:]
-    exact = sum(1 for h in hits if str(h.props.get("name") or "").lower() == low)
+    exact = sum(1 for h in hits if gq.name_match(name, str(h.props.get("name") or "")) == 0)
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
