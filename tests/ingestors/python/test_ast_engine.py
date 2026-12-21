@@ -583,13 +583,23 @@ def test_guarded_module_level_imports_are_imports():
 
 def test_a_guarded_import_does_not_rebind_a_name_the_real_import_binds():
     """`if TYPE_CHECKING: from pkg.stub import helper` beside `from pkg.real import helper`: both
-    are import edges, but `helper()` calls the real one, whichever comes last."""
-    module = parse_module("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from pkg.stub import helper\n"
-                          "from pkg.real import helper\n", "pkg/m.py")
-    assert [(i.target, i.guarded) for i in module.imports] == [
-        ("typing.TYPE_CHECKING", False), ("pkg.stub.helper", True), ("pkg.real.helper", False)]
-    binding = {imp.local: imp for imp in sorted(module.imports, key=lambda i: not i.guarded)}
-    assert binding["helper"].target == "pkg.real.helper"
+    are import edges, but `helper()` calls the real one, whichever import comes last."""
+    for guard_first in (True, False):
+        guarded = "if TYPE_CHECKING:\n    from pkg.stub import helper\n"
+        real = "from pkg.real import helper\n"
+        sources = {
+            "pkg/__init__.py": "",
+            "pkg/stub.py": "def helper():\n    pass\n",
+            "pkg/real.py": "def helper():\n    return 1\n",
+            "pkg/m.py": "from typing import TYPE_CHECKING\n" + (guarded + real if guard_first else real + guarded)
+                        + "\n\ndef run():\n    return helper()\n",
+        }
+        modules = [parse_module(src, p) for p, src in sources.items()]
+        m = next(x for x in modules if x.path == "pkg/m.py")
+        assert sorted((i.target, i.guarded) for i in m.imports) == [
+            ("pkg.real.helper", False), ("pkg.stub.helper", True), ("typing.TYPE_CHECKING", False)]
+        calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(list(resolution.resolve(modules, _PROJ)), "CALLS")]
+        assert [b for a, b in calls if a.endswith("pkg.m.func.run()")] == [f"{_PROJ}/module/pkg.real.func.helper()"], calls
 
 
 
