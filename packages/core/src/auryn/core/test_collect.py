@@ -1659,7 +1659,9 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
         or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
 
 
-_JVM_TYPE = re.compile(r"^\s*(?:[\w@.()\"]+\s+)*?(?:class|interface|enum|record|object|trait)\s+(\w+)", re.M)
+# a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a
+# false match only names a class file that won't be there
+_JVM_TYPE = re.compile(r"\b(?:class|interface|enum|record|object|trait)[ \t]+(\w+)")
 _JVM_SOURCE_ROOT = re.compile(r"(^|/)src/[^/]+/(java|kotlin|scala|groovy)/")
 
 
@@ -1687,9 +1689,13 @@ def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: se
         names = set(_JVM_TYPE.findall(text)) | {os.path.splitext(os.path.basename(f))[0]}
         if any(os.path.exists(os.path.join(c, *pkg, n + ".class")) for c in roots for n in names):
             continue
+        # else a class directory in the build folder of a folder on the way up to, and including,
+        # the nearest one with a build file (a root build file may configure the module below it)
         d, owned = os.path.dirname(f), False
         while d.startswith(top) and not owned:
             owned = any(c.startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep)) for c in roots)
+            if any(os.path.exists(os.path.join(d, b)) for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+                break
             d = os.path.dirname(d)
         if not owned:  # named by its module: the folder holding its outermost src/<set>/<language>/
             rel = os.path.relpath(f, top).replace(os.sep, "/")

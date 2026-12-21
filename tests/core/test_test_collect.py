@@ -1656,7 +1656,7 @@ def test_a_test_is_found_by_its_own_class_file_whatever_the_layout(tmp_path):
 def test_a_test_file_is_found_by_the_types_it_declares_and_outside_tests_are_skipped(tmp_path):
     test = tmp_path / "shared/src/test/java/org/x/Specs.java"
     test.parent.mkdir(parents=True)
-    test.write_text("package org.x;\n\nfinal class ParamTest {}\n")
+    test.write_text('package org.x;\n\n@Tag("unit-test") final class ParamTest {}\n')
     classes = tmp_path / "app/build/classes/java/test"
     (classes / "org/x").mkdir(parents=True)
     (classes / "org/x/ParamTest.class").write_text("")
@@ -1667,3 +1667,23 @@ def test_a_test_file_is_found_by_the_types_it_declares_and_outside_tests_are_ski
     deep.parent.mkdir(parents=True)
     deep.write_text("package org.src.util.java;\nclass FooTest {}\n")
     assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(deep)}) == ["raft"]
+
+
+def test_unrelated_root_output_does_not_hide_a_module_built_elsewhere(tmp_path):
+    (tmp_path / "build.gradle").write_text("")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b/build.gradle").write_text("")
+    test = tmp_path / "b/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    root_out = tmp_path / "build/classes/java/main"
+    root_out.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(root_out)], {str(test)}) == ["b"]
+
+
+def test_the_type_scan_is_linear_on_many_imports():
+    import time
+    text = "".join(f"import a.b.C{i}\n" for i in range(5000)) + '@Suppress("UNUSED", "NAME")\nclass K\n'
+    t0 = time.perf_counter()
+    assert test_collect._JVM_TYPE.findall(text) == ["K"]
+    assert time.perf_counter() - t0 < 0.5
