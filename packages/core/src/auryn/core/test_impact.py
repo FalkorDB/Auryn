@@ -43,6 +43,7 @@ import os
 import posixpath
 import queue
 import re
+import subprocess
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -2066,6 +2067,458 @@ def _outside_spans(lo: int, hi: int, spans: Iterable[Span]) -> list[tuple[int, i
     return parts
 
 
+# -- Cython: a compiled extension's source --------------------------------------------------------
+# Python coverage can't see into a compiled module, but the graph knows the Python code calling it
+# (`extern://python/<module>` nodes, CALLS into them): a change to the source is a change to those
+# calls. A `.pxd` declares (for its `.pyx` and every `cimport`er), a `.pxi` is `include`d, and a
+# `.tp` is a Tempita template of one of them.
+_CYTHON_SOURCE = re.compile(r"\.(pyx|pxd|pxi)(\.tp)?$")
+_CYTHON_MODULE = re.compile(r"\.pyx(\.tp)?$")  # a source compiled into a module of its own
+# the header of a Cython or Python function: its body runs when called, not at import
+_CYTHON_FUNCTION = re.compile(r"^\s*(async\s+def|def|cpdef|cdef)\b(?!\s+(class|struct|union|enum|extern|packed|"
+                              r"public\s+(class|struct|enum)|readonly)\b)[^:]*\(")
+# C-only declarations: they shape what the compiled code does when called and run nothing at import
+# (no Python object is made): a `cdef` function's header (not `def`/`cpdef`: their defaults are
+# evaluated at import), a C enum/struct/union, an extern block, a `ctypedef`, a `DEF`, and a C
+# variable or field declared without a value
+_CYTHON_C_ONLY = re.compile(
+    r"^\s*(ctypedef\b|DEF\b|cdef\s+(packed\s+)?(enum|struct|union)\b|cdef\s+extern\b"
+    r"|cdef\b(?!\s+(class|public|api|readonly)\b)[^=:]*\([^=]*\)[^=]*:\s*(#.*)?$"  # a cdef function's header
+    r"|cdef\b(?!\s+(class|public|api|readonly|enum|struct|union|extern)\b)[^=(:]*$)")  # cdef int N
+
+
+def _source_files(root) -> list[str] | None:
+    """Every file of the diff's new side: a checkout's, walked; a reader's, if it lists them (the
+    CLI's readers of a commit or of the index do, see `files`); else None: unknown."""
+    if root is None:
+        return None
+    if callable(root):
+        files = getattr(root, "files", None)
+        try:
+            return list(files()) if files else None
+        except Exception:  # noqa: BLE001 -- a side that can't be listed: unknown, not a failure
+            return None
+    try:  # a checkout: its files, tracked or not (ignored ones aside), wherever they are
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+        listing = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                 capture_output=True, check=True, env=env).stdout
+        return [os.fsdecode(f) for f in listing.split(b"\0") if f]
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    out: list[str] = []
+    for top, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        out += [os.path.relpath(os.path.join(top, f), root).replace(os.sep, "/") for f in names]
+    return out
+
+
+def _function_lines(text: str) -> set[int] | None:
+    """The lines of `text` (Cython or Python) whose change can only alter what its functions do when
+    called, never what importing it does: a function's body (its own header excluded, unless a
+    `cdef` function's), and C-only declarations (see `_CYTHON_C_ONLY`) with what their blocks hold.
+    Read from the block structure the tokenizer gives (indentation, brackets and strings spanning
+    lines), not guessed per line. None if it can't be read."""
+    import io
+    import tokenize
+
+    # each logical line: (first line, last line, its indentation, its code without comments)
+    starts: list[tuple[int, int, int, str]] = []
+    try:
+        first, code = None, []
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING):
+                continue
+            if tok.type == tokenize.ENDMARKER:
+                break
+            if first is None:
+                first = tok.start
+            if tok.type == tokenize.NEWLINE:
+                starts.append((first[0], tok.start[0], first[1], " ".join(code)))
+                first, code = None, []
+            else:
+                code.append(tok.string)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    lines = text.split("\n")
+    out: set[int] = set()
+    stack: list[tuple[int, bool]] = []  # enclosing blocks: (indentation, whether what it holds is narrowable)
+    for lo, hi, col, code in starts:
+        while stack and stack[-1][0] >= col:
+            stack.pop()
+        c_only = bool(_CYTHON_C_ONLY.match(code))
+        if any(inner for _, inner in stack) or c_only:
+            out.update(range(lo, hi + 1))
+        if code.endswith(":"):
+            stack.append((col, c_only or bool(_CYTHON_FUNCTION.match(lines[lo - 1]))))
+    return out
+
+
+def _string_lines(text: str) -> set[int]:
+    """The lines inside a string spanning several lines (data, however they look)."""
+    import io
+    import tokenize
+
+    out: set[int] = set()
+    fstring_start, fstring_end = getattr(tokenize, "FSTRING_START", -1), getattr(tokenize, "FSTRING_END", -1)
+    opened: list[int] = []  # Python 3.12 splits an f-string into tokens: from its start to its end
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == fstring_start:
+                opened.append(tok.start[0])
+            elif tok.type == fstring_end and opened:
+                out.update(range(opened.pop(), tok.end[0] + 1))
+            elif tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+                out.update(range(tok.start[0], tok.end[0] + 1))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return out
+
+
+# the words of a C declaration that aren't the name it declares
+_C_DECLARATION_WORDS = frozenset(
+    "cdef ctypedef DEF const volatile extern from struct union enum packed public api readonly inline "
+    "nogil noexcept except with gil".split())
+
+
+def _names_called(toks) -> list[str]:
+    """The names a logical line's tokens put before a `(`, past any string between (a Cython
+    declaration's C name: `void fetch "FETCH"(...)`)."""
+    import tokenize
+
+    out = []
+    for i, t in enumerate(toks):
+        if t.type == tokenize.OP and t.string == "(":
+            j = i - 1
+            while j >= 0 and toks[j].type == tokenize.STRING:
+                j -= 1
+            if j >= 0 and toks[j].type == tokenize.NAME:
+                out.append(toks[j].string)
+    return out
+
+
+def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
+    """Whether changed lines of a Cython or Python module can run while it's imported: a change
+    inside a function that what runs at import reaches by name -- module-level statements, a
+    `def` header (its defaults), a decorator, a class body, transitively through the bodies of the
+    functions they name (`initialize()`, `FUNCS = [f]`) -- or to a C declaration one of those names.
+    Names are matched as written, whatever they refer to: more is reached, never less. None if it
+    can't be read."""
+    import io
+    import tokenize
+
+    narrowable = _function_lines(text)
+    if narrowable is None:
+        return None
+    logical: list[tuple[int, int, int, list[str], list[str]]] = []  # (first, last line, indent, names, names called)
+    try:
+        cur: list[tokenize.TokenInfo] = []
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENCODING):
+                continue
+            if tok.type == tokenize.ENDMARKER:
+                break
+            if tok.type == tokenize.NEWLINE:
+                if cur:
+                    logical.append((cur[0].start[0], tok.start[0], cur[0].start[1],
+                                    [t.string for t in cur if t.type == tokenize.NAME],
+                                    _names_called(cur)))
+                cur = []
+            else:
+                cur.append(tok)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    lines = text.split("\n")
+    owner: dict[int, str] = {}       # a line of a function's body (or header) -> that function's name
+    defined_by: dict[int, str] = {}  # a function's header line -> the name it defines
+    body_names: dict[str, set[str]] = defaultdict(set)
+    reached: set[str] = set()
+    declares: dict[int, set[str]] = defaultdict(set)  # a C declaration's first line, or its block's -> names declared
+    decl_of: dict[int, int] = {}  # a line of a C declaration -> the key in `declares` it belongs to
+    stack: list[tuple[int, str | None, int | None]] = []  # enclosing blocks: (indentation, function's name, C block)
+    for lo, hi, col, names, called in logical:
+        while stack and stack[-1][0] >= col:
+            stack.pop()
+        fn = next((n for _, n, _b in reversed(stack) if n), None)
+        block = next((b for _, _n, b in reversed(stack) if b), None)
+        if not fn and lo in narrowable:  # a C declaration: what it declares, by its own name
+            words = [w for w in names if w not in _C_DECLARATION_WORDS]
+            key = block or lo
+            assigns = "=" in " ".join(lines[lo - 1:hi]).split("#")[0]
+            declares[key].update(called[:1] if called else words[:1] if assigns else words[-1:])
+            for n in range(lo, hi + 1):
+                decl_of[n] = key
+        header = _CYTHON_FUNCTION.match(lines[lo - 1]) or (
+            names[:1] == ["cdef"] and "(" in " ".join(lines[lo - 1:hi]) and lines[hi - 1].rstrip().endswith(":"))
+        name = None
+        if header:
+            code = " ".join(lines[lo - 1:hi])
+            name = (re.findall(r"(\w+)\s*\(", code) or [None])[0]
+        for n in range(lo, hi + 1):
+            if fn:
+                owner[n] = fn
+            elif name:
+                defined_by[n] = name
+        if fn:
+            body_names[fn].update(names)
+        elif lo not in narrowable:  # runs at import (a def header's defaults too): what it names is reached
+            reached.update(x for x in names if x != name)
+        if lines[hi - 1].rstrip().endswith(":") or re.search(r":\s*(#.*)?$", lines[hi - 1]):
+            stack.append((col, name if header else None, (block or lo) if (not fn and lo in narrowable) else None))
+    todo = list(reached)
+    while todo:
+        for x in body_names.get(todo.pop(), ()):
+            if x not in reached:
+                reached.add(x)
+                todo.append(x)
+    for n in changed:
+        if owner.get(n) in reached or defined_by.get(n) in reached:
+            return True
+        if n not in owner and n in decl_of and reached & declares[decl_of[n]]:  # a C declaration the import uses
+            return True
+    return False
+
+
+def _includes(text: str) -> list[str] | None:
+    """The files a Cython source `include`s (the string after an `include` at a line's start,
+    however the line is continued). None if it can't be tokenized."""
+    import io
+    import tokenize
+
+    out: list[str] = []
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT)]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+    for i, t in enumerate(toks[:-1]):
+        if t.type == tokenize.NAME and t.string == "include" and (i == 0 or toks[i - 1].type == tokenize.NEWLINE) \
+                and toks[i + 1].type == tokenize.STRING:
+            out.append(toks[i + 1].string.strip("\"'"))
+    return out
+
+
+def _names_in_code(text: str) -> set[str] | None:
+    """The names a Cython or Python file uses in its code -- not in its comments or strings, where a
+    module's name may be an ordinary word ("histogram"). None if it can't be tokenized."""
+    import io
+    import tokenize
+
+    try:
+        return {t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.NAME}
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+
+
+def _changed_lines(old: str, new: str) -> tuple[set[int], set[int]]:
+    """The lines a change touches on each side: (old's, new's). Blank and comment-only lines can
+    change nothing and are left out -- not inside a string, where they are data."""
+    import difflib
+
+    a, b = old.split("\n"), new.split("\n")
+    inert = re.compile(r"^\s*(#.*)?$")
+    in_a, in_b = _string_lines(old), _string_lines(new)
+    olds: set[int] = set()
+    news: set[int] = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        olds |= {i + 1 for i in range(i1, i2) if i + 1 in in_a or not inert.match(a[i])}
+        news |= {j + 1 for j in range(j1, j2) if j + 1 in in_b or not inert.match(b[j])}
+    return olds, news
+
+
+def _python_use_at_import(text: str, dotted: str, package_init: bool = False) -> tuple[str | None, set[str]]:
+    """How a Python file that may import compiled module `dotted` uses it outside its function
+    bodies -- at import: "bound" (no use beyond binding it inside functions), "passed" (a name of it
+    named at import: a decorator, a default, an annotation, a module-level value, `__all__`, a
+    re-export from a package's `__init__`), "called" (it runs at import) or "unknown" (unreadable,
+    a `*` import, its name in a string: an `importlib` import). None: it doesn't import it. With
+    the names it binds to the module's members, which other modules may import from it."""
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return "unknown", set()
+    pkg, _, stem = dotted.rpartition(".")
+    names: set[str] = set()
+    member_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for a in node.names:
+                if mod == dotted or mod.endswith("." + stem) or mod == stem:  # its members
+                    if a.name == "*":
+                        return "unknown", set()
+                    names.add(a.asname or a.name)
+                    member_names.add(a.asname or a.name)
+                elif a.name == stem:  # `from pkg import _fast`
+                    names.add(a.asname or a.name)
+                    member_names.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == dotted or a.name.endswith("." + stem):
+                    names.add(a.asname or a.name.split(".")[0])
+                    member_names.add(a.asname or a.name.split(".")[0])
+    for node in ast.walk(tree):  # `importlib.import_module("pkg._fast")`: a use no import names
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                node.value in (stem, dotted) or node.value.endswith("." + stem)):
+            return "unknown", set()
+    if not names:
+        return None, set()
+    if package_init:
+        return "passed", member_names  # re-exported by the package: whoever imports it isn't followed
+
+    def root(e):
+        while isinstance(e, (ast.Attribute, ast.Subscript, ast.Call)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    use = "bound"
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = node.args
+            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a)]
+            todo.extend([*getattr(node, "decorator_list", []), *args.defaults, *(d for d in args.kw_defaults if d),
+                         *(a.annotation for a in every if a.annotation),
+                         *([node.returns] if getattr(node, "returns", None) else [])])
+            continue
+        if isinstance(node, ast.ClassDef):
+            todo.extend(node.decorator_list + node.bases + node.keywords + node.body)
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call) and (root(sub.func) in names or any(
+                    isinstance(n, ast.Name) and n.id in names for n in ast.walk(sub.func))):
+                return "called", member_names  # `enet(1)`, `getattr(_fast, "enet")(1)`
+            if isinstance(sub, ast.Name) and sub.id in names:
+                use = "passed"
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in names:  # `__all__`
+                use = "passed"
+    return use, member_names
+
+
+
+def _imported_from(path: str, names: set[str] | None, files: list[str], root) -> bool:
+    """Whether another Python file imports one of `names` from module `path` (`from pkg.solver
+    import enet`, `from pkg.solver import *`), or may reach it through the module (`import
+    pkg.solver` / `from pkg import solver`, then `solver.enet`). `names` None: any import of the
+    module at all. A file that can't be parsed: it may."""
+    import ast
+
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if stem == "__init__":
+        stem = posixpath.basename(posixpath.dirname(path))
+    for g in files:
+        if g == path or not g.endswith(".py"):
+            continue
+        text = _read(root, g) or ""
+        if stem not in text:
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return True
+        aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == stem or mod.endswith("." + stem):
+                    if names is None or any(a.name in names or a.name == "*" for a in node.names):
+                        return True
+                aliases |= {a.asname or a.name for a in node.names if a.name == stem}
+            elif isinstance(node, ast.Import):
+                aliases |= {a.asname or a.name.split(".")[0] for a in node.names
+                            if a.name == stem or a.name.endswith("." + stem)}
+        if aliases and (names is None or any(isinstance(n, ast.Attribute) and n.attr in names for n in ast.walk(tree))):
+            return True
+    return False
+
+
+def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list[Span]],
+                  project: str | None) -> list[Span] | None:
+    """For a change to Cython module source `path` (`.pyx`) made only inside its functions' bodies:
+    the Python code that runs the compiled module -- the functions calling into it, and every
+    function of each file importing it -- to be selected for as if it had changed. None whenever
+    that might miss a test, so the change takes the rules of a file nothing covers, as before: a change at import (anything
+    outside a function body, on either side of the diff), the module used at import, another
+    Cython source that may use it (any naming it: `cimport`, `include`), sources not listable."""
+    if not _CYTHON_MODULE.search(path):
+        return None  # a .pxd or .pxi is compiled into whatever cimports or includes it
+    old, new = _read(old_root, path), _read(source_root, path)
+    if old is None or new is None:
+        return None
+    old_fn, new_fn = _function_lines(old), _function_lines(new)
+    if old_fn is None or new_fn is None:
+        return None
+    olds, news = _changed_lines(old, new)
+    if not (olds or news) or not olds <= old_fn or not news <= new_fn:
+        return None
+    if _changes_reached_at_import(old, olds) is not False or _changes_reached_at_import(new, news) is not False:
+        return None  # what its import runs reaches what changed
+    files = _source_files(source_root)
+    if files is None:
+        return None
+    dotted = _CYTHON_SOURCE.sub("", path).replace("/", ".")
+    stem = dotted.rsplit(".", 1)[-1]
+    word = re.compile(rf"\b{re.escape(stem)}\b")
+    bases = {posixpath.basename(path), posixpath.basename(path).removesuffix(".tp")}
+    for f in files:
+        if _CYTHON_SOURCE.search(f) and _CYTHON_SOURCE.sub("", f) != _CYTHON_SOURCE.sub("", path):
+            text = _read(source_root, f) or ""
+            if not word.search(text):
+                continue
+            names = _names_in_code(text)  # a `cimport` names it in code; an `include` by its file name
+            included = _includes(text)
+            if names is None or included is None or stem in names or any(
+                    posixpath.basename(i) in bases for i in included):
+                return None
+    # the graph's name for it: the dotted path, less any folders above the package (src/)
+    parts, mid = dotted.split("."), None
+    for i in range(len(parts)):
+        cand = "extern://python/" + ".".join(parts[i:])
+        if graph.ro_query("MATCH (m:Entity {id: $id}) RETURN m.id", {"id": cand}).result_set:
+            mid = cand
+            break
+    if mid is None:
+        return None  # no Python code the graph knows imports it
+    by_id = {s.id: s for ss in spans.values() for s in ss}
+    users: dict[str, Span] = {}
+    # Every Python file naming the module (whatever the import form, `getattr` too): its functions
+    # are users. One that uses it at import, or passes it on from there, isn't followed: not narrowed.
+    for f in files:
+        if not f.endswith(".py"):
+            continue
+        src = _read(source_root, f) or ""
+        if not word.search(src):
+            continue
+        use, members = _python_use_at_import(src, dotted, posixpath.basename(f) == "__init__.py")
+        if use is None and stem not in (_names_in_code(src) or {stem}):
+            continue  # the word in a comment or a string, not the module
+        if use in ("called", "unknown") or (use == "passed" and not _tests_in_files(graph, spans, [f], None, project)):
+            return None  # but a test file naming it at import (`parametrize`) hands it to its own tests
+        if not spans.get(f) and use is not None:
+            return None  # imports it but has no code selection can take as changed
+        if members and _imported_from(f, members, files, source_root):
+            return None  # a name it bound to it is imported from it in turn: not followed
+        if use == "passed" and _imported_from(f, None, files, source_root):
+            return None  # a test file handing it to a value another module may import
+        users.update((s.id, s) for s in spans.get(f, ()))
+    for cid, is_module in graph.ro_query(
+            "MATCH (c:Entity)-[:CALLS]->(f:Entity) WHERE f.id = $id OR f.id STARTS WITH $prefix "
+            "RETURN DISTINCT c.id, c:Module", {"id": mid, "prefix": mid + "::"}).result_set:
+        if is_module:
+            return None  # called at import
+        if in_project(cid, project):
+            if cid not in by_id:
+                return None  # a caller selection can't take as changed code
+            users[cid] = by_id[cid]
+    return list(users.values()) or None
+
+
 def _non_code_scope(path: str) -> str:
     """The folder whose tests a changed non-code file (config, build, data) can affect: its own,
     or for test data (`testdata/`, `data/`, `fixtures/`) the folder holding that."""
@@ -2709,6 +3162,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
+        if _CYTHON_SOURCE.search(path) and path not in spans:
+            # a compiled module's source changed inside its functions: as if the Python code running
+            # it had changed (its order and setup rules apply as to any change); else as before
+            users = _cython_users(graph, path, source_root, old_root, spans, project)
+            if users is not None:
+                for s in users:
+                    changed_spans[s.id] = s
+                continue
         file_spans = spans.get(path)
         if file_spans and _RUNNER_CONFIG.search(posixpath.basename(path)) and not _is_doc(path):
             # a runner's config is loaded for every test of its folder, whatever it defines
