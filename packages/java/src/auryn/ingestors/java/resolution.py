@@ -432,8 +432,9 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         "line_start": m.line_start,
         "line_end": m.line_end,
         # `Type#member` for every type a typed receiver's call was looked up on (the declared type, the
-        # supertypes searched, the supertype names that aren't project types), and `Type#Type` for a
-        # `new Type()` dropped because the project type declares no constructor. Such a call can be dropped
+        # supertypes searched, the supertype names that aren't project types), `Type#Type` for a
+        # `new Type()` dropped because the project type declares no constructor, and `*#member` for a
+        # call matched by name alone (an untypeable receiver, a bare call to another type's method). Such a call can be dropped
         # (the type lacks the member) or bound through a supertype, leaving no edge that changes when a
         # type of that name is added, removed or re-parented, or gains or loses that member -- yet a full
         # resolve would decide it anew. This is the handle an incremental resync pulls the caller by
@@ -616,15 +617,18 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
             return _resolve_on_type(recv, call.name, e, candidates, imports, type_index, refs, by_id)
         # Untypeable (e.g. a field inherited from a superclass): best-effort name match, as before. The
         # name decided that, so a project type of that name added later (`URLS.open()` once `URLS`
-        # exists) must re-resolve the call: record it like a typed receiver.
-        refs.add(f"{recv}#{call.name}")
+        # exists) must re-resolve the call: record it like a typed receiver. Every project method of
+        # the name decided it too, so one added or removed anywhere re-decides it: `*#name`.
+        refs.update((f"{recv}#{call.name}", f"*#{call.name}"))
         return ("local", _pick_method(candidates, e), {}) if candidates else None
 
-    if not candidates:
-        return None  # unqualified / inherited call with no project method -- can't name the owner
     same_type = [c for c in candidates if c[0] == e.type_id]  # same-module already (type_id is module-scoped)
     if same_type:
         return "local", _pick(same_type), {}
+    # Not the calling type's own method: decided by every project method of the name (`*#name`).
+    refs.add(f"*#{call.name}")
+    if not candidates:
+        return None  # unqualified / inherited call with no project method -- can't name the owner
     return "local", _pick_method(candidates, e), {}
 
 
