@@ -1440,7 +1440,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         sources = _jvm_source_index(repo_root)
         includes = _jvm_includes(repo_root, cwd)
         # JaCoCo's agent first: Auryn's wraps the classes JaCoCo instrumented (see Wrap.java)
-        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes}",
+        # classdumpdir: the bytes each class ran as, for a class rewritten after compiling (a shadow
+        # jar's relocation), whose compiled file no longer matches the run (see Analyze)
+        dump = os.path.join(tmp, "dump")
+        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes},classdumpdir={dump}",
                 f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}",
                 # one test at a time: coverage is read from probes every test shares (a system
                 # property overrides junit-platform.properties)
@@ -1483,6 +1486,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
             fh.writelines(f"events {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".events"))
+            fh.write(f"dump {dump}\n")
         ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
         if ana.returncode != 0:
             raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")
@@ -1651,12 +1655,19 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
+# a source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
+_JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
+
+
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     """The classes that ran without a class file read whose source is the project's: built somewhere
-    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't."""
+    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
+    those compiled at run time from sources kept as test resources."""
+    def project(key):
+        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
-        any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
-        or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
+        any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
+        or (n.endswith("Kt") and project(n[:-2] + ".kt"))))
 
 
 # a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a
