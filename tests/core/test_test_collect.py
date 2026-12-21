@@ -1746,13 +1746,6 @@ def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_
     assert without["unmatched"] == ["p/Foo"] and src not in without["tests"]["T1"]
 
 
-def test_jvm_coverage_dumps_the_bytes_classes_ran_as(monkeypatch, tmp_path):
-    """A class rewritten after compiling (a shadow jar's relocation) is read from the bytes it ran as:
-    JaCoCo's classdumpdir is on, and Analyze is told where."""
-    import inspect
-    src = inspect.getsource(test_collect._jvm)
-    assert "classdumpdir={dump}" in src
-    assert 'fh.write(f"dump {dump}\\n")' in src
 def test_classes_compiled_from_test_resources_while_tests_run_are_data():
     """A test that compiles plugins from sources kept as resources (Kafka's TestPlugins) runs classes
     no build directory holds: they are test data, not project code whose coverage would be lost.
