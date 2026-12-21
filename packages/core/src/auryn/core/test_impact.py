@@ -1084,7 +1084,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     report from a `--collect-only` run under Auryn's import plugin, narrows it: a line that ran only
     while importing given test modules (context `path|import`) belongs to their tests. Not when the
     repository module holding it was first imported then (`first_imports[path]`): its import-time
-    code runs once, under whichever test module comes first, and every test depends on it.
+    code runs once, under whichever test module comes first, and every test depends on it. A test
+    module's own file is always first imported by its own import: its lines are its tests'.
 
     What belongs to every test goes into `everywhere` ({path: lines}) when given, instead of into
     each test: networkx's import-time machinery would be 23 functions x 10,000 tests of COVERS."""
@@ -1133,7 +1134,7 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 mods: set[str] | None = set()
                 for ctx in ctxs:
                     mod, _, phase = ctx.rpartition("|")
-                    if phase != "import" or rel in first_imports.get(mod, ()):
+                    if phase != "import" or (rel != mod and rel in first_imports.get(mod, ())):
                         mods = None
                         break
                     mods.add(mod)
@@ -2742,6 +2743,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if outside:
                 for tids in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
+                if path in test_files or _tests_in_files(graph, spans, [path], listed, project):
+                    # a test module's: its own import ran it, once -- another test module may read it too
+                    sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
                 continue
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file

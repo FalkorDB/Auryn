@@ -368,6 +368,30 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
     assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
 
 
+def test_a_test_modules_own_import_time_lines_are_its_tests(tmp_path):
+    """Importing a test module always imports its own file first: its top-level lines (an import,
+    a constant) belong to its tests, not to every test. A library module first imported under it
+    still counts for every test (it runs once, under whichever test module comes first)."""
+    (tmp_path / "pkg" / "tests").mkdir(parents=True)
+    (tmp_path / "pkg" / "lib.py").write_text("A = 1\n")
+    (tmp_path / "pkg" / "tests" / "test_a.py").write_text("import pkg.lib\nN = 2\n\n\ndef test_x():\n    pass\n")
+    mod = "pkg/tests/test_a.py"
+    test = mod + "::test_x"
+    files = {str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [""]}},
+             str(tmp_path / mod): {"contexts": {"1": [""], "2": [""], "6": [f"{test}|run"]}}}
+    cov = tmp_path / "cov.json"
+    cov.write_text(json.dumps({"files": files}))
+    imports = tmp_path / "imports.json"
+    imports.write_text(json.dumps({"files": {
+        str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [f"{mod}|import"]}},
+        str(tmp_path / mod): {"contexts": {"1": [f"{mod}|import"], "2": [f"{mod}|import"]}}}}))
+    everywhere: dict[str, set[int]] = {}
+    out = test_impact.read_pytest_json(str(cov), str(tmp_path), str(imports),
+                                       first_imports={mod: {mod, "pkg/lib.py"}}, everywhere=everywhere)
+    assert out == {test: {mod: {1, 2, 6}}}
+    assert everywhere == {"pkg/lib.py": {1}, mod: set()}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 
@@ -2099,6 +2123,28 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
     for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
         sel = test_impact.select_tests(graph, {path: [(1, 1)]})
         assert (sel.tests, sel.run_all) == ({}, []), path
+
+
+def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(graph, tmp_path):
+    """A changed import or constant at a test module's top level: its own tests (its import ran
+    it) and the tests of a test module importing it (that import found it loaded: coverage can't
+    tell), not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text("import os\n" + TESTS + "\nLIMIT = 3\n")
+    (root / "pkg" / "tests" / "test_uses.py").write_text(
+        "from pkg.tests.test_lib import LIMIT\n\n\ndef test_limit():\n    assert LIMIT == 3\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n")
+    repo.git.add(A=True)
+    repo.index.commit("tests", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 15, 6}},
+           "pkg/tests/test_uses.py::test_limit": {"pkg/tests/test_uses.py": {1, 5}},
+           "pkg/tests/test_other.py::test_other": {"pkg/tests/test_other.py": {2}}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(15, 15)]}, source_root=str(root))
+    assert sel.run_all == []
+    assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit"} <= set(sel.tests)
+    assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests)
 
 
 def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
