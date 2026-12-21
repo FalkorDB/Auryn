@@ -2590,3 +2590,78 @@ def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_pa
     assert inner.run_all == [] and sorted(inner.tests) == [
         "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
 
+
+
+def test_cython_sources_reach_their_module_and_every_cimporter():
+    """A `.pyx` reaches its own compiled module; a `.pxd` (and the `.pyx` it declares) every module
+    cimporting it, by any spelling (relative, absolute, `from pkg cimport mod`); a `.pxi` the files
+    including it; a `.tp` template is its module's source."""
+    sources = {
+        "pkg/utils/_blas.pyx": "cdef double _dot(int n): pass\n",
+        "pkg/utils/_blas.pxd": "cdef double _dot(int n)\n",
+        "pkg/linear/_cd.pyx": "from ..utils._blas cimport _dot\ninclude \"_common.pxi\"\n",
+        "pkg/linear/_common.pxi": "cdef int helper(): pass\n",
+        "pkg/svm/_lib.pyx": "from pkg.utils cimport _blas\n",
+        "pkg/cluster/_km.pyx.tp": "cimport pkg.utils._blas\n",
+        "pkg/other/_x.pyx": "from pkg.utils cimport _other\n",
+    }
+    reached = test_impact._cython_reached
+    assert reached("pkg/linear/_cd.pyx", sources) == {"pkg.linear._cd"}
+    assert reached("pkg/linear/_common.pxi", sources) == {"pkg.linear._cd"}
+    assert reached("pkg/utils/_blas.pxd", sources) == {"pkg.utils._blas", "pkg.linear._cd", "pkg.svm._lib", "pkg.cluster._km"}
+    assert reached("pkg/cluster/_km.pyx.tp", sources) == {"pkg.cluster._km"}
+
+
+@pytest.mark.parametrize(("line", "at_import"), [
+    ("    w[j] = tmp - alpha", False),                  # a function's body
+    ("cdef inline bint is_constant(", False),          # a definition's header ...
+    (") noexcept nogil:", False),                      # ... spread over lines
+    ("cdef extern from *:", False),
+    ("ctypedef double DTYPE_t", False),
+    ("cdef int N", False),                             # a declaration without a value
+    ("{{for name in dtypes}}", False),                 # a Tempita directive
+    ("# a comment", False),
+    ("cdef int N = 5", True),                          # runs at import
+    ("np.import_array()", True),
+    ("TABLE = build()", True),
+])
+def test_a_cython_change_at_import_is_told_from_one_in_a_function(line, at_import):
+    text = "import numpy as np\n\n" + line + "\n"
+    assert test_impact._cython_module_code_changed(text, [(3, 3)]) is at_import
+
+
+def test_python_names_of_a_compiled_module_and_how_the_file_uses_them_at_import():
+    names = test_impact._python_names_of
+    src = "from ._cd import enet as e\nfrom . import _cd as cd\n\n\ndef f():\n    return e(1) + cd.g()\n"
+    assert names(src, "pkg.linear._cd") == ({"e", "cd"}, None)
+    assert names("import pytest\nfrom pkg._h import build\n\n\n@pytest.mark.parametrize('f', [build])\n"
+                 "def test_x(f):\n    f()\n", "pkg._h") == ({"build"}, "ref")
+    assert names("from pkg._h import build\n\nTABLE = build()\n", "pkg._h") == ({"build"}, "call")
+    assert names("import numpy\n", "pkg._h") == (set(), None)
+
+
+def test_a_cython_change_selects_the_tests_running_the_python_code_calling_it(graph, tmp_path):
+    """Coverage can't see into a compiled module; the graph knows who calls it. A change inside a
+    `.pyx` function selects the tests that ran its Python callers (and a file handing it to its
+    tests), not the folder's or every test; a change to its top-level code, which runs at import,
+    falls back to the folder rules."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "_fast.pyx").write_text("cdef int N\n\ndef enet(double x):\n    return x + 1\n")
+    (root / "pkg" / "solver.py").write_text(
+        "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef other(x):\n    return x\n")
+    (root / "pkg" / "tests" / "test_solver.py").write_text(
+        "from pkg.solver import solve, other\n\n\ndef test_solve():\n    assert solve(1) == 2\n\n\n"
+        "def test_other():\n    assert other(1) == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cython", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = dict(COVERAGE)
+    cov["pkg/tests/test_solver.py::test_solve"] = {"pkg/solver.py": {5}, "pkg/tests/test_solver.py": {5}}
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/solver.py": {9}, "pkg/tests/test_solver.py": {9}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/_fast.pyx": [(4, 4)]}, source_root=str(root))
+    assert (list(sel.tests), sel.run_all) == (["pkg/tests/test_solver.py::test_solve"], [])
+    assert "compiled" in sel.tests["pkg/tests/test_solver.py::test_solve"][0]
+    (root / "pkg" / "_fast.pyx").write_text("cdef int N = 5\n\ndef enet(double x):\n    return x + 1\n")
+    sel = test_impact.select_tests(graph, {"pkg/_fast.pyx": [(1, 1)]}, source_root=str(root))
+    assert "pkg/tests/test_solver.py::test_other" in sel.tests or sel.run_all  # the folder rules: more

@@ -2066,6 +2066,205 @@ def _outside_spans(lo: int, hi: int, spans: Iterable[Span]) -> list[tuple[int, i
     return parts
 
 
+# -- Cython: a compiled extension's source --------------------------------------------------------
+# Python coverage can't see into a compiled module, but the graph knows the Python code calling it
+# (`extern://python/<module>` nodes, CALLS into them): a change to the source is a change to those
+# calls. A `.pxd` declares (for its `.pyx` and every `cimport`er), a `.pxi` is `include`d, and a
+# `.tp` is a Tempita template of one of them.
+_CYTHON_SOURCE = re.compile(r"\.(pyx|pxd|pxi)(\.tp)?$")
+_CYTHON_INCLUDED = re.compile(r"\.pxi(\.tp)?$")
+_CYTHON_CIMPORT = re.compile(r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+cimport[ \t]+([^\n#]+)|cimport[ \t]+([\w.]+))", re.M)
+_CYTHON_INCLUDE = re.compile(r"""^[ \t]*include[ \t]+["']([^"']+)["']""", re.M)
+# a line at the top of a Cython file that runs nothing at import: a definition's header, a
+# declaration without a value, an import, a decorator, a template directive, a comment, a docstring
+_CYTHON_HEADER = re.compile(
+    r"""^(\s|$|#|@|\)|\]|\{\{|\}\}|(async\s+)?def\b|class\b|cp?def\b(?![^=(]*=)|ctypedef\b|"""
+    r"""(from\s+\S+\s+)?c?import\b|include\b|DEF\b|IF\b|ELIF\b|ELSE\b|"|')""")
+_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", "build", ".venv", "venv", ".tox", ".nox"})
+
+
+def _cython_dotted(path: str) -> str:
+    """`pkg/sub/_x.pyx.tp` -> `pkg.sub._x`."""
+    return _CYTHON_SOURCE.sub("", path).replace("/", ".")
+
+
+def _cython_sources(root: str) -> dict[str, str]:
+    """Every Cython source of the tree: repository path -> its text."""
+    out: dict[str, str] = {}
+    for top, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        for f in files:
+            if _CYTHON_SOURCE.search(f):
+                rel = os.path.relpath(os.path.join(top, f), root).replace(os.sep, "/")
+                out[rel] = _read(root, rel) or ""
+    return out
+
+
+def _cython_reached(path: str, sources: dict[str, str]) -> set[str]:
+    """Dotted names of the compiled modules a change to Cython source `path` reaches: its own (a
+    `.pxi` has none: the files including it count), and those of every source that cimports or
+    includes one of them, transitively."""
+    uses: dict[str, set[str]] = defaultdict(set)  # a module's dotted name, or a .pxi's path -> its users
+    for p, text in sources.items():
+        pkg = _cython_dotted(p).rpartition(".")[0]
+        for frm, what, plain in _CYTHON_CIMPORT.findall(text):
+            if plain:
+                uses[plain].add(p)
+                continue
+            dots = len(frm) - len(frm.lstrip("."))
+            if dots:  # relative: `.` is this package, `..` its parent
+                base = pkg.split(".") if pkg else []
+                base = base[:len(base) - (dots - 1)] if dots > 1 else base
+                frm = ".".join(base + ([frm.lstrip(".")] if frm.lstrip(".") else []))
+            uses[frm].add(p)  # `from pkg.mod cimport f`
+            for name in re.findall(r"[\w]+", what.split(" as ")[0] if " as " in what else what):
+                uses[f"{frm}.{name}" if frm else name].add(p)  # `from pkg cimport mod`
+        for inc in _CYTHON_INCLUDE.findall(text):
+            uses[posixpath.normpath(posixpath.join(posixpath.dirname(p), inc))].add(p)
+    reached: set[str] = set()
+    todo, seen = [path], set()
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        if _CYTHON_INCLUDED.search(p):
+            todo.extend(uses.get(p, ()))
+            continue
+        dotted = _cython_dotted(p)
+        reached.add(dotted)
+        todo.extend(uses.get(dotted, ()))
+    return reached
+
+
+def _cython_module_code_changed(text: str | None, ranges) -> bool:
+    """A changed line of top-level Cython code that runs at import (`cdef int N = 5`, a call): the
+    module's import, not one function's call. Template sources (`.tp`) are read as written."""
+    if text is None:
+        return True
+    lines = text.split("\n")
+    in_doc = False
+    for n, line in enumerate(lines, 1):
+        if line.startswith(('"""', "'''")) and not (len(line) > 3 and line.rstrip().endswith(line[:3])):
+            in_doc = not in_doc
+        if in_doc or not any(lo <= n <= hi for lo, hi in ranges):
+            continue
+        if line and not _CYTHON_HEADER.match(line):
+            return True
+    return False
+
+
+def _python_names_of(text: str, dotted: str) -> tuple[set[str], str | None]:
+    """The names a Python file binds to compiled module `dotted` or its members by importing them,
+    and how its code outside any function (run at import) uses one of them: "call" (the compiled
+    code runs at import), "ref" (passed on: a `parametrize` list hands it to the file's tests) or
+    None."""
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return set(), "call"
+    short = dotted.rsplit(".", 1)[-1]
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for a in node.names:
+                if mod.rsplit(".", 1)[-1] == short or a.name == short:  # its members, or the module
+                    names.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == dotted or a.name.endswith("." + short):
+                    names.add(a.asname or a.name.split(".")[0])
+    if not names:
+        return names, None
+
+    def root(e):
+        while isinstance(e, (ast.Attribute, ast.Subscript)):
+            e = e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    use = None
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            todo.extend(node.decorator_list + [d for d in node.args.defaults + node.args.kw_defaults if d])
+            continue
+        if isinstance(node, ast.ClassDef):
+            todo.extend(node.decorator_list + node.bases + node.body)
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call) and root(sub.func) in names:
+                return names, "call"
+            if isinstance(sub, ast.Name) and sub.id in names:
+                use = "ref"
+    return names, use
+
+
+def _cython_change_tests(graph, path: str, ranges, source_root: str | None,
+                         spans: dict[str, list[Span]], project: str | None) -> list[str] | None:
+    """The tests a change to Cython source `path` can affect: those running the Python code that
+    calls into the compiled modules it reaches. None when that can't be told -- top-level code
+    that runs at import changed, the changed module has no Python user the graph knows, a use at
+    import -- and the caller falls back to the folder rules."""
+    if source_root is None:
+        return None
+    text = _read(source_root, path)
+    if not _CYTHON_INCLUDED.search(path) and _cython_module_code_changed(text, ranges):
+        return None
+    sources = _cython_sources(source_root)
+    sources[path] = text or ""
+    users: set[str] = set()
+    for dotted in sorted(_cython_reached(path, sources)):
+        # the graph's name for it: the dotted path, less any folders above the package (src/)
+        parts, found = dotted.split("."), None
+        for i in range(len(parts)):
+            cand = ".".join(parts[i:])
+            if graph.ro_query("MATCH (m:Entity {id: $id}) RETURN m.id", {"id": f"extern://python/{cand}"}).result_set:
+                found = cand
+                break
+        if found is None:
+            continue  # no Python code imports it (a module only other compiled code uses)
+        mid = f"extern://python/{found}"
+        callers = graph.ro_query(
+            "MATCH (c:Entity)-[:CALLS]->(f:Entity) WHERE f.id = $id OR f.id STARTS WITH $prefix "
+            "RETURN DISTINCT c.id, c:Module", {"id": mid, "prefix": mid + "::"}).result_set
+        if any(is_module for _, is_module in callers):
+            return None  # called at import
+        users |= {c for c, _ in callers if in_project(c, project)}
+        importers = graph.ro_query(
+            "MATCH (m:Entity)-[:IMPORTS]->(x:Entity) WHERE x.id = $id OR x.id STARTS WITH $prefix "
+            "RETURN DISTINCT coalesce(m.path, m.file_path)", {"id": mid, "prefix": mid + "::"}).result_set
+        for (f,) in importers:
+            src = _read(source_root, f) if f else None
+            if src is None:
+                continue
+            names, at_import = _python_names_of(src, found)
+            if at_import == "call":
+                return None
+            if at_import == "ref":  # handed to the file's functions (as a parameter): all of them
+                users |= {sp.id for sp in spans.get(f, ())}
+                continue
+            if not names:
+                continue
+            word = re.compile(r"\b(" + "|".join(map(re.escape, sorted(names))) + r")\b")
+            lines = src.split("\n")
+            for sp in spans.get(f, ()):  # a function using an imported name, called or passed on
+                if word.search("\n".join(lines[sp.lo - 1:sp.hi])):
+                    users.add(sp.id)
+    if not users:
+        return None
+    ids = sorted(users)
+    out = [t for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                         "RETURN DISTINCT t.test_ids", ids) for t in tids or ()]
+    out += [t for (tids,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.is_test = true "
+                                          "RETURN n.test_ids", ids) for t in tids or ()]
+    return sorted(set(out))
+
 def _non_code_scope(path: str) -> str:
     """The folder whose tests a changed non-code file (config, build, data) can affect: its own,
     or for test data (`testdata/`, `data/`, `fixtures/`) the folder holding that."""
@@ -2709,6 +2908,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
+        if _CYTHON_SOURCE.search(path) and path not in spans:
+            # a compiled module's source: the tests running the Python code that calls into it
+            cython = _cython_change_tests(graph, path, ranges, source_root, spans, project)
+            if cython is not None:
+                sel.add([r for r in cython if live(r)], f"{path} changed (compiled: the code calling it)")
+                continue
         file_spans = spans.get(path)
         if file_spans and _RUNNER_CONFIG.search(posixpath.basename(path)) and not _is_doc(path):
             # a runner's config is loaded for every test of its folder, whatever it defines
