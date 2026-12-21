@@ -127,11 +127,9 @@ public final class Analyze {
                     }
                     if (found.isEmpty()) {  // rewritten after compiling: the bytes it ran as
                         for (File f : dumpedFor(d, dumpDirs)) {
-                            Set<File> roots = new java.util.LinkedHashSet<>();
-                            for (File c : classFiles.getOrDefault(d.getName(), new ArrayList<>())) {
-                                roots.add(rootOf.get(c));
-                            }
-                            for (File root : roots) {
+                            // which module's class was rewritten isn't recorded: each is credited,
+                            // as byte-identical classes are -- more selected, never less
+                            for (File root : rootsOf(d.getName(), classFiles, rootOf)) {
                                 Lines l = analyze(d, f, root);
                                 if (l != null) {
                                     found.add(l);
@@ -182,7 +180,7 @@ public final class Analyze {
                     passedOwners.computeIfAbsent(line.substring(tab + 1), k -> new TreeSet<>()).add(method.substring(0, dot));
                 }
                 // every class file of that name: which one ran isn't recorded, so all are credited
-                for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf))) {
+                for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf, dumpDirs))) {
                     passed.computeIfAbsent(line.substring(tab + 1), k -> new HashMap<>())
                             .computeIfAbsent(at[0], k -> new TreeSet<>()).add(Integer.parseInt(at[1]));
                 }
@@ -266,7 +264,8 @@ public final class Analyze {
 
     /** {source, first line} of `owner.nameDesc` (as Wrap names a method) in each class file of that
      * name; none when the class is not the project's or the method has no line numbers. */
-    private static List<String[]> firstLine(String method, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+    private static List<String[]> firstLine(String method, Map<String, List<File>> classFiles, Map<File, File> rootOf,
+                                            List<File> dumpDirs) {
         List<String[]> out = new ArrayList<>();
         int paren = method.indexOf('(');
         int dot = method.lastIndexOf('.', paren);
@@ -278,6 +277,19 @@ public final class Analyze {
             String[] at = firstLine(f, owner, name, desc, rootOf.get(f));
             if (at != null) {
                 out.add(at);
+            }
+        }
+        if (out.isEmpty()) {  // rewritten after compiling (relocated types in its descriptor): as it ran
+            for (File f : dumpedAs(owner, dumpDirs)) {
+                for (File root : rootsOf(owner, classFiles, rootOf)) {
+                    String[] at = firstLine(f, owner, name, desc, root);
+                    if (at != null) {
+                        out.add(at);
+                    }
+                }
+                if (!out.isEmpty()) {
+                    break;
+                }
             }
         }
         return out;
@@ -370,6 +382,33 @@ public final class Analyze {
             if (f.isFile()) {
                 out.add(f);
                 break;  // the same id is the same bytes
+            }
+        }
+        return out;
+    }
+
+    /** Every class directory compiling a class of that name. */
+    private static Set<File> rootsOf(String name, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+        Set<File> roots = new java.util.LinkedHashSet<>();
+        for (File c : classFiles.getOrDefault(name, new ArrayList<>())) {
+            roots.add(rootOf.get(c));
+        }
+        return roots;
+    }
+
+    /** Every dumped copy of class `name`, whatever its id (`pkg/Name.<id>.class`). */
+    private static List<File> dumpedAs(String name, List<File> dumpDirs) {
+        List<File> out = new ArrayList<>();
+        int slash = name.lastIndexOf('/');
+        String prefix = name.substring(slash + 1) + ".";
+        for (File dir : dumpDirs) {
+            File[] kids = new File(dir, slash < 0 ? "" : name.substring(0, slash)).listFiles();
+            for (File f : kids == null ? new File[0] : kids) {
+                String n = f.getName();
+                if (n.startsWith(prefix) && n.endsWith(".class")
+                        && n.substring(prefix.length(), n.length() - 6).matches("[0-9a-f]{16}")) {
+                    out.add(f);
+                }
             }
         }
         return out;
