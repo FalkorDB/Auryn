@@ -1706,7 +1706,8 @@ def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_
     from auryn.core import junit_tools
     t = junit_tools.tools(dict(os.environ))
     # the JDK that runs them compiles them: a newer javac on PATH would write classes it can't load
-    javac = str(Path(t.java).with_name("javac.exe" if os.name == "nt" else "javac"))
+    javac = Path(t.java).resolve().with_name("javac.exe" if os.name == "nt" else "javac")  # past a `java` link
+    javac = str(javac) if javac.exists() else shutil.which("javac")
     foo = textwrap.dedent("""\
         package p;
         import {pkg}.Box;
