@@ -2672,6 +2672,11 @@ def test_cython_function_bodies_are_told_from_code_run_at_import():
     ("def f(x=None):\n    return 1\n\n\ndef g(y=f()):\n    return y\n", 2, True),  # a default calls it
     ("cdef enum:\n    FREQ = 10\n\nN = FREQ * 2\n", 2, True),                       # a C constant used at import
     ("cdef enum:\n    FREQ = 10\n\n\ndef f():\n    return FREQ\n", 2, False),       # used only when called
+    # C code in an extern block: what it declares (`fetch`) counts, not every word in it (`x`)
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "def f(x):\n    return x\n", 3, False),
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "fetch(NULL)\n", 3, True),
 ])
 def test_a_cython_change_the_import_reaches_runs_at_import(source, changed, reached):
     assert test_impact._changes_reached_at_import(source, {changed}) is reached

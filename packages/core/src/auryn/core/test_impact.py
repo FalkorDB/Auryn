@@ -2209,11 +2209,22 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
     defined_by: dict[int, str] = {}  # a function's header line -> the name it defines
     body_names: dict[str, set[str]] = defaultdict(set)
     reached: set[str] = set()
-    stack: list[tuple[int, str | None]] = []  # enclosing blocks: (indentation, the function's name, if one)
+    declares: dict[int, set[str]] = defaultdict(set)  # a C declaration's first line, or its block's -> names declared
+    decl_of: dict[int, int] = {}  # a line of a C declaration -> the key in `declares` it belongs to
+    stack: list[tuple[int, str | None, int | None]] = []  # enclosing blocks: (indentation, function's name, C block)
     for lo, hi, col, names in logical:
         while stack and stack[-1][0] >= col:
             stack.pop()
-        fn = next((n for _, n in reversed(stack) if n), None)
+        fn = next((n for _, n, _b in reversed(stack) if n), None)
+        block = next((b for _, _n, b in reversed(stack) if b), None)
+        if not fn and lo in narrowable:  # a C declaration: what it declares, by its own name
+            code = re.sub(r'"[^"]*"', "", " ".join(lines[lo - 1:hi]).split("#")[0])
+            words = [w for w in re.findall(r"[A-Za-z_]\w*", code) if w not in ("cdef", "ctypedef", "DEF", "const")]
+            called = re.findall(r"([A-Za-z_]\w*)\s*\(", code)
+            key = block or lo
+            declares[key].update(called[:1] if called else words[:1] if "=" in code else words[-1:])
+            for n in range(lo, hi + 1):
+                decl_of[n] = key
         header = _CYTHON_FUNCTION.match(lines[lo - 1]) or (
             names[:1] == ["cdef"] and "(" in " ".join(lines[lo - 1:hi]) and lines[hi - 1].rstrip().endswith(":"))
         name = None
@@ -2230,7 +2241,7 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
         elif lo not in narrowable:  # runs at import (a def header's defaults too): what it names is reached
             reached.update(x for x in names if x != name)
         if lines[hi - 1].rstrip().endswith(":") or re.search(r":\s*(#.*)?$", lines[hi - 1]):
-            stack.append((col, name if header else None))
+            stack.append((col, name if header else None, (block or lo) if (not fn and lo in narrowable) else None))
     todo = list(reached)
     while todo:
         for x in body_names.get(todo.pop(), ()):
@@ -2240,10 +2251,8 @@ def _changes_reached_at_import(text: str, changed: set[int]) -> bool | None:
     for n in changed:
         if owner.get(n) in reached or defined_by.get(n) in reached:
             return True
-        if n not in owner and n not in defined_by and n in narrowable:  # a C declaration
-            words = re.findall(r"[A-Za-z_]\w*", lines[n - 1].split("#")[0]) if n <= len(lines) else []
-            if reached & set(words):
-                return True
+        if n not in owner and n in decl_of and reached & declares[decl_of[n]]:  # a C declaration the import uses
+            return True
     return False
 
 
