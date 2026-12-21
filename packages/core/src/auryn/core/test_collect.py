@@ -1580,6 +1580,9 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     file isn't the project's. Raises when it can't tell which: dropping it would lose coverage."""
     classdir, _, rel = src.rpartition("!")
     paths = index.get(rel, [])
+    # a copy kept as a test resource (Kafka's test plugins copy real classes) is data, not what the
+    # build compiled: the real source wins
+    paths = [p for p in paths if not _JVM_RESOURCE.search(p)] or paths
     if len(paths) <= 1 or not classdir:
         return paths[0] if len(paths) == 1 else None
     where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")

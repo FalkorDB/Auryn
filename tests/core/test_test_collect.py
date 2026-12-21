@@ -1755,3 +1755,16 @@ def test_classes_compiled_from_test_resources_while_tests_run_are_data():
                "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
     assert test_collect._jvm_unread_project_classes(
         ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
+
+
+def test_a_resource_copy_of_a_class_does_not_compete_with_its_source(tmp_path):
+    """Kafka's test plugins keep copies of real classes as resources: the class the build compiled
+    is the real source's; still ambiguous between two real ones."""
+    index = {"org/x/Conv.java": ["connect/runtime/src/main/java/org/x/Conv.java",
+                                 "connect/runtime/src/testFixtures/resources/test-plugins/a/org/x/Conv.java"]}
+    src = f"{tmp_path}/connect/runtime/build/classes/java/main!org/x/Conv.java"
+    assert test_collect._jvm_source(src, index, str(tmp_path)) == "connect/runtime/src/main/java/org/x/Conv.java"
+    assert test_collect._jvm_source("org/x/Conv.java", index) == "connect/runtime/src/main/java/org/x/Conv.java"
+    index["org/x/Conv.java"].append("connect/runtime/src/test/java/org/x/Conv.java")
+    with pytest.raises(ValueError, match="could be any of"):
+        test_collect._jvm_source(f"{tmp_path}/connect/runtime/build/classes/java/main!org/x/Conv.java", index, str(tmp_path))
