@@ -2151,6 +2151,18 @@ def _string_lines(text: str) -> set[int]:
     return out
 
 
+def _names_in_code(text: str) -> set[str] | None:
+    """The names a Cython or Python file uses in its code -- not in its comments or strings, where a
+    module's name may be an ordinary word ("histogram"). None if it can't be tokenized."""
+    import io
+    import tokenize
+
+    try:
+        return {t.string for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type == tokenize.NAME}
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return None
+
+
 def _changed_lines(old: str, new: str) -> tuple[set[int], set[int]]:
     """The lines a change touches on each side: (old's, new's). Blank and comment-only lines can
     change nothing and are left out -- not inside a string, where they are data."""
@@ -2245,9 +2257,14 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
     dotted = _CYTHON_SOURCE.sub("", path).replace("/", ".")
     stem = dotted.rsplit(".", 1)[-1]
     word = re.compile(rf"\b{re.escape(stem)}\b")
+    base = posixpath.basename(path)
     for f in files:
         if _CYTHON_SOURCE.search(f) and _CYTHON_SOURCE.sub("", f) != _CYTHON_SOURCE.sub("", path):
-            if word.search(_read(source_root, f) or ""):
+            text = _read(source_root, f) or ""
+            if not word.search(text):
+                continue
+            names = _names_in_code(text)  # a `cimport` names it in code; an `include` by its file name
+            if names is None or stem in names or base in text:
                 return None
     # the graph's name for it: the dotted path, less any folders above the package (src/)
     parts, mid = dotted.split("."), None
@@ -2269,6 +2286,8 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
         if not word.search(src):
             continue
         use = _python_use_at_import(src, dotted, posixpath.basename(f) == "__init__.py")
+        if use is None and stem not in (_names_in_code(src) or {stem}):
+            continue  # the word in a comment or a string, not the module
         if use in ("passed", "unknown") and not _tests_in_files(graph, spans, [f], None, project):
             return None  # a test file naming it at import (`parametrize`) hands it to its own tests
         if not spans.get(f) and use is not None:

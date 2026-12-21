@@ -2727,6 +2727,10 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
         return not sel.run_all and not any("_fast.pyx" in r for rs in sel.tests.values() for r in rs)
     sel = run()
     assert narrowed(sel) and sorted(sel.tests) == users
+    # a Python file with the word in a comment only: not a user
+    (root / "pkg" / "other.py").write_text("# faster than _fast\ndef other(x):\n    return x\n")
+    assert narrowed(run()) and sorted(run().tests) == users
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
     # the CLI's reader of a commit lists its files; one that can't: not narrowed
     reader = lambda p: test_impact._read(str(root), p)  # noqa: E731
     assert not narrowed(run(reader))
@@ -2757,7 +2761,11 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
     (root / "pkg" / "tests" / "test_solver.py").write_text(
         (root / "pkg" / "tests" / "test_solver.py").read_text() + "\n\nfrom pkg._fast import enet\nFUNCS = [enet]\n")
     assert not run().run_all
-    # another Cython source naming it may cimport it: not narrowed
-    (root / "pkg" / "_other.pyx").write_text("from pkg._fast cimport clip\n")
-    assert not narrowed(run())
+    # another Cython source naming it in a comment or a string: still narrowed
+    (root / "pkg" / "_other.pyx").write_text("# unlike _fast, this one\ncdef str NOTE = 'see _fast'\n")
+    assert narrowed(run())
+    # naming it in code (a cimport) or including its file: not narrowed
+    for text in ("from pkg._fast cimport clip\n", "from pkg cimport _fast\n", 'include "_fast.pyx"\n'):
+        (root / "pkg" / "_other.pyx").write_text(text)
+        assert not narrowed(run()), text
 
