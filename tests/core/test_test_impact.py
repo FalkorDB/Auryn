@@ -462,6 +462,12 @@ def test_changes_report_the_files_whose_docstrings_or_comments_changed():
     assert docs('def f(x):\n    """Old doc."""\n    return x + 1\n') == set()
     assert docs('def f(x):\n    """Old doc."""\n\n    return x\n') == set()  # a blank line
     assert docs("# Title\n\nMore text.\n", "# Title\n\nText.\n", "README.md") == set()  # prose is not code
+    # a diff with context lines: each changed line is placed by its own number
+    found = set()
+    after = 'def f(x):\n    """New doc."""\n    return x\n'
+    d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/m.py", "b/m.py", n=3, lineterm=""))
+    test_impact.code_changes(d, {"m.py": old}.get, {"m.py": after}.get, docs=found)
+    assert found == {"m.py"}
     rs = "#[allow(unused)]\nfn f() {}\n"
     assert docs(rs.replace("unused", "dead_code"), rs, "a.rs") == set()  # a lint suppression is not documentation
     assert docs("/// Doc.\nfn f() {}\n", "/// Old.\nfn f() {}\n", "a.rs") == {"a.rs"}

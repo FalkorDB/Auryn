@@ -2618,9 +2618,10 @@ def code_changes(diff_text: str, read_old, read_new,
 
     doc_of: dict[tuple[str, str], set[int] | None] = {}
 
-    def touches_docs(side: str, path: str | None, first: int, texts: list[str]) -> bool:
+    def touches_docs(side: str, path: str | None, at: list[int], texts: list[str]) -> bool:
         """Whether a changed line that is not blank is documentation: a comment or a docstring --
-        inert, but not a lint suppression (`#[allow]`, `@SuppressWarnings`, a warning pragma)."""
+        inert, but not a lint suppression (`#[allow]`, `@SuppressWarnings`, a warning pragma).
+        `at`: each changed line's own line number (a diff with context lines puts them apart)."""
         if path is None:
             return False
         if (side, path) not in doc_of:
@@ -2628,8 +2629,8 @@ def code_changes(diff_text: str, read_old, read_new,
             lines = inert(side, path)
             doc_of[(side, path)] = None if lines is None else lines - _lint_lines(path, text.split("\n"))
         lines = doc_of[(side, path)]
-        return any(t.strip() and (_inert_line(path, t) if lines is None else first + k in lines)
-                   for k, t in enumerate(texts))
+        return any(t.strip() and (_inert_line(path, t) if lines is None else n in lines)
+                   for n, t in zip(at, texts))
 
     def is_code(side: str, path: str | None, first: int, texts: list[str]) -> bool:
         lines = inert(side, path)
@@ -2641,7 +2642,8 @@ def code_changes(diff_text: str, read_old, read_new,
         if hunk is None:
             return
         a, c, d, removed, added = hunk[:5]
-        if docs is not None and (touches_docs("old", old_path, a, removed) or touches_docs("new", new_path, c, added)):
+        if docs is not None and (touches_docs("old", old_path, hunk[8], removed)
+                                 or touches_docs("new", new_path, hunk[9], added)):
             docs.add(new_path or old_path)  # a deleted file's documentation went too
         if new_path is None or new_path in deleted:
             return
@@ -2670,9 +2672,11 @@ def code_changes(diff_text: str, read_old, read_new,
         # a hunk's own lines first, by its line counts: a removed `-- x` (SQL, Lua) reads `--- x`
         if hunk is not None and line[:1] == "-" and hunk[6] < hunk[5]:
             hunk[3].append(line[1:])
+            hunk[8].append(hunk[0] + hunk[6])
             hunk[6] += 1
         elif hunk is not None and line[:1] == "+" and hunk[7] < hunk[2]:
             hunk[4].append(line[1:])
+            hunk[9].append(hunk[1] + hunk[7])
             hunk[7] += 1
         elif hunk is not None and line[:1] == " " and hunk[6] < hunk[5] and hunk[7] < hunk[2]:
             hunk[6] += 1  # a context line (a diff without -U0)
@@ -2687,9 +2691,10 @@ def code_changes(diff_text: str, read_old, read_new,
         elif line.startswith("@@"):
             flush()
             m = _HUNK.match(line)
-            # [old start, new start, new count, removed, added, old count, old seen, new seen]
+            # [old start, new start, new count, removed, added, old count, old seen, new seen,
+            #  removed lines' numbers, added lines' numbers]
             hunk = [int(m.group(1)), int(m.group(3)), int(m.group(4) or 1), [], [],
-                    int(m.group(2) or 1), 0, 0] if m else None
+                    int(m.group(2) or 1), 0, 0, [], []] if m else None
     flush()
     for path in deleted:
         keep.setdefault(path, []).append(_FULL_SPAN)
