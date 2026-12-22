@@ -676,8 +676,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if _PARAMS.sub("", runner_id) != runner_id:
             cases.add(node_id)
         runs[node_id].append(files)
-    skipped_ids = {_PARAMS.sub("", r) for r in unmeasured}
-    ran_ids = {_PARAMS.sub("", r) for r in measured} - skipped_ids
+    # an id one runner skipped and another ran (two environments) ran: its run is the measured one
+    ran_ids = {_PARAMS.sub("", r) for r in measured}
+    skipped_ids = {_PARAMS.sub("", r) for r in unmeasured} - ran_ids
     # tests seen to run with no coverage context of their own (none of the project's code ran in
     # them): not ingested, but a skipped mark of theirs may go
     ran_only: dict[str, set[str]] = defaultdict(set)
@@ -693,9 +694,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if skip:
             was_skipped.add(n)
 
+    disabled = _disabled_tests(graph, [n for n, rids in ids_of.items() if rids & skipped_ids])
+
     def still_skipped(n: str, this_run: set[str]) -> bool:
         """`n`'s skipped mark after this run: one of its ids skipped now, or marked before and an
-        id of it not seen to run now."""
+        id of it not seen to run now. Never a test disabled outright: it runs nowhere."""
+        if n in disabled:
+            return False
         if this_run & skipped_ids:
             return True
         return n in was_skipped and not set(known.get(n) or ()) <= (this_run | ran_ids) - skipped_ids
@@ -783,6 +788,30 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
     return report
+
+
+# A test switched off for good, in its source -- not one skipped under a condition (a platform, a
+# missing dependency: `skipif`, an assumption), which the test jobs may meet: it runs nowhere, so
+# its skip says nothing of what the recording missed
+_DISABLING_DECORATORS = {"pytest.mark.skip", "mark.skip", "unittest.skip", "skip"}
+_DISABLING_ANNOTATIONS = {"Disabled", "Ignore", "org.junit.jupiter.api.Disabled", "org.junit.Ignore"}
+
+
+def _disabled_tests(graph, ids: list[str]) -> set[str]:
+    """Those of the test nodes `ids` disabled outright: a Python test (or its class) decorated with
+    `pytest.mark.skip` / `unittest.skip`, a JUnit test (or its class) annotated `@Disabled` /
+    `@Ignore`."""
+    def off(decorators, annotations) -> bool:
+        return (any(d.split("(", 1)[0].strip() in _DISABLING_DECORATORS for d in decorators or ())
+                or any(a.lstrip("@") in _DISABLING_ANNOTATIONS for a in annotations or ()))
+    out = set()
+    for chunk in _chunks(ids):
+        for tid, dec, ann, cdec, cann in graph.ro_query(
+                "UNWIND $ids AS id MATCH (t:Entity {id: id}) OPTIONAL MATCH (c)-[:HAS_METHOD]->(t) "
+                "RETURN t.id, t.decorators, t.annotations, c.decorators, c.annotations", {"ids": chunk}).result_set:
+            if off(dec, ann) or off(cdec, cann):
+                out.add(tid)
+    return out
 
 
 @dataclass

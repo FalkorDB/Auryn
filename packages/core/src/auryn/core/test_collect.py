@@ -782,7 +782,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             cov.setdefault(f, {})
         ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
         for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
-            if u not in ran_bare:
+            if u not in ran_bare and u not in out.coverage:  # (another runner's run of it stays)
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok

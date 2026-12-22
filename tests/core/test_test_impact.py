@@ -552,6 +552,25 @@ def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, 
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
+def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
+    """`pytest.mark.skip` / `@Disabled` switch a test off everywhere: its skip says nothing of what
+    the recording's environment lacked, so it isn't run on every pull request. A conditional skip
+    (`skipif`) is; so is one whose class is disabled only conditionally."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for decorators, rerun in ((["pytest.mark.skip(reason='broken')"], False), (["unittest.skip('x')"], False),
+                              (["pytest.mark.skipif(sys.platform == 'win32', reason='posix')"], True),
+                              (["pytest.mark.parametrize('x', [1])"], True)):
+        graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.decorators = $d", {"d": decorators})
+        test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+        assert (area in test_impact.select_tests(graph, {}).tests) is rerun, decorators
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' REMOVE t.decorators SET t.annotations = ['Disabled']")
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
 def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path):
     """One node can stand for several runner ids (a test method inherited by two subclasses). One
     of them skipped keeps the mark until a run sees each id run: a run of the other one only, or
@@ -585,6 +604,9 @@ def test_a_skipped_test_seen_to_run_without_coverage_loses_its_mark(graph, tmp_p
     test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
     assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
     test_impact.ingest_coverage(graph, {}, measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+    # two runners: one skipped it, the other ran it -- it ran
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, unmeasured=[area], measured=[area])
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
