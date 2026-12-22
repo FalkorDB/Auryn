@@ -5,6 +5,7 @@ fixture, over a small Python package ingested for real."""
 from __future__ import annotations
 
 import json
+import shutil
 import textwrap
 
 import git
@@ -2853,3 +2854,21 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
         (root / "pkg" / "_other.pyx").write_text(text)
         assert not narrowed(run()), text
 
+
+
+
+@pytest.mark.parametrize("calls", ["@pytest.mark.parametrize('x', [_case()])\ndef test_new(x):\n    assert area(x)\n",
+                                   "def test_new():\n    assert area(_case())\n"])
+def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, calls):
+    """A new test module's helper, run at import (a parametrize argument) or by its tests: no
+    recorded test reaches it, but its own new tests run it -- not every test of its folder, nor
+    (that folder's code running once per process) the whole suite. Whichever comes first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "import pytest\nfrom pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\n" + calls)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 12)]}, str(root), old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
