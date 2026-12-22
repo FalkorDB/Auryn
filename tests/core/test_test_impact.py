@@ -530,6 +530,28 @@ def test_a_failed_run_keeps_the_tests_coverage_and_reruns_it(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
+def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, tmp_path):
+    """A test every case of which was skipped (a platform, a missing dependency) ran none of what it
+    tests: no change can be told to need it, so every selection runs it -- the test jobs may have
+    what the recording lacked. A run that sees it run clears that."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    # marked by its id without a parameter case: every case of it was skipped
+    test_impact.ingest_coverage(graph, {area + "[1]": {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    # a resync rebuilding its file keeps the mark
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_skipped")
+    test_impact.restore_coverage(graph, snap)
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
 def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
     """Some languages put the signature in a function's id: changing it rebuilds the node under a
     new id. Its coverage moves to the one function of that name left in the same file."""

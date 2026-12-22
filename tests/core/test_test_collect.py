@@ -908,6 +908,30 @@ def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_p
     assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
 
 
+def test_pytest_a_test_whose_every_case_was_skipped_is_recorded_unmeasured(tmp_path, monkeypatch):
+    # skipped in every case: what it tests never ran. One case run, or an expected failure (its code
+    # ran), is a measured test
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n"
+                           "@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_cases(x):\n    if x == 2:\n"
+                           "        pytest.skip('only one')\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_all_cases_skipped(x):\n"
+                           "    pytest.skip('no pandas')\n\n\n"
+                           "@pytest.mark.xfail(reason='known')\ndef test_xfail():\n    assert False\n\n\n"
+                           "class TestC:\n    @pytest.mark.skip(reason='no rich')\n    def test_m(self):\n        pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.unmeasured) == ["tests/test_a.py::TestC::test_m", "tests/test_a.py::test_all_cases_skipped",
+                                      "tests/test_a.py::test_gpu"]
+    assert all(any(k.split("[")[0] == u for k in out.coverage) for u in out.unmeasured)
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
     _write(tmp_path, {

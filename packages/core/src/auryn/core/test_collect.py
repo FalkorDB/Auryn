@@ -100,6 +100,11 @@ class Collected:
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
     skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
+    # runner ids (without a parameter case) of tests every case of which was skipped: what they test
+    # never ran, so no change can be told to need them -- each runs on every pull request until a
+    # recording sees it run (a test skipped here, for a platform or a missing dependency, may run
+    # in a test job that has them)
+    unmeasured: list[str] = field(default_factory=list)
     # runner id (without a parameter case: `t.py::test_x`) -> the seconds its passing run took, every
     # listed case of it added up, where the runner measures it (pytest's junit report, Jest's and
     # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
@@ -769,6 +774,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
+        unmeasured = [_prefix(r.root, i) for i in _junit_skipped(junit, cwd)]
+        ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
+        for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
+            if u not in ran_bare:
+                cov[u] = {}
+        out.unmeasured += unmeasured
         out.coverage.update(cov)
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
@@ -813,6 +824,32 @@ def _junit_key(nodeid: str) -> tuple[str, str]:
     return ".".join(names[:-1]), names[-1]
 
 
+def _junit_module_id(case, cwd: str) -> str | None:
+    """A junit testcase's pytest id: classname `pkg.tests.test_x.TestC` + name ->
+    `pkg/tests/test_x.py::TestC::name`, the module part being the longest prefix that is a file."""
+    parts, name = case.get("classname", "").split("."), case.get("name", "")
+    for k in range(len(parts), 0, -1):
+        mod = "/".join(parts[:k]) + ".py"
+        if os.path.exists(os.path.join(cwd, mod)):
+            return "::".join([mod, *parts[k:], name])
+    return None
+
+
+def _junit_skipped(path: str, cwd: str) -> list[str]:
+    """pytest's junit report -> the ids (without a parameter case) of the tests every case of which
+    was skipped: not one that failed, passed or ran as an expected failure (xfail: its code ran)."""
+    if not os.path.exists(path):
+        return []
+    outcome: dict[str, set[bool]] = defaultdict(set)  # id -> {skipped?} over its cases
+    for case in ET.parse(path).iter("testcase"):
+        rid = _junit_module_id(case, cwd)
+        if rid is None:
+            continue
+        skip = case.find("skipped")
+        outcome[test_impact._PARAMS.sub("", rid)].add(skip is not None and skip.get("type") != "pytest.xfail")
+    return sorted(rid for rid, skips in outcome.items() if skips == {True})
+
+
 def _junit_failures(path: str, cwd: str) -> list[str]:
     """pytest's junit report -> the ids of the tests that failed or errored: classname
     `pkg.tests.test_x.TestC` + name -> `pkg/tests/test_x.py::TestC::name`, the module part being
@@ -823,12 +860,9 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
     for case in ET.parse(path).iter("testcase"):
         if case.find("failure") is None and case.find("error") is None:
             continue
-        parts, name = case.get("classname", "").split("."), case.get("name", "")
-        for k in range(len(parts), 0, -1):
-            mod = "/".join(parts[:k]) + ".py"
-            if os.path.exists(os.path.join(cwd, mod)):
-                out.append("::".join([mod, *parts[k:], name]))
-                break
+        rid = _junit_module_id(case, cwd)
+        if rid is not None:
+            out.append(rid)
     return out
 
 
@@ -1512,6 +1546,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                              f"(generated tests aren't supported yet), e.g. {unplaced[0]}")
         out.listed += sorted({rid for rid in rid_of.values() if rid})
         ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
+        for jid in sorted(skipped):  # none of its invocations ran: recorded, to run until one does
+            if rid_of.get(jid) and (not r.subset or jid in keep):
+                out.coverage.setdefault(rid_of[jid], {})
+                out.unmeasured.append(rid_of[jid])
         # a module whose tests ran but whose classes we found none of: built somewhere we don't read
         missing = _jvm_modules_without_classes(
             cwd, class_dirs, {os.path.join(repo_root, rid_of[j].split("::", 1)[0]) for j in ran})

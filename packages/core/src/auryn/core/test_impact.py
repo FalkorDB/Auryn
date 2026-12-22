@@ -628,7 +628,8 @@ class _Writer:
 def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
-                    project: str | None = None, durations: dict[str, float] | None = None) -> IngestReport:
+                    project: str | None = None, durations: dict[str, float] | None = None,
+                    unmeasured: Iterable[str] = ()) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -645,7 +646,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `durations` ({runner id without a parameter case: seconds}): how long each test took, all its
     cases (`test_collect.Collected.durations`), kept in `test_secs`. A failed test's time is not
-    kept (it stopped early); an id with no new time keeps its last one."""
+    kept (it stopped early); an id with no new time keeps its last one.
+
+    `unmeasured` (runner ids, without a parameter case): tests every case of which was skipped. What
+    they test never ran here, so their coverage can't tell which changes need them: each is marked
+    (`last_skipped`) to run on every selection until a run sees it run -- as a failed test is."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -680,8 +685,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # part of the suite only: a test run under parameter cases may have had others, whose edges stay
     replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
                and (complete or n not in cases)]
-    rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing}
-            for n in ids_of]
+    skipped_ids = {_PARAMS.sub("", r) for r in unmeasured}
+    rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
+             "skipped": bool(ids_of[n] & skipped_ids)} for n in ids_of]
     for row in rows:  # each id's new time, else its last one
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
         times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
@@ -711,7 +717,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                        "n._import_time = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
         for chunk in _chunks(rows):
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
-                       "t.test_ids = r.test_ids, t.last_failed = r.failed, t.test_secs = r.secs", {"rows": chunk})
+                       "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
+                       "t.test_secs = r.secs", {"rows": chunk})
         for chunk in _chunks(replace):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         # A replaced test's edges were all deleted just above (the writes run in order), and a test's
@@ -787,7 +794,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
         if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
-                      f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     _stamp_body_hashes(graph, listed.by_node)
@@ -880,6 +887,7 @@ class CoverageSnapshot:
     secs: dict[str, dict[str, float]] = field(default_factory=dict)  # test node id -> its times, by runner id
     edges: set[tuple[str, str]] = field(default_factory=set)
     failed: set[str] = field(default_factory=set)              # tests whose last run failed
+    skipped: set[str] = field(default_factory=set)             # tests whose last run skipped every case
     where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
     order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
     order_check: set[str] = field(default_factory=set)  # the ones two runs in different orders flagged
@@ -910,14 +918,15 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
         # `is_test = false`: a function that still waits for tests a resync removed (`_lost_tests`), or
         # carries an order flag, when no test is marked -- one index seek finds them all
         rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
-                              "RETURN t.id, t.test_ids, t.last_failed, t.is_test, t.test_secs").result_set
+                              "RETURN t.id, t.test_ids, t.last_failed, t.is_test, t.test_secs, t.last_skipped").result_set
     except ResponseError as e:
         if "empty key" in str(e):  # a first ingest: the graph does not exist yet
             return snap
         raise
-    snap.tests = {tid: list(ids or []) for tid, ids, _, is_test, _ in rows if is_test}
-    snap.secs = {tid: test_seconds(ids, secs) for tid, ids, _, is_test, secs in rows if is_test and secs}
-    snap.failed = {tid for tid, _, failed, is_test, _ in rows if failed and is_test}
+    snap.tests = {tid: list(ids or []) for tid, ids, _, is_test, _, _ in rows if is_test}
+    snap.secs = {tid: test_seconds(ids, secs) for tid, ids, _, is_test, secs, _ in rows if is_test and secs}
+    snap.failed = {tid for tid, _, failed, is_test, _, _ in rows if failed and is_test}
+    snap.skipped = {tid for tid, _, _, is_test, _, skipped in rows if skipped and is_test}
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
         # a file's Module node: a test of its own (a file-level runner's), or its load-time code
@@ -999,16 +1008,18 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
             _stamp_body_hashes(graph, remap.values())
     tests = {remap.get(t, t): (_rename_ids(r, *renamed[t]) if t in renamed else r) for t, r in snap.tests.items()}
     failed = {remap.get(t, t) for t in snap.failed}
+    skipped = {remap.get(t, t) for t in snap.skipped}
     lost = [tid for tid, _ in graph.ro_query(
         "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test IS NULL RETURN t.id, 0",
         {"ids": list(tests)}).result_set]
     # a renamed test's times go with its renamed ids
     secs = {remap.get(t, t): _secs_list({(_rename_ids([rid], *renamed[t])[0] if t in renamed else rid): v
                                          for rid, v in times.items()}) for t, times in snap.secs.items()}
-    for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed, "secs": secs.get(t)} for t in lost]):
+    for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed, "skipped": t in skipped,
+                           "secs": secs.get(t)} for t in lost]):
         _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
                       "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed, "
-                      "t.test_secs = r.secs", {"rows": chunk})
+                      "t.last_skipped = r.skipped, t.test_secs = r.secs", {"rows": chunk})
     # edges still there: all of the tests' (a full snapshot), or those of the snapshot's (scoped)
     if snap.paths is None:
         now = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(tests), 100)}
@@ -2744,10 +2755,10 @@ def _config_value(raw: str) -> str:
     return "".join(c for c, _ in out)
 
 
-def _marked(graph, project: str | None, failed: bool = False) -> list[list[str]]:
-    """The runner ids of every marked test (of `project`), one list per test node; with `failed`,
-    only those whose last run failed."""
-    q = ("MATCH (t:Entity) WHERE t.is_test = true" + (" AND t.last_failed = true" if failed else "")
+def _marked(graph, project: str | None, flag: str | None = None) -> list[list[str]]:
+    """The runner ids of every marked test (of `project`), one list per test node; with `flag`
+    (`last_failed`, `last_skipped`), only those it is set on."""
+    q = ("MATCH (t:Entity) WHERE t.is_test = true" + (f" AND t.{flag} = true" if flag else "")
          + " RETURN t.id, t.test_ids")
     return [list(tids or ()) for tid, tids in graph.ro_query(q).result_set if in_project(tid, project)]
 
@@ -3330,8 +3341,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                             "RETURN DISTINCT f.id", list(lost_fns))}
         sel.uncovered += sorted(f for f in lost_fns if f not in still)
     # a test whose last run failed runs again until it passes
-    for tids in _marked(graph, project, failed=True):
+    for tids in _marked(graph, project, "last_failed"):
         sel.add(tids, "failed last run")
+    # nor has one whose every case was skipped when recorded: what it tests never ran
+    for tids in _marked(graph, project, "last_skipped"):
+        sel.add(tids, "skipped when recorded")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()
