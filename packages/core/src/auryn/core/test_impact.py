@@ -709,8 +709,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     failed_ids = {_PARAMS.sub("", r) for r in failed}
     failing = {n for n, rids in ids_of.items() if rids & failed_ids}
     # part of the suite only: a test run under parameter cases may have had others, whose edges stay
+    # nor does a skipped run (no case of it ran here): another environment's coverage of it stays
+    only_skipped = {_PARAMS.sub("", r) for r in unmeasured}
     replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
-               and (complete or n not in cases)]
+               and (complete or n not in cases) and not ids_of[n] <= only_skipped]
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
              "skipped": still_skipped(n, ids_of[n])} for n in ids_of]
     for row in rows:  # each id's new time, else its last one
@@ -793,23 +795,25 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 # A test switched off for good, in its source -- not one skipped under a condition (a platform, a
 # missing dependency: `skipif`, an assumption), which the test jobs may meet: it runs nowhere, so
 # its skip says nothing of what the recording missed
-_DISABLING_DECORATORS = {"pytest.mark.skip", "mark.skip", "unittest.skip", "skip"}
+_DISABLING_DECORATORS = {"pytest.mark.skip", "mark.skip", "unittest.skip"}  # (a bare `skip` may be an alias of anything)
 _DISABLING_ANNOTATIONS = {"Disabled", "Ignore", "org.junit.jupiter.api.Disabled", "org.junit.Ignore"}
 
 
 def _disabled_tests(graph, ids: list[str]) -> set[str]:
     """Those of the test nodes `ids` disabled outright: a Python test (or its class) decorated with
     `pytest.mark.skip` / `unittest.skip`, a JUnit test (or its class) annotated `@Disabled` /
-    `@Ignore`."""
+    `@Ignore`. Not by its class when it stands for several runner ids (inherited by subclasses: the
+    declaring class's mark may not be each subclass's)."""
     def off(decorators, annotations) -> bool:
         return (any(d.split("(", 1)[0].strip() in _DISABLING_DECORATORS for d in decorators or ())
                 or any(a.lstrip("@") in _DISABLING_ANNOTATIONS for a in annotations or ()))
     out = set()
     for chunk in _chunks(ids):
-        for tid, dec, ann, cdec, cann in graph.ro_query(
+        for tid, dec, ann, cdec, cann, n_ids in graph.ro_query(
                 "UNWIND $ids AS id MATCH (t:Entity {id: id}) OPTIONAL MATCH (c)-[:HAS_METHOD]->(t) "
-                "RETURN t.id, t.decorators, t.annotations, c.decorators, c.annotations", {"ids": chunk}).result_set:
-            if off(dec, ann) or off(cdec, cann):
+                "RETURN t.id, t.decorators, t.annotations, c.decorators, c.annotations, size(coalesce(t.test_ids, []))",
+                {"ids": chunk}).result_set:
+            if off(dec, ann) or (n_ids <= 1 and off(cdec, cann)):
                 out.add(tid)
     return out
 

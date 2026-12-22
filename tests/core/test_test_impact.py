@@ -540,6 +540,7 @@ def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, 
     test_impact.ingest_coverage(graph, COVERAGE)
     test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
     assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    assert ["test_area", "helper"] in _covers(graph)  # a skip ran nothing: its earlier coverage stays
     # marked by its id without a parameter case: every case of it was skipped
     test_impact.ingest_coverage(graph, {area + "[1]": {}}, unmeasured=[area])
     assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
@@ -562,7 +563,8 @@ def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
     test_impact.ingest_coverage(graph, COVERAGE)
     for decorators, rerun in ((["pytest.mark.skip(reason='broken')"], False), (["unittest.skip('x')"], False),
                               (["pytest.mark.skipif(sys.platform == 'win32', reason='posix')"], True),
-                              (["pytest.mark.parametrize('x', [1])"], True)):
+                              (["pytest.mark.parametrize('x', [1])"], True),
+                              (["skip"], True)):  # a bare name may alias a conditional skip
         graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.decorators = $d", {"d": decorators})
         test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
         assert (area in test_impact.select_tests(graph, {}).tests) is rerun, decorators

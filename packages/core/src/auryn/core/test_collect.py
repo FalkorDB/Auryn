@@ -758,7 +758,9 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             out.everywhere.setdefault(p, set()).update(ls)
         unmeasured, ran_ok = (
             [_prefix(r.root, i) for i in fam] for fam in _junit_skipped(junit, cwd))
-        if ids and not cov and not unmeasured:  # pytest ran, but none of the tests it listed: an error
+        # pytest ran, but recorded none of the tests it listed: an error -- unless every one was
+        # skipped (nothing ran, so nothing to record)
+        if ids and not cov and (ran_ok or not unmeasured):
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
         # every listed test has an outcome, by id: stopped early (a `--stepwise` in addopts, a crash),
         # or another test run in its place (a collection hook), the rest never ran. Parameter cases
@@ -1591,7 +1593,8 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if ran and not r.subset and not any(out.coverage.get(rid_of[j]) for j in ran):
             raise ValueError(f"{len(ran)} tests ran and none covered a line of the compiled classes "
                              f"({', '.join(class_dirs)}): the classes the tests ran are elsewhere")
-        _check_runs(r, len(ran) + n_skipped, n_failed, out)
+        # the failure rate is of the tests that ran; a suite all skipped still lists tests
+        _check_runs(r, len(ran) or n_skipped, n_failed, out)
 
 
 def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str], set[str]]:
