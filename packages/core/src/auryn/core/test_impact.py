@@ -69,6 +69,14 @@ _DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|NEWS|CONTRIBUTING|CO
                        r"|SUPPORT|MAINTAINERS)([.-].*)?$", re.IGNORECASE)
 _DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fixtures", "__fixtures__",
                         "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
+# A dependency lock or spec, wherever it is: the environment the tests run in is installed from it
+# (scikit-learn's build_tools/github/*_conda.lock, a CI job's requirements file), so a change may
+# break any test -- not only those of its folder, the rule for other non-code files.
+_DEPENDENCY_NAME = re.compile(
+    r"(^|[._-])lock(file)?(\.[^/]*)?$|(^|[._-])lock[._-]"
+    r"|^(requirements|constraints)([._-][^/]*)?\.(txt|in)$|(^|[._-])(requirements|constraints)\.(txt|in)$"
+    r"|^(conda[._-])?environment([._-][^/]*)?\.ya?ml$|(^|[._-])environment\.ya?ml$|^Pipfile(\.lock)?$",
+    re.IGNORECASE)
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -3253,8 +3261,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
                                               listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
-                if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
-                    sel.run_all.append(path)
+                if not scope or _is_submodule(source_root, path) or _DEPENDENCY_NAME.search(os.path.basename(path)):
+                    sel.run_all.append(path)  # the root's, a submodule's new commit, dependencies: anything
                     continue
                 by_folder(path, scope)
             continue
