@@ -50,12 +50,20 @@ def _tool_command(root: str | None = None) -> list[str]:
     if override:
         return [override]
 
+    # Ingesting one crate still gives the rest of its checkout control over sibling
+    # files. A linked worktree has a .git file instead of a directory.
+    checkout = None
+    if root:
+        source = Path(root).resolve()
+        checkout = next((p for p in (source, *source.parents) if (p / ".git").exists()), source)
+
     def external(path: str) -> str:
-        # Anchor PATH entries before changing cwd. Unlike abspath, absolute() keeps '..'
-        # after symlinks. Check the alias, its directory and the final target.
+        # Normalize '..' only for the lexical check. Collapsing it in the command
+        # itself could change which file runs when a preceding component is a symlink.
         candidate = Path(path).absolute()
-        if root and (candidate.is_relative_to(Path(root).absolute())
-                     or is_inside(str(candidate.parent), root) or is_inside(str(candidate), root)):
+        if checkout and (Path(os.path.abspath(candidate)).is_relative_to(checkout)
+                         or is_inside(str(candidate.parent), str(checkout))
+                         or is_inside(str(candidate), str(checkout))):
             raise RustAnalyzerUnavailable(f"refusing to run a tool inside the indexed workspace: {path}")
         return str(candidate)
 

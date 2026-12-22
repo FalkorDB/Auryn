@@ -529,7 +529,7 @@ All notable changes to Auryn are documented here. The format is based on
   well-known types now qualified the way a real definition is keyed.
 - **Rust deep indexing respects the workspace's toolchain.** Auryn asks rustup for
   `rust-analyzer` in the indexed workspace, so a long-running server can honor different
-  toolchain pins. An unusable selection or a tool discovered inside the workspace falls
+  toolchain pins. An unusable selection or a tool discovered inside the checkout falls
   back to fast indexing. An explicit `AURYN_RUST_ANALYZER` still takes precedence.
 - **Rust deep call attribution uses source columns.** Calls reported by rust-analyzer, including
   calls inside macros, attach to the function that contains them when several functions share a

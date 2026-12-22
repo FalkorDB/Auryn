@@ -267,6 +267,38 @@ def test_scip_unusable_rustup_success_never_retries_via_proxy(tmp_path, monkeypa
         rust_analyzer._tool_command(str(root))
 
 
+@pytest.mark.parametrize("worktree", [False, True])
+def test_scip_rejects_sibling_toolchain_in_enclosing_checkout(tmp_path, monkeypatch, worktree):
+    repo = tmp_path / "repo"
+    root = repo / "crate"
+    root.mkdir(parents=True)
+    if worktree:
+        (repo / ".git").write_text("gitdir: ../metadata")
+    else:
+        (repo / ".git").mkdir()
+    analyzer = repo / "toolchain" / "bin" / "rust-analyzer"
+    analyzer.parent.mkdir(parents=True)
+    analyzer.touch(mode=0o755)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, str(analyzer)))
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed workspace"):
+        rust_analyzer._tool_command(str(root))
+
+
+def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    (root / ".git").mkdir(parents=True)
+    analyzer = tmp_path / "tools" / "rust-analyzer"
+    analyzer.parent.mkdir()
+    analyzer.touch(mode=0o755)
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", {"rust-analyzer": "../tools/rust-analyzer"}.get)
+    [selected] = rust_analyzer._tool_command(str(root))
+    assert Path(selected).is_absolute() and Path(selected).samefile(analyzer)
+
+
 def test_scip_preserves_relative_path_across_symlink_and_dotdot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tools" / "subdir").mkdir(parents=True)
