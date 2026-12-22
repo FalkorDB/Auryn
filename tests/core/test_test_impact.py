@@ -2902,3 +2902,22 @@ def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests
     sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 9)], "pkg/tests/test_other.py": [(1, 5)]},
                                    str(root), old_root=str(tmp_path / "old"))
     assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
+
+
+@pytest.mark.parametrize("order", ["_a, _b", "_b, _a"])
+def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order):
+    """Two changed helpers no test calls, in a test module no coverage run measured: both are
+    reported, whichever comes first -- the folder fallback of one selecting the module's tests
+    doesn't stand in for the other."""
+    root, _ = _repo(tmp_path)
+    first, second = order.split(", ")
+    body = lambda v: f"def {first}():\n    return {v}\n\n\ndef {second}():\n    return {v}\n\n\ndef test_ok():\n    pass\n"
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(1))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(2))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]

@@ -3161,8 +3161,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     unreached: list[tuple[str | None, str, bool]] = []
 
     def finish() -> Selection:
+        # asked before any fallback below runs: one selecting a file's own tests must not stand in
+        # for them for the next function of that file
+        own = {path: runs_own_tests(path) for _, path, _ in unreached}
         for fid, path, imported in unreached:
-            if runs_own_tests(path):  # a test file's helper: its tests run already
+            if own[path]:  # a test file's helper: its tests run already
                 continue
             if not imported:  # nothing calls or imports it (run as a process, loaded by a tool): the
                 # nearby tests run, but none is known to reach it -- it stays flagged uncovered
