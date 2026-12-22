@@ -109,6 +109,8 @@ def background_index_requests(monkeypatch):
     from auryn.core import lifecycle
 
     class StillRunning:
+        mark = "index 0a1b2c"
+
         def follow(self, seconds, progress=None):
             return None
 

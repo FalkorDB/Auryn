@@ -37,6 +37,7 @@ from auryn.core.lifecycle import index_in_background  # the real one: see confte
 _ANSWERED = ("--host", "db", "--port", "6400", "--username", "u", "--password", "p", "--git-info", "off")
 _MANUAL = (*_ANSWERED, "--trigger", "manual")
 
+_MARK = "index 0a1b2c"  # the mark of a stand-in index's run in the log (conftest's has the same)
 _STILL_RUNNING = "Restart your agent once the index is done, then ask a structural question."
 _HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
 _NOTHING_INDEXED = "it indexes the repo on first use"
@@ -104,7 +105,7 @@ def _index_that(monkeypatch, follow) -> list[list[str]]:
 
     def start(args):
         started.append(args)
-        return SimpleNamespace(follow=follow)
+        return SimpleNamespace(follow=follow, mark=_MARK)
 
     monkeypatch.setattr(lifecycle, "index_in_background", start)
     return started
@@ -139,6 +140,7 @@ def test_the_index_is_the_users_call(tmp_path, monkeypatch, background_index_req
     """One question, default yes; `-y` answers it; `--index/--no-index` answer it up front."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: answer is not None)  # a terminal, where it is answered
 
     result = _install(*args, input=answer)
 
@@ -161,12 +163,32 @@ def test_the_question_says_what_a_yes_does_to_the_repo(tmp_path, monkeypatch, tr
     the question says so before the yes, for the trigger this install sets."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: True)
 
     result = _install(*_ANSWERED, "--trigger", trigger, input="n\n")
 
     assert result.exit_code == 0, result.output
     [question] = [line for line in result.output.splitlines() if line.startswith("Index this repo now")]
     assert question.startswith(f"Index this repo now ({repo})? {said}") and unsaid not in question
+
+
+def test_with_no_terminal_to_ask_on_the_install_goes_on_without_the_index(tmp_path, monkeypatch,
+                                                                         background_index_requests):
+    """A script, CI or an agent's shell that passes every other answer as an option, but neither
+    `-y` nor `--index`: there is nobody to ask, and the end of the input would read as an abort
+    before anything is installed. The install goes on as it did before the index existed, and one
+    line says how to get the index."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    result = _install(*_MANUAL, input="")  # the input is at its end, and is no terminal
+
+    assert result.exit_code == 0, result.output
+    assert [a.name for a in load_config().agents] == ["fake"]
+    assert background_index_requests == []
+    assert "Index this repo now" not in result.output and "Aborted" not in result.output
+    assert f"{repo} was not indexed: there is no terminal to ask on. Add --index to index it" in result.output
+    assert _NOTHING_INDEXED in result.output
 
 
 def test_outside_a_repository_nothing_is_indexed_and_one_line_says_how_to(tmp_path, monkeypatch,
@@ -253,6 +275,7 @@ def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_pat
     monkeypatch.chdir(repo)
     shown = []
     monkeypatch.setattr(cli_module, "_show_progress", shown.append)
+    hooks_line = "Resync on commit: git hooks installed (a failed resync is logged to /h/.auryn/run/resync.log)."
 
     def follow(seconds, progress):
         assert seconds == 60
@@ -263,6 +286,7 @@ def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_pat
                   "  docker: nodes +2/-0/~0, edges +1/-0/~0 (1 parsed, 0 cached)",
                   "Totals: nodes +23/-0/~0, edges +31/-0/~0"])
         register_repo(RepoRegistration(local_dir=str(repo)))  # an index's last step
+        progress([hooks_line, f"--- {_MARK} done"])
         return 0
 
     started = _index_that(monkeypatch, follow)
@@ -274,6 +298,8 @@ def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_pat
     assert re.search(r"^Indexed shop in \d+ s: 3 python files, 1 docker file\.$", result.output, re.M), result.output
     assert _HAS_A_GRAPH + '"Which functions in this repo are called from the most places?"\n' in result.output
     assert "Another repo: run `auryn ingest dir .` in it" in result.output
+    # `-y` asked no question, so this is where the user learns that the repo's git hooks were written to
+    assert hooks_line + "\n" in result.output and "--- index" not in result.output
     # the live line: the time so far and the log's latest message, without the logger's prefix; cleared at the end
     assert re.fullmatch(r"  \d+ s  Detected 3 python file\(s\) -- ingesting", shown[0]) and shown[1] == shown[0]
     assert shown[2].endswith("Totals: nodes +23/-0/~0, edges +31/-0/~0") and shown[-1] is None
@@ -292,7 +318,8 @@ def test_an_index_still_running_when_the_wait_ends_is_left_to_finish(tmp_path, m
     assert result.exit_code == 0, result.output
     assert background_index_requests == [["ingest", "dir", str(repo)]]
     assert ("Still indexing after 60 s: it goes on in the background. "
-            f"It is done when the log ({index_log_path()}) shows `Totals:`.\n") in result.output
+            f"It is done when the log ({index_log_path()}) shows `{_MARK} done`; if it shows `{_MARK} failed`, "
+            f"run it again with:  {_shown('ingest', 'dir', str(repo))}\n") in result.output
     assert _STILL_RUNNING + " A session opened earlier may never be reminded to use the graph.\n" in result.output
     assert "Indexed shop" not in result.output
 
@@ -309,7 +336,31 @@ def test_ctrl_c_stops_the_wait_not_the_index_or_the_install(tmp_path, monkeypatc
     result = _install("-y")
 
     assert result.exit_code == 0, result.output  # the install was done before the wait began
-    assert "Stopped waiting: the index goes on in the background." in result.output
+    assert f"Stopped waiting: the index goes on in the background. It is done when the log ({index_log_path()}) " \
+           f"shows `{_MARK} done`" in result.output
+    assert _STILL_RUNNING in result.output and "Aborted" not in result.output
+
+
+def test_ctrl_c_once_the_index_has_ended_does_not_fail_the_install_either(tmp_path, monkeypatch):
+    """Ctrl-C can also land after the wait, while `install` reads what was indexed. The install
+    is as done then as during the wait: no abort, and the log's sign of the end is still named."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def interrupted(cwd):
+        raise KeyboardInterrupt
+
+    def ends(seconds, progress):
+        monkeypatch.setattr(session_hook, "registered_graph", interrupted)  # the summary's first read
+        return 0
+
+    _index_that(monkeypatch, ends)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"Stopped before the summary: the index has ended. It is done when the log ({index_log_path()}) " \
+           f"shows `{_MARK} done`" in result.output
     assert _STILL_RUNNING in result.output and "Aborted" not in result.output
 
 
@@ -326,8 +377,9 @@ def test_no_wait_starts_the_index_and_returns(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert started == [["ingest", "dir", str(repo)]]
-    assert f"Indexing {repo} in the background. It is done when the log ({index_log_path()}) shows" in result.output
-    assert _shown("ingest", "dir", str(repo)) in result.output
+    assert (f"Indexing {repo} in the background. It is done when the log ({index_log_path()}) shows `{_MARK} done`; "
+            f"if it shows `{_MARK} failed`, run it again with:  {_shown('ingest', 'dir', str(repo))}\n"
+            ) in result.output
     assert _STILL_RUNNING in result.output
 
 
@@ -341,7 +393,8 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     monkeypatch.chdir(repo)
 
     def fails(seconds, progress):
-        progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused"])
+        progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused",
+                  f"--- {_MARK} failed (exit code 1)"])
         if registered_anyway:
             register_repo(RepoRegistration(local_dir=str(repo)))
         return 1
@@ -358,14 +411,16 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
         assert f"Part of the index failed (exit code 1): see {index_log_path()}." in result.output
     else:
         assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
-        assert "  ConnectionError: Connection refused\n" in result.output
+        assert "  Traceback (most recent call last):\n    ...\n  ConnectionError: Connection refused\n" in result.output
         assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+    assert "--- index" not in result.output  # the run's mark is for a reader of the log
 
 
 @pytest.mark.parametrize("registered", [False, True])
 def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypatch, registered):
     """A start that fails leaves the install done too: exit code 0, the agent on record, and the
-    command to run by hand -- the one that would have been started."""
+    command to run by hand -- the one that would have been started. A registered repo has its graph
+    whether or not the resync started, so the closing line there is the one for a repo with a graph."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     if registered:
@@ -380,9 +435,11 @@ def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypa
 
     assert result.exit_code == 0, result.output
     assert [a.name for a in load_config().agents] == ["fake"]
-    assert f"Could not start indexing {repo} (OSError: Resource temporarily unavailable)" in result.output
+    doing = "resyncing" if registered else "indexing"
+    assert f"Could not start {doing} {repo} (OSError: Resource temporarily unavailable)" in result.output
     assert (_shown("sync", str(repo)) if registered else _shown("ingest", "dir", str(repo))) in result.output
-    assert _NOTHING_INDEXED in result.output  # nothing was started
+    assert (_HAS_A_GRAPH in result.output) == registered
+    assert (_NOTHING_INDEXED in result.output) == (not registered)  # nothing was started, and there is no graph
 
 
 def test_the_live_line_is_drawn_on_a_terminal_only(monkeypatch):
@@ -452,25 +509,42 @@ def test_following_an_index_gives_up_when_the_time_is_up(tmp_path):
 def test_the_index_starts_in_a_session_of_its_own_with_its_output_in_the_index_log(tmp_path, monkeypatch):
     """The real start: this interpreter with `-P -m auryn` and the command, in a session of its
     own so it outlives `install` (and a Ctrl-C at the terminal), and whatever it prints in the index
-    log under a line naming the command. The interpreter is a stand-in that prints its session, its
-    pid and its arguments; following it gives that line and its exit code."""
+    log, between a line naming the command and a line saying how it ended. Both lines carry a mark
+    that is this run's own. The log is shared by every run, so `done` under another run's mark says
+    nothing about this one, and a run that failed is told from one still running by its own line.
+
+    The interpreter is a stand-in: the real one for the process that runs the command and marks
+    its end, and for the command a script that prints its session, its pid and its arguments, then
+    exits with the code in INDEX_EXIT. Two runs, one after the other in the same log."""
     args = ["ingest", "dir", str(tmp_path / "shop")]
-    report = "import json, os, sys; print(json.dumps([os.getsid(0), os.getpid(), sys.argv[1:]]), flush=True)"
+    report = ("import json, os, sys; print(json.dumps([os.getsid(0), os.getpid(), sys.argv[1:]]), flush=True); "
+              "sys.exit(int(os.environ['INDEX_EXIT']))")
     stand_in = tmp_path / "python"
-    stand_in.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(report)} \"$@\"\n")
+    stand_in.write_text("#!/bin/sh\n"
+                        f'if [ "$2" = -c ]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+                        f'exec {shlex.quote(sys.executable)} -c {shlex.quote(report)} "$@"\n')
     stand_in.chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(stand_in))
-    seen = []
+    runs = []
+    for code in (0, 3):
+        monkeypatch.setenv("INDEX_EXIT", str(code))
+        seen = []
+        started = index_in_background(args)
+        assert started.follow(60, seen.extend) == code
+        runs.append((started, seen))
 
-    started = index_in_background(args)
-
-    assert started.follow(60, seen.extend) == 0
-    header, printed = index_log_path().read_text().splitlines()
-    assert header.startswith("--- ") and header.endswith(" auryn " + shlex.join(args))
-    assert seen == [printed]  # its own output: the header is before where it starts in the log
+    (first, seen_first), (second, seen_second) = runs
+    assert first.mark.startswith("index ") and first.mark != second.mark
+    header, printed, ended, header2, printed2, ended2 = index_log_path().read_text().splitlines()
+    assert header.startswith("--- ") and header.endswith(f" {first.mark}: auryn " + shlex.join(args))
+    assert ended == f"--- {first.mark} done"
+    assert seen_first == [printed, ended]  # its own output: the header is before where it starts in the log
+    assert header2.endswith(f" {second.mark}: auryn " + shlex.join(args))
+    assert ended2 == f"--- {second.mark} failed (exit code 3)" and seen_second == [printed2, ended2]
     session, pid, argv = json.loads(printed)
     assert argv == ["-P", "-m", "auryn", *args]
-    assert session == pid == started.process.pid != os.getsid(0)
+    # the session is led by the process that runs the command and marks its end: the one that is followed
+    assert session == first.process.pid != os.getsid(0) and pid != session
 
 
 def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
@@ -481,13 +555,17 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
 
     The index is the agent's own: the folder's default graph, the folder's name as the project,
     the install-wide trigger wired. `install` sums it up from that output and from the graph. A
-    second install resyncs it and changes nothing."""
+    second install resyncs it and changes nothing. The one function calls into code outside the
+    repo, so that the count in the summary has a node to leave out."""
     from auryn.core import hooks
     from auryn.core.deepen import daemon as deepen_daemon
     from auryn.core.graph_client import FalkorDBConfig, GraphWriter
     from auryn.core.project import default_graph_name
 
     repo = _repo(tmp_path / "shop")
+    # A call into code that is not the repo's: the graph keeps a placeholder Function for `dumps`.
+    (repo / "billing.py").write_text("import json\n\n\ndef charge(amount):\n    return json.dumps(amount)\n")
+    _git(repo, "commit", "-q", "-a", "-m", "an outside call")
     monkeypatch.chdir(repo)
     session = json.dumps({"session_id": "s", "cwd": str(repo), "source": "startup"})
     runs = []
@@ -524,7 +602,10 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
                                     include_deps=False)
     assert load_config().repos == (registration,)
     assert hooks.is_installed(repo)  # the `commit` trigger, as after an agent's `index_repository`
+    # the functions counted are the repo's own: the placeholder for the outside one is a Function node too
+    assert graph.ro_query("MATCH (f:Function) WHERE f.resolved = false RETURN f.name").result_set == [["dumps"]]
     assert re.search(r"^Indexed shop in \d+ s: 1 python file, 1 function\.$", result.output, re.M), result.output
+    assert "\nResync on commit: git hooks installed (" in result.output  # the index's own line, passed on
     assert _HAS_A_GRAPH in result.output
 
     result = _install("-y")

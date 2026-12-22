@@ -691,14 +691,14 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
 @click.option("--index/--no-index", "index", default=None,
               help="Index the git repository this command runs in, so the first agent session there starts "
                    "with a graph (a repo that is already indexed is resynced). Prompted for if omitted "
-                   "(default: yes; with --no-agents: no).")
+                   "(default: yes; no with --no-agents, and where there is no terminal to ask on).")
 @click.option("--wait/--no-wait", "wait", default=True,
               help="Follow that index for up to a minute and show its progress, so the agent is restarted "
                    "once the repo has a graph. The index is a process of its own and runs on either way; "
                    "--no-wait returns at once (for scripts).")
 @click.option("--yes", "-y", is_flag=True, default=False,
               help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all "
-                   "prompts. Indexes the repository it runs in unless --no-index is given.")
+                   "prompts. Indexes the repository it runs in unless --no-index or --no-agents is given.")
 def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, agents,
             index, wait, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
@@ -742,12 +742,17 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         ) else "off")
     repo = None if index is False else _repo_to_index()
     plan = None if repo is None else _index_plan(repo)
+    unasked = False
     if index is None:
         # An install that leaves the agents alone (--no-agents: CI, a scratch home) indexes only
         # when asked to: no agent session is being set up for the graph to be ready for. A repo
         # that has a graph is resynced without a question, as a commit there would resync it.
-        index = agents and (plan is None or plan[0] == "resync" or yes
-                            or click.confirm(_index_question(repo, trigger), default=True))
+        index = agents and (plan is None or plan[0] == "resync" or yes)  # -y is a yes to the question
+        if agents and not index:  # a repo with no graph, and neither a yes nor a no so far
+            if _can_ask():
+                index = click.confirm(_index_question(repo, trigger), default=True)
+            else:  # options answered every other question: the install goes on as it did before
+                unasked = True
     was_git_info_enabled = load_config().git_info_enabled
     if agents and os.environ.get("AURYN_HOME"):
         # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
@@ -791,6 +796,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
                    "`auryn ingest dir PATH`, or let your agent do it on first use.")
+    elif unasked:
+        click.echo(f"{repo} was not indexed: there is no terminal to ask on. Add --index to index it, "
+                   "or let your agent do it on first use.")
     if agents and config.agents:
         click.echo({
             None: "Restart your agent, then ask a structural question — it indexes the repo on first use.",
@@ -819,12 +827,22 @@ def _repo_to_index():
 
     try:
         top = _git(Path.cwd(), "rev-parse", "--show-toplevel")
-    except OSError:  # no git on this machine, or a working directory that is gone
-        return None
-    if not top:
-        return None
-    top = Path(top).resolve()
-    return None if top == Path.home().resolve() else top
+        if not top:
+            return None
+        top = Path(top).resolve()
+        return None if top == Path.home().resolve() else top
+    except Exception:  # noqa: BLE001 -- which repo to offer must never fail the install
+        return None  # no git here, a working directory that is gone, a path that can't be read
+
+
+def _can_ask() -> bool:
+    """Whether a question can be put to the user: the input is a terminal. A script, CI or an
+    agent's shell has none, and a prompt there would end the command (the end of the input reads
+    as an abort)."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):  # no input at all, or a closed one
+        return False
 
 
 def _index_plan(repo) -> tuple[str, str, list[str]]:
@@ -852,50 +870,66 @@ def _index_question(repo, trigger: str) -> str:
 def _index_repo(repo, plan, wait: bool) -> str | None:
     """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
     say how it went. Returns "ready" when an agent session started now finds the repo's graph,
-    "building" when the index is still running, and None when it failed or couldn't be started,
-    with the command to run by hand: the install itself has succeeded by now, so this never raises."""
+    "building" when the index was left before its end was seen, and None when an index failed or
+    couldn't be started, with the command to run by hand: the install itself has succeeded by now,
+    so this never raises."""
     import time
 
-    from auryn.core import lifecycle, session_hook
+    from auryn.core import lifecycle
     from auryn.core.home import index_log_path
     from auryn.core.plugins import _shell_command
 
     what, folder, args = plan
-    again = f"Run it again with:  {_shell_command(['auryn', *args])}"
+    command = _shell_command(["auryn", *args])
+    again = f"Run it again with:  {command}"
     try:
         started = lifecycle.index_in_background(args)
     except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
-        click.echo(f"Could not start indexing {folder} ({type(e).__name__}: {e}). Run it yourself:  "
-                   + _shell_command(["auryn", *args]), err=True)
-        return None
+        click.echo(f"Could not start {'resyncing' if what == 'resync' else 'indexing'} {folder} "
+                   f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
+        return "ready" if what == "resync" else None  # a registered repo has its graph, a resync or not
     log = index_log_path()
     if what == "resync":
         click.echo(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
         return "ready"
-    # The index prints its totals, then registers the repo: the line a reader of the log waits for.
-    done_when = f"It is done when the log ({log}) shows `Totals:`."
+    # The run's own last line in the log (see lifecycle.index_in_background): an earlier run's end
+    # is in the same log, and a run that died says nothing more itself.
+    watch = (f"It is done when the log ({log}) shows `{started.mark} done`; "
+             f"if it shows `{started.mark} failed`, run it again with:  {command}")
     if not wait:
-        click.echo(f"Indexing {folder} in the background. {done_when} {again}")
+        click.echo(f"Indexing {folder} in the background. {watch}")
         return "building"
     click.echo(f"Indexing {folder} ...")
     lines: list[str] = []
     began = time.monotonic()
 
     def progress(new: list[str]) -> None:
-        lines.extend(line for line in new if line.strip())
+        lines.extend(line for line in new if line.strip() and not line.startswith("--- "))  # not the run's marks
         # A log line is "TIME LEVEL [logger] message" (see logging_config): the message is the news.
         _show_progress(f"  {time.monotonic() - began:.0f} s  " + (lines[-1].split("] ", 1)[-1] if lines else ""))
 
+    code = None
     try:
         code = started.follow(_INDEX_WAIT_SECONDS, progress)
-    except KeyboardInterrupt:
         _show_progress(None)
-        click.echo(f"Stopped waiting: the index goes on in the background. {done_when}")
+        if code is not None:
+            return _index_ended(repo, folder, lines, code, time.monotonic() - began, again)
+    except KeyboardInterrupt:  # in the wait, or in the summary after it: the install is done either way
+        _show_progress(None)
+        click.echo(("Stopped waiting: the index goes on in the background. " if code is None
+                    else "Stopped before the summary: the index has ended. ") + watch)
         return "building"
-    _show_progress(None)
-    if code is None:
-        click.echo(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {done_when}")
-        return "building"
+    click.echo(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {watch}")
+    return "building"
+
+
+def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str) -> str | None:
+    """Say how the index of `repo` that `install` followed to its end went, from its output in
+    `lines`. Returns "ready" when it left the repo registered, None when it failed before that."""
+    from auryn.core import session_hook
+    from auryn.core.home import index_log_path
+
+    log = index_log_path()
     try:
         indexed = session_hook.registered_graph(repo) is not None
     except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
@@ -906,7 +940,13 @@ def _index_repo(repo, plan, wait: bool) -> str | None:
             click.echo(f"  {line}", err=True)
         click.echo(again, err=True)
         return None
-    click.echo(_indexed_line(repo, lines, time.monotonic() - began))
+    click.echo(_indexed_line(repo, lines, seconds))
+    # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
+    # to), which it prints after its totals. An install that asked no question has not said it yet.
+    totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
+    for line in lines[totals + 1:]:
+        if line.startswith(("Resync on ", "(")):
+            click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
         click.echo(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
     return "ready"
@@ -942,19 +982,25 @@ def _indexed_line(repo, lines: list[str], seconds: float) -> str:
 
 
 def _functions_in_graph(repo) -> int | None:
-    """How many functions and methods the graph of the indexed repo at `repo` holds. None when the
-    graph can't be read, or holds other repos too (the count would be theirs as well)."""
+    """How many functions and methods the code of the indexed repo at `repo` defines, by its graph.
+    The placeholders the graph keeps for symbols defined outside it (graph_queries.is_external) are
+    Function and Method nodes too, and are not counted. None when the graph can't be read, or holds
+    other repos too (the count would be theirs as well)."""
     from auryn.core import graph_queries, session_hook
 
     try:
         name = session_hook.graph_name_for(repo)
-        graph = connect(dataclasses.replace(_resolve_connection(None, None, None, None, False), graph_name=name))
-        if name is None or len({r["repo_uri"] for r in graph_queries.repositories(graph)}) > 1:
+        if name is None:
             return None
-        labels = graph_queries.graph_status(graph)["labels"]
+        graph = connect(dataclasses.replace(_resolve_connection(None, None, None, None, False), graph_name=name))
+        if len({r["repo_uri"] for r in graph_queries.repositories(graph)}) > 1:
+            return None
+        rows = graph.ro_query(
+            "MATCH (n) WHERE (n:Function OR n:Method) AND coalesce(n.resolved, true) "
+            "AND NOT n.id STARTS WITH 'extern://' RETURN count(n)").result_set
+        return rows[0][0]
     except Exception:  # noqa: BLE001 -- a detail of the closing line must never fail the install
         return None
-    return sum(entry["count"] for entry in labels if entry["label"] in ("Function", "Method"))
 
 
 @cli.command("uninstall")

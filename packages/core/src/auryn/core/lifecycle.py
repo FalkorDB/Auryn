@@ -386,14 +386,28 @@ def index_command(work_tree) -> tuple[str, str, list[str]]:
     return "resync", folder, ["sync", folder]
 
 
+# What the detached process of an index runs (see index_in_background): the command it is given,
+# and then one last line under that run's mark. The log is shared by every run and the command
+# says nothing once it has died, so without this line its reader can't tell this run's end from an
+# earlier run's, or a failed run from one still running.
+_RUN_AND_MARK = (
+    "import subprocess, sys\n"
+    "code = subprocess.call(sys.argv[2:])\n"
+    "print(f'--- {sys.argv[1]} ' + ('done' if code == 0 else f'failed (exit code {code})'), flush=True)\n"
+    "sys.exit(code if 0 <= code <= 255 else 1)\n"
+)
+
+
 @dataclass(frozen=True)
 class BackgroundIndex:
-    """An index that index_in_background started: its process, the log it writes to, and where in
-    that log its own output begins."""
+    """An index that index_in_background started: its process, the log it writes to, where in
+    that log its own output begins, and the mark of this run there. The run's last line in the log
+    is `--- MARK done`, or `--- MARK failed (exit code N)`."""
 
     process: Any  # the subprocess.Popen
     log_path: Path
     log_start: int
+    mark: str = "index"
 
     def follow(self, seconds: float, progress: Callable[[list[str]], None] = lambda lines: None) -> int | None:
         """Watch the index for up to `seconds`. A few times a second `progress` gets the lines it has
@@ -427,9 +441,11 @@ def index_in_background(args: list[str]) -> BackgroundIndex:
     at once: how `auryn install` builds the graph of the repo it runs in, so the first agent session
     there starts with one. The caller can watch it for a while (BackgroundIndex.follow) or leave.
 
-    The process is the CLI itself, started the way the save watcher starts a resync (see
+    The command is the CLI itself, started the way the save watcher starts a resync (see
     watcher.run_watcher), and it outlives the caller. Its output is appended to the index log
-    (home.index_log_path) under a line naming the command. Raises OSError when it can't be started."""
+    (home.index_log_path) between a line naming the command and a line saying how it ended, both
+    under a mark that is this run's own (see _RUN_AND_MARK). Raises OSError when it can't be started."""
+    import secrets
     import shlex
     import subprocess
     import sys
@@ -439,17 +455,18 @@ def index_in_background(args: list[str]) -> BackgroundIndex:
 
     log_path = index_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    mark = f"index {secrets.token_hex(3)}"
     # Opened in a `with` so this process always releases its copy of the fd; the detached child
     # keeps its own for stdout/stderr.
     with open(log_path, "ab") as log:
-        log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} auryn {shlex.join(args)}\n".encode())
+        log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {mark}: auryn {shlex.join(args)}\n".encode())
         log.flush()
         log_start = log.tell()
         process = subprocess.Popen(
-            [sys.executable, "-P", "-m", "auryn", *args],
+            [sys.executable, "-P", "-c", _RUN_AND_MARK, mark, sys.executable, "-P", "-m", "auryn", *args],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
         )
-    return BackgroundIndex(process, log_path, log_start)
+    return BackgroundIndex(process, log_path, log_start, mark)
 
 
 def commit_hook_command() -> list[str]:
