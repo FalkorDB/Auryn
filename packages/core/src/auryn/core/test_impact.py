@@ -69,6 +69,14 @@ _DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|NEWS|CONTRIBUTING|CO
                        r"|SUPPORT|MAINTAINERS)([.-].*)?$", re.IGNORECASE)
 _DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fixtures", "__fixtures__",
                         "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
+# A dependency lock or spec, wherever it is: the environment the tests run in is installed from it
+# (scikit-learn's build_tools/github/*_conda.lock, a CI job's requirements file), so a change may
+# break any test -- not only those of its folder, the rule for other non-code files.
+_DEPENDENCY_NAME = re.compile(
+    r"\.lock$|[._-]lock\.(txt|ya?ml|toml|json)$"             # poetry.lock, x_conda.lock, x_lock.txt, conda-lock.yml
+    r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
+    r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
+    re.IGNORECASE)
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -1637,8 +1645,8 @@ def _is_doc(path: str) -> bool:
     """Documentation, licensing, git and lint/format configuration: no test can depend on it. Told
     by folder and name; a file in a folder of tests or test data is data, whatever its suffix."""
     *dirs, name = path.split("/")
-    if any(d.lower() in _DATA_DIRS for d in dirs):
-        return False
+    if any(d.lower() in _DATA_DIRS for d in dirs) or _DEPENDENCY_NAME.search(name):
+        return False  # (docs/requirements.txt: what a CI job may install the tests' environment from)
     return (bool(dirs) and dirs[0] in _DOC_DIRS or bool(_NON_CODE_NAME.match(name) or _DOC_NAME.match(name))
             or name.lower().endswith(_DOC_SUFFIXES))
 
@@ -3273,8 +3281,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
                                               listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
-                if not scope or _is_submodule(source_root, path):  # a new submodule commit: a dependency
-                    sel.run_all.append(path)
+                if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
+                        or (_DEPENDENCY_NAME.search(os.path.basename(path))
+                            and os.path.basename(path) not in lockfiles.LOCKFILES)):
+                    sel.run_all.append(path)  # the root's, a submodule's new commit, dependencies: anything
                     continue
                 by_folder(path, scope)
             continue
