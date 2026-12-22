@@ -356,3 +356,24 @@ def test_a_saved_code_file_re_reads_the_documents_naming_it(falkordb_connection,
         assert_graphs_equal(dump(full), dump(incr), "saved code file, reverted")
     finally:
         drop(incr, full)
+
+
+def test_an_incremental_sync_counts_only_what_changed(falkordb_connection, tmp_path):
+    """A rebuilt document's unchanged nodes and edges are written again but not counted: editing one
+    section's text reports one node updated, though `b.md` (which links into `a.md`) is rebuilt with it."""
+    repo = GitRepo.init(tmp_path / "repo")
+    a = "# A\n\n## One\nfirst\n\n## Two\nsecond\n"
+    refs = [repo.write({"docs/a.md": a, "docs/b.md": "# B\nSee [two](a.md#two).\n"}).commit("base")]
+    refs.append(repo.write({"docs/a.md": a.replace("first", "first, edited")}).commit("edit"))
+    refs.append(repo.write({"docs/a.md": a.replace("first", "first, edited") + "\n## Three\nthird\n"}).commit("add"))
+    g = fresh_graph(falkordb_connection, "md_counts")
+    try:
+        ingest_repo(GraphWriter(g), repo, refs[0], tmp_path / "cache", "demo")
+        edit = lang_report(ingest_repo(GraphWriter(g), repo, refs[1], tmp_path / "cache", "demo"), "docs").result
+        assert (edit.nodes_added, edit.nodes_updated, edit.nodes_removed) == (0, 1, 0)
+        assert (edit.edges_added, edit.edges_updated, edit.edges_removed) == (0, 0, 0)
+        add = lang_report(ingest_repo(GraphWriter(g), repo, refs[2], tmp_path / "cache", "demo"), "docs").result
+        assert (add.nodes_added, add.nodes_removed, add.edges_added, add.edges_removed) == (1, 0, 1, 0)
+        assert add.nodes_updated <= 1  # at most section Two, whose end line may move
+    finally:
+        drop(g)

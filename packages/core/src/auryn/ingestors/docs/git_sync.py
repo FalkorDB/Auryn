@@ -27,9 +27,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auryn.core import dep_policy
-from auryn.core.graph_client import SHARED_NODE_LABEL
+from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.core.graph_sync import unstamped
+from auryn.core.graph_sync import fingerprint, unstamped
 from auryn.core.graph_sync import stream_apply
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult, match_patterns
@@ -266,14 +266,16 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     nodes = [n for n in target if isinstance(n, GraphNode)]
     edges = [e for e in target if isinstance(e, GraphEdge)]
     gone_paths = sorted(removed | rebuild)
-    current = {str(r[0]) for label in ("Document", "Section") for r in writer.ro_query(
+    stored_fp = {str(r[0]): r[1] for label in ("Document", "Section") for r in writer.ro_query(
         # One label per read: both index `path`, and a label test in WHERE scans every node instead.
-        f"MATCH (n:{label}) WHERE n.path IN $paths AND n.id STARTS WITH $p RETURN n.id",
+        f"MATCH (n:{label}) WHERE n.path IN $paths AND n.id STARTS WITH $p RETURN n.id, n._fingerprint",
         {"paths": gone_paths, "p": prefix},
-    ).result_set} if gone_paths else set()
+    ).result_set} if gone_paths else {}
+    current = set(stored_fp)
     wanted = {str(n.key["id"]) for n in nodes}
     stale = sorted(current - wanted)
     kept = sorted(current & wanted)
+    counts = _counts(writer, proj_id, stored_fp, nodes, edges)
 
     if stale or kept or nodes or edges:
         # Cleared before the first write and stamped after the last, as a full sync does: a write that
@@ -296,10 +298,36 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     logger.info("docs: incremental from %s: %d changed, %d removed, %d rebuilt for links, in %.2fs",
                 current_sha[:12], len(changed), len(removed), len(linked_to_change), elapsed)
     return SyncStats(
-        nodes_added=len(wanted - current), nodes_updated=len(kept), nodes_removed=len(stale),
-        edges_added=len(edges), commit_sha=target_sha, elapsed_seconds=elapsed,
-        files_parsed=len(files), files_cached=max(len(keys) - len(files), 0), broken_files=failed,
+        nodes_added=len(wanted - current), nodes_removed=len(stale), **counts, commit_sha=target_sha,
+        elapsed_seconds=elapsed, files_parsed=len(files), files_cached=max(len(keys) - len(files), 0),
+        broken_files=failed,
     )
+
+
+def _counts(writer, proj_id: str, stored_fp: dict, nodes: list[GraphNode], edges: list[GraphEdge]) -> dict:
+    """What an incremental sync really changes, read before it writes: a rebuilt node or edge whose
+    `_fingerprint` (the hash every write stores) is unchanged is not counted. The edges compared are the
+    ones the sync deletes and writes again -- HAS_DOCUMENT, HAS_SECTION and LINKS_TO out of the rebuilt
+    and removed documents' nodes, not the stitch's links into code."""
+    ids = sorted(stored_fp)
+    old: dict[tuple[str, str, str], object] = {}
+    if ids:
+        rows = ro_rows_chunked(
+            writer, f"MATCH (a:{SHARED_NODE_LABEL})-[r:HAS_SECTION|LINKS_TO]->(b) WHERE a.id IN $ids "
+            "AND coalesce(r.provenance, '') <> $prov RETURN a.id, type(r), b.id, r._fingerprint",
+            {"ids": ids, "prov": PROVENANCE}, "ids")
+        rows += ro_rows_chunked(
+            writer, f"MATCH (:Project {{id: $proj}})-[r:HAS_DOCUMENT]->(b:{SHARED_NODE_LABEL}) WHERE b.id IN $ids "
+            "RETURN $proj, type(r), b.id, r._fingerprint", {"ids": ids, "proj": proj_id}, "ids")
+        old = {(str(a), str(t), str(b)): fp for a, t, b, fp in rows}
+    new = {(str(e.from_key["id"]), e.rel_type, str(e.to_key["id"])): fingerprint(e.properties) for e in edges}
+    return {
+        "nodes_updated": sum(1 for n in nodes if str(n.key["id"]) in stored_fp
+                             and stored_fp[str(n.key["id"])] != fingerprint(n.properties)),
+        "edges_added": len(new.keys() - old.keys()),
+        "edges_updated": sum(1 for k, fp in new.items() if k in old and old[k] != fp),
+        "edges_removed": len(old.keys() - new.keys()),
+    }
 
 
 def _stitch_paths(pending: str | None, changes: ChangeSet) -> str | None:
