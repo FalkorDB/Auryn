@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import tempfile
 
-from auryn.core.scip_runner import ScipIndexerUnavailable
+from auryn.core.scip_runner import ScipIndexerUnavailable, is_inside
 
 # The SCIP->CALLS derivation (resolve_calls and the symbol helpers) is shared infrastructure -- import it
 # from core.scip_resolve directly at the call sites (git_sync / tests), not via this runner module.
@@ -36,11 +36,11 @@ class RustAnalyzerUnavailable(ScipIndexerUnavailable):
     PATH/opt-in helpers.)"""
 
 
-def _tool_command() -> list[str]:
+def _tool_command(root: str | None = None) -> list[str]:
     """Locate a usable rust-analyzer, in priority order (mirrors roslyn._tool_command):
       1. `AURYN_RUST_ANALYZER` env override (an explicit binary path);
-      2. `rustup which rust-analyzer` -- resolves the real toolchain binary only when the component is
-         actually installed (the `~/.cargo/bin/rust-analyzer` proxy exists even when it isn't);
+      2. `rustup which rust-analyzer` in the indexed workspace -- respects its toolchain pin and
+         resolves the real binary only when the component is installed;
       3. a plain `rust-analyzer` on PATH (Homebrew, a manual install, or a working rustup proxy).
     Raises RustAnalyzerUnavailable (with the one-line `rustup component add` hint) if none resolve. The
     chosen command is still validated by use -- a proxy whose component is missing fails at scip time
@@ -48,18 +48,26 @@ def _tool_command() -> list[str]:
     override = os.environ.get("AURYN_RUST_ANALYZER")
     if override:
         return [override]
-    if shutil.which("rustup"):
+
+    def external(path: str) -> str:
+        # Resolve relative PATH entries before changing cwd. Preserve rustup proxy names.
+        if root and is_inside(path, root):
+            raise RustAnalyzerUnavailable(f"refusing to run a tool inside the indexed workspace: {path}")
+        return os.path.abspath(path)
+
+    rustup = shutil.which("rustup")
+    if rustup:
         try:
-            got = subprocess.run(["rustup", "which", "rust-analyzer"], capture_output=True, text=True,
-                                 timeout=30, check=False)
+            got = subprocess.run([external(rustup), "which", "rust-analyzer"], cwd=root,
+                                 capture_output=True, text=True, timeout=30, check=False)
             path = got.stdout.strip()
             if got.returncode == 0 and path and os.path.exists(path):
-                return [path]
+                return [external(path)]
         except (OSError, subprocess.SubprocessError):
             pass  # rustup missing/broken -> fall through to a plain PATH lookup below
     found = shutil.which("rust-analyzer")
     if found:
-        return [found]
+        return [external(found)]
     raise RustAnalyzerUnavailable(
         "rust-analyzer not found. Install it with `rustup component add rust-analyzer`, "
         "or set AURYN_RUST_ANALYZER to its path."
@@ -70,7 +78,7 @@ def run_scip(root: str) -> bytes:
     """Run `rust-analyzer scip <root>` and return the raw `index.scip` bytes. Raises
     RustAnalyzerUnavailable on any failure (tool missing, non-zero exit, unbuildable crate, no output)
     so the caller can fall back to the fast pass. `root` must be a cargo project directory on disk."""
-    cmd = _tool_command()
+    cmd = _tool_command(root)
     with tempfile.TemporaryDirectory() as tmp:
         out_path = os.path.join(tmp, "index.scip")
         argv = [*cmd, "scip", root, "--output", out_path]

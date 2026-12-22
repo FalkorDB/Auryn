@@ -186,6 +186,62 @@ fn outer() {
     }
 
 
+# -- rustup chooses the toolchain from the indexed workspace ------------------------------------
+
+def test_scip_uses_each_workspace_toolchain(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: name)  # relative PATH entry
+    rustup_commands = []
+
+    def run(argv, *, cwd=None, **kwargs):
+        if argv[1:] == ["which", "rust-analyzer"]:
+            rustup_commands.append(argv[0])
+            pin = Path(cwd or ".") / "rust-toolchain"
+            channel = pin.read_text() if pin.exists() else "default"
+            return subprocess.CompletedProcess(argv, 0, str(tmp_path / channel))
+        # Make the fake index identify the binary that actually received the SCIP command.
+        Path(argv[-1]).write_bytes(Path(argv[0]).name.encode())
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    (tmp_path / "default").touch()
+    for channel in ("stable", "nightly"):
+        (tmp_path / channel).touch()
+        root = tmp_path / f"project-{channel}"
+        root.mkdir()
+        (root / "rust-toolchain").write_text(channel)
+        assert rust_analyzer.run_scip(str(root)) == channel.encode()
+        assert Path.cwd() == tmp_path
+    assert rustup_commands == [str(tmp_path / "rustup")] * 2
+
+
+@pytest.mark.parametrize("has_rustup", [False, True])
+def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypatch, has_rustup):
+    root = str(tmp_path / "project")
+    tools = {"rust-analyzer": str(tmp_path / "rust-analyzer")}
+    if has_rustup:
+        tools["rustup"] = str(tmp_path / "rustup")
+    monkeypatch.setattr(shutil, "which", tools.get)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, ""))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", str(tmp_path / "override"))
+    assert rust_analyzer._tool_command(root) == [str(tmp_path / "override")]
+    monkeypatch.delenv("AURYN_RUST_ANALYZER")
+    assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
+
+
+def test_scip_refuses_rustup_result_inside_indexed_workspace(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    analyzer = root / "rust-analyzer"
+    analyzer.touch()
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, str(analyzer)))
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed workspace"):
+        rust_analyzer.run_scip(str(root))
+
+
 # -- graceful fallback: deep mode with the tool unavailable yields the fast graph ----------------
 
 def _depth(graph, name):
