@@ -526,6 +526,40 @@ def test_a_commit_check_never_fetches(tmp_path, monkeypatch):
     assert seen["env"]["GIT_NO_LAZY_FETCH"] == "1"
 
 
+def test_tests_for_adds_the_docs_tests_when_a_docstring_changes(monkeypatch, graph, tmp_path):
+    """A runner's `docs` tests check the documentation written in the code (a docstring linter): no
+    coverage ties them to it, so a change to a docstring or a comment adds them; a code change
+    alone does not."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    lib = 'def a():\n    """Doc."""\n    return 1\n'
+    (root / "pkg" / "lib.py").write_text(lib)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_a.py").write_text("from pkg.lib import a\n\n\ndef test_a():\n    a()\n")
+    (root / "tests" / "test_docstrings.py").write_text("def test_docstrings():\n    pass\n")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\ndocs = ["tests/test_docstrings.py"]\n')
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_a.py::test_a": {"pkg/lib.py": {3}},
+                                        "tests/test_docstrings.py::test_docstrings": {}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def tests_for(text):
+        (root / "pkg" / "lib.py").write_text(text)
+        head = _commit_all(repo, "change")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        assert res.exit_code == 0, res.output
+        return json.loads(res.stdout)["tests"]
+
+    assert tests_for(lib.replace("Doc.", "Better doc.")) == {
+        "tests/test_docstrings.py::test_docstrings": ["documentation changed (tests/test_docstrings.py)"]}
+    assert list(tests_for(lib.replace("return 1", "return 2"))) == ["tests/test_a.py::test_a"]
+
+
 def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, graph, tmp_path):
     """CI checks out with `--filter=blob:none`. A change that adds a submodule puts a gitlink in
     the diff; asked for it, `git cat-file` would fetch the submodule's commit from this repository's

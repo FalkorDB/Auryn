@@ -134,22 +134,29 @@ def _tail(text: str, lines: int = 25) -> str:
 
 # -- detection ---------------------------------------------------------------------------------
 
-def _globs(value, i: int) -> list[str]:
-    """A runner's `always`: test-id patterns (fnmatch) as a list, or one as a string."""
+def _globs(value, i: int, key: str = "always") -> list[str]:
+    """A runner's `always` or `docs`: test-id patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ValueError(f"{CONFIG}: runner {i}: `always` is a list of test-id patterns")
+        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of test-id patterns")
     return value
 
 
-def always_patterns(text: str) -> list[str]:
-    """Every runner's `always` patterns, from the text of a `.auryn/tests.toml`. A malformed file or
-    pattern raises ValueError: a safety rule is never dropped silently."""
+def runner_patterns(text: str, key: str) -> list[str]:
+    """Every runner's test-id patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
+    (tests every selection adds) or `docs` (tests that check the documentation written in the
+    code: added when a change touches a docstring or a comment). A malformed file or pattern raises
+    ValueError: a safety rule is never dropped silently."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"{CONFIG}: {e}") from e
-    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get("always", []), i)]
+    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get(key, []), i, key)]
+
+
+def always_patterns(text: str) -> list[str]:
+    """Every runner's `always` patterns (see runner_patterns)."""
+    return runner_patterns(text, "always")
 
 
 def runners(repo_root: str) -> list[Runner]:

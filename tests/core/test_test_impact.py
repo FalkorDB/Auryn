@@ -443,6 +443,41 @@ def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
     assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
 
 
+def test_changes_report_the_files_whose_docstrings_or_comments_changed():
+    """`docs` collects the files where a docstring or a comment changed -- with code beside it or
+    not -- for the tests that check them; a blank line or a code-only change is no such change."""
+    import difflib
+    old = 'def f(x):\n    """Old doc."""\n    return x\n'
+
+    def docs(after, before=old, path="m.py"):
+        d = "\n".join(difflib.unified_diff(before.splitlines(), after.splitlines(), f"a/{path}", f"b/{path}",
+                                           n=0, lineterm=""))
+        found: set[str] = set()
+        test_impact.code_changes(d, {path: before}.get, {path: after}.get, docs=found)
+        return found
+
+    assert docs('def f(x):\n    """New doc."""\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """New doc."""\n    return x + 1\n') == {"m.py"}  # one hunk, code and doc
+    assert docs('def f(x):\n    """Old doc."""\n    # why\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """Old doc."""\n    return x + 1\n') == set()
+    assert docs('def f(x):\n    """Old doc."""\n\n    return x\n') == set()  # a blank line
+    assert docs("# Title\n\nMore text.\n", "# Title\n\nText.\n", "README.md") == set()  # prose is not code
+    # a diff with context lines: each changed line is placed by its own number
+    found = set()
+    after = 'def f(x):\n    """New doc."""\n    return x\n'
+    d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/m.py", "b/m.py", n=3, lineterm=""))
+    test_impact.code_changes(d, {"m.py": old}.get, {"m.py": after}.get, docs=found)
+    assert found == {"m.py"}
+    rs = "#[allow(unused)]\nfn f() {}\n"
+    assert docs(rs.replace("unused", "dead_code"), rs, "a.rs") == set()  # a lint suppression is not documentation
+    assert docs("/// Doc.\nfn f() {}\n", "/// Old.\nfn f() {}\n", "a.rs") == {"a.rs"}
+    # a deleted file's documentation went too
+    found: set[str] = set()
+    test_impact.code_changes("--- a/m.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-def f(x):\n-    \"\"\"Old doc.\"\"\"\n-    return x\n",
+                             {"m.py": old}.get, lambda p: None, docs=found)
+    assert found == {"m.py"}
+
+
 def test_added_code_counts_without_the_comments_and_blank_lines_beside_it():
     """A hunk that only adds code keeps just its code lines: the doc comment above a new method and
     the blank line after it are no change to the code outside every function. A hunk that takes
