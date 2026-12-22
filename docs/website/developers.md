@@ -9,26 +9,31 @@ integration. Mirrors Graphify's Developers/Quickstart/Docs pages.*
 
 ```bash
 # 1. Install the CLI (bundled local database included)
-uv tool install falkordb-auryn        # or: pipx install falkordb-auryn
+uv tool install --python 3.12 "falkordb-auryn[embedded]"   # or, on Python 3.12+: pipx install "falkordb-auryn[embedded]"
 
-# 2. Register it with your coding agent + pick a backend
+# 2. Inside your repo: register it with your coding agent, pick a backend, index the repo
 auryn install
 ```
 
-`auryn install` asks one question — **how should it run FalkorDB?**
+`auryn install` asks a few short questions, and Enter takes each default:
 
-- **Local (recommended)** — a bundled, serverless database (falkordb-lite) that starts on demand. No
-  server, no Docker, no account.
-- **Remote** — an existing/shared FalkorDB (host, port, credentials).
+- **How should it run FalkorDB?** **Local (recommended)** — a bundled, serverless database
+  (falkordb-lite) that starts on demand: no server, no Docker, no account. Or **Remote** — an
+  existing/shared FalkorDB (host, port, credentials).
+- **When should the graph be refreshed?** On commit (default), on save, or manually.
+- **Collect full Git history and public GitHub data?** Off by default.
+- **Index this repo now?** Yes by default, when it runs inside a git repository.
 
 It then registers the Auryn MCP server **user-scoped** with every detected agent (e.g. Claude Code,
-via `claude mcp add -s user`) and installs its skill. It writes only to `~/.auryn` and your agent's
-own config — **never your repository**.
+via `claude mcp add -s user`), installs its Claude Code skill, and builds the graph of the repo it runs
+in. Apart from the index, it writes only to `~/.auryn` and your agent's own config; indexing a repo with
+the on-commit refresh adds Auryn's resync block to that repo's git hooks.
 
 Non-interactive:
 
 ```bash
-auryn install -y                                       # auto-select local, no prompts
+auryn install -y                                       # auto-select local, no prompts, index this repo
+auryn install -y --no-index                            # …without indexing the repo it runs in
 auryn install -y --backend remote --host db --port 6400  # non-interactive remote
 ```
 
@@ -41,16 +46,24 @@ Prerequisites: `uv` (or `pipx`/`pip`). Local backend has a wheel for Linux and m
 ### 1. Install and register
 
 ```bash
-uv tool install falkordb-auryn
-auryn install          # choose "Local", let it register with Claude Code
+uv tool install --python 3.12 "falkordb-auryn[embedded]"
+cd ~/work/acme-app
+auryn install          # choose "Local", let it register with Claude Code and index this repo
 ```
 
 You'll see something like:
 
 ```
+Semantic embeddings: on (built in the background on every ingest)
+Resync trigger: commit (a git hook resyncs on each commit)
+Git information: off
 Backend: local bundled falkordb-lite (starts on demand; no server/Docker)
-Registered auryn with claude-code (user scope); skill → ~/.claude/skills/auryn
-Restart your agent, then ask a structural question — it indexes the repo on first use.
+Registered Auryn with claude-code (user scope); skill → ~/.claude/skills/auryn
+Indexing /home/you/work/acme-app ...
+Indexed acme-app in 1 s: 60 python files, 2 ci files, 1,108 functions and methods.
+Resync on commit: git hooks installed (a failed resync is logged to /home/you/.auryn/run/resync.log).
+Restart your agent, then ask a structural question, for example: "Which functions in this repo are called from the most places?"
+Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.
 ```
 
 ### 2. Open your repo in your agent and ask something structural
@@ -63,8 +76,8 @@ $ cd ~/work/acme-app && claude
 Behind the scenes the agent runs:
 
 ```
-auryn_status()            # no graph for this repo yet
-index_repository(".")          # one-time build (local DB starts automatically)
+auryn_status()            # the graph `auryn install` built; in a repo without one,
+                          # index_repository(".") builds it once
 locate("chargeCard") → id
 related(node_id, direction="in")    # precise answer, with node ids + file paths
 ```
@@ -102,7 +115,7 @@ uv tool uninstall falkordb-auryn    # remove the binary
 
 | Command | What it does |
 |---|---|
-| `auryn install [-y] [--backend local\|remote]` | Pick a backend, register the MCP server + skill with detected agents |
+| `auryn install [-y] [--backend local\|remote]` | Pick a backend, register the MCP server + skill with detected agents, index the repo it runs in |
 | `auryn uninstall [--purge]` | Reverse install; `--purge` also deletes `~/.auryn` |
 | `auryn ingest dir <path>` | Ingest every supported language under a directory (graph per dir; `auryn ingest --graph-name <g> dir <path>` to override) |
 | `auryn ingest repo <uri> [--ref …]` | Ingest a git repository at a ref |
@@ -167,7 +180,8 @@ Plus cross-tier seams for **Kendo/ASP.NET MVC views → C# controllers** and **C
 ## Agent integration
 
 `auryn install` auto-detects installed agents and registers the MCP server **user-scoped**, so
-every project you open gets its own graph with no per-repo setup. Claude Code is wired via its
+every project you open gets its own graph: the repo you install from right away, any other on first
+use. Claude Code is wired via its
 `claude mcp add -s user` CLI today; the adapter design is per-agent, so more assistants (Cursor, etc.)
 slot in without changing the flow.
 

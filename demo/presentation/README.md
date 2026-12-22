@@ -42,7 +42,7 @@ done
 ## 1. Install
 
 ```bash
-uv run auryn install -y      # bundled FalkorDB (no Docker) + register the MCP server with agents
+uv run auryn install -y --no-index   # bundled FalkorDB (no Docker) + register the MCP server with agents
 ```
 
 - **Say:** one command — it picks a backend (a *bundled* FalkorDB, nothing to run) and registers

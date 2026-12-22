@@ -58,12 +58,16 @@ flowchart LR
 
 ## Quickstart
 
-Two commands, zero infrastructure. You'll be looking at a real graph in about a second. Requires **Python 3.12 or newer**.
+Two commands, zero infrastructure. You'll be looking at a real graph in about a second. [uv](https://docs.astral.sh/uv/) brings its own Python 3.12, so this works whatever Python your system has.
 
 ```bash
-pip install falkordb-auryn
+uv tool install --python 3.12 "falkordb-auryn[embedded]"
 auryn quickstart
 ```
+
+No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install "falkordb-auryn[embedded]"`.
+
+If your shell cannot find `auryn`, run it by its full path this once: `~/.local/bin/auryn quickstart`. To fix it for good, run `uv tool update-shell` and open a new terminal.
 
 This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
 
@@ -81,17 +85,26 @@ Find a path between any two symbols and the viewer shows every hop, with the edg
 
 The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
 
-> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database is fetched automatically on first `auryn quickstart` on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. For an isolated tool install, include the DB up front: `uv tool install "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
+> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database comes with the `embedded` extra (without it, it is fetched on first `auryn quickstart`) on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
 
 ## Connect your agent
 
-The viewer is a one-shot look. The real payoff is your agent querying the graph itself. Install once:
+The viewer is a one-shot look. The real payoff is your agent querying the graph itself. Run this once, inside your repo:
 
 ```bash
 auryn install
 ```
 
-This asks for a FalkorDB backend, **local** (bundled server, starts on demand) or **remote** (host, port, credentials), and how to keep the graph fresh (manual, on commit, or on save). It then registers the `auryn` MCP server and skill with every agent it detects. It writes only to `~/.auryn` and the agent's own config. Nothing is written to your repositories.
+It asks a few short questions, and Enter takes each default:
+
+- the FalkorDB backend: **local** (bundled server, starts on demand) or **remote** (host, port, credentials);
+- how to keep the graph fresh: on commit, on save, or manual;
+- whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
+- whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).
+
+It then registers the `auryn` MCP server with every agent it detects (Claude Code also gets a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
+
+Apart from the index, `auryn install` writes only to `~/.auryn` and the agent's own config. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. `--no-index` skips the index.
 
 On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
 
@@ -108,13 +121,12 @@ from **Customizations > Marketplace**. See [the plugin README](antigravity-plugi
 setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
 from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
 
-Restart your agent and ask:
+Restart your agent once the index is done, and ask:
 
 > **You:** What breaks if I change the signature of `charge_card`?
 
 ```text
-● auryn_status()          → no graph for this repo yet
-● index_repository(path=".")   → indexed: functions, calls, endpoints, inheritance
+● auryn_status()          → this repo's graph is ready
 ● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
 ● related(node_id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
