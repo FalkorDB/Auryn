@@ -709,10 +709,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     failed_ids = {_PARAMS.sub("", r) for r in failed}
     failing = {n for n, rids in ids_of.items() if rids & failed_ids}
     # part of the suite only: a test run under parameter cases may have had others, whose edges stay
-    # nor does a skipped run (no case of it ran here): another environment's coverage of it stays
-    only_skipped = {_PARAMS.sub("", r) for r in unmeasured}
+    # nor does a run in which an id of the test was skipped (none of its cases ran here): the
+    # coverage an earlier run, or another environment, recorded of it stays, and this run's adds
     replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
-               and (complete or n not in cases) and not ids_of[n] <= only_skipped]
+               and (complete or n not in cases) and not ids_of[n] & skipped_ids]
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
              "skipped": still_skipped(n, ids_of[n])} for n in ids_of]
     for row in rows:  # each id's new time, else its last one

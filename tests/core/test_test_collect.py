@@ -937,6 +937,13 @@ def test_pytest_a_test_whose_every_case_was_skipped_is_recorded_unmeasured(tmp_p
             "tests/test_a.py::test_skip_then_teardown_error"} <= set(out.measured)
 
 
+def test_two_runners_coverage_of_one_test_is_merged():
+    # one environment ran the test through, another skipped it part way: both runs' lines stay
+    into = {"t.py::test_x": {"a.py": {1, 2, 3}}}
+    test_collect._merge_coverage(into, {"t.py::test_x": {"a.py": {1}, "b.py": {9}}, "t.py::test_y": {}})
+    assert into == {"t.py::test_x": {"a.py": {1, 2, 3}, "b.py": {9}}, "t.py::test_y": {}}
+
+
 def test_pytest_a_run_whose_every_test_was_skipped_is_recorded(tmp_path, monkeypatch):
     # nothing ran, so there may be no coverage at all: still a result, not "pytest recorded none"
     pytest.importorskip("pytest_cov")

@@ -612,6 +612,28 @@ def test_a_skipped_test_seen_to_run_without_coverage_loses_its_mark(graph, tmp_p
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
+def test_a_run_skipping_one_id_of_an_inherited_test_keeps_its_coverage(graph, tmp_path):
+    """Two subclasses share a test method (one node, two runner ids). A run that ran one and skipped
+    the other adds the one's coverage; what the other covered when it last ran stays."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    base, sub = "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::TestMore::test_perimeter"
+    test_impact.ingest_coverage(graph, {base: COVERAGE[base], sub: COVERAGE[base]}, measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # iterators, as a caller may pass them: each is read more than once
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {}},
+                                unmeasured=iter([sub]), measured=iter([base]))
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    assert sub in test_impact.select_tests(graph, {}).tests
+    # both ran: the run replaces what they covered
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {"pkg/tests/test_lib.py": {10}}},
+                                measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] not in _covers(graph)
+
+
 def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
     """Some languages put the signature in a function's id: changing it rebuilds the node under a
     new id. Its coverage moves to the one function of that name left in the same file."""

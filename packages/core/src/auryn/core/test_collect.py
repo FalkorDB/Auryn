@@ -784,11 +784,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             cov.setdefault(f, {})
         ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
         for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
-            if u not in ran_bare and u not in out.coverage:  # (another runner's run of it stays)
+            if u not in ran_bare:
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok
-        out.coverage.update(cov)
+        _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
 
@@ -830,6 +830,15 @@ def _junit_key(nodeid: str) -> tuple[str, str]:
     names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
     names[-1] += bracket + params
     return ".".join(names[:-1]), names[-1]
+
+
+def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[str, set[int]]]) -> None:
+    """Add `more`'s coverage to `into`, by test, file and line: two runners recording one test (two
+    environments) each add what their run of it ran, rather than the last one replacing it."""
+    for rid, files in more.items():
+        dst = into.setdefault(rid, {})
+        for path, lines in files.items():
+            dst.setdefault(path, set()).update(lines)
 
 
 def _junit_module_id(case, cwd: str) -> str | None:
