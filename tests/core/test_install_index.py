@@ -1,0 +1,538 @@
+"""The index `auryn install` starts for the git repository it runs in (cli.install,
+lifecycle.index_command, index_in_background and BackgroundIndex.follow): which folder, on whose
+word, with which command, how long it is waited for -- and that it leaves the repo registered,
+which is what the SessionStart hook waits for before it speaks.
+
+conftest's `background_index_requests` stands a recorder in for the detached start in every test
+(the suite runs inside this repository): the index it "starts" is still running however long it
+is followed. Tests of how an index ends put their own stand-in there. One runs the started command
+in this process instead, against the test graph; one calls the real start, with a stand-in
+interpreter."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from click.testing import CliRunner
+
+import auryn.cli as cli_module
+from auryn.cli import cli
+from auryn.core import lifecycle, plugins, session_hook
+from auryn.core.app_config import AgentRegistration, RepoRegistration, load_config, register_repo
+from auryn.core.home import index_log_path
+from auryn.core.lifecycle import BackgroundIndex
+from auryn.core.lifecycle import index_in_background  # the real one: see conftest's background_index_requests
+
+# Every option an interactive `install` would otherwise prompt for, so the one prompt left is the index's.
+_ANSWERED = ("--host", "db", "--port", "6400", "--username", "u", "--password", "p", "--git-info", "off")
+_MANUAL = (*_ANSWERED, "--trigger", "manual")
+
+_STILL_RUNNING = "Restart your agent once the index is done, then ask a structural question."
+_HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
+_NOTHING_INDEXED = "it indexes the repo on first use"
+
+
+class _Agent:
+    """A detected agent that registers without touching any real agent's config."""
+
+    name = "fake"
+
+    def detect(self):
+        return True
+
+    def register(self, server_command):
+        return AgentRegistration(name=self.name, scope="user", server_name="auryn")
+
+    def deregister(self, reg):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _machine(tmp_path, monkeypatch):
+    """One detected agent, no repository above the test's folder (wherever pytest keeps it), so a
+    plain folder in it is outside every work tree, and no database to read a finished index's
+    function count from: the closing line then leaves that number out."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr("auryn.core.install.default_adapters", lambda: [_Agent()])
+
+    def no_database(config):
+        raise ConnectionError("no database in this test")
+
+    monkeypatch.setattr("auryn.cli.connect", no_database)
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", *args],
+        cwd=cwd, check=True, capture_output=True,
+    )
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    _git(path, "init", "-q")
+    (path / "billing.py").write_text("def charge(amount):\n    return amount\n")
+    _git(path, "add", ".")
+    _git(path, "commit", "-q", "-m", "init")
+    return path.resolve()
+
+
+def _install(*args: str, input: str | None = None):
+    # --backend remote: native Windows has no local backend for -y to pick
+    return CliRunner().invoke(cli, ["install", "--backend", "remote", *args], input=input)
+
+
+def _shown(*args: str) -> str:
+    """An `auryn` command as `install` prints it for the user to run."""
+    return plugins._shell_command(["auryn", *args])
+
+
+def _index_that(monkeypatch, follow) -> list[list[str]]:
+    """Stand an index in for the one `install` starts: `follow(seconds, progress)` is how it goes
+    while it is watched. Returns the list the started commands are recorded in."""
+    started: list[list[str]] = []
+
+    def start(args):
+        started.append(args)
+        return SimpleNamespace(follow=follow)
+
+    monkeypatch.setattr(lifecycle, "index_in_background", start)
+    return started
+
+
+# -- which folder, on whose word ------------------------------------------------------------------
+
+def test_yes_indexes_the_work_tree_it_runs_in(tmp_path, monkeypatch, background_index_requests):
+    """With `-y`, `install` starts an index of the repo it runs in: its top folder, from any folder inside it."""
+    repo = _repo(tmp_path / "shop")
+    (repo / "pkg").mkdir()
+    monkeypatch.chdir(repo / "pkg")
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+    assert f"Indexing {repo} ...\n" in result.output
+
+
+@pytest.mark.parametrize("args, answer, indexed", [
+    (("-y",), None, True),
+    (("-y", "--no-index"), None, False),
+    (("-y", "--no-agents"), None, False),  # no agent session is being set up: only when asked to
+    (("-y", "--no-agents", "--index"), None, True),
+    (_MANUAL, "\n", True),  # the prompt's default
+    (_MANUAL, "n\n", False),
+    ((*_MANUAL, "--index"), None, True),
+    ((*_MANUAL, "--no-index"), None, False),
+])
+def test_the_index_is_the_users_call(tmp_path, monkeypatch, background_index_requests, args, answer, indexed):
+    """One question, default yes; `-y` answers it; `--index/--no-index` answer it up front."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    result = _install(*args, input=answer)
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == ([["ingest", "dir", str(repo)]] if indexed else [])
+    assert (f"Index this repo now ({repo})?" in result.output) == (answer is not None)
+    if not indexed and "--no-agents" not in args:  # nothing was started: the agent still indexes it
+        assert _NOTHING_INDEXED in result.output
+
+
+@pytest.mark.parametrize("trigger, said, unsaid", [
+    ("commit", "It builds the repo's code graph and adds Auryn's resync block to the repo's git hooks. [Y/n]",
+     "watcher"),
+    ("save", "It builds the repo's code graph; a background watcher then resyncs it when its files change. [Y/n]",
+     "git hooks"),
+    ("manual", "It builds the repo's code graph. [Y/n]", "git hooks"),
+])
+def test_the_question_says_what_a_yes_does_to_the_repo(tmp_path, monkeypatch, trigger, said, unsaid):
+    """An index wires the resync trigger, and with `commit` that writes into the repo's git hooks:
+    the question says so before the yes, for the trigger this install sets."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    result = _install(*_ANSWERED, "--trigger", trigger, input="n\n")
+
+    assert result.exit_code == 0, result.output
+    [question] = [line for line in result.output.splitlines() if line.startswith("Index this repo now")]
+    assert question.startswith(f"Index this repo now ({repo})? {said}") and unsaid not in question
+
+
+def test_outside_a_repository_nothing_is_indexed_and_one_line_says_how_to(tmp_path, monkeypatch,
+                                                                         background_index_requests):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.chdir(plain)
+
+    result = _install(*_MANUAL, input="")  # no question either: there is nothing to ask about
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == []
+    assert "Index this repo now" not in result.output
+    assert "No repo indexed: this folder is not inside a project's git repository." in result.output
+    assert "auryn ingest dir PATH" in result.output and _NOTHING_INDEXED in result.output
+
+
+def test_the_home_folder_is_never_the_repo(tmp_path, monkeypatch, background_index_requests):
+    """Dotfiles kept in git make the home directory a work tree, and every folder below it that
+    has no repository of its own a part of it. `install` run there indexes nothing, rather than
+    the whole home."""
+    home = _repo(tmp_path / "home")
+    (home / "notes").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
+    monkeypatch.chdir(home / "notes")
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == []
+    assert "auryn ingest dir PATH" in result.output
+
+
+# -- with which command ---------------------------------------------------------------------------
+
+def test_a_repo_without_a_graph_gets_the_agents_own_index(tmp_path):
+    repo = _repo(tmp_path / "shop")
+
+    assert lifecycle.index_command(repo) == ("index", str(repo), ["ingest", "dir", str(repo)])
+
+
+def test_a_registered_repo_is_resynced_where_it_is_registered(tmp_path, monkeypatch):
+    """A repo ingested into a graph of its own choosing keeps it: a second install runs `sync`,
+    which reads the registration, where `ingest dir` would build a second graph under the default
+    name and re-register the repo to it. A linked worktree reads its main checkout's graph, so
+    that checkout is what gets resynced. Its graph is there already: nothing is asked, and nothing
+    is waited for."""
+    main = _repo(tmp_path / "shop")
+    other = (tmp_path / "shop-wt").resolve()
+    _git(main, "worktree", "add", "-q", "-b", "wt", str(other))
+    registration = RepoRegistration(local_dir=str(main), graph_name="shared", project_name="shop-api")
+    register_repo(registration)
+
+    for work_tree in (main, other):
+        assert lifecycle.index_command(work_tree) == ("resync", str(main), ["sync", str(main)])
+
+    def never_followed(seconds, progress):
+        raise AssertionError("a resync is not waited for")
+
+    started = _index_that(monkeypatch, never_followed)
+    monkeypatch.chdir(other)
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert started == [["sync", str(main)]]
+    assert f"{main} is already indexed: resyncing it in the background (log: {index_log_path()})." in result.output
+    assert _shown("sync", str(main)) in result.output
+    assert _HAS_A_GRAPH in result.output
+    assert load_config().repos == (registration,)
+
+    result = _install(*_MANUAL, input="")  # an interactive install: no question to answer
+
+    assert result.exit_code == 0, result.output
+    assert started == [["sync", str(main)]] * 2 and "Index this repo now" not in result.output
+
+
+# -- how long it is waited for, and what is said when it ends ---------------------------------------
+
+def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_path, monkeypatch):
+    """The usual run: the index ends while `install` follows it. `install` then says what was
+    indexed, from the index's own report, and that the agent can be restarted now."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    shown = []
+    monkeypatch.setattr(cli_module, "_show_progress", shown.append)
+
+    def follow(seconds, progress):
+        assert seconds == 60
+        progress(["2026-12-22 10:00:00,000 INFO [auryn.ingest] Detected 3 python file(s) -- ingesting"])
+        progress([])
+        progress(["Ingested 'shop' (0123456789ab) in 0.40s",
+                  "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)  [deep: async]",
+                  "  docker: nodes +2/-0/~0, edges +1/-0/~0 (1 parsed, 0 cached)",
+                  "Totals: nodes +23/-0/~0, edges +31/-0/~0"])
+        register_repo(RepoRegistration(local_dir=str(repo)))  # an index's last step
+        return 0
+
+    started = _index_that(monkeypatch, follow)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert started == [["ingest", "dir", str(repo)]]
+    assert re.search(r"^Indexed shop in \d+ s: 3 python files, 1 docker file\.$", result.output, re.M), result.output
+    assert _HAS_A_GRAPH + '"Which functions in this repo are called from the most places?"\n' in result.output
+    assert "Another repo: run `auryn ingest dir .` in it" in result.output
+    # the live line: the time so far and the log's latest message, without the logger's prefix; cleared at the end
+    assert re.fullmatch(r"  \d+ s  Detected 3 python file\(s\) -- ingesting", shown[0]) and shown[1] == shown[0]
+    assert shown[2].endswith("Totals: nodes +23/-0/~0, edges +31/-0/~0") and shown[-1] is None
+
+
+def test_an_index_still_running_when_the_wait_ends_is_left_to_finish(tmp_path, monkeypatch,
+                                                                    background_index_requests):
+    """A big repo: `install` stops following after a minute and returns, the index runs on. A
+    session opened before the index registers the repo gets no word from the hooks, so the closing
+    line says to wait for the index, and how to tell that it is done."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+    assert ("Still indexing after 60 s: it goes on in the background. "
+            f"It is done when the log ({index_log_path()}) shows `Totals:`.\n") in result.output
+    assert _STILL_RUNNING + " A session opened earlier may never be reminded to use the graph.\n" in result.output
+    assert "Indexed shop" not in result.output
+
+
+def test_ctrl_c_stops_the_wait_not_the_index_or_the_install(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def interrupted(seconds, progress):
+        raise KeyboardInterrupt
+
+    _index_that(monkeypatch, interrupted)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output  # the install was done before the wait began
+    assert "Stopped waiting: the index goes on in the background." in result.output
+    assert _STILL_RUNNING in result.output and "Aborted" not in result.output
+
+
+def test_no_wait_starts_the_index_and_returns(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def never_followed(seconds, progress):
+        raise AssertionError("--no-wait follows nothing")
+
+    started = _index_that(monkeypatch, never_followed)
+
+    result = _install("-y", "--no-wait")
+
+    assert result.exit_code == 0, result.output
+    assert started == [["ingest", "dir", str(repo)]]
+    assert f"Indexing {repo} in the background. It is done when the log ({index_log_path()}) shows" in result.output
+    assert _shown("ingest", "dir", str(repo)) in result.output
+    assert _STILL_RUNNING in result.output
+
+
+@pytest.mark.parametrize("registered_anyway", [False, True])
+def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registered_anyway):
+    """The agents are registered by the time the index runs, so an index that fails leaves the
+    install done: exit code 0, the agent on record, the end of the index's log and the command to
+    run again. An index that registered the repo before it failed (one language of several, or its
+    deep pass) left a graph a session will find: that is said, with the failure."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def fails(seconds, progress):
+        progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused"])
+        if registered_anyway:
+            register_repo(RepoRegistration(local_dir=str(repo)))
+        return 1
+
+    _index_that(monkeypatch, fails)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert [a.name for a in load_config().agents] == ["fake"]
+    assert f"Run it again with:  {_shown('ingest', 'dir', str(repo))}" in result.output
+    if registered_anyway:
+        assert "Indexed shop in " in result.output and _HAS_A_GRAPH in result.output
+        assert f"Part of the index failed (exit code 1): see {index_log_path()}." in result.output
+    else:
+        assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
+        assert "  ConnectionError: Connection refused\n" in result.output
+        assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypatch, registered):
+    """A start that fails leaves the install done too: exit code 0, the agent on record, and the
+    command to run by hand -- the one that would have been started."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    if registered:
+        register_repo(RepoRegistration(local_dir=str(repo), graph_name="shared"))
+
+    def no_process(args):
+        raise OSError("Resource temporarily unavailable")
+
+    monkeypatch.setattr(lifecycle, "index_in_background", no_process)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert [a.name for a in load_config().agents] == ["fake"]
+    assert f"Could not start indexing {repo} (OSError: Resource temporarily unavailable)" in result.output
+    assert (_shown("sync", str(repo)) if registered else _shown("ingest", "dir", str(repo))) in result.output
+    assert _NOTHING_INDEXED in result.output  # nothing was started
+
+
+def test_the_live_line_is_drawn_on_a_terminal_only(monkeypatch):
+    """The wait's live line rewrites one terminal line, cut to the terminal's width, and is wiped
+    when the wait ends. Output that is not a terminal (a pipe, an agent's shell, CI) gets none of it."""
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("shutil.get_terminal_size", lambda: os.terminal_size((20, 24)))
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    cli_module._show_progress("  3 s  Detected 60 python file(s) -- ingesting")
+    cli_module._show_progress(None)
+    # 19 columns of a 20-column terminal, so the cursor never wraps to the next line
+    assert terminal.getvalue() == "\r" + "  3 s  Detected 60 " + "\r" + " " * 19 + "\r"
+
+    piped = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", piped)
+    cli_module._show_progress("  3 s  Detected 60 python file(s) -- ingesting")
+    cli_module._show_progress(None)
+    assert piped.getvalue() == ""
+
+
+# -- the index itself: followed, started, and what it leaves behind ----------------------------------
+
+class _Process:
+    """A process that writes to `log` as it is polled: one entry of `steps` per poll, each the
+    text it appends and the exit code it then has (None while it runs)."""
+
+    def __init__(self, log: Path, steps):
+        self.log, self.steps = log, iter(steps)
+
+    def poll(self):
+        text, code = next(self.steps)
+        with open(self.log, "a") as log:
+            log.write(text)
+        return code
+
+
+def test_following_an_index_hands_over_its_lines_until_it_ends(tmp_path):
+    """Following an index reads what it wrote after its own start in the log: whole lines only while
+    it runs (the half-written one comes with the rest of it), then everything once it has ended."""
+    log = tmp_path / "index.log"
+    log.write_text("--- an earlier run\nTotals: of the earlier run\n--- this run\n")
+    index = BackgroundIndex(_Process(log, [("Detected 3 py", None), ("thon file(s)\nFinished\n", None),
+                                           ("", None), ("Totals: nodes +5\nno line end", 3)]),
+                            log, log_start=log.stat().st_size)
+    seen = []
+
+    assert index.follow(30, seen.append) == 3
+    assert seen == [[], ["Detected 3 python file(s)", "Finished"], [], ["Totals: nodes +5", "no line end"]]
+
+
+def test_following_an_index_gives_up_when_the_time_is_up(tmp_path):
+    log = tmp_path / "index.log"
+    log.write_text("")
+    index = BackgroundIndex(SimpleNamespace(poll=lambda: None), log, log_start=0)
+    began = time.monotonic()
+
+    assert index.follow(0.3) is None
+    assert 0.3 <= time.monotonic() - began < 5
+    assert index.follow(0) is None  # no time to give: one look, no wait
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in interpreter is a shell script; sessions are POSIX")
+def test_the_index_starts_in_a_session_of_its_own_with_its_output_in_the_index_log(tmp_path, monkeypatch):
+    """The real start: this interpreter with `-P -m auryn` and the command, in a session of its
+    own so it outlives `install` (and a Ctrl-C at the terminal), and whatever it prints in the index
+    log under a line naming the command. The interpreter is a stand-in that prints its session, its
+    pid and its arguments; following it gives that line and its exit code."""
+    args = ["ingest", "dir", str(tmp_path / "shop")]
+    report = "import json, os, sys; print(json.dumps([os.getsid(0), os.getpid(), sys.argv[1:]]), flush=True)"
+    stand_in = tmp_path / "python"
+    stand_in.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(report)} \"$@\"\n")
+    stand_in.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(stand_in))
+    seen = []
+
+    started = index_in_background(args)
+
+    assert started.follow(60, seen.extend) == 0
+    header, printed = index_log_path().read_text().splitlines()
+    assert header.startswith("--- ") and header.endswith(" auryn " + shlex.join(args))
+    assert seen == [printed]  # its own output: the header is before where it starts in the log
+    session, pid, argv = json.loads(printed)
+    assert argv == ["-P", "-m", "auryn", *args]
+    assert session == pid == started.process.pid != os.getsid(0)
+
+
+def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
+    """The point of it: before `install`, the SessionStart hook has nothing to say in a repo (no
+    graph is registered for it); after it, the hook names the graph -- in the first session, where
+    an agent used to index the repo only after its first question. The command `install` starts is
+    run here in this process, against the test graph, with its output in the index log.
+
+    The index is the agent's own: the folder's default graph, the folder's name as the project,
+    the install-wide trigger wired. `install` sums it up from that output and from the graph. A
+    second install resyncs it and changes nothing."""
+    from auryn.core import hooks
+    from auryn.core.deepen import daemon as deepen_daemon
+    from auryn.core.graph_client import FalkorDBConfig, GraphWriter
+    from auryn.core.project import default_graph_name
+
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    session = json.dumps({"session_id": "s", "cwd": str(repo), "source": "startup"})
+    runs = []
+
+    def run_here(args):
+        ran = CliRunner().invoke(cli, args)
+        runs.append((args, ran))
+        log = index_log_path()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as out:
+            out.write(f"--- auryn {shlex.join(args)}\n".encode())
+            start = out.tell()
+            out.write(ran.output.encode())
+        return BackgroundIndex(SimpleNamespace(poll=lambda: ran.exit_code), log, start)
+
+    monkeypatch.setattr(lifecycle, "index_in_background", run_here)
+    monkeypatch.setattr("auryn.cli._ingest_writer", lambda ctx, graph_name: GraphWriter(graph))  # `ingest dir`
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())  # `sync`, the count
+    monkeypatch.setattr("auryn.cli.connect", lambda config: graph)
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a, **k: None)
+    monkeypatch.setattr(deepen_daemon, "daemon_supported", lambda: False)  # deepen here, start no daemon
+
+    assert session_hook.session_start(session) == ""
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    said = session_hook.session_start(session)
+    assert said.startswith("[auryn] shop has an Auryn code graph."), [ran.output for _, ran in runs]
+    [(args, indexed)] = runs
+    assert args == ["ingest", "dir", str(repo)] and indexed.exit_code == 0, indexed.output
+    assert graph.ro_query("MATCH (f:Function {name: 'charge'}) RETURN count(f)").result_set == [[1]]
+    registration = RepoRegistration(local_dir=str(repo), graph_name=default_graph_name(repo), filters=(),
+                                    include_deps=False)
+    assert load_config().repos == (registration,)
+    assert hooks.is_installed(repo)  # the `commit` trigger, as after an agent's `index_repository`
+    assert re.search(r"^Indexed shop in \d+ s: 1 python file, 1 function\.$", result.output, re.M), result.output
+    assert _HAS_A_GRAPH in result.output
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"{repo} is already indexed: resyncing it" in result.output
+    args, resynced = runs[1]
+    assert args == ["sync", str(repo)] and resynced.exit_code == 0, resynced.output
+    assert "Totals: nodes +0/-0/~0, edges +0/-0/~0" in resynced.output
+    assert load_config().repos == (registration,)
+    assert session_hook.session_start(session) == said

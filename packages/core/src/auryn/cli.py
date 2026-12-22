@@ -688,14 +688,26 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
               help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
+@click.option("--index/--no-index", "index", default=None,
+              help="Index the git repository this command runs in, so the first agent session there starts "
+                   "with a graph (a repo that is already indexed is resynced). Prompted for if omitted "
+                   "(default: yes; with --no-agents: no).")
+@click.option("--wait/--no-wait", "wait", default=True,
+              help="Follow that index for up to a minute and show its progress, so the agent is restarted "
+                   "once the repo has a graph. The index is a process of its own and runs on either way; "
+                   "--no-wait returns at once (for scripts).")
 @click.option("--yes", "-y", is_flag=True, default=False,
-              help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
+              help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all "
+                   "prompts. Indexes the repository it runs in unless --no-index is given.")
 def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, agents,
-            yes) -> None:
+            index, wait, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
-    Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
-    never your repo. Re-runnable."""
+    Windsurf, Gemini CLI), user-scoped. Run inside a git repository, it also indexes that repo, so
+    the first agent session there starts with a graph (--no-index to skip): the index is a process
+    of its own, which install follows for up to a minute (--no-wait to return at once).
+    Writes only to ~/.auryn and the agent's own config; indexing a repo with the `commit` trigger
+    adds Auryn's resync block to that repo's git hooks. Re-runnable."""
     import tomllib
 
     from auryn.core import watcher
@@ -728,6 +740,14 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             "Collect full Git history and public GitHub issues, pull requests, releases, and tags?",
             default=saved.git_info_enabled,
         ) else "off")
+    repo = None if index is False else _repo_to_index()
+    plan = None if repo is None else _index_plan(repo)
+    if index is None:
+        # An install that leaves the agents alone (--no-agents: CI, a scratch home) indexes only
+        # when asked to: no agent session is being set up for the graph to be ready for. A repo
+        # that has a graph is resynced without a question, as a commit there would resync it.
+        index = agents and (plan is None or plan[0] == "resync" or yes
+                            or click.confirm(_index_question(repo, trigger), default=True))
     was_git_info_enabled = load_config().git_info_enabled
     if agents and os.environ.get("AURYN_HOME"):
         # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
@@ -761,10 +781,180 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
-        click.echo("Restart your agent, then ask a structural question — it indexes the repo on first use.")
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
         click.echo(f"  claude mcp add -s user auryn -- {' '.join(default_server_command())}")
+    # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
+    state = None
+    if index and plan is not None:
+        state = _index_repo(repo, plan, wait)
+    elif index:
+        click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
+                   "`auryn ingest dir PATH`, or let your agent do it on first use.")
+    if agents and config.agents:
+        click.echo({
+            None: "Restart your agent, then ask a structural question — it indexes the repo on first use.",
+            # Claude Code's hooks speak in a session that starts once the repo is registered: the
+            # index registers it as its last step.
+            "building": "Restart your agent once the index is done, then ask a structural question. A session "
+                        "opened earlier may never be reminded to use the graph.",
+            "ready": "Restart your agent, then ask a structural question, for example: "
+                     '"Which functions in this repo are called from the most places?"',
+        }[state])
+        if state:
+            click.echo("Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.")
+
+
+# How long `install` follows the index it started before leaving it to finish in the background (see
+# _index_repo): time for the first pass over a mid-size repo, and short enough that an `install -y`
+# run by a script or an agent ends well inside a two-minute command limit.
+_INDEX_WAIT_SECONDS = 60
+
+
+def _repo_to_index():
+    """The folder `install` offers to index: the top of the git work tree it runs in, or None
+    outside one. Never the home directory: with dotfiles kept in git there, every folder below it
+    that has no repository of its own counts as part of that one."""
+    from pathlib import Path
+
+    try:
+        top = _git(Path.cwd(), "rev-parse", "--show-toplevel")
+    except OSError:  # no git on this machine, or a working directory that is gone
+        return None
+    if not top:
+        return None
+    top = Path(top).resolve()
+    return None if top == Path.home().resolve() else top
+
+
+def _index_plan(repo) -> tuple[str, str, list[str]]:
+    """What `install` runs to index `repo` (see lifecycle.index_command). A registry that can't
+    say whether the repo has a graph counts as "it has none": the index then makes one."""
+    from auryn.core import lifecycle
+
+    try:
+        return lifecycle.index_command(repo)
+    except Exception:  # noqa: BLE001 -- the install goes on; the index reports what is wrong
+        return "index", str(repo), ["ingest", "dir", str(repo)]
+
+
+def _index_question(repo, trigger: str) -> str:
+    """The yes/no question `install` asks before it indexes `repo`: what a yes does there, which
+    depends on the resync trigger the index will wire."""
+    also = {
+        "commit": " and adds Auryn's resync block to the repo's git hooks",
+        "save": "; a background watcher then resyncs it when its files change",
+        "manual": "",
+    }[trigger]
+    return f"Index this repo now ({repo})? It builds the repo's code graph{also}."
+
+
+def _index_repo(repo, plan, wait: bool) -> str | None:
+    """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
+    say how it went. Returns "ready" when an agent session started now finds the repo's graph,
+    "building" when the index is still running, and None when it failed or couldn't be started,
+    with the command to run by hand: the install itself has succeeded by now, so this never raises."""
+    import time
+
+    from auryn.core import lifecycle, session_hook
+    from auryn.core.home import index_log_path
+    from auryn.core.plugins import _shell_command
+
+    what, folder, args = plan
+    again = f"Run it again with:  {_shell_command(['auryn', *args])}"
+    try:
+        started = lifecycle.index_in_background(args)
+    except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
+        click.echo(f"Could not start indexing {folder} ({type(e).__name__}: {e}). Run it yourself:  "
+                   + _shell_command(["auryn", *args]), err=True)
+        return None
+    log = index_log_path()
+    if what == "resync":
+        click.echo(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
+        return "ready"
+    # The index prints its totals, then registers the repo: the line a reader of the log waits for.
+    done_when = f"It is done when the log ({log}) shows `Totals:`."
+    if not wait:
+        click.echo(f"Indexing {folder} in the background. {done_when} {again}")
+        return "building"
+    click.echo(f"Indexing {folder} ...")
+    lines: list[str] = []
+    began = time.monotonic()
+
+    def progress(new: list[str]) -> None:
+        lines.extend(line for line in new if line.strip())
+        # A log line is "TIME LEVEL [logger] message" (see logging_config): the message is the news.
+        _show_progress(f"  {time.monotonic() - began:.0f} s  " + (lines[-1].split("] ", 1)[-1] if lines else ""))
+
+    try:
+        code = started.follow(_INDEX_WAIT_SECONDS, progress)
+    except KeyboardInterrupt:
+        _show_progress(None)
+        click.echo(f"Stopped waiting: the index goes on in the background. {done_when}")
+        return "building"
+    _show_progress(None)
+    if code is None:
+        click.echo(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {done_when}")
+        return "building"
+    try:
+        indexed = session_hook.registered_graph(repo) is not None
+    except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
+        indexed = False
+    if not indexed:
+        click.echo(f"Indexing {folder} failed (exit code {code}). The end of its log ({log}):", err=True)
+        for line in lines[-3:]:
+            click.echo(f"  {line}", err=True)
+        click.echo(again, err=True)
+        return None
+    click.echo(_indexed_line(repo, lines, time.monotonic() - began))
+    if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
+        click.echo(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
+    return "ready"
+
+
+def _show_progress(text: str | None) -> None:
+    """Rewrite the terminal's current line with `text`, or clear it (None): the live line of a wait
+    that shows what it is waiting on. Does nothing when the output is not a terminal, so a pipe or a
+    captured log gets whole lines only."""
+    import shutil
+
+    if not sys.stdout.isatty():
+        return
+    width = shutil.get_terminal_size().columns - 1
+    click.echo("\r" + (text or "")[:width].ljust(width) + ("\r" if text is None else ""), nl=False)
+
+
+def _indexed_line(repo, lines: list[str], seconds: float) -> str:
+    """The line `install` ends a finished index of `repo` with: what was indexed, in numbers that
+    are the repo's own. The files per language come from the ingest's report in `lines` (its
+    output), the functions and methods from the graph an agent session will read. A number that
+    can't be had is left out, never guessed."""
+    from pathlib import Path
+
+    files = sorted(_files_in_report(lines).items(), key=lambda item: -item[1])
+    parts = [f"{count:,} {language} file{'' if count == 1 else 's'}" for language, count in files[:3]]
+    if len(files) > 3:
+        parts.append(f"{len(files) - 3} more kind{'' if len(files) == 4 else 's'} of file")
+    functions = _functions_in_graph(repo)
+    if functions:
+        parts.append("1 function" if functions == 1 else f"{functions:,} functions and methods")
+    return f"Indexed {Path(repo).name} in {seconds:.0f} s" + (": " + ", ".join(parts) if parts else "") + "."
+
+
+def _functions_in_graph(repo) -> int | None:
+    """How many functions and methods the graph of the indexed repo at `repo` holds. None when the
+    graph can't be read, or holds other repos too (the count would be theirs as well)."""
+    from auryn.core import graph_queries, session_hook
+
+    try:
+        name = session_hook.graph_name_for(repo)
+        graph = connect(dataclasses.replace(_resolve_connection(None, None, None, None, False), graph_name=name))
+        if name is None or len({r["repo_uri"] for r in graph_queries.repositories(graph)}) > 1:
+            return None
+        labels = graph_queries.graph_status(graph)["labels"]
+    except Exception:  # noqa: BLE001 -- a detail of the closing line must never fail the install
+        return None
+    return sum(entry["count"] for entry in labels if entry["label"] in ("Function", "Method"))
 
 
 @cli.command("uninstall")
@@ -2258,6 +2448,20 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
             fg="red", err=True,
         )
     return errored + deep_failed
+
+
+_REPORT_LANGUAGE_FILES = re.compile(r"^  (\S+): nodes \+.*\((\d+) parsed, (\d+) cached\)")
+
+
+def _files_in_report(lines) -> dict[str, int]:
+    """Each language's file count (parsed plus cached) in the lines _echo_ingest_report printed, for
+    a reader that has only an ingest's output: `install`, following the index it started."""
+    files: dict[str, int] = {}
+    for line in lines:
+        found = _REPORT_LANGUAGE_FILES.match(line)
+        if found and int(found[2]) + int(found[3]):
+            files[found[1]] = int(found[2]) + int(found[3])
+    return files
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory

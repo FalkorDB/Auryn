@@ -15,8 +15,10 @@ has two shapes:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -362,6 +364,92 @@ def wire_trigger(
 
         status["watcher_running"] = bool(watcher.ensure_watcher())
     return status
+
+
+def index_command(work_tree) -> tuple[str, str, list[str]]:
+    """The `auryn` command that brings the graph of the repo at `work_tree` (the top folder of a git
+    work tree) up to date, as ("index" | "resync", the folder it runs on, the arguments).
+
+    A repo no agent session would find a graph for gets `ingest dir`: the CLI twin of the MCP
+    `index_repository` tool, so the graph name, project name, trigger and registration are the ones
+    an agent indexing it would have made. One a session would find a graph for -- registered
+    itself, or a linked worktree whose main checkout is (the SessionStart hook's own lookup, see
+    session_hook.registered_graph) -- gets `sync` on the registered folder: what the commit hook
+    runs. It keeps the registered graph and project name, and writes nothing when the code hasn't
+    changed."""
+    from auryn.core.session_hook import registered_graph
+
+    found = registered_graph(Path(work_tree))
+    if found is None:
+        return "index", str(work_tree), ["ingest", "dir", str(work_tree)]
+    folder = found[1].local_dir
+    return "resync", folder, ["sync", folder]
+
+
+@dataclass(frozen=True)
+class BackgroundIndex:
+    """An index that index_in_background started: its process, the log it writes to, and where in
+    that log its own output begins."""
+
+    process: Any  # the subprocess.Popen
+    log_path: Path
+    log_start: int
+
+    def follow(self, seconds: float, progress: Callable[[list[str]], None] = lambda lines: None) -> int | None:
+        """Watch the index for up to `seconds`. A few times a second `progress` gets the lines it has
+        written since the last call (an empty list when it wrote none). Returns its exit code, or
+        None when it is still running then. The index is a process of its own: one that is left
+        early, by the time running out or by Ctrl-C (the KeyboardInterrupt passes through), runs on."""
+        import time
+
+        deadline = time.monotonic() + seconds
+        position, pending = self.log_start, b""
+        while True:
+            code = self.process.poll()  # asked before the read, so the last read holds all it wrote
+            try:
+                with open(self.log_path, "rb") as log:
+                    log.seek(position)
+                    chunk = log.read()
+            except OSError:  # the log was removed under us: nothing more to show
+                chunk = b""
+            position += len(chunk)
+            *whole, pending = (pending + chunk).split(b"\n")
+            if code is not None and pending:  # a last line with no line end
+                whole, pending = [*whole, pending], b""
+            progress([line.decode("utf-8", "replace").rstrip("\r") for line in whole])
+            if code is not None or time.monotonic() >= deadline:
+                return code
+            time.sleep(0.2)
+
+
+def index_in_background(args: list[str]) -> BackgroundIndex:
+    """Start `auryn ARGS` -- the arguments index_command gave -- in a detached process and return
+    at once: how `auryn install` builds the graph of the repo it runs in, so the first agent session
+    there starts with one. The caller can watch it for a while (BackgroundIndex.follow) or leave.
+
+    The process is the CLI itself, started the way the save watcher starts a resync (see
+    watcher.run_watcher), and it outlives the caller. Its output is appended to the index log
+    (home.index_log_path) under a line naming the command. Raises OSError when it can't be started."""
+    import shlex
+    import subprocess
+    import sys
+    import time
+
+    from auryn.core.home import index_log_path
+
+    log_path = index_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Opened in a `with` so this process always releases its copy of the fd; the detached child
+    # keeps its own for stdout/stderr.
+    with open(log_path, "ab") as log:
+        log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} auryn {shlex.join(args)}\n".encode())
+        log.flush()
+        log_start = log.tell()
+        process = subprocess.Popen(
+            [sys.executable, "-P", "-m", "auryn", *args],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
+        )
+    return BackgroundIndex(process, log_path, log_start)
 
 
 def commit_hook_command() -> list[str]:

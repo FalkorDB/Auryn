@@ -27,7 +27,8 @@ started on demand); the default graph is one per repository/directory.
 
 ### `install`
 Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server with
-every detected agent (e.g. Claude Code).
+every detected agent (e.g. Claude Code). Run inside a git repository, it also indexes that repo,
+so the first agent session there starts with a graph.
 - `--backend local|remote` — bundled falkordb-lite vs. an existing server (prompted if omitted).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
@@ -37,8 +38,26 @@ every detected agent (e.g. Claude Code).
   `node_modules`, …) on every ingest and resync (default: the saved setting, off). Makes graphs much larger.
 - `--agents-md/--no-agents-md` — also write an Auryn block into `~/AGENTS.md` (off by default).
 - `--no-agents` — set up only the backend: no agent's config is touched (each agent's user-wide MCP entry and Claude Code's hooks). Use it in CI, with a scratch `AURYN_HOME`, or from a throwaway environment, whose path would otherwise end up in every agent's config. The agents' entries don't carry `AURYN_HOME`, so registering them from a custom home prints a note.
+- `--index/--no-index` — index the git repository the command runs in (prompted if omitted,
+  default yes; with `--no-agents` the default is no). The question says what a yes does to the
+  repo: with the `commit` trigger the index adds Auryn's resync block to the repo's git hooks. The
+  index is `auryn ingest dir <repo>`, the same index an agent's `index_repository` builds, run as
+  a process of its own with its output in `~/.auryn/run/index.log`. It registers the repo as its
+  last step, once the graph can be queried; the deep pass and the embeddings go on after that. A
+  repo that is already indexed is resynced instead (`auryn sync`, not asked about and not waited
+  for), which changes nothing when the code hasn't changed. Outside a git repository, and in a
+  home directory that is itself one, nothing is indexed and one line says how to index later. A
+  failed index never fails the install: `install` shows the end of the log and the command to
+  run again. For another repo, run `auryn ingest dir .` in it.
+- `--wait/--no-wait` — `install` follows the index for up to a minute, with a live progress line
+  on a terminal, and ends with what was indexed (files per language, functions and methods).
+  After a minute, or on Ctrl-C, it stops following and the index runs on in the background; the
+  log then shows `Totals:` when it is done. `--no-wait` returns at once (for scripts). Restart the
+  agent after the index is done: a session opened earlier gets no session note from Claude Code's
+  hooks, and no reminder at all if its first search comes before the repo is registered.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
-  or `--git-info` keeps the saved setting).
+  or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
+  is given.
 
 ### `uninstall`
 Reverse `install`: stop the local server and deregister Auryn from every agent.
@@ -491,7 +510,9 @@ the functions no test runs any more join `uncovered`, until coverage is next ing
 ## Examples
 
 ```bash
-auryn install -y                       # local backend, register the MCP server
+auryn install -y                       # local backend, register the MCP server, index this repo
+auryn install -y --no-wait             # …without waiting for the index (it runs on in the background)
+auryn install -y --no-index            # …without indexing the repo it runs in
 auryn ingest dir .                     # ingest the current repo (all languages)
 auryn ingest --graph-name system dir . # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
 auryn list                             # what's ingested
