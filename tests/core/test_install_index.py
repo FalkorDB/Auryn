@@ -11,6 +11,7 @@ interpreter."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -28,7 +29,9 @@ from click.testing import CliRunner
 import auryn.cli as cli_module
 from auryn.cli import cli
 from auryn.core import lifecycle, plugins, session_hook
-from auryn.core.app_config import AgentRegistration, RepoRegistration, load_config, register_repo
+from auryn.core.app_config import (
+    AgentRegistration, Backend, RepoRegistration, load_config, register_repo, save_config,
+)
 from auryn.core.home import index_log_path
 from auryn.core.lifecycle import BackgroundIndex
 from auryn.core.lifecycle import index_in_background  # the real one: see conftest's background_index_requests
@@ -91,6 +94,20 @@ def _repo(path: Path) -> Path:
 def _install(*args: str, input: str | None = None):
     # --backend remote: native Windows has no local backend for -y to pick
     return CliRunner().invoke(cli, ["install", "--backend", "remote", *args], input=input)
+
+
+def _backend(host: str = "localhost", port: int = 6379) -> Backend:
+    """A remote backend: by default the server `_install("-y")` picks."""
+    return Backend(mode="remote", host=host, port=port)
+
+
+def _registered(registration: RepoRegistration, backend: Backend | None = None) -> RepoRegistration:
+    """Put a repo on record as an earlier index left it: registered, with the backend its graph is
+    in saved as the machine's. By default that is the server `_install("-y")` picks, so the install
+    under test changes no backend."""
+    save_config(dataclasses.replace(load_config(), backend=backend or _backend()))
+    register_repo(registration)
+    return registration
 
 
 def _shown(*args: str) -> str:
@@ -240,8 +257,7 @@ def test_a_registered_repo_is_resynced_where_it_is_registered(tmp_path, monkeypa
     main = _repo(tmp_path / "shop")
     other = (tmp_path / "shop-wt").resolve()
     _git(main, "worktree", "add", "-q", "-b", "wt", str(other))
-    registration = RepoRegistration(local_dir=str(main), graph_name="shared", project_name="shop-api")
-    register_repo(registration)
+    registration = _registered(RepoRegistration(local_dir=str(main), graph_name="shared", project_name="shop-api"))
 
     for work_tree in (main, other):
         assert lifecycle.index_command(work_tree) == ("resync", str(main), ["sync", str(main)])
@@ -260,10 +276,112 @@ def test_a_registered_repo_is_resynced_where_it_is_registered(tmp_path, monkeypa
     assert _HAS_A_GRAPH in result.output
     assert load_config().repos == (registration,)
 
+    # the same server with other credentials is the same database: still no change of backend
+    save_config(dataclasses.replace(load_config(), backend=_backend("db", 6400)))
     result = _install(*_MANUAL, input="")  # an interactive install: no question to answer
 
     assert result.exit_code == 0, result.output
     assert started == [["sync", str(main)]] * 2 and "Index this repo now" not in result.output
+
+
+def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_followed(tmp_path, monkeypatch):
+    """The registry is the machine's and a graph is the database's, and an install that changes the
+    backend keeps the registry. A registered repo's graph is then in the database used before, and
+    its resync builds it in the new one. That run is followed and summed up like a first index:
+    "already indexed", and "ask your agent now" while the graph is being built, would be untrue. It
+    is still `sync`, which reads the registration, so the graph and project names stay."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    registration = _registered(RepoRegistration(local_dir=str(repo), graph_name="shared"), Backend(mode="local"))
+
+    def follow(seconds, progress):
+        assert seconds == 60
+        progress(["Ingested 'shop' (0123456789ab) in 0.40s",
+                  "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)  [deep: skipped]",
+                  "Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} done"])
+        return 0
+
+    started = _index_that(monkeypatch, follow)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert started == [["sync", str(repo)]]
+    assert "already indexed" not in result.output and f"Indexing {repo} ...\n" in result.output
+    assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
+    assert _HAS_A_GRAPH in result.output
+    assert load_config().repos == (registration,)
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_after_a_change_of_backend_the_agent_waits_for_a_run_that_is_still_going(tmp_path, monkeypatch,
+                                                                                background_index_requests, wait):
+    """While that run goes on (the wait ran out, or --no-wait), the closing line says to wait for
+    it and how to tell that it is done, as for a first index."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+
+    result = _install("-y", *(() if wait else ("--no-wait",)))
+
+    assert result.exit_code == 0, result.output
+    assert background_index_requests == [["sync", str(repo)]]
+    said = ("Still indexing after 60 s: it goes on in the background." if wait
+            else f"Indexing {repo} in the background.")
+    assert (f"{said} It is done when the log ({index_log_path()}) shows `{_MARK} done`; if it shows `{_MARK} failed`, "
+            f"run it again with:  {_shown('sync', str(repo))}\n") in result.output
+    assert _STILL_RUNNING in result.output and "already indexed" not in result.output
+
+
+def test_after_a_change_of_backend_a_run_that_fails_is_a_failed_index(tmp_path, monkeypatch):
+    """The repo is registered whether or not that run gets anywhere, so here the registration is no
+    sign that the graph was built: the run's report is. A run that dies before its report (the new
+    server can't be reached) is shown as a failed index, with the command to run again."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+
+    def fails(seconds, progress):
+        progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused",
+                  f"--- {_MARK} failed (exit code 1)"])
+        return 1
+
+    _index_that(monkeypatch, fails)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
+    assert f"Run it again with:  {_shown('sync', str(repo))}" in result.output
+    assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+
+
+def test_after_a_change_of_backend_a_run_that_cannot_start_leaves_no_graph_to_ask_about(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+
+    def no_process(args):
+        raise OSError("Resource temporarily unavailable")
+
+    monkeypatch.setattr(lifecycle, "index_in_background", no_process)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"Could not start indexing {repo} (OSError: Resource temporarily unavailable)" in result.output
+    assert _shown("sync", str(repo)) in result.output
+    assert _NOTHING_INDEXED in result.output and _HAS_A_GRAPH not in result.output
+
+
+def test_a_backend_is_another_database_by_its_mode_or_its_server():
+    local, server = Backend(mode="local"), _backend("db", 6379)
+
+    assert cli_module._same_database(local, Backend(mode="local"))
+    assert cli_module._same_database(server, dataclasses.replace(server, username="u", password="p", ssl=True))
+    assert not cli_module._same_database(local, server) and not cli_module._same_database(server, local)
+    assert not cli_module._same_database(server, _backend("db", 6400))
+    assert not cli_module._same_database(server, _backend("other", 6379))
 
 
 # -- how long it is waited for, and what is said when it ends ---------------------------------------
@@ -424,7 +542,7 @@ def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypa
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     if registered:
-        register_repo(RepoRegistration(local_dir=str(repo), graph_name="shared"))
+        _registered(RepoRegistration(local_dir=str(repo), graph_name="shared"))
 
     def no_process(args):
         raise OSError("Resource temporarily unavailable")

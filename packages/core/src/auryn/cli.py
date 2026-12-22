@@ -792,7 +792,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
     state = None
     if index and plan is not None:
-        state = _index_repo(repo, plan, wait)
+        state = _index_repo(repo, plan, wait, new_backend=not _same_database(saved.backend, chosen))
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
                    "`auryn ingest dir PATH`, or let your agent do it on first use.")
@@ -856,6 +856,14 @@ def _index_plan(repo) -> tuple[str, str, list[str]]:
         return "index", str(repo), ["ingest", "dir", str(repo)]
 
 
+def _same_database(one, other) -> bool:
+    """Whether two backends (app_config.Backend) are one database: both the local one, or the same
+    remote server by host and port. Credentials and TLS are how it is reached, not which it is."""
+    if one.mode != other.mode:
+        return False
+    return one.mode != "remote" or (one.host, one.port) == (other.host, other.port)
+
+
 def _index_question(repo, trigger: str) -> str:
     """The yes/no question `install` asks before it indexes `repo`: what a yes does there, which
     depends on the resync trigger the index will wire."""
@@ -867,12 +875,16 @@ def _index_question(repo, trigger: str) -> str:
     return f"Index this repo now ({repo})? It builds the repo's code graph{also}."
 
 
-def _index_repo(repo, plan, wait: bool) -> str | None:
+def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None:
     """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
     say how it went. Returns "ready" when an agent session started now finds the repo's graph,
     "building" when the index was left before its end was seen, and None when an index failed or
     couldn't be started, with the command to run by hand: the install itself has succeeded by now,
-    so this never raises."""
+    so this never raises.
+
+    `new_backend` says this install changed the backend. The registry is the machine's and a graph
+    is the database's, so a registered repo's graph is then in the database used before: its resync
+    builds the graph in this one, and is followed and summed up like a first index."""
     import time
 
     from auryn.core import lifecycle
@@ -880,16 +892,17 @@ def _index_repo(repo, plan, wait: bool) -> str | None:
     from auryn.core.plugins import _shell_command
 
     what, folder, args = plan
+    resync = what == "resync" and not new_backend  # of a graph that is in this database
     command = _shell_command(["auryn", *args])
     again = f"Run it again with:  {command}"
     try:
         started = lifecycle.index_in_background(args)
     except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
-        click.echo(f"Could not start {'resyncing' if what == 'resync' else 'indexing'} {folder} "
+        click.echo(f"Could not start {'resyncing' if resync else 'indexing'} {folder} "
                    f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
-        return "ready" if what == "resync" else None  # a registered repo has its graph, a resync or not
+        return "ready" if resync else None  # a repo whose graph is here has it, resynced or not
     log = index_log_path()
-    if what == "resync":
+    if resync:
         click.echo(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
         return "ready"
     # The run's own last line in the log (see lifecycle.index_in_background): an earlier run's end
@@ -913,7 +926,8 @@ def _index_repo(repo, plan, wait: bool) -> str | None:
         code = started.follow(_INDEX_WAIT_SECONDS, progress)
         _show_progress(None)
         if code is not None:
-            return _index_ended(repo, folder, lines, code, time.monotonic() - began, again)
+            return _index_ended(repo, folder, lines, code, time.monotonic() - began, again,
+                                registered_before=what == "resync")
     except KeyboardInterrupt:  # in the wait, or in the summary after it: the install is done either way
         _show_progress(None)
         click.echo(("Stopped waiting: the index goes on in the background. " if code is None
@@ -923,9 +937,15 @@ def _index_repo(repo, plan, wait: bool) -> str | None:
     return "building"
 
 
-def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str) -> str | None:
+def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str,
+                 registered_before: bool = False) -> str | None:
     """Say how the index of `repo` that `install` followed to its end went, from its output in
-    `lines`. Returns "ready" when it left the repo registered, None when it failed before that."""
+    `lines`. Returns "ready" when it left the repo with a graph, None when it failed before that.
+
+    An index registers the repo as its last step, so the registration says it got there. A repo
+    that was registered before the run (`registered_before`: its graph is being built in another
+    database) has that sign already: there the sign is the run's report, printed once the graph
+    is written."""
     from auryn.core import session_hook
     from auryn.core.home import index_log_path
 
@@ -934,6 +954,8 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         indexed = session_hook.registered_graph(repo) is not None
     except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
         indexed = False
+    if registered_before:
+        indexed = indexed and any(line.startswith("Totals:") for line in lines)
     if not indexed:
         click.echo(f"Indexing {folder} failed (exit code {code}). The end of its log ({log}):", err=True)
         for line in lines[-3:]:

@@ -51,6 +51,9 @@ so the first agent session there starts with a graph.
   home directory that is itself one, nothing is indexed and one line says how to index later. A
   failed index never fails the install: `install` shows the end of the log and the command to
   run again. For another repo, run `auryn ingest dir .` in it.
+  When this install changes the backend, a registered repo's graph is still in the database used
+  before: its resync builds the graph in the new one, and `install` follows that run and sums it
+  up like a first index.
 - `--wait/--no-wait` — `install` follows the index for up to a minute, with a live progress line
   on a terminal, and ends with what was indexed (files per language, the repo's own functions and
   methods) and the index's line about the resync trigger (with `commit`: the git hooks it
