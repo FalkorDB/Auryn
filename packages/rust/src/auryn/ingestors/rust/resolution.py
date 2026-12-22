@@ -925,12 +925,13 @@ def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, se
     return path_parents.get(scope_id)
 
 
-def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool]:
-    """(Target, explicit parent reference) for a parameter, return or field type. A file loaded
+def _type_binding(name, path, scope_id, uses, type_index, path_parents, *, modules=()
+                  ) -> tuple[_TypeEntry | None, bool]:
+    """(Target, explicit parent reference) for a type or path qualifier. A file loaded
     with #[path] keeps its physical id, but `super::T` reads the declaring module. A missing
     or ambiguous parent binding must not fall back to another module's type or an extern."""
     if path_parents:
-        paths = (path,) if path else _parent_imports(uses).get(name, ())
+        paths = (path,) if path and "::" in path else _parent_imports(uses).get(name, ())
         for bound in paths:
             *prefix, leaf = bound.split("::")
             parents = _direct_parents(scope_id, prefix, path_parents)
@@ -938,6 +939,8 @@ def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple
                 continue
             if len(paths) != 1 or len(parents) != 1:
                 return None, True
+            if leaf in modules and leaf not in type_index:
+                return None, False  # `super::tools::f()`: leave a module qualifier to free-function lookup
             matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
             return (next(iter(matches.values())) if len(matches) == 1 else None), True
     return _resolve_target(name, type_index, scope_id, path, uses), False
@@ -1092,15 +1095,11 @@ def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) ->
     return walk.owner, walk
 
 
-def _call_alias_deps(call, receiver_bindings, type_index, project_modules, cal):
+def _call_alias_deps(bindings, type_index, project_modules):
     """Keep dependencies on every alias in a receiver or path qualifier, even for dropped
     calls. Retargeting any link must re-resolve the caller on an incremental resync."""
-    if call.kind == "path" and call.qualifier not in (None, "Self", "self"):
-        targets = [_resolve_target(call.qualifier, type_index, cal.scope_id, call.path, cal.uses)]
-    else:
-        targets = [target for _, target, _ in receiver_bindings]
     out: list[str] = []
-    for tgt in targets:
+    for _, tgt, _ in bindings:
         if tgt is not None and tgt.kind == "TypeAlias":
             out.extend(_walk_alias(tgt, type_index, project_modules).via)
     return tuple(dict.fromkeys(out))
@@ -1443,7 +1442,7 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
-                  workspace_crates=frozenset(), receiver_bindings=()):
+                  workspace_crates=frozenset(), bindings=()):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
@@ -1485,8 +1484,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 return None
             if mid:
                 return mid, "Method", {}
-        elif q:
-            tgt = _resolve_target(q, type_index, cal.scope_id, call.path, cal.uses)
+        elif bindings:
+            _, tgt, parent_bound = bindings[0]
+            if parent_bound and tgt is None:
+                return None
             owner, walk = _bind_type(tgt, type_index, project_modules)
             if owner is not None:
                 mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
@@ -1494,6 +1495,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
+                if parent_bound:
+                    if path_refs is not None:
+                        path_refs.add(f"{owner.name}::{call.name}")
+                    return None
             else:
                 # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
                 # impl extends (#861). A fully-qualified path keys the exact per-crate stub first, so
@@ -1548,10 +1553,13 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if recv is not None:
         rtype = member_types.get(recv)
         if rtype is not None:
-            names = [tn for tn, _, _ in receiver_bindings]
+            names = [tn for tn, _, _ in bindings]
             walks: dict[str, _AliasWalk] = {}
-            for tn, target, parent_bound in receiver_bindings:
-                if parent_bound and target is None:
+            for i, (tn, target, parent_bound) in enumerate(bindings):
+                # A missing method on the argument of `Vec<super::T>` says nothing about Vec.
+                # Count path segments too: `super::T` alone still binds the receiver itself.
+                parent_receiver = parent_bound and i < len(_type_refs(rtype.partition("<")[0]))
+                if parent_receiver and target is None:
                     return None
                 owner, walk = _bind_type(target, type_index, project_modules)
                 walks.setdefault(tn, walk)
@@ -1565,7 +1573,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         # An added method can re-decide this call without a prior edge.
                         if path_refs is not None:
                             path_refs.add(f"{owner.name}::{call.name}")
-                        return None
+                        if parent_receiver:
+                            return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1727,14 +1736,18 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         # Read the type where it is written (a field in its struct's scope). Alias
         # dependencies and method resolution must use the same binding.
         bindings = []
-        if call.kind == "method" and call.receiver not in (None, "self"):
+        if call.kind == "path" and call.qualifier not in (None, "Self", "self"):
+            target, parent_bound = _type_binding(call.qualifier, call.path, cal.scope_id, cal.uses,
+                                                 type_index, path_parents, modules=project_modules)
+            bindings.append((call.qualifier, target, parent_bound))
+        elif call.kind == "method" and call.receiver not in (None, "self"):
             scope, uses = receiver_scopes.get(call.receiver, (cal.scope_id, cal.uses))
             for name, path in _type_refs(receiver_types.get(call.receiver)):
                 target, parent_bound = _type_binding(name, path, scope, uses, type_index, path_parents)
                 bindings.append((name, target, parent_bound))
         hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
                             project_modules, caller_crate_id, path_refs, workspace_crates, bindings)
-        for alias_id in _call_alias_deps(call, bindings, type_index, project_modules, cal):
+        for alias_id in _call_alias_deps(bindings, type_index, project_modules):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))

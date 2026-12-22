@@ -18,6 +18,8 @@ def test_rust_path_parent_resync(tmp_path, falkordb_connection):
     gone = repo.write({"src/a.rs": empty}).commit("remove the parent type")
     body = repo.write({"src/a.rs": empty.replace("{ 1 }", "{ 2 }")}).commit("edit an unrelated body")
     back = repo.write({"src/a.rs": owner + load}).commit("restore the parent type")
+    variants = "#[cfg(any())] pub enum Request {}\n#[cfg(all())] " + owner
+    ambiguous = repo.write({"src/a.rs": variants + load}).commit("two parent type candidates")
     absent = repo.write({"src/a.rs": "pub struct Request;\n" + load}).commit("remove only read")
     expected = {first: "src/z.rs", edit: "src/z.rs", moved: "src/a.rs", back: "src/a.rs"}
 
@@ -32,8 +34,11 @@ def test_rust_path_parent_resync(tmp_path, falkordb_connection):
             else:
                 assert rows == ([[expected[ref]]] if ref in expected else [])
 
+    # On ambiguous -> back the caller has no previous dependency to follow. Removing
+    # the enum must restore both the type and the method edges to the surviving struct.
+    refs = [first, edit, both, moved, gone, body, back, ambiguous, back, absent, back, both, first]
     reports = walk_and_assert(
-        falkordb_connection, repo, tmp_path / "cache", [first, edit, both, moved, gone, body, back, absent, back, both, first],
+        falkordb_connection, repo, tmp_path / "cache", refs,
         project="path-parent", label="Rust path parent", check_hop=check,
     )
     assert lang_report(reports[5], "rust").result.files_parsed == 1

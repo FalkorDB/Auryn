@@ -2129,6 +2129,7 @@ def test_a_call_through_a_path_attribute_module_reaches_its_file():
     ("use super::Request as Input;", "Input"),
     ("", "super::Request"),
     ("use crate::z::Request;", "Request"),
+    ("", "crate::z::Request"),
 ])
 def test_path_module_reads_its_declared_parent(imports, receiver):
     # wire.rs is z::logical. Reading super from the physical path picks a's unrelated Request.
@@ -2205,3 +2206,68 @@ def test_path_module_leaves_other_relative_paths_to_normal_lookup():
     assert {dst for _, dst in _edges(edges, "CALLS")} == {
         "wire.struct.local.method.local()", "~.struct.root.method.root()",
     }
+
+
+@pytest.mark.parametrize("argument", ["Request", "super::Request"])
+def test_path_parent_type_argument_preserves_wrapper_method(argument):
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod z;",
+        "src/z.rs": 'pub struct Request; #[path = "wire.rs"] pub mod logical;',
+        "src/wire.rs": f"use super::Request; pub fn size(q: &Vec<{argument}>) -> usize {{ q.len() }}",
+    })
+    assert {dst for _, dst in _edges(edges, "CALLS")} == {"extern://rust/Vec::len"}
+    assert {dst for _, dst in _edges(edges, "DEPENDS_ON")} == {"z.struct.request"}
+    assert _nodes(nodes, "Function")["size"].properties["unresolved_calls"] == 0
+
+
+@pytest.mark.parametrize("imports,qualifier", [
+    ("", "super::Alias"),
+    ("use super::Alias;", "Alias"),
+    ("use super::Alias as Input;", "Input"),
+])
+def test_path_parent_qualifier_uses_one_binding_for_alias_and_method(imports, qualifier):
+    _, edges = _resolve({
+        "src/lib.rs": """
+            pub mod z;
+            pub struct Physical;
+            impl Physical { pub fn new() {} }
+            pub type Alias = Physical;
+        """,
+        "src/z.rs": """
+            pub struct Logical;
+            impl Logical { pub fn new() {} }
+            pub type Alias = Logical;
+            #[path = "wire.rs"] pub mod child;
+        """,
+        "src/wire.rs": f"{imports} pub fn load() {{ {qualifier}::new(); }}",
+    })
+    assert set(_edges(edges, "CALLS")) == {("wire.fn.load()", "z.struct.logical.method.new()")}
+    assert {dst for src, dst in _edges(edges, "DEPENDS_ON") if src == "wire.fn.load()"} == {"z.type.alias"}
+
+
+def test_path_parent_qualifier_abstains_between_loaders():
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod z;",
+        "src/a.rs": 'pub struct A; impl A { pub fn new() {} } pub type Alias = A; #[path = "wire.rs"] mod child;',
+        "src/z.rs": 'pub struct Z; impl Z { pub fn new() {} } pub type Alias = Z; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "pub fn load() { super::Alias::new(); }",
+    })
+    assert not _edges(edges, "CALLS")
+    assert not any(src == "wire.fn.load()" for src, _ in _edges(edges, "DEPENDS_ON"))
+    assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 1
+
+
+def test_path_parent_qualifier_distinguishes_module_and_missing_method():
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod z; pub struct Request; impl Request { pub fn new() {} pub fn other(&self) {} }",
+        "src/z.rs": """
+            pub struct Request;
+            pub mod tools { pub fn make() {} }
+            #[path = "wire.rs"] pub mod child;
+        """,
+        "src/wire.rs": "pub fn load(q: &super::Request) { super::tools::make(); super::Request::new(); q.other(); }",
+    })
+    assert set(_edges(edges, "CALLS")) == {("wire.fn.load(&super::request)", "z.tools.fn.make()")}
+    caller = _nodes(nodes, "Function")["load"]
+    assert caller.properties["unresolved_calls"] == 2
+    assert {"Request::new", "Request::other"} <= set(caller.properties["_resolution_refs"])
