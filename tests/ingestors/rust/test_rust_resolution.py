@@ -2122,3 +2122,86 @@ def test_a_call_through_a_path_attribute_module_reaches_its_file():
     assert ("~.fn.go()", "other.fn.f()") not in calls
     raw = [parse_source(src.encode(), path) for path, src in files.items()]
     assert f"{_ROOT_CRATE}/module/actual.fn.f()" in {loc.id for loc in resolution.callable_locations(raw, _PROJ)}
+
+
+@pytest.mark.parametrize("imports,receiver", [
+    ("use super::Request;", "Request"),
+    ("use super::Request as Input;", "Input"),
+    ("", "super::Request"),
+    ("use crate::z::Request;", "Request"),
+])
+def test_path_module_reads_its_declared_parent(imports, receiver):
+    # wire.rs is z::logical. Reading super from the physical path picks a's unrelated Request.
+    files = {
+        "src/lib.rs": "pub mod a; pub mod z;",
+        "src/a.rs": "pub struct Request; impl Request { pub fn read(&self) -> u8 { 1 } }",
+        "src/z.rs": ('pub struct Request; impl Request { pub fn read(&self) -> u8 { 2 } }\n'
+                     '#[path = "wire.rs"] pub mod logical;'),
+        "src/wire.rs": f"{imports}\npub fn load(q: &{receiver}) -> u8 {{\n    q.read()\n}}",
+    }
+    _, edges = _resolve(files)
+    caller = f"wire.fn.load(&{receiver.lower()})"
+    assert {dst: props["lines"] for (src, dst), props in _edges(edges, "CALLS").items() if src == caller} == {
+        "z.struct.request.method.read()": [3],
+    }
+    assert {dst for src, dst in _edges(edges, "DEPENDS_ON") if src == caller} == {"z.struct.request"}
+
+
+def test_path_module_does_not_guess_between_conditional_imports():
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod z;",
+        "src/a.rs": "pub struct Request; impl Request { pub fn read(&self) {} }",
+        "src/z.rs": ('pub struct Request; impl Request { pub fn read(&self) {} }\n'
+                     '#[path = "wire.rs"] pub mod logical;'),
+        "src/wire.rs": """
+            #[cfg(unix)] use super::Request;
+            #[cfg(not(unix))] use crate::a::Request;
+            pub fn load(q: &Request) { q.read(); }
+        """,
+    })
+    assert not _edges(edges, "CALLS")
+    assert not _edges(edges, "DEPENDS_ON")
+    assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 1
+
+
+def test_path_parent_fields_and_inline_modules():
+    _, edges = _resolve({
+        "src/lib.rs": """
+            pub mod z;
+            pub struct Request;
+            impl Request { pub fn read(&self) {} pub fn other(&self) {} }
+        """,
+        "src/z.rs": """
+            pub struct Request;
+            impl Request { pub fn read(&self) {} }
+            #[path = "wire.rs"] pub mod logical;
+        """,
+        "src/wire.rs": """
+            use super::Request;
+            pub struct Holder { q: Request }
+            impl Holder { pub fn load(&self) { self.q.read(); } }
+            mod inner { pub fn load(q: &super::super::Request) { q.read(); } }
+            #[cfg(test)] pub fn missing(q: &Request) { q.other(); }
+        """,
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("wire.struct.holder.method.load()", "z.struct.request.method.read()"),
+        ("wire.inner.fn.load(&super::super::request)", "z.struct.request.method.read()"),
+    }
+    assert {dst for _, dst in _edges(edges, "DEPENDS_ON")} == {"z.struct.request"}
+
+
+def test_path_module_leaves_other_relative_paths_to_normal_lookup():
+    _, edges = _resolve({
+        "src/lib.rs": 'pub struct Root; impl Root { pub fn root(&self) {} } pub mod z;',
+        "src/z.rs": '#[path = "wire.rs"] pub mod logical;',
+        "src/wire.rs": """
+            pub struct Local;
+            impl Local { pub fn local(&self) {} }
+            pub mod inner { pub fn call(q: &super::Local) { q.local(); } }
+            pub fn up(q: &super::super::Root) { q.root(); }
+        """,
+    })
+    assert {dst for _, dst in _edges(edges, "CALLS")} == {
+        "wire.struct.local.method.local()", "~.struct.root.method.root()",
+    }

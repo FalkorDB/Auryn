@@ -505,7 +505,7 @@ def _same_name_rebind_files(writer: GraphWriter, proj_id: str, emit_raws) -> set
     return out
 
 
-def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids, *, types_added: bool) -> set[str]:
     """Files whose references through a `#[path]` module an edit re-decides (#860): `logical::f()` under
     `#[path = "actual.rs"] mod logical;` reads `actual`'s items (resolution `path_module_aliases`). When a
     touched file adds, drops or retargets such a declaration, no id the reference reached need go away:
@@ -516,14 +516,21 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         {"fids": list(touched_fids)}, "fids") for declared, target in (str(p).split("\t", 1) for p in pairs)}
     after = {pair for raw in emit_raws for pair in resolution.path_module_aliases(raw, proj_id)}
     changed = before ^ after
-    if not changed:
+    if not changed and not types_added:
         return set()
+    # A loaded file can itself read its declaring module through super::T. Revisit it
+    # even when only T was added: a previously missing type left no edge to follow.
+    loaded = sorted({target for _, target in (before | after if types_added else changed)})
+    out = {str(f) for (f,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.id IN $loaded RETURN DISTINCT f.id",
+        {"loaded": loaded}, "loaded")}
+    if not changed:
+        return out
     # A path call records the module it leads with (`logical::f()`) and the function it names (also for
     # `crate::logical::f()`): the declared modules' names, and the free functions of every loaded module.
     names = {resolution._scope_parts(declared)[2][-1] for declared, _ in changed
              if resolution._scope_parts(declared)[2]}
     targets = sorted({t for _, t in changed})
-    out: set[str] = set()
     for target in targets:
         bounds = {"lo": target + ".", "hi": target + "." + chr(0xFFFF)}
         names |= {str(n) for (n,) in writer.ro_query(
@@ -583,6 +590,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         writer, "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
         {"fids": emit_file_ids}, "fids")}
     out: set[str] = set()
+    added_any = []
     if defs:
         existing = {str(tid) for (tid,) in ro_rows_chunked(
             writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
@@ -616,7 +624,8 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
     out |= _same_name_rebind_files(writer, proj_id, emit_raws)
-    out |= _path_module_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _path_module_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
+                                     types_added=bool(added_any))
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.

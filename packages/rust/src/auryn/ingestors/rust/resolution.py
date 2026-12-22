@@ -447,6 +447,11 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
     if seed is not None:
         module_aliases += seed.path_modules
+    path_parents: dict[str, set[str]] = defaultdict(set)
+    for declared, loaded in module_aliases:
+        parent = _module_scope_of(["super"], declared)
+        if parent:
+            path_parents[loaded].add(parent)
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
@@ -593,7 +598,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         # struct field type references.
         for f in e.raw.fields:
             fid = ids.field_id(e.type_id, f.name)
-            yield from _depends_on("Field", fid, [f.type], type_index, e.type_id, scope_id=e.scope_id, uses=e.uses)
+            yield from _depends_on("Field", fid, [f.type], type_index, e.type_id, scope_id=e.scope_id, uses=e.uses,
+                                   path_parents=path_parents)
 
     # A callable id several files define (two crate-root `fn main`) is ONE node, written by its first
     # definer, while every definer's CALLS flow. Its resolution refs must name every definer's path calls too,
@@ -604,7 +610,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         if definers[cal.id] > 1:
             shared_refs[cal.id].update(_resolve_calls(
                 cal, type_fields, type_index, function_index, method_index, project_modules, set(emitted_externs),
-                type_by_id, crate_id_of_fid.get(cal.file_id, ""), workspace_crates)[2])
+                type_by_id, crate_id_of_fid.get(cal.file_id, ""), workspace_crates, path_parents)[2])
 
     for cal in callables:
         cal_crate = crate_name_of_fid.get(cal.file_id) or project_id.split("://", 1)[-1]
@@ -614,7 +620,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         caller_crate_id = crate_id_of_fid.get(cal.file_id, "")
         call_items, unresolved_calls, path_refs = _resolve_calls(
             cal, type_fields, type_index, function_index, method_index, project_modules, emitted_externs,
-            type_by_id, caller_crate_id, workspace_crates)
+            type_by_id, caller_crate_id, workspace_crates, path_parents)
         if cal.id in shared_refs:
             path_refs = sorted(shared_refs[cal.id])
             # Its definers' CALLS merge onto one edge per target, and a line means nothing without its file:
@@ -637,7 +643,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 via_alias.add(alias_id)
                 yield GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id})
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.self_type_id, via_alias,
-                               scope_id=cal.scope_id, uses=cal.uses)
+                               scope_id=cal.scope_id, uses=cal.uses, path_parents=path_parents)
 
 
 # -- collection ----------------------------------------------------------------------------
@@ -898,6 +904,45 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_TypeEntry]], s
     return min(matches, key=lambda m: (m.kind == "TypeAlias", m.type_id))
 
 
+@lru_cache(maxsize=4096)
+def _parent_imports(uses: tuple[str, ...]) -> dict[str, set[str]]:
+    """Keep competing imports (e.g. cfg alternatives) for a name bound by `super`."""
+    paths: dict[str, set[str]] = defaultdict(set)
+    for use in uses:
+        path, _, alias = use.partition(" as ")
+        paths[alias or path.rsplit("::", 1)[-1]].add(path)
+    return {name: options for name, options in paths.items() if any(p.startswith("super::") for p in options)}
+
+
+def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, set[str]]) -> set[str] | None:
+    """One `super` per inline module plus one to reach the file's declaring module."""
+    if not prefix or any(seg != "super" for seg in prefix):
+        return None
+    for _ in prefix[1:]:
+        if scope_id in path_parents:
+            return None  # beyond the loader
+        scope_id = scope_id.rpartition(".")[0]
+    return path_parents.get(scope_id)
+
+
+def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool]:
+    """(Target, explicit parent reference) for a parameter, return or field type. A file loaded
+    with #[path] keeps its physical id, but `super::T` reads the declaring module. A missing
+    or ambiguous parent binding must not fall back to another module's type or an extern."""
+    if path_parents:
+        paths = (path,) if path else _parent_imports(uses).get(name, ())
+        for bound in paths:
+            *prefix, leaf = bound.split("::")
+            parents = _direct_parents(scope_id, prefix, path_parents)
+            if not parents:
+                continue
+            if len(paths) != 1 or len(parents) != 1:
+                return None, True
+            matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
+            return (next(iter(matches.values())) if len(matches) == 1 else None), True
+    return _resolve_target(name, type_index, scope_id, path, uses), False
+
+
 def _std_rooted(path: str, uses) -> bool:
     """Whether a written path leads into std/core/alloc, directly or through the `use` its head names."""
     head = path.removeprefix("::").split("::", 1)[0]
@@ -1047,25 +1092,15 @@ def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) ->
     return walk.owner, walk
 
 
-def _call_alias_deps(call, member_types: dict[str, str], type_index, project_modules,
-                     cal: "_Callable | None" = None, member_scopes=None) -> tuple[str, ...]:
-    """Every alias a call site names through its path qualifier (`P::make()`) or its receiver's declared
-    type (`x: Items`, `m: Vec<P>`), chains followed. The caller DEPENDS_ON each one WHATEVER the call
-    resolves to -- a target, a placeholder, or nothing (`type P = (u8, u8); P::default()` is dropped) --
-    so retargeting any link puts the caller in that alias's reverse-dependency closure and an
-    incremental resync re-resolves the call exactly as a full recompute would."""
-    scope_id, uses = (cal.scope_id, cal.uses) if cal is not None else ("", ())
-    if call.kind == "path":
-        refs = [(call.qualifier, call.path)] if call.qualifier not in (None, "Self", "self") else []
-    elif call.kind == "method" and call.receiver not in (None, "self"):
-        refs = _type_refs(member_types.get(call.receiver))
-        scope_id, uses = (member_scopes or {}).get(call.receiver, (scope_id, uses))
+def _call_alias_deps(call, receiver_bindings, type_index, project_modules, cal):
+    """Keep dependencies on every alias in a receiver or path qualifier, even for dropped
+    calls. Retargeting any link must re-resolve the caller on an incremental resync."""
+    if call.kind == "path" and call.qualifier not in (None, "Self", "self"):
+        targets = [_resolve_target(call.qualifier, type_index, cal.scope_id, call.path, cal.uses)]
     else:
-        return ()
+        targets = [target for _, target, _ in receiver_bindings]
     out: list[str] = []
-    for name, path in refs:
-        # read exactly as `_resolve_call` reads the same name: from the lexical scope it is written in
-        tgt = _resolve_target(name, type_index, scope_id, path, uses)
+    for tgt in targets:
         if tgt is not None and tgt.kind == "TypeAlias":
             out.extend(_walk_alias(tgt, type_index, project_modules).via)
     return tuple(dict.fromkeys(out))
@@ -1408,7 +1443,7 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
-                  workspace_crates=frozenset(), member_scopes=None):
+                  workspace_crates=frozenset(), receiver_bindings=()):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
@@ -1513,14 +1548,12 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if recv is not None:
         rtype = member_types.get(recv)
         if rtype is not None:
-            refs = _type_refs(rtype)
-            names = [tn for tn, _path in refs]
-            # read where the receiver's type is written: a field's in its struct's scope (`member_scopes`)
-            scope_id, uses = (member_scopes or {}).get(recv, (cal.scope_id, cal.uses))
-            walks: dict[str, _AliasWalk] = {}  # receiver type name -> its alias walk (empty for a concrete type)
-            for tn, tpath in refs:
-                owner, walk = _bind_type(_resolve_target(tn, type_index, scope_id, tpath, uses),
-                                         type_index, project_modules)
+            names = [tn for tn, _, _ in receiver_bindings]
+            walks: dict[str, _AliasWalk] = {}
+            for tn, target, parent_bound in receiver_bindings:
+                if parent_bound and target is None:
+                    return None
+                owner, walk = _bind_type(target, type_index, project_modules)
                 walks.setdefault(tn, walk)
                 if owner is not None:
                     mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
@@ -1528,6 +1561,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
+                    if parent_bound:
+                        # An added method can re-decide this call without a prior edge.
+                        if path_refs is not None:
+                            path_refs.add(f"{owner.name}::{call.name}")
+                        return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1636,7 +1674,7 @@ def _is_incomplete_dispatch(call, member_types: dict[str, str], generics: set[st
 
 def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, method_index,
                    project_modules, emitted_externs: set[str], type_by_id,
-                   caller_crate_id: str = "", workspace_crates=frozenset()
+                   caller_crate_id: str, workspace_crates, path_parents
                    ) -> tuple[list[GraphNode | GraphEdge], int, list[str]]:
     """Resolve a callable's call sites ONCE -> (CALLS edges + extern placeholder nodes, unresolved
     count, path refs -- see `_emit_callable_node`). A call site is counted as unresolved -- meaning this callable's callees (and the callers of
@@ -1686,9 +1724,17 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             receiver_types, receiver_scopes = field_types, field_scopes
         else:
             receiver_types, receiver_scopes = member_types, member_scopes
+        # Read the type where it is written (a field in its struct's scope). Alias
+        # dependencies and method resolution must use the same binding.
+        bindings = []
+        if call.kind == "method" and call.receiver not in (None, "self"):
+            scope, uses = receiver_scopes.get(call.receiver, (cal.scope_id, cal.uses))
+            for name, path in _type_refs(receiver_types.get(call.receiver)):
+                target, parent_bound = _type_binding(name, path, scope, uses, type_index, path_parents)
+                bindings.append((name, target, parent_bound))
         hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs, workspace_crates, receiver_scopes)
-        for alias_id in _call_alias_deps(call, receiver_types, type_index, project_modules, cal, receiver_scopes):
+                            project_modules, caller_crate_id, path_refs, workspace_crates, bindings)
+        for alias_id in _call_alias_deps(call, bindings, type_index, project_modules, cal):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
@@ -1740,11 +1786,12 @@ _MAX_CALL_LINES = 20
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,
-                already: set[str] = frozenset(), *, scope_id: str = "", uses=()) -> Iterator[GraphEdge]:
+                already: set[str] = frozenset(), *, scope_id: str = "", uses=(), path_parents=None
+                ) -> Iterator[GraphEdge]:
     refs = dict.fromkeys(ref for tt in type_texts for ref in _type_refs(tt))
     emitted: set[str] = set(already)
     for name, path in refs:
-        target = _resolve_target(name, type_index, scope_id, path, uses)
+        target, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents)
         if target is None or target.type_id in emitted or target.type_id == skip_type_id:
             continue
         emitted.add(target.type_id)
