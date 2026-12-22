@@ -2616,9 +2616,19 @@ def code_changes(diff_text: str, read_old, read_new,
             inert_of[(side, path)] = inert_lines(path, (read_old if side == "old" else read_new)(path))
         return inert_of[(side, path)]
 
+    doc_of: dict[tuple[str, str], set[int] | None] = {}
+
     def touches_docs(side: str, path: str | None, first: int, texts: list[str]) -> bool:
-        lines = inert(side, path)
-        return any(t.strip() and (_inert_line(path or "", t) if lines is None else first + k in lines)
+        """Whether a changed line that is not blank is documentation: a comment or a docstring --
+        inert, but not a lint suppression (`#[allow]`, `@SuppressWarnings`, a warning pragma)."""
+        if path is None:
+            return False
+        if (side, path) not in doc_of:
+            text = (read_old if side == "old" else read_new)(path)
+            lines = inert(side, path)
+            doc_of[(side, path)] = None if lines is None else lines - _lint_lines(path, text.split("\n"))
+        lines = doc_of[(side, path)]
+        return any(t.strip() and (_inert_line(path, t) if lines is None else first + k in lines)
                    for k, t in enumerate(texts))
 
     def is_code(side: str, path: str | None, first: int, texts: list[str]) -> bool:
@@ -2628,11 +2638,13 @@ def code_changes(diff_text: str, read_old, read_new,
         return any(first + k not in lines for k in range(len(texts)))
 
     def flush():
-        if hunk is None or new_path is None or new_path in deleted:
+        if hunk is None:
             return
         a, c, d, removed, added = hunk[:5]
         if docs is not None and (touches_docs("old", old_path, a, removed) or touches_docs("new", new_path, c, added)):
-            docs.add(new_path)
+            docs.add(new_path or old_path)  # a deleted file's documentation went too
+        if new_path is None or new_path in deleted:
+            return
         if is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
         elif d and is_code("new", new_path, c, added):
