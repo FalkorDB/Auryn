@@ -1,6 +1,6 @@
 {
   "name": "auryn",
-  "version": "1.8.4",
+  "version": "1.9.0",
   "description": "Auryn: the codegraph for Claude Code. Indexes your repository into a FalkorDB codegraph and answers structural questions (where is X defined, who calls it, what breaks if it changes, how an endpoint runs end to end) in a few tool calls instead of grep and file reads.",
   "author": {
     "name": "FalkorDB",
