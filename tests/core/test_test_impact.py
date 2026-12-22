@@ -565,6 +565,110 @@ def test_a_failed_run_keeps_the_tests_coverage_and_reruns_it(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
+def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, tmp_path):
+    """A test every case of which was skipped (a platform, a missing dependency) ran none of what it
+    tests: no change can be told to need it, so every selection runs it -- the test jobs may have
+    what the recording lacked. A run that sees it run clears that."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    assert ["test_area", "helper"] in _covers(graph)  # a skip ran nothing: its earlier coverage stays
+    # marked by its id without a parameter case: every case of it was skipped
+    test_impact.ingest_coverage(graph, {area + "[1]": {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    # a resync rebuilding its file keeps the mark
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_skipped")
+    test_impact.restore_coverage(graph, snap)
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
+    """`pytest.mark.skip` / `@Disabled` switch a test off everywhere: its skip says nothing of what
+    the recording's environment lacked, so it isn't run on every pull request. A conditional skip
+    (`skipif`) is; so is one whose class is disabled only conditionally."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for decorators, rerun in ((["pytest.mark.skip(reason='broken')"], False), (["unittest.skip('x')"], False),
+                              (["pytest.mark.skipif(sys.platform == 'win32', reason='posix')"], True),
+                              (["pytest.mark.parametrize('x', [1])"], True),
+                              (["skip"], True)):  # a bare name may alias a conditional skip
+        graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.decorators = $d", {"d": decorators})
+        test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+        assert (area in test_impact.select_tests(graph, {}).tests) is rerun, decorators
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' REMOVE t.decorators SET t.annotations = ['Disabled']")
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path):
+    """One node can stand for several runner ids (a test method inherited by two subclasses). One
+    of them skipped keeps the mark until a run sees each id run: a run of the other one only, or
+    a run seen in the junit report with no coverage context of its own, says nothing of the first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"],
+                                                         area + "_gpu": ["skipped when recorded"]}
+    # `area` ran again, but not `area_gpu`, whose own run is unknown: the mark stays
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area])
+    assert area in test_impact.select_tests(graph, {}).tests
+    # both seen to run, one with no coverage context of its own: the mark goes
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area, area + "_gpu"])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_test_seen_to_run_without_coverage_loses_its_mark(graph, tmp_path):
+    """A test that ran none of the project's code has no coverage context, so it is not in the
+    coverage: its junit outcome (`measured`) still clears a skipped mark."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {}, measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+    # two runners: one skipped it, the other ran it -- it ran
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, unmeasured=[area], measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_run_skipping_one_id_of_an_inherited_test_keeps_its_coverage(graph, tmp_path):
+    """Two subclasses share a test method (one node, two runner ids). A run that ran one and skipped
+    the other adds the one's coverage; what the other covered when it last ran stays."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    base, sub = "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::TestMore::test_perimeter"
+    test_impact.ingest_coverage(graph, {base: COVERAGE[base], sub: COVERAGE[base]}, measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # iterators, as a caller may pass them: each is read more than once
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {}},
+                                unmeasured=iter([sub]), measured=iter([base]))
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    assert sub in test_impact.select_tests(graph, {}).tests
+    # both ran: the run replaces what they covered
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {"pkg/tests/test_lib.py": {10}}},
+                                measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] not in _covers(graph)
+
+
 def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
     """Some languages put the signature in a function's id: changing it rebuilds the node under a
     new id. Its coverage moves to the one function of that name left in the same file."""

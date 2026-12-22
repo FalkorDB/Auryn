@@ -908,6 +908,56 @@ def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_p
     assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
 
 
+def test_pytest_a_test_whose_every_case_was_skipped_is_recorded_unmeasured(tmp_path, monkeypatch):
+    # skipped in every case: what it tests never ran. One case run, or an expected failure (its code
+    # ran), is a measured test
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n"
+                           "@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_cases(x):\n    if x == 2:\n"
+                           "        pytest.skip('only one')\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_all_cases_skipped(x):\n"
+                           "    pytest.skip('no pandas')\n\n\n"
+                           "@pytest.mark.xfail(reason='known')\ndef test_xfail():\n    assert False\n\n\n"
+                           "@pytest.mark.xfail(run=False, reason='hangs')\ndef test_not_run():\n    pass\n\n\n"
+                           "@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError('teardown')\n\n\n"
+                           "def test_skip_then_teardown_error(broken):\n    pytest.skip('later')\n\n\n"
+                           "class TestC:\n    @pytest.mark.skip(reason='no rich')\n    def test_m(self):\n        pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.unmeasured) == ["tests/test_a.py::TestC::test_m", "tests/test_a.py::test_all_cases_skipped",
+                                      "tests/test_a.py::test_gpu", "tests/test_a.py::test_not_run"]
+    assert all(any(k.split("[")[0] == u for k in out.coverage) for u in out.unmeasured)
+    assert {"tests/test_a.py::test_cases", "tests/test_a.py::test_xfail",
+            "tests/test_a.py::test_skip_then_teardown_error"} <= set(out.measured)
+
+
+def test_two_runners_coverage_of_one_test_is_merged():
+    # one environment ran the test through, another skipped it part way: both runs' lines stay
+    into = {"t.py::test_x": {"a.py": {1, 2, 3}}}
+    test_collect._merge_coverage(into, {"t.py::test_x": {"a.py": {1}, "b.py": {9}}, "t.py::test_y": {}})
+    assert into == {"t.py::test_x": {"a.py": {1, 2, 3}, "b.py": {9}}, "t.py::test_y": {}}
+
+
+def test_pytest_a_run_whose_every_test_was_skipped_is_recorded(tmp_path, monkeypatch):
+    # nothing ran, so there may be no coverage at all: still a result, not "pytest recorded none"
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.unmeasured == ["tests/test_a.py::test_gpu"] and out.coverage["tests/test_a.py::test_gpu"] == {}
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
     _write(tmp_path, {
@@ -1546,7 +1596,10 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
                                          setup + "a", setup + "b", never, param, plain,
                                          ex + "AbortTest.java::AbortTest::never"])
-    assert ex + "AbortTest.java::AbortTest::never" not in res.coverage  # every repetition aborted: it didn't run
+    # every repetition aborted: it didn't run -- recorded with no coverage, to run until it does
+    assert res.coverage[ex + "AbortTest.java::AbortTest::never"] == {}
+    assert res.unmeasured == [ex + "AbortTest.java::AbortTest::never"]
+    assert param in res.measured  # one invocation skipped by an assumption, the other ran
     assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
     fixture = "src/main/java/org/ex/Fixture.java"
     for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
