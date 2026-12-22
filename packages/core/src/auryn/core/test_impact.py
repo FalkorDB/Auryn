@@ -629,7 +629,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
                     project: str | None = None, durations: dict[str, float] | None = None,
-                    unmeasured: Iterable[str] = ()) -> IngestReport:
+                    unmeasured: Iterable[str] = (), measured: Iterable[str] = ()) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -650,7 +650,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `unmeasured` (runner ids, without a parameter case): tests every case of which was skipped. What
     they test never ran here, so their coverage can't tell which changes need them: each is marked
-    (`last_skipped`) to run on every selection until a run sees it run -- as a failed test is."""
+    (`last_skipped`) to run on every selection until a run sees it run -- as a failed test is.
+    `measured` (the same ids): tests a case of which ran, coverage context or not. A node standing
+    for several runner ids (an inherited test, run under each subclass) loses the mark only once
+    every one of them was seen to run: a partial run of one subclass's says nothing of the other's."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -673,11 +676,29 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if _PARAMS.sub("", runner_id) != runner_id:
             cases.add(node_id)
         runs[node_id].append(files)
-    known, known_secs = {}, {}
-    for n, tids, secs in graph.ro_query(
-            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs",
-            {"ids": list(ids_of)}).result_set:
+    skipped_ids = {_PARAMS.sub("", r) for r in unmeasured}
+    ran_ids = {_PARAMS.sub("", r) for r in measured} - skipped_ids
+    # tests seen to run with no coverage context of their own (none of the project's code ran in
+    # them): not ingested, but a skipped mark of theirs may go
+    ran_only: dict[str, set[str]] = defaultdict(set)
+    for rid in ran_ids:
+        node_id = resolver.resolve(rid) if rid not in coverage else None
+        if node_id is not None and node_id not in ids_of:
+            ran_only[node_id].add(rid)
+    known, known_secs, was_skipped = {}, {}, set()
+    for n, tids, secs, skip in graph.ro_query(
+            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
+            {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
+        if skip:
+            was_skipped.add(n)
+
+    def still_skipped(n: str, this_run: set[str]) -> bool:
+        """`n`'s skipped mark after this run: one of its ids skipped now, or marked before and an
+        id of it not seen to run now."""
+        if this_run & skipped_ids:
+            return True
+        return n in was_skipped and not set(known.get(n) or ()) <= (this_run | ran_ids) - skipped_ids
     # a failed run's coverage is partial (it stopped early): it adds to what the test covered and
     # replaces nothing, and the test is marked so the next selection runs it again
     failed_ids = {_PARAMS.sub("", r) for r in failed}
@@ -685,9 +706,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # part of the suite only: a test run under parameter cases may have had others, whose edges stay
     replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
                and (complete or n not in cases)]
-    skipped_ids = {_PARAMS.sub("", r) for r in unmeasured}
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
-             "skipped": bool(ids_of[n] & skipped_ids)} for n in ids_of]
+             "skipped": still_skipped(n, ids_of[n])} for n in ids_of]
     for row in rows:  # each id's new time, else its last one
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
         times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
@@ -744,6 +764,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         for fresh in (True, False):
             for chunk in _chunks(batch[fresh], _COVERS_BATCH):
                 writer.put(_ADD_COVERS[fresh], {"pairs": chunk})
+    cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
+    for chunk in _chunks(cleared):
+        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), pairs, len(shared)
     _stamp_body_hashes(graph, set(ids_of) | covered)
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
