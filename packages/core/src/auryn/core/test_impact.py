@@ -73,7 +73,7 @@ _DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fi
 # (scikit-learn's build_tools/github/*_conda.lock, a CI job's requirements file), so a change may
 # break any test -- not only those of its folder, the rule for other non-code files.
 _DEPENDENCY_NAME = re.compile(
-    r"\.lock$|.[._-]lock\.(txt|ya?ml|toml|json)$"            # poetry.lock, x_conda.lock, x_lock.txt, conda-lock.yml
+    r"\.lock$|[._-]lock\.(txt|ya?ml|toml|json)$"             # poetry.lock, x_conda.lock, x_lock.txt, conda-lock.yml
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
@@ -3261,7 +3261,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
                                               listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
-                if not scope or _is_submodule(source_root, path) or _DEPENDENCY_NAME.search(os.path.basename(path)):
+                if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
+                        or (_DEPENDENCY_NAME.search(os.path.basename(path))
+                            and os.path.basename(path) not in lockfiles.LOCKFILES)):
                     sel.run_all.append(path)  # the root's, a submodule's new commit, dependencies: anything
                     continue
                 by_folder(path, scope)
