@@ -7,6 +7,7 @@ gated on the tool actually being available."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -207,7 +208,7 @@ def test_scip_uses_each_workspace_toolchain(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     (tmp_path / "default").touch()
     for channel in ("stable", "nightly"):
-        (tmp_path / channel).touch()
+        (tmp_path / channel).touch(mode=0o755)
         root = tmp_path / f"project-{channel}"
         root.mkdir()
         (root / "rust-toolchain").write_text(channel)
@@ -230,16 +231,54 @@ def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypat
     assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
 
 
-def test_scip_refuses_rustup_result_inside_indexed_workspace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["rustup", "path"])
+@pytest.mark.parametrize("alias", ["none", "inside", "outside"])
+def test_scip_refuses_workspace_tools(tmp_path, monkeypatch, source, alias):
     root = tmp_path / "project"
     root.mkdir()
-    analyzer = root / "rust-analyzer"
-    analyzer.touch()
+    inside, outside = root / "rust-analyzer", tmp_path / "rust-analyzer"
+    binary = outside if alias == "inside" else inside
+    binary.touch(mode=0o755)
+    if alias != "none":
+        (inside if alias == "inside" else outside).symlink_to(binary)
+    analyzer = outside if alias == "outside" else inside
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
+    tools = {"rustup": str(tmp_path / "rustup")} if source == "rustup" else {"rust-analyzer": str(analyzer)}
+    monkeypatch.setattr(shutil, "which", tools.get)
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, str(analyzer)))
     with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed workspace"):
-        rust_analyzer.run_scip(str(root))
+        rust_analyzer._tool_command(str(root))
+
+
+@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
+def test_scip_unusable_rustup_success_never_retries_via_proxy(tmp_path, monkeypatch, answer):
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    Path("relative").touch(mode=0o755)
+    (tmp_path / "non-executable").touch()
+    path = {"": "", "relative": "relative", "directory": str(tmp_path)}.get(answer, str(tmp_path / answer))
+    if answer == "non-executable":
+        monkeypatch.setattr(os, "access", lambda path, mode: False)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, path))
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="unusable"):
+        rust_analyzer._tool_command(str(root))
+
+
+def test_scip_preserves_relative_path_across_symlink_and_dotdot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tools" / "subdir").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "tools" / "subdir", target_is_directory=True)
+    proxy = tmp_path / "tools" / "rust-analyzer"
+    proxy.symlink_to(tmp_path / "tools" / "rustup")
+    proxy.resolve().touch(mode=0o755)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", {"rust-analyzer": "link/../rust-analyzer"}.get)
+    [selected] = rust_analyzer._tool_command(str(tmp_path / "project"))
+    assert Path(selected).is_absolute() and Path(selected).name == "rust-analyzer"
+    assert Path(selected).samefile(proxy)
 
 
 # -- graceful fallback: deep mode with the tool unavailable yields the fast graph ----------------

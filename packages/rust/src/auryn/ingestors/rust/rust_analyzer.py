@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from auryn.core.scip_runner import ScipIndexerUnavailable, is_inside
 
@@ -50,21 +51,29 @@ def _tool_command(root: str | None = None) -> list[str]:
         return [override]
 
     def external(path: str) -> str:
-        # Resolve relative PATH entries before changing cwd. Preserve rustup proxy names.
-        if root and is_inside(path, root):
+        # Anchor PATH entries before changing cwd. Unlike abspath, absolute() keeps '..'
+        # after symlinks. Check the alias, its directory and the final target.
+        candidate = Path(path).absolute()
+        if root and (candidate.is_relative_to(Path(root).absolute())
+                     or is_inside(str(candidate.parent), root) or is_inside(str(candidate), root)):
             raise RustAnalyzerUnavailable(f"refusing to run a tool inside the indexed workspace: {path}")
-        return os.path.abspath(path)
+        return str(candidate)
 
     rustup = shutil.which("rustup")
     if rustup:
         try:
             got = subprocess.run([external(rustup), "which", "rust-analyzer"], cwd=root,
                                  capture_output=True, text=True, timeout=30, check=False)
-            path = got.stdout.strip()
-            if got.returncode == 0 and path and os.path.exists(path):
-                return [external(path)]
         except (OSError, subprocess.SubprocessError):
             pass  # rustup missing/broken -> fall through to a plain PATH lookup below
+        else:
+            if got.returncode == 0:
+                # A PATH proxy would repeat the workspace selection we couldn't validate.
+                path = got.stdout.strip()
+                if not os.path.isabs(path) or not os.path.isfile(path) or not os.access(path, os.X_OK):
+                    raise RustAnalyzerUnavailable(f"rustup returned an unusable rust-analyzer path: {path!r}")
+                # rustup which selects a concrete component. Keep its target stable across chdir.
+                return [os.path.realpath(external(path))]
     found = shutil.which("rust-analyzer")
     if found:
         return [external(found)]
