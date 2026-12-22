@@ -2872,3 +2872,33 @@ def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, cal
     _ingest(graph, root)
     sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 12)]}, str(root), old_root=str(tmp_path / "old"))
     assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
+
+
+def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
+    """A constant in a script no coverage run measured and nothing imports (run as a process),
+    its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
+    root, _ = _repo(tmp_path)
+    (root / "pkg" / "tools").mkdir()
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 3\n\n\ndef main():\n    return LIMIT\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 4\n\n\ndef main():\n    return LIMIT\n")
+    sel = test_impact.select_tests(graph, {"pkg/tools/run.py": [(1, 1)]}, str(root), old_root=str(tmp_path / "old"))
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests(graph, tmp_path):
+    """A new test module's helper that another module imports, defined before the tests that run
+    it: not flagged as code no test runs, whichever is looked at first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "from pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\ndef test_new():\n    assert area(_case())\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("import pkg.tests.test_new\n\n\ndef test_other():\n    pass\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 9)], "pkg/tests/test_other.py": [(1, 5)]},
+                                   str(root), old_root=str(tmp_path / "old"))
+    assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
