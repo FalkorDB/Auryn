@@ -2125,6 +2125,42 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
         assert (sel.tests, sel.run_all) == ({}, []), path
 
 
+@pytest.mark.parametrize("path", [
+    "build_tools/github/pylatest_conda_forge_mkl_linux-64_conda.lock", "build_tools/github/debian_32bit_lock.txt",
+    "ci/requirements.txt", "ci/requirements-dev.in", "ci/test_requirements.txt", "ci/constraints.txt",
+    "ci/environment.yml", "ci/py312_environment.yml", "ci/Pipfile.lock", "tools/uv.lock", "ci/poetry.lock",
+    "ci/requirements3.txt", "ci/constraints312.txt", "ci/environment312.yml", "ci/conda-lock.yml",
+    "docs/requirements.txt", "docs/uv.lock", "ci/_lock.txt"])
+def test_a_dependency_lock_or_spec_anywhere_runs_every_test(graph, tmp_path, path):
+    """A CI job installs the tests' environment from it: a change may break any test, wherever the
+    file is -- not only the tests of its folder, nor none for a folder no test reads."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+    assert sel.run_all == [path]
+
+
+def test_a_nested_javascript_lockfile_it_cant_read_keeps_its_folders_tests(graph, tmp_path):
+    """A JavaScript lockfile whose old side or format can't be read: its folder's tests, as
+    before -- not every test, the rule for the other dependency files."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/tests/yarn.lock": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (
+        ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"], [])
+
+
+@pytest.mark.parametrize("path", ["ci/clock.txt", "ci/deadlock.yml", "ci/blocks.yml", "ci/scripts/gate.yml",
+                                  "ci/lock.json", "ci/lock_data.json", "ci/environments.md"])
+def test_a_name_merely_containing_lock_is_not_a_dependency_file(graph, tmp_path, path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    assert test_impact.select_tests(graph, {path: [(1, 1)]}).run_all == []
+
+
 def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(graph, tmp_path):
     """A changed import or constant at a test module's top level, or a function it runs there
     (`LIMIT = make_limit()`): its own tests (its import ran it) and the tests of a test module
