@@ -5,6 +5,7 @@ fixture, over a small Python package ingested for real."""
 from __future__ import annotations
 
 import json
+import shutil
 import textwrap
 
 import git
@@ -2889,3 +2890,70 @@ def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph,
         (root / "pkg" / "_other.pyx").write_text(text)
         assert not narrowed(run()), text
 
+
+
+
+@pytest.mark.parametrize("calls", ["@pytest.mark.parametrize('x', [_case()])\ndef test_new(x):\n    assert area(x)\n",
+                                   "def test_new():\n    assert area(_case())\n"])
+def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, calls):
+    """A new test module's helper, run at import (a parametrize argument) or by its tests: no
+    recorded test reaches it, but its own new tests run it -- not every test of its folder, nor
+    (that folder's code running once per process) the whole suite. Whichever comes first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "import pytest\nfrom pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\n" + calls)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 12)]}, str(root), old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
+
+
+def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
+    """A constant in a script no coverage run measured and nothing imports (run as a process),
+    its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
+    root, _ = _repo(tmp_path)
+    (root / "pkg" / "tools").mkdir()
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 3\n\n\ndef main():\n    return LIMIT\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 4\n\n\ndef main():\n    return LIMIT\n")
+    sel = test_impact.select_tests(graph, {"pkg/tools/run.py": [(1, 1)]}, str(root), old_root=str(tmp_path / "old"))
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests(graph, tmp_path):
+    """A new test module's helper that another module imports, defined before the tests that run
+    it: not flagged as code no test runs, whichever is looked at first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "from pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\ndef test_new():\n    assert area(_case())\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("import pkg.tests.test_new\n\n\ndef test_other():\n    pass\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 9)], "pkg/tests/test_other.py": [(1, 5)]},
+                                   str(root), old_root=str(tmp_path / "old"))
+    assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
+
+
+@pytest.mark.parametrize("order", ["_a, _b", "_b, _a"])
+def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order):
+    """Two changed helpers no test calls, in a test module no coverage run measured: both are
+    reported, whichever comes first -- the folder fallback of one selecting the module's tests
+    doesn't stand in for the other."""
+    root, _ = _repo(tmp_path)
+    first, second = order.split(", ")
+    body = lambda v: f"def {first}():\n    return {v}\n\n\ndef {second}():\n    return {v}\n\n\ndef test_ok():\n    pass\n"
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(1))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(2))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]

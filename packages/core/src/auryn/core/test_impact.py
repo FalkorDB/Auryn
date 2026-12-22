@@ -3150,8 +3150,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(listed.by_node[modules[path]], "new test file")
         elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
             sel.add([path], "new test file")
-        else:
+        elif not (_TEST_FILE_NAME.search(path) and any(looks_like_test(x) for x in spans.get(path, ()))):
             continue
+        # (a test module no coverage run has seen, test_x.py: its tests are selected one by one below)
         test_files.add(path)
     if listed is not None:
         sel.unlisted_tests = listed.unresolved
@@ -3162,6 +3163,25 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if rid in listed.unresolved:
                     sel.add([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
+    # code no test reaches, in a file no coverage run measured: decided once every new test is
+    # selected (a test file's new helper comes before its new tests, which run it already) --
+    # (function id or None for the file's top-level code, its file, whether anything imports it)
+    unreached: list[tuple[str | None, str, bool]] = []
+
+    def finish() -> Selection:
+        # asked before any fallback below runs: one selecting a file's own tests must not stand in
+        # for them for the next function of that file
+        own = {path: runs_own_tests(path) for _, path, _ in unreached}
+        for fid, path, imported in unreached:
+            if own[path]:  # a test file's helper: its tests run already
+                continue
+            if not imported:  # nothing calls or imports it (run as a process, loaded by a tool): the
+                # nearby tests run, but none is known to reach it -- it stays flagged uncovered
+                by_folder(path, _non_code_scope(path))
+            if fid is not None:  # an import picks candidates; it doesn't show this function runs
+                sel.uncovered.append(fid)
+        return _drop_unlisted(_drop_gone(sel, gone), listed)
+
     for path, ranges in changed.items():
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
@@ -3296,8 +3316,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not measured(path):  # no test was seen to load it: the tests importing it
                     importing = live_importers(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                    if not importing and not _is_doc(path) and not runs_own_tests(path):  # a process
-                        by_folder(path, _non_code_scope(path))
+                    if not importing and not _is_doc(path):  # a process -- unless its own tests run
+                        unreached.append((None, path, False))
     # tests the change removed (deleted or renamed), and the functions no test runs any more
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
         "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
@@ -3314,7 +3334,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         sel.add(tids, "failed last run")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
-        return _drop_unlisted(_drop_gone(sel, gone), listed)
+        return finish()
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
@@ -3414,17 +3434,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # isn't: every test whose file imports this one, directly or through others
             importing = live_importers(s.path)
             sel.add(importing, f"imports {s.path}, which no coverage run measured")
-            # an import picks candidates; it doesn't show this function runs: unless a caller does,
-            # it stays flagged uncovered (--fail-on-uncovered)
-            if not reached and runs_own_tests(s.path):  # a test file's helper: its tests run already
-                reached = True
-            elif not reached and not importing:  # nothing calls or imports it (run as a process,
-                # loaded by a tool):
-                # the nearby tests run, but none is known to reach it -- it stays flagged uncovered
-                by_folder(s.path, _non_code_scope(s.path))
+            # unless a caller shows it runs, it stays flagged uncovered (--fail-on-uncovered): see finish
+            if not reached:
+                unreached.append((fid, s.path, bool(importing)))
+                continue
         if not reached:
             sel.uncovered.append(fid)
-    return _drop_unlisted(_drop_gone(sel, gone), listed)
+    return finish()
 
 
 def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
