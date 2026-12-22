@@ -1410,25 +1410,31 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if not ids:
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
         listed = (listed or []) + ids
-    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev)) if not missing else {}
+    doc_files: set[str] = set()  # files where a docstring or a comment changed
+    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     # (the index's, with --staged: a staged lockfile bump must be read from there)
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev))
-    # a runner's `always` tests join every selection: read from the side selected (head's commit,
-    # the index with --staged), like the code; a malformed rule is an error, never dropped
-    # (a full run needs none of it, so a bad file can't block that)
+    # a runner's `always` tests join every selection, its `docs` tests one that changes a docstring
+    # or a comment: read from the side selected (head's commit, the index with --staged), like the
+    # code; a malformed rule is an error, never dropped (a full run needs none of it, so a bad file
+    # can't block that)
     from auryn.core import test_collect
     always: list[str] = []
+    docs: list[str] = []
     if not sel.run_all and not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         config = (read(new_rev)(config_path) if new_rev is not None
                   else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
         try:
             always = test_collect.always_patterns(config) if config else []
+            docs = test_collect.runner_patterns(config, "docs") if config else []
         except ValueError as e:
             raise click.ClickException(str(e)) from e
     test_impact.add_always(graph, sel, always, listed, project)
+    if doc_files:
+        test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")

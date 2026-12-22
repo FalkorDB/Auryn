@@ -2592,25 +2592,34 @@ def _docstring_lines(path: str, text: str | None) -> set[int]:
     return out
 
 
-def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int, int]]]:
+def code_changes(diff_text: str, read_old, read_new,
+                 docs: set[str] | None = None) -> dict[str, list[tuple[int, int]]]:
     """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
     lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
     sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
-    file's text before / after the change (None if absent). Deleted files keep their full-span range."""
+    file's text before / after the change (None if absent). Deleted files keep their full-span range.
+
+    `docs`, when given, collects the files where a changed line that is not blank is inert (a
+    docstring, a comment), code beside it or not: what tests checking the documentation need."""
     from auryn.core.impact import _FULL_SPAN, diff_header_path
 
     keep: dict[str, list[tuple[int, int]]] = {}
     deleted: list[str] = []  # by a `+++ /dev/null` header: outside any hunk, like the other headers
     old_path = new_path = None
     hunk = None
-    docs: dict[tuple[str, str], set[int]] = {}
+    inert_of: dict[tuple[str, str], set[int]] = {}
 
     def inert(side: str, path: str | None) -> set[int] | None:
         if path is None:
             return None
-        if (side, path) not in docs:
-            docs[(side, path)] = inert_lines(path, (read_old if side == "old" else read_new)(path))
-        return docs[(side, path)]
+        if (side, path) not in inert_of:
+            inert_of[(side, path)] = inert_lines(path, (read_old if side == "old" else read_new)(path))
+        return inert_of[(side, path)]
+
+    def touches_docs(side: str, path: str | None, first: int, texts: list[str]) -> bool:
+        lines = inert(side, path)
+        return any(t.strip() and (_inert_line(path or "", t) if lines is None else first + k in lines)
+                   for k, t in enumerate(texts))
 
     def is_code(side: str, path: str | None, first: int, texts: list[str]) -> bool:
         lines = inert(side, path)
@@ -2622,6 +2631,8 @@ def code_changes(diff_text: str, read_old, read_new) -> dict[str, list[tuple[int
         if hunk is None or new_path is None or new_path in deleted:
             return
         a, c, d, removed, added = hunk[:5]
+        if docs is not None and (touches_docs("old", old_path, a, removed) or touches_docs("new", new_path, c, added)):
+            docs.add(new_path)
         if is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
         elif d and is_code("new", new_path, c, added):
@@ -3483,11 +3494,12 @@ _RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
 
 
 def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
-               project: str | None = None) -> Selection:
+               project: str | None = None, reason: str = "always runs") -> Selection:
     """The tests a runner always runs (its `always` patterns, .auryn/tests.toml): ones whose coverage
     a single recording can't bound -- a fuzzer issuing random commands, a test that samples -- run
     on every change, whatever the selection found. Matched against the runner's list when given,
-    else the recorded tests."""
+    else the recorded tests. Also the `docs` patterns, when a change touches documentation in the
+    code (`reason` then says so)."""
     import fnmatch
 
     patterns = list(patterns)
@@ -3504,7 +3516,7 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
     def matches(rid: str, pat: str) -> bool:  # the id, without its parameters, or its file
         return any(fnmatch.fnmatchcase(form, pat) for form in (rid, _PARAMS.sub("", rid), rid.split("::", 1)[0]))
     for pat in patterns:
-        sel.add(sorted(r for r in ids if matches(r, pat)), f"always runs ({pat})")
+        sel.add(sorted(r for r in ids if matches(r, pat)), f"{reason} ({pat})")
     return sel
 
 

@@ -1631,6 +1631,10 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     import pytest
     with pytest.raises(ValueError, match="always"):
         test_collect.always_patterns(bad)
+    assert test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = "tests/test_doc*.py"\n',
+                                        "docs") == ["tests/test_doc*.py"]
+    with pytest.raises(ValueError, match="`docs`"):
+        test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = [""]\n', "docs")
     # a selection-only rule never blocks recording coverage
     (tmp_path / ".auryn" / "tests.toml").write_text(bad)
     assert len(test_collect.runners(str(tmp_path))) == 1
