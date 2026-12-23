@@ -820,9 +820,9 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
     wrong fast edge would survive. A member tag (`<Tabs.Panel>`) names a property of a value, not a
     class method, so the fast pass leaves it to the deep pass rather than guess a same-named method.
     An arrow-const component (`const Card = () => ...`) the name pass can't pin is resolved by the deep
-    pass (its location is flagged `is_function_value`, so SCIP's term reference maps to it). Two JSX shapes
-    get no edge from either pass (known gaps): module-scope sites (Modules are not deep-pass callers) and
-    class components (the class-symbol reference above)."""
+    pass (its location is flagged `is_function_value`, so SCIP's term reference maps to it). A module-scope
+    site gets no deep edge (Modules are not deep-pass callers). A class component keeps only its fast edge to
+    `render`: SCIP reports the tag as the class symbol (above), so `_emit_calls` flags that edge deep-blind."""
     if call.receiver is not None:
         return None
     local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))
