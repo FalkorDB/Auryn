@@ -1590,7 +1590,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             walks: dict[str, _AliasWalk] = {}
             # The receiver type itself, as opposed to a `Vec<super::T>` argument (`super::T` counts
             # its path segments too). A parent-bound receiver missing the method is dropped like any
-            # project type's, after its arguments get their autoderef chance (`Wrapper<super::T>`).
+            # project type's, after its arguments get their autoderef chance (`Wrapper<super::T>`),
+            # and before a foreign stub sharing only its leaf name (`dep::Request`) can take it.
             outer, parent_head = len(_type_refs(rtype.partition("<")[0])), False
             for i, b in enumerate(bindings):
                 if b.parent_bound and b.target is None and i < outer:
@@ -1607,6 +1608,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         parent_head = parent_head or i < outer
                         if path_refs is not None:  # an added method can re-decide this call without an edge
                             path_refs.add(f"{owner.name}::{call.name}")
+            if parent_head:
+                return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1629,8 +1632,6 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner_name}
-            if parent_head:
-                return None
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.

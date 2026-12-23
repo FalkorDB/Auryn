@@ -2347,3 +2347,16 @@ def test_path_parent_alias_target_reads_the_declaring_module():
         "src/wire.rs": "pub type Input = super::Request;",
     })
     assert {dst for src, dst in _edges(edges, "DEPENDS_ON") if src == "wire.type.input"} == {"z.struct.request"}
+
+
+def test_path_parent_receiver_missing_method_skips_foreign_stubs():
+    # z's Request lacks `read`; the stub `impl Read for dep::Request` shares only the leaf name.
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod z; pub trait Read { fn read(&self); } impl Read for dep::Request { fn read(&self) {} }",
+        "src/z.rs": 'pub struct Request;\n#[path = "wire.rs"] pub mod logical;',
+        "src/wire.rs": "use super::Request as Input; pub fn load(q: &Input) { q.read(); }",
+    })
+    assert not any(src.startswith("wire.") for src, _ in _edges(edges, "CALLS"))
+    caller = _nodes(nodes, "Function")["load"]
+    assert caller.properties["unresolved_calls"] == 1
+    assert "Request::read" in caller.properties["_resolution_refs"]
