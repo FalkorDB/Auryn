@@ -95,6 +95,32 @@ def test_super_calls_reach_the_base_class():
     assert ("a.ts.class.Child.method.m()", "a.ts.class.Child.method.m()") not in calls
 
 
+def test_deep_pass_keeps_a_jsx_class_component_edge():
+    # `<Panel />` for a class component reaches `Panel.render`, but scip-typescript reports the tag as the class
+    # symbol, never as a call to `render`, so the deep pass can't replace that edge. The overlay drops a fast edge
+    # by its target's name: here a call to the local function `render()` in the same caller marks `render` seen,
+    # which would retire the component's edge with nothing in its place. The fast pass flags it deep-blind, as it
+    # does `super(...)`; the plain `render()` edge stays replaceable. (CodeRabbit, #1143)
+    from auryn.core.deep_sync import should_drop_name_edge
+    from auryn.core.scip_resolve import DeepCalls
+
+    src = (b"class Panel {\n  props = {};\n  render() { return null; }\n}\n"
+           b"function render() { return 1; }\n"
+           b"export const App = () => {\n  render();\n  return <Panel />;\n};\n")
+    files = [parse_source(src, "src/app.tsx")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    edges = {_short(e.to_key["id"]): e for e in resolution.resolve(files, project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS" and _short(e.from_key["id"]) == "app.tsx.func.App()"}
+    jsx_edge, fn_edge = edges["app.tsx.class.Panel.method.render()"], edges["app.tsx.func.render()"]
+    assert jsx_edge.properties.get("_deep_blind") is True
+    assert not fn_edge.properties.get("_deep_blind")
+    app = jsx_edge.from_key["id"]
+    deep = DeepCalls(edges=[], seen_by_caller={app: {"render"}}, covered_ids={app}, metrics={})
+    loc_by_id = {loc.id: loc for loc in locs}
+    assert not should_drop_name_edge(jsx_edge, deep, loc_by_id)
+    assert should_drop_name_edge(fn_edge, deep, loc_by_id)
+
+
 def test_deep_pass_keeps_the_super_edge():
     # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
     # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
