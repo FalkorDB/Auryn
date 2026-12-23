@@ -271,3 +271,34 @@ def test_query_refuses_json_booleans_as_page_bounds(tmp_path, graph, falkordb_co
         assert resp.status_code == 400, bad
     ok = client.post(f"/api/graphs/{graph_name}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0})
     assert ok.status_code == 200
+
+
+def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_connection, monkeypatch):
+    """A viewer anyone can reach: no git sync, git endpoints or AI naming, no embedding model, and no
+    request returns more than PUBLIC_MAX_RESULTS results."""
+    from auryn.viewer import app as viewer_app
+
+    dsn = _build_sample_db(tmp_path / "sample.db")
+    SQLIngestor(SQLSourceConfig(dsn=dsn, database_name="sample")).run(GraphWriter(graph))
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_RESULTS", 2)
+    client = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    g = f"/api/graphs/{graph.name}"
+    assert client.get("/api/graphs").status_code == 200
+    assert client.get(f"{g}/overview").status_code == 200
+    for method, path in (("get", "git-projects"), ("get", "git-refs?project_id=x"), ("post", "git-sync"),
+                         ("post", "community-names")):
+        assert getattr(client, method)(f"{g}/{path}", json={"communities": [{"members": ["a"]}]}).status_code == 404, path
+    # every request is capped, whatever limit it asks for
+    assert len(client.get(f"{g}/all?limit=100").get_json()["nodes"]) == 2
+    assert len(client.get(f"{g}/search?q=a&limit=100").get_json()) <= 2
+    page = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0}).get_json()  # 0: all
+    assert len(page["rows"]) == 2 and page["truncated"]
+    # semantic search loads no model: keyword ranking only
+    monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda *a: (_ for _ in ()).throw(AssertionError("model loaded")))
+    hits = client.get(f"{g}/search-semantic?q=books").get_json()
+    assert [h["name"] for h in hits] == ["books"]  # no index here: found by name
+
+
+def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_connection):
+    client, graph_name = _seeded_client(tmp_path, graph, falkordb_connection)
+    assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200

@@ -100,9 +100,30 @@ def _sync_blocker(project: dict) -> str | None:
     return None
 
 
-def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
-    """`host` is the address the server is bound to (the `--host` of `view` / `quickstart`)."""
+# Public mode: the most results one request returns (search hits, whole-graph nodes, query rows).
+PUBLIC_MAX_RESULTS = 2000
+
+
+def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False) -> Flask:
+    """`host` is the address the server is bound to (the `--host` of `view` / `quickstart`).
+
+    `public`: for a viewer anyone can reach (a demo site). Only the graph reads stay: git-sync, the
+    git endpoints (a fetch, local paths) and AI community naming (an LLM call on the server's key)
+    answer 404, semantic search loads no model (keyword ranking only, by name when the graph has
+    no full-text index), and no request returns more
+    than PUBLIC_MAX_RESULTS results. A query's run time is the database's to bound (FalkorDB's
+    `TIMEOUT_MAX`)."""
     app = Flask(__name__, static_folder="static", static_url_path="")
+
+    def _capped(limit: int) -> int:
+        """In public mode, `limit` at most PUBLIC_MAX_RESULTS -- and so is 0 (\"all of them\")."""
+        if not public:
+            return limit
+        return PUBLIC_MAX_RESULTS if limit <= 0 else min(limit, PUBLIC_MAX_RESULTS)
+
+    def _not_public():
+        if public:
+            abort(404)
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
@@ -141,7 +162,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         graph = client.select_graph(graph_name)
         label = request.args.get("label") or None
         q = request.args.get("q") or None
-        limit = request.args.get("limit", type=int) or queries.DEFAULT_SEARCH_LIMIT
+        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_SEARCH_LIMIT)
         return jsonify(queries.search_nodes(graph, label, q, limit))
 
     _embedder_cache: dict = {}
@@ -149,6 +170,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
     def _embedder():
         """The query embedder, loaded once per viewer process (the model download/load is
         expensive). Uses the configured model so it matches whatever the graph was embedded with."""
+        if public:  # no model in a public viewer's memory: keyword ranking only
+            return None
         if "e" not in _embedder_cache:
             from auryn.core.embeddings import configured_model, get_embedder
 
@@ -164,12 +187,14 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         full-text nor the vector index exists yet."""
         graph = client.select_graph(graph_name)
         q = request.args.get("q") or None
-        k = request.args.get("k", type=int) or queries.DEFAULT_SEARCH_LIMIT
+        k = _capped(request.args.get("k", type=int) or queries.DEFAULT_SEARCH_LIMIT)
         if not q:
             return jsonify([])
         hits = hybrid_search(
             GraphWriter(graph), _embedder(), q, k, return_properties=("name", "qualified_name")
         )
+        if public and not hits:  # a graph without a full-text or vector index: search by name instead
+            return jsonify(queries.search_nodes(graph, None, q, k))
         return jsonify(
             [
                 {
@@ -231,7 +256,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
     @app.get("/api/graphs/<graph_name>/all")
     def graph_all(graph_name: str):
         graph = client.select_graph(graph_name)
-        limit = request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT
+        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT)
         return jsonify(queries.all_nodes_and_edges(graph, limit))
 
     @app.post("/api/graphs/<graph_name>/communities")
@@ -253,6 +278,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # it degrades to a 503 -- not a 500 -- when the anthropic SDK or an API
         # credential (ANTHROPIC_API_KEY) is absent; the viewer then keeps its
         # heuristic names. See viewer/community_names.py.
+        _not_public()
         body = request.get_json(silent=True) or {}
         communities = body.get("communities") or []
         if not communities:
@@ -282,12 +308,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
             # type(), not isinstance: a JSON true/false is an int to isinstance ("limit": false would mean all)
             if type(limit) is not int or type(offset) is not int or limit < 0 or offset < 0:
                 return jsonify({"error": "'limit' and 'offset' must be non-negative integers"}), 400
-            return jsonify(queries.run_read_query(graph, cypher, limit, offset=offset))
+            return jsonify(queries.run_read_query(graph, cypher, _capped(limit), offset=offset))
         except Exception as e:  # noqa: BLE001 -- surface any query error as 400
             return jsonify({"error": str(e)}), 400
 
     @app.get("/api/graphs/<graph_name>/git-projects")
     def graph_git_projects(graph_name: str):
+        _not_public()
         if graph_name not in client.list_graphs():
             return jsonify({"error": "graph not found"}), 404
         graph = client.select_graph(graph_name)
@@ -303,6 +330,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # The only endpoint besides git-sync that does real I/O beyond a Cypher
         # query: it fetches from the remote so the branch/tag list is current,
         # not whatever this cache last had. Still never writes to the graph.
+        _not_public()
         from auryn.core.git_source import GitRepoCache, repos_cache_dir
 
         project_id = request.args.get("project_id")
@@ -330,6 +358,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # The one write-capable endpoint in this file -- see module docstring.
         # Everything it needs (repo_uri/solution_name/dto_name_suffixes) comes from
         # the Project node's own properties, not a separate config store.
+        _not_public()
         body = request.get_json(silent=True) or {}
         project_id = body.get("project_id")
         if not project_id:
