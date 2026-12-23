@@ -143,6 +143,19 @@ def test_first_search_naming_a_graph_symbol_gets_one_nudge(indexed):
         assert nudge_hook.pre_tool_use(_event(repo, "Grep", tin), graph_provider=provider) == ""
 
 
+def test_a_search_for_a_documents_heading_is_not_nudged(indexed, graph):
+    repo, provider = indexed
+    graph.query("CREATE (:Document {id: 'd', name: 'Installation', path: 'docs/install.md'}), "
+                "(:Section {id: 's', name: 'Installation', path: 'docs/install.md'})")
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "Installation"}), graph_provider=provider) == ""
+
+    graph.query("UNWIND range(1, 60) AS i CREATE (:Section {id: 's' + toString(i), name: 'refresh', path: 'docs/a.md'})")
+    graph.query("MATCH (m:Module {id: 'm'}) CREATE (m)-[:HAS_FUNCTION]->(:Function {id: 'r', name: 'refresh', "
+                "qualified_name: 'pkg.util.refresh', line_start: 12})")
+    out = nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "refresh"}, session="many"), graph_provider=provider)
+    assert "`refresh` is at pkg/util.py:12" in _context(out)
+
+
 def test_bash_grep_and_find_and_glob_files_are_nudged(indexed):
     repo, provider = indexed
     out = nudge_hook.pre_tool_use(

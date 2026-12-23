@@ -203,6 +203,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     if "." in module:
                         out.setdefault(module, None)
                 continue
+            if script:  # one space between words: the import patterns backtrack over a long run of them
+                line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 while k < len(body) and "}" not in line:
                     line += " " + body[k]
@@ -210,7 +212,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                 if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
                     line += " " + body[k]
                     k += 1
-            m = _JS_IMPORT.match(line) if script else None
+            m = _JS_IMPORT.match(" ".join(line.split())) if script else None
             if m:
                 clause = m.group(1).strip()
                 if "{" not in clause or not m.group(2).startswith(_JS_OWN_PATHS):

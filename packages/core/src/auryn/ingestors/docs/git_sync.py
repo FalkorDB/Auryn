@@ -27,10 +27,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auryn.core import dep_policy
-from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked
+from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
-from auryn.core.graph_sync import fingerprint, unstamped
-from auryn.core.graph_sync import stream_apply
+from auryn.core.graph_sync import fingerprint, stream_apply, unstamped
 from auryn.core.incremental_scoped import ChangeSet
 from auryn.core.registry import LanguageIngestResult, match_patterns
 from auryn.ingestors.docs.build import build_graph
@@ -133,7 +132,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         tail = [stamp] if files else []
         return itertools.chain(build_graph(files, proj_id), tail)
 
-    stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
+    # The links into `extern://doc/` placeholders are the stitch's: it diffs them itself.
+    stats, _reals, _placeholders = stream_apply(writer, proj_id, OWNED_LABELS, make_target, diff_extern_edges=False)
     elapsed = time.monotonic() - started
     logger.info("docs: %d document(s), +%dn/%de in %.2fs", len(files), stats.nodes_added, stats.edges_added, elapsed)
     return SyncStats(
@@ -222,7 +222,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
         return SyncStats(commit_sha=target_sha, elapsed_seconds=elapsed)
 
     listed = _list_documents(source, target_sha)
-    prefix = proj_id + "/"
+    prefix = proj_id + "/doc/"  # not `/` alone: project `app/library` lives under `docs://app/` too
     stored = [row for label in ("Document", "Section") for row in writer.ro_query(
         f"MATCH (d:{label}) WHERE d.id STARTS WITH $p RETURN d.path, d.id, d.links", {"p": prefix},
     ).result_set]
@@ -266,11 +266,10 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
     nodes = [n for n in target if isinstance(n, GraphNode)]
     edges = [e for e in target if isinstance(e, GraphEdge)]
     gone_paths = sorted(removed | rebuild)
-    stored_fp = {str(r[0]): r[1] for label in ("Document", "Section") for r in writer.ro_query(
+    stored_fp = {str(r[0]): r[1] for label in ("Document", "Section") for r in ro_rows_chunked(
         # One label per read: both index `path`, and a label test in WHERE scans every node instead.
-        f"MATCH (n:{label}) WHERE n.path IN $paths AND n.id STARTS WITH $p RETURN n.id, n._fingerprint",
-        {"paths": gone_paths, "p": prefix},
-    ).result_set} if gone_paths else {}
+        writer, f"MATCH (n:{label}) WHERE n.path IN $paths AND n.id STARTS WITH $p RETURN n.id, n._fingerprint",
+        {"paths": gone_paths, "p": prefix}, "paths")} if gone_paths else {}
     current = set(stored_fp)
     wanted = {str(n.key["id"]) for n in nodes}
     stale = sorted(current - wanted)
@@ -282,12 +281,12 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
         # fails between leaves no stamp, so the next sync, to any commit, recomputes in full.
         writer.merge_nodes([unstamped(project_node)])
     if stale:
-        writer.query(f"UNWIND $ids AS i MATCH (n:{SHARED_NODE_LABEL} {{id: i}}) WHERE n:Document OR n:Section "
-                     "DETACH DELETE n", {"ids": stale})
+        write_chunked(writer, f"UNWIND $ids AS i MATCH (n:{SHARED_NODE_LABEL} {{id: i}}) "
+                      "WHERE n:Document OR n:Section DETACH DELETE n", {"ids": stale}, "ids")
     if kept:  # a rebuilt document's own edges are re-emitted below; edges INTO it are other documents',
         # and its LINKS_TO into code are the stitch's (it diffs them against the code each run)
-        writer.query(f"MATCH (a:{SHARED_NODE_LABEL})-[r:HAS_SECTION|LINKS_TO]->() WHERE a.id IN $ids "
-                     "AND coalesce(r.provenance, '') <> $p DELETE r", {"ids": kept, "p": PROVENANCE})
+        write_chunked(writer, f"MATCH (a:{SHARED_NODE_LABEL})-[r:HAS_SECTION|LINKS_TO]->() WHERE a.id IN $ids "
+                      "AND coalesce(r.provenance, '') <> $p DELETE r", {"ids": kept, "p": PROVENANCE}, "ids")
     writer.merge_nodes(nodes)
     writer.merge_edges(edges)
     if keys:  # commit_sha last: never stamped on a partial graph, nor when a document failed to read

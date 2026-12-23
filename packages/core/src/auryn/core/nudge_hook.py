@@ -56,8 +56,8 @@ module package include require todo fixme xxx main test tests init args kwargs s
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SOURCE_EXT = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 _GLOB_CHARS = re.compile(r"[*?\[\]{}]")
-# containers and data nodes: a grep for a module or parameter name isn't a symbol question
-_NOT_SYMBOLS = ("Parameter", "Attribute", "Module", "Package", "File", "Project", "Directory")
+# containers, data nodes and documentation: a grep for a module, a parameter or a heading isn't a symbol question
+_NOT_SYMBOLS = ("Parameter", "Attribute", "Module", "Package", "File", "Project", "Directory", "Document", "Section")
 
 
 # -- what is the agent searching for? ---------------------------------------------------------
@@ -228,9 +228,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
     from auryn.core import graph_queries as gq
 
     if symbols:
+        no_docs = " ".join(f"AND NOT n:{label}" for label in gq.DOC_LABELS)  # many may share a heading
         rows = graph.ro_query(
             "MATCH (n:Entity) WHERE (n.name IN $names OR n.qualified_name IN $names) "
-            "AND NOT n.id STARTS WITH 'extern://' RETURN n LIMIT 40",
+            f"AND NOT n.id STARTS WITH 'extern://' {no_docs} RETURN n LIMIT 40",
             {"names": symbols}, timeout=500,
         ).result_set
         hits = [h for h in compact.make_hits(graph, [(r[0], {}) for r in rows])

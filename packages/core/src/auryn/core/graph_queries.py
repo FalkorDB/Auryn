@@ -2111,12 +2111,15 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
 # Attribute / Module of the same name resolves to the callable.
 CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger", "Theorem")  # Theorem: Lean
 # Labels never offered as a symbol match: a parameter called `label` is not what "who calls label"
-# means.
-_UNRESOLVABLE_LABELS = ("Parameter",)
+# means, and a docs placeholder (`CodeRef`) is a name no code defines.
+_UNRESOLVABLE_LABELS = ("Parameter", "CodeRef")
 # The same exclusion as a Cypher predicate, so a name tier drops these labels BEFORE `LIMIT` rather
 # than after -- else 50 Parameters named `config` can starve the row budget and hide a `config`
 # Function beyond it (#889 review). `first_semantic_label(n.labels) == "Parameter"` iff `n:Parameter`.
 _LABEL_EXCLUSION = " AND ".join(f"NOT n:{lbl}" for lbl in _UNRESOLVABLE_LABELS)
+# The docs layer's nodes, named after a file or a heading (ingestors/docs/schema.py). A heading is often a
+# symbol's own name ("### Ledger.post"), so every name lookup takes code first.
+DOC_LABELS = ("Document", "Section")
 _FILE_PROPS = ("file_path", "path", "file", "source_file")
 _LINE_PROPS = ("line_start", "start_line", "line", "lineno")
 
@@ -2148,11 +2151,11 @@ _LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interfa
 
 
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
-    """`locate`'s order, shared by its text and JSON answers: real definitions before external
-    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
-    callables/types before modules before the rest; then by file and line."""
+    """`locate`'s order, shared by its text and JSON answers: code before documents and sections, real
+    definitions before external placeholders and Parameter/Attribute nodes, then an exact name, a prefix,
+    a substring; then callables/types before modules before the rest; then by file and line."""
     bare, low = str(props.get("name") or "").lower(), q.lower()
-    return (is_external(props), label in ("Parameter", "Attribute"),
+    return (label in DOC_LABELS, is_external(props), label in ("Parameter", "Attribute"),
             0 if bare == low else 1 if bare.startswith(low) else 2,
             _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
             path or "~", node_line(props) or 0)
@@ -2239,11 +2242,12 @@ def lookup_truncated(total: int) -> bool:
     return total >= SYMBOL_LOOKUP_LIMIT
 
 
-def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT) -> list[Node]:
+def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT,
+                 label: str = "Entity", order: str = "") -> list[Node]:
     return [
         row[0]
         for row in graph.ro_query(
-            f"MATCH (n:Entity) WHERE {where} RETURN n LIMIT $limit",
+            f"MATCH (n:{label}) WHERE {where} RETURN n {order} LIMIT $limit",
             {**params, "limit": limit},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
@@ -2254,7 +2258,9 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
     """Nodes a caller-supplied reference names, best tier first: an exact `id`, else an exact
     `qualified_name`, else an exact `name`, else a qualified name ending in `.ref`/`:ref`/`::ref`
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
-    case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
+    case-insensitive name. Returns the first non-empty tier (callers rank within it). A document or a
+    section answers only a name nothing else has in any tier ("### Ledger.post" never hides the method):
+    by its qualified name (`docs/setup.md#install`), else its name, else its name in another case."""
     ref = (ref or "").strip().strip("`")
     if not ref:
         return []
@@ -2274,12 +2280,16 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
          {"dot": "." + ref, "colon": ":" + ref}),
         ("toLower(n.name) = toLower($ref)", {"ref": ref}),
     ]
+    exclusion = " AND ".join([_LABEL_EXCLUSION, *(f"NOT n:{label}" for label in DOC_LABELS)])
     for where, params in tiers:
-        clause = f"({where}) AND {_LABEL_EXCLUSION}" if _LABEL_EXCLUSION else where
-        rows = _symbol_rows(graph, clause, params, limit)
+        rows = _symbol_rows(graph, f"({where}) AND {exclusion}", params, limit)
         if rows:
             return rows
-    return []
+    docs = [n for label in DOC_LABELS for n in _symbol_rows(
+        graph, "n.qualified_name = $ref OR toLower(n.name) = toLower($ref)", {"ref": ref}, limit, label,
+        order="ORDER BY CASE WHEN n.qualified_name = $ref THEN 0 WHEN n.name = $ref THEN 1 ELSE 2 END")]
+    return ([n for n in docs if n.properties.get("qualified_name") == ref]
+            or [n for n in docs if n.properties.get("name") == ref] or docs)[:limit]
 
 
 def walk_levels(
@@ -2375,13 +2385,14 @@ def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
     *, placeholders: bool = True,
 ) -> list[tuple[Node, tuple]]:
-    """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
-    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
+    """search_nodes' substring match for compact ranking: (node, key) rows, code before documents and
+    sections (a page of headings must not use up the read), exact names first, then by id; `key` is
+    (that rank, id), and `after` (a key) reads the next page.
     `placeholders=False` leaves out the docs layer's `CodeRef` placeholders (locate_nodes)."""
-    page = "" if after is None else (
-        "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
-        " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
-    )
+    docs = " OR ".join(f"'{lbl}' IN labels(n)" for lbl in DOC_LABELS)
+    rank = (f"(CASE WHEN {docs} THEN 2 ELSE 0 END)"
+            " + (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END)")
+    page = "" if after is None else f"AND ({rank} > $rank OR ({rank} = $rank AND id(n) > $after))"
     rows = graph.ro_query(
         f"""
         MATCH (n:Entity)
@@ -2389,12 +2400,12 @@ def name_search(
           {"" if placeholders else "AND NOT n:CodeRef"}
           AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
           {page}
-        RETURN n, toLower(n.name) = toLower($q) AS exact
-        ORDER BY exact DESC, id(n)
+        RETURN n, {rank} AS rank
+        ORDER BY rank, id(n)
         LIMIT $limit
         """,
         {"label": label, "q": q, "limit": limit,
          "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    return [(node, (0 if exact else 1, node.id)) for node, exact in rows]
+    return [(node, (rank, node.id)) for node, rank in rows]

@@ -4,6 +4,8 @@ FalkorDB."""
 
 from __future__ import annotations
 
+import time
+
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.docs.build import build_graph
 from auryn.ingestors.docs.file_parser import parse_source
@@ -234,3 +236,15 @@ def test_a_js_import_from_a_package_names_none_of_the_projects_code():
     # not `buildRouter` or `Card`: another package's code; `@/` and `~/` are the project's path aliases.
     # Not `Local`: a default import's name is a local alias, not the name the module exports.
     assert s.imports == ("./local::helper", "../up::up", "@/components/Button::Button", "~/lib/tool::tool")
+
+
+def test_a_long_run_of_spaces_in_an_import_is_read_quickly():
+    """The import patterns allow any space between words; thousands of them (a crafted or a generated file)
+    must not make a line take seconds."""
+    gap = " " * 4000
+    lines = [f'import {gap}{{ Store }}{gap}from "./store";', f"import {{{gap}", f"  save{gap}", f"}}{gap}from './save'",
+             f"import {gap}type{gap}nothing{gap}"]
+    started = time.monotonic()
+    doc = parse_source("# Usage\n```ts\n" + "\n".join(lines) + "\n```\n")
+    assert doc.sections[0].imports == ("./store::Store", "./save::save")
+    assert time.monotonic() - started < 2

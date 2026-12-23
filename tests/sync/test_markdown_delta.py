@@ -377,3 +377,252 @@ def test_an_incremental_sync_counts_only_what_changed(falkordb_connection, tmp_p
         assert add.nodes_updated <= 1  # at most section Two, whose end line may move
     finally:
         drop(g)
+
+
+def test_code_indexed_later_at_the_same_commit_is_linked(falkordb_connection, tmp_path, monkeypatch):
+    """No path changes when a language plugin is installed after the documents were read: the stitch reads every
+    document once more, and the graph equals one built with the language there from the start."""
+    from auryn.core import ingest
+
+    repo, _refs = _code_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "stitch_later")
+    full = fresh_graph(falkordb_connection, "stitch_later_full")
+    installed = ingest.discover_git_languages()
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(ingest, "discover_git_languages", lambda: {k: v for k, v in installed.items() if k != "python"})
+            ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert _stitched(ingest_dir(GraphWriter(g), repo.root, "demo"))["documents"] == 3
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(g), "a language added later")
+    finally:
+        drop(g, full)
+
+
+def _csharp_repo(tmp_path):
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({
+        "src/Acme.csproj": '<Project Sdk="Microsoft.NET.Sdk"></Project>\n',
+        "src/Ledger.cs": "namespace Acme\n{\n    public class Ledger\n    {\n"
+                         "        public int PostEntry(string memo) { return 1; }\n    }\n}\n",
+        "tools/run.py": "def settle():\n    return 1\n",
+        "docs/a.md": "Call `Ledger.PostEntry`.\n",
+        "docs/b.md": "Later: `Ledger.missing`.\n",
+    }).commit("base")
+    return repo
+
+
+def test_a_finished_deep_pass_reads_every_document(falkordb_connection, tmp_path):
+    """A deep pass adds names, ids and lines the fast pass doesn't have, at the same commit: every document is
+    read once when it finishes, each time, whatever the language: after a fast sync, or at a later commit in one
+    go with it (`--deep inline`). (Depth and commit are set by hand here; no deep pass runs.)"""
+    from auryn.ingestors.docs.stitch import stitch
+
+    repo = _csharp_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "stitch_deep")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        read = []
+        for lang, depth in (("python", "deep"), ("python", "deep"), ("csharp", "deep"), ("csharp", "fast"),
+                            ("csharp", "deep")):
+            changed = g.query("MATCH (p:Project {id: $id}) SET p.depth = $d RETURN count(p)",
+                              {"id": f"{lang}://demo", "d": depth}).result_set
+            assert changed == [[1]]
+            read.append(stitch(GraphWriter(g), full=False)["documents"])
+        assert read == [2, 0, 2, 0, 2]
+        g.query("MATCH (p:Project) SET p.commit_sha = 'next'")
+        assert [stitch(GraphWriter(g), full=False)["documents"] for _ in range(2)] == [2, 0]
+    finally:
+        drop(g)
+
+
+def test_after_every_step_a_full_docs_read_changes_nothing(falkordb_connection, tmp_path):
+    """The layer built step by step is the one a full read builds: after a fresh ingest, a commit that touches
+    only code, a real deep pass and the next commit, reading every document again adds, drops and rewrites no
+    link and no `not_found` mark. Two names could break that. `raw_decode` is a library's only while the deep
+    pass's graph stands (Jedi finds whose method it is). `anyio.run` is one because the code imports
+    `anyio.to_thread`, which only the other document names."""
+    from auryn.core.ingest import ingest_repository
+    from auryn.ingestors.docs.stitch import stitch
+
+    core = ("import json\nfrom anyio.to_thread import run_sync\n\n\ndef decoder():\n    return json.JSONDecoder()\n"
+            "\n\ndef load(text):\n    return decoder().raw_decode(text)\n")
+    repo = GitRepo.init(tmp_path / "repo")
+    base = repo.write({
+        "app/__init__.py": "",
+        "app/core.py": core,
+        "docs/a.md": "`anyio.to_thread.run_sync` and `raw_decode()`.\n",
+        "docs/b.md": "`app.core.load` works with `anyio.run`. Not `ledger.gone`.\n",
+    }).commit("base")
+    code_only = repo.write({"app/core.py": core + "\n\ndef ping():\n    return 1\n"}).commit("code only")
+    after_deep = repo.write({"app/other.py": "def pong():\n    return 1\n"}).commit("code only, after the deep pass")
+    g = fresh_graph(falkordb_connection, "stitch_steps")
+    marks = []
+    try:
+        for ref, deep in ((base, "off"), (code_only, "off"), (code_only, "inline"), (after_deep, "off")):
+            ingest_repository(GraphWriter(g), str(repo.root), ref=ref, project_name="demo",
+                              cache_root=tmp_path / "cache", deep=deep, auto_install=False)
+            marks.append([n for n, in g.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set])
+            before = dump(g)
+            full = stitch(GraphWriter(g), full=True)
+            assert full["documents"] == 2
+            assert [full[k] for k in ("edges_written", "edges_removed", "placeholders_written",
+                                      "placeholders_removed")] == [0, 0, 0, 0], (ref, deep)
+            assert_graphs_equal(dump(g), before, f"{ref} {deep}")
+        assert marks == [["ledger.gone", "raw_decode"], ["ledger.gone", "raw_decode"], ["ledger.gone"],
+                         ["ledger.gone", "raw_decode"]]
+    finally:
+        drop(g)
+
+
+def test_a_symbol_written_again_under_another_id_is_linked_again(falkordb_connection, tmp_path):
+    """A C# sync writes the whole project again, and a method's id holds its parameter types as that pass wrote
+    them: a document whose link went with the old node is read again, though its code's file didn't change."""
+    from auryn.ingestors.docs.stitch import stitch
+
+    repo = _csharp_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "stitch_new_id")
+    links = "MATCH (:Document {path: 'docs/a.md'})-[:LINKS_TO {provenance: 'docs-stitch'}]->(m:Method) RETURN m.id"
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        writer = GraphWriter(g)
+        assert stitch(writer, full=False)["documents"] == 0
+        ((old,),) = g.query(links).result_set
+        g.query("MATCH (c)-[:HAS_METHOD]->(m:Method {id: $old}) WITH c, m, properties(m) AS props DELETE m "
+                "CREATE (c)-[:HAS_METHOD]->(n:Method:Entity) SET n = props, n.id = $new", {"old": old, "new": old + "~1"})
+        assert g.query(links).result_set == []
+        assert stitch(writer, full=False)["documents"] == 1
+        assert g.query(links).result_set == [[old + "~1"]]
+        assert stitch(writer, full=False)["documents"] == 0
+    finally:
+        drop(g)
+
+
+def test_a_symbol_a_commit_renames_in_an_unchanged_file_is_linked_again(falkordb_connection, tmp_path):
+    """A new `src/__init__.py` makes `pkg.core` the module `src.pkg.core`: `core.py` didn't change, yet every
+    symbol in it has a new id. After a deep pass a commit reads the whole Python project again, and the
+    document's link went with the old node. (The depth is set by hand here; no deep pass runs.)"""
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({
+        "src/pkg/__init__.py": "",
+        "src/pkg/core.py": "class Ledger:\n    def post(self):\n        return 1\n",
+        "docs/a.md": "Call `Ledger.post`.\n",
+        "docs/b.md": "Later: `Ledger.missing`.\n",
+    }).commit("base")
+    g = fresh_graph(falkordb_connection, "stitch_new_package")
+    full = fresh_graph(falkordb_connection, "stitch_new_package_full")
+    links = "MATCH (:Document {path: 'docs/a.md'})-[:LINKS_TO {provenance: 'docs-stitch'}]->(m:Method) RETURN m.id"
+    method = "python://demo/module/{}.core.class.ledger.method.post(self)"
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert g.query(links).result_set == [[method.format("pkg")]]
+        g.query("MATCH (p:Project {id: 'python://demo'}) SET p.depth = 'deep'")
+        repo.write({"src/__init__.py": ""}).commit("a package above it")
+        assert _stitched(ingest_dir(GraphWriter(g), repo.root, "demo"))["documents"] == 1
+        assert g.query(links).result_set == [[method.format("src.pkg")]]
+        ingest_dir(GraphWriter(full), repo.root, "demo")
+        assert_graphs_equal(dump(full), dump(g), "a package above an unchanged file")
+    finally:
+        drop(g, full)
+
+
+def test_a_librarys_name_does_not_depend_on_which_documents_are_read(falkordb_connection, tmp_path):
+    """Code that imports only `anyio.to_thread` makes `anyio.run` a library's name, also when only the document
+    naming it is read. One missing module of the project's own package (`app._version`, `tool._version`: `tool`
+    has no `__init__.py`) doesn't make it a library: `app.removed_call` and `tool.gone_call` are `not_found`."""
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "app/__init__.py": "",
+        "app/core.py": "from anyio.to_thread import run_sync\nfrom app._version import version\n",
+        "tool/run.py": "from tool._version import version\n",
+        "docs/a.md": "Uses `anyio.to_thread.run_sync` and `app._version.version`.\n",
+        "docs/b.md": "Uses `anyio.run`. Not `app.removed_call`.\n",
+        "docs/c.md": "Not `tool.gone_call`.\n",
+    }).commit("base")]
+    refs.append(repo.write({"docs/b.md": "Still uses `anyio.run`. Not `app.removed_call`.\n"}).commit("edit"))
+    refs.append(repo.write({"docs/b.md": "Not `app.removed_call`.\n"}).commit("no library's name left"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[0]], project="demo", label="library name")
+    g = fresh_graph(falkordb_connection, "stitch_library_name")
+    try:
+        for ref in refs:
+            ingest_repo(GraphWriter(g), repo, ref, tmp_path / "cache2", "demo")
+            names = g.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set
+            assert names == [["app.removed_call"], ["tool.gone_call"]]
+    finally:
+        drop(g)
+
+
+def test_a_forgotten_projects_module_stays_a_library(falkordb_connection, tmp_path):
+    """`auryn forget` leaves a placeholder with only the module's short name (`api`) where another project imports
+    `billing.api`. Its id still tells the path, so the documents read as they would in a graph that never had
+    the forgotten project."""
+    from auryn.core import lifecycle
+    from auryn.ingestors.docs.stitch import stitch
+
+    shop, billing = GitRepo.init(tmp_path / "shop"), GitRepo.init(tmp_path / "billing")
+    shop.write({"shop/__init__.py": "", "shop/core.py": "import billing.api\n",
+                "docs/a.md": "Uses `billing.api.charge`. Not `api.charge`.\n"}).commit()
+    billing.write({"billing/__init__.py": "", "billing/api.py": "def charge():\n    return 1\n"}).commit()
+    both, alone = fresh_graph(falkordb_connection, "stitch_forget"), fresh_graph(falkordb_connection, "stitch_alone")
+    try:
+        ingest_dir(GraphWriter(alone), shop.root, "shop")
+        ingest_dir(GraphWriter(both), billing.root, "billing")
+        ingest_dir(GraphWriter(both), shop.root, "shop")
+        lifecycle.execute_forget(falkordb_connection, lifecycle.plan_forget(falkordb_connection, both.name, "billing"))
+        stitch(GraphWriter(both), full=False)
+        for g in (alone, both):
+            assert g.query("MATCH (p:CodeRef) RETURN p.name").result_set == [["api.charge"]]
+    finally:
+        drop(both, alone)
+
+
+def test_a_document_is_read_again_when_its_library_comes_or_goes(falkordb_connection, tmp_path):
+    """A name a library defines gets no placeholder. When the code drops the library, the name is `not_found`,
+    though no document changed; when it is back, the placeholder goes again, in every document: `ContextVar`
+    written as a code span and as an import from a file that is gone are two names. A dotted name goes by the
+    imported module, a bare one by the function the code calls."""
+    with_library = ("import functools\nfrom contextvars import ContextVar\n\n\ndef current():\n"
+                    "    return functools.partial(ContextVar('x'))\n")
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "app/__init__.py": "",
+        "app/core.py": with_library,
+        "docs/a.md": "Uses `functools.partial`.\n",
+        "docs/b.md": "Uses `ContextVar`.\n",
+        "docs/c.md": "Later: `ledger.gone`.\n",
+        "docs/d.md": "```ts\nimport { ContextVar } from './gone';\n```\n",
+    }).commit("base")]
+    refs.append(repo.write({"app/core.py": "def current():\n    return 1\n"}).commit("library gone"))
+    refs.append(repo.write({"app/core.py": with_library}).commit("library back"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[1], refs[0]], project="demo",
+                    label="library comes and goes")
+    g = fresh_graph(falkordb_connection, "stitch_library_gone")
+    try:
+        seen = []
+        for ref in refs:
+            read = _stitched(ingest_repo(GraphWriter(g), repo, ref, tmp_path / "cache2", "demo"))["documents"]
+            names = g.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set
+            seen.append((read, [n for n, in names]))
+        assert seen == [(4, ["ledger.gone"]), (3, ["ContextVar", "ContextVar", "functools.partial", "ledger.gone"]),
+                        (3, ["ledger.gone"])]
+    finally:
+        drop(g)
+
+
+def test_a_full_docs_read_keeps_the_stitchs_placeholder_links(falkordb_connection, tmp_path, monkeypatch):
+    """A full read of the documents diffs only its own edges: the links to names nothing defines are the
+    stitch's, which finds nothing to write."""
+    from auryn.ingestors.docs import stitch
+
+    repo, _refs = _code_repo(tmp_path)
+    g = fresh_graph(falkordb_connection, "md_full_again")
+    real, applied = stitch._apply, []
+    monkeypatch.setattr(stitch, "_apply", lambda *a, **k: applied.append(real(*a, **k)) or applied[-1])
+    try:
+        ingest_dir(GraphWriter(g), repo.root, "demo")
+        assert g.query("MATCH (p:CodeRef) RETURN count(p)").result_set[0][0] > 0
+        g.query("MATCH (p:Project {id: 'docs://demo'}) SET p.commit_sha = NULL")
+        assert lang_report(ingest_dir(GraphWriter(g), repo.root, "demo"), "docs").result.files_parsed == 3
+        assert len(applied) == 2 and applied[-1]["edges_written"] == 0
+    finally:
+        drop(g)

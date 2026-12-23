@@ -6,6 +6,12 @@
   `docs://<project>/doc/<path>#<anchor>` -- so the id reads like the GitHub URL of the heading
   and stays stable while the text around it moves. A heading whose anchor is empty (all
   punctuation) is keyed `_` (de-duplicated like any other anchor).
+
+A project's name may hold a `/` (`app/library` next to `app` in one graph), so a project's documents are the
+ids that start with `docs://<project>/doc/`, not with `docs://<project>/`. KNOWN LIMITATION: a project named
+`<other>/doc` can't share a graph with `<other>`: both own the ids under `docs://<other>/doc/`, as a project
+named `<other>/module` and `<other>` do for Python code (core.graph_client._owned_ids). A name that holds
+`/doc/` (`acme/doc/tools`) is read as `acme`, so that project's documents don't link to its code.
 """
 
 from __future__ import annotations

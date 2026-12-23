@@ -512,6 +512,18 @@ def test_the_stitch_reads_its_edges_back_through_an_index(graph, tmp_path):
     assert "Edge By Index Scan" in plan
 
 
+def test_the_documents_a_change_reaches_are_found_through_an_index(graph, tmp_path):
+    """A commit looks up the documents naming the changed code by each one's hidden list of names: a seek on
+    that list's index, not a read of every document."""
+    from auryn.core.incremental_scoped import RESOLUTION_REFS
+
+    _ingest(graph, tmp_path, _FILES)
+    for label in ("Document", "Section"):
+        plan = str(graph.explain(f"UNWIND $keys AS k MATCH (d:{label}) WHERE k IN d.{RESOLUTION_REFS} "
+                                 "AND d.id STARTS WITH $p RETURN d.id", {"keys": ["n:run"], "p": "docs://demo/doc/"}))
+        assert "Node By Index Scan" in plan, plan
+
+
 @pytest.mark.parametrize("project", ["demo", "Shop"])
 def test_docs_link_to_csharp_code_indexed_under_a_solution(graph, tmp_path, project):
     """`--solution-name Shop` gives the C# code `csharp://Shop/demo/...` ids: it is still project demo's. A
@@ -542,7 +554,7 @@ def test_locate_shows_the_symbol_a_document_names_not_its_placeholder(graph, tmp
     assert [n["id"] for n in locate_nodes(graph, "CodeRef", "charge_card")[0]] == ["extern://doc/demo/charge_card_v2"]
     # The text answer (locate's default format) lists the same: no placeholder as an "external" name.
     assert "charge_card_v2" not in compact.locate(graph, "charge_card")
-    assert "charge_card_v2" in compact.locate(graph, "charge_card", "CodeRef")
+    assert "extern://doc/demo/charge_card_v2" in compact.locate(graph, "charge_card", "CodeRef")  # the id to pass on
 
 
 def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(graph, tmp_path):
@@ -560,7 +572,7 @@ def test_a_file_name_or_an_abbreviation_that_names_nothing_gets_no_placeholder(g
 
 def test_a_heading_named_like_a_class_leaves_the_class_one_match(graph, tmp_path):
     """A section is named after its heading. The guide's "# Billing" must not make `Billing` two
-    matches (the class and the section) for who_calls, related or impact; a name only a heading has
+    matches (the class and the section) for related or path_between; a name only a heading has
     still finds its section."""
     _ingest(graph, tmp_path, _FILES)
     assert graph.query("MATCH (s:Section {name: 'Billing'}) RETURN count(s)").result_set[0][0] == 1
@@ -568,3 +580,101 @@ def test_a_heading_named_like_a_class_leaves_the_class_one_match(graph, tmp_path
     assert ambiguous is None and hit.label == "Class"
     hit, ambiguous = compact.resolve(graph, "Deep link")
     assert ambiguous is None and hit.label == "Section"
+
+
+def test_a_heading_never_hides_the_code_it_names(graph, tmp_path):
+    """A heading may be a symbol's qualified name ("### `Ledger.post`"), its name in another case
+    ("## ledger"), or one many documents have: a lookup by that name still finds the code. `ask` takes the
+    code a question names over an earlier word that is only a heading, and locate lists code first."""
+    from auryn.core import ask
+    from auryn.core.graph_queries import SYMBOL_LOOKUP_LIMIT, find_symbol, locate_nodes
+
+    changes = "# Changes\n" + "\n".join(f"## settle\nRelease {i}.\n\n## settle notes {i}\n"
+                                       for i in range(SYMBOL_LOOKUP_LIMIT + 10))
+    _ingest(graph, tmp_path, {
+        "app/__init__.py": "",
+        "app/core.py": "class Ledger:\n    def post(self):\n        return 1\n\n\ndef settle():\n    return Ledger().post()\n",
+        "docs/guide.md": "# Installation\nText.\n\n## ledger\nText.\n\n### `Ledger.post`\nText.\n",
+        "docs/changes.md": changes,
+    })
+    assert graph.query("MATCH (s:Section {name: 'Ledger.post'}) RETURN count(s)").result_set == [[1]]
+    for name, label in (("Ledger.post", "Method"), ("ledger", "Class"), ("settle", "Function")):
+        hit, ambiguous = compact.resolve(graph, name)
+        assert ambiguous is None and hit.label == label, name
+    (section,) = find_symbol(graph, "installation")  # a name only a heading has
+    assert section.properties["name"] == "Installation"
+    assert find_symbol(graph, section.properties["id"])[0].id == section.id
+
+    assert locate_nodes(graph, None, "settle", limit=1)[0][0]["name"] == "settle"
+    assert locate_nodes(graph, None, "settl", limit=1)[0][0]["id"].startswith("python://demo/")
+    assert "app/core.py" in compact.locate(graph, "settl", limit=1)
+
+    assert ask.ask(graph, "after installation, who calls post").startswith("callers of app.core.Ledger.post")
+    assert ask.ask(graph, "who calls installation or settle").startswith("callers of app.core.settle")
+
+
+def test_a_missing_name_is_no_symbol(graph, tmp_path):
+    """A name the docs write and no code of their project defines keeps a placeholder. It answers no lookup by
+    name: `ask` doesn't report "no callers" of it, and it doesn't hide another project's `shop.core.Ledger.post`."""
+    from auryn.core import ask
+    from auryn.core.graph_queries import find_symbol
+
+    _ingest(graph, tmp_path / "demo", {"docs/a.md": "# Guide\nCall `Ledger.post` and `gone_helper()`.\n"})
+    names = [n for n, in graph.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set]
+    assert names == ["Ledger.post", "gone_helper"]
+    assert find_symbol(graph, "Ledger.post") == find_symbol(graph, "gone_helper") == []
+    assert "callers" not in ask.ask(graph, "who calls gone_helper?")
+    assert find_symbol(graph, "extern://doc/demo/gone_helper")[0].properties["reason"] == "not_found"
+
+    _ingest(graph, tmp_path / "shop", {
+        "shop/__init__.py": "", "shop/core.py": "class Ledger:\n    def post(self):\n        return 1\n"}, project="shop")
+    hit, ambiguous = compact.resolve(graph, "Ledger.post")
+    assert ambiguous is None and hit.label == "Method"
+
+
+def test_a_heading_answers_when_the_question_names_it(graph, tmp_path):
+    """A name several headings have is answered with the list of them, and each name in that list finds its
+    section. `ask` shows the choice between two methods rather than answer about a heading, and takes a section
+    written out (its id, its full name) over a plain word that is also a function (`describe`)."""
+    from auryn.core import ask
+    from auryn.core.graph_queries import SYMBOL_LOOKUP_LIMIT, find_symbol, locate_nodes
+
+    _ingest(graph, tmp_path, {
+        "app/__init__.py": "",
+        "app/core.py": "def describe(config):\n    return 1\n\n\nclass A:\n    def post(self):\n        return 1\n\n\n"
+                       "class B:\n    def post(self):\n        return 2\n",
+        "a.md": "# Installation\nText.\n\n## config\nText.\n\n## configuring it\nText.\n",
+        "b.md": "# Installation\nText.\n\n# installation\nText.\n",
+        "c.md": "# Upgrade\nText.\n\n" * (SYMBOL_LOOKUP_LIMIT + 10),
+        "d.md": "# upgrade\nText.\n",
+    })
+    hit, listed = compact.resolve(graph, "Installation")
+    assert hit is None and "a.md#installation" in listed and "b.md#installation" in listed
+    for name in ("a.md#installation", "b.md#installation"):
+        hit, listed = compact.resolve(graph, name)
+        assert listed is None and hit.id == f"docs://demo/doc/{name}"
+    for name in ("installation", "upgrade"):  # the one written in that case, however many differ
+        assert [n.properties["name"] for n in find_symbol(graph, name)] == [name]
+
+    assert locate_nodes(graph, None, "config", limit=10)[0][0]["id"].startswith("python://demo/")
+    question = "after installation, who calls post"
+    assert ask.ask(graph, question) == ask.ask(graph, "who calls post") != ""
+    assert "A.post" in ask.ask(graph, question) and "B.post" in ask.ask(graph, question)
+    assert ".md" not in ask.ask(graph, "after installation, how does describe reach post")
+    for section in ("docs://demo/doc/a.md#installation", "`a.md#installation`"):
+        assert "installation" in ask.ask(graph, f"what does {section} describe").splitlines()[0].lower()
+
+
+def test_a_project_named_under_another_one_keeps_its_documents(graph, tmp_path):
+    """Projects `app` and `app/library` share a graph. The second one's documents link to its own code, and
+    neither a full read nor a change of the first one's documents touches them."""
+    code = "def settle():\n    return 1\n"
+    doc = "# {}\nCall `core.settle`.\n"
+    target = "MATCH (s:Section {name: $n})-[:LINKS_TO {provenance: 'docs-stitch'}]->(f:Function) RETURN f.id"
+    outer, inner = [["python://app/module/core.func.settle()"]], [["python://app/library/module/core.func.settle()"]]
+    _ingest(graph, tmp_path / "b", {"core.py": code, "docs/guide.md": doc.format("Inner")}, "app/library")
+    _ingest(graph, tmp_path / "a", {"core.py": code, "docs/guide.md": doc.format("Outer")}, "app")
+    assert (graph.query(target, {"n": "Outer"}).result_set, graph.query(target, {"n": "Inner"}).result_set) == (outer, inner)
+
+    _ingest(graph, tmp_path / "a", {"docs/guide.md": doc.format("Renamed")}, "app")
+    assert (graph.query(target, {"n": "Renamed"}).result_set, graph.query(target, {"n": "Inner"}).result_set) == (outer, inner)

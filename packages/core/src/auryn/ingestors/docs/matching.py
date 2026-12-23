@@ -17,7 +17,7 @@ from auryn.ingestors.docs.ids import ID_PREFIX
 
 PROVENANCE = "docs-stitch"
 # A name several symbols share links to each of them (`resolution: several`, with the count), up to this
-# many. Past it the name is too generic to mean anything here (`app`, `get`) and keeps a placeholder.
+# many. Past it the name is too generic to mean anything here (`app`, `get`) and links to nothing.
 MAX_LINKED_CANDIDATES = 20
 
 # Symbols a name can mean, bare or qualified.
@@ -25,7 +25,7 @@ SYMBOL_LABELS = (
     "Function", "Method", "Class", "Interface", "Struct", "Enum", "Trait", "Record", "Union",
     "TypeAlias", "Delegate", "Procedure", "AbstractType", "PrimitiveType",
 )
-# A preprocessor macro (C, C++): named like any symbol, and the only target of a doc link written `x!`.
+# A preprocessor macro (C, C++): named like any symbol.
 MACRO_LABELS = ("Macro",)
 # Containers, matched by qualified (dotted) name only: a bare `http` or `core` is a word, not a module.
 CONTAINER_LABELS = ("Module", "Package", "Namespace")
@@ -63,10 +63,8 @@ def read_schema(writer: GraphWriter) -> Schema:
 
 
 def project_of(node_id: str) -> str:
-    """The `<project>` of a `<scheme>://<project>/...` id, or "" if unparseable."""
-    if "://" not in node_id:
-        return ""
-    return node_id.split("://", 1)[1].split("/", 1)[0]
+    """The project of a document or a section (`docs://<project>/doc/<path>`), whose name may hold a `/`."""
+    return node_id.removeprefix(ID_PREFIX).partition("/doc/")[0]
 
 
 def _continues(node_id: str, prefix: str) -> bool:
@@ -93,11 +91,6 @@ class Owners:
         return [p for p in self.projects
                 if _continues(part, p) and not any(_continues(node_id, n) for n in self.nested.get(p, ()))]
 
-    def home(self, node_id: str) -> str:
-        """The project a code id is written under, as project_of reads it, past its solution: `demo` for
-        `csharp://Shop/demo/...`."""
-        return _past_solution(node_id, self.solutions).split("/", 1)[0]
-
 
 def _past_solution(node_id: str, solutions: frozenset[str]) -> str:
     """The id after its `<scheme>://`, and after its solution when it is under one (`csharp://Shop/demo/x`
@@ -109,14 +102,13 @@ def _past_solution(node_id: str, solutions: frozenset[str]) -> str:
     return under if under and f"{scheme}://{first}" in solutions else rest
 
 
-def read_owners(writer: GraphWriter, schema: Schema, projects: set[str], code_ids=()) -> Owners:
-    """The owners of code ids among `projects` and the projects `code_ids` are written under, with the
-    Project nodes nested under each read once. A project is nested under another by its name past its
-    solution: `csharp://Shop/Shop` is project Shop itself, `csharp://Shop/Shop.Tests` is nested under it."""
+def read_owners(writer: GraphWriter, schema: Schema, projects: set[str]) -> Owners:
+    """The owners of code ids among `projects`, with the Project nodes nested under each read once. A
+    project is nested under another by its name past its solution: `csharp://Shop/Shop` is project Shop
+    itself, `csharp://Shop/Shop.Tests` is nested under it."""
     solutions: frozenset[str] = frozenset()
     if "Solution" in schema.labels:
         solutions = frozenset(str(r[0]) for r in writer.ro_query("MATCH (s:Solution) RETURN s.id").result_set)
-    projects = set(projects) | {_past_solution(i, solutions).split("/", 1)[0] for i in code_ids}
     ids: list[str] = []
     if "Project" in schema.labels:
         ids = [str(r[0]) for r in writer.ro_query("MATCH (p:Project) RETURN p.id").result_set]
@@ -142,7 +134,6 @@ class Containers:
 
     parents: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     chains: dict[str, list[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(list))
-    labels: dict[str, str] = field(default_factory=dict)  # each container's label
     # The chains that start at a code container, not at the project node: the project carries the repo's
     # name, which may be a package's too (a `pydantic` repo above its `pydantic_core` package).
     code_chains: dict[str, list[tuple[str, ...]]] = field(default_factory=lambda: defaultdict(list))
@@ -195,7 +186,6 @@ def read_containers(writer: GraphWriter, schema: Schema, ids: list[str]) -> Cont
         for nid, chain_ids, chain_names, top_label in rows:
             out.parents[str(nid)].add(str(chain_ids[-2]))
             out.chains[str(nid)].append(tuple(str(n) for n in chain_names))
-            out.labels[str(chain_ids[0])] = str(top_label or "")
             if top_label != "Project":
                 out.code_chains[str(nid)].append(tuple(str(n) for n in chain_names))
     return out
@@ -231,9 +221,8 @@ def qualified_match(c: Candidate, parts: tuple[str, ...], containers: Containers
 
 
 def outermost(pool: list[Candidate], containers: Containers) -> list[Candidate]:
-    """The pool less the candidates nested in another candidate of the same name: `{@link Gson}` is the
-    class, not its constructor `Gson()`; a Julia method is its function. (`#Gson()` asks for the member,
-    and its pool holds only members.) A module or package is not such a parent: a Rust function
+    """The pool less the candidates nested in another candidate of the same name: `Gson` is the class, not
+    its constructor `Gson()`; a Julia method is its function. A module or package is not such a parent: a Rust function
     `expression` in the module `expression` is a symbol of its own."""
     ids = {c.id for c in pool if c.label not in SCOPE_LABELS}
     return [c for c in pool if not containers.parents.get(c.id, set()) & ids]

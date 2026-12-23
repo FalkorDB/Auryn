@@ -137,11 +137,26 @@ alone decides, so a doc's status changes only when its path does. English and ve
   writes. The docs step records every path a sync changed, code too, on the docs `Project`. The
   stitch then reads the changed docs, plus the docs whose list holds a changed file, a changed file's
   name, or a name a changed file now defines. So a symbol added, removed or renamed re-reads only the
-  docs that name it or code beside it. It reads every doc again when the changed paths aren't known
-  (a first sync, a full docs pass), when a language's sync didn't finish (its code may be anywhere),
-  or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
-- It writes only the edges and placeholders whose fingerprint changed. A sync with no relevant change
-  writes nothing. On a graph with no docs it reads only that there are none.
+  docs that name it or code beside it.
+- It reads every doc again when the changed paths aren't known (a first sync, a full docs pass) or are
+  more than 1,000, when a language was added (no path changes) or its sync didn't finish (its code may be
+  anywhere), or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
+- A sync can also give a symbol a new id in a file that did not change: a new `__init__.py` renames the
+  Python modules under it, and each C# sync writes the whole project again. So a doc that lost a link is
+  read again. A name that starts to match only through such a change waits until its doc or that file
+  changes.
+- A name is a library's when it is under a module the code imports from outside the graph
+  (`functools.partial`; Python, JavaScript/TypeScript and Swift record those), or when it is bare and a
+  library defines it (`ContextVar`). A Python package the graph has code of is no library: when the code
+  imports one missing module of it (a generated `app._version`), only names under that module count.
+- Each doc keeps the names it writes that are a library's, so it is read again when the library comes or
+  goes: an import added or dropped, or the fast pass of the commit after a deep one, which knows fewer of
+  a library's functions.
+- A deep pass changes the graph without a changed path: it finds more of the libraries' functions, and C#'s
+  and Lean's writes symbols of its own. So every doc is read once when it finishes, in every language: a
+  small cost next to the pass itself.
+- It writes only the edges and placeholders whose fingerprint changed: a sync with no relevant change
+  writes none. On a graph with no docs it reads only that there are none.
 - Docs first or code first ends in the same graph: every run resolves each name against the code as it
   is then, and a `not_found` placeholder links by itself when the code appears.
 - A test walks commits forward, back and repeated, and checks the synced graph equals a full rebuild.
@@ -161,11 +176,16 @@ No new tool. With main's tool set:
 
 - One new dependency, the standard Markdown parser: pyromark (`auryn-core`). No language package
   changes.
-- The stitch reads only what a sync's changes reach. One case it doesn't see: when the code drops its
-  last import of a library, a doc naming that library gets its `not_found` placeholder only once the
-  doc is read again (an edit, a change to code it names) or the graph is rebuilt.
+- The stitch reads only what a sync's changes reach. One case it doesn't see: a name that starts to
+  match only through a symbol's new id in an unchanged file (see Sync) is linked only once the doc is read
+  again (an edit, a change to code it names, a deep pass) or the graph is rebuilt.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
   visible.
+- Projects in a shared graph may be named under one another (`app`, `app/library`), with one limit: a
+  project named `app/doc` can't share a graph with `app`. Both own the ids under `docs://app/doc/`, so
+  a full ingest of `app/doc` removes the docs of `app`. The same holds for code on main (`app/module`
+  next to `app`, for Python). A name that holds `/doc/` (`acme/doc/tools`) is read as `acme`: that
+  project's docs don't link to its code.
 
 ## Follow-ups, each its own PR
 

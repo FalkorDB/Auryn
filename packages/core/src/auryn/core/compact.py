@@ -49,7 +49,6 @@ MIN_BUDGET = 200
 MAX_BUDGET = 50_000
 _DISPLAY_MAX = 110  # a single node's display text (qualified name + signature)
 _INFERRED = frozenset({"inferred", "name"})
-_DOC_LABELS = frozenset({"Document", "Section"})  # the docs layer's nodes (ingestors/docs/schema.py)
 _TAIL_RESERVE = 220  # room kept for the "+N more" line
 _SITE_CODE_MAX = 90  # a call site's code, clipped
 _SITE_MORE_MAX = 4  # other call lines listed after the first
@@ -86,6 +85,8 @@ class Hit:
 
     @property
     def qualified(self) -> str:
+        if self.label == "CodeRef":  # a docs placeholder answers no lookup by name: its id is what to pass on
+            return self.id
         return str(self.props.get("qualified_name") or self.props.get("name") or self.id)
 
     def short(self) -> str:
@@ -211,7 +212,7 @@ def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list
     pool = hits
     for keep in (
         (lambda h: h.label in gq.CALLABLE_LABELS) if prefer_callable else None,
-        lambda h: h.label not in _DOC_LABELS,
+        lambda h: h.label not in gq.DOC_LABELS,
         lambda h: not h.external,
         lambda h: not h.test,
     ):

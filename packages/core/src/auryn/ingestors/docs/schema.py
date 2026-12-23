@@ -19,7 +19,17 @@ from auryn.core.incremental_scoped import RESOLUTION_REFS
 # - on the docs `Project`, STITCH_PATHS: the paths every sync since the stitch last ran changed, as a
 #   JSON list ("[]" once the stitch has run). None when they aren't known -- a first or a full read -- and
 #   the stitch then reads every document.
+# - on the docs `Project`, STITCH_CODE: the code Projects the stitch last read, and the commit of each
+#   finished deep pass, as a JSON list. One it hasn't read is code no path tells of: a language plugin added
+#   later, or a deep pass.
+# - on a document or section, STITCH_LINKS: how many links into code and placeholders the stitch gave it.
+#   Fewer in the graph means a sync replaced a linked symbol, in a file that may not have changed.
+# - on a document or section, STITCH_LIBRARY: the names it writes that are a library's, not the project's.
+#   When the library goes, so does the reason not to mark them `not_found`.
 STITCH_PATHS = "_stitch_paths"
+STITCH_CODE = "_stitch_code"
+STITCH_LINKS = "_stitch_links"
+STITCH_LIBRARY = "_stitch_library"
 
 NODE_SCHEMAS = [
     NodeSchema(label="Project", indexed_properties=("name",)),

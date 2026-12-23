@@ -45,7 +45,7 @@ def copy_reason(path: str) -> str | None:
     m = _LANGUAGE_FILE.match(parts[-1])
     if not m or not _translation(m.group("loc")):
         return None
-    # `-`/`_` also join plain words (`config-az.rst`, `portmap-lo.md`): only a README or a region code then
+    # `-`/`_` also join plain words (`config-az.md`, `portmap-lo.md`): only a README or a region code then
     if m.group("sep") != "." and m.group("stem").lower() != "readme" and not _LOCALE.match(m.group("loc")).group("region"):
         return None
     return "language file"
