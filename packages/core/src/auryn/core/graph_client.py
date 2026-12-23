@@ -109,7 +109,10 @@ def detach_delete(var: str = "n") -> str:
     return (
         query
         + f"OPTIONAL MATCH ({var})-[:DEFINED_IN]->(d) WHERE any(l IN labels(d) WHERE l IN [{c_labels}]) "
-        + f"WITH {var}, {''.join(f'{name} + ' for name in lists)}collect(DISTINCT d) AS containers "
+        # Aggregate first, concatenate in a separate WITH: mixing collect() with the non-grouped lists in
+        # one expression is evaluated wrongly by older FalkorDB engines (falkordblite 0.13).
+        + f"WITH {var}, {''.join(f'{name}, ' for name in lists)}collect(DISTINCT d) AS defined_in "
+        + f"WITH {var}, {''.join(f'{name} + ' for name in lists)}defined_in AS containers "
         + f"FOREACH (c IN containers | SET {_invalidate_member_vector('c')}) "
         + f"DETACH DELETE {var}"
     )
