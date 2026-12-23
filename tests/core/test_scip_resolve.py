@@ -696,6 +696,22 @@ def test_a_call_from_a_function_value_to_a_wrapped_component_keeps_its_fast_edge
     assert not should_drop_name_edge(fast_edge, deep, {loc.id: loc for loc in locs})
 
 
+def test_a_call_through_a_property_with_a_setter_does_not_reach_the_setter():
+    # `class Ctx { get send() {...} set send(v) {...} }` and `c.send('hi')`: scip-typescript references both
+    # `<get>send` and `<set>send` at the call's position. A call reads the property, never assigns it, so only
+    # the getter is a target. (Code review, #1143)
+    getter = CallableLocation("Ctx.send.get", "Method", _FILE, 20, 22, "send", frozenset())
+    setter = CallableLocation("Ctx.send.set", "Method", _FILE, 25, 27, "send", frozenset())
+    get_sym, set_sym = _sym("`<get>send`", "Ctx#"), _sym("`<set>send`", "Ctx#")
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(get_sym, 2, col=4), _occ(set_sym, 2, col=4),   # line 3: `c.send('hi')`
+        _occ(get_sym, 19, is_def=True), _occ(set_sym, 24, is_def=True),
+    ]
+    deep = resolve_calls(_index(_FILE, occs), [_caller_of("send", 3), getter, setter], require_call_site=True)
+    assert {e.to_key["id"] for e in deep.edges} == {"Ctx.send.get"}
+
+
 def test_a_call_through_a_getter_resolves_to_the_getters_node():
     # scip-typescript names an accessor `<get>name` / `<set>name` (`Context#`<get>newResponse`().`), the fast pass
     # names it `name`. Unmatched, the definition maps to no location, a call `c.newResponse(...)` is counted as

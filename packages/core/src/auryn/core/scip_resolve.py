@@ -207,13 +207,15 @@ def _is_free_term_symbol(symbol: str) -> bool:
 
 
 _SCIP_NAME_ALIASES = {"<constructor>": "constructor"}  # SCIP name -> the name a fast-pass location carries
-# scip-typescript names an accessor `<get>name` / `<set>name`; the fast pass names it `name`.
-_SCIP_ACCESSOR_PREFIXES = ("<get>", "<set>")
+# scip-typescript names a getter `<get>name`; the fast pass names it `name`. Only the getter: a call through a
+# property (`c.send(x)`) reads it, and scip-typescript also references `<set>name` at that position, which
+# would otherwise give the call a false edge to the setter.
+_SCIP_ACCESSOR_PREFIXES = ("<get>",)
 
 
 def _fast_name(scip_name: str) -> str:
     """The name a fast-pass location carries for a SCIP definition's simple name: `<constructor>` is
-    `constructor`, an accessor `<get>send` / `<set>send` is `send`, anything else is itself."""
+    `constructor`, a getter `<get>send` is `send`, anything else (a setter `<set>send` included) is itself."""
     for prefix in _SCIP_ACCESSOR_PREFIXES:
         if scip_name.startswith(prefix):
             return scip_name[len(prefix):]
@@ -445,8 +447,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             nm = _simple_name(occ.symbol)
             if is_iface_term or is_value_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
-            # scip-typescript names a constructor `<constructor>` and an accessor `<get>x` / `<set>x`; the fast
-            # pass names them `constructor` and `x`. Without this, no `new X()` maps to X's constructor and no
+            # scip-typescript names a constructor `<constructor>` and a getter `<get>x`; the fast pass names them
+            # `constructor` and `x`. Without this, no `new X()` maps to X's constructor and no
             # `c.x(...)` to its getter: the deep pass counts the call as external and the overlay retires the
             # caller's fast edge with nothing in its place.
             nm = _fast_name(nm)
