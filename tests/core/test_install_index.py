@@ -563,10 +563,15 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     monkeypatch.chdir(repo)
 
     def fails(seconds, progress):
-        progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused",
-                  f"--- {_MARK} failed (exit code 1)"])
-        if registered_anyway:
+        if registered_anyway:  # one language of two got through: its report, then the registration
+            progress(["Ingested 'shop' (0123456789ab) in 0.40s",
+                      "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)",
+                      "  go: ERROR scip-go exited with status 2",
+                      "Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} failed (exit code 1)"])
             register_repo(RepoRegistration(local_dir=str(repo)))
+        else:
+            progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused",
+                      f"--- {_MARK} failed (exit code 1)"])
         return 1
 
     _index_that(monkeypatch, fails)
@@ -577,13 +582,51 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     assert [a.name for a in load_config().agents] == ["fake"]
     assert f"Run it again with:  {_shown('ingest', 'dir', str(repo))}" in result.output
     if registered_anyway:
-        assert "Indexed shop in " in result.output and _HAS_A_GRAPH in result.output
+        assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
+        assert _HAS_A_GRAPH in result.output
         assert f"Part of the index failed (exit code 1): see {index_log_path()}." in result.output
     else:
         assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
         assert "  Traceback (most recent call last):\n    ...\n  ConnectionError: Connection refused\n" in result.output
         assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
     assert "--- index" not in result.output  # the run's mark is for a reader of the log
+
+
+@pytest.mark.parametrize("registered_before", [False, True],
+                         ids=["a first index", "a rebuild after a change of backend"])
+def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, monkeypatch, registered_before):
+    """A run in which every language's pass failed still prints its report, totals included, and a
+    first index registers the repo all the same: neither says that a graph was built. With no
+    language that got through, the run is a failed index: the end of its log and the command to
+    run again, and no word that the repo is indexed or that an agent can ask about it."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    if registered_before:
+        _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+    failed = ("ERROR: ingestion FAILED for python -- the graph is missing or stale for that language. See the error "
+              "above, fix it, then re-ingest.")
+
+    def fails(seconds, progress):
+        progress(["Ingested 'shop' (0123456789ab) in 0.40s",
+                  "  python: ERROR Query timed out",
+                  "Totals: nodes +0/-0/~0, edges +0/-0/~0", failed])
+        if not registered_before:  # `ingest dir` sets the resync trigger up, and registers the repo, before it exits
+            progress(["Resync on commit: git hooks installed."])
+            register_repo(RepoRegistration(local_dir=str(repo)))
+        progress([f"--- {_MARK} failed (exit code 1)"])
+        return 1
+
+    _index_that(monkeypatch, fails)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
+    assert f"  Totals: nodes +0/-0/~0, edges +0/-0/~0\n  {failed}\n" in result.output
+    command = ("sync", "--deep", "inline", str(repo)) if registered_before else ("ingest", "dir", str(repo))
+    assert f"Run it again with:  {_shown(*command)}\n" in result.output
+    assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+    assert _HAS_A_GRAPH not in result.output
 
 
 @pytest.mark.parametrize("registered", [False, True])

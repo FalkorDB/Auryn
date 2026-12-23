@@ -1231,7 +1231,11 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     An index registers the repo as its last step, so the registration says it got there. A repo
     that was registered before the run (`registered_before`: its graph is being built in another
     database) has that sign already: there the sign is the run's report, printed once the graph
-    is written."""
+    is written.
+
+    Neither sign says that anything was indexed. A run in which every language's pass failed
+    still prints its report and registers the repo (`ingest dir` wires the trigger before it
+    exits): a failed run whose report has no language that got through is a failed index."""
     from pathlib import Path
 
     from auryn.core import session_hook
@@ -1244,6 +1248,8 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         indexed = False
     if registered_before:
         indexed = indexed and any(line.startswith("Totals:") for line in lines)
+    if code and not _report_has_language(lines):  # every language's pass failed: no graph was built
+        indexed = False
     if not indexed:
         click.echo(f"Indexing {folder} failed (exit code {code}). The end of its log ({log}):", err=True)
         for line in lines[-3:]:
@@ -2820,6 +2826,12 @@ def _files_in_report(lines) -> dict[str, int]:
         if found and int(found[2]) + int(found[3]):
             files[found[1]] = int(found[2]) + int(found[3])
     return files
+
+
+def _report_has_language(lines) -> bool:
+    """Whether the report in `lines` (see _files_in_report) holds a language whose pass got
+    through: a line of counts, where a pass that failed has a line with its error."""
+    return any(_REPORT_LANGUAGE_FILES.match(line) for line in lines)
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory
