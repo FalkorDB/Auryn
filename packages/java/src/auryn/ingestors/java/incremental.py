@@ -120,7 +120,10 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
       change;
     - `Name#m` for a method `m` a surviving type gains or loses -- by method id, so a new overload of an
       existing name (which may now be the one a full resolve picks) counts too -- or whose accessibility
-      changes (a superclass's private method isn't inherited).
+      changes (a superclass's private method isn't inherited);
+    - `*#m` for a method `m` any type gains, loses or changes the accessibility of, including every
+      method of a type the edit adds or removes: a call matched by name alone (an inherited-field
+      receiver, a bare call) is decided by all project methods of its name.
 
     `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
     touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
@@ -152,12 +155,16 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
     keys: set[str] = set()
     for tid in before.keys() | now.keys():
         old, new = before.get(tid), now.get(tid)
+        old_methods, new_methods = (old[3] if old else set()), (new[3] if new else set())
         if old is None or new is None or old[:3] != new[:3]:
             # added / removed / re-parented -- or renamed by case only (`Foo` -> `FOO` keeps the lowercased
             # id), which re-decides callers under either name
             prefixes.update(f"{x[0]}#" for x in (old, new) if x is not None)
         else:
-            keys.update(f"{new[0]}#{m[1]}" for m in old[3] ^ new[3])
+            keys.update(f"{new[0]}#{m[1]}" for m in old_methods ^ new_methods)
+        # a call matched by name alone (`*#m`) is decided by every project method named `m`: one gained,
+        # lost or re-identified anywhere -- a new or deleted type's methods included -- re-decides it
+        keys.update(f"*#{m[1]}" for m in old_methods ^ new_methods)
     return resolution_ref_caller_files(writer, proj_id, keys, prefixes, labels=("Method",))
 
 

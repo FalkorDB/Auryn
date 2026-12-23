@@ -436,6 +436,7 @@ format = "lcov"
 jobs = 4
 timeout = 600
 always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the repository's root) every `tests-for` selects
+docs = ["tests/test_docstrings.py"]      # optional: tests `tests-for` selects when a docstring or a comment changes
 ```
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
@@ -443,6 +444,12 @@ test that samples its inputs: what they reach changes from run to run, so `tests
 every selection (matched against the runner's list with `--test-list`, else the recorded tests;
 never a test the change deletes). It is read from the side `tests-for` selects -- `--head`'s commit,
 the index with `--staged` -- and a malformed rule is an error, not skipped.
+
+`docs` is for tests that check the documentation written in the code: a docstring linter, a test
+that compares docstrings with signatures. They read docstrings without running the code, so no
+coverage ties them to it, and a change that only touches docstrings or comments selects no test
+otherwise. `tests-for` adds them whenever a changed line that is not blank is a docstring or a
+whole-line comment, with code beside it or not. Read like `always`.
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed

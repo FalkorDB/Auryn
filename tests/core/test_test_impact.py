@@ -443,6 +443,41 @@ def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
     assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
 
 
+def test_changes_report_the_files_whose_docstrings_or_comments_changed():
+    """`docs` collects the files where a docstring or a comment changed -- with code beside it or
+    not -- for the tests that check them; a blank line or a code-only change is no such change."""
+    import difflib
+    old = 'def f(x):\n    """Old doc."""\n    return x\n'
+
+    def docs(after, before=old, path="m.py"):
+        d = "\n".join(difflib.unified_diff(before.splitlines(), after.splitlines(), f"a/{path}", f"b/{path}",
+                                           n=0, lineterm=""))
+        found: set[str] = set()
+        test_impact.code_changes(d, {path: before}.get, {path: after}.get, docs=found)
+        return found
+
+    assert docs('def f(x):\n    """New doc."""\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """New doc."""\n    return x + 1\n') == {"m.py"}  # one hunk, code and doc
+    assert docs('def f(x):\n    """Old doc."""\n    # why\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """Old doc."""\n    return x + 1\n') == set()
+    assert docs('def f(x):\n    """Old doc."""\n\n    return x\n') == set()  # a blank line
+    assert docs("# Title\n\nMore text.\n", "# Title\n\nText.\n", "README.md") == set()  # prose is not code
+    # a diff with context lines: each changed line is placed by its own number
+    found = set()
+    after = 'def f(x):\n    """New doc."""\n    return x\n'
+    d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/m.py", "b/m.py", n=3, lineterm=""))
+    test_impact.code_changes(d, {"m.py": old}.get, {"m.py": after}.get, docs=found)
+    assert found == {"m.py"}
+    rs = "#[allow(unused)]\nfn f() {}\n"
+    assert docs(rs.replace("unused", "dead_code"), rs, "a.rs") == set()  # a lint suppression is not documentation
+    assert docs("/// Doc.\nfn f() {}\n", "/// Old.\nfn f() {}\n", "a.rs") == {"a.rs"}
+    # a deleted file's documentation went too
+    found: set[str] = set()
+    test_impact.code_changes("--- a/m.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-def f(x):\n-    \"\"\"Old doc.\"\"\"\n-    return x\n",
+                             {"m.py": old}.get, lambda p: None, docs=found)
+    assert found == {"m.py"}
+
+
 def test_added_code_counts_without_the_comments_and_blank_lines_beside_it():
     """A hunk that only adds code keeps just its code lines: the doc comment above a new method and
     the blank line after it are no change to the code outside every function. A hunk that takes
@@ -528,6 +563,110 @@ def test_a_failed_run_keeps_the_tests_coverage_and_reruns_it(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).tests == {area: ["failed last run"]}
     test_impact.ingest_coverage(graph, {area: {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {5}}})
     assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, tmp_path):
+    """A test every case of which was skipped (a platform, a missing dependency) ran none of what it
+    tests: no change can be told to need it, so every selection runs it -- the test jobs may have
+    what the recording lacked. A run that sees it run clears that."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    assert ["test_area", "helper"] in _covers(graph)  # a skip ran nothing: its earlier coverage stays
+    # marked by its id without a parameter case: every case of it was skipped
+    test_impact.ingest_coverage(graph, {area + "[1]": {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    # a resync rebuilding its file keeps the mark
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_skipped")
+    test_impact.restore_coverage(graph, snap)
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
+    """`pytest.mark.skip` / `@Disabled` switch a test off everywhere: its skip says nothing of what
+    the recording's environment lacked, so it isn't run on every pull request. A conditional skip
+    (`skipif`) is; so is one whose class is disabled only conditionally."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for decorators, rerun in ((["pytest.mark.skip(reason='broken')"], False), (["unittest.skip('x')"], False),
+                              (["pytest.mark.skipif(sys.platform == 'win32', reason='posix')"], True),
+                              (["pytest.mark.parametrize('x', [1])"], True),
+                              (["skip"], True)):  # a bare name may alias a conditional skip
+        graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.decorators = $d", {"d": decorators})
+        test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+        assert (area in test_impact.select_tests(graph, {}).tests) is rerun, decorators
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' REMOVE t.decorators SET t.annotations = ['Disabled']")
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path):
+    """One node can stand for several runner ids (a test method inherited by two subclasses). One
+    of them skipped keeps the mark until a run sees each id run: a run of the other one only, or
+    a run seen in the junit report with no coverage context of its own, says nothing of the first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"],
+                                                         area + "_gpu": ["skipped when recorded"]}
+    # `area` ran again, but not `area_gpu`, whose own run is unknown: the mark stays
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area])
+    assert area in test_impact.select_tests(graph, {}).tests
+    # both seen to run, one with no coverage context of its own: the mark goes
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area, area + "_gpu"])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_test_seen_to_run_without_coverage_loses_its_mark(graph, tmp_path):
+    """A test that ran none of the project's code has no coverage context, so it is not in the
+    coverage: its junit outcome (`measured`) still clears a skipped mark."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {}, measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+    # two runners: one skipped it, the other ran it -- it ran
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, unmeasured=[area], measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_run_skipping_one_id_of_an_inherited_test_keeps_its_coverage(graph, tmp_path):
+    """Two subclasses share a test method (one node, two runner ids). A run that ran one and skipped
+    the other adds the one's coverage; what the other covered when it last ran stays."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    base, sub = "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::TestMore::test_perimeter"
+    test_impact.ingest_coverage(graph, {base: COVERAGE[base], sub: COVERAGE[base]}, measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # iterators, as a caller may pass them: each is read more than once
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {}},
+                                unmeasured=iter([sub]), measured=iter([base]))
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    assert sub in test_impact.select_tests(graph, {}).tests
+    # both ran: the run replaces what they covered
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {"pkg/tests/test_lib.py": {10}}},
+                                measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] not in _covers(graph)
 
 
 def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
@@ -2940,11 +3079,12 @@ def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests
     assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
 
 
+@pytest.mark.parametrize("change_data_file", [False, True])
 @pytest.mark.parametrize("order", ["_a, _b", "_b, _a"])
-def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order):
+def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order, change_data_file):
     """Two changed helpers no test calls, in a test module no coverage run measured: both are
     reported, whichever comes first -- the folder fallback of one selecting the module's tests
-    doesn't stand in for the other."""
+    doesn't stand in for the other. A changed data file selecting those tests has the same rule."""
     root, _ = _repo(tmp_path)
     first, second = order.split(", ")
     body = lambda v: f"def {first}():\n    return {v}\n\n\ndef {second}():\n    return {v}\n\n\ndef test_ok():\n    pass\n"
@@ -2954,6 +3094,31 @@ def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, t
     shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
     (root / "pkg" / "tests" / "test_extra.py").write_text(body(2))
     _ingest(graph, root)
-    sel = test_impact.select_tests(graph, {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}, str(root),
-                                   old_root=str(tmp_path / "old"))
+    changed = {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}
+    if change_data_file:
+        (root / "pkg" / "tests" / "cases.json").write_text("{}")
+        changed["pkg/tests/cases.json"] = [(1, 1)]
+    sel = test_impact.select_tests(graph, changed, str(root), old_root=str(tmp_path / "old"))
+    assert "pkg/tests/test_extra.py::test_ok" in sel.tests
+    why = sel.tests["pkg/tests/test_extra.py::test_ok"]
+    assert len(why) == len(set(why))  # the folder fallback runs once for the file, not per helper
     assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]
+
+
+def test_changed_inherited_test_runs_its_subclass_helper(graph, tmp_path):
+    """The runner executes the base test as a method of the subclass in another file."""
+    root, _ = _repo(tmp_path)
+    base, child = "pkg/tests/test_base.py", "pkg/tests/test_child.py"
+    (root / base).write_text("class Base:\n    def test_inherited(self):\n        assert getattr(self, '_case')() == 2\n")
+    (root / child).write_text(
+        "from pkg.tests.test_base import Base\n\n"
+        "class TestChild(Base):\n    def _case(self):\n        return 2\n\n"
+        "def test_untouched():\n    pass\n"
+    )
+    _ingest(graph, root)
+    inherited = child + "::TestChild::test_inherited"
+    sel = test_impact.select_tests(graph, {base: [(3, 3)], child: [(5, 5)]}, str(root),
+                                   test_list=[inherited, child + "::test_untouched"])
+    assert inherited in sel.tests and "new test" in sel.tests[inherited]
+    assert not sel.run_all
+    assert sel.uncovered == []

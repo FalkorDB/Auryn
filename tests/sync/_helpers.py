@@ -102,25 +102,33 @@ def lang_report(report, lang: str):
 
 
 # ── graph dump + comparison ──────────────────────────────────────────────────────────
+# Bookkeeping whose value depends on write history, not on the graph at the target state: the
+# resync fingerprint, and the membership revision a type/container bumps each time a member edge
+# changes. Equivalence checks (incremental == full recompute) leave them out.
+NODE_CACHE_FIELDS = frozenset({"_fingerprint", "_embedding_member_rev"})
+EDGE_CACHE_FIELDS = frozenset({"_fingerprint"})
+
+
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
     type+endpoints). The label is the node's dedicated one (`semantic_label`): `labels(n)[0]`
     follows label-creation order, which differs between a graph built in one pass and one built
-    hop by hop."""
-    # Membership revisions track write history, not the graph at the target commit.
-    node_cache_fields = {"_fingerprint", "_embedding_member_rev"}
+    hop by hop. Shared by every incremental == full equivalence test, so a new piece of
+    write-history bookkeeping is excluded in one place."""
+    node_where = "WHERE n.id STARTS WITH $p " if id_prefix else ""
+    edge_where = "WHERE a.id STARTS WITH $p " if id_prefix else ""
     nodes = {
-        (label, nid): {k: v for k, v in props.items() if k not in node_cache_fields}
+        (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            f"MATCH (n) WHERE n.id STARTS WITH $p RETURN {semantic_label('n')}, n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }
     edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (rel, aid, bid): {k: v for k, v in props.items() if k not in EDGE_CACHE_FIELDS}
         for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) WHERE a.id STARTS WITH $p RETURN type(r), a.id, b.id, properties(r)",
+            f"MATCH (a)-[r]->(b) {edge_where}RETURN type(r), a.id, b.id, properties(r)",
             {"p": id_prefix},
         ).result_set
     }
