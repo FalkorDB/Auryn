@@ -188,6 +188,26 @@ def test_function_valued_consts_are_flagged_value_callables():
     assert (split.name_line, split.line_start) == (11, 12)
 
 
+def test_callable_locations_work_against_an_older_core_without_the_value_fields(monkeypatch):
+    # auryn-core is an unversioned dependency, so a plugin-only upgrade can meet a core whose CallableLocation
+    # predates `is_value_callable` / `name_line`. The locations must still build (arrow consts then keep the
+    # old behavior) rather than crash the deep pass with a TypeError.
+    from auryn.core import scip_resolve
+
+    older = dataclasses.make_dataclass(
+        "CallableLocation",
+        [(f.name, f.type, dataclasses.field(default=f.default))
+         if f.default is not dataclasses.MISSING else (f.name, f.type)
+         for f in dataclasses.fields(scip_resolve.CallableLocation)
+         if f.name not in ("is_value_callable", "name_line")],
+        frozen=True)
+    monkeypatch.setattr(scip_resolve, "CallableLocation", older)
+    files = [parse_source((_FIX / "tsarrow_src" / f).read_bytes(), f) for f in _TSARROW]
+    locs = resolution.callable_locations(files, project_id("p"))
+    assert {loc.name for loc in locs} >= {"useThing", "fnExpr", "direct"}
+    assert all(not hasattr(loc, "is_value_callable") for loc in locs)
+
+
 def test_a_call_to_an_arrow_const_resolves_to_the_imported_twin():
     # The reported case: `useThing` in hooks/ and in legacy/, both arrow consts. The fast pass can't choose
     # between them and drops the call; SCIP knows the import, so the deep edge goes to hooks/ alone.
