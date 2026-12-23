@@ -495,20 +495,20 @@ def test_term_without_a_flagged_location_is_a_complete_no_op():
     assert deep.metrics["external"] == 0 and deep.metrics["ambiguous"] == 0
 
 
-# -- value-bound callables (`const f = () => {}`): a TERM descriptor, accepted only for flagged locations --
+# -- function values (`const f = () => {}`): a free TERM descriptor, accepted only for flagged locations ----
 
 def _val(name: str, pkg_path: str = "") -> str:
-    # a top-level TERM descriptor -- `<name>.` with no `#` owner. scip-typescript names an arrow-function or
-    # function-expression const this way (`src/`m.ts`/f.`), and a plain `const x = 42` the same way.
+    # a free TERM descriptor -- `<name>.` with no `#` owner. scip-typescript names a function bound to a
+    # variable this way (`src/`m.ts`/f.`), and a plain `const x = 42` the same way.
     return f"scip x pkg v {pkg_path}{name}."
 
 
-def _val_loc(node_id: str, name: str, line_start: int, line_end: int, *, name_line: int = 0,
-             sites: set[tuple[str, int]] = frozenset(),
-             cols: set[tuple[int, int, str]] = frozenset()) -> CallableLocation:
-    # a location flagged as a value-bound callable -- the only shape a top-level term maps to
+def _fn_value_loc(node_id: str, name: str, line_start: int, line_end: int, *, name_line: int = 0,
+                  sites: set[tuple[str, int]] = frozenset(),
+                  cols: set[tuple[int, int, str]] = frozenset()) -> CallableLocation:
+    # a location flagged `is_function_value` -- the only shape a free term maps to
     return replace(_loc(node_id, name, line_start, line_end, sites, cols),
-                   is_value_callable=True, name_line=name_line)
+                   is_function_value=True, name_line=name_line)
 
 
 def _caller_of(name: str, line: int, col: int = 4) -> CallableLocation:
@@ -516,8 +516,8 @@ def _caller_of(name: str, line: int, col: int = 4) -> CallableLocation:
     return _loc("caller", "caller", 1, 10, sites={(name, line)}, cols={(line, col, name)})
 
 
-def test_a_top_level_term_without_a_flagged_location_is_a_complete_no_op():
-    # `const f = () => {}` before value-bound callables were flagged, and a plain `const x = 42` after: an
+def test_a_free_term_without_a_flagged_location_is_a_complete_no_op():
+    # `const f = () => {}` before function values were flagged, and a plain `const x = 42` after: an
     # unflagged location never accepts a term, so the reference leaves no edge, nothing in seen_by_caller
     # (which would drop the caller's fast edge) and no metric.
     target = _loc("f", "f", 20, 21)  # not flagged
@@ -528,10 +528,10 @@ def test_a_top_level_term_without_a_flagged_location_is_a_complete_no_op():
     assert deep.metrics["external"] == 0 and deep.metrics["ambiguous"] == 0
 
 
-def test_an_unmatched_top_level_term_is_not_exported_as_ambiguous():
+def test_an_unmatched_free_term_is_not_exported_as_ambiguous():
     # Go is indexed one module at a time, and `pending_names` exports what this index defines but couldn't
     # pin as `ambiguous`, which vetoes another index's same symbol. A term no flagged location holds (a Go
-    # package variable) must stay out of it, so the export is unchanged by value-bound callables.
+    # package variable) must stay out of it, so the export is unchanged by function values.
     caller = _caller_of("f", 3)
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ(_val("f"), 2, col=4), _occ(_val("f"), 19, is_def=True)]
     deep = resolve_calls(_index(_FILE, occs), [caller], require_call_site=True, pending_names=frozenset({"f"}))
@@ -542,17 +542,17 @@ def test_an_unmatched_top_level_term_is_not_exported_as_ambiguous():
 def test_a_local_symbol_is_never_a_call_target():
     # scip-typescript names a function-scoped `const f = () => {}` `local N`; the fast pass has no node for
     # it. Even a flagged location of that name on that line must not take it.
-    target = _val_loc("f", "f", 20, 21)
+    target = _fn_value_loc("f", "f", 20, 21)
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ("local 7", 2, col=4), _occ("local 7", 19, is_def=True)]
     deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), target], require_call_site=True)
     assert deep.edges == []
     assert deep.seen_by_caller.get("caller", set()) == set()
 
 
-def test_a_flagged_value_callable_resolves_a_call():
+def test_a_flagged_function_value_resolves_a_call():
     # `const f = () => {}` on line 20, called as `f()` on line 3: the flagged location accepts the term, so the
     # call gets a resolved deep edge and the fast name `f` is marked seen (the overlay replaces its edge).
-    target = _val_loc("f", "f", 20, 21)
+    target = _fn_value_loc("f", "f", 20, 21)
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ(_val("f"), 2, col=4), _occ(_val("f"), 19, is_def=True)]
     deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), target], require_call_site=True)
     assert {(e.from_key["id"], e.to_key["id"]) for e in deep.edges} == {("caller", "f")}
@@ -560,11 +560,11 @@ def test_a_flagged_value_callable_resolves_a_call():
     assert "f" in deep.covered_ids
 
 
-def test_a_flagged_value_callable_resolves_to_the_same_named_twin_scip_names():
+def test_a_flagged_function_value_resolves_to_the_same_named_twin_scip_names():
     # The reported case: two `useThing` arrow consts in two folders make the fast pass's name lookup
     # ambiguous, so it drops the call. SCIP names the imported one, so the deep edge goes there alone.
-    hooks = _val_loc("hooks.useThing", "useThing", 20, 21)
-    legacy = _val_loc("legacy.useThing", "useThing", 30, 31)
+    hooks = _fn_value_loc("hooks.useThing", "useThing", 20, 21)
+    legacy = _fn_value_loc("legacy.useThing", "useThing", 30, 31)
     occs = [
         _occ(_sym("caller"), 0, is_def=True),
         _occ(_val("useThing", "hooks/"), 2, col=4),
@@ -575,11 +575,11 @@ def test_a_flagged_value_callable_resolves_to_the_same_named_twin_scip_names():
     assert _edges(locs, occs, require_call_site=True) == {("caller", "hooks.useThing")}
 
 
-def test_a_value_reference_to_a_flagged_value_callable_is_not_a_call():
+def test_a_flagged_function_value_passed_as_an_argument_is_not_a_call():
     # `onClick={handler}` / `useEffect(handler)` / `return handler`: SCIP reports a reference, but the fast
     # parse recorded no call at that position. No edge -- and the name must NOT be seen, or the overlay would
     # delete a correct fast edge of that name with no replacement.
-    target = _val_loc("handler", "handler", 20, 21)
+    target = _fn_value_loc("handler", "handler", 20, 21)
     caller = _loc("caller", "caller", 1, 10, sites={("useEffect", 3)}, cols={(3, 4, "useEffect")})
     occs = [
         _occ(_sym("caller"), 0, is_def=True),
@@ -591,14 +591,14 @@ def test_a_value_reference_to_a_flagged_value_callable_is_not_a_call():
     assert "handler" not in deep.seen_by_caller.get("caller", set())
 
 
-def test_value_and_interface_terms_never_map_to_each_others_locations():
-    # A value-bound callable and a Go interface method are both terms. A flagged interface method takes only
+def test_free_and_interface_terms_never_map_to_each_others_locations():
+    # A function value and a Go interface method are both terms. A flagged interface method takes only
     # an owned term (`Iface#Do.`), and a flagged value callable only a top-level one (`Do.`) -- never crossed.
     iface = _iface_loc("iface.Do", "Do", 20, 20)
-    value = _val_loc("value.val", "val", 30, 30)
+    value = _fn_value_loc("value.val", "val", 30, 30)
     occs = [
         _occ(_sym("caller"), 0, is_def=True),
-        _occ(_val("Do"), 2, col=4),                # a top-level term named like the interface method
+        _occ(_val("Do"), 2, col=4),                # a free term named like the interface method
         _occ(_val("Do"), 19, is_def=True),
         _occ(_term("val", "Thing"), 3, col=4),     # an owned term named like the value callable
         _occ(_term("val", "Thing"), 29, is_def=True),
@@ -612,21 +612,21 @@ def test_value_and_interface_terms_never_map_to_each_others_locations():
 def test_a_definition_on_the_declared_name_line_matches_a_split_declaration():
     # `export const f =\n  async () => {...}` (Prettier splits a long one): SCIP anchors the definition at the
     # name on line 20, while the fast pass spans the arrow from line 21. `name_line` lets the two meet.
-    split = _val_loc("f", "f", 21, 25, name_line=20)
+    split = _fn_value_loc("f", "f", 21, 25, name_line=20)
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ(_val("f"), 2, col=4), _occ(_val("f"), 19, is_def=True)]
     assert _edges([_caller_of("f", 3), split], occs, require_call_site=True) == {("caller", "f")}
     # Without the name line, the definition falls outside the span: no edge, and still a complete no-op.
-    unsplit = _val_loc("f", "f", 21, 25)
+    unsplit = _fn_value_loc("f", "f", 21, 25)
     deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), unsplit], require_call_site=True)
     assert deep.edges == []
     assert deep.seen_by_caller.get("caller", set()) == set()
 
 
-def test_two_flagged_value_callables_on_one_line_stay_ambiguous():
+def test_two_flagged_function_values_on_one_line_stay_ambiguous():
     # Two same-named locations on the definition's line can't be told apart: the call counts as ambiguous,
     # emits nothing, and keeps the fast edge (not seen).
-    first = _val_loc("first.f", "f", 20, 20)
-    second = _val_loc("second.f", "f", 20, 20)
+    first = _fn_value_loc("first.f", "f", 20, 20)
+    second = _fn_value_loc("second.f", "f", 20, 20)
     occs = [_occ(_sym("caller"), 0, is_def=True), _occ(_val("f"), 2, col=4), _occ(_val("f"), 19, is_def=True)]
     deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), first, second], require_call_site=True)
     assert deep.edges == []
@@ -634,19 +634,19 @@ def test_two_flagged_value_callables_on_one_line_stay_ambiguous():
     assert deep.seen_by_caller.get("caller", set()) == set()
 
 
-def test_a_value_callable_calling_itself_is_kept_under_emit_self_calls():
+def test_a_function_value_calling_itself_is_kept_under_emit_self_calls():
     # Recursion inside an arrow (`const walk = (n) => n && walk(n - 1)`): TypeScript passes emit_self_calls,
     # so the self-edge is resolved like a function declaration's.
-    walk = _val_loc("walk", "walk", 20, 25, sites={("walk", 22)}, cols={(22, 8, "walk")})
+    walk = _fn_value_loc("walk", "walk", 20, 25, sites={("walk", 22)}, cols={(22, 8, "walk")})
     occs = [_occ(_val("walk"), 19, is_def=True), _occ(_val("walk"), 21, col=8)]
     assert _edges([walk], occs, require_call_site=True, emit_self_calls=True) == {("walk", "walk")}
 
 
-def test_a_value_callable_is_a_covered_caller_so_a_wrong_fast_guess_is_retired():
+def test_a_function_value_is_a_covered_caller_so_a_wrong_fast_guess_is_retired():
     # The caller side: an arrow component (`const Comp = () => { format(d) }`) is now a callable the deep pass
     # covers. SCIP identifies `format` as a library call, so the fast pass's guess of a same-named project
     # `format` is retired by the overlay -- before, an arrow caller was never covered and the guess stayed.
-    comp = _val_loc("Comp", "Comp", 1, 10, sites={("format", 3)}, cols={(3, 4, "format")})
+    comp = _fn_value_loc("Comp", "Comp", 1, 10, sites={("format", 3)}, cols={(3, 4, "format")})
     local_format = _loc("utils.format", "format", 30, 31)
     occs = [
         _occ(_val("Comp"), 0, is_def=True),
@@ -662,10 +662,10 @@ def test_a_value_callable_is_a_covered_caller_so_a_wrong_fast_guess_is_retired()
     assert should_drop_name_edge(wrong_guess, deep, {loc.id: loc for loc in locs})
 
 
-def test_a_call_from_a_value_callable_to_a_wrapped_component_keeps_its_fast_edge():
+def test_a_call_from_a_function_value_to_a_wrapped_component_keeps_its_fast_edge():
     # `const Button = forwardRef(...)` has no Function node (a wrapped value), so its term is unflagged and a
     # complete no-op. A call to it from a now-covered arrow caller must keep the fast edge it has.
-    comp = _val_loc("Comp", "Comp", 1, 10, sites={("Button", 3)}, cols={(3, 4, "Button")})
+    comp = _fn_value_loc("Comp", "Comp", 1, 10, sites={("Button", 3)}, cols={(3, 4, "Button")})
     button = _loc("Button", "Button", 30, 31)  # stands in for whatever the fast pass linked; not flagged
     occs = [
         _occ(_val("Comp"), 0, is_def=True),

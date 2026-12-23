@@ -130,7 +130,7 @@ def test_namespace_members_are_callables_the_deep_pass_resolves():
     # `export namespace Ev { export function signal() }` -- VS Code's `Event.any`, `ThemeIcon.asClassName`.
     # Each member (nested namespaces and `const f = () =>` included) is a Function, and the deep pass
     # resolves `Ev.signal(...)` / `Ev.Inner.deep()` / `Ev.twice(1)` to it. (`twice` is a `const` arrow, which
-    # SCIP names as a term, `Ev/twice.`; its location is flagged `is_value_callable` so the term resolves.)
+    # SCIP names as a term, `Ev/twice.`; its location is flagged `is_function_value` so the term resolves.)
     files = _tsns()
     a = files[0]
     assert {f.name for f in a.functions} == {"signal", "helper", "twice", "deep"}
@@ -172,14 +172,14 @@ def _callees(deep, caller_id):
     return {e.to_key["id"] for e in deep.edges if e.from_key["id"] == caller_id}
 
 
-def test_function_valued_consts_are_flagged_value_callables():
+def test_function_valued_consts_are_flagged_function_values():
     files, locs, _ = _tsarrow()
     shapes = next(f for f in files if f.path == "src/hooks/shapes.tsx")
     kinds = {f.name: f.kind for f in shapes.functions}
     # `Wrapped = memo(...)` and `answer = 42` are not functions; a generic `<T,>` arrow in .tsx still is.
     assert kinds == {"memo": "ARROW", "fnExpr": "FUNCTION_EXPR", "Typed": "ARROW", "generic": "ARROW",
                      "load": "ARROW", "splitDecl": "ARROW"}
-    flagged = {(loc.rel_path, loc.name): loc.is_value_callable for loc in locs}
+    flagged = {(loc.rel_path, loc.name): loc.is_function_value for loc in locs}
     assert flagged[("src/hooks/shapes.tsx", "fnExpr")] and flagged[("src/caller.tsx", "Page")]
     assert not flagged[("src/caller.tsx", "direct")]  # a function declaration is a callable, not a term
     # Prettier's split `export const splitDecl =\n  async (...) => {`: SCIP defines it on the name's line (11),

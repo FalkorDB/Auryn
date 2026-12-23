@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.typescript import ids
-from auryn.ingestors.typescript.raw_model import RawFile, RawMethod
+from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
 
 _NAME = {"resolution": "name"}
 
@@ -342,7 +342,7 @@ def callable_locations(files, proj_id: str):
                 frozenset((c.name, c.line) for c in fn.calls),
                 frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls),
                 # `const f = () =>` / `= function`: SCIP names it as a term (`f.`), defined on its name's line
-                is_value_callable=fn.kind in ("ARROW", "FUNCTION_EXPR"), name_line=fn.name_line))
+                is_function_value=fn.kind in FUNCTION_VALUE_KINDS.values(), name_line=fn.name_line))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
@@ -811,7 +811,7 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
     wrong fast edge would survive. A member tag (`<Tabs.Panel>`) names a property of a value, not a
     class method, so the fast pass leaves it to the deep pass rather than guess a same-named method.
     An arrow-const component (`const Card = () => ...`) the name pass can't pin is resolved by the deep
-    pass (its location is flagged `is_value_callable`, so SCIP's term reference maps to it). Two JSX shapes
+    pass (its location is flagged `is_function_value`, so SCIP's term reference maps to it). Two JSX shapes
     get no edge from either pass (known gaps): module-scope sites (Modules are not deep-pass callers) and
     class components (the class-symbol reference above)."""
     if call.receiver is not None:

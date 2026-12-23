@@ -43,6 +43,7 @@ from pathlib import Path
 from auryn.core.docstrings import leading_comment
 from auryn.ingestors.typescript.grammar import dialect_for, is_declaration, new_parser
 from auryn.ingestors.typescript.raw_model import (
+    FUNCTION_VALUE_KINDS,
     RawCall,
     RawClass,
     RawEnum,
@@ -67,7 +68,7 @@ _TRANSPARENT_CALLEES = {"parenthesized_expression", "non_null_expression", "as_e
 _CALLEE_EXPR_NODES = {"identifier", "member_expression", "call_expression", "subscript_expression",
                       *_TRANSPARENT_CALLEES}
 _CLASS_DECLS = {"class_declaration", "abstract_class_declaration"}
-_FUNC_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
+_FUNC_VALUE_KINDS = FUNCTION_VALUE_KINDS
 _LEXICAL = {"lexical_declaration", "variable_declaration"}
 # Opening/self-closing tags only: a closing tag repeats the opening tag's name (one element, one call site).
 _JSX_ELEMENTS = {"jsx_opening_element", "jsx_self_closing_element"}

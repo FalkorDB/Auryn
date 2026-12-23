@@ -85,6 +85,11 @@ class RawParameterized:
     line_end: int = 0
 
 
+FUNCTION_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
+"""tree-sitter node type -> RawFunction.kind for a function bound to a variable (`const f = () =>`,
+`const g = function () {}`). The parser reads the keys; the deep pass flags these kinds `is_function_value`."""
+
+
 @dataclass
 class RawFunction(RawParameterized):
     kind: str = "FUNCTION"  # "FUNCTION" (function decl) | "ARROW" | "FUNCTION_EXPR"
