@@ -21,8 +21,9 @@ redis-cli -e ACL SETUSER default off >/dev/null
 echo "graphs: $(redis-cli --user viewer --pass "$VIEWER_PASSWORD" --no-auth-warning GRAPH.LIST | tr '\n' ' ')"
 gunicorn --chdir /app --workers 2 --threads 8 --timeout 60 --bind "0.0.0.0:${PORT:-8080}" wsgi:app &
 web=$!
-status=0
-wait -n "$db" "$web" || status=$?
-echo "a process exited ($status): stopping the container" >&2
+# Poll rather than `wait -n`, which in some bash releases misses a child that exited before it was called.
+# The sleep runs in the background so a stop signal is handled at once.
+while kill -0 "$db" 2>/dev/null && kill -0 "$web" 2>/dev/null; do sleep 1 & wait $! || true; done
+echo "$(kill -0 "$db" 2>/dev/null && echo the viewer || echo FalkorDB) exited: stopping the container" >&2
 stop; wait || true
-exit $(( status == 0 ? 1 : status ))
+exit 1
