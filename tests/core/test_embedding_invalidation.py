@@ -280,6 +280,32 @@ def test_deleting_nodes_invalidates_only_the_owners_that_list_them(writer):
     assert (_member_rev(writer, "Module", "p/n") or 0) == rev[("Module", "p/n")]
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+def test_deleting_a_member_owned_twice_bumps_its_container_once(writer, bulk):
+    """A File reaching the deleted function through both DEFINES and DEFINED_IN, and a Class through
+    two member relations, each get exactly one revision bump."""
+    file = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})
+    cls = GraphNode("Class", {"id": "p/c"}, {"name": "C", "doc": "Class C."})
+    fn = GraphNode("Method", {"id": "p/fn"}, {"name": "helper"})
+    writer.merge_nodes([file, cls, fn])
+    writer.merge_edges([
+        GraphEdge("DEFINES", "File", file.key, "Method", fn.key, {}),
+        GraphEdge("DEFINED_IN", "Method", fn.key, "File", file.key, {}),
+        GraphEdge("HAS_METHOD", "Class", cls.key, "Method", fn.key, {}),
+        GraphEdge("DEFINES", "Class", cls.key, "Method", fn.key, {}),
+    ])
+    embed_graph(writer, FakeEmbedder())
+    rev = {lbl: _member_rev(writer, lbl, k) or 0 for lbl, k in [("File", "p/file"), ("Class", "p/c")]}
+
+    if bulk:
+        writer.delete_nodes([("Method", fn.key)])
+    else:
+        writer.delete_node("Method", fn.key)
+
+    assert _member_rev(writer, "File", "p/file") == rev["File"] + 1
+    assert _member_rev(writer, "Class", "p/c") == rev["Class"] + 1
+
+
 @pytest.mark.parametrize("owner_first", [False, True])
 def test_deleting_container_and_member_together_succeeds(writer, owner_first):
     owner = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})

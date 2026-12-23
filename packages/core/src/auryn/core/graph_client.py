@@ -94,7 +94,7 @@ def detach_delete(var: str = "n") -> str:
     query = (
         f"OPTIONAL MATCH (owner)-[:{'|'.join(member_rels)}]->({var}) "
         f"WHERE any(l IN labels(owner) WHERE l IN [{t_labels}]) "
-        f"WITH {var}, collect(owner) AS owners "
+        f"WITH {var}, collect(DISTINCT owner) AS owners "
         f"FOREACH (owner IN owners | SET {_invalidate_member_vector('owner')}) "
         f"WITH {var}, any(l IN labels({var}) WHERE l IN [{m_labels}]) AS member "
     )
@@ -112,7 +112,10 @@ def detach_delete(var: str = "n") -> str:
         # Aggregate first, concatenate in a separate WITH: mixing collect() with the non-grouped lists in
         # one expression is evaluated wrongly by older FalkorDB engines (falkordblite 0.13).
         + f"WITH {var}, {''.join(f'{name}, ' for name in lists)}collect(DISTINCT d) AS defined_in "
-        + f"WITH {var}, {''.join(f'{name} + ' for name in lists)}defined_in AS containers "
+        # A container can own `var` through several lists (DEFINES and DEFINED_IN); dedupe so its
+        # revision is bumped once. reduce, not UNWIND: an empty UNWIND would drop the row and the delete.
+        + f"WITH {var}, reduce(acc = [], c IN {''.join(f'{name} + ' for name in lists)}defined_in | "
+        + "CASE WHEN c IN acc THEN acc ELSE acc + c END) AS containers "
         + f"FOREACH (c IN containers | SET {_invalidate_member_vector('c')}) "
         + f"DETACH DELETE {var}"
     )
