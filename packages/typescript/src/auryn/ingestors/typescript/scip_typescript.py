@@ -14,8 +14,8 @@ scip-typescript isn't available or can't analyze the project, `ScipTypescriptUna
 git_sync falls back to the tree-sitter fast pass. v1 resolves INTRA-project calls only (no `npm install`
 is run, so calls whose resolution needs a third-party package's types stay name-based), over a single
 project (monorepo workspace flags are a follow-up), and leaves the fast pass's `extern://` placeholders
-untouched. Arrow-function consts (`const f = () => {}`) carry a SCIP *term* descriptor, not `().`, so
-they are not deep-upgraded -- their fast name-edges are kept (no regression)."""
+untouched. Arrow-function consts (`const f = () => {}`) carry a SCIP *term* descriptor, not `().`; their
+locations are flagged `is_value_callable` (resolution.callable_locations), so the term resolves too."""
 
 from __future__ import annotations
 
