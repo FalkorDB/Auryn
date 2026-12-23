@@ -3144,11 +3144,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
         return rid not in gone and rid.split("::", 1)[0] not in gone
 
-    def runs_own_tests(path: str) -> bool:
-        """A changed test file whose own tests are selected and will run (not deleted, not left out
-        of the runner's list): code in it needs nothing wider."""
+    own_test_ids: dict[str, set[str]] = defaultdict(set)
+
+    def select_direct_tests(runner_ids: Iterable[str] | None, why: str) -> None:
+        """Record direct selections by runner file, including inherited tests."""
+        for rid in runner_ids or ():
+            sel.add([rid], why)
+            own_test_ids[rid.split("::", 1)[0]].add(rid)
+
+    def runs_tests_in(path: str, runner_ids: Iterable[str]) -> bool:
         return path in test_files and any(r.split("::", 1)[0] == path and live(r) and _runnable(r, listed)
-                                          for r in sel.tests)
+                                          for r in runner_ids)
 
     def live_importers(path: str) -> list[str]:
         """The tests importing `path`, less those this change deletes: a deleted importer must
@@ -3240,11 +3246,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for rid in tids or [path]:
                 sel.removed_tests.setdefault(rid, []).extend(ran)
         elif tids:
-            sel.add(tids, "changed test file")
+            select_direct_tests(tids, "changed test file")
         elif listed is not None and modules.get(path) in listed.by_node:
-            sel.add(listed.by_node[modules[path]], "new test file")
+            select_direct_tests(listed.by_node[modules[path]], "new test file")
         elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
-            sel.add([path], "new test file")
+            select_direct_tests([path], "new test file")
         elif not (_TEST_FILE_NAME.search(path) and any(looks_like_test(x) for x in spans.get(path, ()))):
             continue
         # (a test module no coverage run has seen, test_x.py: its tests are selected one by one below)
@@ -3256,7 +3262,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for path in changed:
             for rid in listed.by_file.get(path, ()):
                 if rid in listed.unresolved:
-                    sel.add([rid], f"{path} changed")
+                    select_direct_tests([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
     # code no test reaches, in a file no coverage run measured: decided once every new test is
     # selected (a test file's new helper comes before its new tests, which run it already) --
@@ -3264,16 +3270,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     unreached: list[tuple[str | None, str, bool]] = []
 
     def finish() -> Selection:
-        # asked before any fallback below runs: one selecting a file's own tests must not stand in
-        # for them for the next function of that file
-        own = {path: runs_own_tests(path) for _, path, _ in unreached}
+        # Snapshot the selection before these fallbacks run, as one must not affect the next.
+        already_runs = {path: runs_tests_in(path, sel.tests) for _, path, _ in unreached}
+        # (a test file's own tests, or tests inherited into it: what makes its helpers run)
+        directly_runs = {path for path in already_runs if runs_tests_in(path, own_test_ids.get(path, ()))}
+        folded: set[str] = set()  # the folder fallback, once per file
         for fid, path, imported in unreached:
-            if own[path]:  # a test file's helper: its tests run already
-                continue
-            if not imported:  # nothing calls or imports it (run as a process, loaded by a tool): the
-                # nearby tests run, but none is known to reach it -- it stays flagged uncovered
+            if not already_runs[path] and not imported and path not in folded:
+                folded.add(path)
                 by_folder(path, _non_code_scope(path))
-            if fid is not None:  # an import picks candidates; it doesn't show this function runs
+            # Imports and folder fallbacks select candidates without showing the helper runs.
+            if fid is not None and path not in directly_runs:
                 sel.uncovered.append(fid)
         return _drop_unlisted(_drop_gone(sel, gone), listed)
 
@@ -3407,7 +3414,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             {"ids": rows}).result_set:
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
-                sel.add(_tests_in_files(graph, spans, [path], listed, project), f"{path}:{lo} outside any function")
+                select_direct_tests(_tests_in_files(graph, spans, [path], listed, project),
+                                    f"{path}:{lo} outside any function")
                 if not measured(path):  # no test was seen to load it: the tests importing it
                     importing = live_importers(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
@@ -3466,34 +3474,34 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
-            sel.add(test_ids, "changed test")
+            select_direct_tests(test_ids, "changed test")
             if listed is not None:
-                sel.add(listed.by_node.get(fid), "changed test")
+                select_direct_tests(listed.by_node.get(fid), "changed test")
             continue
         if fid in in_test_class:
-            sel.add(in_test_class[fid], "changed test (method of a test class)")
+            select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
             continue
         if listed is not None and fid in listed.by_node:
-            sel.add(listed.by_node[fid], "new test")  # every id the runner runs it under
+            select_direct_tests(listed.by_node[fid], "new test")  # every id the runner runs it under
             continue
         guess = listed is None or not listed.covers(s.path)
         if guess and s.path.endswith(".rs"):
             rid = rust_test_id(s.path, _read(source_root, s.path), s.lo, s.name)
             if rid:
-                sel.add([rid], "new test")
+                select_direct_tests([rid], "new test")
                 continue
         if guess and s.path.endswith(JVM_SOURCES):
             rids = jvm_test_ids(graph, [fid], project).get(fid)
             if rids:
-                sel.add(rids, "new test")
+                select_direct_tests(rids, "new test")
                 continue
         if guess and looks_like_test(s):
             rid = runner_id_for(s)
             if rid:
-                sel.add([rid], "new test")
+                select_direct_tests([rid], "new test")
             else:  # a test with no runner id would be dropped without a word: flag it
                 sel.uncovered.append(fid)
-            sel.add(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
+            select_direct_tests(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
             continue
         if s.path.endswith(JVM_SOURCES) and _jvm_lifecycle(annotations.get(fid)):
             # setup or teardown, new or with no coverage yet: every test of its class runs it
