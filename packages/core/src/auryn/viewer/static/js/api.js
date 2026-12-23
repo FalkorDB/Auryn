@@ -20,6 +20,7 @@ const g = (name) => `/api/graphs/${encodeURIComponent(name)}`;
 
 export const Api = {
   listGraphs: () => req("/api/graphs"),
+  settings: () => req("/api/viewer"),
   overview: (name) => req(`${g(name)}/overview`),
   roots: (name) => req(`${g(name)}/roots`),
   node: (name, id) => req(`${g(name)}/node?id=${encodeURIComponent(id)}`),

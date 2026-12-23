@@ -107,7 +107,8 @@ PUBLIC_MAX_BODY_BYTES = 1024 * 1024
 PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs read-only."
 
 
-def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False) -> Flask:
+def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False,
+               default_graph: str | None = None) -> Flask:
     """`host` is the address the server is bound to (the `--host` of `view` / `quickstart`).
 
     `public`: for a viewer anyone can reach (a demo site). Only the graph reads stay: git-sync, the
@@ -151,6 +152,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     @app.get("/")
     def index():
         return app.send_static_file("index.html")
+
+    @app.get("/api/viewer")
+    def viewer_settings():
+        """What the page opens on: `default_graph`, shown to a visitor who hasn't picked a graph yet."""
+        return jsonify({"default_graph": default_graph, "public": public})
 
     @app.get("/api/graphs")
     def list_graphs():

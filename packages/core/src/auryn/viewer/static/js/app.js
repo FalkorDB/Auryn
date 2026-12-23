@@ -10,7 +10,7 @@ import * as P from "./panels.js";
 const $ = (id) => document.getElementById(id);
 const LAST_GRAPH_KEY = "auryn.lastGraph";
 const SIDE_WIDTH_KEY = "auryn.sidePanelWidth";
-const SIDE_DEFAULT_W = 328;
+const SIDE_DEFAULT_W = 300; // the narrowest: the graph gets the room
 const SIDE_MIN_W = 300;
 const SIDE_MAX_W = 720;
 const SIDE_KEY_STEP = 16;
@@ -242,13 +242,17 @@ function refreshEmptyState() {
 
 // ---- graph loading --------------------------------------------------------
 async function loadGraphList() {
-  let graphs = [];
+  let graphs = [], settings = {};
   try { graphs = await Api.listGraphs(); } catch (e) { toast(`Couldn't list graphs: ${e.message}`, true); }
+  try { settings = await Api.settings(); } catch { /* an older server: no default graph */ }
   refs.picker.innerHTML =
     `<option value="">No graph</option>` +
     graphs.map((g) => `<option value="${P.esc(g)}">${P.esc(g)}</option>`).join("");
   const last = withStorage((storage) => storage.getItem(LAST_GRAPH_KEY));
-  const pick = graphs.includes(last) ? last : graphs.length === 1 ? graphs[0] : "";
+  // the graph picked last time, else the server's default, else the only one there is
+  const pick = graphs.includes(last) ? last
+    : graphs.includes(settings.default_graph) ? settings.default_graph
+    : graphs.length === 1 ? graphs[0] : "";
   if (pick) { refs.picker.value = pick; selectGraph(pick); }
 }
 

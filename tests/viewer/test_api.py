@@ -368,3 +368,10 @@ def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_c
             break
         offset += page["page_size"]
     assert got == want
+
+
+def test_the_viewer_names_the_graph_to_open_on(falkordb_connection):
+    """A visitor who hasn't picked a graph sees `default_graph`; without one the page waits for a pick."""
+    assert create_app(falkordb_connection).test_client().get("/api/viewer").get_json()["default_graph"] is None
+    client = create_app(falkordb_connection, public=True, default_graph="shop").test_client()
+    assert client.get("/api/viewer").get_json() == {"default_graph": "shop", "public": True}

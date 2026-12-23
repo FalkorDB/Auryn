@@ -233,7 +233,7 @@ def test_side_panel_narrow_viewport_preserves_graph_space(browser_name, playwrig
         assert handle.get_attribute("aria-valuenow") == "232"
         assert page.locator("#graph").bounding_box()["width"] == 48
         page.set_viewport_size({"width": 1400, "height": 900})
-        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '328'")
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '300'")
     finally:
         browser.close()
 
