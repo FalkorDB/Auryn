@@ -85,6 +85,8 @@ class Hit:
 
     @property
     def qualified(self) -> str:
+        if self.label == "CodeRef":  # a docs placeholder answers no lookup by name: its id is what to pass on
+            return self.id
         return str(self.props.get("qualified_name") or self.props.get("name") or self.id)
 
     def short(self) -> str:
@@ -196,8 +198,9 @@ def center_line(hit: Hit) -> str:
 
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
-    """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    """The symbols an id OR a name refers to, narrowed by preferring callables, then code over a doc
+    section named by its heading ("## Ledger" next to `class Ledger`), then project code, then
+    non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
     when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
     gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
@@ -209,6 +212,7 @@ def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list
     pool = hits
     for keep in (
         (lambda h: h.label in gq.CALLABLE_LABELS) if prefer_callable else None,
+        lambda h: h.label not in gq.DOC_LABELS,
         lambda h: not h.external,
         lambda h: not h.test,
     ):
@@ -616,7 +620,8 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
     hits, hidden, capped = gq.read_past_tests(
-        lambda after, size: gq.name_search(graph, name, kind, size, after),
+        # A docs placeholder is not code, as in locate_nodes: listed only when asked for by its label.
+        lambda after, size: gq.name_search(graph, name, kind, size, after, placeholders=kind == "CodeRef"),
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
         limit, gq.locate_candidates(limit), include_tests=include_tests,
     )

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -112,14 +112,16 @@ EDGE_CACHE_FIELDS = frozenset({"_fingerprint"})
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
-    type+endpoints). Shared by every incremental == full equivalence test, so a new piece of
+    type+endpoints). The label is the node's dedicated one (`semantic_label`): `labels(n)[0]`
+    follows label-creation order, which differs between a graph built in one pass and one built
+    hop by hop. Shared by every incremental == full equivalence test, so a new piece of
     write-history bookkeeping is excluded in one place."""
     node_where = "WHERE n.id STARTS WITH $p " if id_prefix else ""
     edge_where = "WHERE a.id STARTS WITH $p " if id_prefix else ""
     nodes = {
         (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            f"MATCH (n) {node_where}RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }

@@ -1201,3 +1201,39 @@ def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connecti
     monkeypatch.setattr(gq, "graph_schema", boom)
     text = _error_text(_call_tool(server, "get_schema", {}))
     assert "RuntimeError: the backend went away" in text
+
+
+def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connection, graph):
+    """API docs name a heading after the symbol ("### Ledger.post"), and many pages may share one ("## config").
+    Every tool that takes a name still answers about the code; the section is there by its id."""
+    graph.query(
+        """
+        CREATE (m:Module:Entity {id:'m', name:'billing', qualified_name:'app.billing', file_path:'app/billing.py'}),
+               (c:Class:Entity {id:'c', name:'Ledger', qualified_name:'app.billing.Ledger', line_start:1}),
+               (p:Method:Entity {id:'p', name:'post', qualified_name:'app.billing.Ledger.post', line_start:2}),
+               (f:Function:Entity {id:'f', name:'config', qualified_name:'app.billing.config', line_start:9}),
+               (s:Section:Entity {id:'docs://demo/doc/api.md#ledgerpost', name:'Ledger.post', path:'docs/api.md'}),
+               (l:Section:Entity {id:'docs://demo/doc/api.md#ledger', name:'ledger', path:'docs/api.md'}),
+               (m)-[:HAS_CLASS]->(c), (c)-[:HAS_METHOD]->(p), (m)-[:HAS_FUNCTION]->(f), (f)-[:CALLS]->(p)
+        """
+    )
+    graph.query("UNWIND range(1, $n) AS i CREATE (:Section:Entity {id: 'docs://demo/doc/' + toString(i) + '.md#config', "
+                "name: 'config', path: 'docs/' + toString(i) + '.md'})", {"n": 120})
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    def answer(tool, **arguments):
+        return _call_tool(server, tool, arguments)
+
+    for name, node_id in (("Ledger.post", "p"), ("ledger", "c"), ("config", "f")):
+        related = answer("related", node_id=name).structured_content
+        assert related == answer("related", node_id=node_id).structured_content, name
+    path = answer("path_between", from_id="config", to_id="Ledger.post").structured_content
+    assert path == answer("path_between", from_id="f", to_id="p").structured_content
+    assert "ambiguous" not in path
+    found = answer("locate", name="config", format="json", limit=5).structured_content
+    assert found["results"][0]["id"] == "f"
+    assert "app/billing.py" in answer("locate", name="config", limit=1).content[0].text
+    assert answer("ask", query="who calls Ledger.post").content[0].text.startswith("callers of app.billing.Ledger.post")
+    section = "docs://demo/doc/api.md#ledgerpost"
+    assert section in answer("get_entities", ids=[section]).content[0].text
+    assert "ambiguous" not in answer("related", node_id=section).structured_content

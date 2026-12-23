@@ -7,6 +7,35 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Docs in the graph ([ADR 0009](docs/adr/0009-documentation-layer.md)).** Each
+  Markdown file (`.md`, `.markdown`, `.mdx`) is a `Document`, each heading a `Section` (`HAS_SECTION`,
+  nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
+  are read with the parser their renderers use, pulldown-cmark (through pyromark), plus MkDocs notes
+  and tabs. Built into `auryn-core`; no language package changes.
+  - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
+    (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
+    to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was
+    written (`via`) and how it matched (`resolution`). A name the code does not define keeps a
+    `CodeRef` placeholder (`reason: not_found`, a possible stale doc), which links by itself when the
+    code appears; a library's name, or one too many symbols share, links to nothing.
+  - Two kinds of mention don't link by default (`AURYN_DOC_LINKS=all` links them): a bare name and a
+    name several symbols share. Blind judges checked 580 links from
+    six repos: links to code files 100 of 100 right, qualified names 96 of 100, a variable's member
+    95 of 99, imports in examples 74 of 78, bare names 88 of 100, shared names 26 of 100.
+  - An import whose full path names nothing falls back to a symbol inside the module it is imported
+    from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
+    own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
+  - Translated docs, under a folder or with a file name ending in a non-English locale code
+    (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them.
+  - Incremental: a commit re-reads the docs it changed and the docs that link into them. The stitch
+    re-links only the docs the commit reaches (a doc that names a changed file's code, or a name the
+    commit added), and writes only the edges and placeholders that changed. A commit that changes no
+    doc reads no doc. Walking commits forward, back and repeated gives the same graph as a full ingest.
+  - Agents reach the docs with `related` over `LINKS_TO`: the sections that name a symbol (`in`), and
+    the code and docs a section points at (`out`).
+  - A heading named like a symbol (`## Ledger`, `### Ledger.post`) never hides it: `related`,
+    `path_between` and `ask` take the code, and `locate` lists code first. A name only a heading has
+    finds its section, and so does the section's own name (`docs/setup.md#install`).
 - **`docs` tests in `.auryn/tests.toml`.** A runner can name test-id patterns (`docs = ["tests/test_docstrings.py"]`) that `tests-for` adds when a change touches a docstring or a whole-line comment. Such tests (a docstring linter, a check of docstrings against signatures) read the documentation without running the code, so no coverage ties them to it, and a docstring-only change used to select nothing.
 - **Test-impact analysis: test times, and the time a selection saves.** `auryn coverage collect` now records how long each passing test took where the runner measures it exactly: pytest (its junit report), Jest and Vitest (each file's own time), and one run per test for Go, Cargo and `command` runners. JVM runners record none yet. A test's time covers all its parameter cases, and is recorded only when every case passed and was measured: a failed, skipped (Go `t.Skip`, an all-skipped Jest file) or ignored (Rust `#[ignore]`) case did not run in full. The time is stored on the test node as `test_secs`, `"<seconds> <runner id>"` strings, so each time stays with the id it measured whoever rewrites `test_ids`. An id keeps its last measured time when a run measures none (an ingested coverage file, a failed run, a partial run of its cases), and through resyncs and re-marking. `tests-for --json` adds `time`: `timed_tests`, `all_s`, `selected_timed` and `selected_s` (all of them on a full run), or null when no test has a time. A test only some of whose cases are selected is left out of both sums, so the time saved is never overstated. With `--test-list`, only the listed tests count, so a test removed since the recording isn't counted as saved. A time is never estimated from a total.
 - **Tcl language plugin (`auryn-tcl`).** `.tcl` files are read by a small built-in reader (no grammar dependency) into a flat graph like Bash's: each `proc` is a `Function` under its `File` (`ns::name` inside `namespace eval ns`), `CALLS` go from a proc and from a file's own top-level code to the procs and commands they invoke (by qualified name, then by last segment), and a static `source` is an `IMPORTS` edge. Calls from top-level code come from the File node because Tcl test suites run their tests at the top level of a test file, so a change to a helper proc reaches the test files that use it. A braced word is read as a script except as an argument of a built-in that takes data or an expression (`set`, `list`, `expr`, ...), where only its `[...]` substitutions are. Incremental resync is supported. On Valkey's 303 Tcl files: 866 procs, read in 1.4s.

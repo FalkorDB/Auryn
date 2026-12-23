@@ -136,6 +136,7 @@ jobs:
           "$env_bin/python" - <<'PY'
           import os, pathlib, re
           from importlib.metadata import entry_points, requires
+          from auryn.core.registry import discover_git_languages, discover_graph_enrichments
           # The exact plugin set: every plugin in packages/ for the umbrella and auryn-core[all];
           # auryn-a and auryn-b for auryn-core[a,b], plus the plugins they need (auryn-cuda -> auryn-cpp).
           name, _, extras = os.environ["SPEC"].partition("[")
@@ -152,7 +153,10 @@ jobs:
               for ep in entry_points(group=group):
                   ep.load()
                   loaded.add(ep.dist.name)
+          loaded.discard("auryn-core")  # built-in docs entry points are not a separate plugin distribution
           assert loaded == expected, f"expected plugins {sorted(expected)}, loaded {sorted(loaded)}"
+          assert set(discover_git_languages()["docs"].file_suffixes) == {".md", ".markdown", ".mdx"}
+          assert "docs" in discover_graph_enrichments()
           print(f"{len(loaded)} plugins loaded: {sorted(loaded)}")
           PY
 

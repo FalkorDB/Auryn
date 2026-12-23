@@ -184,7 +184,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the built-in ingestors and installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -207,6 +207,9 @@ Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `a
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
+| Docs: Markdown | `docs` (built in) | pulldown-cmark (pyromark); doc section → the code it names |
+
+The built-in `docs` ingestor reads Markdown. It puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file). `related(id, edge_types=["LINKS_TO"])` lists the doc sections that name a symbol (`in`) and the code and docs a section points at (`out`). Translated docs (a folder or file name with a non-English locale code, like `docs/de/` or `README.zh-CN.md`) are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). See [ADR 0009](docs/adr/0009-documentation-layer.md).
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically. The SCIP engines run when their indexer is found (`scip-typescript`, `scip-go` and `rust-analyzer` on `PATH`, or `AURYN_SCIP_TYPESCRIPT` / `AURYN_SCIP_GO` / `AURYN_RUST_ANALYZER`); deep Java runs the project's build and deep C++ runs Clang with the flags in an existing `compile_commands.json`, so they need `AURYN_SCIP_JAVA` / `AURYN_SCIP_CLANG` set and are never found on `PATH`. Without its engine, a language keeps the fast pass.
 

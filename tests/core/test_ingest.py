@@ -61,7 +61,7 @@ def test_ingests_every_supported_language_in_a_mixed_repo(graph, tmp_path):
     assert report.commit_sha == commit
     assert report.project_name == "MixedRepo"  # derived from the repo path
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0
@@ -94,13 +94,23 @@ def test_report_totals_sum_the_per_language_deltas(graph, tmp_path):
 
 
 def test_repo_with_no_supported_files_is_a_clean_noop(graph, tmp_path):
-    root = tmp_path / "DocsOnly"
-    _make_repo(root, {"README.md": "# docs", "notes/todo.txt": "later"})
+    root = tmp_path / "NotesOnly"
+    _make_repo(root, {"notes/todo.txt": "later", "LICENSE": "MIT"})
 
     report = ingest.ingest_repository(GraphWriter(graph), str(root), cache_root=tmp_path / "cache")
 
     assert [r for r in report.languages if r.result is not None] == []
     assert report.to_dict()["languages_ingested"] == []
+
+
+def test_docs_only_repo_ingests_its_documents(graph, tmp_path):
+    root = tmp_path / "DocsOnly"
+    _make_repo(root, {"README.md": "# docs", "notes/todo.txt": "later"})
+
+    report = ingest.ingest_repository(GraphWriter(graph), str(root), cache_root=tmp_path / "cache")
+
+    assert report.to_dict()["languages_ingested"] == ["docs"]
+    assert graph.query("MATCH (s:Section) RETURN s.name").result_set == [["docs"]]
 
 
 def test_resyncing_the_same_commit_is_a_zero_delta_noop(graph, tmp_path):
@@ -155,7 +165,7 @@ def test_ingest_directory_ingests_every_supported_language(graph, tmp_path):
     assert report.repo_uri == str(root.resolve())  # the abspath is recorded as the source
     assert report.commit_sha  # a tree hash stands in for a commit sha
     ingested = {r.language: r for r in report.languages if r.result is not None}
-    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby"}
+    assert set(ingested) == {"csharp", "plsql", "typescript", "go", "ruby", "docs"}
     assert ingested["csharp"].result.nodes_added > 0
     assert ingested["plsql"].result.nodes_added > 0
     assert ingested["typescript"].result.nodes_added > 0
