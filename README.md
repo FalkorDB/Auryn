@@ -102,13 +102,13 @@ Restart your agent once the index is done, and ask:
 
 ```text
 ● auryn_status()          → this repo's graph is ready
-● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
+● locate(name="charge_card")   → Function  app/billing.py:10  id: python://…charge_card(...)
 ● related(node_id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
 ```
 
 > **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
-> *(cites `app/api.py:15`, `app/billing.py:9`)*
+> *(cites `app/api.py:17`, `app/billing.py:10`)*
 
 No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
 
