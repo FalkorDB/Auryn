@@ -799,6 +799,11 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
     state = None
     new_backend = not _same_database(saved.backend, chosen)
+    if plan is not None and plan[0] == "resync" and new_backend:
+        # The repo's graph is in the database used before: this run builds it here from nothing,
+        # so it runs the deep pass too, as a first index leaves a graph. A plain `sync` is the
+        # freshness path: the fast pass alone, and no deep pass follows it.
+        plan = (plan[0], plan[1], ["sync", "--deep", "inline", plan[1]])
     if index and plan is not None and not has_database:  # the run would only fail on the same package
         from auryn.core.plugins import _shell_command
 
@@ -957,7 +962,8 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None
 
     `new_backend` says this install changed the backend. The registry is the machine's and a graph
     is the database's, so a registered repo's graph is then in the database used before: its resync
-    builds the graph in this one, and is followed and summed up like a first index."""
+    builds the graph in this one (with its deep pass: `install` asks for that in the plan), and is
+    followed and summed up like a first index."""
     import time
 
     from auryn.core import lifecycle

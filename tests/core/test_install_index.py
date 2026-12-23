@@ -295,7 +295,9 @@ def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_follow
     backend keeps the registry. A registered repo's graph is then in the database used before, and
     its resync builds it in the new one. That run is followed and summed up like a first index:
     "already indexed", and "ask your agent now" while the graph is being built, would be untrue. It
-    is still `sync`, which reads the registration, so the graph and project names stay."""
+    is still `sync`, which reads the registration, so the graph and project names stay. And it
+    runs the deep pass, which a plain `sync` (the freshness path) leaves out: the graph is built
+    from nothing here, and is left as a first index leaves one."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     registration = _registered(RepoRegistration(local_dir=str(repo), graph_name="shared"), Backend(mode="local"))
@@ -303,7 +305,7 @@ def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_follow
     def follow(seconds, progress):
         assert seconds == 60
         progress(["Ingested 'shop' (0123456789ab) in 0.40s",
-                  "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)  [deep: skipped]",
+                  "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)",
                   "Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} done"])
         return 0
 
@@ -312,7 +314,7 @@ def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_follow
     result = _install("-y")
 
     assert result.exit_code == 0, result.output
-    assert started == [["sync", str(repo)]]
+    assert started == [["sync", "--deep", "inline", str(repo)]]
     assert "already indexed" not in result.output and f"Indexing {repo} ...\n" in result.output
     assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
     assert _HAS_A_GRAPH in result.output
@@ -338,8 +340,25 @@ def test_after_a_change_of_backend_a_linked_worktree_is_summed_up_as_the_checkou
     result = _install("-y")
 
     assert result.exit_code == 0, result.output
-    assert started == [["sync", str(main)]] and f"Indexing {main} ...\n" in result.output
+    assert started == [["sync", "--deep", "inline", str(main)]] and f"Indexing {main} ...\n" in result.output
     assert re.search(r"^Indexed shop in \d+ s\.$", result.output, re.M), result.output
+
+
+def test_only_the_install_that_changed_the_backend_runs_the_deep_sync(tmp_path, monkeypatch):
+    """The deep run is for the install that changed the backend: it builds the graph. The next
+    install finds the graph in its database, and runs what a commit there runs: the plain `sync`,
+    the fast pass alone, in the background."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+    started = _index_that(monkeypatch, lambda seconds, progress: progress(["Totals: nodes +21/-0/~0"]) or 0)
+
+    assert _install("-y", "--index").exit_code == 0  # from the local backend to a server: a change
+    result = _install("-y", "--index")  # the same server again: none
+
+    assert result.exit_code == 0, result.output
+    assert started == [["sync", "--deep", "inline", str(repo)], ["sync", str(repo)]]
+    assert f"{repo} is already indexed: resyncing it in the background" in result.output
 
 
 @pytest.mark.parametrize("wait", [True, False])
@@ -354,11 +373,11 @@ def test_after_a_change_of_backend_the_agent_waits_for_a_run_that_is_still_going
     result = _install("-y", *(() if wait else ("--no-wait",)))
 
     assert result.exit_code == 0, result.output
-    assert background_index_requests == [["sync", str(repo)]]
+    assert background_index_requests == [["sync", "--deep", "inline", str(repo)]]
     said = ("Still indexing after 60 s: it goes on in the background." if wait
             else f"Indexing {repo} in the background.")
     assert (f"{said} It is done when the log ({index_log_path()}) shows `{_MARK} done`; if it shows `{_MARK} failed`, "
-            f"run it again with:  {_shown('sync', str(repo))}\n") in result.output
+            f"run it again with:  {_shown('sync', '--deep', 'inline', str(repo))}\n") in result.output
     assert _STILL_RUNNING in result.output and "already indexed" not in result.output
 
 
@@ -381,7 +400,7 @@ def test_after_a_change_of_backend_a_run_that_fails_is_a_failed_index(tmp_path, 
 
     assert result.exit_code == 0, result.output
     assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
-    assert f"Run it again with:  {_shown('sync', str(repo))}" in result.output
+    assert f"Run it again with:  {_shown('sync', '--deep', 'inline', str(repo))}\n" in result.output
     assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
 
 
@@ -399,7 +418,7 @@ def test_after_a_change_of_backend_a_run_that_cannot_start_leaves_no_graph_to_as
 
     assert result.exit_code == 0, result.output
     assert f"Could not start indexing {repo} (OSError: Resource temporarily unavailable)" in result.output
-    assert _shown("sync", str(repo)) in result.output
+    assert _shown("sync", "--deep", "inline", str(repo)) in result.output
     assert _NOTHING_INDEXED in result.output and _HAS_A_GRAPH not in result.output
 
 
@@ -821,7 +840,7 @@ def test_a_registered_repo_whose_database_is_missing_is_not_called_unindexed(tmp
 
     assert result.exit_code == 0, result.output
     assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
-            f"{_shown('sync', str(repo))}\n") in result.output
+            f"{_shown('sync', '--deep', 'inline', str(repo))}\n") in result.output
     assert background_index_requests == []
 
 
