@@ -1823,12 +1823,14 @@ _TCL_BRACE = re.compile(r"\\[\s\S]|[{}]")
 _TCL_ODD_NAME = re.compile(r"""\$(?:\{[^}]*[\s"\[\];]|(?:\w|::)*\((?:\\[\s\S]|\[[^\[\]]*\]|[^)\[\\])*?[\s";])""")
 # The built-ins whose braced word at this index is a script (see `_tcl_script_next` for the others).
 _TCL_BODY = {"proc": 3, "while": 2, "for": 4, "catch": 1, "try": 1}
+_TCL_PROC = re.compile(r"""\bproc(?:[ \t]|\\\r?\n)+["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\])""")  # the unqualified name
 
 
-def _tcl_script_next(words: list[str], last: bool) -> bool:
+def _tcl_script_next(words: list[str], last: bool, procs: set[str]) -> bool:
     """Whether a braced word following `words` in a Tcl command (`last`: ending it) is a script. Only
-    where a built-in says so: to any other command it may be data, whose `#` lines are no comments."""
-    if not words or "{*}" in words:
+    where a built-in says so: to any other command, one of the file's `procs` too, it may be data,
+    whose `#` lines are no comments."""
+    if not words or "{*}" in words or words[0] in procs:
         return False
     n = len(words)
     if words[0] == "if":
@@ -1890,6 +1892,7 @@ def _tcl_code_lines(text: str) -> set[int]:
     """`_code_lines` for Tcl: reads its commands, and those of the braced scripts in them."""
     code: set[int] = set()
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    procs = set(_TCL_PROC.findall(text))
 
     def mark(lo: int, hi: int) -> None:
         first = bisect.bisect_right(starts, lo)
@@ -1916,7 +1919,7 @@ def _tcl_code_lines(text: str) -> set[int]:
             else:
                 j = _tcl_word_end(text, i, end)
                 if ch == "{" and _tcl_brace_end(text, i, end) and _tcl_script_next(
-                        words, bool(_TCL_COMMAND_END.match(text, j, end))):
+                        words, bool(_TCL_COMMAND_END.match(text, j, end)), procs):
                     mark(i, i + 1)
                     mark(j - 1, j)
                     scripts.append((i + 1, j - 1))
@@ -1993,6 +1996,7 @@ def _attr_end(lines: list[str], k: int, col: int, opener: str, closer: str, opti
 _GO_DIRECTIVE = re.compile(r"\s*//(go:|\s*\+build\b)")
 # Cython's, read by its compiler and build: `# cython: boundscheck=False`, `# distutils: language = c++`
 _CYTHON_DIRECTIVE = re.compile(r"\s*#\s*(cython|distutils)\s*:")
+_ENCODING = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]")  # PEP 263: read on lines 1 and 2 only
 # The range `code_changes` adds for a Go file whose directives changed: the file may now be compiled
 # where it was not, or the other way round, so every test of its package is selected.
 BUILD_CONSTRAINTS = (0, 0)
@@ -2009,19 +2013,24 @@ def inert_lines(path: str, text: str | None) -> set[int] | None:
         code |= {k + 1 for k, ln in enumerate(lines) if _GO_DIRECTIVE.match(ln)}
     if path.endswith((".pyx", ".pxd")):
         code |= {k + 1 for k, ln in enumerate(lines) if _CYTHON_DIRECTIVE.match(ln)}
+    if path.endswith(".pxd"):
+        code |= {k + 1 for k, ln in enumerate(lines[:2]) if _ENCODING.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
     return out | _docstring_lines(path, text) | _lint_lines(path, lines)
 
 
-def _inert_line(path: str, line: str) -> bool:
-    """Per-line fallback when a file's text is not at hand: blank, or a whole-line comment in the
-    language's syntax. Deliberately narrow: no `*` continuation lines (a C/Go/Rust `*p = 0`)."""
+def _inert_line(path: str, line: str, at: int) -> bool:
+    """Per-line fallback (`at`: the line's number) when a file's text is not at hand: blank, or a
+    whole-line comment in the language's syntax. Deliberately narrow: no `*` continuation lines (a
+    C/Go/Rust `*p = 0`)."""
     s, syn = line.strip(), _syntax(path)
     if not s:
         return True
     if path.endswith(".go") and _GO_DIRECTIVE.match(line):
         return False
     if path.endswith((".pyx", ".pxd")) and _CYTHON_DIRECTIVE.match(line):
+        return False
+    if path.endswith(".pxd") and at <= 2 and _ENCODING.match(line):
         return False
     if syn == "slash":
         return s.startswith("//") or s.startswith("/*") and s.endswith("*/")
@@ -2792,8 +2801,8 @@ _PLAIN_STRING = re.compile(r"[rRuU]?[\"']")
 
 def _cython_docstring_lines(text: str) -> set[int]:
     """`_docstring_lines` for Cython, which `ast` can't parse: the logical lines holding only a
-    string, first in the module or in a function's or class's block. What the tokenizer can't
-    read, and all after it, has none."""
+    string (in parentheses or not), first in the module or in a function's or class's block. What the
+    tokenizer can't read, and all after it, has none."""
     import io
     import tokenize
 
@@ -2806,7 +2815,10 @@ def _cython_docstring_lines(text: str) -> set[int]:
             if tok.type != tokenize.NEWLINE:
                 toks.append(tok)
                 continue
-            if first and all(t.type == tokenize.STRING and _PLAIN_STRING.match(t.string) for t in toks):
+            stmt = toks
+            while len(stmt) > 2 and stmt[0].string == "(" and stmt[-1].string == ")":
+                stmt = stmt[1:-1]
+            if first and all(t.type == tokenize.STRING and _PLAIN_STRING.match(t.string) for t in stmt):
                 out.update(range(toks[0].start[0], toks[-1].end[0] + 1))
             first = toks[-1].string == ":" and bool(_CYTHON_DOCUMENTED.match(" ".join(t.string for t in toks)))
             toks = []
@@ -2852,13 +2864,13 @@ def code_changes(diff_text: str, read_old, read_new,
             lines = inert(side, path)
             doc_of[(side, path)] = None if lines is None else lines - _lint_lines(path, text.split("\n"))
         lines = doc_of[(side, path)]
-        return any(t.strip() and (_inert_line(path, t) if lines is None else n in lines)
+        return any(t.strip() and (_inert_line(path, t, n) if lines is None else n in lines)
                    for n, t in zip(at, texts))
 
     def is_code(side: str, path: str | None, first: int, texts: list[str]) -> bool:
         lines = inert(side, path)
         if lines is None:
-            return any(not _inert_line(path or "", t) for t in texts)
+            return any(not _inert_line(path or "", t, first + k) for k, t in enumerate(texts))
         return any(first + k not in lines for k in range(len(texts)))
 
     def flush():
