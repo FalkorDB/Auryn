@@ -329,14 +329,8 @@ def callable_locations(files, proj_id: str):
     methods are included -- they have no body (no calls) but can be deep-resolved call TARGETS. The
     core.scip_resolve import is deferred to here (deep-only) so the fast pass never requires it -- the fast
     graph stays buildable even against an older auryn-core without scip_resolve."""
-    from dataclasses import fields
-
     from auryn.core.scip_resolve import CallableLocation
 
-    # auryn-core is an unversioned dependency: a plugin-only upgrade can meet an older core whose
-    # CallableLocation predates the value-callable fields. Pass them only when it has them -- arrow consts
-    # then keep the older behavior (no deep edge) instead of the deep pass failing on a TypeError.
-    value_fields = {"is_value_callable", "name_line"} <= {f.name for f in fields(CallableLocation)}
     out: list = []
     for rf in files:
         mid = ids.module_id(proj_id, rf.path)
@@ -348,8 +342,7 @@ def callable_locations(files, proj_id: str):
                 frozenset((c.name, c.line) for c in fn.calls),
                 frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls),
                 # `const f = () =>` / `= function`: SCIP names it as a term (`f.`), defined on its name's line
-                **({"is_value_callable": fn.kind in ("ARROW", "FUNCTION_EXPR"), "name_line": fn.name_line}
-                   if value_fields else {})))
+                is_value_callable=fn.kind in ("ARROW", "FUNCTION_EXPR"), name_line=fn.name_line))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
