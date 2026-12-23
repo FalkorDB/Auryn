@@ -307,6 +307,11 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
     assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
     resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN {items: collect(n)}"})  # ... or a map
     assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    # ... or one node repeated: the answer's size is bounded, not only its distinct nodes
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_QUERY_BYTES", 20_000)
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) WITH n LIMIT 1 UNWIND range(1, 500) AS i RETURN collect(n)"})
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_QUERY_BYTES", 4 * 1024 * 1024)
     # nor a body over the cap
     monkeypatch.setattr(viewer_app, "PUBLIC_MAX_BODY_BYTES", 100)
     big = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()

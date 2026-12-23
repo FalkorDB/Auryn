@@ -644,35 +644,32 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
 
 def graph_nodes_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     """One page of every node in the graph, for loading all of it a page at a time: up to `limit`
-    nodes whose internal id is past `after`, in id order. `next` is the `after` for the next page,
-    None after the last. graph_edges_page pages the edges the same way."""
+    nodes whose internal id is past `after`, in id order. `next` is the `after` for the next page:
+    the last id of any page that has nodes, so a server whose RESULTSET_SIZE is below `limit` (a short
+    page) still pages on; an empty page ends with None. graph_edges_page pages the edges the same way."""
     rows = graph.ro_query(
         "MATCH (n) WHERE id(n) > $after RETURN n, id(n) ORDER BY id(n) LIMIT $limit",
-        {"after": after, "limit": limit + 1},
+        {"after": after, "limit": limit},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    more = len(rows) > limit
-    rows = rows[:limit]
-    return {"nodes": [serialize_node(row[0]) for row in rows], "next": rows[-1][1] if more and rows else None}
+    return {"nodes": [serialize_node(row[0]) for row in rows], "next": rows[-1][1] if rows else None}
 
 
 def graph_edges_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     """One page of every edge in the graph: up to `limit` edges whose internal id is past `after`, in
-    id order, each with its endpoints' ids. A page is held to `limit` rows, so the server's
-    RESULTSET_SIZE can't cut one short without a word as long as `limit` is below it."""
+    id order, each with its endpoints' ids. `next` as in graph_nodes_page: a short page (the server's
+    RESULTSET_SIZE below `limit`) pages on, an empty one ends."""
     rows = graph.ro_query(
         "MATCH (a)-[r]->(b) WHERE id(r) > $after "
         "RETURN type(r), properties(r), a.id, b.id, id(r) ORDER BY id(r) LIMIT $limit",
-        {"after": after, "limit": limit + 1},
+        {"after": after, "limit": limit},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    more = len(rows) > limit
-    rows = rows[:limit]
     edges = [
         {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
         for rel_type, props, from_id, to_id, _ in rows
     ]
-    return {"edges": edges, "next": rows[-1][4] if more and rows else None}
+    return {"edges": edges, "next": rows[-1][4] if rows else None}
 
 
 def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> None:

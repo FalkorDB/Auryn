@@ -16,7 +16,7 @@ from flask import Flask, abort, jsonify, make_response, request
 
 from auryn.core import graph_queries as queries
 from auryn.core.embeddings import hybrid_search
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, read_cap
 
 
 def _loopback_ip(address: str) -> bool:
@@ -104,6 +104,7 @@ def _sync_blocker(project: dict) -> str | None:
 # the nodes and edges in them, community assignments).
 PUBLIC_MAX_RESULTS = 2000
 PUBLIC_MAX_BODY_BYTES = 1024 * 1024
+PUBLIC_MAX_QUERY_BYTES = 4 * 1024 * 1024  # a query's answer: the same node repeated in its rows counts each time
 PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs read-only."
 
 
@@ -242,6 +243,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         limit = request.args.get("limit", type=int) or queries.DEFAULT_ROOT_LIMIT
         if public:  # `limit` is per direction: both together stay within the cap
             limit = min(limit, PUBLIC_MAX_RESULTS // 2) if limit > 0 else PUBLIC_MAX_RESULTS // 2
+        server_cap = read_cap(graph, lift=not public) if request.args.get("offset") is not None else None
+        if server_cap:  # a page the server would cut short would make the next offset skip neighbors
+            limit = min(limit, server_cap - 1)
         result = queries.neighbors(graph, node_id, max(limit, 1), offset=request.args.get("offset", type=int))
         if result is None:
             return jsonify({"error": "node not found"}), 404
@@ -346,7 +350,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             if public and max(len(result["nodes"]), len(result["edges"])) > PUBLIC_MAX_RESULTS:
                 return jsonify({"error": f"the result holds more than {PUBLIC_MAX_RESULTS} nodes or edges, the most "
                                          "this public viewer returns: narrow the query"}), 400
-            return jsonify(result)
+            response = jsonify(result)
+            if public and response.content_length and response.content_length > PUBLIC_MAX_QUERY_BYTES:
+                return jsonify({"error": f"the result is over {PUBLIC_MAX_QUERY_BYTES // (1024 * 1024)} MiB, the most "
+                                         "this public viewer returns: narrow the query"}), 400
+            return response
         except Exception as e:  # noqa: BLE001 -- surface any query error as 400
             return jsonify({"error": str(e)}), 400
 
