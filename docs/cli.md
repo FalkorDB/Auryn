@@ -32,6 +32,10 @@ so the first agent session there starts with a graph.
 - `--backend local|remote` — bundled falkordb-lite vs. an existing server (prompted if omitted).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
+- With the local backend, `install` also installs its database when it is missing: falkordb-lite
+  is a package of its own (a one-time download), fetched here, before the index, rather than
+  unseen on first use. With `AURYN_AUTO_INSTALL=0`, or when the download fails, `install` names
+  the command that installs it and starts no index; the install itself still succeeds.
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
   (prompted if omitted; defaults to the saved setting, else off).
 - `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,

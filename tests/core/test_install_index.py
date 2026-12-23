@@ -1,7 +1,9 @@
 """The index `auryn install` starts for the git repository it runs in (cli.install,
 lifecycle.index_command, index_in_background and BackgroundIndex.follow): which folder, on whose
 word, with which command, how long it is waited for -- and that it leaves the repo registered,
-which is what the SessionStart hook waits for before it speaks.
+which is what the SessionStart hook waits for before it speaks. Before that index, `install`
+fetches the local backend's database when it is missing (cli._install_local_database): tested
+here with a stand-in for the installer, so nothing is downloaded.
 
 conftest's `background_index_requests` stands a recorder in for the detached start in every test
 (the suite runs inside this repository): the index it "starts" is still running however long it
@@ -20,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +31,7 @@ from click.testing import CliRunner
 
 import auryn.cli as cli_module
 from auryn.cli import cli
-from auryn.core import lifecycle, plugins, session_hook
+from auryn.core import graph_client, lifecycle, plugins, session_hook
 from auryn.core.app_config import (
     AgentRegistration, Backend, RepoRegistration, load_config, register_repo, save_config,
 )
@@ -580,6 +583,173 @@ def test_the_live_line_is_drawn_on_a_terminal_only(monkeypatch):
     cli_module._show_progress("  3 s  Detected 60 python file(s) -- ingesting")
     cli_module._show_progress(None)
     assert piped.getvalue() == ""
+
+
+# -- the local database: fetched by install, in front of the user ------------------------------------
+
+# A module that is not installed, and the package that would provide it.
+_NO_DATABASE = ("auryn_no_such_database.client", "no-such-database>=1.0")
+
+
+@pytest.fixture
+def local_database(monkeypatch):
+    """A machine where the local backend can run and its database is not installed yet, with a
+    stand-in for the installer: this fixture is the list of what it was asked to install. The
+    stand-in makes the module importable, as an install does; nothing is downloaded."""
+    module, package = _NO_DATABASE
+    monkeypatch.setattr("auryn.core.platform_support.unsupported_platform", lambda: None)
+    monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
+    monkeypatch.setattr(graph_client, "EMBEDDED_PACKAGE", package)
+    monkeypatch.delenv("AURYN_AUTO_INSTALL", raising=False)  # conftest turns it off for the whole suite
+    asked: list[tuple[str, str]] = []
+
+    def install(spec, label="plugin"):
+        asked.append((spec, label))
+        monkeypatch.setitem(sys.modules, module, types.ModuleType(module))
+        return True
+
+    monkeypatch.setattr(plugins, "install_plugin", install)
+    return asked
+
+
+def _local_install(*args: str):
+    return CliRunner().invoke(cli, ["install", "--backend", "local", *args])
+
+
+def _by_hand() -> str:
+    """The command `install` names for installing the database by hand: the installer's own."""
+    return "Install it yourself:  " + plugins._shell_command(plugins._install_command(_NO_DATABASE[1]))
+
+
+def test_install_fetches_the_local_database_before_it_indexes(tmp_path, monkeypatch, local_database,
+                                                             background_index_requests):
+    """The local backend's database is a package of its own, fetched on first use: by the detached
+    local server, which the index (or an agent's first question) starts, where a download shows
+    nowhere. `install` fetches it itself, says so, and only then starts the index. Every answer is
+    saved and the agent registered by then, so a download that is stopped loses neither."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    install, at_the_fetch = plugins.install_plugin, []
+
+    def fetch(spec, label="plugin"):
+        config = load_config()
+        at_the_fetch.append((config.backend.mode, [a.name for a in config.agents], list(background_index_requests)))
+        return install(spec, label)
+
+    monkeypatch.setattr(plugins, "install_plugin", fetch)
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert at_the_fetch == [("local", ["fake"], [])]  # the backend saved, the agent registered, no index yet
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+    said = result.output
+    assert (said.index("Installing the local database (falkordb-lite): a one-time download ...\n")
+            < said.index("Installed the local database.\n") < said.index(f"Indexing {repo} ...\n")), said
+
+
+@pytest.mark.parametrize("args, in_a_repo", [
+    (("-y", "--no-index"), True),
+    (("-y", "--no-agents"), True),  # CI, a scratch home: the backend is set up all the same
+    (("-y",), False),
+])
+def test_the_local_database_is_fetched_whether_or_not_a_repo_is_indexed(tmp_path, monkeypatch, local_database,
+                                                                        background_index_requests, args, in_a_repo):
+    """Choosing the local backend is what fetches its database, not the index: an agent's first
+    question needs it as much."""
+    folder = _repo(tmp_path / "shop") if in_a_repo else tmp_path / "plain"
+    folder.mkdir(exist_ok=True)
+    monkeypatch.chdir(folder)
+
+    result = _local_install(*args)
+
+    assert result.exit_code == 0, result.output
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert "Installed the local database.\n" in result.output
+    assert background_index_requests == []
+
+
+@pytest.mark.parametrize("backend, module", [
+    ("local", "json"),  # installed: a module that is always there stands in for it
+    ("remote", _NO_DATABASE[0]),  # missing, and not needed
+])
+def test_nothing_is_fetched_for_a_database_that_is_there_or_for_a_remote_backend(tmp_path, monkeypatch,
+                                                                              local_database,
+                                                                              background_index_requests,
+                                                                              backend, module):
+    """The fetch is for a local backend whose database is missing. One that is installed is left
+    as it is, and a remote backend needs none: `install` says nothing about it and goes on to
+    the index."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
+
+    result = CliRunner().invoke(cli, ["install", "--backend", backend, "-y", "--index"])
+
+    assert result.exit_code == 0, result.output
+    assert local_database == [] and "the local database" not in result.output
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+
+
+@pytest.mark.parametrize("failure, said", [
+    ("turned off", "The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn from "
+                   "installing it. "),
+    ("the installer fails", "Could not install the local database (falkordb-lite). "),
+    ("the installer cannot run", "Could not run the installer for the local database (falkordb-lite): no uv. "),
+    ("stopped", "Stopped: the local database (falkordb-lite) is not installed. "),
+])
+def test_a_local_database_that_cannot_be_fetched_does_not_fail_the_install(tmp_path, monkeypatch, local_database,
+                                                                           background_index_requests, failure, said):
+    """Offline, no installer, auto-install turned off, or Ctrl-C during the download: the install
+    is done all the same (exit code 0, the agent on record), and it says what is missing and the
+    command that installs it into this environment. The index needs the database, so none is
+    started: one line says so, with the command to run once the database is there."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def fails(spec, label="plugin"):
+        if failure == "turned off":
+            pytest.fail("nothing is installed when auto-install is turned off")
+        if failure == "the installer cannot run":
+            raise FileNotFoundError("no uv")
+        if failure == "stopped":
+            raise KeyboardInterrupt
+        return False
+
+    monkeypatch.setattr(plugins, "install_plugin", fails)
+    if failure == "turned off":
+        monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert load_config().backend.mode == "local" and [a.name for a in load_config().agents] == ["fake"]
+    assert said + _by_hand() + "\n" in result.output and "Aborted" not in result.output
+    assert "Installed the local database" not in result.output
+    assert background_index_requests == []
+    assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
+            f"{_shown('ingest', 'dir', str(repo))}\n") in result.output
+    assert _NOTHING_INDEXED in result.output
+
+
+def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
+    """`install` fetches what the local server opens on first use (graph_client.open_embedded):
+    one module and one package with one minimum version, named once."""
+    asked = []
+
+    class Client:
+        start_timeout = 0
+
+    def importable(module, package):
+        asked.append((module, package))
+        return SimpleNamespace(Redis=Client, FalkorDB=lambda path, **options: path)
+
+    monkeypatch.setattr(plugins, "ensure_importable", importable)
+
+    assert graph_client.open_embedded("store.db") == "store.db"
+    assert asked == [(graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE)]
+    assert graph_client.EMBEDDED_PACKAGE.startswith("falkordblite>=")
 
 
 # -- the index itself: followed, started, and what it leaves behind ----------------------------------

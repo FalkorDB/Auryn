@@ -665,7 +665,8 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
 
 @cli.command("install")
 @click.option("--backend", type=click.Choice(["local", "remote"]), default=None,
-              help="FalkorDB backend. Prompted for if omitted.")
+              help="FalkorDB backend. Prompted for if omitted. With local, falkordb-lite (its database) is "
+                   "installed now when it is missing.")
 @click.option("--host", default=None, help="Remote FalkorDB host (with --backend remote).")
 @click.option("--port", default=None, type=int, help="Remote FalkorDB port.")
 @click.option("--username", default=None, help="Remote FalkorDB username.")
@@ -789,9 +790,17 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
         click.echo(f"  claude mcp add -s user auryn -- {' '.join(default_server_command())}")
+    # Every answer is saved and every agent registered by now, so a download that fails or is
+    # stopped loses none of it.
+    has_database = chosen.mode != "local" or _install_local_database()
     # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
     state = None
-    if index and plan is not None:
+    if index and plan is not None and not has_database:  # the index would only fail on the same package
+        from auryn.core.plugins import _shell_command
+
+        click.echo(f"{plan[1]} was not indexed: the local database is not installed. Once it is, run:  "
+                   f"{_shell_command(['auryn', *plan[2]])}")
+    elif index and plan is not None:
         state = _index_repo(repo, plan, wait, new_backend=not _same_database(saved.backend, chosen))
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
@@ -862,6 +871,48 @@ def _same_database(one, other) -> bool:
     if one.mode != other.mode:
         return False
     return one.mode != "remote" or (one.host, one.port) == (other.host, other.port)
+
+
+def _install_local_database() -> bool:
+    """Install falkordb-lite, the local backend's database, when it is missing, for `install`. It is
+    a package of its own, otherwise fetched on first use (graph_client.open_embedded) by the
+    detached local server, which the index or an agent's first question starts: a download that
+    shows nowhere. Here the same installer fetches it in front of the user.
+
+    Returns False when the package is still missing afterwards: the fetch failed, was stopped, or
+    is turned off (AURYN_AUTO_INSTALL=0). The command that installs it by hand has been printed by
+    then. None of the three fails the install, which has saved every answer by now."""
+    import importlib
+
+    from auryn.core import graph_client, plugins
+
+    module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
+    try:
+        importlib.import_module(module)
+        return True
+    except ImportError:  # not installed (the same test as plugins.ensure_importable's)
+        pass
+    # The installer's own command (plugins._install_command): it targets the environment Auryn runs from.
+    by_hand = f"Install it yourself:  {plugins._shell_command(plugins._install_command(package))}"
+    if not plugins.auto_install_enabled(None):
+        click.echo("The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn "
+                   f"from installing it. {by_hand}", err=True)
+        return False
+    click.echo("Installing the local database (falkordb-lite): a one-time download ...")
+    try:
+        plugins.ensure_importable(module, package)
+    except KeyboardInterrupt:  # the installer was stopped with it
+        _show_progress(None)  # clears the ^C a terminal has shown
+        click.echo(f"Stopped: the local database (falkordb-lite) is not installed. {by_hand}", err=True)
+        return False
+    except ImportError:  # the installer failed, and has logged its own error (plugins._run_install)
+        click.echo(f"Could not install the local database (falkordb-lite). {by_hand}", err=True)
+        return False
+    except OSError as e:  # the installer itself could not be run (e.g. a broken uv launcher)
+        click.echo(f"Could not run the installer for the local database (falkordb-lite): {e}. {by_hand}", err=True)
+        return False
+    click.echo("Installed the local database.")
+    return True
 
 
 def _index_question(repo, trigger: str) -> str:
