@@ -58,44 +58,22 @@ flowchart LR
 
 ## Quickstart
 
-Two commands, zero infrastructure. You'll be looking at a real graph in about a second. [uv](https://docs.astral.sh/uv/) brings its own Python 3.12, so this works whatever Python your system has.
+Two commands, zero infrastructure. The first installs Auryn. The second, run inside your repo, connects your coding agents and builds the repo's codegraph. [uv](https://docs.astral.sh/uv/) brings its own Python 3.12, so this works whatever Python your system has.
 
 ```bash
 uv tool install --python 3.12 falkordb-auryn
-auryn quickstart
+auryn install
 ```
 
 No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install falkordb-auryn`.
 
-If your shell cannot find `auryn`, run it by its full path this once: `~/.local/bin/auryn quickstart`. To fix it for good, run `uv tool update-shell` and open a new terminal.
-
-This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
-
-![The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy.](docs/images/quickstart-viewer.png)
-
-Your own project is the same command with a path:
-
-```bash
-auryn quickstart path/to/your/repo
-```
-
-Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
-
-![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](docs/images/auryn-viewer-path.png)
-
-The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
+If your shell cannot find `auryn`, run it by its full path this once: `~/.local/bin/auryn install`. To fix it for good, run `uv tool update-shell` and open a new terminal.
 
 > **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The local database is downloaded by `auryn install` when you pick **Local** or by the first `auryn quickstart`, on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. With uv 0.12.14 or newer, `uv tool upgrade` keeps the local database that `auryn install` added; with an older uv, run `auryn install` again after an upgrade. For an install that must work offline, include the DB up front: `uv tool install --python 3.12 "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
 
 ## Connect your agent
 
-The viewer is a one-shot look. The real payoff is your agent querying the graph itself. Run this once, inside your repo:
-
-```bash
-auryn install
-```
-
-It asks a few short questions, and Enter takes each default:
+The payoff is your agent querying the graph itself. `auryn install`, run once inside your repo, asks a few short questions, and Enter takes each default:
 
 - the FalkorDB backend: **local** (setup downloads the database; it starts on demand) or **remote** (host, port, credentials);
 - how to keep the graph fresh: on commit, on save, or manual;
@@ -156,6 +134,30 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
+
+## See the graph yourself
+
+The viewer is a one-shot look that needs no agent. You'll be looking at a real graph in about a second:
+
+```bash
+auryn quickstart
+```
+
+This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
+
+![The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy.](docs/images/quickstart-viewer.png)
+
+Your own project is the same command with a path:
+
+```bash
+auryn quickstart path/to/your/repo
+```
+
+Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
+
+![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](docs/images/auryn-viewer-path.png)
+
+The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
 
 ## Why a graph
 
