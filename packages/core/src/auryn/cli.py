@@ -763,8 +763,6 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
-    if was_git_info_enabled and git_info == "off":
-        _purge_git_info_backend()
     if include_deps_global is not None:  # omitted -> keep the saved machine-wide default
         set_ingest_deps(include_deps_global == "on")
     # Semantic embeddings are always on (built in the background, off the ingest critical path) --
@@ -793,15 +791,24 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     # Every answer is saved and every agent registered by now, so a download that fails or is
     # stopped loses none of it.
     has_database = chosen.mode != "local" or _install_local_database()
+    if was_git_info_enabled and git_info == "off" and has_database:
+        # The first thing in an install to open the database, so it comes after the fetch. Without
+        # the database nothing is purged now: the next ingest of a graph removes what it still
+        # holds (ingest.py, where the setting is off).
+        _purge_git_info_backend()
     # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
     state = None
-    if index and plan is not None and not has_database:  # the index would only fail on the same package
+    new_backend = not _same_database(saved.backend, chosen)
+    if index and plan is not None and not has_database:  # the run would only fail on the same package
         from auryn.core.plugins import _shell_command
 
-        click.echo(f"{plan[1]} was not indexed: the local database is not installed. Once it is, run:  "
+        # A registered repo has its graph, in the database's file: what can't run is its resync.
+        # Unless this install changed the backend: that graph is in the database used before.
+        done = "resynced" if plan[0] == "resync" and not new_backend else "indexed"
+        click.echo(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
                    f"{_shell_command(['auryn', *plan[2]])}")
     elif index and plan is not None:
-        state = _index_repo(repo, plan, wait, new_backend=not _same_database(saved.backend, chosen))
+        state = _index_repo(repo, plan, wait, new_backend=new_backend)
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
                    "`auryn ingest dir PATH`, or let your agent do it on first use.")
@@ -817,7 +824,10 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
                         "opened earlier may never be reminded to use the graph.",
             "ready": "Restart your agent, then ask a structural question, for example: "
                      '"Which functions in this repo are called from the most places?"',
-        }[state])
+            # No question is answered before the database is there (see _install_local_database).
+            "no database": "Once the local database is installed, restart your agent, then ask a structural "
+                           "question.",
+        }[state if has_database else "no database"])
         if state:
             click.echo("Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.")
 
@@ -1009,6 +1019,8 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     that was registered before the run (`registered_before`: its graph is being built in another
     database) has that sign already: there the sign is the run's report, printed once the graph
     is written."""
+    from pathlib import Path
+
     from auryn.core import session_hook
     from auryn.core.home import index_log_path
 
@@ -1025,7 +1037,9 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
             click.echo(f"  {line}", err=True)
         click.echo(again, err=True)
         return None
-    click.echo(_indexed_line(repo, lines, seconds))
+    # By the folder that was indexed: from a linked worktree that is its main checkout (see
+    # lifecycle.index_command), the folder the line before the wait named.
+    click.echo(_indexed_line(Path(folder), lines, seconds))
     # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
     # to), which it prints after its totals. An install that asked no question has not said it yet.
     totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))

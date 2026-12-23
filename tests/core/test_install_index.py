@@ -49,6 +49,7 @@ _MARK = "index 0a1b2c"  # the mark of a stand-in index's run in the log (conftes
 _STILL_RUNNING = "Restart your agent once the index is done, then ask a structural question."
 _HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
 _NOTHING_INDEXED = "it indexes the repo on first use"
+_NO_DATABASE_YET = "Once the local database is installed, restart your agent, then ask a structural question.\n"
 
 
 class _Agent:
@@ -316,6 +317,29 @@ def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_follow
     assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
     assert _HAS_A_GRAPH in result.output
     assert load_config().repos == (registration,)
+
+
+def test_after_a_change_of_backend_a_linked_worktree_is_summed_up_as_the_checkout_that_was_indexed(tmp_path,
+                                                                                                 monkeypatch):
+    """From a linked worktree the run is on its main checkout, where the graph is registered: the
+    line before the wait and the line that sums it up name that one folder."""
+    main = _repo(tmp_path / "shop")
+    other = (tmp_path / "shop-wt").resolve()
+    _git(main, "worktree", "add", "-q", "-b", "wt", str(other))
+    _registered(RepoRegistration(local_dir=str(main), graph_name="shared"), Backend(mode="local"))
+
+    def follow(seconds, progress):
+        progress(["Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} done"])
+        return 0
+
+    started = _index_that(monkeypatch, follow)
+    monkeypatch.chdir(other)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert started == [["sync", str(main)]] and f"Indexing {main} ...\n" in result.output
+    assert re.search(r"^Indexed shop in \d+ s\.$", result.output, re.M), result.output
 
 
 @pytest.mark.parametrize("wait", [True, False])
@@ -742,7 +766,8 @@ def test_a_local_database_that_cannot_be_fetched_does_not_fail_the_install(tmp_p
     assert background_index_requests == []
     assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
             f"{_shown('ingest', 'dir', str(repo))}\n") in result.output
-    assert _NOTHING_INDEXED in result.output
+    # no question is answered before the database is there: the closing line does not send the user to ask one
+    assert _NO_DATABASE_YET in result.output and "Restart your agent" not in result.output
 
 
 def test_with_no_uv_on_path_the_command_named_is_one_that_can_run(tmp_path, monkeypatch, local_database,
@@ -772,6 +797,67 @@ def test_with_no_uv_on_path_the_command_named_is_one_that_can_run(tmp_path, monk
     assert result.exit_code == 0, result.output
     assert local_database == [(_NO_DATABASE[1], "dependency")] and "Installed the local database.\n" in result.output
     assert background_index_requests == [["ingest", "dir", str(repo)]]
+
+
+def test_a_registered_repo_whose_database_is_missing_is_not_called_unindexed(tmp_path, monkeypatch, local_database,
+                                                                            background_index_requests):
+    """A registered repo's graph is in the local database's file. With the package gone and not
+    fetched the repo is indexed all the same: what cannot run is its resync, and the line says
+    that. After a change of backend to local there is no graph of it there: that run is an index."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
+    _registered(RepoRegistration(local_dir=str(repo), graph_name="shared"), Backend(mode="local"))
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert (f"{repo} was not resynced: the local database is not installed. Once it is, run:  "
+            f"{_shown('sync', str(repo))}\n") in result.output
+    assert background_index_requests == [] and _NO_DATABASE_YET in result.output
+
+    save_config(dataclasses.replace(load_config(), backend=_backend()))  # the graph is on a server: local is a change
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
+            f"{_shown('sync', str(repo))}\n") in result.output
+    assert background_index_requests == []
+
+
+@pytest.mark.parametrize("fetched", [True, False])
+def test_git_information_is_purged_once_the_local_database_is_there(tmp_path, monkeypatch, local_database,
+                                                                    background_index_requests, fetched):
+    """Turning Git information off removes what was collected, which opens the database: the first
+    thing in an install to do so. It comes after the fetch, then. Where the database could not be
+    fetched the setting is saved and nothing is purged, and the install is done all the same."""
+    monkeypatch.chdir(_repo(tmp_path / "shop"))
+    save_config(dataclasses.replace(load_config(), git_info_enabled=True))
+    if not fetched:
+        monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
+    purged = []
+    monkeypatch.setattr(cli_module, "_purge_git_info_backend", lambda: purged.append(list(local_database)) or 0)
+
+    result = _local_install("-y", "--git-info", "off", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert not load_config().git_info_enabled
+    assert purged == ([[(_NO_DATABASE[1], "dependency")]] if fetched else [])  # asked for by the time of the purge
+
+
+@pytest.mark.parametrize("args, typed", [
+    (("-y", "--no-index"), None),  # -y picks the local backend where it can run
+    (("--trigger", "manual", "--git-info", "off", "--no-index"), "1\n"),  # the Local answer to the question
+])
+def test_the_local_backend_fetches_its_database_however_it_was_chosen(tmp_path, monkeypatch, local_database,
+                                                                      args, typed):
+    """--backend local, -y where the local backend can run, and the Local answer are one choice."""
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["install", *args], input=typed)
+
+    assert result.exit_code == 0, result.output
+    assert load_config().backend.mode == "local" and local_database == [(_NO_DATABASE[1], "dependency")]
 
 
 def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
