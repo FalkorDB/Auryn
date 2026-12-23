@@ -915,35 +915,47 @@ def _parent_imports(uses: tuple[str, ...]) -> dict[str, set[str]]:
 
 
 def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, set[str]]) -> set[str] | None:
-    """One `super` per inline module plus one to reach the file's declaring module."""
-    if not prefix or any(seg != "super" for seg in prefix):
+    """The scopes `super::..::m::` names: one `super` per inline module plus one to reach the
+    file's declaring module, then any module segments (`super::types::`) read from there."""
+    supers = next((i for i, seg in enumerate(prefix) if seg != "super"), len(prefix))
+    if not supers:
         return None
-    for _ in prefix[1:]:
+    for _ in range(supers - 1):
         if scope_id in path_parents:
             return None  # beyond the loader
         scope_id = scope_id.rpartition(".")[0]
-    return path_parents.get(scope_id)
+    parents = path_parents.get(scope_id)
+    if parents and prefix[supers:]:
+        parents = {_module_scope_of(prefix[supers:], p) for p in parents} - {None}
+    return parents
 
 
-def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool]:
-    """(Target, bound by the declaring parent) for a type or path qualifier. A file loaded
-    with #[path] keeps its physical id, but `super::T` reads the declaring module, as
-    `crate::<declaring>::T` would. An ambiguous parent binding abstains (None, True); a name
-    the parent does not define itself (a re-export, a module) reads as that spelling would."""
+def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool, str]:
+    """(Target, bound by the declaring parent, the name bound) for a type or path qualifier. A
+    file loaded with #[path] keeps its physical id, but `super::T` (also `super::m::T`, or `m::T`
+    under `use super::m`) reads the declaring module, as `crate::<declaring>::T` would. An
+    ambiguous parent binding abstains (None, True); a name the parent does not define itself (a
+    re-export, a module) reads as that spelling would. The name bound is `T` for `use super::T as
+    U`, so an unresolved call is named, and re-decided, by the type it means."""
     if path_parents:
-        paths = (path,) if path and "::" in path else _parent_imports(uses).get(name, ())
+        imports = _parent_imports(uses)
+        if path and "::" in path:
+            head, _, rest = path.partition("::")
+            paths = tuple(f"{p}::{rest}" for p in imports.get(head, ())) or (path,)
+        else:
+            paths = tuple(imports.get(name, ()))
         for bound in paths:
             *prefix, leaf = bound.split("::")
             parents = _direct_parents(scope_id, prefix, path_parents)
             if not parents:
                 continue
             if len(paths) != 1 or len(parents) != 1:
-                return None, True
+                return None, True, name
             matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
             if not matches:
-                return _resolve_target(leaf, type_index, next(iter(parents))), False
-            return (next(iter(matches.values())) if len(matches) == 1 else None), True
-    return _resolve_target(name, type_index, scope_id, path, uses), False
+                return _resolve_target(leaf, type_index, next(iter(parents))), False, leaf
+            return (next(iter(matches.values())) if len(matches) == 1 else None), True, leaf
+    return _resolve_target(name, type_index, scope_id, path, uses), False, name
 
 
 def _std_rooted(path: str, uses) -> bool:
@@ -1054,7 +1066,7 @@ def _type_path_head(text: str | None) -> list[str] | None:
 
 
 def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
-                project_modules=frozenset()) -> _AliasWalk:
+                project_modules=frozenset(), path_parents=None) -> _AliasWalk:
     """Follow `e` (a TypeAlias) to what its right-hand side names. A bare name (`Pool`) or a
     project-rooted path (`crate::pool::Pool`, `pool::Pool`) resolves by its last segment; any other
     path (`std::collections::HashMap`, `serde_json::Value`) is foreign, even when a project type shares
@@ -1075,34 +1087,45 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
         project_rooted = len(segs) > 1 and (segs[0] in _PROJECT_PATH_ROOTS or segs[0] in project_modules)
         # Read from the alias's own module, its written path and the imports it reads (`_type_uses`, which a
         # resync's seed stub carries too).
-        nxt = (_resolve_target(segs[-1], type_index, e.scope_id, "::".join(segs), _type_uses_of(e))
-               if len(segs) == 1 or project_rooted else None)
+        nxt, parent_bound, _ = (
+            _type_binding(segs[-1], "::".join(segs), e.scope_id, _type_uses_of(e), type_index, path_parents)
+            if len(segs) == 1 or project_rooted else (None, False, ""))
         if nxt is None:
-            # a project-rooted miss is intra-project dangling: no owner, and nothing foreign to name
-            return _AliasWalk(tuple(via), foreign=() if project_rooted else tuple(segs), names=tuple(names))
+            # a project-rooted (or ambiguous parent-bound) miss is intra-project dangling: no owner,
+            # and nothing foreign to name
+            dangling = project_rooted or parent_bound
+            return _AliasWalk(tuple(via), foreign=() if dangling else tuple(segs), names=tuple(names))
         if e.raw.alias_specialization:
             specializations.append(e.raw.alias_specialization)
         e = nxt
     return _AliasWalk(tuple(via), owner=e, names=tuple(names), specializations=tuple(specializations))
 
 
-def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset()) -> tuple[_TypeEntry | None, _AliasWalk]:
+def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset(), path_parents=None
+               ) -> tuple[_TypeEntry | None, _AliasWalk]:
     """(the project type `e` stands for, its alias walk): `e` itself for a concrete type, the chain's
     owner for an alias (None when the alias names no project type)."""
     if e is None or e.kind != "TypeAlias":
         return e, _AliasWalk()
-    walk = _walk_alias(e, type_index, project_modules)
+    walk = _walk_alias(e, type_index, project_modules, path_parents)
     return walk.owner, walk
 
 
-def _call_alias_deps(bindings, type_index, project_modules):
+@dataclass(frozen=True)
+class _Binding:
+    """How a call site reads one name of its receiver type or path qualifier (`_type_binding`), and
+    the project type it stands for through any alias chain (`_bind_type`)."""
+    name: str
+    target: _TypeEntry | None
+    parent_bound: bool
+    owner: _TypeEntry | None
+    walk: _AliasWalk
+
+
+def _call_alias_deps(bindings: list[_Binding]) -> tuple[str, ...]:
     """Keep dependencies on every alias in a receiver or path qualifier, even for dropped
     calls. Retargeting any link must re-resolve the caller on an incremental resync."""
-    out: list[str] = []
-    for _, tgt, _ in bindings:
-        if tgt is not None and tgt.kind == "TypeAlias":
-            out.extend(_walk_alias(tgt, type_index, project_modules).via)
-    return tuple(dict.fromkeys(out))
+    return tuple(dict.fromkeys(alias_id for b in bindings for alias_id in b.walk.via))
 
 
 def _without_aliases(type_index: dict[str, list[_TypeEntry]]) -> dict[str, list[_TypeEntry]]:
@@ -1485,17 +1508,17 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             if mid:
                 return mid, "Method", {}
         elif bindings:
-            _, tgt, parent_bound = bindings[0]
-            if parent_bound and tgt is None:
+            b = bindings[0]
+            if b.parent_bound and b.target is None:
                 return None
-            owner, walk = _bind_type(tgt, type_index, project_modules)
+            owner, walk = b.owner, b.walk
             if owner is not None:
                 mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
                 if ambiguous:
                     return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
-                if parent_bound:
+                if b.parent_bound:
                     if path_refs is not None:
                         path_refs.add(f"{owner.name}::{call.name}")
                     return None
@@ -1553,24 +1576,24 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if recv is not None:
         rtype = member_types.get(recv)
         if rtype is not None:
-            names = [tn for tn, _, _ in bindings]
+            names = [b.name for b in bindings]
             walks: dict[str, _AliasWalk] = {}
             # The receiver type itself, as opposed to a `Vec<super::T>` argument (`super::T` counts
             # its path segments too). A parent-bound receiver missing the method is dropped like any
             # project type's, after its arguments get their autoderef chance (`Wrapper<super::T>`).
             outer, parent_head = len(_type_refs(rtype.partition("<")[0])), False
-            for i, (tn, target, parent_bound) in enumerate(bindings):
-                if parent_bound and target is None and i < outer:
+            for i, b in enumerate(bindings):
+                if b.parent_bound and b.target is None and i < outer:
                     return None  # an ambiguous parent binding
-                owner, walk = _bind_type(target, type_index, project_modules)
-                walks.setdefault(tn, walk)
+                owner = b.owner
+                walks.setdefault(b.name, b.walk)
                 if owner is not None:
                     mid, ambiguous = _method_on_type(owner.type_id, call.name, method_index, path_refs)
                     if ambiguous:
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
-                    if parent_bound:
+                    if b.parent_bound:
                         parent_head = parent_head or i < outer
                         if path_refs is not None:  # an added method can re-decide this call without an edge
                             path_refs.add(f"{owner.name}::{call.name}")
@@ -1736,19 +1759,20 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             receiver_types, receiver_scopes = member_types, member_scopes
         # Read the type where it is written (a field in its struct's scope). Alias
         # dependencies and method resolution must use the same binding.
-        bindings = []
+        refs: tuple = ()
         if call.kind == "path" and call.qualifier not in (None, "Self", "self"):
-            target, parent_bound = _type_binding(call.qualifier, call.path, cal.scope_id, cal.uses,
-                                                 type_index, path_parents)
-            bindings.append((call.qualifier, target, parent_bound))
+            scope, uses, refs = cal.scope_id, cal.uses, ((call.qualifier, call.path),)
         elif call.kind == "method" and call.receiver not in (None, "self"):
             scope, uses = receiver_scopes.get(call.receiver, (cal.scope_id, cal.uses))
-            for name, path in _type_refs(receiver_types.get(call.receiver)):
-                target, parent_bound = _type_binding(name, path, scope, uses, type_index, path_parents)
-                bindings.append((name, target, parent_bound))
+            refs = _type_refs(receiver_types.get(call.receiver))
+        bindings = []
+        for name, path in refs:
+            target, parent_bound, bound = _type_binding(name, path, scope, uses, type_index, path_parents)
+            bindings.append(_Binding(bound, target, parent_bound,
+                                     *_bind_type(target, type_index, project_modules, path_parents)))
         hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
                             project_modules, caller_crate_id, path_refs, workspace_crates, bindings)
-        for alias_id in _call_alias_deps(bindings, type_index, project_modules):
+        for alias_id in _call_alias_deps(bindings):
             if alias_id not in emitted:
                 emitted.add(alias_id)
                 items.append(GraphEdge("DEPENDS_ON", cal.label, {"id": cal.id}, "TypeAlias", {"id": alias_id}))
@@ -1805,7 +1829,7 @@ def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_
     refs = dict.fromkeys(ref for tt in type_texts for ref in _type_refs(tt))
     emitted: set[str] = set(already)
     for name, path in refs:
-        target, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents)
+        target, _, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents)
         if target is None or target.type_id in emitted or target.type_id == skip_type_id:
             continue
         emitted.add(target.type_id)

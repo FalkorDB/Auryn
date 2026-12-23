@@ -44,3 +44,25 @@ def test_rust_path_parent_resync(tmp_path, falkordb_connection):
         project="path-parent", label="Rust path parent", check_hop=check,
     )
     assert lang_report(reports[5], "rust").result.files_parsed == 1
+
+
+def test_rust_path_parent_renamed_import_binds_an_added_type(tmp_path, falkordb_connection):
+    # No Request exists yet: the call is a placeholder named by the type the import means
+    # (`Request::read`, not `Input::read`), so adding Request elsewhere re-decides it.
+    repo = GitRepo.init(tmp_path / "repo")
+    first = repo.write({
+        "src/lib.rs": "pub mod a; pub mod z;", "src/a.rs": "pub fn other() {}\n",
+        "src/z.rs": '#[path = "wire.rs"] pub mod logical;\n',
+        "src/wire.rs": "use super::Request as Input; pub fn load(q: &Input) { q.read(); }\n",
+    }).commit("unresolved renamed import")
+    added = repo.write({
+        "src/a.rs": "pub struct Request; impl Request { pub fn read(&self) {} }\n",
+    }).commit("add Request in an unrelated file")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (:Function {name:'load'})-[:CALLS]->(t) RETURN t.id").result_set
+        assert [r[0].rsplit("/", 1)[-1] for r in rows] == (
+            ["Request::read"] if ref == first else ["a.struct.request.method.read()"])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
+                    project="path-parent-renamed", label="Rust renamed parent import", check_hop=check)

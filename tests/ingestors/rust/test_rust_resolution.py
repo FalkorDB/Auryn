@@ -2291,15 +2291,44 @@ def test_path_parent_binding_keeps_what_the_crate_spelling_resolves(parent, chil
     assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 0
 
 
-def test_path_parent_module_prefix_is_no_receiver_type():
+@pytest.mark.parametrize("imports,receiver", [
+    ("use super::types;", "types::Request"),
+    ("", "super::types::Request"),
+])
+def test_path_parent_module_path_reads_the_declaring_module(imports, receiver):
+    # the crate root's Request is what reading `super` from wire.rs's physical path would find
     nodes, edges = _resolve({
-        "src/lib.rs": "pub mod z;",
+        "src/lib.rs": "pub mod z; pub mod types { pub struct Request; impl Request { pub fn read(&self) {} } }",
         "src/z.rs": ('pub mod types { pub struct Request; impl Request { pub fn read(&self) {} } }\n'
                      '#[path = "wire.rs"] pub mod logical;'),
-        "src/wire.rs": "use super::types; pub fn load(q: &types::Request) { q.read(); }",
+        "src/wire.rs": f"{imports} pub fn load(q: &{receiver}) {{ q.read(); }}",
     })
     assert {dst for _, dst in _edges(edges, "CALLS")} == {"z.types.struct.request.method.read()"}
+    assert {dst for _, dst in _edges(edges, "DEPENDS_ON")} == {"z.types.struct.request"}
     assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 0
+
+
+def test_path_parent_alias_owner_reads_the_declaring_module():
+    _, edges = _resolve({
+        "src/lib.rs": "pub mod z; pub struct Request; impl Request { pub fn new() {} pub fn read(&self) {} }",
+        "src/z.rs": ('pub struct Request; impl Request { pub fn new() {} pub fn read(&self) {} }\n'
+                     '#[path = "wire.rs"] pub mod child;'),
+        "src/wire.rs": ("pub type Input = super::Request;\n"
+                        "pub fn make() { Input::new(); } pub fn load(q: &Input) { q.read(); }"),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("wire.fn.make()", "z.struct.request.method.new()"),
+        ("wire.fn.load(&input)", "z.struct.request.method.read()"),
+    }
+
+
+def test_path_parent_renamed_import_names_the_type_it_means():
+    _, edges = _resolve({
+        "src/lib.rs": "pub mod z;",
+        "src/z.rs": '#[path = "wire.rs"] pub mod child;',
+        "src/wire.rs": "use super::Request as Input; pub fn load(q: &Input) { q.read(); }",
+    })
+    assert {dst for _, dst in _edges(edges, "CALLS")} == {"extern://rust/Request::read"}
 
 
 def test_path_parent_module_qualifier_ignores_unrelated_same_named_type():
