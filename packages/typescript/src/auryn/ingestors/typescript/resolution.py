@@ -588,11 +588,14 @@ def _emit_calls(scope: _Scope, items: list) -> None:
     # Keyed across ALL callables sharing a caller id: overloads / redeclarations in one file share an id and
     # their edges merge on it, so each must carry the same union rather than whichever wrote last.
     edge_lines: dict[tuple, set[int]] = {}
-    # (caller id, target label, target id) -> True while every call site reaching it is one the deep pass can't
-    # see -- a `super(...)`, or a JSX tag for a class component (it reaches the class's `render`) -- False once
-    # any other site reaches it. Present only for edges a constructor call or a JSX tag reaches.
+    # (caller id, target label, target id) -> True while every call site reaching it is a `super(...)`, False
+    # once any other constructor call (`new X()`) reaches it. Absent: no constructor call reaches it.
     edge_blind: dict[tuple, bool] = {}
-    edge_seen_plain: set[tuple] = set()  # edges some other, deep-visible call site also reaches
+    # Edges a JSX tag for a class component reaches (the class's `render`). scip-typescript reports the tag as
+    # the class symbol, never as a call to `render`, so the deep pass can't replace these whatever else reaches
+    # them: they stay blind. (A real deep edge for the same pair still wins: the writer keys edges by their
+    # endpoints and the deep edges come after the fast ones, so it replaces the kept fast edge.)
+    edge_jsx_class: set[tuple] = set()
     edges: list[tuple[tuple, GraphEdge]] = []
     for call_owner in scope.callables:
         emitted: set[tuple] = set()
@@ -610,12 +613,11 @@ def _emit_calls(scope: _Scope, items: list) -> None:
             if call.line:
                 edge_lines.setdefault(lines_key, set()).add(call.line)
             is_super_ctor = call.receiver == "super" and call.name == "constructor"
-            # scip-typescript reports a class component's JSX tag as the class symbol, not a call to `render`.
-            is_jsx_class = getattr(call, "is_jsx", False) and label == "Method"
-            if is_super_ctor or call.is_new or is_jsx_class:
-                edge_blind[lines_key] = edge_blind.get(lines_key, True) and (is_super_ctor or is_jsx_class)
-            else:
-                edge_seen_plain.add(lines_key)
+            if is_super_ctor or call.is_new:
+                edge_blind[lines_key] = edge_blind.get(lines_key, True) and is_super_ctor
+            # `_resolve_jsx` returns a Method only for a class component's `render`.
+            if getattr(call, "is_jsx", False) and label == "Method":
+                edge_jsx_class.add(lines_key)
             if key in emitted:
                 continue
             emitted.add(key)
@@ -628,16 +630,16 @@ def _emit_calls(scope: _Scope, items: list) -> None:
         # (edges merge with `SET r += props`, which never removes an absent key).
         recorded = edge_lines.get(lines_key)
         edge.properties["lines"] = sorted(recorded)[:_MAX_CALL_LINES] if recorded else None
-        if lines_key in edge_blind:
+        if lines_key in edge_blind or lines_key in edge_jsx_class:
             # scip-typescript records no occurrence for `super(...)`, so the deep pass can never identify or
             # replace that call: `_deep_blind` (core.deep_sync.DEEP_BLIND_PROP) tells its overlay to keep the
             # edge -- else a `new X()` in the same constructor, which SCIP identifies as a `constructor` call,
             # would retire it with nothing in its place. Set on every constructor-call edge (None unless only
             # `super(...)` reaches it), so a resync clears a stale flag as `lines` does. `super.m()` is not
-            # blind: scip-typescript records it, and its deep edge replaces the fast one. A JSX tag for a class
-            # component is blind the same way (its `render` edge would otherwise go when a same-named `render()`
-            # call in the caller is identified), unless a direct call also reaches that `render`.
-            blind = edge_blind[lines_key] and lines_key not in edge_seen_plain
+            # blind: scip-typescript records it, and its deep edge replaces the fast one. A class component's
+            # JSX edge is always blind: its `render` edge would otherwise go when another call named `render`
+            # in the caller is identified (a local `render()`, or a guessed `root.render(...)`).
+            blind = lines_key in edge_jsx_class or edge_blind[lines_key]
             edge.properties["_deep_blind"] = True if blind else None
 
 

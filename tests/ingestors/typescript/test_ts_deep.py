@@ -121,6 +121,37 @@ def test_deep_pass_keeps_a_jsx_class_component_edge():
     assert should_drop_name_edge(fn_edge, deep, loc_by_id)
 
 
+def _fast_calls(src: bytes, path: str):
+    """{(caller short id, target short id): edge properties} for the fast pass over one source file."""
+    files = [parse_source(src, path)]
+    return {(_short(e.from_key["id"]), _short(e.to_key["id"])): e.properties
+            for e in resolution.resolve(files, project_id("p"))
+            if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+
+
+def test_a_plain_call_to_the_base_constructor_does_not_unprotect_the_super_edge():
+    # Only constructor calls decide a super edge's protection: a `new` call is deep-visible, `super(...)` is
+    # not. A plain call that also reaches the base constructor (`other.constructor(2)` on a `Base`-typed
+    # receiver) must not unprotect it -- SCIP names it `Object#constructor`, which would retire the super edge
+    # by name. (CodeRabbit, #1143)
+    src = (b"class Base {\n  constructor(n: number) {}\n}\n"
+           b"class Child extends Base {\n  constructor(other: Base) {\n    super(1);\n    other.constructor(2);\n  }\n}\n")
+    edge = _fast_calls(src, "src/a.ts")[("a.ts.class.Child.method.constructor(other)", "a.ts.class.Base.method.constructor(n)")]
+    assert edge["_deep_blind"] is True
+
+
+def test_a_guessed_render_call_does_not_unprotect_a_jsx_class_component_edge():
+    # `root.render(<Panel />)` with an untyped `root`: the fast pass guesses `root.render` is Panel.render (the
+    # only project `render`), but SCIP will call it external and retire the edge by name -- while the JSX tag,
+    # which SCIP reports as the class symbol, still needs it. A JSX class-component edge stays protected
+    # whatever else reaches it; a real deep edge for the same pair still replaces it in the write. (CodeRabbit,
+    # #1143)
+    src = (b"class Panel {\n  props = {};\n  render() { return null; }\n}\n"
+           b"function mount(root: any) {\n  root.render(<Panel />);\n}\n")
+    edge = _fast_calls(src, "src/a.tsx")[("a.tsx.func.mount(root)", "a.tsx.class.Panel.method.render()")]
+    assert edge["_deep_blind"] is True
+
+
 def test_deep_pass_keeps_the_super_edge():
     # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
     # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
