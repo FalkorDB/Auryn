@@ -26,8 +26,8 @@ auryn install
 
 It then registers the Auryn MCP server **user-scoped** with every detected agent (e.g. Claude Code,
 via `claude mcp add -s user`), installs its Claude Code skill, and builds the graph of the repo it runs
-in. Apart from the index, it writes only to `~/.auryn` and your agent's own config; indexing a repo with
-the on-commit refresh adds Auryn's resync block to that repo's git hooks.
+in. Apart from the index, it writes only to Auryn's own installation, `~/.auryn` and your agent's own
+config; indexing a repo with the on-commit refresh adds Auryn's resync block to that repo's git hooks.
 
 Non-interactive:
 
