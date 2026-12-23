@@ -26,6 +26,10 @@ name: release
 # and package.
 # Validate it with `agy plugin validate antigravity-plugin`.
 #
+# The Codex plugin is version-pinned too. In the same PR, update `version` in
+# codex-plugin/.codex-plugin/plugin.json and the `falkordb-auryn[embedded]==` pins in its .mcp.json
+# and README.md, and copy the skill from the release tag. tests/test_codex_plugin.py checks it.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.

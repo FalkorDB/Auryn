@@ -1,0 +1,31 @@
+{
+  "name": "auryn",
+  "version": "1.9.1",
+  "description": "Index a repository into a FalkorDB code graph and answer structural questions about it: where a symbol is defined, who calls it, what breaks if it changes, and how code connects.",
+  "author": {
+    "name": "FalkorDB",
+    "url": "https://www.falkordb.com"
+  },
+  "homepage": "https://github.com/FalkorDB/Auryn",
+  "repository": "https://github.com/FalkorDB/Auryn",
+  "license": "MIT",
+  "keywords": ["code-graph", "code-intelligence", "static-analysis", "impact-analysis", "falkordb", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Auryn",
+    "shortDescription": "Code graph for your repository",
+    "longDescription": "Auryn indexes your repository into a code graph on your machine and gives Codex tools to find definitions, trace callers and call paths, and see what a change affects.",
+    "developerName": "FalkorDB",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/FalkorDB/Auryn",
+    "defaultPrompt": [
+      "Find a function and show its direct callers.",
+      "Trace the call path from an entry point to its handler.",
+      "What could break if I change this function?"
+    ],
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}
