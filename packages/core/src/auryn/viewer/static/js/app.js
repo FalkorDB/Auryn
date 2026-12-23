@@ -319,7 +319,8 @@ async function gatherSeed(roots) {
   const byId = new Map();
   const edges = [];
   const edgeSeen = new Set();
-  for (const r of roots) byId.set(r.id, r);
+  // Only what gets expanded is drawn: a root the budget never reaches would be a lone dot (a C repo's
+  // files are mostly roots), so roots join the seed as they're expanded, with their neighbours.
   const visited = new Set();
   let frontier = roots.map((r) => r.id);
   let calls = 0;
