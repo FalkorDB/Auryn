@@ -2271,3 +2271,50 @@ def test_path_parent_qualifier_distinguishes_module_and_missing_method():
     caller = _nodes(nodes, "Function")["load"]
     assert caller.properties["unresolved_calls"] == 2
     assert {"Request::new", "Request::other"} <= set(caller.properties["_resolution_refs"])
+
+
+@pytest.mark.parametrize("parent,child", [
+    # a parent re-export binds like the `crate::z::Request` spelling
+    ("pub use crate::a::Request;", "use super::Request; pub fn load(q: &Request) { q.read(); }"),
+    # a parent-bound wrapper without the method still derefs to its argument
+    ("pub struct Wrapper<T>(T); pub use crate::a::Request;",
+     "use super::{Wrapper, Request}; pub fn load(q: &Wrapper<Request>) { q.read(); }"),
+])
+def test_path_parent_binding_keeps_what_the_crate_spelling_resolves(parent, child):
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod a; pub mod z;",
+        "src/a.rs": "pub struct Request; impl Request { pub fn read(&self) {} }",
+        "src/z.rs": f'{parent}\n#[path = "wire.rs"] pub mod logical;',
+        "src/wire.rs": child,
+    })
+    assert {dst for _, dst in _edges(edges, "CALLS")} == {"a.struct.request.method.read()"}
+    assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 0
+
+
+def test_path_parent_module_prefix_is_no_receiver_type():
+    nodes, edges = _resolve({
+        "src/lib.rs": "pub mod z;",
+        "src/z.rs": ('pub mod types { pub struct Request; impl Request { pub fn read(&self) {} } }\n'
+                     '#[path = "wire.rs"] pub mod logical;'),
+        "src/wire.rs": "use super::types; pub fn load(q: &types::Request) { q.read(); }",
+    })
+    assert {dst for _, dst in _edges(edges, "CALLS")} == {"z.types.struct.request.method.read()"}
+    assert _nodes(nodes, "Function")["load"].properties["unresolved_calls"] == 0
+
+
+def test_path_parent_module_qualifier_ignores_unrelated_same_named_type():
+    _, edges = _resolve({
+        "src/lib.rs": "pub mod z; pub struct tools;",
+        "src/z.rs": 'pub mod tools { pub fn make() {} } #[path = "wire.rs"] pub mod child;',
+        "src/wire.rs": "pub fn load() { super::tools::make(); }",
+    })
+    assert set(_edges(edges, "CALLS")) == {("wire.fn.load()", "z.tools.fn.make()")}
+
+
+def test_path_parent_alias_target_reads_the_declaring_module():
+    _, edges = _resolve({
+        "src/lib.rs": "pub mod z; pub struct Request;",
+        "src/z.rs": 'pub struct Request; #[path = "wire.rs"] pub mod child;',
+        "src/wire.rs": "pub type Input = super::Request;",
+    })
+    assert {dst for src, dst in _edges(edges, "DEPENDS_ON") if src == "wire.type.input"} == {"z.struct.request"}

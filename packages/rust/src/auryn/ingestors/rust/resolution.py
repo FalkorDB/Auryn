@@ -594,7 +594,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                     yield GraphEdge("EXTENDS", "Interface", {"id": e.type_id}, "Interface", {"id": target.type_id})
         if e.kind == "TypeAlias":  # what the alias names (its right-hand side's project types)
             yield from _depends_on("TypeAlias", e.type_id, [e.raw.aliased], type_index, e.type_id,
-                                   scope_id=e.scope_id, uses=_type_uses_of(e))
+                                   scope_id=e.scope_id, uses=_type_uses_of(e), path_parents=path_parents)
         # struct field type references.
         for f in e.raw.fields:
             fid = ids.field_id(e.type_id, f.name)
@@ -925,11 +925,11 @@ def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, se
     return path_parents.get(scope_id)
 
 
-def _type_binding(name, path, scope_id, uses, type_index, path_parents, *, modules=()
-                  ) -> tuple[_TypeEntry | None, bool]:
-    """(Target, explicit parent reference) for a type or path qualifier. A file loaded
-    with #[path] keeps its physical id, but `super::T` reads the declaring module. A missing
-    or ambiguous parent binding must not fall back to another module's type or an extern."""
+def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool]:
+    """(Target, bound by the declaring parent) for a type or path qualifier. A file loaded
+    with #[path] keeps its physical id, but `super::T` reads the declaring module, as
+    `crate::<declaring>::T` would. An ambiguous parent binding abstains (None, True); a name
+    the parent does not define itself (a re-export, a module) reads as that spelling would."""
     if path_parents:
         paths = (path,) if path and "::" in path else _parent_imports(uses).get(name, ())
         for bound in paths:
@@ -939,9 +939,9 @@ def _type_binding(name, path, scope_id, uses, type_index, path_parents, *, modul
                 continue
             if len(paths) != 1 or len(parents) != 1:
                 return None, True
-            if leaf in modules and leaf not in type_index:
-                return None, False  # `super::tools::f()`: leave a module qualifier to free-function lookup
             matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
+            if not matches:
+                return _resolve_target(leaf, type_index, next(iter(parents))), False
             return (next(iter(matches.values())) if len(matches) == 1 else None), True
     return _resolve_target(name, type_index, scope_id, path, uses), False
 
@@ -1555,12 +1555,13 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         if rtype is not None:
             names = [tn for tn, _, _ in bindings]
             walks: dict[str, _AliasWalk] = {}
+            # The receiver type itself, as opposed to a `Vec<super::T>` argument (`super::T` counts
+            # its path segments too). A parent-bound receiver missing the method is dropped like any
+            # project type's, after its arguments get their autoderef chance (`Wrapper<super::T>`).
+            outer, parent_head = len(_type_refs(rtype.partition("<")[0])), False
             for i, (tn, target, parent_bound) in enumerate(bindings):
-                # A missing method on the argument of `Vec<super::T>` says nothing about Vec.
-                # Count path segments too: `super::T` alone still binds the receiver itself.
-                parent_receiver = parent_bound and i < len(_type_refs(rtype.partition("<")[0]))
-                if parent_receiver and target is None:
-                    return None
+                if parent_bound and target is None and i < outer:
+                    return None  # an ambiguous parent binding
                 owner, walk = _bind_type(target, type_index, project_modules)
                 walks.setdefault(tn, walk)
                 if owner is not None:
@@ -1570,11 +1571,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
                     if parent_bound:
-                        # An added method can re-decide this call without a prior edge.
-                        if path_refs is not None:
+                        parent_head = parent_head or i < outer
+                        if path_refs is not None:  # an added method can re-decide this call without an edge
                             path_refs.add(f"{owner.name}::{call.name}")
-                        if parent_receiver:
-                            return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
             # (#861) -- resolve to the real method instead of an extern placeholder. A fully-qualified
             # receiver (`x: foo::Thing`) keys the exact per-crate stub, so two same-leaf foreign types
@@ -1597,6 +1596,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner_name}
+            if parent_head:
+                return None
             # Receiver's type is known but no project type owns the method. If its head (outermost)
             # type is a project type, this is an intra-project dangling call -> drop; otherwise the
             # receiver is an external type (`String`, `Vec`, another crate's) -> a nameable method.
@@ -1738,7 +1739,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
         bindings = []
         if call.kind == "path" and call.qualifier not in (None, "Self", "self"):
             target, parent_bound = _type_binding(call.qualifier, call.path, cal.scope_id, cal.uses,
-                                                 type_index, path_parents, modules=project_modules)
+                                                 type_index, path_parents)
             bindings.append((call.qualifier, target, parent_bound))
         elif call.kind == "method" and call.receiver not in (None, "self"):
             scope, uses = receiver_scopes.get(call.receiver, (cal.scope_id, cal.uses))

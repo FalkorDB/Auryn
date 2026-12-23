@@ -21,7 +21,9 @@ def test_rust_path_parent_resync(tmp_path, falkordb_connection):
     variants = "#[cfg(any())] pub enum Request {}\n#[cfg(all())] " + owner
     ambiguous = repo.write({"src/a.rs": variants + load}).commit("two parent type candidates")
     absent = repo.write({"src/a.rs": "pub struct Request;\n" + load}).commit("remove only read")
-    expected = {first: "src/z.rs", edit: "src/z.rs", moved: "src/a.rs", back: "src/a.rs"}
+    # With no Request of its own, a's `super::Request` reads as `crate::a::Request` would: name-globally.
+    expected = {first: "src/z.rs", edit: "src/z.rs", moved: "src/a.rs", gone: "src/z.rs", body: "src/z.rs",
+                back: "src/a.rs"}
 
     def check(graph, ref):
         for rel in ("CALLS", "DEPENDS_ON"):
