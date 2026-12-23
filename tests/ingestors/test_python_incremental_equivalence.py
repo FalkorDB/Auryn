@@ -33,6 +33,7 @@ from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, sync_at
 from auryn.ingestors.python.incremental import ChangeSet, incremental_ast_sync
+from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "equiv"
 
@@ -70,20 +71,6 @@ def _full(graph, root: Path) -> None:
 def _incremental(graph, root: Path, changes: ChangeSet) -> None:
     src = LocalDirectorySource(root)
     incremental_ast_sync(GraphWriter(graph), _config(), src, src.tree_sha(), changes)
-
-
-def _dump(graph) -> tuple[dict, dict]:
-    nodes: dict[tuple[str, str], dict] = {}
-    for label, nid, props in graph.ro_query(
-        "MATCH (n) RETURN labels(n)[0], n.id, properties(n)"
-    ).result_set:
-        nodes[(label, nid)] = {k: v for k, v in props.items() if k != "_fingerprint"}
-    edges: dict[tuple, dict] = {}
-    for rel, aid, bid, props in graph.ro_query(
-        "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, properties(r)"
-    ).result_set:
-        edges[(rel, aid, bid)] = {k: v for k, v in props.items() if k != "_fingerprint"}
-    return nodes, edges
 
 
 def _diff(full: dict, inc: dict, kind: str) -> list[str]:
@@ -229,8 +216,8 @@ def test_incremental_matches_full_for_src_layout(mutate, changes, falkordb_conne
         _incremental(g_inc, root, changes)
         _full(g_full, root)
 
-        nf, ef = _dump(g_full)
-        ni, ei = _dump(g_inc)
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
         assert not problems, "incremental != full (src layout):\n" + "\n".join(problems)
         # the dotted path is import-root-anchored -- `src/` stripped (would be `src.pkg.sentinel` before)
@@ -256,8 +243,8 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
         _incremental(g_inc, root, case.changeset)
         _full(g_full, root)         # full recompute of the mutated tree
 
-        nf, ef = _dump(g_full)
-        ni, ei = _dump(g_inc)
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
 
         if case.xfail:
