@@ -686,6 +686,7 @@ export class GraphView {
       }
       x += c.w + gap; rowH = Math.max(rowH, c.h);
     }
+    this.view.invalidate(); // physics may be paused already: redraw at the packed positions
   }
 
   // Frame every drawn node, with just enough margin for its label: the drawing fills the canvas.

@@ -843,11 +843,13 @@ async function applyCommunityColoring() {
   const ids = view.nodeIds();
   const parts = [];
   let batch = [], bytes = 0;
+  const utf8 = new TextEncoder();
   for (const id of ids) {  // at most COMMUNITY_BATCH ids, and well inside a public viewer's 1 MiB body
-    if (batch.length && (batch.length === COMMUNITY_BATCH || bytes + id.length > COMMUNITY_BATCH_BYTES)) {
+    const size = utf8.encode(JSON.stringify(id)).length + 1;  // as sent: quoted, escaped, UTF-8, a comma
+    if (batch.length && (batch.length === COMMUNITY_BATCH || bytes + size > COMMUNITY_BATCH_BYTES)) {
       parts.push(batch); batch = []; bytes = 0;
     }
-    batch.push(id); bytes += id.length + 4;
+    batch.push(id); bytes += size;
   }
   if (batch.length) parts.push(batch);
   const graph = state.graphName;
