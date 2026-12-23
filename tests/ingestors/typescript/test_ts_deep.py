@@ -151,7 +151,7 @@ def test_namespace_members_are_callables_the_deep_pass_resolves():
 # project path masked with `x`s, as in the other fixtures). Functions written as consts -- `const f = () =>`,
 # `const g = function () {}` -- which scip-typescript names as terms (`f.`), not callables (`f().`).
 _TSARROW = ("src/Card.tsx", "src/admin/Card.tsx", "src/ambient.d.ts", "src/caller.tsx", "src/hooks/index.ts",
-            "src/hooks/shapes.tsx", "src/hooks/useThing.ts", "src/legacy/useThing.ts")
+            "src/ctx.ts", "src/hooks/shapes.tsx", "src/hooks/useThing.ts", "src/legacy/useThing.ts")
 
 
 def _tsarrow():
@@ -247,6 +247,16 @@ def test_an_arrow_const_is_a_covered_caller_and_resolves_its_own_recursion():
     walk = _at(locs, "src/caller.tsx", "walk")
     assert {walk, _at(locs, "src/caller.tsx", "Page")} <= deep.covered_ids
     assert _callees(deep, walk) == {walk}
+
+
+def test_a_call_through_a_getter_resolves_to_the_getter():
+    # `class Ctx { get send() { return (s) => s } }` called as `c.send('hi')`: scip-typescript names the getter
+    # `Ctx#`<get>send`().`, the fast pass names it `send`. A covered caller (here an arrow const) must get the
+    # resolved edge, not lose its fast one to a call wrongly counted as external.
+    _, locs, deep = _tsarrow()
+    greet = _at(locs, "src/caller.tsx", "greet")
+    assert _callees(deep, greet) == {_at(locs, "src/ctx.ts", "send")}
+    assert "send" in deep.seen_by_caller[greet]
 
 
 def test_new_expression_resolves_to_the_constructor():

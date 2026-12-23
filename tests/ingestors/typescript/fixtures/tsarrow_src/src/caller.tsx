@@ -45,3 +45,6 @@ export function shadowed() {
 }
 
 export const walk = (n: number): number => (n > 0 ? walk(n - 1) : 0);
+
+import { Ctx } from './ctx';
+export const greet = (c: Ctx) => c.send('hi');

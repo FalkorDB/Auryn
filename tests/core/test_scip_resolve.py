@@ -679,6 +679,25 @@ def test_a_call_from_a_function_value_to_a_wrapped_component_keeps_its_fast_edge
     assert not should_drop_name_edge(fast_edge, deep, {loc.id: loc for loc in locs})
 
 
+def test_a_call_through_a_getter_resolves_to_the_getters_node():
+    # scip-typescript names an accessor `<get>name` / `<set>name` (`Context#`<get>newResponse`().`), the fast pass
+    # names it `name`. Unmatched, the definition maps to no location, a call `c.newResponse(...)` is counted as
+    # external, and the overlay retires the caller's fast edge to the getter with nothing in its place.
+    getter = CallableLocation("Context.newResponse", "Method", _FILE, 20, 22, "newResponse", frozenset())
+    caller = _caller_of("newResponse", 3)
+    sym = _sym("`<get>newResponse`", "Context#")
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(sym, 2, col=4),                 # line 3: `c.newResponse(body)` -- a call through the getter
+        _occ(sym, 5, col=4),                 # line 6: `const r = c.newResponse` -- a read, not a call
+        _occ(sym, 19, is_def=True),
+    ]
+    deep = resolve_calls(_index(_FILE, occs), [caller, getter], require_call_site=True)
+    assert [(e.from_key["id"], e.to_key["id"], e.properties["lines"]) for e in deep.edges] == [
+        ("caller", "Context.newResponse", [3])]
+    assert deep.metrics["external"] == 0
+
+
 def test_a_deep_calls_edge_carries_its_reference_lines():
     # #950: a resolved deep edge keeps call-site evidence like the fast passes -- the 1-based line of every
     # gated reference to its target, sorted and de-duplicated; a filtered value reference adds none.
