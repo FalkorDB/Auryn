@@ -10,8 +10,8 @@ redis-server --port 6379 --bind 127.0.0.1 --save "" --appendonly no --daemonize 
 until redis-cli ping >/dev/null 2>&1; do sleep 0.2; done
 VIEWER_PASSWORD=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 export VIEWER_PASSWORD
-redis-cli ACL SETUSER viewer on ">$VIEWER_PASSWORD" '~*' resetchannels -@all \
+redis-cli -e ACL SETUSER viewer on ">$VIEWER_PASSWORD" '~*' resetchannels -@all \
   +ping +hello +client +info '+graph.ro_query' '+graph.list' '+graph.explain' >/dev/null
-redis-cli ACL SETUSER default off >/dev/null
+redis-cli -e ACL SETUSER default off >/dev/null
 echo "graphs: $(redis-cli --user viewer --pass "$VIEWER_PASSWORD" --no-auth-warning GRAPH.LIST | tr '\n' ' ')"
 exec gunicorn --chdir /app --workers 2 --threads 8 --timeout 60 --bind "0.0.0.0:${PORT:-8080}" wsgi:app

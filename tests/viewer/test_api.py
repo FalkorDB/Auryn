@@ -287,12 +287,20 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
     assert client.get(f"{g}/overview").status_code == 200
     for method, path in (("get", "git-projects"), ("get", "git-refs?project_id=x"), ("post", "git-sync"),
                          ("post", "community-names")):
-        assert getattr(client, method)(f"{g}/{path}", json={"communities": [{"members": ["a"]}]}).status_code == 404, path
+        resp = getattr(client, method)(f"{g}/{path}", json={"communities": [{"members": ["a"]}]})
+        assert resp.status_code == 404 and resp.get_json()["sync_unavailable"], path  # a git card says why
     # every request is capped, whatever limit it asks for
     assert len(client.get(f"{g}/all?limit=100").get_json()["nodes"]) == 2
     assert len(client.get(f"{g}/search?q=a&limit=100").get_json()) <= 2
     page = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0}).get_json()  # 0: all
     assert len(page["rows"]) == 2 and page["truncated"]
+    # ... and so are the nodes in a row: one collection can hold the whole graph
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN collect(n)"})
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    # community assignments: only for the canvas's nodes, never the whole graph at once
+    assert client.post(f"{g}/communities", json={}).status_code == 400
+    assert client.post(f"{g}/communities", json={"ids": ["a", "b", "c"]}).status_code == 400
+    assert client.post(f"{g}/communities", json={"ids": ["sqlite://sample"]}).status_code in (200, 400)
     # semantic search loads no model: keyword ranking only
     monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda *a: (_ for _ in ()).throw(AssertionError("model loaded")))
     hits = client.get(f"{g}/search-semantic?q=books").get_json()

@@ -12,6 +12,8 @@ grep -v '^\s*\(#\|$\)' "$here/repos.txt" | while read -r name repo sha; do
   echo "== $name: $repo@$sha"
   auryn ingest --host 127.0.0.1 --port 6379 --graph-name "$name" \
     repo "https://github.com/$repo" --ref "$sha" --project-name "$name" --deep off --trigger manual
+  # the project's source is the repository, not the clone this build made
+  redis-cli GRAPH.QUERY "$name" "CYPHER url='https://github.com/$repo' MATCH (p:Project) SET p.repo_uri = \$url" >/dev/null
   redis-cli GRAPH.RO_QUERY "$name" "MATCH (n) RETURN count(n)" | sed -n 2p | sed "s/^/   nodes: /"
 done
 redis-cli SAVE >/dev/null

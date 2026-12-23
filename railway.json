@@ -3,7 +3,7 @@
   "build": {
     "builder": "DOCKERFILE",
     "dockerfilePath": "deploy/code-graph/Dockerfile",
-    "watchPatterns": ["deploy/code-graph/**", "packages/**"]
+    "watchPatterns": ["deploy/code-graph/**", "packages/**", "pyproject.toml", "uv.lock"]
   },
   "deploy": {
     "healthcheckPath": "/api/graphs",
