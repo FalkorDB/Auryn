@@ -79,7 +79,7 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 
 It then registers the `auryn` MCP server with every agent it detects (Claude Code also gets a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
-Apart from the index, `auryn install` writes only to `~/.auryn` and the agent's own config. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. `--no-index` skips the index.
+Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn` and the agent's own config. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. `--no-index` skips the index.
 
 On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
 
@@ -244,7 +244,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 ## Your code stays yours
 
 > [!NOTE]
-> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` touches nothing but `~/.auryn` and your agent's config. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
+> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
 
 ## What it can read
 
