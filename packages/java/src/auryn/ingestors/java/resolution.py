@@ -434,10 +434,10 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         # `Type#member` for every type a typed receiver's call was looked up on (the declared type, the
         # supertypes searched, the supertype names that aren't project types), `Type#Type` for a
         # `new Type()` dropped because the project type declares no constructor, and `*#member` for a
-        # call matched by name alone (an untypeable receiver, a bare call to another type's method). Such a call can be dropped
-        # (the type lacks the member) or bound through a supertype, leaving no edge that changes when a
-        # type of that name is added, removed or re-parented, or gains or loses that member -- yet a full
-        # resolve would decide it anew. This is the handle an incremental resync pulls the caller by
+        # call matched by name alone (an untypeable receiver, a bare call to another type's method). Such
+        # a call can be dropped (the type lacks the member) or bound through a supertype or by name,
+        # leaving no edge that changes when a type of that name is added, removed or re-parented, or
+        # gains or loses that member (any type, for `*#member`) -- yet a full resolve would decide it anew. This is the handle an incremental resync pulls the caller by
         # (incremental._recv_ref_caller_files), stored on the shared core resolution-refs property
         # (core/incremental_scoped.RESOLUTION_REFS): internal, hidden from query output; None, not
         # absent, when empty, so a resync clears a stale list.
