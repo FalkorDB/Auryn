@@ -86,20 +86,32 @@ def detach_delete(var: str = "n") -> str:
     member. Every node delete that can remove a type or container member goes through this."""
     type_labels, member_rels, container_labels, container_member_labels = _embedding_membership()
     t_labels = ", ".join(f"'{label}'" for label in sorted(type_labels))
-    t_rels = ", ".join(f"'{rel}'" for rel in member_rels)
     c_labels = ", ".join(f"'{label}'" for label in sorted(container_labels))
     m_labels = ", ".join(f"'{label}'" for label in sorted(container_member_labels))
-    return (
-        f"OPTIONAL MATCH (owner)-[r]->({var}) "
-        f"WHERE (type(r) IN [{t_rels}] AND any(l IN labels(owner) WHERE l IN [{t_labels}])) "
-        f"OR (any(l IN labels({var}) WHERE l IN [{m_labels}]) AND any(l IN labels(owner) WHERE l IN [{c_labels}])) "
-        f"WITH {var}, collect(DISTINCT owner) AS owners "
-        f"OPTIONAL MATCH ({var})-[:DEFINED_IN]->(container) "
-        f"WHERE any(l IN labels(container) WHERE l IN [{c_labels}]) "
-        f"WITH {var}, owners, collect(DISTINCT container) AS containers "
+    # Owners are matched by label (one OPTIONAL MATCH per container label), never by walking every
+    # incoming edge of `var` and filtering: a much-called function has thousands of CALLS in-edges,
+    # and the label match lets FalkorDB filter on the label matrix instead of expanding them.
+    query = (
+        f"OPTIONAL MATCH (owner)-[:{'|'.join(member_rels)}]->({var}) "
+        f"WHERE any(l IN labels(owner) WHERE l IN [{t_labels}]) "
+        f"WITH {var}, collect(owner) AS owners "
         f"FOREACH (owner IN owners | SET {_invalidate_member_vector('owner')}) "
-        f"FOREACH (container IN containers | SET {_invalidate_member_vector('container')}) "
-        f"DETACH DELETE {var}"
+        f"WITH {var}, any(l IN labels({var}) WHERE l IN [{m_labels}]) AS member "
+    )
+    lists: list[str] = []
+    for i, label in enumerate(sorted(container_labels)):
+        carried = "".join(f"{name}, " for name in lists)
+        query += (
+            f"OPTIONAL MATCH (c{i}:{label})-->({var}) WHERE member "
+            f"WITH {var}, member, {carried}collect(DISTINCT c{i}) AS l{i} "
+        )
+        lists.append(f"l{i}")
+    return (
+        query
+        + f"OPTIONAL MATCH ({var})-[:DEFINED_IN]->(d) WHERE any(l IN labels(d) WHERE l IN [{c_labels}]) "
+        + f"WITH {var}, {''.join(f'{name} + ' for name in lists)}collect(DISTINCT d) AS containers "
+        + f"FOREACH (c IN containers | SET {_invalidate_member_vector('c')}) "
+        + f"DETACH DELETE {var}"
     )
 
 

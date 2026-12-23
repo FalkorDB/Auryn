@@ -211,28 +211,73 @@ def test_container_non_member_edge_keeps_embedding(writer):
     assert _container_embedding(writer, "Module", "p/b") == vec_b
 
 
+@pytest.mark.parametrize("label", ["File", "Module", "Package", "Namespace"])
 @pytest.mark.parametrize("direction", ["out", "in"])
 @pytest.mark.parametrize("bulk", [False, True])
-def test_deleting_member_node_invalidates_owning_container(writer, direction, bulk):
-    owner = GraphNode("File", {"id": "p/file"}, {"name": "a.py", "doc": "Owner file."})
-    untouched = GraphNode("File", {"id": "p/other"}, {"name": "b.py", "doc": "Other file."})
+def test_deleting_member_node_invalidates_owning_container(writer, label, direction, bulk):
+    owner = GraphNode(label, {"id": "p/file"}, {"name": "a.py", "doc": "Owner container."})
+    untouched = GraphNode(label, {"id": "p/other"}, {"name": "b.py", "doc": "Other container."})
     member = GraphNode("Function", {"id": "p/fn"}, {"name": "helper"})
     writer.merge_nodes([owner, untouched, member])
     if direction == "out":
-        writer.merge_edge(GraphEdge("DEFINES", "File", owner.key, "Function", member.key, {}))
+        writer.merge_edge(GraphEdge("DEFINES", label, owner.key, "Function", member.key, {}))
     else:
-        writer.merge_edge(GraphEdge("DEFINED_IN", "Function", member.key, "File", owner.key, {}))
+        writer.merge_edge(GraphEdge("DEFINED_IN", "Function", member.key, label, owner.key, {}))
     embed_graph(writer, FakeEmbedder())
-    untouched_vec = _container_embedding(writer, "File", "p/other")
-    assert _container_embedding(writer, "File", "p/file") is not None
+    untouched_vec = _container_embedding(writer, label, "p/other")
+    assert _container_embedding(writer, label, "p/file") is not None
 
     if bulk:
         writer.delete_nodes([("Function", member.key)])
     else:
         writer.delete_node("Function", member.key)
 
-    assert _container_embedding(writer, "File", "p/file") is None
-    assert _container_embedding(writer, "File", "p/other") == untouched_vec
+    assert _container_embedding(writer, label, "p/file") is None
+    assert _container_embedding(writer, label, "p/other") == untouched_vec
+
+
+def _member_rev(writer, label, node_id):
+    return writer.ro_query(
+        f"MATCH (n:{label} {{id: $id}}) RETURN n._embedding_member_rev", {"id": node_id}
+    ).result_set[0][0]
+
+
+def test_deleting_nodes_invalidates_only_the_owners_that_list_them(writer):
+    """One batched delete: a module's function, a class's method and a module's non-member child.
+    Only the module and class whose member lists change go stale (once each); the module holding
+    the non-member child, and the function calling the deleted one, keep their vectors."""
+    nodes = [
+        GraphNode("Module", {"id": "p/m"}, {"name": "m", "doc": "Module M."}),
+        GraphNode("Module", {"id": "p/n"}, {"name": "n", "doc": "Module N."}),
+        GraphNode("Class", {"id": "p/c"}, {"name": "C", "doc": "Class C."}),
+        GraphNode("Function", {"id": "p/f"}, {"name": "f"}),
+        GraphNode("Function", {"id": "p/caller"}, {"name": "caller", "source": "def caller(): f()"}),
+        GraphNode("Method", {"id": "p/c.m"}, {"name": "meth"}),
+        GraphNode("Variable", {"id": "p/v"}, {"name": "v"}),
+    ]
+    key = {n.key["id"]: n.key for n in nodes}
+    writer.merge_nodes(nodes)
+    writer.merge_edges([
+        GraphEdge("HAS_FUNCTION", "Module", key["p/m"], "Function", key["p/f"], {}),
+        GraphEdge("DEFINES", "Module", key["p/m"], "Function", key["p/caller"], {}),
+        GraphEdge("HAS_VARIABLE", "Module", key["p/n"], "Variable", key["p/v"], {}),
+        GraphEdge("HAS_METHOD", "Class", key["p/c"], "Method", key["p/c.m"], {}),
+        GraphEdge("CALLS", "Function", key["p/caller"], "Function", key["p/f"], {}),
+    ])
+    embed_graph(writer, FakeEmbedder())
+    rev = {(lbl, i): _member_rev(writer, lbl, i) or 0 for lbl, i in [("Module", "p/m"), ("Module", "p/n"), ("Class", "p/c")]}
+    kept = {(lbl, i): _container_embedding(writer, lbl, i) for lbl, i in [("Module", "p/n"), ("Function", "p/caller")]}
+    assert all(v is not None for v in kept.values())
+
+    writer.delete_nodes([("Function", key["p/f"]), ("Method", key["p/c.m"]), ("Variable", key["p/v"])])
+
+    assert _container_embedding(writer, "Module", "p/m") is None
+    assert _member_rev(writer, "Module", "p/m") == rev[("Module", "p/m")] + 1
+    assert _class_embedding(writer, "p/c") is None
+    assert _member_rev(writer, "Class", "p/c") == rev[("Class", "p/c")] + 1
+    for (lbl, i), vec in kept.items():
+        assert _container_embedding(writer, lbl, i) == vec
+    assert (_member_rev(writer, "Module", "p/n") or 0) == rev[("Module", "p/n")]
 
 
 @pytest.mark.parametrize("owner_first", [False, True])
