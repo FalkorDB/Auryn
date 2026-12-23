@@ -864,6 +864,20 @@ def test_git_information_is_purged_once_the_local_database_is_there(tmp_path, mo
     assert purged == ([[(_NO_DATABASE[1], "dependency")]] if fetched else [])  # asked for by the time of the purge
 
 
+def test_git_information_is_purged_on_a_server_with_nothing_to_fetch(tmp_path, monkeypatch, local_database):
+    """A server is opened as it is: the purge runs, and nothing is fetched for it."""
+    monkeypatch.chdir(_repo(tmp_path / "shop"))
+    save_config(dataclasses.replace(load_config(), git_info_enabled=True))
+    purged = []
+    monkeypatch.setattr(cli_module, "_purge_git_info_backend", lambda: purged.append("purged") or 0)
+
+    result = _install("-y", "--git-info", "off", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert not load_config().git_info_enabled
+    assert purged == ["purged"] and local_database == []
+
+
 @pytest.mark.parametrize("args, typed", [
     (("-y", "--no-index"), None),  # -y picks the local backend where it can run
     (("--trigger", "manual", "--git-info", "off", "--no-index"), "1\n"),  # the Local answer to the question
