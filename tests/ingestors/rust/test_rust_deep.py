@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,10 @@ from auryn.ingestors.rust.ids import project_id
 _FIX = Path(__file__).parent / "fixtures"
 _SCIP = _FIX / "raprobe.scip"
 _SRC = _FIX / "raprobe_src"
+
+
+def _posix_only(reason):
+    return pytest.mark.skipif(sys.platform == "win32", reason=reason)
 
 
 def _fixture_locations():
@@ -231,7 +236,10 @@ def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypat
     assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
 
 
-@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
+@pytest.mark.parametrize("answer", [
+    "", "relative", "missing", "directory",
+    pytest.param("non-executable", marks=_posix_only("Windows has no execute bit")),
+])
 def test_scip_unusable_rustup_answer_falls_back_to_path(tmp_path, monkeypatch, answer):
     monkeypatch.chdir(tmp_path)
     Path("relative").touch(mode=0o755)
@@ -283,6 +291,7 @@ def test_scip_runs_the_relative_override_it_checked(tmp_path, monkeypatch):
     assert Path(ran[0]).is_absolute() and Path(ran[0]).samefile(tmp_path / "rust-analyzer")
 
 
+@_posix_only("Windows PATH lookup needs a PATHEXT extension")
 def test_scip_override_bare_name_is_a_path_lookup(tmp_path, monkeypatch):
     # `AURYN_RUST_ANALYZER=custom-analyzer` names an executable on PATH, not a file in the cwd.
     tools = tmp_path / "bin"
@@ -318,6 +327,7 @@ def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
     assert Path(selected).is_absolute() and Path(selected).samefile(analyzer)
 
 
+@_posix_only("Windows resolves `..` lexically, before the symlink")
 def test_scip_preserves_relative_path_across_symlink_and_dotdot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tools" / "subdir").mkdir(parents=True)

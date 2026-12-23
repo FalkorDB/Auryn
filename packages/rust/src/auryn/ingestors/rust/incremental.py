@@ -169,7 +169,7 @@ def _rust_function_defs(raw, proj_id: str) -> list[tuple[str, str, str]]:
 
 
 def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids,
-                           declared: set[str], added_modules: set[str]) -> set[str]:
+                           declared: set[str], added_modules: set[str], removed_types: set[str]) -> set[str]:
     """Files defining a caller whose free-function path calls an edit can re-decide without removing the
     id they point at (or with no edge at all): those whose resolution refs (core RESOLUTION_REFS, written by
     resolution._emit_callable_node)
@@ -202,14 +202,6 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
             "RETURN DISTINCT m.name, f.id",
             {"names": sorted(before), "lo": lo, "hi": hi}, "names")
             if str(f) not in touched_set}  # `NOT f.id IN $fids` can't be chunked: filter here
-    # Every type a touched file defined that the emit files no longer do: even with a same-named
-    # definition surviving, the one a name resolves to can change (a struct gone, an alias left).
-    type_ids_after = {tid for raw in emit_raws for tid, _, _ in _rust_type_defs(raw, proj_id)}
-    types_before = {str(n) for tid, n in ro_rows_chunked(
-        writer,
-        "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
-        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}, "fids")
-        if str(tid) not in type_ids_after}
     all_fids = [str(fid) for (fid,) in writer.ro_query(
         "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi RETURN f.id", {"lo": lo, "hi": hi}).result_set]
     path_of = {fid: fid[len(proj_id) + len("/file/"):] for fid in all_fids}
@@ -222,7 +214,7 @@ def _path_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched
         writer, "MATCH (f:Function) WHERE f.id IN $ids RETURN f.id", {"ids": [fid for fid, _, _ in fn_defs]}, "ids",
     )} if fn_defs else set()
     added_fns = {(name, crate) for fid, name, crate in fn_defs if fid not in existing}
-    names = sorted(before | added_modules | types_before | crates | {name for name, _ in added_fns})
+    names = sorted(before | added_modules | removed_types | crates | {name for name, _ in added_fns})
     if not names:
         return set()
     out = resolution_ref_caller_files(writer, proj_id, names)
@@ -505,7 +497,8 @@ def _same_name_rebind_files(writer: GraphWriter, proj_id: str, emit_raws) -> set
     return out
 
 
-def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids) -> set[str]:
+def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touched_fids, *,
+                              types_changed: bool) -> set[str]:
     """Files whose references through a `#[path]` module an edit re-decides (#860): `logical::f()` under
     `#[path = "actual.rs"] mod logical;` reads `actual`'s items (resolution `path_module_aliases`). When a
     touched file adds, drops or retargets such a declaration, no id the reference reached need go away:
@@ -516,14 +509,21 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         {"fids": list(touched_fids)}, "fids") for declared, target in (str(p).split("\t", 1) for p in pairs)}
     after = {pair for raw in emit_raws for pair in resolution.path_module_aliases(raw, proj_id)}
     changed = before ^ after
-    if not changed:
+    if not changed and not types_changed:
         return set()
+    # A missing or ambiguous super::T leaves no edge to follow. Adding a type or
+    # removing a competing candidate can bind T even when the declaration is unchanged.
+    loaded = sorted({target for _, target in (before | after if types_changed else changed)})
+    out = {str(f) for (f,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.id IN $loaded RETURN DISTINCT f.id",
+        {"loaded": loaded}, "loaded")}
+    if not changed:
+        return out
     # A path call records the module it leads with (`logical::f()`) and the function it names (also for
     # `crate::logical::f()`): the declared modules' names, and the free functions of every loaded module.
     names = {resolution._scope_parts(declared)[2][-1] for declared, _ in changed
              if resolution._scope_parts(declared)[2]}
     targets = sorted({t for _, t in changed})
-    out: set[str] = set()
     for target in targets:
         bounds = {"lo": target + ".", "hi": target + "." + chr(0xFFFF)}
         names |= {str(n) for (n,) in writer.ro_query(
@@ -545,8 +545,7 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
 
 
 def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, removed_file_ids=()) -> set[str]:
-    """Files whose alias-bound edges an edit can change WITHOUT removing any symbol id -- the two cases
-    the reverse-dependency closure can't see:
+    """Files whose bindings an edit can change without an existing edge to a removed symbol:
 
     - a methodless `impl Marker for R {}` with `type R = Pool`: retargeting `R` moves the IMPLEMENTS
       edge, but no node in the impl's file depends on `R` (there is no method to carry the edge). Pull
@@ -570,11 +569,11 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
       (`_unknown_receiver_caller_files`): adding, removing or reshaping one re-decides it.
     - a reference bound to a free function or type that a NEW same-named definition in another module
       can take over (`_same_name_rebind_files`, #860).
+    - a `#[path]` child whose `super::T` can bind after its parent gains a type or loses a competing
+      definition (`_path_module_caller_files`).
 
     The aliases considered are those the emit files define after the edit AND those they defined before
-    it (a renamed or removed alias's methodless impl must lose its edge too).
-    No-op unless the emit set defines or defined an alias, adds a type or a free function, adds or
-    drops a module name, or touches a method of a group with a specialized candidate."""
+    it (a renamed or removed alias's methodless impl must lose its edge too)."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
     alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
@@ -583,6 +582,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
         writer, "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
         {"fids": emit_file_ids}, "fids")}
     out: set[str] = set()
+    added_any = []
     if defs:
         existing = {str(tid) for (tid,) in ro_rows_chunked(
             writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids RETURN t.id",
@@ -611,12 +611,20 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
             {"names": sorted(candidates), "lo": lo, "hi": hi}, "names")}
         added_modules = candidates - known
         out |= _placeholder_caller_files(writer, added_modules)
-    out |= _path_ref_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids],
-                                  module_names, added_modules)
-    out |= _specialized_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
-    out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    touched = [*emit_file_ids, *removed_file_ids]
+    # Compare ids, not names: an alias or a cfg alternative can outlive a same-named type.
+    type_ids_after = {tid for tid, _, _ in defs}
+    removed_types = {str(n) for tid, n in ro_rows_chunked(
+        writer,
+        "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
+        "AND NOT t.id CONTAINS '.externtype.' RETURN DISTINCT t.id, t.name", {"fids": touched}, "fids")
+        if str(tid) not in type_ids_after}
+    out |= _path_ref_caller_files(writer, proj_id, emit_raws, touched, module_names, added_modules, removed_types)
+    out |= _specialized_caller_files(writer, proj_id, emit_raws, touched)
+    out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, touched)
     out |= _same_name_rebind_files(writer, proj_id, emit_raws)
-    out |= _path_module_caller_files(writer, proj_id, emit_raws, [*emit_file_ids, *removed_file_ids])
+    out |= _path_module_caller_files(writer, proj_id, emit_raws, touched,
+                                     types_changed=bool(added_any or removed_types))
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
