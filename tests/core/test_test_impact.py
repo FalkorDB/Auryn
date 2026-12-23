@@ -3079,11 +3079,12 @@ def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests
     assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
 
 
+@pytest.mark.parametrize("change_data_file", [False, True])
 @pytest.mark.parametrize("order", ["_a, _b", "_b, _a"])
-def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order):
+def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order, change_data_file):
     """Two changed helpers no test calls, in a test module no coverage run measured: both are
     reported, whichever comes first -- the folder fallback of one selecting the module's tests
-    doesn't stand in for the other."""
+    doesn't stand in for the other. A changed data file selecting those tests has the same rule."""
     root, _ = _repo(tmp_path)
     first, second = order.split(", ")
     body = lambda v: f"def {first}():\n    return {v}\n\n\ndef {second}():\n    return {v}\n\n\ndef test_ok():\n    pass\n"
@@ -3093,6 +3094,31 @@ def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, t
     shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
     (root / "pkg" / "tests" / "test_extra.py").write_text(body(2))
     _ingest(graph, root)
-    sel = test_impact.select_tests(graph, {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}, str(root),
-                                   old_root=str(tmp_path / "old"))
+    changed = {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}
+    if change_data_file:
+        (root / "pkg" / "tests" / "cases.json").write_text("{}")
+        changed["pkg/tests/cases.json"] = [(1, 1)]
+    sel = test_impact.select_tests(graph, changed, str(root), old_root=str(tmp_path / "old"))
+    assert "pkg/tests/test_extra.py::test_ok" in sel.tests
+    why = sel.tests["pkg/tests/test_extra.py::test_ok"]
+    assert len(why) == len(set(why))  # the folder fallback runs once for the file, not per helper
     assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]
+
+
+def test_changed_inherited_test_runs_its_subclass_helper(graph, tmp_path):
+    """The runner executes the base test as a method of the subclass in another file."""
+    root, _ = _repo(tmp_path)
+    base, child = "pkg/tests/test_base.py", "pkg/tests/test_child.py"
+    (root / base).write_text("class Base:\n    def test_inherited(self):\n        assert getattr(self, '_case')() == 2\n")
+    (root / child).write_text(
+        "from pkg.tests.test_base import Base\n\n"
+        "class TestChild(Base):\n    def _case(self):\n        return 2\n\n"
+        "def test_untouched():\n    pass\n"
+    )
+    _ingest(graph, root)
+    inherited = child + "::TestChild::test_inherited"
+    sel = test_impact.select_tests(graph, {base: [(3, 3)], child: [(5, 5)]}, str(root),
+                                   test_list=[inherited, child + "::test_untouched"])
+    assert inherited in sel.tests and "new test" in sel.tests[inherited]
+    assert not sel.run_all
+    assert sel.uncovered == []
