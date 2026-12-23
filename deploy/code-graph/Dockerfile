@@ -21,5 +21,6 @@ RUN /build/build-graphs.sh /build/graphs.rdb
 FROM app
 COPY --from=graphs /build/graphs.rdb /data/graphs.rdb
 COPY deploy/code-graph/start.sh deploy/code-graph/wsgi.py /app/
+COPY deploy/code-graph/icons /app/icons
 EXPOSE 8080
 ENTRYPOINT ["/app/start.sh"]
