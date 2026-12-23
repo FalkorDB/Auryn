@@ -1160,6 +1160,18 @@ def _index_question(repo, trigger: str) -> str:
     return f"Index this repo now ({repo})? It builds the repo's code graph{also}."
 
 
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+"""The characters a terminal acts on rather than shows: the C0 and C1 control characters and DEL.
+ESC, which opens an escape sequence, is one of them."""
+
+
+def _plain(text: str) -> str:
+    """`text` with nothing in it that a terminal acts on: its control characters removed, a tab
+    made a space. What `install` echoes from an index's log goes through this: the log names the
+    repo's files, and a file's name can hold an escape sequence."""
+    return _CONTROL_CHARACTERS.sub("", text.replace("\t", " "))
+
+
 def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None:
     """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
     say how it went. Returns "ready" when an agent session started now finds the repo's graph,
@@ -1203,7 +1215,8 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None
     began = time.monotonic()
 
     def progress(new: list[str]) -> None:
-        lines.extend(line for line in new if line.strip() and not line.startswith("--- "))  # not the run's marks
+        plain = [_plain(line) for line in new]  # every line that is echoed, live or at the end, is one of these
+        lines.extend(line for line in plain if line.strip() and not line.startswith("--- "))  # not the run's marks
         # A log line is "TIME LEVEL [logger] message" (see logging_config): the message is the news.
         _show_progress(f"  {time.monotonic() - began:.0f} s  " + (lines[-1].split("] ", 1)[-1] if lines else ""))
 

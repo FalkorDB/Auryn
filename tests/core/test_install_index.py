@@ -475,6 +475,49 @@ def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_pat
     assert shown[2].endswith("Totals: nodes +23/-0/~0, edges +31/-0/~0") and shown[-1] is None
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["an index that ends well", "an index that fails"])
+def test_what_an_index_logged_is_echoed_without_control_characters(tmp_path, monkeypatch, fails):
+    """An index's log names the repo's files, and a file's name can hold what a terminal acts on
+    rather than shows: an escape sequence that writes the clipboard or clears the line, a carriage
+    return that overwrites it. What `install` echoes from the log (the live line of the wait, the
+    end of a failed run's log, what the index did for the resync trigger) carries no control
+    character, and keeps the text around one."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    shown = []
+    monkeypatch.setattr(cli_module, "_show_progress", shown.append)
+    clipboard = "\x1b]52;c;cm0gLXJmIH4=\x07"  # OSC 52, which writes the clipboard
+    parsing = f"src/{clipboard}a\x1b[2Kb\x9b31mc\rd\x08e\x7ff\tg.py"  # CSI in both forms, CR, BS, DEL, a tab
+
+    def follow(seconds, progress):
+        progress([f"2026-12-22 10:00:00,000 INFO [auryn.ingest] Parsing {parsing}"])
+        if fails:
+            progress([f"OSError: cannot read {clipboard}x.py", f"--- {_MARK} failed (exit code 1)"])
+            return 1
+        progress(["Ingested 'shop' (0123456789ab) in 0.40s",
+                  "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)",
+                  "Totals: nodes +21/-0/~0, edges +30/-0/~0"])
+        register_repo(RepoRegistration(local_dir=str(repo)))
+        progress([f"Resync on commit: git hooks installed in {clipboard}hooks.", f"--- {_MARK} done"])
+        return 0
+
+    _index_that(monkeypatch, follow)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    from_the_log = [line for line in (*result.output.split("\n"), *filter(None, shown)) if "cm0gLXJmIH4=" in line]
+    assert len(from_the_log) == (4 if fails else 3), from_the_log
+    assert not any(re.search(r"[\x00-\x1f\x7f-\x9f]", line) for line in from_the_log), from_the_log
+    assert shown[0].endswith("  Parsing src/]52;c;cm0gLXJmIH4=a[2Kb31mcdef g.py")
+    if fails:
+        assert ("  2026-12-22 10:00:00,000 INFO [auryn.ingest] Parsing src/]52;c;cm0gLXJmIH4=a[2Kb31mcdef g.py\n"
+                "  OSError: cannot read ]52;c;cm0gLXJmIH4=x.py\n") in result.output
+    else:
+        assert "Resync on commit: git hooks installed in ]52;c;cm0gLXJmIH4=hooks.\n" in result.output
+        assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
+
+
 def test_an_index_still_running_when_the_wait_ends_is_left_to_finish(tmp_path, monkeypatch,
                                                                     background_index_requests):
     """A big repo: `install` stops following after a minute and returns, the index runs on. A
