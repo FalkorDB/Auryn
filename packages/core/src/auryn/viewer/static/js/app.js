@@ -10,7 +10,7 @@ import * as P from "./panels.js";
 const $ = (id) => document.getElementById(id);
 const LAST_GRAPH_KEY = "auryn.lastGraph";
 const SIDE_WIDTH_KEY = "auryn.sidePanelWidth";
-const SIDE_DEFAULT_W = 328;
+const SIDE_DEFAULT_W = 300; // the narrowest: the graph gets the room
 const SIDE_MIN_W = 300;
 const SIDE_MAX_W = 720;
 const SIDE_KEY_STEP = 16;
@@ -129,6 +129,7 @@ function initSidePanel() {
 }
 
 const state = { graphName: null, semantic: false };
+let graphGen = 0; // bumped on every graph selection: a walk from an earlier one is stale
 const prefs = { captions: true, edgeLabels: false };
 const palette = new Palette();
 let overviewCounts = {}; // label -> count, graph-wide (from overview)
@@ -242,18 +243,23 @@ function refreshEmptyState() {
 
 // ---- graph loading --------------------------------------------------------
 async function loadGraphList() {
-  let graphs = [];
+  let graphs = [], settings = {};
   try { graphs = await Api.listGraphs(); } catch (e) { toast(`Couldn't list graphs: ${e.message}`, true); }
+  try { settings = await Api.settings(); } catch { /* an older server: no default graph */ }
   refs.picker.innerHTML =
     `<option value="">No graph</option>` +
     graphs.map((g) => `<option value="${P.esc(g)}">${P.esc(g)}</option>`).join("");
   const last = withStorage((storage) => storage.getItem(LAST_GRAPH_KEY));
-  const pick = graphs.includes(last) ? last : graphs.length === 1 ? graphs[0] : "";
+  // the graph picked last time, else the server's default, else the only one there is
+  const pick = graphs.includes(last) ? last
+    : graphs.includes(settings.default_graph) ? settings.default_graph
+    : graphs.length === 1 ? graphs[0] : "";
   if (pick) { refs.picker.value = pick; selectGraph(pick); }
 }
 
 async function selectGraph(name) {
   state.graphName = name || null;
+  graphGen++; // every walk started before this one is stale, even on a graph picked again (A, B, A)
   view.clear();
   P.closeInspector(refs.inspector);
   refs.results.innerHTML = "";
@@ -313,7 +319,8 @@ async function gatherSeed(roots) {
   const byId = new Map();
   const edges = [];
   const edgeSeen = new Set();
-  for (const r of roots) byId.set(r.id, r);
+  // Only what gets expanded is drawn: a root the budget never reaches would be a lone dot (a C repo's
+  // files are mostly roots), so roots join the seed as they're expanded, with their neighbours.
   const visited = new Set();
   let frontier = roots.map((r) => r.id);
   let calls = 0;
@@ -353,24 +360,75 @@ function highlightAdded(nodes = [], edges = [], { fit = false } = {}) {
   view.setSelection(nodeIds, edgeKeys, { fit });
 }
 
+// Expanding is never cut short: every neighbour, fetched a page at a time (a public viewer answers
+// a bounded page per request). Only the first view of a graph is a capped seed (gatherSeed).
+// Each walk is bound to the graph selection it started on (`graphGen`, bumped by selectGraph):
+// `stale` is thrown when the user has moved on -- after an answer, and after a failed request too.
+const PAGE = 2000;
+const stale = new Error("stale");
+async function within(gen, request) {
+  let answer;
+  try { answer = await request; } catch (e) { if (gen !== graphGen) throw stale; throw e; }
+  if (gen !== graphGen) throw stale;
+  return answer;
+}
+function append(into, items) { for (const x of items) into.push(x); } // no spread: any length
+async function allNeighbors(graph, gen, id) {
+  const byId = new Map(), edges = [];
+  let center = null;
+  for (let offset = 0; ; ) {
+    const d = await within(gen, Api.neighbors(graph, id, { limit: PAGE, offset }));
+    center = d.center;
+    for (const n of d.nodes) byId.set(n.id, n);
+    append(edges, d.edges);
+    if (!d.truncated) break;
+    offset += d.page_size || PAGE;
+  }
+  return { center, nodes: [...byId.values()], edges };
+}
+
+// The whole graph, a page at a time: its nodes, then its edges. One that would be slow to draw asks first.
+const LARGE_GRAPH = 20000;
+async function loadWholeGraph(graph, gen, onProgress) {
+  // this graph's own size, not overviewCounts: those may still be the previous graph's while it loads
+  const overview = await within(gen, Api.overview(graph));
+  const total = overview.nodes.reduce((a, n) => a + n.count, 0);
+  if (total > LARGE_GRAPH &&
+      !window.confirm(`This graph has ${total.toLocaleString()} entities; drawing them all may be slow. Load them all?`)) {
+    return null;
+  }
+  const nodes = [], edges = [];
+  for (let after = -1; after !== null; ) {
+    const d = await within(gen, Api.all(graph, PAGE, { after }));
+    append(nodes, d.nodes); after = d.next;
+    onProgress(nodes.length, total);
+  }
+  for (let after = -1; after !== null; ) {
+    const d = await within(gen, Api.all(graph, PAGE, { edgesAfter: after }));
+    append(edges, d.edges); after = d.next;
+  }
+  const ids = new Set(nodes.map((n) => n.id));
+  return { nodes, edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)) };
+}
+
 async function expandNode(id) {
   if (!state.graphName) return;
   try {
-    const data = await Api.neighbors(state.graphName, id);
+    const data = await allNeighbors(state.graphName, graphGen, id);
     if (!view.hasNode(id)) view.merge([data.center], [], { layout: false });
     const added = view.merge(data.nodes, data.edges, { spawn: id, animate: true });
     // Same highlight a query result gets (category colours, rest greyed), so the
     // new neighbours are obvious; no reframe — they fan out next to the source.
     highlightAdded(data.nodes, data.edges);
-    if (data.truncated) toast("Node has more neighbours than shown — some were truncated.");
-    else if (added === 0) toast("No new neighbours to add.");
+    if (added === 0) toast("No new neighbours to add.");
   } catch (e) {
-    toast(`Expand failed: ${e.message}`, true);
+    if (e !== stale) toast(`Expand failed: ${e.message}`, true);
   }
 }
 
 async function expandAll() {
   if (!state.graphName) return;
+  const graph = state.graphName, gen = graphGen;
   const btn = $("ctl-expand");
   btn.classList.add("busy");
   const prev = btn.textContent;
@@ -385,9 +443,9 @@ async function expandAll() {
       const allNodes = [], allEdges = [];
       for (const id of selNodes) {
         try {
-          const d = await Api.neighbors(state.graphName, id);
-          allNodes.push(...d.nodes); allEdges.push(...d.edges);
-        } catch { /* skip a node that failed to expand */ }
+          const d = await allNeighbors(graph, gen, id);
+          append(allNodes, d.nodes); append(allEdges, d.edges);
+        } catch (e) { if (e === stale) throw e; /* else skip a node that failed to expand */ }
       }
       const added = view.merge(allNodes, allEdges, { animate: true });
       const selObjs = selNodes.map((id) => view.getNode(id)).filter(Boolean);
@@ -396,17 +454,18 @@ async function expandAll() {
       refs.statNote.className = "note";
       toast(`Expanded ${selNodes.length} selected node${selNodes.length === 1 ? "" : "s"} · +${added} new`);
     } else {
-      // Nothing selected → load the whole graph, as before.
-      const data = await Api.all(state.graphName, 2000);
+      // Nothing selected → load the whole graph.
+      const data = await loadWholeGraph(graph, gen, (done, total) => {
+        btn.textContent = `Loading ${done.toLocaleString()} / ${total.toLocaleString()}…`;
+      });
+      if (!data) return;
       setVeil(data.nodes.length === 0);
       view.setData(data.nodes, data.edges);
-      refs.statNote.textContent = data.truncated
-        ? "showing a capped slice — graph has more nodes"
-        : "";
-      refs.statNote.className = data.truncated ? "note warn" : "note";
+      refs.statNote.textContent = "";
+      refs.statNote.className = "note";
     }
   } catch (e) {
-    toast(`Expand-all failed: ${e.message}`, true);
+    if (e !== stale) toast(`Expand-all failed: ${e.message}`, true);
   } finally {
     btn.classList.remove("busy");
     btn.textContent = prev;
@@ -665,29 +724,27 @@ function updateSelbar(nodeCount = 0, edgeCount = 0) {
   bar.hidden = false;
 }
 
-// Load the neighbours of every selected node in one batched merge (capped, since
-// a huge selection would be thousands of API calls). The selection itself stays.
+// Load the neighbours of every selected node in one batched merge. The selection itself stays.
 async function expandSelected() {
   if (!state.graphName) return;
+  const graph = state.graphName, gen = graphGen;
   const { nodes } = view.getSelection();
   if (!nodes.length) return;
-  const CAP = 50;
-  const targets = nodes.slice(0, CAP);
+  const targets = nodes;
   const btn = $("sel-expand");
   btn.disabled = true;
   try {
     const allNodes = [], allEdges = [];
     for (const id of targets) {
       try {
-        const d = await Api.neighbors(state.graphName, id);
-        allNodes.push(...d.nodes); allEdges.push(...d.edges);
-      } catch { /* skip a node that failed to expand */ }
+        const d = await allNeighbors(graph, gen, id);
+        append(allNodes, d.nodes); append(allEdges, d.edges);
+      } catch (e) { if (e === stale) return; /* else skip a node that failed to expand */ }
     }
     const added = view.merge(allNodes, allEdges, { animate: true });
     // Highlight the surfaced neighbourhood, consistent with query/single-expand.
     highlightAdded(allNodes, allEdges);
     let msg = `Expanded ${targets.length} node${targets.length === 1 ? "" : "s"} · +${added} new`;
-    if (nodes.length > CAP) msg += ` (first ${CAP} of ${nodes.length})`;
     toast(msg);
   } finally { btn.disabled = false; }
 }
@@ -723,6 +780,8 @@ function isTypingTarget(el) {
 const COMMUNITY_LEGEND_MAX = 14;
 const llmCommunityNames = new Map(); // community id -> AI label
 let communitySeq = 0;
+const COMMUNITY_BATCH = 2000; // the most ids a public viewer takes in one request
+const COMMUNITY_BATCH_BYTES = 512 * 1024;
 let communityRecolorTimer = null;
 
 function dirOfNode(node) {
@@ -779,7 +838,28 @@ function renderCommunityLegend(rows, total, naming) {
 async function applyCommunityColoring() {
   if (!state.graphName || view.order() === 0) return;
   const mySeq = ++communitySeq;
-  const data = await Api.communities(state.graphName, view.nodeIds());
+  // In batches: a public viewer answers at most 2,000 ids a request. Detection always runs over the
+  // whole graph (ids only narrow what comes back), so the batches' assignments merge as they are.
+  const ids = view.nodeIds();
+  const parts = [];
+  let batch = [], bytes = 0;
+  const utf8 = new TextEncoder();
+  for (const id of ids) {  // at most COMMUNITY_BATCH ids, and well inside a public viewer's 1 MiB body
+    const size = utf8.encode(JSON.stringify(id)).length + 1;  // as sent: quoted, escaped, UTF-8, a comma
+    if (batch.length && (batch.length === COMMUNITY_BATCH || bytes + size > COMMUNITY_BATCH_BYTES)) {
+      parts.push(batch); batch = []; bytes = 0;
+    }
+    batch.push(id); bytes += size;
+  }
+  if (batch.length) parts.push(batch);
+  const graph = state.graphName;
+  const answers = [];  // one at a time: each runs detection over the whole graph; stop once superseded
+  for (const part of parts) {
+    if (mySeq !== communitySeq || !$("pref-communities").checked) return;
+    answers.push(await Api.communities(graph, part));
+  }
+  const data = { communities: Object.assign({}, ...answers.map((a) => a.communities)), community_count: 0 };
+  data.community_count = new Set(Object.values(data.communities)).size; // across every batch
   // Abort if superseded by a newer call, or the user toggled the mode off while
   // this was in flight. Guard on the checkbox (intent), NOT view.colorMode() —
   // the mode only flips to "community" once setCommunities runs, just below.

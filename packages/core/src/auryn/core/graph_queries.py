@@ -642,6 +642,36 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
 
+def graph_nodes_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every node in the graph, for loading all of it a page at a time: up to `limit`
+    nodes whose internal id is past `after`, in id order. `next` is the `after` for the next page:
+    the last id of any page that has nodes, so a server whose RESULTSET_SIZE is below `limit` (a short
+    page) still pages on; an empty page ends with None. graph_edges_page pages the edges the same way."""
+    rows = graph.ro_query(
+        "MATCH (n) WHERE id(n) > $after RETURN n, id(n) ORDER BY id(n) LIMIT $limit",
+        {"after": after, "limit": limit},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    return {"nodes": [serialize_node(row[0]) for row in rows], "next": rows[-1][1] if rows else None}
+
+
+def graph_edges_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every edge in the graph: up to `limit` edges whose internal id is past `after`, in
+    id order, each with its endpoints' ids. `next` as in graph_nodes_page: a short page (the server's
+    RESULTSET_SIZE below `limit`) pages on, an empty one ends."""
+    rows = graph.ro_query(
+        "MATCH (a)-[r]->(b) WHERE id(r) > $after "
+        "RETURN type(r), properties(r), a.id, b.id, id(r) ORDER BY id(r) LIMIT $limit",
+        {"after": after, "limit": limit},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    edges = [
+        {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
+        for rel_type, props, from_id, to_id, _ in rows
+    ]
+    return {"edges": edges, "next": rows[-1][4] if rows else None}
+
+
 def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> None:
     """Recursively pull Node/Edge objects out of one result-set cell. A Cypher
     RETURN can hand back nodes, relationships, paths, lists of those, or plain
@@ -658,6 +688,9 @@ def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> No
             raw_edges.append(e)
     elif isinstance(cell, (list, tuple)):
         for inner in cell:
+            _collect_graph_objects(inner, nodes_by_internal, raw_edges)
+    elif isinstance(cell, dict):  # a map (`RETURN {items: collect(n)}`): its values, as _serialize_cell does
+        for inner in cell.values():
             _collect_graph_objects(inner, nodes_by_internal, raw_edges)
 
 
@@ -711,7 +744,7 @@ def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int,
 
 
 def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
-                   offset: int = 0) -> dict:
+                   offset: int = 0, lift_cap: bool = True) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
     so any write clause is rejected by FalkorDB itself, not by us) and reshape the
     result two ways: the {nodes, edges} the viewer's canvas speaks, AND `columns`/`rows`
@@ -733,9 +766,9 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result or an
     endpoint lookup reaches it, `server_capped` is set and `truncated` too -- what's past the cap is missing.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
-    its rows in the same order."""
+    its rows in the same order. `lift_cap=False` leaves the server's cap as it is (read_cap)."""
     check_page(limit, offset)
-    cap = read_cap(graph)
+    cap = read_cap(graph, lift=lift_cap)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
     server_capped = cap is not None and len(result.result_set) >= cap
 
@@ -895,7 +928,7 @@ def repositories(graph: Graph) -> list[dict]:
 
 
 def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
-              lean: bool = False, per_type_cap: int | None = None) -> dict | None:
+              lean: bool = False, per_type_cap: int | None = None, offset: int | None = None) -> dict | None:
     """One node plus its immediate (1-hop) neighbors, each direction bounded
     independently at `limit`. Unbounded until now -- a node with a huge fan-out
     (e.g. a Project with thousands of HAS_FILE edges into a large ingested
@@ -903,7 +936,9 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
     (confirmed: 2s+ for ~195k edges against a real-shaped large graph, itself
     at risk of the same query-timeout problem root_nodes had) and overwhelming
     for the viewer to render in one go. `truncated` says so if either
-    direction hit it, same convention as all_nodes_and_edges above."""
+    direction hit it, same convention as all_nodes_and_edges above. `offset` pages through them all:
+    each direction in a stable order (by edge), skipping `offset` edges, so a caller that asks again
+    with `offset + limit` while `truncated` gets every neighbor without one huge answer."""
     center = node_detail(graph, node_id)
     if center is None:
         return None
@@ -947,9 +982,10 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         return {"center": center, "nodes": list(nodes_by_id.values()), "edges": edges,
                 "edge_counts": edge_counts, "truncated": truncated}
 
+    page = "ORDER BY id(r) SKIP $offset " if offset is not None else ""  # paging needs a stable order
     outgoing = graph.ro_query(
-        "MATCH (n:Entity {id: $id})-[r]->(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})-[r]->(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(outgoing) > limit:
@@ -961,8 +997,8 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         edges.append(serialize_edge(node_id, serialized["id"], rel_type, rel_props))
 
     incoming = graph.ro_query(
-        "MATCH (n:Entity {id: $id})<-[r]-(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})<-[r]-(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(incoming) > limit:

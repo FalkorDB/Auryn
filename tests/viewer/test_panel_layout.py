@@ -82,7 +82,7 @@ def test_status_footer_stays_hidden_until_a_graph_is_loaded(falkordb_connection)
 def test_left_panel_css_reserves_canvas_space_without_stretching_on_mobile(falkordb_connection):
     css = _client(falkordb_connection).get("/css/app.css").get_data(as_text=True)
 
-    assert "--side-w: 328px;" in css
+    assert "--side-w: 300px;" in css
     assert "width: var(--side-w);" in css
     assert "left: calc(var(--side-effective-w) + 2 * var(--gap));" in css
     assert "body.side-collapsed #graph { left: 0; }" in css
