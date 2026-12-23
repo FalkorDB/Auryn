@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "auryn",
   "displayName": "Auryn",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Index a repository into a FalkorDB code graph and trace definitions, callers, dependencies, and change impact with your coding agent.",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
