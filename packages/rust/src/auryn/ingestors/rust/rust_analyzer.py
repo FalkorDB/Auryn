@@ -50,6 +50,10 @@ def _tool_command(root: str) -> list[str]:
     and is likewise turned into RustAnalyzerUnavailable."""
     override = os.environ.get("AURYN_RUST_ANALYZER")
     if override:
+        # A bare name (`rust-analyzer-nightly`) is a PATH lookup, as a shell would do; only a path
+        # with a separator is anchored to the launcher's cwd.
+        if os.sep not in override and not (os.altsep and os.altsep in override):
+            return [_absolute(shutil.which(override) or override)]
         return [_absolute(override)]
     rustup = shutil.which("rustup")
     if rustup:

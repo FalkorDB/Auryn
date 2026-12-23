@@ -283,6 +283,18 @@ def test_scip_runs_the_relative_override_it_checked(tmp_path, monkeypatch):
     assert Path(ran[0]).is_absolute() and Path(ran[0]).samefile(tmp_path / "rust-analyzer")
 
 
+def test_scip_override_bare_name_is_a_path_lookup(tmp_path, monkeypatch):
+    # `AURYN_RUST_ANALYZER=custom-analyzer` names an executable on PATH, not a file in the cwd.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "custom-analyzer").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "custom-analyzer")
+    [selected] = rust_analyzer._tool_command(str(tmp_path / "project"))
+    assert Path(selected).samefile(tools / "custom-analyzer")
+
+
 def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
     root = tmp_path / "project"
     (root / ".git").mkdir(parents=True)
