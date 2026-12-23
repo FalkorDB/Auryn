@@ -354,24 +354,29 @@ function highlightAdded(nodes = [], edges = [], { fit = false } = {}) {
 }
 
 // Expanding is never cut short: every neighbour, fetched a page at a time (a public viewer answers
-// at most 2,000 per request). Only the first view of a graph is a capped seed (gatherSeed).
+// a bounded page per request). Only the first view of a graph is a capped seed (gatherSeed).
+// Each walk is bound to the graph it started on: `stale` is thrown when the user has moved on.
 const PAGE = 2000;
-async function allNeighbors(id) {
+const stale = new Error("stale");
+function append(into, items) { for (const x of items) into.push(x); } // no spread: any length
+async function allNeighbors(graph, id) {
   const byId = new Map(), edges = [];
   let center = null;
-  for (let offset = 0; ; offset += PAGE) {
-    const d = await Api.neighbors(state.graphName, id, { limit: PAGE, offset });
+  for (let offset = 0; ; ) {
+    const d = await Api.neighbors(graph, id, { limit: PAGE, offset });
+    if (state.graphName !== graph) throw stale;
     center = d.center;
     for (const n of d.nodes) byId.set(n.id, n);
-    edges.push(...d.edges);
+    append(edges, d.edges);
     if (!d.truncated) break;
+    offset += d.page_size || PAGE;
   }
   return { center, nodes: [...byId.values()], edges };
 }
 
-// The whole graph, a page at a time. One that would be slow to draw asks first.
+// The whole graph, a page at a time: its nodes, then its edges. One that would be slow to draw asks first.
 const LARGE_GRAPH = 20000;
-async function loadWholeGraph(onProgress) {
+async function loadWholeGraph(graph, onProgress) {
   const total = Object.values(overviewCounts).reduce((a, b) => a + b, 0);
   if (total > LARGE_GRAPH &&
       !window.confirm(`This graph has ${total.toLocaleString()} entities; drawing them all may be slow. Load them all?`)) {
@@ -379,10 +384,15 @@ async function loadWholeGraph(onProgress) {
   }
   const nodes = [], edges = [];
   for (let after = -1; after !== null; ) {
-    const d = await Api.all(state.graphName, PAGE, after);
-    nodes.push(...d.nodes); edges.push(...d.edges);
-    after = d.next;
+    const d = await Api.all(graph, PAGE, { after });
+    if (state.graphName !== graph) throw stale;
+    append(nodes, d.nodes); after = d.next;
     onProgress(nodes.length, total);
+  }
+  for (let after = -1; after !== null; ) {
+    const d = await Api.all(graph, PAGE, { edgesAfter: after });
+    if (state.graphName !== graph) throw stale;
+    append(edges, d.edges); after = d.next;
   }
   const ids = new Set(nodes.map((n) => n.id));
   return { nodes, edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)) };
@@ -391,7 +401,7 @@ async function loadWholeGraph(onProgress) {
 async function expandNode(id) {
   if (!state.graphName) return;
   try {
-    const data = await allNeighbors(id);
+    const data = await allNeighbors(state.graphName, id);
     if (!view.hasNode(id)) view.merge([data.center], [], { layout: false });
     const added = view.merge(data.nodes, data.edges, { spawn: id, animate: true });
     // Same highlight a query result gets (category colours, rest greyed), so the
@@ -399,12 +409,13 @@ async function expandNode(id) {
     highlightAdded(data.nodes, data.edges);
     if (added === 0) toast("No new neighbours to add.");
   } catch (e) {
-    toast(`Expand failed: ${e.message}`, true);
+    if (e !== stale) toast(`Expand failed: ${e.message}`, true);
   }
 }
 
 async function expandAll() {
   if (!state.graphName) return;
+  const graph = state.graphName;
   const btn = $("ctl-expand");
   btn.classList.add("busy");
   const prev = btn.textContent;
@@ -419,9 +430,9 @@ async function expandAll() {
       const allNodes = [], allEdges = [];
       for (const id of selNodes) {
         try {
-          const d = await allNeighbors(id);
-          allNodes.push(...d.nodes); allEdges.push(...d.edges);
-        } catch { /* skip a node that failed to expand */ }
+          const d = await allNeighbors(graph, id);
+          append(allNodes, d.nodes); append(allEdges, d.edges);
+        } catch (e) { if (e === stale) throw e; /* else skip a node that failed to expand */ }
       }
       const added = view.merge(allNodes, allEdges, { animate: true });
       const selObjs = selNodes.map((id) => view.getNode(id)).filter(Boolean);
@@ -431,7 +442,7 @@ async function expandAll() {
       toast(`Expanded ${selNodes.length} selected node${selNodes.length === 1 ? "" : "s"} · +${added} new`);
     } else {
       // Nothing selected → load the whole graph.
-      const data = await loadWholeGraph((done, total) => {
+      const data = await loadWholeGraph(graph, (done, total) => {
         btn.textContent = `Loading ${done.toLocaleString()} / ${total.toLocaleString()}…`;
       });
       if (!data) return;
@@ -441,7 +452,7 @@ async function expandAll() {
       refs.statNote.className = "note";
     }
   } catch (e) {
-    toast(`Expand-all failed: ${e.message}`, true);
+    if (e !== stale) toast(`Expand-all failed: ${e.message}`, true);
   } finally {
     btn.classList.remove("busy");
     btn.textContent = prev;
@@ -703,6 +714,7 @@ function updateSelbar(nodeCount = 0, edgeCount = 0) {
 // Load the neighbours of every selected node in one batched merge. The selection itself stays.
 async function expandSelected() {
   if (!state.graphName) return;
+  const graph = state.graphName;
   const { nodes } = view.getSelection();
   if (!nodes.length) return;
   const targets = nodes;
@@ -712,9 +724,9 @@ async function expandSelected() {
     const allNodes = [], allEdges = [];
     for (const id of targets) {
       try {
-        const d = await allNeighbors(id);
-        allNodes.push(...d.nodes); allEdges.push(...d.edges);
-      } catch { /* skip a node that failed to expand */ }
+        const d = await allNeighbors(graph, id);
+        append(allNodes, d.nodes); append(allEdges, d.edges);
+      } catch (e) { if (e === stale) return; /* else skip a node that failed to expand */ }
     }
     const added = view.merge(allNodes, allEdges, { animate: true });
     // Highlight the surfaced neighbourhood, consistent with query/single-expand.
@@ -818,7 +830,8 @@ async function applyCommunityColoring() {
   const parts = [];
   for (let i = 0; i < ids.length; i += COMMUNITY_BATCH) parts.push(Api.communities(state.graphName, ids.slice(i, i + COMMUNITY_BATCH)));
   const answers = await Promise.all(parts);
-  const data = { communities: Object.assign({}, ...answers.map((a) => a.communities)), community_count: answers[0].community_count };
+  const data = { communities: Object.assign({}, ...answers.map((a) => a.communities)), community_count: 0 };
+  data.community_count = new Set(Object.values(data.communities)).size; // across every batch
   // Abort if superseded by a newer call, or the user toggled the mode off while
   // this was in flight. Guard on the checkbox (intent), NOT view.colorMode() —
   // the mode only flips to "community" once setCommunities runs, just below.

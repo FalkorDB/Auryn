@@ -233,10 +233,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         node_id = request.args.get("id")
         if not node_id:
             return jsonify({"error": "missing 'id' query parameter"}), 400
-        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ROOT_LIMIT)
-        result = queries.neighbors(graph, node_id, limit, offset=request.args.get("offset", type=int))
+        limit = request.args.get("limit", type=int) or queries.DEFAULT_ROOT_LIMIT
+        if public:  # `limit` is per direction: both together stay within the cap
+            limit = min(limit, PUBLIC_MAX_RESULTS // 2) if limit > 0 else PUBLIC_MAX_RESULTS // 2
+        result = queries.neighbors(graph, node_id, max(limit, 1), offset=request.args.get("offset", type=int))
         if result is None:
             return jsonify({"error": "node not found"}), 404
+        result["page_size"] = max(limit, 1)  # a paging caller's next offset: offset + page_size
         return jsonify(result)
 
     @app.get("/api/graphs/<graph_name>/path")
@@ -267,9 +270,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     def graph_all(graph_name: str):
         graph = client.select_graph(graph_name)
         limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT)
+        # the whole graph, a page at a time: its nodes (`after`), then its edges (`edges_after`)
         after = request.args.get("after", type=int)
-        if after is not None:  # the whole graph, a page at a time (see graph_page): nothing is cut
-            return jsonify(queries.graph_page(graph, after, limit))
+        if after is not None:
+            return jsonify(queries.graph_nodes_page(graph, after, limit))
+        edges_after = request.args.get("edges_after", type=int)
+        if edges_after is not None:
+            return jsonify(queries.graph_edges_page(graph, edges_after, limit))
         result = queries.all_nodes_and_edges(graph, limit)
         if public and len(result["edges"]) > PUBLIC_MAX_RESULTS:  # dense nodes: bound their edges too
             result["edges"] = result["edges"][:PUBLIC_MAX_RESULTS]
@@ -328,7 +335,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             # type(), not isinstance: a JSON true/false is an int to isinstance ("limit": false would mean all)
             if type(limit) is not int or type(offset) is not int or limit < 0 or offset < 0:
                 return jsonify({"error": "'limit' and 'offset' must be non-negative integers"}), 400
-            result = queries.run_read_query(graph, cypher, _capped(limit), offset=offset)
+            result = queries.run_read_query(graph, cypher, _capped(limit), offset=offset, lift_cap=not public)
             # rows are capped, but one row can hold a collection (`RETURN collect(n)`): bound the page too
             if public and max(len(result["nodes"]), len(result["edges"])) > PUBLIC_MAX_RESULTS:
                 return jsonify({"error": f"the result holds more than {PUBLIC_MAX_RESULTS} nodes or edges, the most "

@@ -295,6 +295,13 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
     assert len(client.get(f"{g}/search?q=a&limit=100").get_json()) <= 2
     page = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0}).get_json()  # 0: all
     assert len(page["rows"]) == 2 and page["truncated"]
+    # a public query never changes the server's RESULTSET_SIZE, a setting every client shares
+    from auryn.core import graph_client
+
+    lifts = []  # recorded, not raised: read_cap swallows a failed lift
+    monkeypatch.setattr(graph_client, "lift_resultset_cap", lambda *a, **k: lifts.append(a))
+    assert client.post(f"{g}/query", json={"cypher": "RETURN 1"}).status_code == 200
+    assert lifts == []
     # ... and so are the nodes in a row: one collection can hold the whole graph
     resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN collect(n)"})
     assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
@@ -333,14 +340,20 @@ def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_c
     want_edges = sorted(tuple(r) for r in graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id").result_set)
     assert len(want_nodes) > 2  # more than one page
 
-    nodes, edges, after, pages = set(), [], -1, 0
-    while after is not None:
+    nodes, after, pages = set(), -1, 0
+    while after is not None:  # its nodes, a capped page at a time ...
         page = client.get(f"{g}/all?limit=100&after={after}").get_json()
-        assert len(page["nodes"]) <= 2  # each request is still capped
+        assert len(page["nodes"]) <= 2
         nodes |= {n["id"] for n in page["nodes"]}
+        after, pages = page["next"], pages + 1
+    assert nodes == want_nodes and pages > 1
+    edges, after, pages = [], -1, 0
+    while after is not None:  # ... then its edges
+        page = client.get(f"{g}/all?limit=100&edges_after={after}").get_json()
+        assert len(page["edges"]) <= 2
         edges += [(e["from"], e["type"], e["to"]) for e in page["edges"]]
         after, pages = page["next"], pages + 1
-    assert nodes == want_nodes and sorted(edges) == want_edges and pages > 1
+    assert sorted(edges) == want_edges and pages > 1
 
     # the busiest node: all of its neighbors, a capped page at a time
     hub = graph.ro_query("MATCH (n)--(m) RETURN n.id, count(m) AS c ORDER BY c DESC LIMIT 1").result_set[0][0]
@@ -349,9 +362,9 @@ def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_c
     got, offset = set(), 0
     for _ in range(50):  # bounded: a server that ignores `offset` must fail, not hang
         page = client.get(f"{g}/neighbors?id={hub}&limit=100&offset={offset}").get_json()
-        assert len(page["nodes"]) <= 4  # two per direction
+        assert len(page["nodes"]) <= 2  # both directions together
         got |= {n["id"] for n in page["nodes"]}
         if not page["truncated"]:
             break
-        offset += 2
+        offset += page["page_size"]
     assert got == want

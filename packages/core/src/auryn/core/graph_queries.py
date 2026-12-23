@@ -642,11 +642,10 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
 
-def graph_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
-    """One page of the whole graph, for loading all of it a page at a time: up to `limit` nodes whose
-    internal id is past `after` (in id order), and every edge leaving them, wherever it ends. Across
-    all pages that is every node and every edge once. `next` is the `after` for the next page, or None
-    after the last."""
+def graph_nodes_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every node in the graph, for loading all of it a page at a time: up to `limit`
+    nodes whose internal id is past `after`, in id order. `next` is the `after` for the next page,
+    None after the last. graph_edges_page pages the edges the same way."""
     rows = graph.ro_query(
         "MATCH (n) WHERE id(n) > $after RETURN n, id(n) ORDER BY id(n) LIMIT $limit",
         {"after": after, "limit": limit + 1},
@@ -654,19 +653,26 @@ def graph_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict
     ).result_set
     more = len(rows) > limit
     rows = rows[:limit]
-    nodes = [serialize_node(row[0]) for row in rows]
-    edge_rows = ro_rows_chunked(
-        _TimedReader(graph),
-        "MATCH (a:Entity) WHERE a.id IN $ids MATCH (a)-[r]->(b:Entity) "
-        "RETURN type(r), properties(r), a.id, b.id",
-        {"ids": [n["id"] for n in nodes]},
-        "ids",
-    )
+    return {"nodes": [serialize_node(row[0]) for row in rows], "next": rows[-1][1] if more and rows else None}
+
+
+def graph_edges_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every edge in the graph: up to `limit` edges whose internal id is past `after`, in
+    id order, each with its endpoints' ids. A page is held to `limit` rows, so the server's
+    RESULTSET_SIZE can't cut one short without a word as long as `limit` is below it."""
+    rows = graph.ro_query(
+        "MATCH (a)-[r]->(b) WHERE id(r) > $after "
+        "RETURN type(r), properties(r), a.id, b.id, id(r) ORDER BY id(r) LIMIT $limit",
+        {"after": after, "limit": limit + 1},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    more = len(rows) > limit
+    rows = rows[:limit]
     edges = [
         {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
-        for rel_type, props, from_id, to_id in edge_rows
+        for rel_type, props, from_id, to_id, _ in rows
     ]
-    return {"nodes": nodes, "edges": edges, "next": rows[-1][1] if more else None}
+    return {"edges": edges, "next": rows[-1][4] if more and rows else None}
 
 
 def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> None:
@@ -741,7 +747,7 @@ def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int,
 
 
 def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
-                   offset: int = 0) -> dict:
+                   offset: int = 0, lift_cap: bool = True) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
     so any write clause is rejected by FalkorDB itself, not by us) and reshape the
     result two ways: the {nodes, edges} the viewer's canvas speaks, AND `columns`/`rows`
@@ -763,9 +769,9 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result or an
     endpoint lookup reaches it, `server_capped` is set and `truncated` too -- what's past the cap is missing.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
-    its rows in the same order."""
+    its rows in the same order. `lift_cap=False` leaves the server's cap as it is (read_cap)."""
     check_page(limit, offset)
-    cap = read_cap(graph)
+    cap = read_cap(graph, lift=lift_cap)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
     server_capped = cap is not None and len(result.result_set) >= cap
 

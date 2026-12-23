@@ -29,10 +29,11 @@ export const Api = {
     if (offset !== undefined) p.set("offset", String(offset));
     return req(`${g(name)}/neighbors?${p.toString()}`);
   },
-  all: (name, limit, after) => {
+  all: (name, limit, { after, edgesAfter } = {}) => {
     const p = new URLSearchParams();
     if (limit) p.set("limit", String(limit));
     if (after !== undefined) p.set("after", String(after));
+    if (edgesAfter !== undefined) p.set("edges_after", String(edgesAfter));
     const qs = p.toString();
     return req(`${g(name)}/all${qs ? `?${qs}` : ""}`);
   },
