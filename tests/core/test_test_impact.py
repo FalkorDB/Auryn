@@ -531,6 +531,147 @@ def test_inert_lines_follow_each_languages_syntax():
     assert sorted(inert_lines("a.c", c)) == [2, 3, 4, 5, 7]
     java = '@SuppressWarnings("unchecked")\n@Override\n@SuppressWarnings({"a",\n   "b"})\nvoid f() {}\n'
     assert sorted(inert_lines("A.java", java)) == [1, 3, 4, 6]
+    pyx = (
+        "# cython: boundscheck=False\n"
+        '"""Module\n'
+        'doc."""\n'
+        "# a comment\n"
+        'cdef extern from "x.h":\n'
+        '    """\n'
+        "    #define X 1\n"
+        '    """\n'
+        "cdef class A:\n"
+        '    """doc"""\n'
+        "    cdef double[:] f(self, double[:] x) except *:\n"
+        "        # a comment\n"
+        '        r"""doc\n'
+        "\n"
+        '        more"""\n'
+        '        s = """\n'
+        "        # not a comment\n"
+        '        """\n'
+        '        """not a docstring"""\n'
+        "cpdef g(a,\n"
+        "        b):\n"
+        '    "doc"; h()\n'
+        "def k():\n"
+        '    f"{h()}"\n'
+    )
+    assert sorted(inert_lines("a.pyx", pyx)) == [2, 3, 4, 10, 12, 13, 14, 15, 25]
+    pxd = '# distutils: language = c++\n# comment\n"""doc"""\ncdef inline int f(int x):\n    """doc"""\n    return x\n'
+    assert sorted(inert_lines("a.pxd", pxd)) == [2, 3, 5, 7]
+    tcl = (
+        "# a comment\n"
+        "proc f {a} {\n"
+        "    # a comment\n"
+        "    if {$a} {\n"
+        "        # a comment\n"
+        "    } elseif {\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "    foo a \\\n"
+        "        # an argument\n"
+        "}\n"
+        "set colors {\n"
+        "    #fff white\n"
+        "}\n"
+        "switch $x {\n"
+        "    # a pattern\n"
+        "}\n"
+        'puts "[f "a"]\n'
+        "# text\n"
+        '"\n'
+        "# continued \\\n"
+        "still the comment\n"
+        "# a brace } counts\n"
+        "set y 1 ;# code beside it\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 3, 5, 25]
+    tcl = (
+        "namespace eval n {\n"
+        "    # a comment\n"
+        "    foreach x [list {a} \"b\" \\] ] {\n"
+        "        # a comment\n"
+        "    }\n"
+        "    foreach x {*}{\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "}\n"
+        "proc f {} {\n"
+        "    # never closed\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [2, 4, 12]
+    tcl = (
+        "# a comment\n"
+        "set x [\n"
+        '    # say "hi\n'
+        "    list a]\n"
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 8]
+    tcl = (
+        "foreach a {1} b {\n"
+        "    # a list\n"
+        "} {\n"
+        "    # a comment\n"
+        "}\n"
+        "namespace eval n {list a} {\n"
+        "    # joined to the word before: an argument\n"
+        "}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+    tcl = (
+        'set x [string trim {"a} \\ "]\n'
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+        "# a comment\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [5, 6]
+    tcl = (
+        "foreach a 1 {b\n"
+        "    # a variable\n"
+        "} {1 2} {\n"
+        "    # a comment\n"
+        "} ;# the last word\n"
+        "namespace eval n {\n"
+        "    # joined to the next word\n"
+        "} {list a}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+
+
+def test_a_tcl_variable_name_holding_blanks_leaves_the_rest_as_code():
+    """`${...}` names any text: read as words, one with a `#` line or a space in it would make a
+    comment of a line that is not."""
+    from auryn.core.test_impact import inert_lines
+
+    lines = "set {\n# one\n} 1\nset {\n# two\n} 2\nputs ${\n# one\n}\n"
+    spaced = "set {my list} {1 2}\nforeach p ${my list} color {\n#fff\n} {\nputs $color\n}\n"
+    assert [sorted(inert_lines("a.tcl", tcl)) for tcl in (lines, spaced)] == [[10], [7]]
+
+
+def test_a_cython_docstring_or_tcl_comment_edit_is_documentation_not_code():
+    from auryn.core.test_impact import code_changes
+
+    def changes(path, old, new):
+        docs = set()
+        n = next(k for k, (a, b) in enumerate(zip(old, new)) if a != b)
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n + 1} +{n + 1} @@\n-{old[n]}\n+{new[n]}\n"
+        return code_changes(diff, lambda p: "\n".join(old), lambda p: "\n".join(new), docs), docs
+
+    for path in ("a.pyx", "a.pxd"):
+        head, body = "cdef inline int f(int x):", "    return x"
+        assert changes(path, [head, '    """a"""', body], [head, '    """b"""', body]) == ({}, {path})
+        # a directive is code, also without the file's text
+        old, new = ["# cython: cdivision=True"], ["# cython: cdivision=False"]
+        assert changes(path, old, new) == ({path: [(1, 1)]}, set())
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old[0]}\n+{new[0]}\n"
+        assert code_changes(diff, lambda p: None, lambda p: None) == {path: [(1, 1)]}
+    assert changes("a.tcl", ["proc f {} {", "    # a", "}"], ["proc f {} {", "    # b", "}"]) == ({}, {"a.tcl"})
+    assert changes("a.tcl", ["set l {", "    # a", "}"], ["set l {", "    # b", "}"]) == ({"a.tcl": [(2, 2)]}, set())
 
 
 def test_lint_attribute_change_is_not_code_but_derive_is():

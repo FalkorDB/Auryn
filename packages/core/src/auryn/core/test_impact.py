@@ -36,6 +36,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
 import json
@@ -1720,8 +1721,8 @@ def _is_doc(path: str) -> bool:
 
 # -- lines that cannot change behaviour -------------------------------------------------------------
 # Comment syntax per language. A language not listed has none known: only its blank lines are inert.
-_HASH = (".py", ".pyi", ".pyx", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".jl", ".toml", ".yaml",
-         ".yml", ".cmake", ".mk", ".ps1", ".nix", ".ex", ".exs", ".cr", ".nim", ".cfg", ".ini", ".conf")
+_HASH = (".py", ".pyi", ".pyx", ".pxd", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".jl", ".toml",
+         ".yaml", ".yml", ".cmake", ".mk", ".ps1", ".nix", ".ex", ".exs", ".cr", ".nim", ".cfg", ".ini", ".conf")
 _HASH_NAMES = ("Makefile", "Dockerfile", "CMakeLists.txt", "Gemfile", "Rakefile", "Vagrantfile")
 _SLASH = (".rs", ".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cu", ".cuh", ".java",
           ".kt", ".kts", ".scala", ".swift", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
@@ -1740,6 +1741,8 @@ def _syntax(path: str) -> str | None:
         return "slash"
     if low.endswith(_DASH):
         return "dash"
+    if low.endswith(".tcl"):
+        return "tcl"
     return None
 
 
@@ -1748,6 +1751,8 @@ def _code_lines(text: str, syntax: str | None, rust: bool) -> set[int]:
     small scanner, not a parser: where it could be wrong it errs toward code."""
     if syntax is None:
         return {k + 1 for k, ln in enumerate(text.split("\n")) if ln.strip()}
+    if syntax == "tcl":
+        return _tcl_code_lines(text)
     code: set[int] = set()
     line, i, n = 1, 0, len(text)
     depth = 0                   # inside /* */ (Rust nests them)
@@ -1806,6 +1811,119 @@ def _code_lines(text: str, syntax: str | None, rust: bool) -> set[int]:
                 quote, i = "'", i + 1
         else:
             i += 1
+    return code
+
+
+# Tcl: a `#` is a comment only where a command starts; anywhere else it is an argument, or data.
+_TCL_CONTINUED = re.compile(r"\\\r?\n")
+_TCL_COMMENT = re.compile(r"#(?:\\(?:\r\n|[\s\S])|[^\\\n])*")  # a backslash-newline continues it
+_TCL_COMMAND_END = re.compile(r"[ \t\r]*(?:[\n;]|\Z)")
+_TCL_BRACE = re.compile(r"\\[\s\S]|[{}]")
+# A variable name (`${...}`, `$array(...)`) holding what would end or open a word elsewhere.
+_TCL_ODD_NAME = re.compile(r"""\$(?:\{[^}]*[\s"\[\];]|(?:\w|::)*\((?:\\[\s\S]|\[[^\[\]]*\]|[^)\[\\])*?[\s";])""")
+# The built-ins whose braced word at this index is a script (see `_tcl_script_next` for the others).
+_TCL_BODY = {"proc": 3, "while": 2, "for": 4, "catch": 1, "try": 1}
+
+
+def _tcl_script_next(words: list[str], last: bool) -> bool:
+    """Whether a braced word following `words` in a Tcl command (`last`: ending it) is a script. Only
+    where a built-in says so: to any other command it may be data, whose `#` lines are no comments."""
+    if not words or "{*}" in words:
+        return False
+    n = len(words)
+    if words[0] == "if":
+        return n >= 2 and words[-1] != "elseif"
+    if words[0] in ("foreach", "lmap"):
+        return n >= 3 and last
+    if words[0] == "namespace":
+        return n == 3 and words[1] == "eval" and last
+    return _TCL_BODY.get(words[0]) == n
+
+
+def _tcl_brace_end(text: str, i: int, end: int) -> int | None:
+    """Just past the `}` closing the `{` at text[i]; None if nothing before `end` does. Tcl counts
+    every brace not escaped, those in comments and strings too."""
+    depth = 0
+    for m in _TCL_BRACE.finditer(text, i, end):
+        depth += {"{": 1, "}": -1}.get(m.group(), 0)
+        if depth == 0:
+            return m.end()
+    return None
+
+
+def _tcl_word_end(text: str, i: int, end: int) -> int:
+    """Just past the word starting at text[i]: braced, quoted or bare, with the `[...]` in it."""
+    if text[i] == "{":
+        return _tcl_brace_end(text, i, end) or end
+    closers = ['"'] if text[i] == '"' else []
+    quoted, start = bool(closers), i
+    i += quoted
+    while i < end:
+        ch = text[i]
+        if not closers and (ch in " \t\r\n;" or _TCL_CONTINUED.match(text, i)):
+            return i
+        if ch == "$" and _TCL_ODD_NAME.match(text, i, end):
+            return end  # not read: the rest is code
+        if ch == "\\":  # in `[...]` a quote or brace after an escaped blank is inside a word: not special
+            i += 3 if closers[-1:] == ["]"] and re.match(r'[ \t;\[]["{]', text[i + 1:i + 3]) else 2
+            continue
+        if closers and ch == closers[-1]:
+            closers.pop()
+            if quoted and not closers:
+                return i + 1
+        elif ch == "[":
+            closers.append("]")
+        elif ch == "#" and closers and closers[-1] == "]" and (
+                text[text.rfind("\n", 0, i) + 1:i].rstrip()[-1:] in ("", ";", "[")):
+            return end  # a comment in `[...]`: a quote or bracket in it pairs with nothing, so the rest is code
+        elif closers and closers[-1] == "]" and i > start and text[i - 1] in " \t\r\n;[":  # a word in `[...]`
+            if ch == "{":
+                i = _tcl_brace_end(text, i, end) or end
+                continue
+            if ch == '"':
+                closers.append('"')
+        i += 1
+    return end
+
+
+def _tcl_code_lines(text: str) -> set[int]:
+    """`_code_lines` for Tcl: reads its commands, and those of the braced scripts in them."""
+    code: set[int] = set()
+    starts = [0] + [m.end() for m in re.finditer("\n", text)]
+
+    def mark(lo: int, hi: int) -> None:
+        first = bisect.bisect_right(starts, lo)
+        code.update(first + k for k, ln in enumerate(text[lo:hi].split("\n")) if ln.strip())
+
+    scripts = [(0, len(text))]
+    while scripts:
+        i, end = scripts.pop()
+        words: list[str] = []  # of the command being read
+        while i < end:
+            ch = text[i]
+            if ch in " \t\r\n;":
+                if ch in "\n;":
+                    words = []
+                i += 1
+            elif m := _TCL_CONTINUED.match(text, i, end):
+                mark(i, i + 1)
+                i = m.end()
+            elif ch == "#" and not words:
+                m = _TCL_COMMENT.match(text, i, end)
+                if re.search(r"[{}\n]", m.group()):  # it changes how what follows is read
+                    mark(i, m.end())
+                i = m.end()
+            else:
+                j = _tcl_word_end(text, i, end)
+                if ch == "{" and _tcl_brace_end(text, i, end) and _tcl_script_next(
+                        words, bool(_TCL_COMMAND_END.match(text, j, end))):
+                    mark(i, i + 1)
+                    mark(j - 1, j)
+                    scripts.append((i + 1, j - 1))
+                else:
+                    mark(i, j)
+                words.append("{*}" if text.startswith("{*}", i) and j == i + 3 else text[i:j])
+                i = j
     return code
 
 
@@ -1873,6 +1991,8 @@ def _attr_end(lines: list[str], k: int, col: int, opener: str, closer: str, opti
 # A Go compiler directive is a comment that is code: `//go:build`, `// +build` (which files are
 # compiled), `//go:embed`, `//go:linkname`, ...
 _GO_DIRECTIVE = re.compile(r"\s*//(go:|\s*\+build\b)")
+# Cython's, read by its compiler and build: `# cython: boundscheck=False`, `# distutils: language = c++`
+_CYTHON_DIRECTIVE = re.compile(r"\s*#\s*(cython|distutils)\s*:")
 # The range `code_changes` adds for a Go file whose directives changed: the file may now be compiled
 # where it was not, or the other way round, so every test of its package is selected.
 BUILD_CONSTRAINTS = (0, 0)
@@ -1880,13 +2000,15 @@ BUILD_CONSTRAINTS = (0, 0)
 
 def inert_lines(path: str, text: str | None) -> set[int] | None:
     """Lines of a file that cannot change what a test does: blank lines, comments (not Go
-    directives), Python docstrings, lint suppressions. None without the text."""
+    or Cython directives), Python and Cython docstrings, lint suppressions. None without the text."""
     if text is None:
         return None
     lines = text.split("\n")
     code = _code_lines(text, _syntax(path), path.lower().endswith(".rs"))
     if path.endswith(".go"):
         code |= {k + 1 for k, ln in enumerate(lines) if _GO_DIRECTIVE.match(ln)}
+    if path.endswith((".pyx", ".pxd")):
+        code |= {k + 1 for k, ln in enumerate(lines) if _CYTHON_DIRECTIVE.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
     return out | _docstring_lines(path, text) | _lint_lines(path, lines)
 
@@ -1898,6 +2020,8 @@ def _inert_line(path: str, line: str) -> bool:
     if not s:
         return True
     if path.endswith(".go") and _GO_DIRECTIVE.match(line):
+        return False
+    if path.endswith((".pyx", ".pxd")) and _CYTHON_DIRECTIVE.match(line):
         return False
     if syn == "slash":
         return s.startswith("//") or s.startswith("/*") and s.endswith("*/")
@@ -2640,7 +2764,9 @@ def _python_header_lines(text: str | None) -> set[int]:
 
 
 def _docstring_lines(path: str, text: str | None) -> set[int]:
-    """Lines of a Python file's docstrings (module, class, function); empty for other languages."""
+    """Lines of a Python or Cython file's docstrings (module, class, function); empty for other languages."""
+    if text and path.endswith((".pyx", ".pxd")):
+        return _cython_docstring_lines(text)
     if not text or not path.endswith(".py"):
         return set()
     import ast
@@ -2656,6 +2782,36 @@ def _docstring_lines(path: str, text: str | None) -> set[int]:
             if (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
                     and isinstance(first.value.value, str)):
                 out.update(range(first.lineno, (first.end_lineno or first.lineno) + 1))
+    return out
+
+
+# What opens a block that may start with a docstring. Not an extern block: a string there is C code.
+_CYTHON_DOCUMENTED = re.compile(r"(async def|def|class|cp?def)\b(?!.*\bextern\b)")
+_PLAIN_STRING = re.compile(r"[rRuU]?[\"']")
+
+
+def _cython_docstring_lines(text: str) -> set[int]:
+    """`_docstring_lines` for Cython, which `ast` can't parse: the logical lines holding only a
+    string, first in the module or in a function's or class's block. What the tokenizer can't
+    read, and all after it, has none."""
+    import io
+    import tokenize
+
+    out: set[int] = set()
+    first, toks = True, []  # whether the next statement is the first of a block; its tokens
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if tok.type != tokenize.NEWLINE:
+                toks.append(tok)
+                continue
+            if first and all(t.type == tokenize.STRING and _PLAIN_STRING.match(t.string) for t in toks):
+                out.update(range(toks[0].start[0], toks[-1].end[0] + 1))
+            first = toks[-1].string == ":" and bool(_CYTHON_DOCUMENTED.match(" ".join(t.string for t in toks)))
+            toks = []
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
     return out
 
 
