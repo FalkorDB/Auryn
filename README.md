@@ -303,8 +303,8 @@ Omit `--host`/`--port` and it uses the backend from `auryn install`. Full refere
 
 - **Stuck, or just curious?** Ask in [GitHub Discussions](https://github.com/orgs/FalkorDB/discussions) or on the [FalkorDB Discord](https://discord.com/invite/TJ4SaPTptf).
 - **Auryn missed a caller, or named a wrong one?** [Open an issue](https://github.com/FalkorDB/Auryn/issues/new) with the function, the language and the caller you expected.
-- **Your language or your agent is missing?** Tell us in an issue, or add it: [Adding a language](docs/adding-a-language.md) goes through one line by line.
-- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of this page. The [changelog](CHANGELOG.md) says what changed.
+- **Your language or your agent is missing?** Tell us in an issue. Or add it yourself: [Adding a language](https://github.com/FalkorDB/Auryn/blob/main/docs/adding-a-language.md) is a worked example, line by line.
+- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of the GitHub page. The [changelog](https://github.com/FalkorDB/Auryn/blob/main/CHANGELOG.md) says what changed.
 
 ## Contributing
 
