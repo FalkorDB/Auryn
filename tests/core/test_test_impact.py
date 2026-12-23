@@ -5,6 +5,7 @@ fixture, over a small Python package ingested for real."""
 from __future__ import annotations
 
 import json
+import shutil
 import textwrap
 
 import git
@@ -368,6 +369,30 @@ def test_a_signature_that_runs_at_import_is_not_the_functions_code(tmp_path):
     assert test_impact.read_pytest_json(str(cov), str(tmp_path)) == {test: {"pkg/lib.py": {1, 9, 12, 15, 17, 18}}}
 
 
+def test_a_test_modules_own_import_time_lines_are_its_tests(tmp_path):
+    """Importing a test module always imports its own file first: its top-level lines (an import,
+    a constant) belong to its tests, not to every test. A library module first imported under it
+    still counts for every test (it runs once, under whichever test module comes first)."""
+    (tmp_path / "pkg" / "tests").mkdir(parents=True)
+    (tmp_path / "pkg" / "lib.py").write_text("A = 1\n")
+    (tmp_path / "pkg" / "tests" / "test_a.py").write_text("import pkg.lib\nN = 2\n\n\ndef test_x():\n    pass\n")
+    mod = "pkg/tests/test_a.py"
+    test = mod + "::test_x"
+    files = {str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [""]}},
+             str(tmp_path / mod): {"contexts": {"1": [""], "2": [""], "6": [f"{test}|run"]}}}
+    cov = tmp_path / "cov.json"
+    cov.write_text(json.dumps({"files": files}))
+    imports = tmp_path / "imports.json"
+    imports.write_text(json.dumps({"files": {
+        str(tmp_path / "pkg/lib.py"): {"contexts": {"1": [f"{mod}|import"]}},
+        str(tmp_path / mod): {"contexts": {"1": [f"{mod}|import"], "2": [f"{mod}|import"]}}}}))
+    everywhere: dict[str, set[int]] = {}
+    out = test_impact.read_pytest_json(str(cov), str(tmp_path), str(imports),
+                                       first_imports={mod: {mod, "pkg/lib.py"}}, everywhere=everywhere)
+    assert out == {test: {mod: {1, 2, 6}}}
+    assert everywhere == {"pkg/lib.py": {1}, mod: set()}
+
+
 GO_LIB = "package m\n\nfunc Helper(x int) int {\n\treturn x + 1\n}\n\nfunc Area(w, h int) int {\n\treturn Helper(w) * h\n}\n"
 GO_TEST = 'package m\n\nimport "testing"\n\nfunc TestArea(t *testing.T) {\n\tif Area(1, 2) != 4 {\n\t\tt.Fatal()\n\t}\n}\n'
 
@@ -416,6 +441,41 @@ def test_hunks_that_touch_only_comments_or_docstrings_are_not_code():
     go_old = {"m.py": "x = 1\n# a\n"}
     assert code(go_old, {"m.py": "x = 1\n# b\n"}) == {}
     assert code(go_old, {"m.py": "x = 2\n# a\n"}) == {"m.py": [(1, 1)]}
+
+
+def test_changes_report_the_files_whose_docstrings_or_comments_changed():
+    """`docs` collects the files where a docstring or a comment changed -- with code beside it or
+    not -- for the tests that check them; a blank line or a code-only change is no such change."""
+    import difflib
+    old = 'def f(x):\n    """Old doc."""\n    return x\n'
+
+    def docs(after, before=old, path="m.py"):
+        d = "\n".join(difflib.unified_diff(before.splitlines(), after.splitlines(), f"a/{path}", f"b/{path}",
+                                           n=0, lineterm=""))
+        found: set[str] = set()
+        test_impact.code_changes(d, {path: before}.get, {path: after}.get, docs=found)
+        return found
+
+    assert docs('def f(x):\n    """New doc."""\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """New doc."""\n    return x + 1\n') == {"m.py"}  # one hunk, code and doc
+    assert docs('def f(x):\n    """Old doc."""\n    # why\n    return x\n') == {"m.py"}
+    assert docs('def f(x):\n    """Old doc."""\n    return x + 1\n') == set()
+    assert docs('def f(x):\n    """Old doc."""\n\n    return x\n') == set()  # a blank line
+    assert docs("# Title\n\nMore text.\n", "# Title\n\nText.\n", "README.md") == set()  # prose is not code
+    # a diff with context lines: each changed line is placed by its own number
+    found = set()
+    after = 'def f(x):\n    """New doc."""\n    return x\n'
+    d = "\n".join(difflib.unified_diff(old.splitlines(), after.splitlines(), "a/m.py", "b/m.py", n=3, lineterm=""))
+    test_impact.code_changes(d, {"m.py": old}.get, {"m.py": after}.get, docs=found)
+    assert found == {"m.py"}
+    rs = "#[allow(unused)]\nfn f() {}\n"
+    assert docs(rs.replace("unused", "dead_code"), rs, "a.rs") == set()  # a lint suppression is not documentation
+    assert docs("/// Doc.\nfn f() {}\n", "/// Old.\nfn f() {}\n", "a.rs") == {"a.rs"}
+    # a deleted file's documentation went too
+    found: set[str] = set()
+    test_impact.code_changes("--- a/m.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-def f(x):\n-    \"\"\"Old doc.\"\"\"\n-    return x\n",
+                             {"m.py": old}.get, lambda p: None, docs=found)
+    assert found == {"m.py"}
 
 
 def test_added_code_counts_without_the_comments_and_blank_lines_beside_it():
@@ -503,6 +563,110 @@ def test_a_failed_run_keeps_the_tests_coverage_and_reruns_it(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).tests == {area: ["failed last run"]}
     test_impact.ingest_coverage(graph, {area: {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {5}}})
     assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_test_skipped_when_recorded_runs_until_a_recording_sees_it_run(graph, tmp_path):
+    """A test every case of which was skipped (a platform, a missing dependency) ran none of what it
+    tests: no change can be told to need it, so every selection runs it -- the test jobs may have
+    what the recording lacked. A run that sees it run clears that."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    assert ["test_area", "helper"] in _covers(graph)  # a skip ran nothing: its earlier coverage stays
+    # marked by its id without a parameter case: every case of it was skipped
+    test_impact.ingest_coverage(graph, {area + "[1]": {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    # a resync rebuilding its file keeps the mark
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_skipped")
+    test_impact.restore_coverage(graph, snap)
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
+    """`pytest.mark.skip` / `@Disabled` switch a test off everywhere: its skip says nothing of what
+    the recording's environment lacked, so it isn't run on every pull request. A conditional skip
+    (`skipif`) is; so is one whose class is disabled only conditionally."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    for decorators, rerun in ((["pytest.mark.skip(reason='broken')"], False), (["unittest.skip('x')"], False),
+                              (["pytest.mark.skipif(sys.platform == 'win32', reason='posix')"], True),
+                              (["pytest.mark.parametrize('x', [1])"], True),
+                              (["skip"], True)):  # a bare name may alias a conditional skip
+        graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.decorators = $d", {"d": decorators})
+        test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+        assert (area in test_impact.select_tests(graph, {}).tests) is rerun, decorators
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' REMOVE t.decorators SET t.annotations = ['Disabled']")
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path):
+    """One node can stand for several runner ids (a test method inherited by two subclasses). One
+    of them skipped keeps the mark until a run sees each id run: a run of the other one only, or
+    a run seen in the junit report with no coverage context of its own, says nothing of the first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"],
+                                                         area + "_gpu": ["skipped when recorded"]}
+    # `area` ran again, but not `area_gpu`, whose own run is unknown: the mark stays
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
+                {"a": area, "b": area + "_gpu"})
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area])
+    assert area in test_impact.select_tests(graph, {}).tests
+    # both seen to run, one with no coverage context of its own: the mark goes
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area, area + "_gpu"])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_skipped_test_seen_to_run_without_coverage_loses_its_mark(graph, tmp_path):
+    """A test that ran none of the project's code has no coverage context, so it is not in the
+    coverage: its junit outcome (`measured`) still clears a skipped mark."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"]}
+    test_impact.ingest_coverage(graph, {}, measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+    # two runners: one skipped it, the other ran it -- it ran
+    test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, unmeasured=[area], measured=[area])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_run_skipping_one_id_of_an_inherited_test_keeps_its_coverage(graph, tmp_path):
+    """Two subclasses share a test method (one node, two runner ids). A run that ran one and skipped
+    the other adds the one's coverage; what the other covered when it last ran stays."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(TESTS + "\n\nclass TestMore(TestShapes):\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("sub", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    base, sub = "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::TestMore::test_perimeter"
+    test_impact.ingest_coverage(graph, {base: COVERAGE[base], sub: COVERAGE[base]}, measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    # iterators, as a caller may pass them: each is read more than once
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {}},
+                                unmeasured=iter([sub]), measured=iter([base]))
+    assert ["test_perimeter", "perimeter"] in _covers(graph)
+    assert sub in test_impact.select_tests(graph, {}).tests
+    # both ran: the run replaces what they covered
+    test_impact.ingest_coverage(graph, {base: {"pkg/tests/test_lib.py": {10}}, sub: {"pkg/tests/test_lib.py": {10}}},
+                                measured=[base, sub])
+    assert ["test_perimeter", "perimeter"] not in _covers(graph)
 
 
 def test_coverage_follows_a_function_whose_id_changed(graph, tmp_path):
@@ -2101,6 +2265,67 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
         assert (sel.tests, sel.run_all) == ({}, []), path
 
 
+@pytest.mark.parametrize("path", [
+    "build_tools/github/pylatest_conda_forge_mkl_linux-64_conda.lock", "build_tools/github/debian_32bit_lock.txt",
+    "ci/requirements.txt", "ci/requirements-dev.in", "ci/test_requirements.txt", "ci/constraints.txt",
+    "ci/environment.yml", "ci/py312_environment.yml", "ci/Pipfile.lock", "tools/uv.lock", "ci/poetry.lock",
+    "ci/requirements3.txt", "ci/constraints312.txt", "ci/environment312.yml", "ci/conda-lock.yml",
+    "docs/requirements.txt", "docs/uv.lock", "ci/_lock.txt"])
+def test_a_dependency_lock_or_spec_anywhere_runs_every_test(graph, tmp_path, path):
+    """A CI job installs the tests' environment from it: a change may break any test, wherever the
+    file is -- not only the tests of its folder, nor none for a folder no test reads."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {path: [(1, 1)]})
+    assert sel.run_all == [path]
+
+
+def test_a_nested_javascript_lockfile_it_cant_read_keeps_its_folders_tests(graph, tmp_path):
+    """A JavaScript lockfile whose old side or format can't be read: its folder's tests, as
+    before -- not every test, the rule for the other dependency files."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    sel = test_impact.select_tests(graph, {"pkg/tests/yarn.lock": [(1, 1)]})
+    assert (sorted(sel.tests), sel.run_all) == (
+        ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"], [])
+
+
+@pytest.mark.parametrize("path", ["ci/clock.txt", "ci/deadlock.yml", "ci/blocks.yml", "ci/scripts/gate.yml",
+                                  "ci/lock.json", "ci/lock_data.json", "ci/environments.md"])
+def test_a_name_merely_containing_lock_is_not_a_dependency_file(graph, tmp_path, path):
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    assert test_impact.select_tests(graph, {path: [(1, 1)]}).run_all == []
+
+
+def test_a_test_modules_top_level_change_selects_its_tests_and_its_importers(graph, tmp_path):
+    """A changed import or constant at a test module's top level, or a function it runs there
+    (`LIMIT = make_limit()`): its own tests (its import ran it) and the tests of a test module
+    importing it (that import found it loaded: coverage can't tell), not every test."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(
+        "import os\n" + TESTS + "\n\ndef make_limit():\n    return 3\n\n\nLIMIT = make_limit()\n")
+    (root / "pkg" / "tests" / "test_uses.py").write_text(
+        "from pkg.tests.test_lib import LIMIT\n\n\ndef test_limit():\n    assert LIMIT == 3\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("def test_other():\n    assert True\n")
+    repo.git.add(A=True)
+    repo.index.commit("tests", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    # test_lib.py's import ran lines 1, 2, 15 (make_limit's body) and 18: its own test's (read_pytest_json)
+    cov = {"pkg/tests/test_lib.py::test_area": {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {1, 2, 6, 15, 18}},
+           "pkg/tests/test_uses.py::test_limit": {"pkg/tests/test_uses.py": {1, 5}},
+           "pkg/tests/test_other.py::test_other": {"pkg/tests/test_other.py": {2}}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    for line in (1, 15, 18):  # the import, the helper's body, the constant
+        sel = test_impact.select_tests(graph, {"pkg/tests/test_lib.py": [(line, line)]}, source_root=str(root))
+        assert sel.run_all == [], line
+        assert {"pkg/tests/test_lib.py::test_area", "pkg/tests/test_uses.py::test_limit"} <= set(sel.tests), line
+        assert not any(t.startswith("pkg/tests/test_other.py") for t in sel.tests), line
+
+
 def test_code_in_a_file_no_coverage_run_measured_selects_the_tests_importing_it(graph, tmp_path):
     """A test helper the coverage never saw run (it runs in the test runner's own process, the run
     measured the application's): its callers may be missing from CALLS (a call through an untyped
@@ -2541,3 +2766,333 @@ def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_pa
     assert inner.run_all == [] and sorted(inner.tests) == [
         "pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
 
+
+_CYTHON = """\
+cimport numpy as cnp
+import numpy as np
+DOC = \"\"\"
+# data, not a comment
+\"\"\"
+FDOC = f\"\"\"{DOC}
+# formatted data
+\"\"\"
+
+cnp.import_array()
+cdef int N = 5
+
+if N > 3:
+    LIMIT = 2
+
+cdef extern from "math.h":
+    double fabs(double x)
+
+cdef enum:
+    CHECK_FREQ = 10
+
+ctypedef double DTYPE_t
+cdef double SCRATCH
+cpdef double scale(double x, double f=2.0):
+    return x * f
+
+cdef inline double clip(
+    double x,  # x = the value, unbounded
+) noexcept nogil:
+    if x > 0:
+        return x
+    return 0.0
+
+
+cdef class Solver:
+    cdef double tol
+    SCALE = 2
+
+    def run(self, double x):
+        with nogil:
+            x = clip(x)
+        return x * (
+            self.tol
+        )
+
+
+def enet(double x):
+    \"\"\"A docstring
+    spread over lines.\"\"\"
+    return x + 1
+"""
+
+
+def test_cython_function_bodies_are_told_from_code_run_at_import():
+    """From the block structure (indentation, brackets, strings over lines): a function's body, and
+    C-only declarations (a `cdef` function's header, C enums, extern blocks, `ctypedef`, a C
+    variable without a value), change only what the compiled code does when called; a `def` or
+    `cpdef` header (its defaults), a class body, a block at the top (`if`), a value assigned at the
+    top, run at import."""
+    lines = _CYTHON.split("\n")
+    narrowable = {lines[n - 1].strip() for n in test_impact._function_lines(_CYTHON)}
+    assert {"if x > 0:", "return x", "return 0.0", "with nogil:", "x = clip(x)", "return x * (", "self.tol",
+            ")", "return x + 1", "spread over lines.\"\"\"", "return x * f",
+            'cdef extern from "math.h":', "double fabs(double x)", "cdef enum:", "CHECK_FREQ = 10",
+            "ctypedef double DTYPE_t", "cdef double SCRATCH", "cdef inline double clip(", "double x,  # x = the value, unbounded",
+            ") noexcept nogil:", "cdef double tol"} <= narrowable
+    for at_import in ("cnp.import_array()", "cdef int N = 5", "LIMIT = 2", "SCALE = 2", "cdef class Solver:",
+                      "def run(self, double x):", "def enet(double x):", "cpdef double scale(double x, double f=2.0):"):
+        assert at_import not in narrowable, at_import
+    assert test_impact._function_lines("def f(:\n  x = '\n") is None  # unreadable: nothing is narrowable
+
+
+@pytest.mark.parametrize(("source", "changed", "reached"), [
+    # a function the module's import calls, directly or through another: its body runs at import
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = initialize()\n", 2, True),
+    ("def helper():\n    return 1\n\n\ndef initialize():\n    return helper()\n\n\nSTATE = 1\n", 2, False),
+    ("def f():\n    return 1\n\n\nFUNCS = [f]\n", 2, True),                     # handed on at import
+    ("def f(x=None):\n    return 1\n\n\ndef g(y=f()):\n    return y\n", 2, True),  # a default calls it
+    ("cdef enum:\n    FREQ = 10\n\nN = FREQ * 2\n", 2, True),                       # a C constant used at import
+    ("cdef enum:\n    FREQ = 10\n\n\ndef f():\n    return FREQ\n", 2, False),       # used only when called
+    # C code in an extern block: what it declares (`fetch`) counts, not every word in it (`x`)
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "def f(x):\n    return x\n", 3, False),
+    ('cdef extern from *:\n    """\n    #define FETCH(x) x\n    """\n    void fetch "FETCH"(const void* x) nogil\n\n\n'
+     "fetch(NULL)\n", 3, True),
+    # an extern block's own keywords aren't names it declares (`from` is in the import too)
+    ('from libc.math import sqrt\n\ncdef extern from "lib.h":\n    int count\n', 4, False),
+])
+def test_a_cython_change_the_import_reaches_runs_at_import(source, changed, reached):
+    assert test_impact._changes_reached_at_import(source, {changed}) is reached
+
+
+def _cython_project(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root in (old, new):
+        (root / "pkg").mkdir(parents=True)
+        (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
+        (root / "pkg" / "solver.py").write_text(
+            "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef scale(x):\n    return 2 * x\n")
+        (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    return old, new
+
+
+def _change(root, old, new):
+    p = root / "pkg" / "_fast.pyx"
+    p.write_text(p.read_text().replace(old, new))
+
+
+@pytest.mark.parametrize(("old", "new", "narrowed"), [
+    ("    return x + 1\n", "    return x + 2\n", True),                 # inside a function
+    ("            self.tol\n", "            self.tol * 2\n", True),     # a method, mid-expression
+    ("    return x + 1\n", "    x += 1\n    return x\n", True),        # lines added in a body
+    ("cdef int N = 5\n", "cdef int N = 6\n", False),                    # run at import
+    ("    LIMIT = 2\n", "    LIMIT = 3\n", False),                      # indented, still at import
+    ("    SCALE = 2\n", "    SCALE = 3\n", False),                      # a class body
+    ("def enet(double x):", "def enet(double x, double y=0):", False),  # a header: defaults run at import
+    ("    CHECK_FREQ = 10\n", "    CHECK_FREQ = 20\n", True),            # a C enum's value: compiled in
+    (") noexcept nogil:", ") except -1 nogil:", True),                  # a cdef function's header
+    ("cnp.import_array()\n", "", False),                                # removed at import: the old side's
+    ("# data, not a comment", "# other data", False),                  # a string's line, not a comment
+    ("# formatted data", "# other formatted data", False),            # an f-string's line, at import
+    ("    return x + 1\n", "    return x + 1\n# a note\n", None),       # nothing that runs changed
+])
+def test_a_cython_change_is_narrowed_only_inside_function_bodies(tmp_path, old, new, narrowed):
+    old_root, new_root = _cython_project(tmp_path)
+    _change(new_root, old, new)
+    olds, news = test_impact._changed_lines((old_root / "pkg/_fast.pyx").read_text(),
+                                            (new_root / "pkg/_fast.pyx").read_text())
+    if narrowed is None:
+        assert not (olds or news)
+        return
+    inside = (olds <= test_impact._function_lines((old_root / "pkg/_fast.pyx").read_text())
+              and news <= test_impact._function_lines((new_root / "pkg/_fast.pyx").read_text()))
+    assert inside is narrowed
+
+
+def test_a_cython_change_selects_as_if_the_python_code_running_it_changed(graph, tmp_path):
+    """Coverage can't see into a compiled module; the graph knows who runs it. A change inside a
+    `.pyx` function selects as if the Python code calling or importing it had changed -- not the
+    folder's or every test. Anything that may run at import, another Cython source naming it, or a
+    side whose files can't be listed: the rules for a file nothing covers, as before."""
+    root, repo = _repo(tmp_path)
+    old_root = tmp_path / "old"
+    (root / "pkg" / "_fast.pyx").write_text(_CYTHON)
+    (root / "pkg" / "solver.py").write_text(
+        "from pkg._fast import enet\n\n\ndef solve(x):\n    return enet(x)\n\n\ndef twice(x):\n    return 2 * x\n")
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    (root / "pkg" / "tests" / "test_solver.py").write_text(
+        "from pkg.solver import solve, twice\nfrom pkg.other import other\n\n\n"
+        "def test_solve():\n    assert solve(1) == 2\n\n\ndef test_twice():\n    assert twice(1) == 2\n\n\n"
+        "def test_other():\n    assert other(1) == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("cython", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    cov = dict(COVERAGE)
+    cov["pkg/tests/test_solver.py::test_solve"] = {"pkg/solver.py": {5}, "pkg/tests/test_solver.py": {6}}
+    cov["pkg/tests/test_solver.py::test_twice"] = {"pkg/solver.py": {9}, "pkg/tests/test_solver.py": {10}}
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {2}, "pkg/tests/test_solver.py": {14}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    import shutil
+    shutil.copytree(root, old_root, ignore=shutil.ignore_patterns(".git"))
+    _change(root, "    return x + 1\n", "    return x + 2\n")
+    line = _CYTHON.split("\n").index("    return x + 1") + 1
+    run = lambda src=str(root): test_impact.select_tests(graph, {"pkg/_fast.pyx": [(line, line)]},  # noqa: E731
+                                                         source_root=src, old_root=str(old_root))
+    users = ["pkg/tests/test_solver.py::test_solve", "pkg/tests/test_solver.py::test_twice"]
+
+    def narrowed(sel) -> bool:
+        """Selected through the code running it; not by the rules for a file nothing covers (whose
+        reasons name the .pyx). Either way, every user's tests."""
+        assert set(users) <= set(sel.tests) or sel.run_all, sel
+        return not sel.run_all and not any("_fast.pyx" in r for rs in sel.tests.values() for r in rs)
+    sel = run()
+    assert narrowed(sel) and sorted(sel.tests) == users
+    # a Python file with the word in a comment only: not a user
+    (root / "pkg" / "other.py").write_text("# faster than _fast\ndef other(x):\n    return x\n")
+    assert narrowed(run()) and sorted(run().tests) == users
+    (root / "pkg" / "other.py").write_text("def other(x):\n    return x\n")
+    # the CLI's reader of a commit lists its files; one that can't: not narrowed
+    reader = lambda p: test_impact._read(str(root), p)  # noqa: E731
+    assert not narrowed(run(reader))
+    reader.files = lambda: test_impact._source_files(str(root))
+    assert narrowed(run(reader))
+
+    def broken():
+        raise OSError("git ls-tree failed")
+
+    reader.files = broken  # a listing that fails: not narrowed, no error
+    assert not narrowed(run(reader))
+    # a function the module's own import calls: not narrowed
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text() + "\nSTATE = enet(0)\n")
+    assert not narrowed(run())
+    for side in (root, old_root):
+        f = side / "pkg" / "_fast.pyx"
+        f.write_text(f.read_text().replace("\nSTATE = enet(0)\n", ""))
+    assert narrowed(run())
+    # a change run at import: not narrowed
+    _change(root, "cdef int N = 5\n", "cdef int N = 6\n")
+    n = _CYTHON.split("\n").index("cdef int N = 5") + 1
+    assert not narrowed(test_impact.select_tests(graph, {"pkg/_fast.pyx": [(n, n)]}, source_root=str(root),
+                                                 old_root=str(old_root)))
+    _change(root, "cdef int N = 6\n", "cdef int N = 5\n")
+    assert narrowed(run())
+    # a Python file importing it another way (`from pkg import _fast`, `getattr`): its functions too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast\n\n\ndef other(x):\n    return getattr(_fast, 'enet')(x)\n")
+    _ingest(graph, root)
+    cov["pkg/tests/test_solver.py::test_other"] = {"pkg/other.py": {5}, "pkg/tests/test_solver.py": {14}}
+    test_impact.ingest_coverage(graph, cov, everywhere={}, complete=True)
+    sel = run()
+    assert narrowed(sel) and sorted(sel.tests) == sorted([*users, "pkg/tests/test_solver.py::test_other"])
+    # ... used at import (a default), or re-exported by a package: not narrowed
+    plain = {"pkg/other.py": "def other(x):\n    return x\n", "pkg/__init__.py": "", "pkg/consumer.py": None}
+    for f, text in (("pkg/other.py", "from pkg import _fast\n\n\ndef other(x, f=_fast.enet):\n    return f(x)\n"),
+                    ("pkg/other.py", "from pkg import _fast\n\n\ndef other(x) -> _fast.enet(1):\n    return x\n"),
+                    ("pkg/other.py", "from pkg._fast import *\n\n\ndef other(x):\n    return x\n"),
+                    ("pkg/other.py", "import importlib\n\n\ndef other(x):\n    return importlib.import_module('pkg._fast')\n"),
+                    ("pkg/__init__.py", "from pkg._fast import enet\n"),
+                    ("pkg/__init__.py", "from . import _fast as extension\n"),
+                    ("pkg/consumer.py", "from pkg.solver import enet\n"),  # solver's import, re-exported
+                    ("pkg/consumer.py", "from pkg.solver import *\n")):    # ... through a wildcard
+        (root / f).write_text(text)
+        assert not narrowed(run()), text
+        if plain[f] is None:
+            (root / f).unlink()
+        else:
+            (root / f).write_text(plain[f])
+    assert narrowed(run())
+    # the module itself bound under another name: followed too
+    (root / "pkg" / "other.py").write_text("from pkg import _fast as backend\n\n\ndef other(x):\n    return x\n")
+    assert narrowed(run())
+    (root / "pkg" / "consumer.py").write_text("from pkg.other import backend\n")
+    assert not narrowed(run())
+    (root / "pkg" / "consumer.py").unlink()
+    (root / "pkg" / "other.py").write_text(plain["pkg/other.py"])
+    # a test file naming it at import (`parametrize`) hands it to its own tests: still narrowed;
+    # one running it at import makes a value other test files may import: not narrowed
+    test_file = root / "pkg" / "tests" / "test_solver.py"
+    kept = test_file.read_text()
+    test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nLIMIT = enet(1)\n")
+    assert not narrowed(run())
+    test_file.write_text(kept + "\n\nfrom pkg import _fast\nLIMIT = getattr(_fast, 'enet')(1)\n")
+    assert not narrowed(run())
+    test_file.write_text(kept + "\n\nfrom pkg._fast import enet\nFUNCS = [enet]\n")
+    assert narrowed(run())
+    more = root / "pkg" / "tests" / "test_more.py"  # ... unless another module imports from that test file
+    more.write_text("from pkg.tests.test_solver import FUNCS\n")
+    assert not narrowed(run())
+    more.unlink()
+    # another Cython source naming it in a comment or a string: still narrowed
+    (root / "pkg" / "_other.pyx").write_text("# unlike _fast, this one\ncdef str NOTE = 'see _fast'\n")
+    assert narrowed(run())
+    # naming it in code (a cimport) or including its file: not narrowed
+    (root / "pkg" / "_other.pyx").write_text("# see _fast.pyx\n")  # its file name in a comment
+    assert narrowed(run())
+    for text in ("from pkg._fast cimport clip\n", "from pkg cimport _fast\n", 'include "_fast.pyx"\n',
+                 'include \\\n    "_fast.pyx"\n'):
+        (root / "pkg" / "_other.pyx").write_text(text)
+        assert not narrowed(run()), text
+
+
+
+
+@pytest.mark.parametrize("calls", ["@pytest.mark.parametrize('x', [_case()])\ndef test_new(x):\n    assert area(x)\n",
+                                   "def test_new():\n    assert area(_case())\n"])
+def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, calls):
+    """A new test module's helper, run at import (a parametrize argument) or by its tests: no
+    recorded test reaches it, but its own new tests run it -- not every test of its folder, nor
+    (that folder's code running once per process) the whole suite. Whichever comes first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "import pytest\nfrom pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\n" + calls)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 12)]}, str(root), old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
+
+
+def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
+    """A constant in a script no coverage run measured and nothing imports (run as a process),
+    its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
+    root, _ = _repo(tmp_path)
+    (root / "pkg" / "tools").mkdir()
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 3\n\n\ndef main():\n    return LIMIT\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tools" / "run.py").write_text("LIMIT = 4\n\n\ndef main():\n    return LIMIT\n")
+    sel = test_impact.select_tests(graph, {"pkg/tools/run.py": [(1, 1)]}, str(root), old_root=str(tmp_path / "old"))
+    assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_an_imported_helper_of_a_new_test_module_is_not_flagged_before_its_tests(graph, tmp_path):
+    """A new test module's helper that another module imports, defined before the tests that run
+    it: not flagged as code no test runs, whichever is looked at first."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_new.py").write_text(
+        "from pkg.lib import area\n\n\ndef _case():\n    return 2\n\n\ndef test_new():\n    assert area(_case())\n")
+    (root / "pkg" / "tests" / "test_other.py").write_text("import pkg.tests.test_new\n\n\ndef test_other():\n    pass\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 9)], "pkg/tests/test_other.py": [(1, 5)]},
+                                   str(root), old_root=str(tmp_path / "old"))
+    assert "pkg/tests/test_new.py::test_new" in sel.tests and sel.uncovered == [] and sel.run_all == []
+
+
+@pytest.mark.parametrize("order", ["_a, _b", "_b, _a"])
+def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, tmp_path, order):
+    """Two changed helpers no test calls, in a test module no coverage run measured: both are
+    reported, whichever comes first -- the folder fallback of one selecting the module's tests
+    doesn't stand in for the other."""
+    root, _ = _repo(tmp_path)
+    first, second = order.split(", ")
+    body = lambda v: f"def {first}():\n    return {v}\n\n\ndef {second}():\n    return {v}\n\n\ndef test_ok():\n    pass\n"
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(1))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "pkg" / "tests" / "test_extra.py").write_text(body(2))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_extra.py": [(2, 2), (6, 6)]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]
