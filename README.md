@@ -61,11 +61,11 @@ flowchart LR
 Two commands, zero infrastructure. You'll be looking at a real graph in about a second. [uv](https://docs.astral.sh/uv/) brings its own Python 3.12, so this works whatever Python your system has.
 
 ```bash
-uv tool install --python 3.12 "falkordb-auryn[embedded]"
+uv tool install --python 3.12 falkordb-auryn
 auryn quickstart
 ```
 
-No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install "falkordb-auryn[embedded]"`.
+No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install falkordb-auryn`.
 
 If your shell cannot find `auryn`, run it by its full path this once: `~/.local/bin/auryn quickstart`. To fix it for good, run `uv tool update-shell` and open a new terminal.
 
@@ -85,7 +85,7 @@ Find a path between any two symbols and the viewer shows every hop, with the edg
 
 The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
 
-> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database comes with the `embedded` extra (without it, it is fetched on first `auryn quickstart`) on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
+> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The local database is downloaded by `auryn install` when you pick **Local** or by the first `auryn quickstart`, on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. With uv 0.12.14 or newer, `uv tool upgrade` keeps the local database that `auryn install` added; with an older uv, run `auryn install` again after an upgrade. For an install that must work offline, include the DB up front: `uv tool install --python 3.12 "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
 
 ## Connect your agent
 
@@ -97,7 +97,7 @@ auryn install
 
 It asks a few short questions, and Enter takes each default:
 
-- the FalkorDB backend: **local** (bundled server, starts on demand) or **remote** (host, port, credentials);
+- the FalkorDB backend: **local** (setup downloads the database; it starts on demand) or **remote** (host, port, credentials);
 - how to keep the graph fresh: on commit, on save, or manual;
 - whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
 - whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).

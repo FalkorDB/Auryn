@@ -8,8 +8,8 @@ integration. Mirrors Graphify's Developers/Quickstart/Docs pages.*
 ## Install
 
 ```bash
-# 1. Install the CLI (bundled local database included)
-uv tool install --python 3.12 "falkordb-auryn[embedded]"   # or, on Python 3.12+: pipx install "falkordb-auryn[embedded]"
+# 1. Install the CLI
+uv tool install --python 3.12 falkordb-auryn   # or, on Python 3.12+: pipx install falkordb-auryn
 
 # 2. Inside your repo: register it with your coding agent, pick a backend, index the repo
 auryn install
@@ -18,8 +18,8 @@ auryn install
 `auryn install` asks a few short questions, and Enter takes each default:
 
 - **How should it run FalkorDB?** **Local (recommended)** — a bundled, serverless database
-  (falkordb-lite) that starts on demand: no server, no Docker, no account. Or **Remote** — an
-  existing/shared FalkorDB (host, port, credentials).
+  (falkordb-lite) that setup downloads and that starts on demand: no server, no Docker, no
+  account. Or **Remote** — an existing/shared FalkorDB (host, port, credentials).
 - **When should the graph be refreshed?** On commit (default), on save, or manually.
 - **Collect full Git history and public GitHub data?** Off by default.
 - **Index this repo now?** Yes by default, when it runs inside a git repository.
@@ -46,7 +46,7 @@ Prerequisites: `uv` (or `pipx`/`pip`). Local backend has a wheel for Linux and m
 ### 1. Install and register
 
 ```bash
-uv tool install --python 3.12 "falkordb-auryn[embedded]"
+uv tool install --python 3.12 falkordb-auryn
 cd ~/work/acme-app
 auryn install          # choose "Local", let it register with Claude Code and index this repo
 ```
