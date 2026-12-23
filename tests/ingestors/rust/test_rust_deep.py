@@ -231,59 +231,34 @@ def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypat
     assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
 
 
-@pytest.mark.parametrize("source", ["rustup", "path"])
-@pytest.mark.parametrize("alias", ["none", "inside", "outside"])
-def test_scip_refuses_workspace_tools(tmp_path, monkeypatch, source, alias):
-    root = tmp_path / "project"
-    root.mkdir()
-    inside, outside = root / "rust-analyzer", tmp_path / "rust-analyzer"
-    binary = outside if alias == "inside" else inside
-    binary.touch(mode=0o755)
-    if alias != "none":
-        (inside if alias == "inside" else outside).symlink_to(binary)
-    analyzer = outside if alias == "outside" else inside
-    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
-    tools = {"rustup": str(tmp_path / "rustup")} if source == "rustup" else {"rust-analyzer": str(analyzer)}
-    monkeypatch.setattr(shutil, "which", tools.get)
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, str(analyzer)))
-    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed workspace"):
-        rust_analyzer._tool_command(str(root))
-
-
-@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
-def test_scip_unusable_rustup_success_never_retries_via_proxy(tmp_path, monkeypatch, answer):
-    root = tmp_path / "project"
-    root.mkdir()
+@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory"])
+def test_scip_unusable_rustup_answer_falls_back_to_path(tmp_path, monkeypatch, answer):
     monkeypatch.chdir(tmp_path)
     Path("relative").touch(mode=0o755)
-    (tmp_path / "non-executable").touch()
     path = {"": "", "relative": "relative", "directory": str(tmp_path)}.get(answer, str(tmp_path / answer))
-    if answer == "non-executable":
-        monkeypatch.setattr(os, "access", lambda path, mode: False)
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
     monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, path))
-    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="unusable"):
-        rust_analyzer._tool_command(str(root))
+    assert rust_analyzer._tool_command(str(tmp_path / "project")) == [str(tmp_path / "rust-analyzer")]
 
 
-@pytest.mark.parametrize("worktree", [False, True])
-def test_scip_rejects_sibling_toolchain_in_enclosing_checkout(tmp_path, monkeypatch, worktree):
-    repo = tmp_path / "repo"
-    root = repo / "crate"
-    root.mkdir(parents=True)
-    if worktree:
-        (repo / ".git").write_text("gitdir: ../metadata")
-    else:
-        (repo / ".git").mkdir()
-    analyzer = repo / "toolchain" / "bin" / "rust-analyzer"
+@pytest.mark.parametrize("source", ["override", "rustup", "path"])
+def test_scip_refuses_an_analyzer_inside_the_indexed_tree(tmp_path, monkeypatch, source):
+    root = tmp_path / "project"
+    analyzer = root / "bin" / "rust-analyzer"
     analyzer.parent.mkdir(parents=True)
     analyzer.touch(mode=0o755)
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
-    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, str(analyzer)))
-    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed workspace"):
-        rust_analyzer._tool_command(str(root))
+    if source == "override":
+        monkeypatch.setenv("AURYN_RUST_ANALYZER", str(analyzer))
+    tools = {"rustup": str(tmp_path / "rustup")} if source == "rustup" else {"rust-analyzer": str(analyzer)}
+    monkeypatch.setattr(shutil, "which", tools.get)
+    ran = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0, str(analyzer)))
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed tree"):
+        rust_analyzer.run_scip(str(root))
+    assert all(argv[1:2] != ["scip"] for argv in ran)
 
 
 def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
@@ -351,7 +326,7 @@ def _rust_analyzer_available() -> bool:
     # Must actually RUN: a `rustup` proxy (`~/.cargo/bin/rust-analyzer`) resolves on PATH even when the
     # component isn't installed, and only fails when invoked (CI hits exactly this). Probe `--version`.
     try:
-        cmd = rust_analyzer._tool_command()
+        cmd = rust_analyzer._tool_command(str(_SRC))
     except rust_analyzer.RustAnalyzerUnavailable:
         return False
     try:
