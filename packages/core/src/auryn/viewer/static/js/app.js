@@ -768,6 +768,7 @@ const COMMUNITY_LEGEND_MAX = 14;
 const llmCommunityNames = new Map(); // community id -> AI label
 let communitySeq = 0;
 const COMMUNITY_BATCH = 2000; // the most ids a public viewer takes in one request
+const COMMUNITY_BATCH_BYTES = 512 * 1024;
 let communityRecolorTimer = null;
 
 function dirOfNode(node) {
@@ -828,8 +829,16 @@ async function applyCommunityColoring() {
   // whole graph (ids only narrow what comes back), so the batches' assignments merge as they are.
   const ids = view.nodeIds();
   const parts = [];
-  for (let i = 0; i < ids.length; i += COMMUNITY_BATCH) parts.push(Api.communities(state.graphName, ids.slice(i, i + COMMUNITY_BATCH)));
-  const answers = await Promise.all(parts);
+  let batch = [], bytes = 0;
+  for (const id of ids) {  // at most COMMUNITY_BATCH ids, and well inside a public viewer's 1 MiB body
+    if (batch.length && (batch.length === COMMUNITY_BATCH || bytes + id.length > COMMUNITY_BATCH_BYTES)) {
+      parts.push(batch); batch = []; bytes = 0;
+    }
+    batch.push(id); bytes += id.length + 4;
+  }
+  if (batch.length) parts.push(batch);
+  const answers = [];  // one at a time: each runs detection over the whole graph
+  for (const part of parts) answers.push(await Api.communities(state.graphName, part));
   const data = { communities: Object.assign({}, ...answers.map((a) => a.communities)), community_count: 0 };
   data.community_count = new Set(Object.values(data.communities)).size; // across every batch
   // Abort if superseded by a newer call, or the user toggled the mode off while
