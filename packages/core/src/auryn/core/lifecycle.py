@@ -389,10 +389,15 @@ def index_command(work_tree) -> tuple[str, str, list[str]]:
 # What the detached process of an index runs (see index_in_background): the command it is given,
 # and then one last line under that run's mark. The log is shared by every run and the command
 # says nothing once it has died, so without this line its reader can't tell this run's end from an
-# earlier run's, or a failed run from one still running.
+# earlier run's, or a failed run from one still running. A command that can't be started is a
+# failed run like any other: the line is written for it too, after one that says why.
 _RUN_AND_MARK = (
     "import subprocess, sys\n"
-    "code = subprocess.call(sys.argv[2:])\n"
+    "try:\n"
+    "    code = subprocess.call(sys.argv[2:])\n"
+    "except OSError as e:\n"
+    "    print(f'Could not start the index: {e}', flush=True)\n"
+    "    code = 1\n"
     "print(f'--- {sys.argv[1]} ' + ('done' if code == 0 else f'failed (exit code {code})'), flush=True)\n"
     "sys.exit(code if 0 <= code <= 255 else 1)\n"
 )

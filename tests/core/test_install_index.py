@@ -1516,6 +1516,29 @@ def test_the_index_starts_in_a_session_of_its_own_with_its_output_in_the_index_l
     assert session == first.process.pid != os.getsid(0) and pid != session
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in interpreter is a shell script")
+def test_a_command_that_cannot_be_started_ends_its_run_with_the_failed_mark(tmp_path, monkeypatch):
+    """The process that runs the command writes the run's last line whatever becomes of the
+    command, one that can't be started included: a reader of the log who waits for that line gets
+    `failed`, after a line that says why, and no traceback.
+
+    The interpreter is a stand-in that is gone by the time the command is to be started with it:
+    it removes itself, then runs the real one."""
+    stand_in = tmp_path / "python"
+    stand_in.write_text(f'#!/bin/sh\nrm -- "$0"\nexec {shlex.quote(sys.executable)} "$@"\n')
+    stand_in.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(stand_in))
+    seen = []
+
+    started = index_in_background(["ingest", "dir", str(tmp_path / "shop")])
+
+    assert started.follow(60, seen.extend) == 1
+    why, ended = seen
+    assert why.startswith("Could not start the index: ") and str(stand_in) in why
+    assert ended == f"--- {started.mark} failed (exit code 1)"
+    assert "Traceback" not in index_log_path().read_text()
+
+
 def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
     """The point of it: before `install`, the SessionStart hook has nothing to say in a repo (no
     graph is registered for it); after it, the hook names the graph -- in the first session, where
