@@ -102,7 +102,7 @@ Restart your agent once the index is done, and ask:
 
 ```text
 ● auryn_status()          → this repo's graph is ready
-● locate(name="charge_card")   → Function  app/billing.py:10  id: python://…charge_card(...)
+● locate(name="charge_card")  → Function  app/billing.py:10  id: python://…charge_card(...)
 ● related(node_id="python://…charge_card(...)", direction="in")
     → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
 ```
