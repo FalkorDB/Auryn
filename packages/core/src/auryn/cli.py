@@ -888,11 +888,209 @@ def _same_database(one, other) -> bool:
     return one.mode != "remote" or (one.host, one.port) == (other.host, other.port)
 
 
+_UV_TOOL = "falkordb-auryn"
+"""The name `uv tool install` keeps Auryn under: its tool folder's name, and the one requirement in
+the receipt of a plain install by name."""
+
+_UV_VERIFIED = (0, 12, 14)
+"""The oldest uv that the command of _uv_tool_command has been run on. An older uv is not asked
+to run it."""
+
+_UV_SETTINGS_ALLOWED = frozenset({"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+                                  "UV_OFFLINE", "UV_PYTHON_DOWNLOADS", "UV_NO_PROGRESS"})
+"""uv's environment variables that leave what a command installs as it is: where uv keeps its
+tools, launchers, cache and Pythons, and whether it may download or show progress. With any other
+UV_ variable set, uv is not asked (see _uv_tool_command)."""
+
+_UV_SYSTEM_SETTINGS = "/etc/uv/uv.toml"
+"""The file uv reads the machine's own settings from (see _uv_has_settings)."""
+
+
+def _database_extra_applies() -> bool:
+    """Whether the `embedded` extra installs falkordb-lite on this platform: the extra's own marker
+    (packages/core/pyproject.toml). Anywhere else the extra installs nothing."""
+    import platform
+
+    return sys.platform == "linux" or (sys.platform == "darwin" and platform.machine() == "arm64")
+
+
+def _auryn_version() -> str | None:
+    """The version of Auryn's own package as it is installed now, or None where there is none to
+    read: a source tree on PYTHONPATH, or a package that is gone."""
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(_UV_TOOL)
+    except Exception:  # noqa: BLE001 -- not installed, or metadata that cannot be read: no version either way
+        return None
+
+
+def _uv_runs_in() -> str:
+    """The folder uv is run in for the tool Auryn runs from: the root of its file system. `uv python
+    find` answers for the folder it runs in: a version file or a uv setting there, or in a folder
+    above it, changes its answer, and a `uv tool` command goes by neither. At the root no
+    project's file is in the way, whatever the project `install` was run in, or the user's home
+    above the tool's folder, holds. A version the user pinned for every project still counts
+    there: with one that is not the tool's, uv is not asked."""
+    from pathlib import Path
+
+    return Path(sys.prefix).anchor
+
+
+def _uv_has_settings() -> bool:
+    """Whether uv has settings of the user's or the machine's that a `uv tool` command goes by: an
+    environment variable of uv's that may change what a command installs (any but
+    _UV_SETTINGS_ALLOWED: UV_PYTHON, UV_CONSTRAINT, an index), or a uv.toml for the user or the
+    machine. A command run under them may do more than the same command does without."""
+    from pathlib import Path
+
+    if any(name.startswith("UV_") and name not in _UV_SETTINGS_ALLOWED for name in os.environ):
+        return True
+    user = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    machine = [folder for folder in os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep) if folder]
+    files = [Path(folder, "uv", "uv.toml") for folder in (user, *machine)]
+    return any(file.exists() for file in (*files, Path(_UV_SYSTEM_SETTINGS)))
+
+
+def _uv_says(*args: str) -> str | None:
+    """The one line uv answers a question about itself with (`uv tool dir`, `uv python find`), or
+    None when it fails. Asked where the command that follows is run too (_uv_runs_in)."""
+    import subprocess
+
+    # uv answers these at once; one that hangs is not waited for
+    result = subprocess.run(["uv", *args], cwd=_uv_runs_in(), capture_output=True, text=True, errors="replace",
+                            stdin=subprocess.DEVNULL, timeout=30)
+    answer = result.stdout.strip()
+    return answer if result.returncode == 0 and answer and "\n" not in answer else None
+
+
+def _uv_tool_command() -> list[str] | None:
+    """The uv command that adds the local database to the tool Auryn runs from, where Auryn is a
+    plain `uv tool install falkordb-auryn`; None anywhere else. It installs the same tool with its
+    `embedded` extra, which puts falkordb-lite on the tool's own list of requirements (its receipt):
+    `uv tool upgrade` then keeps it, where it removes a package that is in the tool's environment
+    and not on that list.
+
+    The command is one that changes nothing else about this install. The tool's folder must be the
+    one `uv tool dir` names, and its launchers must be in the one folder uv writes launchers to
+    now (`uv tool dir --bin`): uv writes them anew on every install. The receipt must hold the one
+    requirement by name and nothing a second `uv tool install` would drop or replace: a version, a
+    source, an extra, a constraint, an option. The command names the Python the receipt names, and
+    none where the receipt names none: uv writes the one a command names into the receipt, and
+    drops the one a command leaves out.
+
+    uv removes a tool's environment and builds it anew when the Python a command asks for is not
+    the one the environment was built on, and a build that fails then leaves no tool at all. So the
+    Python uv finds, asked in the command's own words, must be the environment's. UV_PYTHON asks
+    for a Python on a `uv tool install` that names none, and `uv python find` does not tell: it is
+    one of the settings under which uv is not asked at all (_uv_has_settings). Neither is a uv
+    older than the oldest this was run on (_UV_VERIFIED). A receipt that can't be read, or an
+    answer uv does not give, is no match."""
+    import shutil
+    import subprocess
+    import tomllib
+    from pathlib import Path
+
+    if not shutil.which("uv") or not _database_extra_applies() or _uv_has_settings():
+        return None
+    folder, python = Path(sys.prefix), f"{sys.version_info.major}.{sys.version_info.minor}"
+    try:
+        with open(folder / "uv-receipt.toml", "rb") as receipt:
+            tool = tomllib.load(receipt)["tool"]
+        named = tool.get("python")  # the Python the tool was installed with, where the command named one
+        launchers = {Path(entry["install-path"]).parent.resolve() for entry in tool["entrypoints"]}
+        if (tool["requirements"] != [{"name": _UV_TOOL}] or named not in (None, python) or len(launchers) != 1
+                or set(tool) - {"requirements", "python", "entrypoints"}):
+            return None
+        version = re.match(r"uv (\d+)\.(\d+)\.(\d+)", _uv_says("--version") or "")
+        if version is None or tuple(map(int, version.groups())) < _UV_VERIFIED:
+            return None
+        tools = _uv_says("tool", "dir")
+        if tools is None or Path(tools).resolve() / _UV_TOOL != folder.resolve():
+            return None
+        writes_to = _uv_says("tool", "dir", "--bin")
+        if writes_to is None or Path(writes_to).resolve() not in launchers:
+            return None
+        found = _uv_says("python", "find", "--system", *([python] if named else []))
+        if found is None or not os.path.samefile(found, sys.executable):
+            return None
+    except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None  # RuntimeError: a path that links back to itself (Path.resolve)
+    return ["uv", "tool", "install", *(["--python", python] if named else []), f"{_UV_TOOL}[embedded]"]
+
+
+def _uv_failure(result) -> str:
+    """Why a uv command failed, in a few words: its exit code and what it named as the error (its
+    last line, where it named none)."""
+    said = [line.strip() for line in (result.stderr or result.stdout).strip().splitlines()]
+    error = next((line.removeprefix("error:").strip() for line in said if line.startswith("error:")),
+                 said[-1] if said else "")
+    return f"exit code {result.returncode}" + (f": {error[:200]}" if error else "")
+
+
+def _add_database_to_uv_tool(command: list[str], module: str) -> str | None:
+    """Run `command` (_uv_tool_command's) and import `module`, the database's, in this process.
+    Returns None once it is importable, else why it is not, in a few words.
+
+    uv keeps what the environment holds at its version, Auryn included. Should Auryn's own version
+    have changed all the same, this process is the old one: a line asks for `install` to be run
+    again. Should Auryn's package be gone from where this process loads it, nothing here can go on:
+    the command ends with an error. Where uv failed, that names the command that installs Auryn
+    again; where it did not, uv built the tool anew, and `install` is to be run again."""
+    import importlib
+    import subprocess
+
+    before = _auryn_version()
+    try:
+        result = subprocess.run(command, cwd=_uv_runs_in(), capture_output=True, text=True, errors="replace",
+                                stdin=subprocess.DEVNULL)
+    except OSError as e:  # uv itself could not be run
+        return str(e)
+    importlib.invalidate_caches()
+    after = _auryn_version()
+    if before and not after and result.returncode == 0:
+        raise click.ClickException("uv built the Auryn tool anew, and this run is of the one it replaced. Run "
+                                   "`auryn install` again, so that the new one finishes the setup.")
+    if before and not after:
+        raise click.ClickException(f"uv removed Auryn itself from its tool ({_uv_failure(result)}). "
+                                   f'Install it again:  uv tool install "{_UV_TOOL}[embedded]"')
+    if before and after != before:
+        click.echo(f"uv also changed Auryn itself, from version {before} to {after}. Run `auryn install` again, so "
+                   "that the new version finishes the setup.", err=True)
+    if result.returncode != 0:
+        return _uv_failure(result)
+    try:
+        importlib.import_module(module)
+    except ImportError:
+        return "it still cannot be imported"
+    return None
+
+
+def _uv_added_database(module: str) -> bool:
+    """Whether uv added the local database to the tool Auryn runs from (_uv_tool_command), with the
+    lines that say what is done. False where uv is not asked, or could not add it: the installer's
+    own fetch is what is left."""
+    command = _uv_tool_command()
+    if command is None:
+        return False
+    click.echo("Adding the local database (falkordb-lite) to the Auryn tool, so that `uv tool upgrade` keeps it ...")
+    failed = _add_database_to_uv_tool(command, module)
+    if failed is None:
+        click.echo("Installed the local database.")
+        return True
+    click.echo(f"uv could not add it to the tool ({failed}).", err=True)
+    return False
+
+
 def _install_local_database() -> bool:
     """Install falkordb-lite, the local backend's database, when it is missing, for `install`. It is
     a package of its own, otherwise fetched on first use (graph_client.open_embedded) by the
     detached local server, which the index or an agent's first question starts: a download that
     shows nowhere. Here the same installer fetches it in front of the user.
+
+    Where Auryn is a plain uv tool, uv adds it to the tool instead (_uv_added_database), so that an
+    upgrade of the tool keeps it. The installer's own fetch is what is left where uv is not asked,
+    or fails.
 
     Returns False when the package is still missing afterwards: the fetch failed, was stopped, is
     turned off (AURYN_AUTO_INSTALL=0), or has nothing to run with. The command that installs it by
@@ -925,13 +1123,22 @@ def _install_local_database() -> bool:
         click.echo("The local database (falkordb-lite) is not installed, and Auryn has nothing to install it "
                    f"with: uv was not found on PATH, and this Python has no pip. {by_hand}", err=True)
         return False
-    click.echo("Installing the local database (falkordb-lite): a one-time download ...")
-    try:
-        plugins.ensure_importable(module, package)
-    except KeyboardInterrupt:  # the installer was stopped with it
+
+    def stopped() -> bool:
         _show_progress(None)  # clears the ^C a terminal has shown
         click.echo(f"Stopped: the local database (falkordb-lite) is not installed. {by_hand}", err=True)
         return False
+
+    try:
+        if _uv_added_database(module):
+            return True
+    except KeyboardInterrupt:  # uv was stopped with it
+        return stopped()
+    click.echo("Installing the local database (falkordb-lite): a download ...")
+    try:
+        plugins.ensure_importable(module, package)
+    except KeyboardInterrupt:  # the installer was stopped with it
+        return stopped()
     except ImportError:  # the installer failed, and has logged its own error (plugins._run_install)
         click.echo(f"Could not install the local database (falkordb-lite). {by_hand}", err=True)
         return False

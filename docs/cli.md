@@ -33,9 +33,20 @@ so the first agent session there starts with a graph.
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
 - With the local backend, `install` also installs its database when it is missing: falkordb-lite
-  is a package of its own (a one-time download), fetched here, before the index, rather than
+  is a package of its own (a download), fetched here, before the index, rather than
   unseen on first use. With `AURYN_AUTO_INSTALL=0`, or when the download fails, `install` names
   the command that installs it and starts no index; the install itself still succeeds.
+  Where Auryn was installed with a plain `uv tool install falkordb-auryn`, `install` has uv add the
+  database to the tool itself, as `uv tool install "falkordb-auryn[embedded]"` does, so that
+  `uv tool upgrade` keeps it — an upgrade removes a package that is in a tool's environment and
+  not among the tool's own requirements. Like an upgrade, this step removes the packages Auryn
+  fetched on demand earlier (for embeddings, say); each is fetched again when it is next needed.
+  Auryn itself, its Python and the tool's own settings stay as they are. This needs uv 0.12.14
+  or newer. A tool installed from a folder, at a pinned version or with options of its own is
+  left as it is, and so is one where uv would now pick another Python than the tool's own, or
+  where uv has settings of yours that a `uv tool install` goes by (a `UV_…` variable such as
+  `UV_PYTHON` or `UV_CONSTRAINT`, or a user-wide `uv.toml`): there, and where uv fails, the
+  database is fetched as on any other install.
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
   (prompted if omitted; defaults to the saved setting, else off).
 - `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,

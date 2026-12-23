@@ -2,8 +2,9 @@
 lifecycle.index_command, index_in_background and BackgroundIndex.follow): which folder, on whose
 word, with which command, how long it is waited for -- and that it leaves the repo registered,
 which is what the SessionStart hook waits for before it speaks. Before that index, `install`
-fetches the local backend's database when it is missing (cli._install_local_database): tested
-here with a stand-in for the installer, so nothing is downloaded.
+fetches the local backend's database when it is missing (cli._install_local_database), or has uv
+add it to the tool Auryn runs from: tested here with a stand-in for the installer and one for
+uv, so nothing is downloaded.
 
 conftest's `background_index_requests` stands a recorder in for the detached start in every test
 (the suite runs inside this repository): the index it "starts" is still running however long it
@@ -18,18 +19,21 @@ import importlib.util
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import tomllib
 import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
+from packaging.requirements import Requirement
 
 import auryn.cli as cli_module
 from auryn.cli import cli
@@ -676,6 +680,9 @@ def _by_hand() -> str:
     return "Install it yourself:  " + plugins._shell_command(plugins._install_command(_NO_DATABASE[1]))
 
 
+_FETCHING = "Installing the local database (falkordb-lite): a download ...\n"  # the installer's own fetch
+
+
 def test_install_fetches_the_local_database_before_it_indexes(tmp_path, monkeypatch, local_database,
                                                              background_index_requests):
     """The local backend's database is a package of its own, fetched on first use: by the detached
@@ -700,8 +707,7 @@ def test_install_fetches_the_local_database_before_it_indexes(tmp_path, monkeypa
     assert at_the_fetch == [("local", ["fake"], [])]  # the backend saved, the agent registered, no index yet
     assert background_index_requests == [["ingest", "dir", str(repo)]]
     said = result.output
-    assert (said.index("Installing the local database (falkordb-lite): a one-time download ...\n")
-            < said.index("Installed the local database.\n") < said.index(f"Indexing {repo} ...\n")), said
+    assert said.index(_FETCHING) < said.index("Installed the local database.\n") < said.index(f"Indexing {repo} ...\n")
 
 
 @pytest.mark.parametrize("args, in_a_repo", [
@@ -910,6 +916,521 @@ def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
     assert graph_client.open_embedded("store.db") == "store.db"
     assert asked == [(graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE)]
     assert graph_client.EMBEDDED_PACKAGE.startswith("falkordblite>=")
+
+
+# -- Auryn as a uv tool: uv adds the database to the tool itself --------------------------------------
+
+_PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"  # this interpreter's version, as a receipt names it
+_UV_ADDS = ["uv", "tool", "install", "falkordb-auryn[embedded]"]  # for a receipt that names no Python
+_UV_ADDS_NAMED = ["uv", "tool", "install", "--python", _PYTHON, "falkordb-auryn[embedded]"]  # for one that names it
+_UV_FINDS = ["uv", "python", "find", "--system"]  # the question that goes with _UV_ADDS; with the version, the other
+_UV_VERSION = ["uv", "--version"]  # the first question: is this a uv the command has been run on
+_UV_DIRS = [["uv", "tool", "dir"], ["uv", "tool", "dir", "--bin"]]  # the two questions about the tool's folders
+_LAUNCHER = '{ name = "auryn", install-path = "/home/dana/.local/bin/auryn", from = "falkordb-auryn" }'
+_ADDING = "Adding the local database (falkordb-lite) to the Auryn tool, so that `uv tool upgrade` keeps it ...\n"
+
+
+def _receipt(requirements: str = '{ name = "falkordb-auryn" }', lines: str = "", tables: str = "",
+             launchers: str | None = _LAUNCHER) -> str:
+    """A uv tool's receipt as uv writes one: by default that of `uv tool install falkordb-auryn`."""
+    entrypoints = "" if launchers is None else f"entrypoints = [\n    {launchers},\n]\n"
+    return f"[tool]\nrequirements = [{requirements}]\n{lines}{entrypoints}{tables}"
+
+
+class _Uv:
+    """uv, on a machine where Auryn is a uv tool: what it answers, which a test may change, and
+    every command it was asked to run, with the folders they were run in."""
+
+    def __init__(self, folder: Path, adds):
+        self.version: str | None = "uv 0.12.14 (Homebrew 2026-09-15)"  # `uv --version`
+        self.tools: Path | None = folder.parent  # `uv tool dir`
+        self.launchers: Path | None = Path("/home/dana/.local/bin")  # `uv tool dir --bin`: where the receipt's is
+        self.python: str | None = sys.executable  # `uv python find`: by default the Python the tool was built on
+        self.adds = adds  # the command that adds the database: what it does, then its exit code and last words
+        self.asked: list[list[str]] = []
+        self.asked_in: set[str] = set()
+
+    def run(self, command, **options):
+        command = list(command)
+        self.asked.append(command)
+        self.asked_in.add(str(options.get("cwd")))
+        if command == _UV_VERSION:
+            return self._answer(command, self.version)
+        if command in _UV_DIRS:
+            return self._answer(command, self.launchers if "--bin" in command else self.tools)
+        if command in (_UV_FINDS, [*_UV_FINDS, _PYTHON]):
+            return self._answer(command, self.python)
+        if command in (_UV_ADDS, _UV_ADDS_NAMED):
+            code, said = self.adds()
+            return subprocess.CompletedProcess(command, code, stdout="", stderr=said)
+        pytest.fail(f"uv was asked for something else: {command}")
+
+    @staticmethod
+    def _answer(command, answer):
+        if answer is None:
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr="error: nothing found\n")
+        return subprocess.CompletedProcess(command, 0, stdout=f"{answer}\n", stderr="")
+
+
+@pytest.fixture
+def uv_tool(tmp_path, monkeypatch, local_database):
+    """Auryn as `uv tool install falkordb-auryn` leaves it, its local database missing: the
+    interpreter's prefix is the tool's folder in uv's tool directory, with the receipt of a plain
+    install by name, on a platform the `embedded` extra installs the database on. uv has no
+    settings of the user's or the machine's: no variable of its own in the environment, and no
+    uv.toml where it looks for one. uv is a stand-in (_Uv) whose command makes the database
+    importable, as the real one does. A command that is not uv's runs for real."""
+    folder = tmp_path / "uv" / "tools" / "falkordb-auryn"
+    folder.mkdir(parents=True)
+    (folder / "uv-receipt.toml").write_text(_receipt())
+    monkeypatch.setattr(sys, "prefix", str(folder))
+    for name in [name for name in os.environ if name.startswith("UV_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-settings"))
+    monkeypatch.delenv("XDG_CONFIG_DIRS", raising=False)
+    monkeypatch.setattr(cli_module, "_UV_SYSTEM_SETTINGS", str(tmp_path / "etc" / "uv" / "uv.toml"))
+    monkeypatch.setattr(cli_module, "_database_extra_applies", lambda: True)
+
+    def adds():
+        monkeypatch.setitem(sys.modules, _NO_DATABASE[0], types.ModuleType(_NO_DATABASE[0]))
+        return 0, "Installed 4 packages in 7ms\nInstalled 1 executable: auryn\n"
+
+    uv, run = _Uv(folder, adds), subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda command, *args, **options: (
+        uv.run(command, **options) if list(command)[:1] == ["uv"] else run(command, *args, **options)))
+    return uv
+
+
+def test_a_plain_uv_tool_gets_the_database_added_to_the_tool_itself(tmp_path, monkeypatch, uv_tool, local_database,
+                                                                   background_index_requests):
+    """`uv tool upgrade` removes a package that is in a tool's environment and not on the tool's own
+    list, which is where the installer's fetch puts the database: the next upgrade would take it
+    away again. Where Auryn is a plain `uv tool install falkordb-auryn`, `install` has uv install
+    the same tool with its `embedded` extra instead, which puts the database on that list. The
+    command is uv's own, with nothing that upgrades, reinstalls or pins, and with no Python named
+    where the receipt names none. One line before it says what is added, one line after that it is
+    there."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == [_UV_VERSION, *_UV_DIRS, _UV_FINDS, _UV_ADDS]
+    assert uv_tool.asked_in == {Path(sys.prefix).anchor}  # the root: not the project `install` was run in
+    assert local_database == []  # the installer's own fetch is not run
+    said = result.output
+    assert said.index(_ADDING) < said.index("Installed the local database.\n") < said.index(f"Indexing {repo} ...\n")
+    assert _FETCHING not in said and "uv could not" not in said and "uv also changed" not in said
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+
+
+@pytest.mark.parametrize("receipt", [
+    pytest.param(None, id="no receipt: not a uv tool"),
+    pytest.param("[tool\n", id="not TOML"),
+    pytest.param('requirements = [{ name = "falkordb-auryn" }]\n', id="no tool table"),
+    pytest.param('tool = "falkordb-auryn"\n', id="a tool that is no table"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", specifier = "==1.1.1" }'), id="a version pin"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", directory = "/src/auryn" }'), id="a directory"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", editable = "/src/auryn" }'), id="an editable directory"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", git = "https://github.com/FalkorDB/Auryn" }'), id="a git source"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", url = "https://example.com/falkordb_auryn-1.1.1.tar.gz" }'),
+                 id="a url"),
+    pytest.param(_receipt('{ name = "falkordb-auryn", extras = ["all"] }'), id="an extra of its own"),
+    pytest.param(_receipt('{ name = "falkordb-auryn" }, { name = "falkordblite", specifier = ">=0.13.1" }'),
+                 id="two requirements"),
+    pytest.param(_receipt('{ name = "another-tool" }'), id="another tool"),
+    pytest.param(_receipt(lines='python = "3.9"\n'), id="another Python request"),
+    pytest.param(_receipt(lines=f'python = "{_PYTHON}.1"\n'), id="a Python request by patch release"),
+    pytest.param(_receipt(lines='python = "/usr/bin/python3"\n'), id="a Python request by path"),
+    pytest.param(_receipt(lines='constraints = [{ name = "click", specifier = "<9" }]\n'), id="a constraint"),
+    pytest.param(_receipt(tables='\n[tool.options]\nexclude-newer = "2026-01-01T00:00:00Z"\n'), id="an option"),
+    pytest.param(_receipt(launchers=None), id="no launchers"),
+    pytest.param(_receipt(launchers='{ name = "auryn", from = "falkordb-auryn" }'), id="a launcher with no path"),
+    pytest.param(_receipt(launchers=_LAUNCHER + ', { name = "auryn-mcp", install-path = "/opt/bin/auryn-mcp" }'),
+                 id="launchers in two folders"),
+])
+def test_a_receipt_that_is_not_a_plain_install_by_name_leaves_the_installers_fetch(tmp_path, monkeypatch, uv_tool,
+                                                                                 local_database, receipt):
+    """A second `uv tool install` writes the receipt from its own words: the requirement as the
+    command names it, and a Python only where the command names one. What a receipt holds beyond
+    the one requirement by name (a version pin, a source folder, an extra, a constraint, an option)
+    the command would not name, so it is taken as lost, and the tool with it as another install.
+    So uv is asked only where the receipt holds that one requirement and nothing else of the
+    user's, but for the version of the Python the tool runs on. Anything else, a receipt that
+    cannot be read included, is not asked about at all: the database is fetched the installer's
+    own way."""
+    monkeypatch.chdir(tmp_path)
+    file = Path(sys.prefix) / "uv-receipt.toml"
+    file.unlink() if receipt is None else file.write_text(receipt)
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == []
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert _FETCHING in result.output and "Installed the local database.\n" in result.output
+    assert _ADDING not in result.output
+
+
+def test_a_receipt_that_names_the_tools_python_gets_a_command_that_names_it_too(tmp_path, monkeypatch, uv_tool,
+                                                                              local_database):
+    """`uv tool install --python 3.12 falkordb-auryn` records that request in the receipt, and uv
+    writes the receipt anew from each install's own words: the request stays only where the command
+    names it again, and a command that named a Python on a receipt without one would add it. So the
+    command, and the question about the Python uv finds for it, name the version exactly where the
+    receipt does."""
+    monkeypatch.chdir(tmp_path)
+    (Path(sys.prefix) / "uv-receipt.toml").write_text(_receipt(lines=f'python = "{_PYTHON}"\n'))
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == [_UV_VERSION, *_UV_DIRS, [*_UV_FINDS, _PYTHON], _UV_ADDS_NAMED]
+    assert local_database == [] and "Installed the local database.\n" in result.output
+
+
+@pytest.mark.parametrize("what", ["no uv on PATH", "an extra that installs nothing here", "another tool folder",
+                                  "uv names no tool folder", "another launcher folder",
+                                  "uv names no launcher folder", "uv does not answer"])
+def test_uv_is_asked_only_for_the_tool_folder_auryn_runs_from(tmp_path, monkeypatch, uv_tool, local_database, what):
+    """uv acts on the tool folder its own settings name, and writes the tool's launchers to the
+    folder they name: where either is not the one Auryn runs from, the command would install a
+    second Auryn, or move its launcher. Neither is asked for. The installer's own fetch is what is
+    left, as it is where there is no uv to ask, where uv gives no answer in time, or where the
+    extra installs nothing on this platform."""
+    monkeypatch.chdir(tmp_path)
+    if what == "no uv on PATH":
+        _installers(monkeypatch, uv=False, pip=True)
+    elif what == "an extra that installs nothing here":
+        monkeypatch.setattr(cli_module, "_database_extra_applies", lambda: False)
+    elif what == "another tool folder":
+        uv_tool.tools = tmp_path / "elsewhere"
+    elif what == "uv names no tool folder":
+        uv_tool.tools = None
+    elif what == "another launcher folder":
+        uv_tool.launchers = tmp_path / "bin"
+    elif what == "uv names no launcher folder":
+        uv_tool.launchers = None
+    else:
+        def hangs(command, **options):
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+
+        monkeypatch.setattr(uv_tool, "run", hangs)
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == ([_UV_VERSION, _UV_DIRS[0]] if "tool folder" in what
+                             else [_UV_VERSION, *_UV_DIRS] if "launcher folder" in what else [])
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert _FETCHING in result.output and "Installed the local database.\n" in result.output
+    assert _ADDING not in result.output
+
+
+@pytest.mark.parametrize("setting", ["UV_PYTHON", "UV_PYTHON set to nothing", "UV_CONSTRAINT", "UV_INDEX_URL",
+                                     "a variable of uv's that is not known here", "the user's uv.toml",
+                                     "the user's uv.toml under the home folder", "a uv.toml for every user",
+                                     "the machine's uv.toml"])
+def test_uv_is_not_asked_under_settings_of_the_users_or_the_machines(tmp_path, monkeypatch, uv_tool, local_database,
+                                                                    setting):
+    """A `uv tool install` goes by uv's own settings: its environment variables, and a uv.toml for
+    the user or the machine. UV_PYTHON asks for a Python on a `uv tool install` that names none,
+    and `uv python find` does not tell; a constraint, an index or an option may change what the
+    command installs. Under any of them the command is not known to add the database and nothing
+    else, so uv is not asked at all: the database is fetched the installer's own way."""
+    monkeypatch.chdir(tmp_path)
+    if setting.startswith("UV_"):
+        name = setting.split()[0]
+        monkeypatch.setenv(name, "" if setting.endswith("set to nothing") else _PYTHON if name == "UV_PYTHON" else "x")
+    elif setting == "a variable of uv's that is not known here":
+        monkeypatch.setenv("UV_SOMETHING_NEW", "1")
+    else:
+        folder = tmp_path / "settings"
+        if setting == "the user's uv.toml":
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(folder))
+        elif setting == "the user's uv.toml under the home folder":
+            monkeypatch.delenv("XDG_CONFIG_HOME")
+            monkeypatch.setenv("HOME", str(tmp_path))  # where "~" is: HOME, or USERPROFILE on Windows
+            monkeypatch.setenv("USERPROFILE", str(tmp_path))
+            folder = tmp_path / ".config"
+        elif setting == "a uv.toml for every user":
+            monkeypatch.setenv("XDG_CONFIG_DIRS", os.pathsep.join([str(tmp_path / "none"), str(folder)]))
+        file = Path(cli_module._UV_SYSTEM_SETTINGS) if setting == "the machine's uv.toml" else folder / "uv" / "uv.toml"
+        file.parent.mkdir(parents=True)
+        file.write_text('python-preference = "managed"\n')
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == []
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert _FETCHING in result.output and "Installed the local database.\n" in result.output
+    assert _ADDING not in result.output
+
+
+def test_uv_is_asked_under_variables_that_only_say_where_it_keeps_things(tmp_path, monkeypatch, uv_tool,
+                                                                         local_database):
+    """Where uv keeps its tools, launchers, cache and Pythons, and whether it may download or show
+    progress, leaves what a command installs as it is: with these set, uv is asked as without."""
+    monkeypatch.chdir(tmp_path)
+    for name in sorted(cli_module._UV_SETTINGS_ALLOWED):
+        monkeypatch.setenv(name, {"UV_OFFLINE": "1", "UV_NO_PROGRESS": "1", "UV_PYTHON_DOWNLOADS": "never"}.get(
+            name, str(tmp_path / name.lower())))
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked[-1] == _UV_ADDS and local_database == []
+    assert "Installed the local database.\n" in result.output
+
+
+@pytest.mark.parametrize("version, asked", [
+    ("uv 0.12.14 (Homebrew 2026-09-15)", True), ("uv 0.14.0 (5fa93ac02 2026-12-17 aarch64-apple-darwin)", True),
+    ("uv 0.13.0", True), ("uv 1.0.0", True),
+    ("uv 0.12.13 (Homebrew 2026-09-01)", False), ("uv 0.9.30", False), ("uv 0.12", False), ("0.12.14", False),
+    ("uv-nightly (2026-12-01)", False), (None, False),
+])
+def test_uv_is_asked_only_when_it_is_no_older_than_the_one_this_was_run_on(tmp_path, monkeypatch, uv_tool,
+                                                                           local_database, version, asked):
+    """What the command does to a tool was seen on one uv and the ones after it. An older one, or
+    one whose version cannot be read, is asked nothing more: the database is fetched the
+    installer's own way."""
+    monkeypatch.chdir(tmp_path)
+    uv_tool.version = version
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == ([_UV_VERSION, *_UV_DIRS, _UV_FINDS, _UV_ADDS] if asked else [_UV_VERSION])
+    assert local_database == ([] if asked else [(_NO_DATABASE[1], "dependency")])
+    assert (_ADDING in result.output) == asked and (_FETCHING in result.output) == (not asked)
+    assert "Installed the local database.\n" in result.output
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["the receipt names no Python", "the receipt names the tool's"])
+@pytest.mark.parametrize("found", ["another Python of this version", "a Python that is gone", "no Python"])
+def test_uv_is_asked_only_where_the_python_it_finds_is_the_one_the_tool_runs_on(tmp_path, monkeypatch, uv_tool,
+                                                                               local_database, named, found):
+    """uv removes a tool's environment and builds it anew when the Python a command asks for is not
+    the one the environment was built on (a later patch release is enough), under the running
+    `install`; a build that fails then leaves no Auryn at all. So uv is asked first which Python it
+    finds, in the command's own words: for the version where the receipt names it, for none where
+    the receipt names none. Any answer but the Python Auryn runs on leaves the installer's own
+    fetch."""
+    monkeypatch.chdir(tmp_path)
+    if named:
+        (Path(sys.prefix) / "uv-receipt.toml").write_text(_receipt(lines=f'python = "{_PYTHON}"\n'))
+    uv_tool.python = {"another Python of this version": __file__,  # a file that is there, and not this interpreter
+                      "a Python that is gone": str(tmp_path / "no-such-python"), "no Python": None}[found]
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == [_UV_VERSION, *_UV_DIRS, [*_UV_FINDS, _PYTHON] if named else _UV_FINDS]
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert _FETCHING in result.output and "Installed the local database.\n" in result.output
+    assert _ADDING not in result.output
+
+
+def test_the_python_uv_finds_may_be_named_by_another_path(tmp_path, monkeypatch, uv_tool, local_database):
+    """uv names the interpreter an environment was built on, where Auryn runs from the
+    environment's own link to it: one file by two paths, which is a match."""
+    monkeypatch.chdir(tmp_path)
+    uv_tool.python = os.path.realpath(sys.executable)
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked[-1] == _UV_ADDS and local_database == []
+
+
+@pytest.mark.parametrize("why", ["auto-install is off", "the database is there"])
+def test_uv_is_not_asked_when_nothing_is_to_be_installed(tmp_path, monkeypatch, uv_tool, local_database, why):
+    """Auto-install turned off keeps uv from installing as it keeps the installer: one line names
+    the command for doing it by hand. A database that is installed needs nothing: not a word."""
+    monkeypatch.chdir(tmp_path)
+    if why == "auto-install is off":
+        monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+    else:
+        monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", "json")  # a module that is always there stands in
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == [] and local_database == []
+    assert _ADDING not in result.output and _FETCHING not in result.output
+    turned_off = ("The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn from "
+                  f"installing it. {_by_hand()}\n")
+    assert (turned_off in result.output) == (why == "auto-install is off")
+
+
+@pytest.mark.parametrize("failure, said", [
+    ("uv fails",
+     "uv could not add it to the tool (exit code 2: Failed to fetch: `https://pypi.org/simple/falkordblite/`).\n"),
+    ("uv fails and names no error", "uv could not add it to the tool (exit code 3: no space left on device).\n"),
+    ("uv fails without a word", "uv could not add it to the tool (exit code 1).\n"),
+    ("uv cannot be run", "uv could not add it to the tool (no uv).\n"),
+    ("uv adds nothing", "uv could not add it to the tool (it still cannot be imported).\n"),
+])
+def test_when_uv_cannot_add_the_database_the_installer_fetches_it(tmp_path, monkeypatch, uv_tool, local_database,
+                                                                 background_index_requests, failure, said):
+    """uv fails (offline, an index it cannot reach), cannot be run, or returns with the database
+    still missing: one line says so, with uv's exit code and the error it named (its last line,
+    where it named none), and the installer's own fetch is run, as where uv is not asked. The
+    install goes on to the index all the same."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def adds():
+        if failure == "uv fails":
+            return 2, ("error: Failed to fetch: `https://pypi.org/simple/falkordblite/`\n"
+                       "  Caused by: Could not connect, are you offline?\n")
+        if failure == "uv fails and names no error":
+            return 3, "Resolved 103 packages in 35ms\nno space left on device\n"
+        if failure == "uv fails without a word":
+            return 1, ""
+        if failure == "uv cannot be run":
+            raise FileNotFoundError("no uv")
+        return 0, "Installed 1 executable: auryn\n"
+
+    uv_tool.adds = adds
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked[-1] == _UV_ADDS and local_database == [(_NO_DATABASE[1], "dependency")]
+    shown = result.output
+    assert (shown.index(_ADDING) < shown.index(said) < shown.index(_FETCHING)
+            < shown.index("Installed the local database.\n") < shown.index(f"Indexing {repo} ...\n")), shown
+    assert "Traceback" not in shown
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
+
+
+def test_a_database_neither_uv_nor_the_installer_can_fetch_does_not_fail_the_install(tmp_path, monkeypatch, uv_tool,
+                                                                                    local_database,
+                                                                                    background_index_requests):
+    """Offline, uv fails and so does the installer after it: the install is done all the same, and
+    names the command that installs the database by hand."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    uv_tool.adds = lambda: (2, "error: Could not connect, are you offline?\n")
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert "uv could not add it to the tool (exit code 2: Could not connect, are you offline?).\n" in result.output
+    assert f"Could not install the local database (falkordb-lite). {_by_hand()}\n" in result.output
+    assert "Installed the local database" not in result.output and "Traceback" not in result.output
+    assert background_index_requests == [] and _NO_DATABASE_YET in result.output
+
+
+@pytest.mark.parametrize("when", ["uv is asked about the tool", "uv adds the database"])
+def test_stopping_uv_stops_the_fetch_and_not_the_install(tmp_path, monkeypatch, uv_tool, local_database,
+                                                         background_index_requests, when):
+    """Ctrl-C while uv answers or downloads: nothing else is tried, the install is done (its answers
+    are saved by then), and the line names the command that installs the database by hand."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+
+    def stopped(*command, **options):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(uv_tool, "run" if when == "uv is asked about the tool" else "adds", stopped)
+
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert f"Stopped: the local database (falkordb-lite) is not installed. {_by_hand()}\n" in result.output
+    assert "Aborted" not in result.output and _FETCHING not in result.output
+    assert (_ADDING in result.output) == (when == "uv adds the database")
+    assert local_database == [] and background_index_requests == []
+    assert load_config().backend.mode == "local" and [a.name for a in load_config().agents] == ["fake"]
+
+
+@pytest.mark.parametrize("code, said, error", [
+    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n",
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+     'Install it again:  uv tool install "falkordb-auryn[embedded]"'),
+    (0, "Installed 103 packages in 2s\nInstalled 1 executable: auryn\n",
+     "uv built the Auryn tool anew, and this run is of the one it replaced. Run `auryn install` again, so that "
+     "the new one finishes the setup."),
+], ids=["uv failed", "uv did not fail"])
+def test_a_tool_that_is_gone_after_uv_ran_ends_the_install_with_what_to_run(tmp_path, monkeypatch, uv_tool,
+                                                                            local_database, code, said, error):
+    """uv removes a tool's environment before it builds it anew, and a build that fails leaves none.
+    What `install` asks uv first keeps it from a command that does so. Should Auryn's own package be
+    gone from this process's path after uv ran all the same, nothing of the install can go on: it
+    ends there, with no fetch into an environment that is not there. Where uv failed, the error
+    carries uv's own and the command that installs Auryn again; where it did not, the tool was
+    built anew and `install` is to be run again."""
+    monkeypatch.chdir(tmp_path)
+    versions = iter(["1.1.1", None])
+    monkeypatch.setattr(cli_module, "_auryn_version", lambda: next(versions))
+    uv_tool.adds = lambda: (code, said)
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 1, result.output
+    assert f"Error: {error}\n" in result.output
+    assert "Traceback" not in result.output and _FETCHING not in result.output and local_database == []
+
+
+def test_a_change_of_auryns_own_version_asks_for_install_to_be_run_again(tmp_path, monkeypatch, uv_tool,
+                                                                         local_database):
+    """uv keeps the packages a tool has at their versions, Auryn's own included, so the command
+    adds the database and moves nothing. Should Auryn's version be another one afterwards all the
+    same, the running `install` is the old version's: it says so, and asks to be run again."""
+    monkeypatch.chdir(tmp_path)
+    versions = iter(["1.1.1", "1.3.0"])
+    monkeypatch.setattr(cli_module, "_auryn_version", lambda: next(versions))
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert ("uv also changed Auryn itself, from version 1.1.1 to 1.3.0. Run `auryn install` again, so that the new "
+            "version finishes the setup.\n") in result.output
+    assert "Installed the local database.\n" in result.output and local_database == []
+
+
+def test_the_extra_uv_is_asked_for_is_the_one_that_holds_the_database(monkeypatch):
+    """The command names an extra of the tool's own package, and is asked for only where that extra
+    installs the database. Both follow the two pyproject files: the tool's `embedded` extra is the
+    core's, whose one requirement is the package the local server opens, under a marker that
+    `install` reads the platform by."""
+    root = Path(__file__).resolve().parents[2]
+    tool = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    core = tomllib.loads((root / "packages" / "core" / "pyproject.toml").read_text())["project"]
+    assert _UV_ADDS[-1] == _UV_ADDS_NAMED[-1] == f"{tool['name']}[embedded]" == f"{cli_module._UV_TOOL}[embedded]"
+    [through] = map(Requirement, tool["optional-dependencies"]["embedded"])
+    assert (through.name, through.extras) == (core["name"], {"embedded"})
+    [database] = map(Requirement, core["optional-dependencies"]["embedded"])
+    assert f"{database.name}{database.specifier}" == graph_client.EMBEDDED_PACKAGE
+
+    for system, machine in [("linux", "x86_64"), ("linux", "aarch64"), ("darwin", "arm64"), ("darwin", "x86_64"),
+                            ("win32", "AMD64")]:
+        with monkeypatch.context() as on:
+            on.setattr(sys, "platform", system)
+            on.setattr(platform, "machine", lambda: machine)
+            applies = cli_module._database_extra_applies()
+        there = database.marker.evaluate({"sys_platform": system, "platform_machine": machine})
+        assert applies == there, (system, machine)
+
+
+def test_auryns_version_is_read_from_its_package_as_installed(monkeypatch):
+    """The version `install` compares before and after uv is the one in the package's metadata. A
+    package that is not installed (a source tree on PYTHONPATH, or a tool that is gone) has none."""
+    import importlib.metadata
+
+    try:
+        installed = importlib.metadata.version("falkordb-auryn")
+    except importlib.metadata.PackageNotFoundError:
+        installed = None
+    assert cli_module._auryn_version() == installed
+
+    monkeypatch.setattr(cli_module, "_UV_TOOL", "no-such-package-of-auryns")
+    assert cli_module._auryn_version() is None
 
 
 # -- the index itself: followed, started, and what it leaves behind ----------------------------------
