@@ -338,7 +338,8 @@ def test_after_a_change_of_backend_a_linked_worktree_is_summed_up_as_the_checkou
     _registered(RepoRegistration(local_dir=str(main), graph_name="shared"), Backend(mode="local"))
 
     def follow(seconds, progress):
-        progress(["Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} done"])
+        progress(["  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)",
+                  "Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} done"])
         return 0
 
     started = _index_that(monkeypatch, follow)
@@ -348,7 +349,7 @@ def test_after_a_change_of_backend_a_linked_worktree_is_summed_up_as_the_checkou
 
     assert result.exit_code == 0, result.output
     assert started == [["sync", "--deep", "inline", str(main)]] and f"Indexing {main} ...\n" in result.output
-    assert re.search(r"^Indexed shop in \d+ s\.$", result.output, re.M), result.output
+    assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
 
 
 def test_only_the_install_that_changed_the_backend_runs_the_deep_sync(tmp_path, monkeypatch):
@@ -638,15 +639,20 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     assert "--- index" not in result.output  # the run's mark is for a reader of the log
 
 
-@pytest.mark.parametrize("registered_before", [False, True],
-                         ids=["a first index", "a rebuild after a change of backend"])
-def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, monkeypatch, registered_before):
+@pytest.mark.parametrize("registered_before, others", [
+    (False, []),
+    (True, []),
+    (False, ["  k8s: nodes +0/-0/~0, edges +0/-0/~0 (0 parsed, 0 cached)"]),
+], ids=["a first index", "a rebuild after a change of backend", "beside a YAML file that is no manifest"])
+def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, monkeypatch, registered_before, others):
     """A run in which every language's pass failed still prints its report, totals included, and a
     first index registers the repo all the same: neither says that a graph was built. With no
-    language that got through, the run is a failed index: the end of its log and the command to
-    run again, and no word that the repo is indexed or that an agent can ask about it."""
+    language that got through, or only one that had no file of its own, the run is a failed index:
+    the end of its log and the command to run again, and no word that the repo is indexed or that
+    an agent can ask about it."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
+    monkeypatch.setattr(cli_module, "_count_in_graph", lambda repo, match: 0)  # the graph is there, and empty
     if registered_before:
         _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
     failed = ("ERROR: ingestion FAILED for python -- the graph is missing or stale for that language. See the error "
@@ -654,7 +660,7 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
 
     def fails(seconds, progress):
         progress(["Ingested 'shop' (0123456789ab) in 0.40s",
-                  "  python: ERROR Query timed out",
+                  "  python: ERROR Query timed out", *others,
                   "Totals: nodes +0/-0/~0, edges +0/-0/~0", failed])
         if not registered_before:  # `ingest dir` sets the resync trigger up, and registers the repo, before it exits
             progress(["Resync on commit: git hooks installed."])
@@ -1689,27 +1695,12 @@ def test_a_command_that_cannot_be_started_ends_its_run_with_the_failed_mark(tmp_
     assert "Traceback" not in index_log_path().read_text()
 
 
-def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
-    """The point of it: before `install`, the SessionStart hook has nothing to say in a repo (no
-    graph is registered for it); after it, the hook names the graph -- in the first session, where
-    an agent used to index the repo only after its first question. The command `install` starts is
-    run here in this process, against the test graph, with its output in the index log.
-
-    The index is the agent's own: the folder's default graph, the folder's name as the project,
-    the install-wide trigger wired. `install` sums it up from that output and from the graph. A
-    second install resyncs it and changes nothing. The one function calls into code outside the
-    repo, so that the count in the summary has a node to leave out."""
-    from auryn.core import hooks
+def _index_for_real(monkeypatch, graph) -> list:
+    """Run the command `install` starts here in this process, against the test graph, with its
+    output in the index log. Returns the list each run is recorded in, as (args, result)."""
     from auryn.core.deepen import daemon as deepen_daemon
     from auryn.core.graph_client import FalkorDBConfig, GraphWriter
-    from auryn.core.project import default_graph_name
 
-    repo = _repo(tmp_path / "shop")
-    # A call into code that is not the repo's: the graph keeps a placeholder Function for `dumps`.
-    (repo / "billing.py").write_text("import json\n\n\ndef charge(amount):\n    return json.dumps(amount)\n")
-    _git(repo, "commit", "-q", "-a", "-m", "an outside call")
-    monkeypatch.chdir(repo)
-    session = json.dumps({"session_id": "s", "cwd": str(repo), "source": "startup"})
     runs = []
 
     def run_here(args):
@@ -1725,10 +1716,34 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
 
     monkeypatch.setattr(lifecycle, "index_in_background", run_here)
     monkeypatch.setattr("auryn.cli._ingest_writer", lambda ctx, graph_name: GraphWriter(graph))  # `ingest dir`
-    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())  # `sync`, the count
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())  # `sync`, the counts
     monkeypatch.setattr("auryn.cli.connect", lambda config: graph)
     monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a, **k: None)
     monkeypatch.setattr(deepen_daemon, "daemon_supported", lambda: False)  # deepen here, start no daemon
+    return runs
+
+
+def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
+    """The point of it: before `install`, the SessionStart hook has nothing to say in a repo (no
+    graph is registered for it); after it, the hook names the graph -- in the first session, where
+    an agent used to index the repo only after its first question.
+
+    The index is the agent's own: the folder's default graph, the folder's name as the project,
+    the install-wide trigger wired. `install` sums it up from its output and from the graph. A
+    second install resyncs it and changes nothing. One that comes back to this database after a
+    change of backend finds the graph up to date: the run then counts no file, as in a repo with
+    nothing to index, and the graph says that this is not one. The one function calls into code
+    outside the repo, so that the count in the summary has a node to leave out."""
+    from auryn.core import hooks
+    from auryn.core.project import default_graph_name
+
+    repo = _repo(tmp_path / "shop")
+    # A call into code that is not the repo's: the graph keeps a placeholder Function for `dumps`.
+    (repo / "billing.py").write_text("import json\n\n\ndef charge(amount):\n    return json.dumps(amount)\n")
+    _git(repo, "commit", "-q", "-a", "-m", "an outside call")
+    monkeypatch.chdir(repo)
+    session = json.dumps({"session_id": "s", "cwd": str(repo), "source": "startup"})
+    runs = _index_for_real(monkeypatch, graph)
 
     assert session_hook.session_start(session) == ""
 
@@ -1759,3 +1774,44 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
     assert "Totals: nodes +0/-0/~0, edges +0/-0/~0" in resynced.output
     assert load_config().repos == (registration,)
     assert session_hook.session_start(session) == said
+
+    save_config(dataclasses.replace(load_config(), backend=Backend(mode="local")))  # changed, and now changed back
+
+    result = _install("-y")
+
+    args, up_to_date = runs[2]
+    assert args == ["sync", "--deep", "inline", str(repo)] and "(0 parsed, 0 cached)" in up_to_date.output
+    assert re.search(r"^Indexed shop in \d+ s: 1 function\.$", result.output, re.M), result.output
+    assert _HAS_A_GRAPH in result.output
+
+
+@pytest.mark.parametrize("files", [
+    {"README.md": "# The shop\n"},
+    {"README.md": "# The shop\n", "mkdocs.yml": "site_name: The shop\n"},
+], ids=["documents only", "documents and a YAML file that is no manifest"])
+def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatch, graph, files):
+    """An index of a repo of documents, or of a language Auryn doesn't know, ends well over an
+    empty graph: it prints its report, registers the repo and writes to its git hooks. `install`
+    says that there was nothing to index and what was done to the hooks, and proposes no question
+    about this repo."""
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    for name, text in files.items():
+        (repo / name).write_text(text)
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    monkeypatch.chdir(repo)
+    runs = _index_for_real(monkeypatch, graph)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    [(args, ran)] = runs
+    assert args == ["ingest", "dir", str(repo.resolve())] and ran.exit_code == 0, ran.output
+    assert "Totals: nodes +0/-0/~0, edges +0/-0/~0" in ran.output
+    assert ("\nNothing to index in shop: no files in a language Auryn can read.\n"
+            "Resync on commit: git hooks installed (") in result.output
+    assert ("\nRestart your agent, then ask a structural question in another repo.\n"
+            "Another repo: run `auryn ingest dir .` in it") in result.output
+    assert "Indexed shop" not in result.output and _HAS_A_GRAPH not in result.output

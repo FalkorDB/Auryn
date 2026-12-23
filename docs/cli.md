@@ -79,7 +79,8 @@ so the first agent session there starts with a graph.
   `index <id> failed (exit code N)`: `install` prints the two to look for, since the log also
   holds earlier runs. `--no-wait` returns at once (for scripts). Restart the
   agent after the index is done: a session opened earlier gets no session note from Claude Code's
-  hooks, and no reminder at all if its first search comes before the repo is registered.
+  hooks, and no reminder at all if its first search comes before the repo is registered. A repo
+  with no files in a language Auryn can read has nothing to index, and `install` says so.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
   or `--no-agents` is given.

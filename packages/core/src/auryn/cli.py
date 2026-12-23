@@ -842,6 +842,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
                         "opened earlier may never be reminded to use the graph.",
             "ready": "Restart your agent, then ask a structural question, for example: "
                      '"Which functions in this repo are called from the most places?"',
+            "empty": "Restart your agent, then ask a structural question in another repo.",
             # No question is answered before the database is there (see _install_local_database).
             "no database": "Once the local database is installed, restart your agent, then ask a structural "
                            "question.",
@@ -1207,9 +1208,9 @@ def _plain(text: str) -> str:
 def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None:
     """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
     say how it went. Returns "ready" when an agent session started now finds the repo's graph,
-    "building" when the index was left before its end was seen, and None when an index failed or
-    couldn't be started, with the command to run by hand: the install itself has succeeded by now,
-    so this never raises.
+    "empty" when the index found nothing to put in one, "building" when it was left before its end
+    was seen, and None when an index failed or couldn't be started, with the command to run by hand:
+    the install itself has succeeded by now, so this never raises.
 
     `new_backend` says this install changed the backend. The registry is the machine's and a graph
     is the database's, so a registered repo's graph is then in the database used before: its resync
@@ -1271,16 +1272,17 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None
 def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str,
                  registered_before: bool = False) -> str | None:
     """Say how the index of `repo` that `install` followed to its end went, from its output in
-    `lines`. Returns "ready" when it left the repo with a graph, None when it failed before that.
+    `lines`. Returns "ready" when it left the repo with a graph, "empty" when it found nothing to
+    index, None when it failed before that.
 
     An index registers the repo as its last step, so the registration says it got there. A repo
     that was registered before the run (`registered_before`: its graph is being built in another
     database) has that sign already: there the sign is the run's report, printed once the graph
     is written.
 
-    Neither sign says that anything was indexed. A run in which every language's pass failed
-    still prints its report and registers the repo (`ingest dir` wires the trigger before it
-    exits): a failed run whose report has no language that got through is a failed index."""
+    Neither sign says that anything was indexed. A run that found no file to index, or in which
+    every language's pass failed, still prints its report and registers the repo (`ingest dir`
+    wires the trigger before it exits): a failed run that left the graph empty is a failed index."""
     from pathlib import Path
 
     from auryn.core import session_hook
@@ -1291,9 +1293,11 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         indexed = session_hook.registered_graph(repo) is not None
     except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
         indexed = False
+    reported = any(line.startswith("Totals:") for line in lines)
     if registered_before:
-        indexed = indexed and any(line.startswith("Totals:") for line in lines)
-    if code and not _report_has_language(lines):  # every language's pass failed: no graph was built
+        indexed = indexed and reported
+    empty = (reported or code) and _left_graph_empty(Path(folder), lines)
+    if code and empty:  # every language's pass failed: no graph was built
         indexed = False
     if not indexed:
         click.echo(f"Indexing {folder} failed (exit code {code}). The end of its log ({log}):", err=True)
@@ -1303,7 +1307,8 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         return None
     # By the folder that was indexed: from a linked worktree that is its main checkout (see
     # lifecycle.index_command), the folder the line before the wait named.
-    click.echo(_indexed_line(Path(folder), lines, seconds))
+    click.echo(f"Nothing to index in {Path(folder).name}: no files in a language Auryn can read." if empty
+               else _indexed_line(Path(folder), lines, seconds))
     # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
     # to), which it prints after its totals. An install that asked no question has not said it yet.
     totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
@@ -1312,7 +1317,18 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
             click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
         click.echo(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
-    return "ready"
+    return "empty" if empty else "ready"
+
+
+def _left_graph_empty(repo, lines: list[str]) -> bool:
+    """Whether the index of `repo` that ended with the output `lines` left nothing to ask about: a
+    repo of documents, or of a language Auryn doesn't know. Its report then has no language, or
+    only ones without a file of theirs (a YAML file that is no Kubernetes manifest, say). An index
+    that found its graph up to date reports no file either: there the graph itself says whether it
+    is empty, and one that can't be read is not called so."""
+    if _files_in_report(lines):
+        return False
+    return not _report_has_language(lines) or _count_in_graph(repo, "MATCH (n)") == 0
 
 
 def _show_progress(text: str | None) -> None:
@@ -1345,10 +1361,17 @@ def _indexed_line(repo, lines: list[str], seconds: float) -> str:
 
 
 def _functions_in_graph(repo) -> int | None:
-    """How many functions and methods the code of the indexed repo at `repo` defines, by its graph.
-    The placeholders the graph keeps for symbols defined outside it (graph_queries.is_external) are
-    Function and Method nodes too, and are not counted. None when the graph can't be read, or holds
-    other repos too (the count would be theirs as well)."""
+    """How many functions and methods the code of the indexed repo at `repo` defines, by its graph
+    (see _count_in_graph). The placeholders the graph keeps for symbols defined outside it
+    (graph_queries.is_external) are Function and Method nodes too, and are not counted."""
+    return _count_in_graph(repo, "MATCH (n) WHERE (n:Function OR n:Method) AND coalesce(n.resolved, true) "
+                                 "AND NOT n.id STARTS WITH 'extern://'")
+
+
+def _count_in_graph(repo, match: str) -> int | None:
+    """How many nodes `match`, a Cypher clause that names them `n`, finds in the graph of the
+    indexed repo at `repo`. None when the graph can't be read, or holds other repos too (the count
+    would be theirs as well)."""
     from auryn.core import graph_queries, session_hook
 
     try:
@@ -1358,10 +1381,7 @@ def _functions_in_graph(repo) -> int | None:
         graph = connect(dataclasses.replace(_resolve_connection(None, None, None, None, False), graph_name=name))
         if len({r["repo_uri"] for r in graph_queries.repositories(graph)}) > 1:
             return None
-        rows = graph.ro_query(
-            "MATCH (n) WHERE (n:Function OR n:Method) AND coalesce(n.resolved, true) "
-            "AND NOT n.id STARTS WITH 'extern://' RETURN count(n)").result_set
-        return rows[0][0]
+        return graph.ro_query(f"{match} RETURN count(n)").result_set[0][0]
     except Exception:  # noqa: BLE001 -- a detail of the closing line must never fail the install
         return None
 
