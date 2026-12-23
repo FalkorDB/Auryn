@@ -222,6 +222,12 @@ def _fast_name(scip_name: str) -> str:
     return _SCIP_NAME_ALIASES.get(scip_name, scip_name)
 
 
+def _is_setter_symbol(symbol: str) -> bool:
+    """A scip-typescript setter (`Type#`<set>x`().`). It sits beside the getter at every call through the
+    property, but a call never runs it, so its reference is no call at all -- not even an external one."""
+    return symbol.endswith(").") and _simple_name(symbol).startswith("<set>")
+
+
 def _simple_name(symbol: str) -> str:
     """The callee's bare name from a SCIP symbol, across indexers:
     `rust-analyzer cargo crate 1.0 Fast#Run#run().`          -> `run`
@@ -506,6 +512,11 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
         excluded = merged_exclusions.get(path, ())
         for occ in doc.occurrences:
             if occ.is_definition:
+                continue
+            if _is_setter_symbol(occ.symbol):
+                # A setter maps to no location (`_fast_name`), so it would otherwise count as an identified
+                # external call and mark the property's name seen -- retiring the caller's fast edge even when
+                # the getter call beside it is ambiguous and kept its fast edge. Skip it with no side effect.
                 continue
             is_callable = _is_callable_symbol(occ.symbol)
             # Accept an interface-method term reference too (an `iface.Method()` dispatch) -- but ONLY when the

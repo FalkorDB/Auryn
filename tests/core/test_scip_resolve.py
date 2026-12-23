@@ -710,6 +710,29 @@ def test_a_call_through_a_property_with_a_setter_does_not_reach_the_setter():
     ]
     deep = resolve_calls(_index(_FILE, occs), [_caller_of("send", 3), getter, setter], require_call_site=True)
     assert {e.to_key["id"] for e in deep.edges} == {"Ctx.send.get"}
+    assert deep.metrics["external"] == 0  # the setter reference is no call at all, not an external one
+
+
+def test_a_setter_reference_does_not_retire_the_fast_edge_of_an_ambiguous_getter_call():
+    # `class Ctx { get x() {...} set x(v) {...} }` on one line: TypeScript gives no column range, so the getter's
+    # definition matches both same-named, same-line locations and is ambiguous -- its call keeps the fast edge.
+    # The `<set>x` reference at the same call position must not then count as an identified (external) call:
+    # that would mark `x` seen and the overlay would retire the fast edge with nothing in its place.
+    # (Code review, #1143)
+    getter = CallableLocation("Ctx.x.get", "Method", _FILE, 20, 20, "x", frozenset())
+    setter = CallableLocation("Ctx.x.set", "Method", _FILE, 20, 20, "x", frozenset())
+    get_sym, set_sym = _sym("`<get>x`", "Ctx#"), _sym("`<set>x`", "Ctx#")
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(get_sym, 2, col=4), _occ(set_sym, 2, col=4),   # line 3: `c.x(1)`
+        _occ(get_sym, 19, is_def=True, col=14), _occ(set_sym, 19, is_def=True, col=40),
+    ]
+    locs = [_caller_of("x", 3), getter, setter]
+    deep = resolve_calls(_index(_FILE, occs), locs, require_call_site=True)
+    assert deep.edges == []
+    assert deep.metrics["external"] == 0
+    fast = GraphEdge("CALLS", "Function", {"id": "caller"}, "Method", {"id": "Ctx.x.get"}, {"resolution": "name"})
+    assert not should_drop_name_edge(fast, deep, {loc.id: loc for loc in locs})
 
 
 def test_a_call_through_a_getter_resolves_to_the_getters_node():
