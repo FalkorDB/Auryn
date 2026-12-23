@@ -53,7 +53,10 @@ def _tool_command(root: str) -> list[str]:
         # A bare name (`rust-analyzer-nightly`) is a PATH lookup, as a shell would do; only a path
         # with a separator is anchored to the launcher's cwd.
         if os.sep not in override and not (os.altsep and os.altsep in override):
-            return [_absolute(shutil.which(override) or override)]
+            found = shutil.which(override)
+            if not found:
+                raise RustAnalyzerUnavailable(f"AURYN_RUST_ANALYZER={override} is not on PATH")
+            return [_absolute(found)]
         return [_absolute(override)]
     rustup = shutil.which("rustup")
     if rustup:

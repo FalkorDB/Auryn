@@ -295,6 +295,16 @@ def test_scip_override_bare_name_is_a_path_lookup(tmp_path, monkeypatch):
     assert Path(selected).samefile(tools / "custom-analyzer")
 
 
+def test_scip_override_bare_name_missing_from_path_is_unavailable(tmp_path, monkeypatch):
+    # A shell never runs a bare name from the cwd; neither do we, even when a file of that name is there.
+    (tmp_path / "custom-analyzer").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "custom-analyzer")
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable):
+        rust_analyzer._tool_command(str(tmp_path / "project"))
+
+
 def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
     root = tmp_path / "project"
     (root / ".git").mkdir(parents=True)
