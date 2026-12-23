@@ -101,6 +101,15 @@ class CallableLocation:
     """True when this id has bodies in more than one file even though the producer reports a single location
     for it (C++ keeps one location per free-function id; Java one per repeated type). Its deep CALLS then
     carry `lines: None`, as the fast pass gives them -- the same as when two locations name two files."""
+    is_value_callable: bool = False
+    """True for a function bound to a variable (`const f = () => {}`, `const g = function () {}`). SCIP names
+    it as a top-level *term* (`f.`, not `f().`), so the normal callable gate rejects it; when a location sets
+    this, `resolve_calls` maps that term form to this node. Scoped like `is_interface_method`: only flagged
+    locations accept the term, so a plain `const x = 42` and languages that don't set it are unchanged."""
+    name_line: int = 0
+    """1-based line of the declared name, when it lies outside `line_start..line_end`: Prettier splits a long
+    `export const f =\\n  async () => {...}`, and SCIP anchors the definition at the name while the fast pass
+    spans the function. A definition on this line also matches. 0 = the name is inside the span."""
 
 
 @dataclass
@@ -150,7 +159,8 @@ class PendingRef:
 # A method/function descriptor in SCIP is `<name> '(' <disambiguator>? ')' '.'` -- it always ends `).`.
 # The disambiguator is empty for rust-analyzer / scip-typescript (`name().`) but scip-clang packs an
 # overload hash into it (`name(9b79fb6aee4c0440).`). Params end `)` (no dot), terms/arrow-consts `.`,
-# types `#`, locals `local N` -- all correctly excluded by the `).` test / stripped by the regex.
+# types `#`, locals `local N` -- all excluded by the `).` test / stripped by the regex. (Terms that name an
+# interface method or a function-valued const are admitted separately, for flagged locations only.)
 _METHOD_SUFFIX = re.compile(r"\([^()]*\)\.$")
 
 
@@ -167,22 +177,31 @@ def unversioned_symbol(symbol: str) -> str:
 def _is_callable_symbol(symbol: str) -> bool:
     """A SCIP symbol that names a function/method: its descriptor ends `).` (an optional overload
     disambiguator sits inside the parens). Excludes parameters (`...(x)` -- ends `)`, no dot), types
-    (`...#`), terms/fields and arrow-function consts (`...name.`), and locals (`local N`). (Arrow-function
-    consts emit a term descriptor, so they're conservatively not deep-upgraded -- their fast name-edges are
-    kept.)"""
+    (`...#`), terms/fields and arrow-function consts (`...name.`), and locals (`local N`). (An arrow-function
+    const is a term; `resolve_calls` maps it only to a location flagged `is_value_callable`.)"""
     return symbol.endswith(").")
 
 
+def _is_term_symbol(symbol: str) -> bool:
+    """A SCIP *term* descriptor: ends `.` but not `).` (a callable) -- not `#` (a type), `)` (a parameter),
+    `/` (a namespace or file) or `:` (an object-literal key), and never a `local N` symbol."""
+    return symbol.endswith(".") and not symbol.endswith(").") and not symbol.startswith("local ")
+
+
 def _is_interface_term_symbol(symbol: str) -> bool:
-    """A SCIP *term* descriptor that can name an interface method: `<owner>#<name>.` -- ends `.` (not `).`,
-    which is a concrete method, nor `#`, a type, nor `)`, a parameter), with a `#` owner in the descriptor.
-    This shape is shared with a struct FIELD (`Type#field.`), so it is only ACTED ON when a flagged
-    interface-method location at the same line/name exists -- the guard lives at the call site in
+    """A SCIP *term* descriptor that can name an interface method: `<owner>#<name>.`, a term with a `#` owner
+    in the descriptor. This shape is shared with a struct FIELD (`Type#field.`), so it is only ACTED ON when a
+    flagged interface-method location at the same line/name exists -- the guard lives at the call site in
     resolve_calls, keeping this a cheap pre-filter."""
-    if symbol.endswith(").") or not symbol.endswith("."):
-        return False
-    descriptor = symbol.split(" ", 4)[-1]
-    return "#" in descriptor
+    return _is_term_symbol(symbol) and "#" in symbol.split(" ", 4)[-1]
+
+
+def _is_value_term_symbol(symbol: str) -> bool:
+    """A SCIP *term* descriptor with no `#` owner: `<name>.` at file or namespace level -- how
+    scip-typescript names a function bound to a variable (`src/`m.ts`/f.`, `src/`m.ts`/Ev/twice.`). The shape
+    is shared with any other variable (`const x = 42`, a Go package var), so it is only ACTED ON when a
+    location flagged `is_value_callable` holds it -- the guard lives in resolve_calls, as for interface terms."""
+    return _is_term_symbol(symbol) and "#" not in symbol.split(" ", 4)[-1]
 
 
 _SCIP_NAME_ALIASES = {"<constructor>": "constructor"}  # SCIP name -> the name a fast-pass location carries
@@ -398,19 +417,27 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             # interface method on one line never cross-map, and non-Go languages (no flagged locations) are
             # unchanged. The term's name carries a trailing `.` that `_simple_name` leaves on -- strip it.
             is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
-            if not (is_callable or is_iface_term):
+            # A function bound to a variable (`const f = () => {}`) is a term with no owner, accepted ONLY for a
+            # location flagged `is_value_callable` -- so a plain `const x = 42` or a Go package variable (no
+            # flagged location) is skipped exactly as before. SCIP defines it at the variable's NAME, which can
+            # sit a line above the function the fast pass spans (`const f =\n  async () =>`): `name_line`.
+            is_value_term = (not is_callable) and _is_value_term_symbol(occ.symbol)
+            if not (is_callable or is_iface_term or is_value_term):
                 continue
             nm = _simple_name(occ.symbol)
-            if is_iface_term:
+            if is_iface_term or is_value_term:
                 nm = nm[:-1] if nm.endswith(".") else nm
             # scip-typescript names a constructor `<constructor>`; the fast pass names it `constructor`. Without
             # this, no `new X()` maps to X's constructor and the deep pass counts the reference as external.
             nm = _SCIP_NAME_ALIASES.get(nm, nm)
-            hits = [loc for loc in locs if loc.line_start <= occ.start_line + 1 <= loc.line_end
-                    and loc.name == nm
-                    and bool(getattr(loc, "is_interface_method", False)) == is_iface_term]
+            def_line = occ.start_line + 1
+            hits = [loc for loc in locs if loc.name == nm
+                    and (loc.line_start <= def_line <= loc.line_end
+                         or (is_value_term and def_line == getattr(loc, "name_line", 0)))
+                    and bool(getattr(loc, "is_interface_method", False)) == is_iface_term
+                    and (not is_value_term or getattr(loc, "is_value_callable", False))]
             if not hits:
-                if pending_names is not None:
+                if pending_names is not None and not is_value_term:
                     unmatched_defs.add(occ.symbol)  # defined here, but no fast-pass location holds it
                 continue
             position = (occ.start_line, occ.start_char)
@@ -465,11 +492,15 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             # flag is meant to isolate to Go (Copilot #896). Strip the term's trailing `.` so the require_call_site
             # gate's (name, line) compare and `seen_by_caller` use the plain method name the fast parse recorded.
             iface_like = (not is_callable) and _is_interface_term_symbol(occ.symbol)
-            is_iface_term = iface_like and (occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs)
+            term_bound = occ.symbol in symbol_to_loc or occ.symbol in ambiguous_defs
+            is_iface_term = iface_like and term_bound
+            # A value term (`const f = () => {}`) likewise counts only when the def side tied it to a flagged
+            # location; any other variable reference stays a complete no-op, for the same reason.
+            is_value_term = (not is_callable) and term_bound and _is_value_term_symbol(occ.symbol)
             # An interface term this index doesn't define may be another index's interface method: with
             # `pending_names` it is gated like a call and kept as pending, still with no side effect here.
             foreign_iface = iface_like and not is_iface_term and pending_names is not None
-            if not (is_callable or is_iface_term or foreign_iface):
+            if not (is_callable or is_iface_term or is_value_term or foreign_iface):
                 continue
             if excluded:
                 position = (occ.start_line, occ.start_char)
@@ -477,7 +508,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 if index >= 0 and position < excluded[index][1]:
                     continue
             callee_name = _simple_name(occ.symbol)
-            if (is_iface_term or foreign_iface) and callee_name.endswith("."):
+            if (is_iface_term or is_value_term or foreign_iface) and callee_name.endswith("."):
                 callee_name = callee_name[:-1]
             ref_line = occ.start_line + 1
             ref_col = occ.start_char

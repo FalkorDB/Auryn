@@ -91,6 +91,9 @@ class RawFunction(RawParameterized):
     is_exported: bool = False
     namespace: str = ""  # enclosing namespace path: "Ev.Inner" for a member of `namespace Ev { namespace Inner
     # {...} }`, "" at top level. Part of the node id (ids.qualified), never of `name`
+    name_line: int = 0  # 1-based line of the variable name for a `const f = () =>` / `= function` value -- where
+    # SCIP anchors its definition, which Prettier can put a line above the function (`const f =\n  async () =>`).
+    # 0 for a function declaration, whose name is inside its own span
 
 
 @dataclass

@@ -893,10 +893,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 continue
             value = field(d, "value")
             if value is not None and value.type in _FUNC_VALUE_KINDS:
-                name = txt(field(d, "name"))
+                name_node = field(d, "name")
+                name = txt(name_node)
                 if name:
                     fn = function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
                     fn.namespace = ns
+                    fn.name_line = lines(name_node)[0]
                     rf.functions.append(fn)
 
     for child in tree.root_node.children:

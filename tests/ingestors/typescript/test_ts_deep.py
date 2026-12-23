@@ -129,8 +129,8 @@ def test_deep_pass_keeps_the_super_edge():
 def test_namespace_members_are_callables_the_deep_pass_resolves():
     # `export namespace Ev { export function signal() }` -- VS Code's `Event.any`, `ThemeIcon.asClassName`.
     # Each member (nested namespaces and `const f = () =>` included) is a Function, and the deep pass
-    # resolves `Ev.signal(...)` / `Ev.Inner.deep()` to it. (`Ev.twice(1)` gets no deep edge: SCIP names a
-    # `const` arrow as a term, not a callable -- the same as for a top-level one.)
+    # resolves `Ev.signal(...)` / `Ev.Inner.deep()` / `Ev.twice(1)` to it. (`twice` is a `const` arrow, which
+    # SCIP names as a term, `Ev/twice.`; its location is flagged `is_value_callable` so the term resolves.)
     files = _tsns()
     a = files[0]
     assert {f.name for f in a.functions} == {"signal", "helper", "twice", "deep"}
@@ -143,7 +143,110 @@ def test_namespace_members_are_callables_the_deep_pass_resolves():
     assert {("b.ts.func.use()", "a.ts.func.Ev.signal(x)"), ("b.ts.func.use()", "a.ts.func.Ev.Inner.deep()"),
             ("a.ts.func.Ev.signal(x)", "a.ts.func.Ev.helper(x)"),
             ("a.ts.func.Ev.Inner.deep()", "a.ts.func.Ev.signal(x)"),
-            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)")} <= pairs
+            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)"),
+            ("b.ts.func.use()", "a.ts.func.Ev.twice(x)")} <= pairs
+
+
+# Fixture fixtures/tsarrow_src (indexed with `scip-typescript index` into fixtures/tsarrow.scip; its absolute
+# project path masked with `x`s, as in the other fixtures). Functions written as consts -- `const f = () =>`,
+# `const g = function () {}` -- which scip-typescript names as terms (`f.`), not callables (`f().`).
+_TSARROW = ("src/Card.tsx", "src/admin/Card.tsx", "src/ambient.d.ts", "src/caller.tsx", "src/hooks/index.ts",
+            "src/hooks/shapes.tsx", "src/hooks/useThing.ts", "src/legacy/useThing.ts")
+
+
+def _tsarrow():
+    src = _FIX / "tsarrow_src"
+    files = [parse_source((src / f).read_bytes(), f) for f in _TSARROW]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsarrow.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    return files, locs, deep
+
+
+def _at(locs, path, name):
+    """The id of the callable `name` in file `path` (ids carry parameter names; tests name the function)."""
+    (hit,) = [loc.id for loc in locs if loc.rel_path == path and loc.name == name]
+    return hit
+
+
+def _callees(deep, caller_id):
+    return {e.to_key["id"] for e in deep.edges if e.from_key["id"] == caller_id}
+
+
+def test_function_valued_consts_are_flagged_value_callables():
+    files, locs, _ = _tsarrow()
+    shapes = next(f for f in files if f.path == "src/hooks/shapes.tsx")
+    kinds = {f.name: f.kind for f in shapes.functions}
+    # `Wrapped = memo(...)` and `answer = 42` are not functions; a generic `<T,>` arrow in .tsx still is.
+    assert kinds == {"memo": "ARROW", "fnExpr": "FUNCTION_EXPR", "Typed": "ARROW", "generic": "ARROW",
+                     "load": "ARROW", "splitDecl": "ARROW"}
+    flagged = {(loc.rel_path, loc.name): loc.is_value_callable for loc in locs}
+    assert flagged[("src/hooks/shapes.tsx", "fnExpr")] and flagged[("src/caller.tsx", "Page")]
+    assert not flagged[("src/caller.tsx", "direct")]  # a function declaration is a callable, not a term
+    # Prettier's split `export const splitDecl =\n  async (...) => {`: SCIP defines it on the name's line (11),
+    # the fast pass spans the arrow from line 12.
+    split = next(loc for loc in locs if loc.name == "splitDecl")
+    assert (split.name_line, split.line_start) == (11, 12)
+
+
+def test_a_call_to_an_arrow_const_resolves_to_the_imported_twin():
+    # The reported case: `useThing` in hooks/ and in legacy/, both arrow consts. The fast pass can't choose
+    # between them and drops the call; SCIP knows the import, so the deep edge goes to hooks/ alone.
+    _, locs, deep = _tsarrow()
+    assert _callees(deep, _at(locs, "src/caller.tsx", "direct")) == {_at(locs, "src/hooks/useThing.ts", "useThing")}
+
+
+def test_every_function_valued_const_shape_resolves():
+    # a function expression, a typed (`FC<Props>`) arrow, a generic `<T,>` arrow, an `async` arrow, and a
+    # declaration Prettier split across lines
+    _, locs, deep = _tsarrow()
+    shapes = "src/hooks/shapes.tsx"
+    assert _callees(deep, _at(locs, "src/caller.tsx", "shapes")) == {
+        _at(locs, shapes, n) for n in ("fnExpr", "Typed", "generic", "splitDecl")}
+    assert _callees(deep, _at(locs, "src/caller.tsx", "awaited")) == {_at(locs, shapes, "load")}
+
+
+def test_import_styles_all_resolve_to_the_original_arrow_const():
+    # An aliased import, a `@/` tsconfig path alias, a renamed barrel re-export (`useThing as useOther`) and a
+    # namespace import (`hooks.fnExpr`): scip-typescript points each at the original definition.
+    _, locs, deep = _tsarrow()
+    imports = _at(locs, "src/caller.tsx", "imports")
+    use_thing = _at(locs, "src/hooks/useThing.ts", "useThing")
+    assert _callees(deep, imports) == {use_thing, _at(locs, "src/hooks/shapes.tsx", "fnExpr")}
+    (edge,) = [e for e in deep.edges if (e.from_key["id"], e.to_key["id"]) == (imports, use_thing)]
+    assert edge.properties["lines"] == [25, 26, 27]  # useIt(), useAliased(), useOther()
+
+
+def test_jsx_resolves_arrow_components_through_a_default_import_and_a_barrel():
+    # `<Card />` (default import) and `<BarrelCard></BarrelCard>` (`export { default as Card }` in a barrel)
+    # both reach src/Card.tsx, not its same-named twin in admin/. `<Wrapped />` is `memo(...)`: no Function.
+    _, locs, deep = _tsarrow()
+    assert _callees(deep, _at(locs, "src/caller.tsx", "Page")) == {_at(locs, "src/Card.tsx", "Card")}
+
+
+def test_function_valued_consts_passed_as_values_are_not_calls():
+    # `register(useThing)`, `[fnExpr].map(...)`, `action={load}`, `onClick={generic}`: references, not calls.
+    # No edge -- and not marked seen, or the overlay would drop a fast edge of that name with no replacement.
+    _, locs, deep = _tsarrow()
+    values = _at(locs, "src/caller.tsx", "values")
+    assert _callees(deep, values) == set()
+    assert not {"useThing", "fnExpr", "load", "generic"} & deep.seen_by_caller.get(values, set())
+
+
+def test_a_shadowing_local_and_an_ambient_declaration_are_not_resolved():
+    # `const useThing = () => 0` inside the function is a `local` symbol, and `declare const declared` has no
+    # Function node: neither call gets a deep edge, and neither name is marked seen.
+    _, locs, deep = _tsarrow()
+    shadowed = _at(locs, "src/caller.tsx", "shadowed")
+    assert _callees(deep, shadowed) == set()
+    assert not {"useThing", "declared"} & deep.seen_by_caller.get(shadowed, set())
+
+
+def test_an_arrow_const_is_a_covered_caller_and_resolves_its_own_recursion():
+    # Arrow consts were never covered, so the overlay left their own fast guesses alone. Now they are.
+    _, locs, deep = _tsarrow()
+    walk = _at(locs, "src/caller.tsx", "walk")
+    assert {walk, _at(locs, "src/caller.tsx", "Page")} <= deep.covered_ids
+    assert _callees(deep, walk) == {walk}
 
 
 def test_new_expression_resolves_to_the_constructor():
@@ -447,3 +550,33 @@ def test_deep_inline_resolves_jsx_components_end_to_end(graph, tmp_path):
         "MATCH (:Module {path:'src/main.tsx'})-[c:CALLS]->(:Function {name:'Page'}) RETURN c.resolution"
     ).result_set
     assert mod == [["name"]]
+
+
+@pytest.mark.skipif(not _scip_typescript_available(),
+                    reason="requires a working scip-typescript (npm i -g @sourcegraph/scip-typescript)")
+def test_deep_inline_resolves_arrow_consts_end_to_end(graph, tmp_path):
+    # The tsarrow fixture through a real ingest: each call below is one the name pass can't make (a same-named
+    # twin) or a const the deep pass used to skip, and each lands as one resolved edge on the right target.
+    import shutil
+
+    proj = tmp_path / "tsarrow"
+    shutil.copytree(_FIX / "tsarrow_src", proj)
+    report = ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="tsa", deep="inline")
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.deep_status == "inline" and _depth(graph, "tsa") == "deep"
+
+    def callees(caller):
+        rows = graph.query(
+            "MATCH (:Function {name:$caller})-[c:CALLS]->(t:Function) RETURN t.id, c.resolution ORDER BY t.id",
+            {"caller": caller},
+        ).result_set
+        return [(tid.split("/module/", 1)[-1], res) for tid, res in rows]
+
+    # the reported case: an arrow-const hook with a same-named twin
+    assert callees("direct") == [("src/hooks/useThing.ts.func.useThing()", "resolved")]
+    # an arrow component through a default import and a barrel, not its twin in admin/
+    assert callees("Page") == [("src/Card.tsx.func.Card()", "resolved")]
+    # a declaration Prettier split across lines, among the other const shapes
+    assert ("src/hooks/shapes.tsx.func.splitDecl()", "resolved") in callees("shapes")
+    # passing a function as a value is not a call
+    assert callees("values") == []

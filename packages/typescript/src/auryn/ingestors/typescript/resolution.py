@@ -340,7 +340,9 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, ids.qualified(fn), _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls),
+                # `const f = () =>` / `= function`: SCIP names it as a term (`f.`), defined on its name's line
+                is_value_callable=fn.kind in ("ARROW", "FUNCTION_EXPR"), name_line=fn.name_line))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
@@ -808,9 +810,10 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
     class component is the class symbol (`Card#`), which the overlay's callable gate skips, so a
     wrong fast edge would survive. A member tag (`<Tabs.Panel>`) names a property of a value, not a
     class method, so the fast pass leaves it to the deep pass rather than guess a same-named method.
-    Three JSX shapes get no edge from either pass (known gaps): module-scope sites (Modules are not
-    deep-pass callers), arrow-const components (SCIP gives them a term descriptor), and class
-    components (the class-symbol reference above)."""
+    An arrow-const component (`const Card = () => ...`) the name pass can't pin is resolved by the deep
+    pass (its location is flagged `is_value_callable`, so SCIP's term reference maps to it). Two JSX shapes
+    get no edge from either pass (known gaps): module-scope sites (Modules are not deep-pass callers) and
+    class components (the class-symbol reference above)."""
     if call.receiver is not None:
         return None
     local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))
