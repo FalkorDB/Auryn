@@ -1,60 +1,57 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/auryn-wordmark-dark.png">
-  <img src="docs/images/auryn-wordmark-light.png" alt="Auryn" width="420">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-wordmark-dark.png">
+  <img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-wordmark-light.png" alt="Auryn" width="320">
 </picture>
 
-### The codegraph for your coding agents
+### Give your coding agent a map of your&nbsp;code
 
-Auryn turns any codebase into a queryable codegraph in FalkorDB.<br>
-Your agent traverses it over MCP and answers from real structure, with file and line citations, instead of grepping and guessing.
+*“Who calls this?”* &nbsp;&nbsp; *“What breaks if I change it?”*
 
-<br>
+Auryn builds a graph of your code, on your machine.<br>
+Your agent asks the graph and answers with file and line, instead of reading its way through the repo.
 
-**[Quickstart](#quickstart)** &nbsp;·&nbsp; **[Connect your agent](#connect-your-agent)** &nbsp;·&nbsp; **[Languages](#what-it-can-read)** &nbsp;·&nbsp; **[Docs](#documentation)** &nbsp;·&nbsp; **[Website](https://www.falkordb.com/products/codegraph-auryn)**
+**[See it work](#see-it-work)** &nbsp;·&nbsp; **[Quickstart](#quickstart)** &nbsp;·&nbsp; **[Connect your agent](#connect-your-agent)** &nbsp;·&nbsp; **[Is it for you?](#is-auryn-for-you)** &nbsp;·&nbsp; **[Languages](#what-it-can-read)** &nbsp;·&nbsp; **[Docs](#documentation)** &nbsp;·&nbsp; **[Website](https://www.falkordb.com/products/codegraph-auryn)**
 
-<br>
-
+[![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5980a6?style=flat-square)](https://github.com/FalkorDB/Auryn/blob/main/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue?style=flat-square)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-ready-5980a6?style=flat-square)](https://modelcontextprotocol.io/)
 [![FalkorDB](https://img.shields.io/badge/graph-FalkorDB-5980a6?style=flat-square)](https://www.falkordb.com/)
-[![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
 [![Forum](https://img.shields.io/badge/Forum-falkordb-blue)](https://github.com/orgs/FalkorDB/discussions)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square)](https://discord.com/invite/TJ4SaPTptf)
 
 <sub>WORKS WITH</sub><br>
 **Claude Code** &nbsp;·&nbsp; **Codex** &nbsp;·&nbsp; **Cursor** &nbsp;·&nbsp; **Windsurf** &nbsp;·&nbsp; **GitHub Copilot** &nbsp;·&nbsp; **VS Code Copilot Chat** &nbsp;·&nbsp; **Gemini CLI** &nbsp;·&nbsp; **Antigravity** &nbsp;·&nbsp; **Aider** &nbsp;·&nbsp; any agent that reads AGENTS.md or connects over MCP
+
+Open source, built by [FalkorDB](https://www.falkordb.com/). Runs on your machine: no account, no API key, [no telemetry](#your-code-stays-yours).
+
+<img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/quickstart-viewer.png" alt="The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy." width="600">
+
+<sub>The payments app that ships with Auryn, as a graph: functions, classes, endpoints, and what calls what.</sub>
 
 </div>
 
 ---
 
-## Results
+## See it work
 
-Claude Code on Django, hard structural questions (transitive closure and impact), with and without Auryn:
+A real session with Claude Code on the [httpx](https://github.com/encode/httpx) repo (60 Python files), from a fresh install:
 
-| | Without Auryn | With Auryn | Change |
-|---|---|---|---|
-| **Accuracy** (key facts covered) | 22% | 92% | **4x** |
-| **Run time** per task | 208s | 70s | **-66%** |
-| **Cost** per task | $0.72 | $0.38 | **-47%** |
-| **Tokens** per task | 466k | 355k | **-24%** |
+> **You:** What code calls `BaseClient._merge_url` in this repo, directly or indirectly, up to the public API functions? List each caller with file:line.
 
-The agent stops reading its way through the tree. It asks the graph who calls a function, what a change reaches, or how a request gets from a button to a table, and gets an answer it can cite.
-
-## How it works
-
-```mermaid
-flowchart LR
-    Y([You]) -- plain-language question --> A[Your coding agent]
-    A -- MCP tools --> M[Auryn]
-    M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>18 languages + SQL]] -- ingest / incremental resync --> F
+```text
+● index_repository → graph in 6 seconds
+● related          → 148 callers
+● grep ×2          → 8 more callers
 ```
 
-1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
-2. **Store.** The codegraph lives in [FalkorDB](https://www.falkordb.com/), on your machine or a server you run.
-3. **Query.** Your agent traverses it through MCP and cites file and line for every claim.
+> **Agent:** `BaseClient._merge_url` (`httpx/_client.py:391`) has one direct caller, `BaseClient.build_request`. Every public entry point reaches it through that method. […]
+
+**30 seconds from question to answer.** The full answer lists 29 callers, each with its line: 21 from the graph (its other 127 are in the tests), and 8 that the agent added with grep because the graph had no link to them.
+
+<sub>One run, shortened here. Auryn 1.8.4, Claude Code with Sonnet 5.5, 22 Dec 2026.</sub>
 
 ## Quickstart
 
@@ -67,17 +64,11 @@ auryn quickstart
 
 This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
 
-![The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy.](docs/images/quickstart-viewer.png)
-
 Your own project is the same command with a path:
 
 ```bash
 auryn quickstart path/to/your/repo
 ```
-
-Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
-
-![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](docs/images/auryn-viewer-path.png)
 
 The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
 
@@ -144,6 +135,63 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 `AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
+
+## What to ask
+
+A few questions to start with. Put your own names in:
+
+| When you are about to… | Ask your agent |
+|---|---|
+| change a shared function | “Who calls `charge_card`, directly or through other functions?” |
+| change its arguments | “What breaks if I change the signature of `charge_card`?” |
+| merge a pull request | “What does the diff on this branch reach?” |
+| work on code you don't know yet | “How does `POST /charges` get to the database?” |
+
+## Is Auryn for you?
+
+**It fits when**
+
+- you change or review code that many other places use, in one repo or in several services that call each other;
+- your questions are about structure: who calls this, what breaks if I change it, how a request gets from A to B;
+- you run agents often enough to care about minutes and cost.
+
+**It won't add much when**
+
+- the project is a few hundred lines: there is little structure to ask about;
+- you mostly ask the agent to write new features or tests;
+- the question is a simple lookup, like “where is X defined?”: a text search is already fast;
+- the path runs through interfaces, generated files or events: the graph can miss those links, and the agent falls back to reading files.
+
+## Results
+
+Claude Code on Django, hard structural questions (transitive closure and impact), with and without Auryn:
+
+| | Without Auryn | With Auryn | Change |
+|---|---|---|---|
+| **Accuracy** (key facts covered) | 22% | 92% | **4x** |
+| **Run time** per task | 208s | 70s | **-66%** |
+| **Cost** per task | $0.72 | $0.38 | **-47%** |
+| **Tokens** per task | 466k | 355k | **-24%** |
+
+The agent stops reading its way through the tree. It asks the graph who calls a function, what a change reaches, or how a request gets from a button to a table, and gets an answer it can cite.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Y([You]) -- plain-language question --> A[Your coding agent]
+    A -- MCP tools --> M[Auryn]
+    M -- read-only queries --> F[(FalkorDB codegraph)]
+    R[[Your repo<br/>18 languages + SQL]] -- ingest / incremental resync --> F
+```
+
+1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
+2. **Store.** The codegraph lives in [FalkorDB](https://www.falkordb.com/), on your machine or a server you run.
+3. **Query.** Your agent traverses it through MCP and cites file and line for every claim.
+
+You can open the same graph yourself with `auryn view`. Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
+
+![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-viewer-path.png)
 
 ## Why a graph
 
@@ -250,6 +298,13 @@ Omit `--host`/`--port` and it uses the backend from `auryn install`. Full refere
 | [CLI reference](docs/cli.md) | Every command and flag. |
 | [Adding a language](docs/adding-a-language.md) | A worked, line-by-line new ingestor. |
 | [Docs index](docs/README.md) | Everything, including the ADRs. |
+
+## Questions, bugs and ideas
+
+- **Stuck, or just curious?** Ask in [GitHub Discussions](https://github.com/orgs/FalkorDB/discussions) or on the [FalkorDB Discord](https://discord.com/invite/TJ4SaPTptf).
+- **Auryn missed a caller, or named a wrong one?** [Open an issue](https://github.com/FalkorDB/Auryn/issues/new) with the function, the language and the caller you expected.
+- **Your language or your agent is missing?** Tell us in an issue, or add it: [Adding a language](docs/adding-a-language.md) goes through one line by line.
+- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of this page. The [changelog](CHANGELOG.md) says what changed.
 
 ## Contributing
 
