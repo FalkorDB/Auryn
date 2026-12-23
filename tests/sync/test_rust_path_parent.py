@@ -66,3 +66,27 @@ def test_rust_path_parent_renamed_import_binds_an_added_type(tmp_path, falkordb_
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
                     project="path-parent-renamed", label="Rust renamed parent import", check_hop=check)
+
+
+def test_rust_path_parent_alias_gains_the_missing_method(tmp_path, falkordb_connection):
+    # `Input` reaches the declaring parent's Request through an alias. Adding the methods its
+    # callers miss changes no type id or edge they hold, so the misses must be recorded.
+    repo = GitRepo.init(tmp_path / "repo")
+    child = ("pub type Input = super::Request;\n"
+             "pub fn load(q: &Input) { q.read(); }\npub fn make() { Input::new(); }\n")
+    load = '#[path = "wire.rs"] pub mod logical;\n'
+    first = repo.write({
+        "src/lib.rs": "pub mod z;", "src/z.rs": "pub struct Request;\n" + load, "src/wire.rs": child,
+    }).commit("Request has neither method")
+    added = repo.write({
+        "src/z.rs": "pub struct Request;\nimpl Request { pub fn read(&self) {} pub fn new() {} }\n" + load,
+    }).commit("add the methods")
+
+    def check(graph, ref):
+        rows = graph.ro_query(
+            "MATCH (c:Function)-[:CALLS]->(m) WHERE c.name IN ['load', 'make'] RETURN c.name, m.name "
+            "ORDER BY c.name").result_set
+        assert rows == ([] if ref == first else [["load", "read"], ["make", "new"]])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
+                    project="path-parent-alias", label="Rust path parent alias", check_hop=check)

@@ -1037,6 +1037,7 @@ class _AliasWalk:
     foreign: tuple[str, ...] = ()
     names: tuple[str, ...] = ()  # the traversed aliases' names (a local `impl Tr for Map` stub is keyed by one)
     specializations: tuple[str, ...] = ()  # concrete generic arguments contributed by aliases
+    parent_bound: bool = False  # a hop read `super::T` from a #[path] file's declaring module
 
 
 # A type path, optionally absolute (`::std::collections::HashMap`).
@@ -1075,6 +1076,7 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
     names: list[str] = []
     specializations: list[str] = []
     seen: set[str] = set()
+    via_parent = False
     while e is not None and e.kind == "TypeAlias":
         if e.type_id in seen:
             return _AliasWalk(tuple(via), names=tuple(names))  # a cycle names nothing
@@ -1097,8 +1099,10 @@ def _walk_alias(e: _TypeEntry | None, type_index: dict[str, list[_TypeEntry]],
             return _AliasWalk(tuple(via), foreign=() if dangling else tuple(segs), names=tuple(names))
         if e.raw.alias_specialization:
             specializations.append(e.raw.alias_specialization)
+        via_parent = via_parent or parent_bound
         e = nxt
-    return _AliasWalk(tuple(via), owner=e, names=tuple(names), specializations=tuple(specializations))
+    return _AliasWalk(tuple(via), owner=e, names=tuple(names), specializations=tuple(specializations),
+                      parent_bound=via_parent)
 
 
 def _bind_type(e: _TypeEntry | None, type_index, project_modules=frozenset(), path_parents=None
@@ -1120,6 +1124,12 @@ class _Binding:
     parent_bound: bool
     owner: _TypeEntry | None
     walk: _AliasWalk
+
+    @property
+    def parent_owner(self) -> bool:
+        """The owner was read from a declaring parent, directly or through an alias: a method it
+        lacks must be recorded, as adding one changes no id or edge the caller holds."""
+        return self.parent_bound or self.walk.parent_bound
 
 
 def _call_alias_deps(bindings: list[_Binding]) -> tuple[str, ...]:
@@ -1518,7 +1528,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
-                if b.parent_bound:
+                if b.parent_owner:
                     if path_refs is not None:
                         path_refs.add(f"{owner.name}::{call.name}")
                     return None
@@ -1593,7 +1603,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
-                    if b.parent_bound:
+                    if b.parent_owner:
                         parent_head = parent_head or i < outer
                         if path_refs is not None:  # an added method can re-decide this call without an edge
                             path_refs.add(f"{owner.name}::{call.name}")
