@@ -231,10 +231,11 @@ def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypat
     assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
 
 
-@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory"])
+@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
 def test_scip_unusable_rustup_answer_falls_back_to_path(tmp_path, monkeypatch, answer):
     monkeypatch.chdir(tmp_path)
     Path("relative").touch(mode=0o755)
+    Path("non-executable").touch(mode=0o644)
     path = {"": "", "relative": "relative", "directory": str(tmp_path)}.get(answer, str(tmp_path / answer))
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
@@ -259,6 +260,27 @@ def test_scip_refuses_an_analyzer_inside_the_indexed_tree(tmp_path, monkeypatch,
     with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed tree"):
         rust_analyzer.run_scip(str(root))
     assert all(argv[1:2] != ["scip"] for argv in ran)
+
+
+def test_scip_runs_the_relative_override_it_checked(tmp_path, monkeypatch):
+    # `./rust-analyzer` names the launcher's (outside) binary; run unanchored with cwd=root it would
+    # pick up the indexed tree's copy instead, after the containment check had passed.
+    root = tmp_path / "project"
+    root.mkdir()
+    for binary in (tmp_path / "rust-analyzer", root / "rust-analyzer"):
+        binary.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "./rust-analyzer")
+    ran = []
+
+    def run(argv, **kwargs):
+        ran.append(argv[0])
+        Path(argv[-1]).write_bytes(b"index")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert rust_analyzer.run_scip(str(root)) == b"index"
+    assert Path(ran[0]).is_absolute() and Path(ran[0]).samefile(tmp_path / "rust-analyzer")
 
 
 def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):

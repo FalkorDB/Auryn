@@ -50,14 +50,15 @@ def _tool_command(root: str) -> list[str]:
     and is likewise turned into RustAnalyzerUnavailable."""
     override = os.environ.get("AURYN_RUST_ANALYZER")
     if override:
-        return [override]
+        return [_absolute(override)]
     rustup = shutil.which("rustup")
     if rustup:
         try:
             got = subprocess.run([_absolute(rustup), "which", "rust-analyzer"], cwd=root,
                                  capture_output=True, text=True, timeout=30, check=False)
             path = got.stdout.strip()
-            if got.returncode == 0 and os.path.isabs(path) and os.path.isfile(path):
+            if (got.returncode == 0 and os.path.isabs(path) and os.path.isfile(path)
+                    and os.access(path, os.X_OK)):
                 return [path]
         except (OSError, subprocess.SubprocessError):
             pass  # rustup missing/broken -> fall through to a plain PATH lookup below
