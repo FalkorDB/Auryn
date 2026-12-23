@@ -317,3 +317,41 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
 def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_connection):
     client, graph_name = _seeded_client(tmp_path, graph, falkordb_connection)
     assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200
+
+
+def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_connection, monkeypatch):
+    """Each public request is capped, but expanding is not: paging through a node's neighbors, or
+    through the whole graph, returns all of them -- every node and every edge, once."""
+    from auryn.viewer import app as viewer_app
+
+    dsn = _build_sample_db(tmp_path / "sample.db")
+    SQLIngestor(SQLSourceConfig(dsn=dsn, database_name="sample")).run(GraphWriter(graph))
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_RESULTS", 2)
+    client = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    g = f"/api/graphs/{graph.name}"
+    want_nodes = {r[0] for r in graph.ro_query("MATCH (n) RETURN n.id").result_set}
+    want_edges = sorted(tuple(r) for r in graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id").result_set)
+    assert len(want_nodes) > 2  # more than one page
+
+    nodes, edges, after, pages = set(), [], -1, 0
+    while after is not None:
+        page = client.get(f"{g}/all?limit=100&after={after}").get_json()
+        assert len(page["nodes"]) <= 2  # each request is still capped
+        nodes |= {n["id"] for n in page["nodes"]}
+        edges += [(e["from"], e["type"], e["to"]) for e in page["edges"]]
+        after, pages = page["next"], pages + 1
+    assert nodes == want_nodes and sorted(edges) == want_edges and pages > 1
+
+    # the busiest node: all of its neighbors, a capped page at a time
+    hub = graph.ro_query("MATCH (n)--(m) RETURN n.id, count(m) AS c ORDER BY c DESC LIMIT 1").result_set[0][0]
+    want = {r[0] for r in graph.ro_query("MATCH (n:Entity {id: $id})--(m) RETURN m.id", {"id": hub}).result_set}
+    assert len(want) > 2
+    got, offset = set(), 0
+    for _ in range(50):  # bounded: a server that ignores `offset` must fail, not hang
+        page = client.get(f"{g}/neighbors?id={hub}&limit=100&offset={offset}").get_json()
+        assert len(page["nodes"]) <= 4  # two per direction
+        got |= {n["id"] for n in page["nodes"]}
+        if not page["truncated"]:
+            break
+        offset += 2
+    assert got == want

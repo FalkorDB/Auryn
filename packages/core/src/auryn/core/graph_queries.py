@@ -642,6 +642,33 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
 
+def graph_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of the whole graph, for loading all of it a page at a time: up to `limit` nodes whose
+    internal id is past `after` (in id order), and every edge leaving them, wherever it ends. Across
+    all pages that is every node and every edge once. `next` is the `after` for the next page, or None
+    after the last."""
+    rows = graph.ro_query(
+        "MATCH (n) WHERE id(n) > $after RETURN n, id(n) ORDER BY id(n) LIMIT $limit",
+        {"after": after, "limit": limit + 1},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    more = len(rows) > limit
+    rows = rows[:limit]
+    nodes = [serialize_node(row[0]) for row in rows]
+    edge_rows = ro_rows_chunked(
+        _TimedReader(graph),
+        "MATCH (a:Entity) WHERE a.id IN $ids MATCH (a)-[r]->(b:Entity) "
+        "RETURN type(r), properties(r), a.id, b.id",
+        {"ids": [n["id"] for n in nodes]},
+        "ids",
+    )
+    edges = [
+        {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
+        for rel_type, props, from_id, to_id in edge_rows
+    ]
+    return {"nodes": nodes, "edges": edges, "next": rows[-1][1] if more else None}
+
+
 def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> None:
     """Recursively pull Node/Edge objects out of one result-set cell. A Cypher
     RETURN can hand back nodes, relationships, paths, lists of those, or plain
@@ -898,7 +925,7 @@ def repositories(graph: Graph) -> list[dict]:
 
 
 def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
-              lean: bool = False, per_type_cap: int | None = None) -> dict | None:
+              lean: bool = False, per_type_cap: int | None = None, offset: int | None = None) -> dict | None:
     """One node plus its immediate (1-hop) neighbors, each direction bounded
     independently at `limit`. Unbounded until now -- a node with a huge fan-out
     (e.g. a Project with thousands of HAS_FILE edges into a large ingested
@@ -906,7 +933,9 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
     (confirmed: 2s+ for ~195k edges against a real-shaped large graph, itself
     at risk of the same query-timeout problem root_nodes had) and overwhelming
     for the viewer to render in one go. `truncated` says so if either
-    direction hit it, same convention as all_nodes_and_edges above."""
+    direction hit it, same convention as all_nodes_and_edges above. `offset` pages through them all:
+    each direction in a stable order (by edge), skipping `offset` edges, so a caller that asks again
+    with `offset + limit` while `truncated` gets every neighbor without one huge answer."""
     center = node_detail(graph, node_id)
     if center is None:
         return None
@@ -950,9 +979,10 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         return {"center": center, "nodes": list(nodes_by_id.values()), "edges": edges,
                 "edge_counts": edge_counts, "truncated": truncated}
 
+    page = "ORDER BY id(r) SKIP $offset " if offset is not None else ""  # paging needs a stable order
     outgoing = graph.ro_query(
-        "MATCH (n:Entity {id: $id})-[r]->(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})-[r]->(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(outgoing) > limit:
@@ -964,8 +994,8 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         edges.append(serialize_edge(node_id, serialized["id"], rel_type, rel_props))
 
     incoming = graph.ro_query(
-        "MATCH (n:Entity {id: $id})<-[r]-(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})<-[r]-(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(incoming) > limit:

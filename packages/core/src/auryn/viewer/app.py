@@ -233,7 +233,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         node_id = request.args.get("id")
         if not node_id:
             return jsonify({"error": "missing 'id' query parameter"}), 400
-        result = queries.neighbors(graph, node_id)
+        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ROOT_LIMIT)
+        result = queries.neighbors(graph, node_id, limit, offset=request.args.get("offset", type=int))
         if result is None:
             return jsonify({"error": "node not found"}), 404
         return jsonify(result)
@@ -266,6 +267,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     def graph_all(graph_name: str):
         graph = client.select_graph(graph_name)
         limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT)
+        after = request.args.get("after", type=int)
+        if after is not None:  # the whole graph, a page at a time (see graph_page): nothing is cut
+            return jsonify(queries.graph_page(graph, after, limit))
         result = queries.all_nodes_and_edges(graph, limit)
         if public and len(result["edges"]) > PUBLIC_MAX_RESULTS:  # dense nodes: bound their edges too
             result["edges"] = result["edges"][:PUBLIC_MAX_RESULTS]

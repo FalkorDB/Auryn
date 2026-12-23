@@ -23,8 +23,19 @@ export const Api = {
   overview: (name) => req(`${g(name)}/overview`),
   roots: (name) => req(`${g(name)}/roots`),
   node: (name, id) => req(`${g(name)}/node?id=${encodeURIComponent(id)}`),
-  neighbors: (name, id) => req(`${g(name)}/neighbors?id=${encodeURIComponent(id)}`),
-  all: (name, limit) => req(`${g(name)}/all${limit ? `?limit=${limit}` : ""}`),
+  neighbors: (name, id, { limit, offset } = {}) => {
+    const p = new URLSearchParams({ id });
+    if (limit) p.set("limit", String(limit));
+    if (offset !== undefined) p.set("offset", String(offset));
+    return req(`${g(name)}/neighbors?${p.toString()}`);
+  },
+  all: (name, limit, after) => {
+    const p = new URLSearchParams();
+    if (limit) p.set("limit", String(limit));
+    if (after !== undefined) p.set("after", String(after));
+    const qs = p.toString();
+    return req(`${g(name)}/all${qs ? `?${qs}` : ""}`);
+  },
   path: (name, { from, to, maxDepth, directed = true } = {}) => {
     const p = new URLSearchParams();
     p.set("from", from);
