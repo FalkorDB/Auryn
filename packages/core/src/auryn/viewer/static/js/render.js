@@ -619,7 +619,7 @@ export class GraphView {
       const t0 = performance.now();
       let stable = false;
       while (!stable && performance.now() - t0 < budget) stable = layout.step();
-      if (fresh && this._fitter) this._fitter.fit();
+      if (fresh) { this._packComponents(); this._fitTight(); }
       else if (this._fitter) this._fitter.follow(false); // growing never moves the camera
       if (stable) { this._finishLayout(token, fresh); return; }
       // Polish on screen, briefly, then stop for good.
@@ -643,11 +643,77 @@ export class GraphView {
     this._unpin();
     if (!this._fitter) return;
     if (!fresh) { this._fitter.follow(false); return; }
-    // The camera eases after the drawing while it polishes and can lag behind
-    // a drawing that is still spreading out: frame the final shape once, then
-    // hand the camera back to the user.
-    this._fitter.fit();
-    setTimeout(() => { if (token === this._layoutToken && this._fitter) this._fitter.follow(false); }, 700);
+    // Frame the final shape once, components packed close, then hand the camera back to the user.
+    this._packComponents();
+    this._fitTight();
+  }
+
+  // The layout only pushes: disconnected components drift apart, and framing them all zooms far
+  // out. Pack them instead, largest first, into rows shaped like the canvas, a small gap apart;
+  // each component keeps its own shape.
+  _packComponents() {
+    const layout = this.viva.layout;
+    const spring = (layout.simulator && layout.simulator.springLength()) || 10;
+    const seen = new Set(), comps = [];
+    this.g.forEachNode((start) => {
+      if (seen.has(start.id)) return;
+      const ids = [start.id];
+      seen.add(start.id);
+      for (let i = 0; i < ids.length; i++) {
+        this.g.forEachLinkedNode(ids[i], (other) => { if (!seen.has(other.id)) { seen.add(other.id); ids.push(other.id); } });
+      }
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const id of ids) {
+        const q = layout.getNodePosition(id);
+        x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y);
+      }
+      comps.push({ ids, x0, y0, w: x1 - x0, h: y1 - y0 });
+    });
+    if (comps.length < 2) return;
+    const gap = spring * 3;
+    comps.sort((a, b) => b.w * b.h - a.w * a.h || b.ids.length - a.ids.length);
+    const area = comps.reduce((t, c) => t + (c.w + gap) * (c.h + gap), 0);
+    const rect = this.container.getBoundingClientRect();
+    const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 1.6;
+    const rowWidth = Math.max(comps[0].w + gap, Math.sqrt(area * aspect));
+    let x = 0, y = 0, rowH = 0;
+    for (const c of comps) {
+      if (x > 0 && x + c.w > rowWidth) { x = 0; y += rowH + gap; rowH = 0; }
+      const dx = x - c.x0, dy = -y - (c.y0 + c.h); // the view's y points up: row one on top
+      if (dx || dy) for (const id of c.ids) {
+        const q = layout.getNodePosition(id);
+        layout.setNodePosition(id, q.x + dx, q.y + dy);
+      }
+      x += c.w + gap; rowH = Math.max(rowH, c.h);
+    }
+  }
+
+  // Frame every drawn node, with just enough margin for its label: the drawing fills the canvas.
+  _fitTight() {
+    const layout = this.viva.layout;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    this.g.forEachNode((node) => {
+      const q = layout.getNodePosition(node.id);
+      x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y);
+    });
+    if (x0 === Infinity) return;
+    const spring = (layout.simulator && layout.simulator.springLength()) || 10;
+    // a margin for the nodes' labels, which run right of the node: more room on that side
+    const pad = Math.max((x1 - x0) * 0.05, (y1 - y0) * 0.05, spring * 2);
+    this._frame(x0, y0, x1 + pad, y1, pad);
+  }
+
+  // Point the camera at a box of layout space (plus `pad` all round) so it just fills the canvas.
+  // Viva's setViewBox frames max(half-height, half-width) as the half-height whatever the canvas's
+  // shape, and scales it by the device pixel ratio (twice too far out on a Retina screen): give it
+  // the half-height this canvas needs, in those units.
+  _frame(x0, y0, x1, y1, pad) {
+    if (this._fitter) this._fitter.follow(false);
+    const rect = this.container.getBoundingClientRect();
+    const aspect = rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 1;
+    const half = Math.max((y1 - y0) / 2 + pad, ((x1 - x0) / 2 + pad) / aspect) / (window.devicePixelRatio || 1);
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    this.viva.scene.setViewBox({ left: cx, right: cx, top: cy + half, bottom: cy - half });
   }
 
   _unpin() {
@@ -896,15 +962,11 @@ export class GraphView {
       }
       if (x0 !== Infinity) {
         const spring = (layout.simulator && layout.simulator.springLength()) || 10;
-        const pad = Math.max((x1 - x0) * 0.25, (y1 - y0) * 0.25, spring * 4);
-        if (this._fitter) this._fitter.follow(false);
-        this.viva.scene.setViewBox({ left: x0 - pad, top: y0 - pad, right: x1 + pad, bottom: y1 + pad });
+        this._frame(x0, y0, x1, y1, Math.max((x1 - x0) * 0.25, (y1 - y0) * 0.25, spring * 4));
         return;
       }
     }
-    this.viva.fit();
-    // Fit once; don't keep re-framing as the canvas changes later.
-    setTimeout(() => { if (this._fitter && !this.viva.isRunning()) this._fitter.follow(false); }, 700);
+    this._fitTight();
   }
   zoomIn() { this.view.getCamera().zoomCenterByScaleFactor(0.3, 0, 0); }
   zoomOut() { this.view.getCamera().zoomCenterByScaleFactor(-0.4, 0, 0); }

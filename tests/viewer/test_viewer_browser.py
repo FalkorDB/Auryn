@@ -149,49 +149,49 @@ def test_side_panel_interactions(browser_name, playwright, viewer_url):
         page.mouse.down()
         page.mouse.move(x + 200, y, steps=5)
         page.mouse.up()
-        assert handle.get_attribute("aria-valuenow") == "528"
+        assert handle.get_attribute("aria-valuenow") == "500"
         handle.focus()
         page.keyboard.press("ArrowRight")
-        assert handle.get_attribute("aria-valuenow") == "544"
-        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        assert handle.get_attribute("aria-valuenow") == "516"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "516"
 
         page.reload()
         page.wait_for_function("window.__gv && __gv.order() > 0", timeout=20_000)
-        assert handle.get_attribute("aria-valuenow") == "544"
+        assert handle.get_attribute("aria-valuenow") == "516"
         page.set_viewport_size({"width": 500, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
-        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "516"
         handle.focus()
         page.keyboard.press("ArrowRight")  # blocked by the viewport clamp: must not overwrite the saved width
         assert handle.get_attribute("aria-valuenow") == "420"
-        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "516"
         box = handle.bounding_box()  # press, widen the window mid-press, release without moving
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         page.mouse.down()
         page.set_viewport_size({"width": 1400, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
         page.mouse.up()
-        assert handle.get_attribute("aria-valuenow") == "544"  # restored on release, not on some later resize
+        assert handle.get_attribute("aria-valuenow") == "516"  # restored on release, not on some later resize
         page.set_viewport_size({"width": 500, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '420'")
         handle.click()  # a click without a drag must not save the viewport-clamped width either
-        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "544"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "516"
         page.set_viewport_size({"width": 1400, "height": 900})
-        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '544'", timeout=5_000)
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '516'", timeout=5_000)
 
         box = handle.bounding_box()
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         page.mouse.move(x, y)
         page.mouse.down()
-        page.mouse.move(x + 40, y)
-        assert handle.get_attribute("aria-valuenow") == "584"
+        page.mouse.move(x + 60, y)
+        assert handle.get_attribute("aria-valuenow") == "576"
         page.set_viewport_size({"width": 650, "height": 900})
         page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '570'")
-        page.mouse.move(x + 40, y + 5)  # a later move while clamped keeps the requested 584, not 570
+        page.mouse.move(x + 60, y + 5)  # a later move while clamped keeps the requested 576, not 570
         page.mouse.up()
-        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "584"
+        assert page.evaluate("localStorage.getItem('auryn.sidePanelWidth')") == "576"
         page.set_viewport_size({"width": 1400, "height": 900})
-        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '584'")
+        page.wait_for_function("document.querySelector('#side-resizer').getAttribute('aria-valuenow') === '576'")
 
         mobile = browser.new_page(viewport={"width": 600, "height": 900})
         mobile.on("pageerror", lambda e: errors.append(str(e)))
@@ -265,7 +265,7 @@ def test_side_panel_when_storage_is_blocked(browser_name, playwright, viewer_url
         page.locator("#panel-toggle").click()
         page.locator("#side-resizer").focus()
         page.keyboard.press("ArrowRight")
-        assert page.locator("#side-resizer").get_attribute("aria-valuenow") == "344"
+        assert page.locator("#side-resizer").get_attribute("aria-valuenow") == "316"
         assert warnings
         assert not errors, errors
     finally:
