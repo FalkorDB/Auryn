@@ -879,10 +879,11 @@ def _install_local_database() -> bool:
     detached local server, which the index or an agent's first question starts: a download that
     shows nowhere. Here the same installer fetches it in front of the user.
 
-    Returns False when the package is still missing afterwards: the fetch failed, was stopped, or
-    is turned off (AURYN_AUTO_INSTALL=0). The command that installs it by hand has been printed by
-    then. None of the three fails the install, which has saved every answer by now."""
-    import importlib
+    Returns False when the package is still missing afterwards: the fetch failed, was stopped, is
+    turned off (AURYN_AUTO_INSTALL=0), or has nothing to run with. The command that installs it by
+    hand has been printed by then. None of these fails the install, which has saved every answer
+    by now."""
+    import importlib.util
 
     from auryn.core import graph_client, plugins
 
@@ -893,10 +894,21 @@ def _install_local_database() -> bool:
     except ImportError:  # not installed (the same test as plugins.ensure_importable's)
         pass
     # The installer's own command (plugins._install_command): it targets the environment Auryn runs from.
-    by_hand = f"Install it yourself:  {plugins._shell_command(plugins._install_command(package))}"
+    command = plugins._install_command(package)
+    # With no uv on PATH that command is pip's, and an environment uv made (`uv tool install`) has no
+    # pip: nothing here can install the package, and by hand only uv's command can.
+    no_installer = command[0] == sys.executable and importlib.util.find_spec("pip") is None
+    if no_installer:
+        command = ["uv", "pip", "install", "--python", sys.executable,
+                   *(["--system"] if sys.prefix == sys.base_prefix else []), package]  # as _install_command's
+    by_hand = f"Install it yourself:  {plugins._shell_command(command)}"
     if not plugins.auto_install_enabled(None):
         click.echo("The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn "
                    f"from installing it. {by_hand}", err=True)
+        return False
+    if no_installer:
+        click.echo("The local database (falkordb-lite) is not installed, and Auryn has nothing to install it "
+                   f"with: uv was not found on PATH, and this Python has no pip. {by_hand}", err=True)
         return False
     click.echo("Installing the local database (falkordb-lite): a one-time download ...")
     try:

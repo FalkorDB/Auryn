@@ -14,11 +14,13 @@ interpreter."""
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -601,6 +603,7 @@ def local_database(monkeypatch):
     monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
     monkeypatch.setattr(graph_client, "EMBEDDED_PACKAGE", package)
     monkeypatch.delenv("AURYN_AUTO_INSTALL", raising=False)  # conftest turns it off for the whole suite
+    _installers(monkeypatch, uv=True, pip=False)  # as after `uv tool install`, in a shell that has uv
     asked: list[tuple[str, str]] = []
 
     def install(spec, label="plugin"):
@@ -610,6 +613,15 @@ def local_database(monkeypatch):
 
     monkeypatch.setattr(plugins, "install_plugin", install)
     return asked
+
+
+def _installers(monkeypatch, *, uv: bool, pip: bool) -> None:
+    """What the machine has to install a package with: uv on PATH, pip in this interpreter."""
+    which, find_spec = shutil.which, importlib.util.find_spec
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **options: (
+        ("/opt/uv/bin/uv" if uv else None) if name == "uv" else which(name, *args, **options)))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *args, **options: (
+        (object() if pip else None) if name == "pip" else find_spec(name, *args, **options)))
 
 
 def _local_install(*args: str):
@@ -731,6 +743,35 @@ def test_a_local_database_that_cannot_be_fetched_does_not_fail_the_install(tmp_p
     assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
             f"{_shown('ingest', 'dir', str(repo))}\n") in result.output
     assert _NOTHING_INDEXED in result.output
+
+
+def test_with_no_uv_on_path_the_command_named_is_one_that_can_run(tmp_path, monkeypatch, local_database,
+                                                                 background_index_requests):
+    """An environment made by `uv tool install` has no pip, so with no uv on PATH the installer has
+    nothing to run: its fallback is pip's command, which cannot work there. `install` says so in
+    one line, starts no installer, and names uv's command, the one that installs into this
+    environment. Where pip is there, the installer runs with it as before."""
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    uvs = _by_hand()  # the command as the installer builds it with uv on PATH
+
+    _installers(monkeypatch, uv=False, pip=False)
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert local_database == [] and "Installing the local database" not in result.output
+    assert ("The local database (falkordb-lite) is not installed, and Auryn has nothing to install it with: uv was "
+            f"not found on PATH, and this Python has no pip. {uvs}\n") in result.output
+    assert uvs.startswith("Install it yourself:  uv pip install --python ")
+    assert background_index_requests == []
+    assert f"{repo} was not indexed: the local database is not installed." in result.output
+
+    _installers(monkeypatch, uv=False, pip=True)
+    result = _local_install("-y", "--index")
+
+    assert result.exit_code == 0, result.output
+    assert local_database == [(_NO_DATABASE[1], "dependency")] and "Installed the local database.\n" in result.output
+    assert background_index_requests == [["ingest", "dir", str(repo)]]
 
 
 def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
