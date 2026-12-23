@@ -1,0 +1,12 @@
+# The public repositories the demo shows, one graph each: <graph name> <repository> <commit>.
+# Pinned commits, so a rebuild shows the same graphs. Picked to cover many languages, the
+# links between services (gRPC, HTTP) and the CI, container and Kubernetes files Auryn reads.
+online-boutique   GoogleCloudPlatform/microservices-demo   097f332bca595d1fa12c1550cf993467bbf5dab3
+crapi             OWASP/crAPI                              4f7d4cb8cb65c94a471f1c55af6a134a15e81564
+flask             pallets/flask                            49943b5a94413a530761350f04e896f76e8d620e
+hono              honojs/hono                              602ee7762c7fe2e1152a64ab963fdd38f190c0a7
+libvalkey         valkey-io/libvalkey                      d9cc0fe79995b6a8e6fd8340e20b329083b9fc53
+valkey            valkey-io/valkey                         af48ac2d99c29c669af23c5b2c1671f3ea6aaa0e
+spring-petclinic  spring-projects/spring-petclinic         3be767b4d6ebde5e331302c546d31a3e6884737c
+sinatra           sinatra/sinatra                          2e3f79139154b8bfdaad7ad516f35dcb0e70446a
+slim              slimphp/Slim                             ac00f5b242be32668e39e11c72cf301b97bec331

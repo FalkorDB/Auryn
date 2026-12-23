@@ -189,6 +189,11 @@ def _migrate_schema_if_stale(host, port, username, password, ssl) -> None:
 @click.option("--falkordb-username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--falkordb-password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--falkordb-ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+@click.option("--public", is_flag=True, default=False,
+              help="For a viewer anyone can reach: graph reads only (no git sync, git endpoints or AI naming), "
+                   "keyword search, and at most 2,000 nodes per request. Bound query time with FalkorDB's TIMEOUT_MAX.")
+@click.option("--default-graph", default=None,
+              help="The graph the page opens on for a visitor who hasn't picked one yet.")
 def view(
     host: str,
     port: int,
@@ -197,13 +202,15 @@ def view(
     falkordb_username: str | None,
     falkordb_password: str | None,
     falkordb_ssl: bool,
+    public: bool,
+    default_graph: str | None,
 ) -> None:
     """Serve a web UI for browsing every graph on a FalkorDB instance."""
     from auryn.viewer.app import create_app
 
     config = _resolve_connection(falkordb_host, falkordb_port, falkordb_username, falkordb_password, falkordb_ssl)
-    app = create_app(connect_client(config), host)
-    click.echo(f"Serving graph viewer on http://{host}:{port}")
+    app = create_app(connect_client(config), host, public=public, default_graph=default_graph)
+    click.echo(f"Serving graph viewer on http://{host}:{port}" + (" (public: read-only)" if public else ""))
     app.run(host=host, port=port)
 
 
