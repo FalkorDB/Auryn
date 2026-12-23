@@ -252,3 +252,12 @@ def test_a_folder_of_repos_sharing_the_graph_is_nudged_with_repo_relative_paths(
     out = nudge_hook.pre_tool_use(_event(ws, "Glob", {"pattern": "repos/eco/r0/pkg/util.py"}, session="w3"),
                                   graph_provider=provider)
     assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")
+
+
+@pytest.mark.parametrize("command", ["rg -n sanitize_label", "rg -n label pkg/util.py", "rg -n label pkg/"])
+def test_codex_is_nudged_without_claudes_tool_loading_step(indexed, command):
+    repo, provider = indexed
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Bash", {"command": command}), graph_provider=provider, agent="codex"))
+    assert text.startswith("[auryn] ") and "mcp__auryn__ask" in text
+    assert "ToolSearch" not in text and "get_entities" not in text

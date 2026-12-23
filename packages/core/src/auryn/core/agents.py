@@ -3,8 +3,8 @@ tiny interface -- ``detect`` / ``register`` / ``deregister`` -- so adding an age
 adapter, not new orchestration (see core/install.py).
 
 Three shapes:
-- **Claude Code / OpenAI Codex** register via their own ``<cli> mcp`` command (Claude also
-  installs the skill). A CLI lets the agent own its config file format -- notably Codex keeps MCP
+- **Claude Code / OpenAI Codex** register via their own ``<cli> mcp`` command, and also get the
+  skill and the two session hooks. A CLI lets the agent own its config file format -- notably Codex keeps MCP
   servers in TOML (``~/.codex/config.toml``), which ``codex mcp add`` writes and preserves.
 - **Antigravity, GitHub Copilot, Cursor, Windsurf, Gemini CLI, VS Code Copilot Chat** register by
   merging an entry into a JSON config file (:class:`McpConfigAgent`). Most use the standard
@@ -28,6 +28,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 _SKILL_NAME = "auryn"
 _SERVER_NAME = "auryn"
 _MCP_SERVERS_KEY = "mcpServers"
+CODEX_TOOLS = "ask"  # the tool profile (mcp/server.py) of the server registered with Codex
 
 
 def _default_run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -73,6 +75,18 @@ def _remove_skill(dest: Path) -> None:
                 target.unlink()  # a file -- or a link the user put in its place: the link, never its target
     with contextlib.suppress(OSError):
         dest.rmdir()
+
+
+def _install_skill(dest: Path) -> str | None:
+    """Copy the bundled skill to `dest` and return that path, or None when `dest` is a symlink: the
+    user pointed the skill at a folder of their own (see _remove_skill), and a copy would go through
+    the link and replace their files."""
+    if dest.is_symlink():
+        logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
+    return str(dest)
 
 
 # ── Claude Code (CLI-based) ───────────────────────────────────────────────────
@@ -202,18 +216,9 @@ class ClaudeCode:
             raise RuntimeError(f"`claude mcp add` failed: {(added.stderr or added.stdout).strip()}")
         self._enable_always_load()  # surface the tools upfront, don't let them hide behind tool-search
 
-        dest = self._skills_root() / _SKILL_NAME
-        if dest.is_symlink():
-            # The user pointed the skill at a folder of their own (see _remove_skill): a copy would
-            # go through the link and replace their files. The MCP server is registered regardless,
-            # and the hooks still install -- they're independent of the skill (install on both paths).
-            logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
-            self._install_hook(server_command)
-            return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
-        self._install_hook(server_command)
-        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=str(dest))
+        skill_path = _install_skill(self._skills_root() / _SKILL_NAME)
+        self._install_hook(server_command)  # independent of the skill: installed even when it was kept
+        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path)
 
     def deregister(self, reg: AgentRegistration) -> None:
         """Reverse a register(): remove the MCP server, the installed skill and the session hooks.
@@ -225,33 +230,97 @@ class ClaudeCode:
 
 
 # ── OpenAI Codex (CLI-based) ──────────────────────────────────────────────────
+def _codex_app_binaries() -> list[Path]:
+    """Where the macOS desktop app keeps the Codex CLI it ships. It puts no `codex` on PATH."""
+    if sys.platform != "darwin":
+        return []
+    inside = Path("ChatGPT.app") / "Contents" / "Resources" / "codex-cli" / "bin" / "codex"
+    return [apps / inside for apps in (Path("/Applications"), Path.home() / "Applications")]
+
+
 class CodexCli:
-    """OpenAI Codex integration via its `codex mcp` CLI. Codex keeps MCP servers in TOML
-    (~/.codex/config.toml); delegating to `codex mcp add` lets Codex own that format rather than
-    us hand-editing TOML and risking clobbering the user's other config. No skill dir: Codex has
-    no skills mechanism, so this registers the MCP server only (agents read it over MCP)."""
+    """OpenAI Codex integration, shared by the Codex CLI and the desktop app (both read ~/.codex).
+    The MCP server goes through `codex mcp`: Codex keeps servers in TOML (~/.codex/config.toml), and
+    delegating lets it own that format rather than us hand-editing TOML and risking clobbering the
+    user's other config. The skill goes to ~/.agents/skills, the user-level folder Codex scans, and
+    the SessionStart and PreToolUse hooks to ~/.codex/hooks.json, which has the shape of Claude
+    Code's settings `hooks`. Codex skips a new or changed hook until the user trusts it in /hooks."""
 
     name = "codex"
 
-    def __init__(self, run: Runner = _default_run) -> None:
+    def __init__(self, run: Runner = _default_run, binary: str | None = None) -> None:
         self._run = run
+        self._binary = binary
+
+    def _bin(self) -> str | None:
+        """The `codex` to run: the one on PATH, else the desktop app's; None if neither is there."""
+        if self._binary is not None:
+            return self._binary
+        if shutil.which("codex") is not None:
+            return "codex"
+        return next((str(p) for p in _codex_app_binaries() if p.is_file()), None)
+
+    def _hooks_file(self) -> Path:
+        home = os.environ.get("CODEX_HOME")  # Codex's own variable
+        return (Path(home).expanduser() if home else Path.home() / ".codex") / "hooks.json"
+
+    def _skill_dir(self) -> Path:
+        env = os.environ.get("AURYN_AGENTS_SKILLS")  # test/override hook
+        return (Path(env).expanduser() if env else Path.home() / ".agents" / "skills") / _SKILL_NAME
+
+    def _install_hooks(self, server_command: list[str]) -> None:
+        """Merge our hooks into hooks.json. Best-effort, like Claude Code's: a file we can't parse
+        is left alone, and the MCP registration still stands."""
+        from auryn.core import session_hook
+
+        path = self._hooks_file()
+        try:
+            data = _read_config(path)
+            _write_config(path, session_hook.add_to_settings(
+                data, session_hook.hook_entries(server_command, agent="codex")))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipped the Codex session hooks (%s): %s", path, e)
+
+    def _remove_hooks(self) -> None:
+        from auryn.core import session_hook
+
+        path = self._hooks_file()
+        try:
+            data = _read_config(path)
+            if not session_hook.remove_from_settings(data):
+                return
+            if data or path.is_symlink():
+                _write_config(path, data)
+            else:  # it held only our hooks
+                path.unlink()
+        except (RuntimeError, OSError) as e:
+            logger.warning("Skipped removing the Codex session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
-        """Present iff the `codex` CLI is on PATH."""
-        return shutil.which("codex") is not None
+        """Present iff the `codex` CLI is on PATH or the desktop app that ships it is installed."""
+        return self._bin() is not None
 
     def register(self, server_command: list[str]) -> AgentRegistration:
-        """Register the MCP server. Idempotent: clear any prior entry of the same name first, so
-        re-running install is safe (mirrors the Claude Code adapter)."""
-        self._run(["codex", "mcp", "remove", _SERVER_NAME])  # best-effort clear
-        added = self._run(["codex", "mcp", "add", _SERVER_NAME, "--", *server_command])
+        """Register the MCP server, then install the skill and the hooks. Idempotent: clear any
+        prior entry of the same name first, so re-running install is safe (mirrors the Claude Code
+        adapter). A re-run writes the same hooks, so the user's approval of them stands."""
+        codex = self._bin() or "codex"
+        self._run([codex, "mcp", "remove", _SERVER_NAME])  # best-effort clear
+        added = self._run([codex, "mcp", "add", _SERVER_NAME, "--env", f"AURYN_MCP_TOOLS={CODEX_TOOLS}",
+                           "--", *server_command])
         if added.returncode != 0:
             raise RuntimeError(f"`codex mcp add` failed: {(added.stderr or added.stdout).strip()}")
-        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
+        skill_path = _install_skill(self._skill_dir())
+        self._install_hooks(server_command)
+        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path)
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server. Best-effort and idempotent."""
-        self._run(["codex", "mcp", "remove", reg.server_name])
+        """Reverse a register(): remove the MCP server, the skill and the hooks. Best-effort and
+        idempotent."""
+        self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+        if reg.skill_path:
+            _remove_skill(Path(reg.skill_path))
+        self._remove_hooks()
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─

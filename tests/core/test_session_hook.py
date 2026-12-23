@@ -290,3 +290,41 @@ def test_a_folder_registered_on_its_own_keeps_its_graph_and_its_paths(tmp_path):
     register_repo(RepoRegistration(local_dir=str(ws.resolve()), graph_name="own"))
     assert session_hook.graph_name_for(ws) == "own"
     assert session_hook.search_roots(ws) == session_hook.repo_roots(ws)
+
+
+def test_codex_gets_the_note_without_claudes_tool_loading_step(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"cwd": str(repo)})
+    text = session_hook.session_start(event, agent="codex")
+    # one tool per kind of question: `ask` misreads "what extends X" and questions naming no symbol
+    for tool in ("ask", "related", "search_code"):
+        assert f"mcp__auryn__{tool}" in text
+    assert "get_entities" not in text and len(text) <= 700
+    assert "ToolSearch" not in text and "Grep, Glob" not in text
+    assert "ToolSearch" in session_hook.session_start(event)
+
+    env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
+    proc = subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "codex"],
+                          input=event, capture_output=True, text=True, env=env, timeout=30)
+    # JSON, not plain text: Codex drops plain output that starts with "[", as the note does.
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout) == {
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+
+
+def test_the_codex_commands_are_recognized_as_ours():
+    entries = session_hook.hook_entries(["/py", "-m", "auryn", "mcp"], agent="codex")
+    settings = session_hook.add_to_settings({}, entries)
+    assert session_hook.remove_from_settings(settings) and settings == {}
+
+
+def test_every_tool_the_codex_note_names_is_one_its_server_offers():
+    import re
+
+    from auryn.core.agents import CODEX_TOOLS
+    from auryn.mcp.server import AGENT_TOOLS, tool_profile
+
+    named = set(re.findall(r"mcp__auryn__(\w+)", session_hook.note(Path("/x/repo"), "codex")))
+    assert named <= tool_profile(CODEX_TOOLS)
+    assert tool_profile(CODEX_TOOLS) == AGENT_TOOLS | {"ask"}  # everything other agents get, and `ask`

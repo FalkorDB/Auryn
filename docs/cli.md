@@ -345,9 +345,10 @@ exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (de
 ## Agent hooks
 
 ### `hook session-start` / `hook pre-tool-use`
-Claude Code hooks that `auryn install` registers: at session start, a short note when the repo has
+Claude Code and Codex hooks that `auryn install` registers: at session start, a short note when the repo has
 a graph; on an agent's first text search for a symbol, a nudge toward the graph. Run by the agent,
-not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).)
+not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).) `--agent codex` words them for
+Codex, which skips new hooks until you trust them: open `/hooks` in Codex once after installing.
 
 ### `coverage ingest`
 Records which functions each test ran, from a per-test coverage run. The inputs:

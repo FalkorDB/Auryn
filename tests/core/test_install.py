@@ -443,11 +443,12 @@ def test_codex_register_then_deregister():
         ran.append(cmd)
         return _ok(cmd)
 
-    cx = CodexCli(run=run)
+    cx = CodexCli(run=run, binary="codex")
     reg = cx.register(["PY", "-m", "auryn", "mcp"])
 
     # Delegates to `codex mcp add` so Codex owns its TOML config; idempotent clear runs first.
-    assert ["codex", "mcp", "add", "auryn", "--", "PY", "-m", "auryn", "mcp"] in ran
+    # The `ask` profile: its session note sends questions about a named symbol to that tool.
+    assert ["codex", "mcp", "add", "auryn", "--env", "AURYN_MCP_TOOLS=ask", "--", "PY", "-m", "auryn", "mcp"] in ran
     assert reg.name == "codex" and reg.server_name == "auryn"
 
     cx.deregister(reg)
@@ -462,7 +463,101 @@ def test_codex_register_raises_when_add_fails():
         return subprocess.CompletedProcess(cmd, rc, "", "boom")
 
     with pytest.raises(RuntimeError, match="codex mcp add"):
-        CodexCli(run=run).register(["x"])
+        CodexCli(run=run, binary="codex").register(["x"])
+
+
+def _codex(**kw):
+    from auryn.core.agents import CodexCli
+
+    return CodexCli(run=_ok, binary="codex", **kw)
+
+
+def test_codex_register_adds_the_skill_and_hooks_and_deregister_removes_them(tmp_path):
+    hooks_file = tmp_path / "codex-home" / "hooks.json"
+    cx = _codex()
+    reg = cx.register(["/py", "-P", "-m", "auryn", "mcp"])
+
+    skill = tmp_path / "agents-skills" / "auryn"
+    assert (skill / "SKILL.md").exists() and reg.skill_path == str(skill)
+    hooks = json.loads(hooks_file.read_text())["hooks"]
+    assert set(hooks) == {"SessionStart", "PreToolUse"}
+    assert hooks["PreToolUse"][0]["matcher"] == "Bash|mcp__auryn__.*"
+    commands = [e["hooks"][0]["command"] for ev in hooks.values() for e in ev]
+    assert commands == ["/py -P -m auryn hook session-start --agent codex",
+                        "/py -P -m auryn hook pre-tool-use --agent codex"]
+
+    cx.deregister(reg)
+    assert not skill.exists()
+    assert not hooks_file.exists()  # held nothing but our hooks
+
+
+def test_codex_reinstall_is_idempotent_and_keeps_the_users_own(tmp_path):
+    # Codex ties a hook's approval to its exact definition: a re-run must write the same bytes,
+    # or every `auryn install` would silently switch the hooks off until approved again.
+    hooks_file = tmp_path / "codex-home" / "hooks.json"
+    hooks_file.parent.mkdir()
+    theirs = {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-check"}]}
+    hooks_file.write_text(json.dumps({"hooks": {"PreToolUse": [theirs]}}))
+    other_skill = tmp_path / "agents-skills" / "other" / "SKILL.md"
+    other_skill.parent.mkdir(parents=True)
+    other_skill.write_text("theirs")
+
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])
+    first = hooks_file.read_text()
+    cx.register(["/py", "-m", "auryn", "mcp"])
+    assert hooks_file.read_text() == first
+    assert json.loads(first)["hooks"]["PreToolUse"][0] == theirs
+
+    cx.deregister(reg)
+    assert json.loads(hooks_file.read_text()) == {"hooks": {"PreToolUse": [theirs]}}
+    assert other_skill.read_text() == "theirs"
+
+
+def test_codex_leaves_a_hooks_file_it_cannot_parse_alone(tmp_path):
+    hooks_file = tmp_path / "codex-home" / "hooks.json"
+    hooks_file.parent.mkdir()
+    hooks_file.write_text("{ // mine\n")
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])  # the MCP server and skill still install
+    assert reg.skill_path
+    cx.deregister(reg)
+    assert hooks_file.read_text() == "{ // mine\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_codex_never_writes_through_a_symlinked_skill(tmp_path):
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    (mine / "SKILL.md").write_text("mine")
+    (tmp_path / "agents-skills").mkdir()
+    (tmp_path / "agents-skills" / "auryn").symlink_to(mine)
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])
+    assert reg.skill_path is None
+    cx.deregister(reg)
+    assert (mine / "SKILL.md").read_text() == "mine"
+
+
+def test_codex_is_found_inside_the_desktop_app(tmp_path, monkeypatch):
+    # The ChatGPT desktop app ships the Codex CLI but puts no `codex` on PATH.
+    from auryn.core import agents
+
+    app_cli = tmp_path / "ChatGPT.app" / "codex"
+    monkeypatch.setattr(agents.shutil, "which", lambda name: None)
+    monkeypatch.setattr(agents, "_codex_app_binaries", lambda: [app_cli])
+    assert not agents.CodexCli(run=_ok).detect()
+
+    app_cli.parent.mkdir()
+    app_cli.write_text("")
+    ran = []
+    cx = agents.CodexCli(run=lambda cmd: ran.append(cmd) or _ok(cmd))
+    assert cx.detect()
+    cx.deregister(cx.register(["/py", "-m", "auryn", "mcp"]))
+    assert {cmd[0] for cmd in ran} == {str(app_cli)}
+
+    monkeypatch.setattr(agents.shutil, "which", lambda name: "/bin/codex")  # PATH wins
+    assert agents.CodexCli(run=_ok)._bin() == "codex"
 
 
 # ── `install -y` auto-selection (the flag resolves a backend with no prompts) ─

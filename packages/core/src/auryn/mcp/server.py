@@ -105,7 +105,8 @@ EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
     "reachable_cves",
 })
-TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
+# "ask" is what `auryn install` gives Codex, whose session note leads with that tool.
+TOOL_PROFILES = {"agent": AGENT_TOOLS, "ask": AGENT_TOOLS | {"ask"}, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
 
 
