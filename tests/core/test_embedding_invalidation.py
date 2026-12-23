@@ -292,7 +292,7 @@ def test_deleting_a_member_owned_twice_bumps_its_container_once(writer, bulk):
         GraphEdge("DEFINES", "File", file.key, "Method", fn.key, {}),
         GraphEdge("DEFINED_IN", "Method", fn.key, "File", file.key, {}),
         GraphEdge("HAS_METHOD", "Class", cls.key, "Method", fn.key, {}),
-        GraphEdge("DEFINES", "Class", cls.key, "Method", fn.key, {}),
+        GraphEdge("HAS_PROPERTY", "Class", cls.key, "Method", fn.key, {}),
     ])
     embed_graph(writer, FakeEmbedder())
     rev = {lbl: _member_rev(writer, lbl, k) or 0 for lbl, k in [("File", "p/file"), ("Class", "p/c")]}
