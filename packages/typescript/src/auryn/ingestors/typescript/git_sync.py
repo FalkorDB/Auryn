@@ -187,6 +187,19 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
         logger.warning("typescript deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
                        "falling back to tree-sitter")
         return None
+    # auryn-core is unversioned here, so a plugin-only upgrade can also leave a core whose CallableLocation
+    # predates fields callable_locations passes (`is_function_value`, `name_line`). Building the locations
+    # would TypeError past the fallback below; check first and fall back cleanly, before running scip-typescript
+    # (as the Go pass checks resolve_calls' keywords).
+    import dataclasses
+
+    from auryn.core import scip_resolve
+    _missing = sorted({"is_function_value", "name_line"}
+                      - {f.name for f in dataclasses.fields(scip_resolve.CallableLocation)})
+    if _missing:
+        logger.warning("typescript deep pass: this auryn-core's CallableLocation lacks %s (upgrade auryn-core); "
+                       "falling back to tree-sitter", ", ".join(_missing))
+        return None
     from auryn.ingestors.typescript import scip_typescript
 
     def moved() -> "str | None":

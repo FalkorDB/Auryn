@@ -500,6 +500,34 @@ def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
     assert _depth(graph, "tsfb") == "fast"  # deep couldn't run -> stayed at the fast graph
 
 
+def test_deep_falls_back_to_treesitter_on_a_core_without_the_function_value_fields(graph, monkeypatch, caplog):
+    # auryn-core is an unversioned dependency, so a plugin-only upgrade can meet a core whose CallableLocation
+    # predates `is_function_value` / `name_line`. The deep pass must take the documented tree-sitter fallback --
+    # before running scip-typescript -- rather than fail on a TypeError, as Go does for a core missing a
+    # resolve_calls keyword. (CodeRabbit, #1143)
+    from auryn.core import scip_resolve
+
+    older = dataclasses.make_dataclass(
+        "CallableLocation",
+        [(f.name, f.type, dataclasses.field(default=f.default))
+         if f.default is not dataclasses.MISSING else (f.name, f.type)
+         for f in dataclasses.fields(scip_resolve.CallableLocation)
+         if f.name not in ("is_function_value", "name_line")],
+        frozen=True)
+    monkeypatch.setattr(scip_resolve, "CallableLocation", older)
+
+    def _not_called(_root):
+        raise AssertionError("scip-typescript must not run against a core that can't take its locations")
+
+    monkeypatch.setattr(scip_typescript, "run_scip", _not_called)
+    report = ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="tsold", deep="inline")
+
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.error is None
+    assert _depth(graph, "tsold") == "fast"
+    assert "is_function_value" in caplog.text
+
+
 def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     # Simulate a completed deep pass by stamping the marker, then prove a fast re-run no-ops (the depth
     # short-circuit) rather than overwriting depth back to "fast" -- no scip-typescript needed.
