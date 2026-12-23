@@ -634,6 +634,23 @@ def test_two_flagged_function_values_on_one_line_stay_ambiguous():
     assert deep.seen_by_caller.get("caller", set()) == set()
 
 
+def test_two_free_terms_on_one_line_do_not_share_one_flagged_location():
+    # `namespace A { export const f = () => 1; } namespace B { export const f = Math.random; }` on one line: only
+    # A.f is a function, but B.f's term matches A.f's location by name and line too (TypeScript gives no column
+    # range). Bound to it, a call to B.f() would get a false edge to A.f. Two symbols for one location are
+    # ambiguous: no edge, and the fast edge is kept (not seen). (CodeRabbit, #1143)
+    a_f = _fn_value_loc("A.f", "f", 20, 20)
+    occs = [
+        _occ(_sym("caller"), 0, is_def=True),
+        _occ(_val("f", "A/"), 19, is_def=True, col=30),
+        _occ(_val("f", "B/"), 19, is_def=True, col=70),
+        _occ(_val("f", "B/"), 2, col=4),       # line 3: `B.f()`
+    ]
+    deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), a_f], require_call_site=True)
+    assert deep.edges == []
+    assert deep.seen_by_caller.get("caller", set()) == set()
+
+
 def test_a_function_value_calling_itself_is_kept_under_emit_self_calls():
     # Recursion inside an arrow (`const walk = (n) => n && walk(n - 1)`): TypeScript passes emit_self_calls,
     # so the self-edge is resolved like a function declaration's.

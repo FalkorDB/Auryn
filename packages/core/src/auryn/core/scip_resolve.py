@@ -418,6 +418,11 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     # loop keeps the result independent of document order. (Plain line-only matches keep their old routing.)
     unique_pins: dict[str, set[str]] = defaultdict(set)
     column_pinned: set[str] = set()
+    # Free-term symbols each flagged function-value location took. TypeScript gives no column range, so two
+    # same-named variables on one line (`namespace A { export const f = () => 1 } namespace B { export const
+    # f = 2 }`) both match the one function there; bound to it, a call to the non-function B.f would get a false
+    # edge. More than one symbol for one location is ambiguous, decided after the loop like the vetoes above.
+    value_terms_by_loc: dict[str, set[str]] = defaultdict(set)
     for doc in documents:
         path = _doc_path(doc.relative_path)
         locs = by_path.get(path, [])
@@ -472,6 +477,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             if len(exact) == 1:
                 symbol_to_loc[occ.symbol] = exact[0]
                 unique_pins[occ.symbol].add(exact[0].id)
+                if is_value_term:
+                    value_terms_by_loc[exact[0].id].add(occ.symbol)
             else:
                 # A plausible in-source definition still hasn't been identified. Keep its fast
                 # edge rather than discarding it as external or guessing which location owns it.
@@ -479,6 +486,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     # A conflicting fit on one source line invalidates the symbol regardless of document order.
     conflicting = {symbol for (symbol, _, _), candidates in same_line_defs.items() if len(candidates) > 1}
     conflicting |= {symbol for symbol in column_pinned if len(unique_pins[symbol]) > 1}
+    conflicting |= {symbol for symbols in value_terms_by_loc.values() if len(symbols) > 1 for symbol in symbols}
     for symbol in conflicting:
         symbol_to_loc.pop(symbol, None)
         ambiguous_defs.add(symbol)
