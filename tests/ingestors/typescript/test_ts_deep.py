@@ -557,6 +557,9 @@ def test_deep_falls_back_to_treesitter_on_a_core_without_the_function_value_fiel
     assert ts.error is None
     assert _depth(graph, "tsold") == "fast"
     assert "is_function_value" in caplog.text
+    # the reason auryn_status shows while the project stays fast, as when scip-typescript is unavailable
+    (reason,), = graph.query("MATCH (p:Project {name:'tsold'}) RETURN p.deep_unavailable").result_set
+    assert "is_function_value" in reason
 
 
 def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):

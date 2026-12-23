@@ -187,19 +187,6 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
         logger.warning("typescript deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
                        "falling back to tree-sitter")
         return None
-    # auryn-core is unversioned here, so a plugin-only upgrade can also leave a core whose CallableLocation
-    # predates fields callable_locations passes (`is_function_value`, `name_line`). Building the locations
-    # would TypeError past the fallback below; check first and fall back cleanly, before running scip-typescript
-    # (as the Go pass checks resolve_calls' keywords).
-    import dataclasses
-
-    from auryn.core import scip_resolve
-    _missing = sorted({"is_function_value", "name_line"}
-                      - {f.name for f in dataclasses.fields(scip_resolve.CallableLocation)})
-    if _missing:
-        logger.warning("typescript deep pass: this auryn-core's CallableLocation lacks %s (upgrade auryn-core); "
-                       "falling back to tree-sitter", ", ".join(_missing))
-        return None
     from auryn.ingestors.typescript import scip_typescript
 
     def moved() -> "str | None":
@@ -217,6 +204,22 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
         if live is not None or is_upgrade:
             return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
+
+    # auryn-core is unversioned here, so a plugin-only upgrade can also leave a core whose CallableLocation
+    # predates fields callable_locations passes (`is_function_value`, `name_line`). Building the locations
+    # would TypeError past the fallback; check first, before running scip-typescript (as the Go pass checks
+    # resolve_calls' keywords), and fall back through `_fall_back` so a moved graph or a same-commit upgrade
+    # is left alone, as when scip-typescript is unavailable.
+    import dataclasses
+
+    from auryn.core import scip_resolve
+    _missing = sorted({"is_function_value", "name_line"}
+                      - {f.name for f in dataclasses.fields(scip_resolve.CallableLocation)})
+    if _missing:
+        reason = f"this auryn-core's CallableLocation lacks {', '.join(_missing)} (upgrade auryn-core)"
+        logger.warning("typescript deep pass: %s; falling back to tree-sitter", reason)
+        _record_deep_unavailable(writer, proj_id, reason, target_sha)
+        return _fall_back()
 
     try:
         # scip-typescript needs an on-disk checkout. A git source yields an immutable checkout at
