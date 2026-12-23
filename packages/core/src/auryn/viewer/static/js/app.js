@@ -390,7 +390,9 @@ async function allNeighbors(graph, gen, id) {
 // The whole graph, a page at a time: its nodes, then its edges. One that would be slow to draw asks first.
 const LARGE_GRAPH = 20000;
 async function loadWholeGraph(graph, gen, onProgress) {
-  const total = Object.values(overviewCounts).reduce((a, b) => a + b, 0);
+  // this graph's own size, not overviewCounts: those may still be the previous graph's while it loads
+  const overview = await within(gen, Api.overview(graph));
+  const total = overview.nodes.reduce((a, n) => a + n.count, 0);
   if (total > LARGE_GRAPH &&
       !window.confirm(`This graph has ${total.toLocaleString()} entities; drawing them all may be slow. Load them all?`)) {
     return null;
