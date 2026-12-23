@@ -723,6 +723,7 @@ function isTypingTarget(el) {
 const COMMUNITY_LEGEND_MAX = 14;
 const llmCommunityNames = new Map(); // community id -> AI label
 let communitySeq = 0;
+const COMMUNITY_BATCH = 2000; // the most ids a public viewer takes in one request
 let communityRecolorTimer = null;
 
 function dirOfNode(node) {
@@ -779,7 +780,13 @@ function renderCommunityLegend(rows, total, naming) {
 async function applyCommunityColoring() {
   if (!state.graphName || view.order() === 0) return;
   const mySeq = ++communitySeq;
-  const data = await Api.communities(state.graphName, view.nodeIds());
+  // In batches: a public viewer answers at most 2,000 ids a request. Detection always runs over the
+  // whole graph (ids only narrow what comes back), so the batches' assignments merge as they are.
+  const ids = view.nodeIds();
+  const parts = [];
+  for (let i = 0; i < ids.length; i += COMMUNITY_BATCH) parts.push(Api.communities(state.graphName, ids.slice(i, i + COMMUNITY_BATCH)));
+  const answers = await Promise.all(parts);
+  const data = { communities: Object.assign({}, ...answers.map((a) => a.communities)), community_count: answers[0].community_count };
   // Abort if superseded by a newer call, or the user toggled the mode off while
   // this was in flight. Guard on the checkbox (intent), NOT view.colorMode() —
   // the mode only flips to "community" once setCommunities runs, just below.

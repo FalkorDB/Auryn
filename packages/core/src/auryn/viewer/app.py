@@ -103,6 +103,7 @@ def _sync_blocker(project: dict) -> str | None:
 # Public mode: the most results one request returns (search hits, whole-graph nodes, query rows and
 # the nodes and edges in them, community assignments).
 PUBLIC_MAX_RESULTS = 2000
+PUBLIC_MAX_BODY_BYTES = 1024 * 1024
 PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs read-only."
 
 
@@ -113,9 +114,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     git endpoints (a fetch, local paths) and AI community naming (an LLM call on the server's key)
     answer 404, semantic search loads no model (keyword ranking only, by name when the graph has
     no full-text index), and no request returns more
-    than PUBLIC_MAX_RESULTS results (a query page: rows, and the nodes and edges in them). A query's run time is the database's to bound (FalkorDB's
+    than PUBLIC_MAX_RESULTS results (a query page: rows, and the nodes and edges in them), nor takes a
+    body over PUBLIC_MAX_BODY_BYTES. A query's run time is the database's to bound (FalkorDB's
     `TIMEOUT_MAX`)."""
     app = Flask(__name__, static_folder="static", static_url_path="")
+
+    if public:  # every request body this viewer takes is small: a query, or the canvas's node ids
+        app.config["MAX_CONTENT_LENGTH"] = PUBLIC_MAX_BODY_BYTES
 
     def _capped(limit: int) -> int:
         """In public mode, `limit` at most PUBLIC_MAX_RESULTS -- and so is 0 (\"all of them\")."""
@@ -261,7 +266,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     def graph_all(graph_name: str):
         graph = client.select_graph(graph_name)
         limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT)
-        return jsonify(queries.all_nodes_and_edges(graph, limit))
+        result = queries.all_nodes_and_edges(graph, limit)
+        if public and len(result["edges"]) > PUBLIC_MAX_RESULTS:  # dense nodes: bound their edges too
+            result["edges"] = result["edges"][:PUBLIC_MAX_RESULTS]
+            result["truncated"] = True
+        return jsonify(result)
 
     @app.post("/api/graphs/<graph_name>/communities")
     def graph_communities(graph_name: str):

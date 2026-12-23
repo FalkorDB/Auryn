@@ -659,6 +659,9 @@ def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> No
     elif isinstance(cell, (list, tuple)):
         for inner in cell:
             _collect_graph_objects(inner, nodes_by_internal, raw_edges)
+    elif isinstance(cell, dict):  # a map (`RETURN {items: collect(n)}`): its values, as _serialize_cell does
+        for inner in cell.values():
+            _collect_graph_objects(inner, nodes_by_internal, raw_edges)
 
 
 def _serialize_cell(cell):

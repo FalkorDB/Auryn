@@ -290,13 +290,20 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
         resp = getattr(client, method)(f"{g}/{path}", json={"communities": [{"members": ["a"]}]})
         assert resp.status_code == 404 and resp.get_json()["sync_unavailable"], path  # a git card says why
     # every request is capped, whatever limit it asks for
-    assert len(client.get(f"{g}/all?limit=100").get_json()["nodes"]) == 2
+    whole = client.get(f"{g}/all?limit=100").get_json()
+    assert len(whole["nodes"]) == 2 and len(whole["edges"]) <= 2
     assert len(client.get(f"{g}/search?q=a&limit=100").get_json()) <= 2
     page = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0}).get_json()  # 0: all
     assert len(page["rows"]) == 2 and page["truncated"]
     # ... and so are the nodes in a row: one collection can hold the whole graph
     resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN collect(n)"})
     assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN {items: collect(n)}"})  # ... or a map
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    # nor a body over the cap
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_BODY_BYTES", 100)
+    big = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    assert big.post(f"{g}/query", json={"cypher": "RETURN 1", "pad": "x" * 200}).status_code == 413
     # community assignments: only for the canvas's nodes, never the whole graph at once
     assert client.post(f"{g}/communities", json={}).status_code == 400
     assert client.post(f"{g}/communities", json={"ids": ["a", "b", "c"]}).status_code == 400
