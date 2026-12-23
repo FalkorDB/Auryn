@@ -966,7 +966,8 @@ def test_git_information_that_was_not_turned_off_leaves_nothing_to_say(tmp_path,
                                                                       was_on, git_info):
     """The line about what was not removed is for an install that turned Git information off and
     could not open the database. One that left the setting as it was, or turned it on, has nothing
-    to remove: no purge, and not a word about one, with or without the database."""
+    to remove: no purge, and not a word about one, also where the database can't be fetched, as
+    here."""
     monkeypatch.chdir(_repo(tmp_path / "shop"))
     save_config(dataclasses.replace(load_config(), git_info_enabled=was_on))
     monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
@@ -1098,7 +1099,8 @@ def uv_tool(tmp_path, monkeypatch, local_database):
         monkeypatch.delenv(name)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-settings"))
     monkeypatch.delenv("XDG_CONFIG_DIRS", raising=False)
-    monkeypatch.setattr(cli_module, "_UV_SYSTEM_SETTINGS", str(tmp_path / "etc" / "uv" / "uv.toml"))
+    monkeypatch.setattr(cli_module, "_UV_MACHINE_SETTINGS", (str(tmp_path / "etc" / "xdg" / "uv" / "uv.toml"),
+                                                             str(tmp_path / "etc" / "uv" / "uv.toml")))
     monkeypatch.setattr(cli_module, "_database_extra_applies", lambda: True)
 
     def adds():
@@ -1155,6 +1157,8 @@ def test_a_plain_uv_tool_gets_the_database_added_to_the_tool_itself(tmp_path, mo
     pytest.param(_receipt(lines='python = "/usr/bin/python3"\n'), id="a Python request by path"),
     pytest.param(_receipt(lines='constraints = [{ name = "click", specifier = "<9" }]\n'), id="a constraint"),
     pytest.param(_receipt(tables='\n[tool.options]\nexclude-newer = "2026-01-01T00:00:00Z"\n'), id="an option"),
+    pytest.param(_receipt(lines='resolved = "2026-12-23"\n'), id="a key that is not known"),
+    pytest.param(_receipt(tables='\n[lock]\nrevision = 3\n'), id="a table beside the tool's"),
     pytest.param(_receipt(launchers=None), id="no launchers"),
     pytest.param(_receipt(launchers='{ name = "auryn", from = "falkordb-auryn" }'), id="a launcher with no path"),
     pytest.param(_receipt(launchers=_LAUNCHER + ', { name = "auryn-mcp", install-path = "/opt/bin/auryn-mcp" }'),
@@ -1164,8 +1168,9 @@ def test_a_receipt_that_is_not_a_plain_install_by_name_leaves_the_installers_fet
                                                                                  local_database, receipt):
     """A second `uv tool install` writes the receipt from its own words: the requirement as the
     command names it, and a Python only where the command names one. What a receipt holds beyond
-    the one requirement by name (a version pin, a source folder, an extra, a constraint, an option)
-    the command would not name, so it is taken as lost, and the tool with it as another install.
+    the one requirement by name (a version pin, a source folder, an extra, a constraint, an option,
+    a key or a table that is not known here) the command would not name, so it is taken as lost,
+    and the tool with it as another install.
     So uv is asked only where the receipt holds that one requirement and nothing else of the
     user's, but for the version of the Python the tool runs on. Anything else, a receipt that
     cannot be read included, is not asked about at all: the database is fetched the installer's
@@ -1241,6 +1246,7 @@ def test_uv_is_asked_only_for_the_tool_folder_auryn_runs_from(tmp_path, monkeypa
 @pytest.mark.parametrize("setting", ["UV_PYTHON", "UV_PYTHON set to nothing", "UV_CONSTRAINT", "UV_INDEX_URL",
                                      "a variable of uv's that is not known here", "the user's uv.toml",
                                      "the user's uv.toml under the home folder", "a uv.toml for every user",
+                                     "a uv.toml for every user, where no folder is named for one",
                                      "the machine's uv.toml"])
 def test_uv_is_not_asked_under_settings_of_the_users_or_the_machines(tmp_path, monkeypatch, uv_tool, local_database,
                                                                     setting):
@@ -1257,16 +1263,20 @@ def test_uv_is_not_asked_under_settings_of_the_users_or_the_machines(tmp_path, m
         monkeypatch.setenv("UV_SOMETHING_NEW", "1")
     else:
         folder = tmp_path / "settings"
+        file = folder / "uv" / "uv.toml"
         if setting == "the user's uv.toml":
             monkeypatch.setenv("XDG_CONFIG_HOME", str(folder))
         elif setting == "the user's uv.toml under the home folder":
             monkeypatch.delenv("XDG_CONFIG_HOME")
             monkeypatch.setenv("HOME", str(tmp_path))  # where "~" is: HOME, or USERPROFILE on Windows
             monkeypatch.setenv("USERPROFILE", str(tmp_path))
-            folder = tmp_path / ".config"
+            file = tmp_path / ".config" / "uv" / "uv.toml"
         elif setting == "a uv.toml for every user":
             monkeypatch.setenv("XDG_CONFIG_DIRS", os.pathsep.join([str(tmp_path / "none"), str(folder)]))
-        file = Path(cli_module._UV_SYSTEM_SETTINGS) if setting == "the machine's uv.toml" else folder / "uv" / "uv.toml"
+        elif setting == "a uv.toml for every user, where no folder is named for one":
+            file = Path(cli_module._UV_MACHINE_SETTINGS[0])
+        elif setting == "the machine's uv.toml":
+            file = Path(cli_module._UV_MACHINE_SETTINGS[1])
         file.parent.mkdir(parents=True)
         file.write_text('python-preference = "managed"\n')
 
@@ -1277,6 +1287,30 @@ def test_uv_is_not_asked_under_settings_of_the_users_or_the_machines(tmp_path, m
     assert local_database == [(_NO_DATABASE[1], "dependency")]
     assert _FETCHING in result.output and "Installed the local database.\n" in result.output
     assert _ADDING not in result.output
+
+
+@pytest.mark.parametrize("folder", [
+    pytest.param("settings", id="a folder named by a relative path"),
+    pytest.param("x" * 300, id="a folder that cannot be looked into",
+                 marks=pytest.mark.skipif(os.name == "nt", reason="a name too long for a folder: an error on POSIX")),
+])
+def test_uv_is_not_asked_where_a_settings_file_cannot_be_told_to_be_absent(tmp_path, monkeypatch, uv_tool,
+                                                                           local_database, folder):
+    """Whether a uv.toml is there can't always be told. Its folder may be named by a relative path,
+    which uv may look for in another place than `install` does. Or looking for the file may fail
+    for another reason than that it is not there: a folder that can't be searched, or, as here, one
+    with a name too long to be a folder's. Either counts as a file that is there, and neither ends
+    the install: the database is fetched the installer's own way."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_DIRS", folder if folder == "settings" else str(tmp_path / folder))
+
+    result = _local_install("-y", "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert uv_tool.asked == []
+    assert local_database == [(_NO_DATABASE[1], "dependency")]
+    assert _FETCHING in result.output and "Installed the local database.\n" in result.output
+    assert _ADDING not in result.output and "Traceback" not in result.output
 
 
 def test_uv_is_asked_under_variables_that_only_say_where_it_keeps_things(tmp_path, monkeypatch, uv_tool,
@@ -1459,23 +1493,29 @@ def test_stopping_uv_stops_the_fetch_and_not_the_install(tmp_path, monkeypatch, 
     assert load_config().backend.mode == "local" and [a.name for a in load_config().agents] == ["fake"]
 
 
-@pytest.mark.parametrize("code, said, error", [
-    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n",
+@pytest.mark.parametrize("code, said, named, error", [
+    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", False,
      "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
-     'Install it again:  uv tool install "falkordb-auryn[embedded]"'),
-    (0, "Installed 103 packages in 2s\nInstalled 1 executable: auryn\n",
+     "Install it again:  " + plugins._shell_command(_UV_ADDS)),
+    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", True,
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+     "Install it again:  " + plugins._shell_command(_UV_ADDS_NAMED)),
+    (0, "Installed 103 packages in 2s\nInstalled 1 executable: auryn\n", False,
      "uv built the Auryn tool anew, and this run is of the one it replaced. Run `auryn install` again, so that "
      "the new one finishes the setup."),
-], ids=["uv failed", "uv did not fail"])
+], ids=["uv failed", "uv failed, on a tool whose receipt names its Python", "uv did not fail"])
 def test_a_tool_that_is_gone_after_uv_ran_ends_the_install_with_what_to_run(tmp_path, monkeypatch, uv_tool,
-                                                                            local_database, code, said, error):
+                                                                            local_database, code, said, named, error):
     """uv removes a tool's environment before it builds it anew, and a build that fails leaves none.
     What `install` asks uv first keeps it from a command that does so. Should Auryn's own package be
     gone from this process's path after uv ran all the same, nothing of the install can go on: it
     ends there, with no fetch into an environment that is not there. Where uv failed, the error
-    carries uv's own and the command that installs Auryn again; where it did not, the tool was
-    built anew and `install` is to be run again."""
+    carries uv's own and the command that installs Auryn again, which is the one that was run, with
+    the Python the receipt names; where it did not, the tool was built anew and `install` is to be
+    run again."""
     monkeypatch.chdir(tmp_path)
+    if named:
+        (Path(sys.prefix) / "uv-receipt.toml").write_text(_receipt(lines=f'python = "{_PYTHON}"\n'))
     versions = iter(["1.1.1", None])
     monkeypatch.setattr(cli_module, "_auryn_version", lambda: next(versions))
     uv_tool.adds = lambda: (code, said)

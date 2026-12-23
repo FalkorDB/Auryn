@@ -908,8 +908,10 @@ _UV_SETTINGS_ALLOWED = frozenset({"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_CACHE_DI
 tools, launchers, cache and Pythons, and whether it may download or show progress. With any other
 UV_ variable set, uv is not asked (see _uv_tool_command)."""
 
-_UV_SYSTEM_SETTINGS = "/etc/uv/uv.toml"
-"""The file uv reads the machine's own settings from (see _uv_has_settings)."""
+_UV_MACHINE_SETTINGS = ("/etc/xdg/uv/uv.toml", "/etc/uv/uv.toml")
+"""The files the machine's own settings for uv may be in, besides the folders XDG_CONFIG_DIRS
+names: under the folder that variable stands for when it is not set, and uv's own (see
+_uv_has_settings)."""
 
 
 def _database_extra_applies() -> bool:
@@ -947,15 +949,26 @@ def _uv_has_settings() -> bool:
     """Whether uv has settings of the user's or the machine's that a `uv tool` command goes by: an
     environment variable of uv's that may change what a command installs (any but
     _UV_SETTINGS_ALLOWED: UV_PYTHON, UV_CONSTRAINT, an index), or a uv.toml for the user or the
-    machine. A command run under them may do more than the same command does without."""
-    from pathlib import Path
+    machine. A command run under them may do more than the same command does without.
 
+    A file that can't be told to be absent counts as there: one in a folder that can't be
+    searched, and one under a folder named by a relative path, which uv may look for in another
+    place than this does, or nowhere."""
     if any(name.startswith("UV_") and name not in _UV_SETTINGS_ALLOWED for name in os.environ):
         return True
     user = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     machine = [folder for folder in os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep) if folder]
-    files = [Path(folder, "uv", "uv.toml") for folder in (user, *machine)]
-    return any(file.exists() for file in (*files, Path(_UV_SYSTEM_SETTINGS)))
+    for file in (*(os.path.join(folder, "uv", "uv.toml") for folder in (user, *machine)), *_UV_MACHINE_SETTINGS):
+        if not os.path.isabs(file):
+            return True
+        try:
+            os.stat(file)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # it is not there
+        except OSError:
+            pass  # a folder that can't be searched: nothing says the file is not there
+        return True
+    return False
 
 
 def _uv_says(*args: str) -> str | None:
@@ -981,9 +994,9 @@ def _uv_tool_command() -> list[str] | None:
     one `uv tool dir` names, and its launchers must be in the one folder uv writes launchers to
     now (`uv tool dir --bin`): uv writes them anew on every install. The receipt must hold the one
     requirement by name and nothing a second `uv tool install` would drop or replace: a version, a
-    source, an extra, a constraint, an option. The command names the Python the receipt names, and
-    none where the receipt names none: uv writes the one a command names into the receipt, and
-    drops the one a command leaves out.
+    source, an extra, a constraint, an option, or a key or table that is not known here (a newer
+    uv's). The command names the Python the receipt names, and none where the receipt names none:
+    uv writes the one a command names into the receipt, and drops the one a command leaves out.
 
     uv removes a tool's environment and builds it anew when the Python a command asks for is not
     the one the environment was built on, and a build that fails then leaves no tool at all. So the
@@ -997,16 +1010,19 @@ def _uv_tool_command() -> list[str] | None:
     import tomllib
     from pathlib import Path
 
-    if not shutil.which("uv") or not _database_extra_applies() or _uv_has_settings():
+    if not shutil.which("uv") or not _database_extra_applies():
         return None
     folder, python = Path(sys.prefix), f"{sys.version_info.major}.{sys.version_info.minor}"
     try:
-        with open(folder / "uv-receipt.toml", "rb") as receipt:
-            tool = tomllib.load(receipt)["tool"]
+        if _uv_has_settings():
+            return None
+        with open(folder / "uv-receipt.toml", "rb") as file:
+            receipt = tomllib.load(file)
+        tool = receipt["tool"]
         named = tool.get("python")  # the Python the tool was installed with, where the command named one
         launchers = {Path(entry["install-path"]).parent.resolve() for entry in tool["entrypoints"]}
         if (tool["requirements"] != [{"name": _UV_TOOL}] or named not in (None, python) or len(launchers) != 1
-                or set(tool) - {"requirements", "python", "entrypoints"}):
+                or set(receipt) != {"tool"} or set(tool) - {"requirements", "python", "entrypoints"}):
             return None
         version = re.match(r"uv (\d+)\.(\d+)\.(\d+)", _uv_says("--version") or "")
         if version is None or tuple(map(int, version.groups())) < _UV_VERIFIED:
@@ -1042,9 +1058,12 @@ def _add_database_to_uv_tool(command: list[str], module: str) -> str | None:
     have changed all the same, this process is the old one: a line asks for `install` to be run
     again. Should Auryn's package be gone from where this process loads it, nothing here can go on:
     the command ends with an error. Where uv failed, that names the command that installs Auryn
-    again; where it did not, uv built the tool anew, and `install` is to be run again."""
+    again, which is `command` itself; where it did not, uv built the tool anew, and `install` is
+    to be run again."""
     import importlib
     import subprocess
+
+    from auryn.core.plugins import _shell_command
 
     before = _auryn_version()
     try:
@@ -1059,7 +1078,7 @@ def _add_database_to_uv_tool(command: list[str], module: str) -> str | None:
                                    "`auryn install` again, so that the new one finishes the setup.")
     if before and not after:
         raise click.ClickException(f"uv removed Auryn itself from its tool ({_uv_failure(result)}). "
-                                   f'Install it again:  uv tool install "{_UV_TOOL}[embedded]"')
+                                   f"Install it again:  {_shell_command(command)}")
     if before and after != before:
         click.echo(f"uv also changed Auryn itself, from version {before} to {after}. Run `auryn install` again, so "
                    "that the new version finishes the setup.", err=True)

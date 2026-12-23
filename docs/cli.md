@@ -43,10 +43,12 @@ so the first agent session there starts with a graph.
   fetched on demand earlier (for embeddings, say); each is fetched again when it is next needed.
   Auryn itself, its Python and the tool's own settings stay as they are. This needs uv 0.12.14
   or newer. A tool installed from a folder, at a pinned version or with options of its own is
-  left as it is, and so is one where uv would now pick another Python than the tool's own, or
-  where uv has settings of yours that a `uv tool install` goes by (a `UV_…` variable such as
-  `UV_PYTHON` or `UV_CONSTRAINT`, or a user-wide `uv.toml`): there, and where uv fails, the
-  database is fetched as on any other install.
+  left as it is, and so is one outside the folders uv keeps its tools and launchers in now, one
+  where uv would now pick another Python than the tool's own, or one where uv has settings that
+  a `uv tool install` goes by (a `UV_…` variable such as `UV_PYTHON` or `UV_CONSTRAINT`, or a
+  `uv.toml` for the user or the machine): there, and where uv fails, the database is fetched as
+  on any other install. Should uv leave the tool without Auryn itself, `install` stops with an
+  error that names the command to run.
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
   (prompted if omitted; defaults to the saved setting, else off).
 - `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,
