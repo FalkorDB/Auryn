@@ -768,7 +768,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
-        if any(a.name == "codex" for a in config.agents):
+        if any(a.name == "codex" and a.config_path for a in config.agents):  # its hooks were written
             click.echo("Codex skips new hooks until you approve them: open /hooks in Codex once and trust Auryn's two.")
         click.echo("Restart your agent, then ask a structural question — it indexes the repo on first use.")
     else:

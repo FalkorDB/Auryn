@@ -520,7 +520,7 @@ def test_codex_leaves_a_hooks_file_it_cannot_parse_alone(tmp_path):
     hooks_file.write_text("{ // mine\n")
     cx = _codex()
     reg = cx.register(["/py", "-m", "auryn", "mcp"])  # the MCP server and skill still install
-    assert reg.skill_path
+    assert reg.skill_path and reg.config_path is None  # None: `install` won't ask to approve hooks
     cx.deregister(reg)
     assert hooks_file.read_text() == "{ // mine\n"
 
@@ -537,6 +537,72 @@ def test_codex_never_writes_through_a_symlinked_skill(tmp_path):
     assert reg.skill_path is None
     cx.deregister(reg)
     assert (mine / "SKILL.md").read_text() == "mine"
+
+
+def test_codex_keeps_a_skill_the_user_wrote(tmp_path):
+    skill = tmp_path / "agents-skills" / "auryn" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("mine")
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])
+    assert reg.skill_path is None and reg.config_path
+    cx.deregister(reg)
+    assert skill.read_text() == "mine"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_codex_never_writes_through_a_symlinked_skill_file(tmp_path):
+    mine = tmp_path / "mine.md"
+    mine.write_text("mine")
+    skill = tmp_path / "agents-skills" / "auryn" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.symlink_to(mine)
+    cx = _codex()
+    cx.deregister(cx.register(["/py", "-m", "auryn", "mcp"]))
+    assert skill.is_symlink() and mine.read_text() == "mine"
+
+
+def test_codex_reinstall_updates_the_skill_an_earlier_version_installed(tmp_path):
+    from auryn.core.app_config import Config, save_config
+
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])
+    save_config(Config(agents=(reg,)))
+    skill = tmp_path / "agents-skills" / "auryn" / "SKILL.md"
+    skill.write_text("an older release's skill")
+    assert cx.register(["/py", "-m", "auryn", "mcp"]).skill_path == reg.skill_path
+    assert skill.read_text(encoding="utf-8").startswith("---\nname: auryn\n")
+
+
+def test_codex_skill_failure_still_records_the_server(tmp_path):
+    (tmp_path / "agents-skills").write_text("a file where the skills folder should be")
+    reg = _codex().register(["/py", "-m", "auryn", "mcp"])  # an unrecorded server could not be uninstalled
+    assert reg.skill_path is None and reg.config_path
+
+
+def test_codex_uninstall_uses_the_profile_it_installed_into(tmp_path, monkeypatch):
+    cx = _codex()
+    reg = cx.register(["/py", "-m", "auryn", "mcp"])
+    other = tmp_path / "other-profile"
+    monkeypatch.setenv("CODEX_HOME", str(other))
+    cx.register(["/py", "-m", "auryn", "mcp"])
+    cx.deregister(reg)
+    assert not (tmp_path / "codex-home" / "hooks.json").exists()
+    assert (other / "hooks.json").exists()
+
+
+def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
+    from auryn.core.agents import CodexCli
+
+    reg = _codex().register(["/py", "-m", "auryn", "mcp"])
+
+    def gone(cmd):
+        raise FileNotFoundError(cmd[0])
+
+    with pytest.raises(FileNotFoundError):  # still on record, to retry the MCP server
+        CodexCli(run=gone, binary="codex").deregister(reg)
+    assert not (tmp_path / "agents-skills" / "auryn").exists()
+    assert not (tmp_path / "codex-home" / "hooks.json").exists()
 
 
 def test_codex_is_found_inside_the_desktop_app(tmp_path, monkeypatch):

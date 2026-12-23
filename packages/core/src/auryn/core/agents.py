@@ -34,7 +34,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from auryn.core.app_config import AgentRegistration
+from auryn.core.app_config import AgentRegistration, load_config
 
 logger = logging.getLogger("auryn.agents")
 
@@ -268,9 +268,26 @@ class CodexCli:
         env = os.environ.get("AURYN_AGENTS_SKILLS")  # test/override hook
         return (Path(env).expanduser() if env else Path.home() / ".agents" / "skills") / _SKILL_NAME
 
-    def _install_hooks(self, server_command: list[str]) -> None:
-        """Merge our hooks into hooks.json. Best-effort, like Claude Code's: a file we can't parse
-        is left alone, and the MCP registration still stands."""
+    def _install_skill(self) -> str | None:
+        """Copy the skill and return its folder. A SKILL.md that no install of ours recorded, or that
+        is a link, is the user's own: it stays, and None keeps uninstall away from it too. Best-effort:
+        a folder we can't write must not lose the record of the MCP server registered just before."""
+        dest = self._skill_dir()
+        mine = dest / "SKILL.md"
+        recorded = any(a.name == self.name and a.skill_path == str(dest) for a in load_config().agents)
+        try:
+            if mine.is_symlink() or (mine.exists() and not recorded
+                                     and mine.read_bytes() != (_skill_source() / "SKILL.md").read_bytes()):
+                logger.warning("Kept your own skill at %s; the bundled one was not copied", dest)
+                return None
+            return _install_skill(dest)
+        except OSError as e:
+            logger.warning("Skipped the Codex skill (%s): %s", dest, e)
+            return str(dest) if recorded else None
+
+    def _install_hooks(self, server_command: list[str]) -> str | None:
+        """Merge our hooks into hooks.json and return its path. Best-effort, like Claude Code's: a file
+        we can't parse is left alone (None), and the MCP registration still stands."""
         from auryn.core import session_hook
 
         path = self._hooks_file()
@@ -280,11 +297,12 @@ class CodexCli:
                 data, session_hook.hook_entries(server_command, agent="codex")))
         except Exception as e:  # noqa: BLE001
             logger.warning("Skipped the Codex session hooks (%s): %s", path, e)
+            return None
+        return str(path)
 
-    def _remove_hooks(self) -> None:
+    def _remove_hooks(self, path: Path) -> None:
         from auryn.core import session_hook
 
-        path = self._hooks_file()
         try:
             data = _read_config(path)
             if not session_hook.remove_from_settings(data):
@@ -310,17 +328,20 @@ class CodexCli:
                            "--", *server_command])
         if added.returncode != 0:
             raise RuntimeError(f"`codex mcp add` failed: {(added.stderr or added.stdout).strip()}")
-        skill_path = _install_skill(self._skill_dir())
-        self._install_hooks(server_command)
-        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path)
+        skill_path = self._install_skill()
+        # The hooks file is recorded: at uninstall, CODEX_HOME may name another profile.
+        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path,
+                                 config_path=self._install_hooks(server_command))
 
     def deregister(self, reg: AgentRegistration) -> None:
         """Reverse a register(): remove the MCP server, the skill and the hooks. Best-effort and
-        idempotent."""
-        self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
-        if reg.skill_path:
-            _remove_skill(Path(reg.skill_path))
-        self._remove_hooks()
+        idempotent. The files need no CLI, so they go even when Codex itself is gone."""
+        try:
+            self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+        finally:
+            if reg.skill_path:
+                _remove_skill(Path(reg.skill_path))
+            self._remove_hooks(Path(reg.config_path) if reg.config_path else self._hooks_file())
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─

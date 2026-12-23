@@ -209,6 +209,9 @@ def test_both_generated_forms_are_recognized_as_ours():
     assert session_hook._is_our_command("/opt/venv/bin/auryn hook session-start")  # path'd console-script
     assert not session_hook._is_our_command("echo auryn hook session-start")  # mention
     assert not session_hook._is_our_command("python -m auryn mcp && echo auryn hook session-start")
+    assert session_hook._is_our_command("/py -P -m auryn hook session-start --agent codex")
+    assert not session_hook._is_our_command("echo python -m auryn hook session-start")
+    assert not session_hook._is_our_command("/py -P -m auryn hook")
 
 
 def test_add_replaces_our_command_but_keeps_the_user_one():

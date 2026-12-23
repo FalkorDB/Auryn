@@ -160,17 +160,18 @@ def graph_name_for(cwd: Path) -> str | None:
     return default_graph_name(root)
 
 
-def _codex_note(root: Path) -> str:
+def _codex_note() -> str:
     """Codex's rule: the one call that answers each kind of question. The find -> explore -> hydrate
     steps of Claude Code's note made Codex spend ~40% more tokens than no note, for the same answers.
-    `ask` needs a symbol's name, and doesn't know subtypes, so those go to other tools."""
+    `ask` needs a symbol's name, and doesn't know subtypes, so those go to other tools. It leaves out
+    the folder's name, which whoever made the repo chose and Codex would read as part of the rule."""
     return (
-        f"[auryn] {root.name} has an Auryn code graph. For a question about a function or class you can "
-        f"name (who calls it, what it calls, what a change to it affects, how it reaches another), make "
-        f"one mcp__auryn__ask call in plain words: it returns the lines and code. For subclasses or "
-        f"implementers, call mcp__auryn__related with edge_types; when you don't know the name, "
-        f"mcp__auryn__search_code. Open files only for lines the answer doesn't show. Plain text "
-        f"searches don't need the graph."
+        "[auryn] This repository has an Auryn code graph. For a question about a function or class you can "
+        "name (who calls it, what it calls, what a change to it affects, how it reaches another), make "
+        "one mcp__auryn__ask call in plain words: it returns the lines and code. For subclasses or "
+        "implementers, call mcp__auryn__related with edge_types; when you don't know the name, "
+        "mcp__auryn__search_code. Open files only for lines the answer doesn't show. Plain text "
+        "searches don't need the graph."
     )
 
 
@@ -179,7 +180,7 @@ def note(root: Path, agent: str | None = None) -> str:
     every codebase question (edits included), the exact load step for the deferred tools, a
     read-only-what-it-points-to rule, and propagation into subagent prompts. Codex has its own."""
     if agent == "codex":
-        return _codex_note(root)
+        return _codex_note()
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
@@ -280,10 +281,9 @@ def _is_our_command(command) -> bool:
         return True
     # module form: `<python> -m auryn hook <event>` -- the `-m auryn` is what makes it an invocation
     # rather than a mention (a user's `echo auryn hook ...` has no preceding `-m auryn`).
-    return any(
-        toks[i] == "-m" and toks[i + 1] == "auryn" and toks[i + 2] == "hook" and toks[i + 3] in _HOOK_EVENTS
-        for i in range(len(toks) - 3)
-    )
+    # Only the interpreter's flags may come before it: `echo python -m auryn hook ...` is a mention too.
+    m = next((i for i, tok in enumerate(toks[1:], 1) if tok == "-m" or not tok.startswith("-")), len(toks))
+    return toks[m:m + 3] == ["-m", "auryn", "hook"] and len(toks) > m + 3 and toks[m + 3] in _HOOK_EVENTS
 
 
 def _strip_ours(entry):
