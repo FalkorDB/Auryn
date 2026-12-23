@@ -21,6 +21,7 @@ on:
 permissions:
   contents: read
   actions: write              # to replace the graph's cache entry, not pile them up
+  pull-requests: write        # the action's one comment on a PR: tests selected, and a link to its report
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
@@ -72,12 +73,13 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@336a5df9fbe18e46b65e08a1d1be0c9013f2a96a  # v1.5.0
+        uses: FalkorDB/auryn-test-impact@b00eb328f309b0054e47594a3e959e8e436e39be  # v1.7.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         with:
           auryn-version: 1.9.1   # bumped deliberately, with the plugin's pin
+          comment: true          # the default; a fork's PR gets a read-only token and only a notice
 
       - name: Run the selected tests
         if: github.event_name == 'pull_request' && github.event.action != 'closed'
