@@ -792,10 +792,16 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     # stopped loses none of it.
     has_database = chosen.mode != "local" or _install_local_database()
     if was_git_info_enabled and git_info == "off" and has_database:
-        # The first thing in an install to open the database, so it comes after the fetch. Without
-        # the database nothing is purged now: the next ingest of a graph removes what it still
-        # holds (ingest.py, where the setting is off).
+        # The first thing in an install to open the database, so it comes after the fetch.
         _purge_git_info_backend()
+    elif was_git_info_enabled and git_info == "off":
+        # Without the database nothing is purged now, and the setting is saved as off: a later
+        # install sees no change to act on. What stays, and what removes it, is said here. The
+        # next ingest of a graph removes what that graph still holds (ingest.py, where the
+        # setting is off).
+        click.echo("Git information is off from now on. What the local database's graphs already hold was not "
+                   "removed, as that needs the database: each graph loses it the next time it is indexed or "
+                   "resynced, and `auryn git-info disable` removes it from all of them at once.", err=True)
     # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
     state = None
     new_backend = not _same_database(saved.backend, chosen)

@@ -54,6 +54,9 @@ _STILL_RUNNING = "Restart your agent once the index is done, then ask a structur
 _HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
 _NOTHING_INDEXED = "it indexes the repo on first use"
 _NO_DATABASE_YET = "Once the local database is installed, restart your agent, then ask a structural question.\n"
+_NOT_PURGED = ("Git information is off from now on. What the local database's graphs already hold was not removed, as "
+               "that needs the database: each graph loses it the next time it is indexed or resynced, and "
+               "`auryn git-info disable` removes it from all of them at once.\n")
 
 
 class _Agent:
@@ -941,7 +944,8 @@ def test_git_information_is_purged_once_the_local_database_is_there(tmp_path, mo
                                                                     background_index_requests, fetched):
     """Turning Git information off removes what was collected, which opens the database: the first
     thing in an install to do so. It comes after the fetch, then. Where the database could not be
-    fetched the setting is saved and nothing is purged, and the install is done all the same."""
+    fetched the setting is saved and nothing is purged, and the install is done all the same: a
+    line says that what the graphs hold was not removed, and what removes it."""
     monkeypatch.chdir(_repo(tmp_path / "shop"))
     save_config(dataclasses.replace(load_config(), git_info_enabled=True))
     if not fetched:
@@ -954,6 +958,26 @@ def test_git_information_is_purged_once_the_local_database_is_there(tmp_path, mo
     assert result.exit_code == 0, result.output
     assert not load_config().git_info_enabled
     assert purged == ([[(_NO_DATABASE[1], "dependency")]] if fetched else [])  # asked for by the time of the purge
+    assert (_NOT_PURGED in result.output) == (not fetched)
+
+
+@pytest.mark.parametrize("was_on, git_info", [(True, "on"), (False, "off"), (False, "on")])
+def test_git_information_that_was_not_turned_off_leaves_nothing_to_say(tmp_path, monkeypatch, local_database,
+                                                                      was_on, git_info):
+    """The line about what was not removed is for an install that turned Git information off and
+    could not open the database. One that left the setting as it was, or turned it on, has nothing
+    to remove: no purge, and not a word about one, with or without the database."""
+    monkeypatch.chdir(_repo(tmp_path / "shop"))
+    save_config(dataclasses.replace(load_config(), git_info_enabled=was_on))
+    monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
+    purged = []
+    monkeypatch.setattr(cli_module, "_purge_git_info_backend", lambda: purged.append("purged") or 0)
+
+    result = _local_install("-y", "--git-info", git_info, "--no-index")
+
+    assert result.exit_code == 0, result.output
+    assert load_config().git_info_enabled == (git_info == "on")
+    assert purged == [] and _NOT_PURGED not in result.output
 
 
 def test_git_information_is_purged_on_a_server_with_nothing_to_fetch(tmp_path, monkeypatch, local_database):
