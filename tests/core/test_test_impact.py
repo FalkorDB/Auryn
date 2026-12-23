@@ -3100,6 +3100,8 @@ def test_every_uncalled_helper_of_an_unmeasured_test_module_is_reported(graph, t
         changed["pkg/tests/cases.json"] = [(1, 1)]
     sel = test_impact.select_tests(graph, changed, str(root), old_root=str(tmp_path / "old"))
     assert "pkg/tests/test_extra.py::test_ok" in sel.tests
+    why = sel.tests["pkg/tests/test_extra.py::test_ok"]
+    assert len(why) == len(set(why))  # the folder fallback runs once for the file, not per helper
     assert sorted(u.rsplit(".", 1)[-1] for u in sel.uncovered) == ["_a()", "_b()"]
 
 

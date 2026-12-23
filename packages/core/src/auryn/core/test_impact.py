@@ -3272,9 +3272,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
         already_runs = {path: runs_tests_in(path, sel.tests) for _, path, _ in unreached}
+        # (a test file's own tests, or tests inherited into it: what makes its helpers run)
         directly_runs = {path for path in already_runs if runs_tests_in(path, own_test_ids.get(path, ()))}
+        folded: set[str] = set()  # the folder fallback, once per file
         for fid, path, imported in unreached:
-            if not already_runs[path] and not imported:
+            if not already_runs[path] and not imported and path not in folded:
+                folded.add(path)
                 by_folder(path, _non_code_scope(path))
             # Imports and folder fallbacks select candidates without showing the helper runs.
             if fid is not None and path not in directly_runs:
@@ -3412,7 +3415,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         sel.add(tids[0], f"{path}:{lo} outside any function")
                 # tests defined in (or inherited into) a test file whose module-level code changed
                 select_direct_tests(_tests_in_files(graph, spans, [path], listed, project),
-                                 f"{path}:{lo} outside any function")
+                                    f"{path}:{lo} outside any function")
                 if not measured(path):  # no test was seen to load it: the tests importing it
                     importing = live_importers(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
