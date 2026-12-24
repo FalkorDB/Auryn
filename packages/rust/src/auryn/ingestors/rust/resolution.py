@@ -692,9 +692,9 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
         for m in getattr(scope, "modules", ()):
             name = f"{dotted}.{m.name}" if dotted else m.name
             if not m.is_declaration:
-                inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr else (
+                inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr is not None else (
                     posixpath.join(below, m.name.removeprefix("r#")))  # `mod r#tree`'s directory is `tree`
-                stack.append((m, name, inner, inner, moved or bool(m.path_attr)))
+                stack.append((m, name, inner, inner, moved or m.path_attr is not None))
                 continue
             if not (m.path_attr or moved):
                 continue

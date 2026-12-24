@@ -105,9 +105,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if vm is None:
             return "private"
         written = txt(vm)
-        for c in vm.children:  # a comment inside it is only whitespace: `pub(/* why */ crate)`
+        stack = list(vm.children)
+        while stack:  # a comment anywhere inside it is only whitespace: `pub(in crate::/* why */ tree)`
+            c = stack.pop()
             if c.type.endswith("_comment"):
                 written = written.replace(txt(c), " ")
+            else:
+                stack.extend(c.children)
         return " ".join(written.split())
 
     def modifiers(node) -> list[str]:
@@ -445,10 +449,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         part.type == "identifier" and txt(part) == "path" for part in attr.named_children):
                     continue
                 value = fieldn(attr, "value")
-                content = next((c for c in value.named_children if c.type == "string_content"), None) \
-                    if value is not None and value.type in ("string_literal", "raw_string_literal") else None
-                if content is not None:
-                    return txt(content)
+                if value is not None and value.type in ("string_literal", "raw_string_literal"):
+                    content = next((c for c in value.named_children if c.type == "string_content"), None)
+                    return txt(content) if content is not None else ""  # `#[path = ""]` on an inline module
             prev = prev.prev_named_sibling
         return None
 

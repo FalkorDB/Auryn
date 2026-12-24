@@ -29,6 +29,7 @@ def test_a_changed_visibility_re_decides_untouched_callers(tmp_path, falkordb_co
         ("pub (/* all */ crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
         ("pub(self) ", {"below"}), ("pub ( in tree ) ", {"below", "beside"}),  # 2015: from the crate root
         ("pub(in crate::r#tree) ", {"below", "beside"}),  # a raw identifier names the same module
+        ("pub(in crate::/* why */tree) ", {"below", "beside"}),
     ):
         ref = repo.write({"src/lib.rs": _LIB, "src/caller.rs": _CALLER, "src/tree.rs": _tree(visibility)}).commit("next")
         refs[ref] = callers
@@ -217,3 +218,12 @@ def test_an_empty_restricted_path_is_not_read_as_a_scope():
     # `pub(in ::)` doesn't parse as Rust, but the parser keeps the item: no reach, rather than an IndexError.
     from auryn.ingestors.rust import resolution
     assert resolution._reach("pub(in ::)", "rust://p/crate/lib.p") is None
+
+
+def test_an_empty_inline_path_keeps_the_declaring_directory(tmp_path, falkordb_connection):
+    # `#[path = ""] mod tree { mod wire; }` in src/lib.rs loads src/wire.rs as `tree::wire`.
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write({"src/wire.rs": _CALLER, "src/lib.rs": '#[path = ""] pub mod tree {\n    pub struct Header;\n'
+                      "    impl Header { fn data(&self) {} }\n    pub mod wire;\n}\n"}).commit("one")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="visible",
+                    check_hop=lambda graph, _ref: _assert_called(graph))
