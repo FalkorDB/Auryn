@@ -13,9 +13,10 @@ transitive type ripples are out of scope. A *newly-satisfiable* import IS covere
 module-level IMPORTS breadcrumb when the module exists, by `_new_module_importers` when the
 module itself is new. The residual gaps are cross-module MRO ordering (documented on
 resolve_incremental); a new module reached only through its package (`import pkg`, then a base
-`pkg.newmod.Cls`); and an existing `mod` that gains a name, or is deleted, while a
-`from pkg import mod` importer calls a name it didn't define (that importer's IMPORTS edge
-points at `pkg`).
+`pkg.newmod.Cls`); a new module aliased by its importer (`from pkg import newmod as nm`) whose
+class another project's `pkg.newmod` re-exports (the call is moved to the new class, not on to its
+`__init__`); and an existing `mod` that gains a name, or is deleted, while a `from pkg import mod`
+importer calls a name it didn't define (that importer's IMPORTS edge points at `pkg`).
 """
 
 from __future__ import annotations
@@ -183,6 +184,13 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _may_be_folded(dotted: str, target: str | None) -> bool:
+    """Whether a placeholder for module `dotted` is, or may have been folded into, module `target`:
+    the same path, or one that differs only by leading components (core/linkage.py)."""
+    a, b = f".{dotted}", f".{target}"
+    return a.endswith(b) or b.endswith(a)
+
+
 def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_scope_ids=()) -> set[str]:
     """Nodes of untouched files that import a module (or package) this resync ADDS. They were
     resolved while it didn't exist, so no edge leads from it to them; what they left instead is:
@@ -194,6 +202,11 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
       trace of `from pkg import newmod as nm` (`names` holds `nm`) and of an import in `pkg`'s own
       `__init__.py` (a self-import has no edge).
 
+    In a shared graph the linkage pass may have folded that placeholder into another project's
+    definition, whose dotted path is the same or differs by leading components. Its key is then that
+    definition's, but the last component is still `newmod`: those edges are found by the name of the
+    module they lead to. Only this project's importers are read.
+
     Returns nothing, after one id lookup, when every emitted module is already in the graph."""
     new = {resolution._scope_id(proj_id, m): m.dotted for m in emit_raws if m.parse_ok and m.dotted}
     for (nid,) in ro_rows_chunked(
@@ -204,32 +217,40 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
         return set()
 
     out: set[str] = set()
+    own = f"{proj_id}/"
     submodules: dict[str, set[str]] = defaultdict(set)  # package id -> the new names under it
     for dotted in new.values():
         package, _, name = dotted.rpartition(".")
         submodules[ids.package_id(proj_id, package)].add(name)
     for xid, pkg_id, names in ro_rows_chunked(
         writer,
-        "MATCH (x)-[r:IMPORTS]->(p:Package) WHERE p.id IN $ids RETURN x.id, p.id, r.names",
-        {"ids": list(submodules)},
+        "MATCH (x)-[r:IMPORTS]->(p:Package) WHERE p.id IN $ids AND x.id STARTS WITH $own "
+        "RETURN x.id, p.id, r.names",
+        {"ids": list(submodules), "own": own},
         "ids",
     ):
         if submodules[pkg_id].intersection(names or ()):
             out.add(xid)
 
-    keys = [ids.extern_module_key(dotted) for dotted in new.values()]
-    for label in ("Module", "Package"):  # Package: another project's, which a placeholder was folded into
-        out |= {xid for (xid,) in ro_rows_chunked(
-            writer,
-            f"MATCH (x)-[:IMPORTS]->(m:{label}) WHERE m.linkage_key IN $keys RETURN DISTINCT x.id",
-            {"keys": keys},
-            "keys",
-        )}
+    by_name: dict[str, list[str]] = defaultdict(list)  # last component -> the new dotted paths
+    for dotted in new.values():
+        by_name[dotted.rpartition(".")[2]].append(dotted)
+    for label in ("Module", "Package"):
+        for edge in ("(x)-[:IMPORTS]->(m:{0})", "(x)-[:CALLS]->()<-[:HAS_FUNCTION|HAS_TYPE]-(m:{0})"):
+            for xid, mid, name, path in ro_rows_chunked(
+                writer,
+                f"MATCH {edge.format(label)} WHERE m.name IN $names AND x.id STARTS WITH $own "
+                "RETURN DISTINCT x.id, m.id, m.name, m.dotted_path",
+                {"names": list(by_name), "own": own},
+                "names",
+            ):
+                if not mid.startswith(own) and any(_may_be_folded(dotted, path) for dotted in by_name[name]):
+                    out.add(xid)
     out |= {xid for (xid,) in ro_rows_chunked(
         writer,
-        "MATCH (x)-[:CALLS]->(f:Function) WHERE f.resolved = false "
+        "MATCH (x)-[:CALLS]->(f:Function) WHERE f.resolved = false AND x.id STARTS WITH $own "
         "AND any(p IN $prefixes WHERE f.linkage_key STARTS WITH p) RETURN DISTINCT x.id",
-        {"prefixes": [f"{key}::" for key in keys]},
+        {"prefixes": [f"{ids.extern_module_key(dotted)}::" for dotted in new.values()], "own": own},
         "prefixes",
     )}
     return out

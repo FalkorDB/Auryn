@@ -31,8 +31,9 @@ import pytest
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
+from auryn.ingestors.python.file_parser import parse_module
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, sync_at
-from auryn.ingestors.python.incremental import ChangeSet, incremental_ast_sync
+from auryn.ingestors.python.incremental import PYTHON_SPEC, ChangeSet, incremental_ast_sync
 from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "equiv"
@@ -321,12 +322,25 @@ def test_adding_a_module_reemits_the_files_that_import_it(
                 pass
 
 
-def test_a_new_module_reemits_importers_bound_to_another_project(falkordb_connection, tmp_path):
-    """The placeholder a call left may be gone: folded into the one definition in the shared graph
-    whose dotted path only has a longer prefix. The importer is still found by the name it imports."""
+@pytest.mark.parametrize("importer,source", [
+    ("user.py", "from pkg import newmod\n\n\ndef use():\n    return newmod.fn()\n"),
+    ("user.py", "from pkg import newmod as nm\n\n\ndef use():\n    return nm.fn()\n"),
+    ("user.py", "from pkg import newmod as nm\n\n\ndef use():\n    return nm.Thing()\n"),
+    ("user.py", "import pkg.newmod as nm\n"),
+    ("user.py", "from pkg.newmod import Thing\n\n\ndef use():\n    return Thing()\n"),
+    ("pkg/__init__.py", "from . import newmod\n\n\ndef use():\n    return newmod.fn()\n"),
+], ids=["from_package", "aliased", "aliased_class", "import_only", "from_module", "package_init"])
+@pytest.mark.parametrize("elsewhere", [
+    "pkg/newmod.py",  # the very path that is added here
+    "libs/pkg/newmod.py",  # the same with a longer prefix
+], ids=["same_path", "longer_path"])
+def test_a_new_module_reemits_importers_bound_to_another_project(
+        importer, source, elsewhere, falkordb_connection, tmp_path):
+    """The placeholders an importer left may be gone: folded into the one matching definition in the
+    shared graph. No reference here stays dangling, so only the folded edges lead to the importer."""
     root, other = tmp_path / "app", tmp_path / "other"
-    _write(root, {"pkg/__init__.py": "", "user.py": _uses("from pkg import newmod", "newmod")})
-    _write(other, {"libs/pkg/newmod.py": _NEWMOD})
+    _write(root, {"pkg/__init__.py": "", importer: source})
+    _write(other, {elsewhere: _NEWMOD})
     g_inc = falkordb_connection.select_graph(f"equiv_shared_inc_{uuid4().hex}")
     g_full = falkordb_connection.select_graph(f"equiv_shared_full_{uuid4().hex}")
     try:
@@ -335,8 +349,8 @@ def test_a_new_module_reemits_importers_bound_to_another_project(falkordb_connec
             sync_at(GraphWriter(g), GitPythonProjectConfig(repo_uri="test://other", project_name="other"),
                     other_src, other_src.tree_sha(), None, engine="ast")
         _full(g_inc, root)
-        calls = "MATCH (:Function {name: 'use'})-[:CALLS]->(t) RETURN t.id"
-        bound = [i for (i,) in g_inc.ro_query(calls).result_set]
+        refs = "MATCH (x)-[:CALLS|IMPORTS]->(t) WHERE x.id STARTS WITH 'python://equiv/' RETURN t.id"
+        bound = [i for (i,) in g_inc.ro_query(refs).result_set]
         assert any(i.startswith("python://other/") for i in bound), bound
         _write(root, {"pkg/newmod.py": _NEWMOD})
         _incremental(g_inc, root, ChangeSet(added=["pkg/newmod.py"]))
@@ -352,3 +366,26 @@ def test_a_new_module_reemits_importers_bound_to_another_project(falkordb_connec
                 g.delete()
             except Exception:
                 pass
+
+
+def test_a_new_module_reads_only_its_own_projects_importers(falkordb_connection, tmp_path):
+    """Other projects of a shared graph may import a module of the same name; `equiv2` also shares
+    this project's id as a string prefix."""
+    graph = falkordb_connection.select_graph(f"equiv_own_{uuid4().hex}")
+    try:
+        for name in (_PROJECT, "equiv2", "other"):
+            root = tmp_path / name
+            _write(root, {"pkg/__init__.py": "", "user.py": _uses("from pkg import newmod", "newmod"),
+                          "dotted.py": _uses("import pkg.newmod as nm", "nm")})
+            src = LocalDirectorySource(root)
+            sync_at(GraphWriter(graph), GitPythonProjectConfig(repo_uri=f"test://{name}", project_name=name),
+                    src, src.tree_sha(), None, engine="ast")
+        found = PYTHON_SPEC.displaced_caller_files(
+            GraphWriter(graph), f"python://{_PROJECT}", [parse_module(_NEWMOD.encode(), "pkg/newmod.py")], [])
+        assert {i.split("/")[2] for i in found} == {_PROJECT}, found
+        assert {i.split("/module/")[1].split(".")[0] for i in found} == {"user", "dotted"}, found
+    finally:
+        try:
+            graph.delete()
+        except Exception:
+            pass

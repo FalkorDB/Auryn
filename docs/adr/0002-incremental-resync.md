@@ -167,7 +167,8 @@ type ripples; ADR 0002 scope).
   `add_newly_satisfied` scenario passes). Importing a *not-yet-existing module* leaves no edge to
   that module, so when one is added its importers are found by what they left instead: its name in
   the `names` of an `IMPORTS` edge to its package, or an `extern://` placeholder their import or
-  call points at (`incremental._new_module_importers`).
+  call points at -- or, in a shared graph, the other project's definition that placeholder was
+  folded into (`incremental._new_module_importers`).
 - **Scoped read-back ownership rule.** Lateral edges (`CALLS/EXTENDS/IMPLEMENTS/RETURNS/
   IMPORTS`) are read by **source-in-scope**; the containment spine (`HAS_*`) by
   **target-in-scope** — mirroring which module re-emits each edge, so `compute_delta` never
