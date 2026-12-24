@@ -52,6 +52,8 @@ jobs:
     timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
       - name: Fetch the release tag the Claude Code plugin pins

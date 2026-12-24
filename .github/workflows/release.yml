@@ -74,17 +74,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false   # a release builds from nothing a cache could have planted
 
       - name: Resolve version (dispatch input, else release tag)
         id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          v="${{ github.event.inputs.version }}"
+          v="$INPUT_VERSION"
           [ -z "$v" ] && v="${GITHUB_REF_NAME#v}"
           [ -z "$v" ] && { echo "::error::could not resolve a version"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
