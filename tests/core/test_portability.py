@@ -42,6 +42,19 @@ def test_export_waits_for_a_background_save_the_server_is_running(tmp_path):
     assert conn.calls == 3 and out.read_bytes() == b"REDIS0011"
 
 
+def test_export_gives_up_when_the_background_save_outlasts_the_wait():
+    class Conn:
+        calls = 0
+
+        def execute_command(self, *args):
+            Conn.calls += 1
+            raise Exception("Background save already in progress")
+
+    with pytest.raises(Exception, match="Background save already in progress"):
+        portability._save(Conn(), wait=0.25)
+    assert 1 < Conn.calls < 10  # it retried, then stopped at the deadline (0.1 s apart)
+
+
 def test_export_raises_other_save_errors(tmp_path):
     class Conn:
         def execute_command(self, *args):
