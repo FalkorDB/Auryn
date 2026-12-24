@@ -331,6 +331,41 @@ def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_conn
     assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200
 
 
+def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
+    """A visitor gets a fixed message; the database's own goes to the server log. A local viewer answers it in full."""
+    graph.query("CREATE (:Table {id: 'a'})")
+    g = f"/api/graphs/{graph.name}"
+    db_error = "Unknown function 'secret_detail'"
+    calls = [
+        ("shortest_path", lambda c: c.get(f"{g}/path?from=a&to=a")),
+        ("detect_communities", lambda c: c.post(f"{g}/communities", json={"ids": ["a"]})),
+        ("run_read_query", lambda c: c.post(f"{g}/query", json={"cypher": "RETURN 1"})),
+    ]
+    public = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    local = create_app(falkordb_connection, "0.0.0.0").test_client()
+
+    for name, call in calls:
+        def fail(*args, message=db_error, **kwargs):
+            raise RuntimeError(message)
+
+        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}", fail)
+        caplog.clear()
+        resp = call(public)
+        assert (resp.status_code, resp.get_json()) == (400, {"error": "query failed"}), name
+        assert db_error in caplog.text, name
+        resp = call(local)
+        assert (resp.status_code, resp.get_json()) == (400, {"error": db_error}), name
+
+        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}", lambda *a, **k: fail(message="Query timed out"))
+        assert "timed out" in call(public).get_json()["error"], name
+
+    # a bad argument is the caller's own, and says what to change
+    monkeypatch.undo()
+    resp = public.get(f"{g}/path?from=a&to=a&max_depth=100000")
+    assert resp.status_code == 400
+    assert "max_depth must be between" in resp.get_json()["error"]
+
+
 def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_connection, monkeypatch):
     """Each public request is capped, but expanding is not: paging through a node's neighbors, or
     through the whole graph, returns all of them -- every node and every edge, once."""

@@ -7,6 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- **A public viewer no longer shows visitors the database's error text.** With `auryn view --public`, a path search, community detection or Cypher query that failed answered FalkorDB's own message. It now answers `query failed` or `query timed out`, and the full error goes to the server log. A local viewer still shows the message.
 - **A runner's declared test file no longer runs its folder too.** A pull request that adds a file a runner declares as a test (`tests = [...]` in `.auryn/tests.toml`, 1.9.2) selected that file, but also every test in its folder: before any recording has seen it, the file was also taken for a change to its folder. It now selects only itself. Seen on a Valkey pull request adding one Tcl test file: 146 of 246 tests, now 1.
 - **`tests-for` reads a change holding a file that isn't UTF-8.** The diff was decoded strictly, so one such file (a Latin-1 source, a binary-ish config) failed the whole selection. Its bytes are now kept as they are, and so are a file name's that isn't UTF-8: such a file is matched as a declared test, never sent to the graph (`impact_of_diff` too) and printed as its own bytes. A malformed `.auryn/tests.toml` of any kind (the wrong shape, not UTF-8) still never blocks a full run.
 
