@@ -1,0 +1,85 @@
+name: label
+
+# Labels every pull request when it opens, and again when its title or files change: its type
+# from the title's conventional-commit prefix (fix: -> bug), its areas and languages from the files
+# it changes, and `external` when its author isn't in FalkorDB. Labels are only ever added: one a
+# maintainer removes by hand isn't fought over on the next push, unless the rule still matches.
+#
+# pull_request_target, so a fork's pull request can be labelled too (its own token is read-only).
+# Safe here: nothing from the pull request is checked out or run -- only its title, author and the
+# list of its file names are read, through the API.
+on:
+  pull_request_target:  # zizmor: ignore[dangerous-triggers] -- no checkout; reads the PR's metadata only
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: label-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write   # to add labels
+      contents: read         # to list the pull request's files
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const labels = new Set();
+
+            // the type: the title's conventional-commit prefix
+            const m = /^(\w+)(\(([^)]*)\))?!?:/.exec(pr.title || "");
+            const kind = m ? m[1].toLowerCase() : "";
+            const scope = m && m[3] ? m[3].toLowerCase() : "";
+            const types = { fix: "bug", feat: "enhancement", docs: "documentation", ci: "ci",
+                            test: "test", perf: "enhancement", build: "ci" };
+            if (types[kind]) labels.add(types[kind]);
+            if (kind === "chore" && scope === "deps") labels.add("dependencies");
+            if (/(^|[^a-z])security([^a-z]|$)/i.test(pr.title)) labels.add("security");
+
+            // the title's scope names an area, when it is one
+            const scopes = { "test-impact": "area: test-impact", tia: "area: test-impact",
+                             rust: "lang: rust", typescript: "lang: typescript", python: "lang: python",
+                             mcp: "mcp", viewer: "area: viewer", sync: "area: sync",
+                             install: "area: agents", plugin: "area: agents", hook: "area: agents" };
+            if (scopes[scope]) labels.add(scopes[scope]);
+
+            // the areas and languages, from the files it changes
+            const files = await github.paginate(github.rest.pulls.listFiles,
+              { owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100 });
+            const rules = [
+              [/^packages\/core\/src\/auryn\/core\/(test_impact|test_collect|coverage[^/]*)\.py$/, "area: test-impact"],
+              [/^packages\/rust\//, "lang: rust"],
+              [/^packages\/typescript\//, "lang: typescript"],
+              [/^packages\/python\//, "lang: python"],
+              [/^packages\/core\/src\/auryn\/mcp\//, "mcp"],
+              [/^(packages\/core\/src\/auryn\/viewer\/|deploy\/code-graph\/)/, "area: viewer"],
+              [/(^|\/)(git_sync|incremental|resync[^/]*)\.py$/, "area: sync"],
+              [/^((claude|antigravity|codex)-plugin\/|packages\/core\/src\/auryn\/(assets\/skills\/|core\/(agents|nudge_hook)\.py))/, "area: agents"],
+              [/^\.github\/(workflows|actions)\//, "ci"],
+            ];
+            for (const f of files)
+              for (const [re, label] of rules)
+                if (re.test(f.filename)) labels.add(label);
+            const docsOnly = files.length > 0 && files.every(f => /\.md$|^docs\//.test(f.filename));
+            if (docsOnly) labels.add("documentation");
+
+            // `external`: an author outside FalkorDB
+            if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(pr.author_association)
+                && pr.user.type !== "Bot")
+              labels.add("external");
+
+            // only labels the repository has: a rule never creates one
+            const have = new Set((await github.paginate(github.rest.issues.listLabelsForRepo,
+              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 })).map(l => l.name));
+            const current = new Set(pr.labels.map(l => l.name));
+            const add = [...labels].filter(l => have.has(l) && !current.has(l));
+            if (add.length) {
+              await github.rest.issues.addLabels(
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number, labels: add });
+            }
+            core.info(`labels added: ${add.join(", ") || "none"}`);
