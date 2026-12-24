@@ -1492,6 +1492,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         known = sum(len(ids or []) for ids, _ in rows)
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
                                 "known_tests": known, "time": _selection_time(rows, sel, listed),
+                                "durations": _selection_durations(rows, sel, listed),
                                 "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
@@ -1509,6 +1510,26 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str, float]:
+    """`tests-for --json`'s "durations": {runner id: seconds} of the tests this run will run, as the
+    last recording measured them -- the selected ones, or on a full run every timed test (only the
+    runner's own, with `listed`) -- for a CI job to split them across machines by time. An id is a
+    whole test's, without a parameter case, its time every case of it: a test only some of whose
+    cases are selected gets its whole time (more than its cases take). A test never timed is absent."""
+    from auryn.core import test_impact
+
+    secs: dict[str, float] = {}
+    for ids, s in rows:
+        secs.update(test_impact.test_seconds(ids, s))
+    if listed is not None:
+        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        secs = {rid: v for rid, v in secs.items() if rid in runnable}
+    if sel.run_all:
+        return dict(sorted(secs.items()))
+    chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
+    return {rid: v for rid, v in sorted(secs.items()) if rid in chosen}
 
 
 def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
