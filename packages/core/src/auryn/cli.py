@@ -1445,9 +1445,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         except ValueError as e:
             raise click.ClickException(str(e)) from e
     test_impact.add_always(graph, sel, always, listed, project)
-    if test_files:  # the files the change adds or edits (not those it deletes) that are tests
-        diff_changed, diff_deleted = impact_mod.parse_unified_diff(diff)
-        test_impact.add_test_files(graph, sel, set(diff_changed) - set(diff_deleted), test_files, project)
+    if test_files:  # the files the change leaves in place (renamed or moved in too) that are tests
+        try:
+            new_paths = impact_mod.git_new_paths(str(root), base, head, staged=staged)
+        except subprocess.CalledProcessError as e:
+            raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
+        test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))

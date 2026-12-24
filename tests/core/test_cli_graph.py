@@ -692,25 +692,42 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     test_impact.set_coverage_commit(graph, base)
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
 
-    def pr(config):
+    (root / "fixtures").mkdir()
+    (root / "fixtures" / "case.sh").write_text("check_case() {\n  echo c\n}\ncheck_case\n")
+    base = _commit_all(repo, "a fixture")
+    test_impact.set_coverage_commit(graph, base)
+
+    def pr(config, *extra, code=0):
         repo.git.checkout(base)
         repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
         (root / ".auryn" / "tests.toml").write_text(config)
         (root / "tests" / "brand_new.sh").write_text("check_new() {\n  echo ok\n}\ncheck_new\n")
         (root / "tests" / "helpers.bash").write_text("helper() {\n  echo h2\n}\n")
         (root / "tests" / "old.sh").unlink()
-        head = _commit_all(repo, "a new test file, an edited helper, a deleted test")
+        repo.git.mv("fixtures/case.sh", "tests/case.sh")  # moved in unchanged: a rename with no hunk
+        head = _commit_all(repo, "a new test file, an edited helper, a deleted test, one moved in")
         ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
-        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
-        assert res.exit_code == 0, res.output
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head,
+                                           "--json", *extra])
+        assert code is None or res.exit_code == code, res.output
         body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
-        return json.loads(body)["tests"]
+        return json.loads(body)
 
-    got = pr(runner + 'tests = ["tests/*.sh"]\n')
+    declared = runner + 'tests = ["tests/*.sh"]\n'
+    got = pr(declared)["tests"]
     assert got["tests/brand_new.sh"] == ["new test file (tests/*.sh)"]
+    assert got["tests/case.sh"] == ["new test file (tests/*.sh)"]  # renamed in, no line changed
     assert "tests/helpers.bash" not in got and "tests/old.sh" not in got  # not a pattern's; deleted
+    # a selected test file's own functions are the test, not code no test runs
+    out = pr(declared, "--fail-on-uncovered", code=None)  # exit 2: the edited helper is run by no test
+    assert out["uncovered"] and not any("brand_new.sh" in fid or "case.sh" in fid for fid in out["uncovered"])
+    # the runner's own list, which speaks for .sh and leaves brand_new.sh out: the runner would refuse it
+    listing = tmp_path / "list.txt"
+    listing.write_text("tests/add.sh\ntests/mul.sh\ntests/case.sh\n")
+    got = pr(declared, "--test-list", str(listing), "--test-list-format", "ids")["tests"]
+    assert "tests/brand_new.sh" not in got and "tests/case.sh" in got
     # without `tests`: the new file is unknown, as before
-    assert "tests/brand_new.sh" not in pr(runner)
+    assert "tests/brand_new.sh" not in pr(runner)["tests"]
     # a malformed pattern is an error, never dropped
     repo.git.checkout(base)
     repo.git.checkout("-B", "bad")

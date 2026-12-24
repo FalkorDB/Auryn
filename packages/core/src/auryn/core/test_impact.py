@@ -3616,25 +3616,42 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
 
 
 def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterable[str],
-                   project: str | None = None) -> Selection:
-    """The files a change adds or edits that a runner's `tests` patterns (.auryn/tests.toml) name
-    as its tests -- for a runner whose test ids are files, such as a Tcl suite run one file at a
-    time: each runs itself. No name marks such a file as a test, so a new one would otherwise be
+                   project: str | None = None, test_list: Iterable[str] | None = None) -> Selection:
+    """The files a change adds, edits or moves in that a runner's `tests` patterns (.auryn/tests.toml)
+    name as its tests -- for a runner whose test ids are files, such as a Tcl suite run one file at
+    a time: each runs itself. No name marks such a file as a test, so a new one would otherwise be
     unknown until a recording saw it, and only the tests near it would run. Read from the change
-    alone: nothing is run to list the tests."""
+    alone: nothing is run to list the tests. With the runner's list (`test_list`), a file it doesn't
+    have, in a language it speaks for, is left out as `select_tests` leaves it out: the runner would
+    refuse it. A selected file's functions are no longer reported as run by no test."""
     import fnmatch
 
     patterns = list(patterns)
     if not patterns or sel.run_all:
         return sel
+    listed = set(test_list) if test_list is not None else None
+    spoken = ({_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed} if listed is not None else set())
     recorded = {r for tids in _marked(graph, project) for r in tids}
+    added: set[str] = set()
     for path in sorted(set(files)):
-        if path in sel.tests or path in sel.removed_tests:
+        if "\n" in path or "\r" in path:  # one id per line: a name that breaks the line isn't passed on
             continue
-        for pat in patterns:
-            if fnmatch.fnmatchcase(path, pat):
-                sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
-                break
+        if path in sel.removed_tests or path in sel.not_listed:
+            continue
+        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
+            continue
+        pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
+        if pat is None:
+            continue
+        added.add(path)
+        if path not in sel.tests:
+            sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
+    if added and sel.uncovered:  # a selected test file's own functions run: they are the test
+        rows = graph.ro_query(
+            "UNWIND $ids AS id MATCH (n:Entity {id: id}) OPTIONAL MATCH (m)-[:HAS_FUNCTION|HAS_METHOD]->(n) "
+            "RETURN n.id, coalesce(n.file_path, n.path, m.file_path, m.path)", {"ids": sel.uncovered}).result_set
+        inside = {fid for fid, path in rows if path in added}
+        sel.uncovered = [fid for fid in sel.uncovered if fid not in inside]
     return sel
 
 
