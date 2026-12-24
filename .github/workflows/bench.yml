@@ -11,6 +11,7 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:   # skipped there (a skipped required check passes): measured on the PR, against its base
   workflow_dispatch:
 
 permissions:
@@ -29,6 +30,7 @@ jobs:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
     # 3.22 (a point update could still move it -- both sides always share one, so only the history
     # charts would see a step).
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -43,6 +45,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         if: steps.active.outputs.run == 'true'
         with:
+          persist-credentials: false
           path: head
           fetch-depth: 2   # HEAD^1 is the base: main's tip for a PR's merge commit
 
@@ -129,11 +132,12 @@ jobs:
   # The gate (the required check): compare the two sides.
   bench:
     needs: measure
-    if: always()
+    if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
+          persist-credentials: false
           sparse-checkout: benchmarks/ci
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
@@ -171,7 +175,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0  # zizmor: ignore[artipacked] -- this job pushes gh-pages
 
       - name: Create the gh-pages branch on first use
         run: |

@@ -15,7 +15,6 @@ contract.
 from __future__ import annotations
 
 import logging
-import os
 import pickle
 import time
 from dataclasses import dataclass

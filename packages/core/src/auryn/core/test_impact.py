@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from auryn.core import lockfiles
 from auryn.core.graph_client import lift_resultset_cap
 from auryn.core.impact import symbols_in_ranges
+from auryn.core.source_filter import is_storable_path
 from redis.exceptions import ResponseError
 
 COVERS = "COVERS"
@@ -347,6 +348,7 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
 def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
     """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
     BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
+    files = [f for f in files if is_storable_path(f)]  # one no graph can hold: no class there
     out = []
     for path, chain, name, ann, kid in _rows(
             graph, "UNWIND $ids AS path MATCH (f)-[:DEFINES]->(top) WHERE coalesce(f.path, f.file_path) = path "
@@ -2105,15 +2107,16 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test -- or,
     # not marked yet, a file named like one (its path is its runner id)
     marked += [f for f in files if looks_like_test_file(f)]
+    stored = [f for f in files if is_storable_path(f)]  # a name no graph can hold (not UTF-8) has no node
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
-                                              "RETURN m.id, m.test_ids", files)
-               if in_project(mid, project) for r in tids or ()] if files else []
+                                              "RETURN m.id, m.test_ids", stored)
+               if in_project(mid, project) for r in tids or ()] if stored else []
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
     out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
-    py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
+    py = [f for f in stored if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
         rows = []
@@ -2521,8 +2524,8 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
     that might miss a test, so the change takes the rules of a file nothing covers, as before: a change at import (anything
     outside a function body, on either side of the diff), the module used at import, another
     Cython source that may use it (any naming it: `cimport`, `include`), sources not listable."""
-    if not _CYTHON_MODULE.search(path):
-        return None  # a .pxd or .pxi is compiled into whatever cimports or includes it
+    if not _CYTHON_MODULE.search(path) or not is_storable_path(path):
+        return None  # a .pxd or .pxi is compiled into whatever cimports or includes it; a name the graph can't hold has no users there
     old, new = _read(old_root, path), _read(source_root, path)
     if old is None or new is None:
         return None
@@ -3094,15 +3097,20 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
-                 test_list: Iterable[str] | None = None, project: str | None = None, old_root=None) -> Selection:
+                 test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
+                 declared_tests: Iterable[str] = ()) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
     (`read_test_list`), says which functions are tests instead of their names and files. `project`:
     the project the diff is of, in a graph shared by several repositories. `old_root`, the diff's
     old side (as `source_root`), lets a JavaScript lockfile change run only the tests of the
-    workspaces whose dependencies moved (see lockfiles.py); without it, every test."""
+    workspaces whose dependencies moved (see lockfiles.py); without it, every test.
+    `declared_tests`: the changed files a runner declares as its tests and will take
+    (`declared_test_files`). Each runs itself (`add_test_files`), so it is not also a change to
+    its folder: the folder's other tests are not selected for it."""
     sel = Selection()
+    declared = set(declared_tests)
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
@@ -3177,6 +3185,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         widens to the nearest folder holding tests -- every test, when only the root does. A folder
         with neither (CI scripts, deployment files) stops it: no test run reads it. True when it
         selected something."""
+        if path in declared:
+            return True  # a test that runs itself (add_test_files), not a change to its folder
         candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
             found = [r for tids in _marked(graph, project) for r in tids
@@ -3362,7 +3372,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     scope = _non_code_scope(path)
                     if scope:
                         by_folder(path, scope)
-                    else:
+                    elif path not in declared:  # a declared test at the root runs itself (add_test_files)
                         sel.run_all.append(path)
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
@@ -3383,6 +3393,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
                                               listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
+                if not scope and path in declared:
+                    continue  # a declared test at the root runs itself (add_test_files): not "anything"
                 if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
                         or (_DEPENDENCY_NAME.search(os.path.basename(path))
                             and os.path.basename(path) not in lockfiles.LOCKFILES)):
@@ -3612,6 +3624,69 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
         return any(fnmatch.fnmatchcase(form, pat) for form in (rid, _PARAMS.sub("", rid), rid.split("::", 1)[0]))
     for pat in patterns:
         sel.add(sorted(r for r in ids if matches(r, pat)), f"{reason} ({pat})")
+    return sel
+
+
+def declared_test_files(files: Iterable[str], patterns: Iterable[str],
+                        test_list: Iterable[str] | None = None) -> tuple[dict[str, str], list[str]]:
+    """Which of `files` a runner's `tests` patterns (.auryn/tests.toml) name as its tests: {path:
+    the pattern naming it}, and the paths the runner's list (`test_list`) leaves out, in a language
+    it speaks for (the runner would refuse them). A path that breaks its line is neither: one id
+    per line. Shared by `add_test_files` and `select_tests`, so the two agree on what such a file is."""
+    import fnmatch
+
+    patterns = list(patterns)
+    listed = set(test_list) if test_list is not None else None
+    spoken = ({_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed} if listed is not None else set())
+    accepted: dict[str, str] = {}
+    refused: list[str] = []
+    for path in sorted(set(files)):
+        if "\n" in path or "\r" in path:
+            continue
+        pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
+        if pat is None:
+            continue
+        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
+            refused.append(path)
+        else:
+            accepted[path] = pat
+    return accepted, refused
+
+
+def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterable[str],
+                   project: str | None = None, test_list: Iterable[str] | None = None) -> Selection:
+    """The files a change adds, edits or moves in that a runner's `tests` patterns (.auryn/tests.toml)
+    name as its tests -- for a runner whose test ids are files, such as a Tcl suite run one file at
+    a time: each runs itself. No name marks such a file as a test, so a new one would otherwise be
+    unknown until a recording saw it, and only the tests near it would run. Read from the change
+    alone: nothing is run to list the tests. With the runner's list (`test_list`), a file it doesn't
+    have, in a language it speaks for, is left out as `select_tests` leaves it out: the runner would
+    refuse it (and is reported in `not_listed`). A selected file's own functions are the test, as a
+    new test function is: they are no longer reported as run by no test."""
+    patterns = list(patterns)
+    if not patterns or sel.run_all:
+        return sel
+    accepted, refused = declared_test_files(files, patterns, test_list)
+    # reported, as select_tests reports the ids it leaves out
+    sel.not_listed.extend(p for p in refused if p not in sel.not_listed)
+    recorded = {r for tids in _marked(graph, project) for r in tids}
+    added: set[str] = set()
+    for path, pat in accepted.items():
+        if path in sel.not_listed:
+            continue
+        added.add(path)
+        # it is in head (the change keeps it), so not removed -- whatever an earlier resync's
+        # `_lost_tests` mark says, as when a deleted test file is restored
+        sel.removed_tests.pop(path, None)
+        if path not in sel.tests:
+            sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
+    if added and sel.uncovered:
+        # a selected test file's own functions are the test, as a new test function is in select_tests:
+        # not code no test runs. Which file a function is in: callable_spans, the same reading of the
+        # graph select_tests uses (methods and nested functions included, this project only).
+        spans = callable_spans(graph, project)
+        own = {sp.id for path in added for sp in spans.get(path, ())}
+        sel.uncovered = [fid for fid in sel.uncovered if fid not in own]
     return sel
 
 

@@ -36,6 +36,7 @@ from auryn.core.graph_client import (
     semantic_label,
 )
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
+from auryn.core.source_filter import is_storable_path
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
@@ -67,7 +68,9 @@ def diff_header_path(raw: str) -> str | None:
     """The path of a `--- ` / `+++ ` header (the text after that prefix), repo-relative, or None
     for /dev/null. git quotes a path holding non-ASCII or control characters C-style
     (`"b/caf\\303\\251.py"`) and ends one holding a space with a tab (`b/test space.py\\t`); a
-    plain `diff -u` puts a tab and a timestamp there."""
+    plain `diff -u` puts a tab and a timestamp there. Bytes that aren't UTF-8 decode as lone
+    surrogates (surrogateescape), as `git_diff` and `git_new_paths` read a name git leaves raw, so
+    a file has one name however git wrote it."""
     if not raw.startswith('"'):
         return _strip_ab(raw.split("\t", 1)[0].rstrip("\r"))
     out, i = bytearray(), 1
@@ -83,9 +86,9 @@ def diff_header_path(raw: str) -> str | None:
                 out.append(_C_ESCAPES[raw[i + 1]])
                 i += 2
                 continue
-        out += ch.encode("utf-8")
+        out += ch.encode("utf-8", "surrogateescape")  # a byte git left raw (core.quotePath off)
         i += 1
-    return _strip_ab(out.decode("utf-8", errors="replace"))
+    return _strip_ab(out.decode("utf-8", errors="surrogateescape"))
 
 
 def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], list[str]]:
@@ -179,16 +182,7 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     it -- a graph indexed from a subfolder stores its paths that way. Raises CalledProcessError
     if git fails."""
     cmd = ["git", "-C", repo_dir, "diff", "-U0", "--no-color", *(["--relative"] if relative else [])]
-    if base and head:
-        cmd += [base, head]
-    elif base and staged:  # the index against base
-        cmd += ["--staged", base]
-    elif base:
-        cmd += [base]
-    elif staged:
-        cmd += ["--staged"]
-    else:
-        cmd += ["HEAD"]
+    cmd += _diff_revs(base, head, staged)
     # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
     # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
     # refused here the way git refuses any other bad revision. Checked in Python rather than with
@@ -196,7 +190,36 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     for rev in (base, head):
         if rev and rev.startswith("-"):
             raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
-    return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    # a file that isn't UTF-8 (a binary-ish config, a Latin-1 source) mustn't fail the whole diff:
+    # its bytes survive as surrogates, as git_new_paths reads names; git's own errors stay text
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode:
+        raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout,
+                                            res.stderr.decode("utf-8", "replace"))
+    return res.stdout.decode("utf-8", "surrogateescape")
+
+
+def _diff_revs(base: str | None, head: str | None, staged: bool) -> list[str]:
+    if base and head:
+        return [base, head]
+    if base and staged:  # the index against base
+        return ["--staged", base]
+    if base:
+        return [base]
+    return ["--staged"] if staged else ["HEAD"]
+
+
+def git_new_paths(repo_dir: str, base: str | None = None, head: str | None = None, *,
+                  staged: bool = False) -> list[str]:
+    """The files the change leaves in place, as `git_diff` takes the range: added, edited, renamed
+    or copied to (their new paths), or with a new mode -- every one but those it deletes, even with
+    no changed line (a rename alone has no hunk). Paths from the top of the repository."""
+    for rev in (base, head):
+        if rev and rev.startswith("-"):
+            raise subprocess.CalledProcessError(129, ["git", "diff"], stderr=f"fatal: bad revision '{rev}'")
+    out = subprocess.run(["git", "-C", repo_dir, "diff", "--name-only", "-z", "--diff-filter=d",
+                          *_diff_revs(base, head, staged)], capture_output=True, check=True).stdout
+    return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
 # ── symbol mapping ─────────────────────────────────────────────────────────────────────
@@ -249,8 +272,9 @@ def _resolve_paths(graph, paths, projects: dict[str, _Project], repo: str | None
     the diff was taken in, picks among several projects that have the file: the one indexed from
     `repo` (joined with the stripped folders) wins alone, and once any project is known to come
     from `repo`, a path only other repos' projects hold is not matched. A path no project holds is
-    absent."""
-    tries = {p: ["/".join(_parts(p)[k:]) for k in range(len(_parts(p)))] for p in paths}
+    absent, and so is a name that isn't UTF-8 (lone surrogates): no graph can hold one (ingestion
+    skips such files), and a query can't carry it."""
+    tries = {p: ["/".join(_parts(p)[k:]) for k in range(len(_parts(p)))] for p in paths if is_storable_path(p)}
     wanted = sorted({t for ts in tries.values() for t in ts})
     holders: dict[str, set[str]] = {}
     pids = list(projects)
@@ -427,7 +451,11 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
 
 
 # ── impact ─────────────────────────────────────────────────────────────────────────────
-def _looks_like_test(name: str, node_id: str) -> bool:
+def _looks_like_test(name: str, node_id: str, test_role: str | None = None) -> bool:
+    """Whether a symbol is a test: by the `test_role` its ingestor read from the code, else by its name
+    or id. A `support` symbol only helps tests, so reaching it covers nothing."""
+    if test_role:
+        return test_role == "test"
     n = (name or "").lower()
     return n.startswith("test") or n.endswith("_test") or "/test" in node_id.lower()
 
@@ -464,7 +492,10 @@ def impact_of_diff(
     pids = list(projects)
     changed_syms, mapped_paths, ambiguous = _map_diff(reader, changed, projects, repo)
     changed_ids = [s["id"] for s in changed_syms]
-    unmapped = sorted(p for p in changed if p not in mapped_paths)
+    # a name that isn't UTF-8 is shown with its stray bytes escaped (`caf\\xe9.py`): its lone
+    # surrogates can't be written out (JSON, a terminal)
+    unmapped = sorted(p if is_storable_path(p) else p.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+                      for p in changed if p not in mapped_paths)
 
     if not changed_ids:
         empty = {
@@ -502,17 +533,17 @@ def impact_of_diff(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
             f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
-            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}",
+            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}, dep.test_role",
             {"ids": sorted({i for i, _k in frontier})},
             "ids",
         )
-        for cid, ckind, nid, name, kind in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
+        for cid, ckind, nid, name, kind, role in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
             if nid is None or (cid, ckind) not in frontier or (nid, kind) in visited:
                 continue
             visited.add((nid, kind))
             nxt.add((nid, kind))
             if nid not in changed_set and nid not in found:
-                found[nid] = (nid, name, kind, hop)
+                found[nid] = (nid, name, kind, hop, role)
         frontier = nxt
 
     everything = sorted(found.values(), key=lambda r: (r[3], r[0]))
@@ -521,7 +552,7 @@ def impact_of_diff(
     start, end, next_offset = page_bounds(limit, offset, total)
     page = everything[start:end]
 
-    affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop in page]
+    affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop, _role in page]
 
     endpoints = _endpoint_names(ro_rows_chunked(
         reader,
@@ -530,7 +561,7 @@ def impact_of_diff(
         {"ids": all_ids + changed_ids},
         "ids",
     ))
-    tests = sorted({name for nid, name, _k, _h in everything if _looks_like_test(name, nid)})
+    tests = sorted({name for nid, name, _k, _h, role in everything if _looks_like_test(name, nid, role)})
     # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
     # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
     # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,
