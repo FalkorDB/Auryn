@@ -82,6 +82,7 @@ class Hit:
     call_code: str | None = None  # the code on call_lines[0]
     call_flag: str | None = None  # why that call fails as written (runtime_flag), if it does
     via_broken: bool = False  # reached only through calls that fail as written
+    show_id: bool = False  # its line adds the id: the name alone names several symbols (_show_ids)
 
     @property
     def qualified(self) -> str:
@@ -89,7 +90,8 @@ class Hit:
 
     def short(self) -> str:
         """The qualified name with the file's own module prefix removed (the file is already
-        printed as the group header), e.g. `GraphRAG.completion` under graphrag_sdk/api/main.py."""
+        printed as the group header), e.g. `GraphRAG.completion` under graphrag_sdk/api/main.py,
+        `Store::commit` under shop/src/store.rs."""
         qn = self.qualified
         if not self.path:
             return qn
@@ -99,6 +101,12 @@ class Hit:
         for prefix in _module_prefixes(self.path):
             if qn.startswith(prefix + ".") and len(qn) > len(prefix) + 1:
                 return qn[len(prefix) + 1:]
+        if self.path.endswith(".rs"):
+            # `crate::module::path::Item`: the crate's name need not be a directory of the file's path
+            crate, _, inner = qn.partition("::")
+            for prefix in _module_prefixes(re.sub(r"/mod\.rs$", ".rs", self.path)):
+                if inner.startswith(module := prefix.replace(".", "::") + "::") and len(inner) > len(module):
+                    return inner[len(module):]
         return qn
 
     def display(self, full: bool = False) -> str:
@@ -229,15 +237,27 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     return None, ambiguous_text(ref, pool, total=total)
 
 
+def needs_id(pool: list[Hit], total: int) -> set[str]:
+    """The ids of an ambiguous reference's candidates that only their id can pick: another has the same
+    qualified name, or it has none and another has the same name (a bare name finds every one of them).
+    Every one, when the lookup's `total` rows were cut at the cap: what is past it is unknown."""
+    if gq.lookup_truncated(total):
+        return {h.id for h in pool}
+    qualified = Counter(h.qualified for h in pool)
+    named = Counter(h.props.get("name") for h in pool)
+    return {h.id for h in pool
+            if qualified[h.qualified] > 1 or (not h.props.get("qualified_name") and named[h.props.get("name")] > 1)}
+
+
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
-    qn_counts = Counter(h.qualified for h in pool)
+    by_id = needs_id(pool, total)
     if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
         count = f"at least {total}"
     else:
         count = str(len(pool))
     lines = [f"{ref!r} matches {count} symbols; call again with one qualified name (or id):"]
     for h in sorted(pool, key=lambda h: (h.test, h.external, h.path or "~", h.line or 0))[:show]:
-        tail = f"  id={h.id}" if qn_counts[h.qualified] > 1 else ""
+        tail = f"  id={h.id}" if h.id in by_id else ""
         lines.append(f"  {h.qualified}  {h.label}  {h.location()}{tail}")
     if len(pool) > show:
         lines.append(f"  +{len(pool) - show} more")
@@ -258,6 +278,8 @@ def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -
     text = f"  {line}  {h.display()}"
     if show_label:
         text += f"  {h.label}"
+    if h.show_id:
+        text += f"  id={h.id}"
     if h.via:
         text += f" [{h.via}]"
     if h.inferred:
@@ -613,6 +635,19 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
                   narrow='max_depth=2, budget=<more> or format="json"')
 
 
+def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
+    """Mark the hits whose printed name, passed back to a tool, would not pick them alone, so their line
+    adds the id: the graph has others of that name, or the line cuts it short. No name leads to a
+    Parameter, and its id repeats the whole signature: only a search for parameters shows those."""
+    printed = {h.id: h.short() for h in hits if h.label != "Parameter"}
+    picked = gq.symbols_named(graph, [(str(h.props.get("name") or ""), printed[h.id]) for h in hits if h.id in printed])
+    for h in hits:
+        if h.label == "Parameter":
+            h.show_id = kind == "Parameter"
+        else:
+            h.show_id = picked[printed[h.id]] != {h.id} or printed[h.id] not in h.display()
+
+
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
     hits, hidden, capped = gq.read_past_tests(
@@ -620,15 +655,15 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
         limit, gq.locate_candidates(limit), include_tests=include_tests,
     )
-    low = name.lower()
     hits.sort(key=lambda h: gq.locate_rank(name, h.props, h.label, h.path))
     shown, rest = hits[:limit], hits[limit:]
-    exact = sum(1 for h in hits if str(h.props.get("name") or "").lower() == low)
+    exact = sum(1 for h in hits if gq.name_match(name, h.props) == 0)
     head = [f"{len(hits)} symbol(s) named like {name!r}" + (f" (kind={kind})" if kind else "")
             + (f"; {exact} exact" if exact else "")
             + (f"; {hidden} in tests hidden" if hidden else "")
             + (f"; {gq.LOCATE_CAPPED_HINT}" if capped else "")
-            + ("; pass an id below to related / path_between / get_entities" if hits else "")]
+            + ("; pass a name below (its id, where shown) to related / path_between" if hits else "")]
+    _show_ids(graph, shown, kind)
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking
     return render(head, shown, budget=budget, show_label=True, show_test=include_tests,

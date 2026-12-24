@@ -135,6 +135,7 @@ class _TypeEntry:
     raw: RawType
     uses: tuple[str, ...] = ()  # its scope's `use` paths: a trait default method's path calls read them
     _type_uses: tuple[str, ...] | None = None  # `_type_uses(raw, uses)`, computed once (`_type_uses_of`)
+    qualified: str = ""  # `crate::module::Type` (`_qualified`); its methods are named under it
 
 
 @dataclass
@@ -152,6 +153,7 @@ class _Callable:
     impl_alias_ids: tuple[str, ...] = ()  # the aliases an `impl P` bound through (P = Pool): DEPENDS_ON
     # edges, so retargeting P re-resolves this method's file (each alias is a reverse-dependency handle)
     uses: tuple[str, ...] = ()  # the enclosing scope's `use` paths: `use crate::util as u; u::f()`
+    qualified: str = ""  # `crate::module::function` | `crate::module::Type::method` (`_qualified`)
 
 
 @dataclass
@@ -215,14 +217,15 @@ class RustGraphIndex:
 
 def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
                    aliased: str = "", alias_specialization: str = "", scope_id: str = "",
-                   uses=()) -> _TypeEntry:
+                   uses=(), qualified: str = "") -> _TypeEntry:
     """A lightweight `_TypeEntry` for a NON-emit type the seed provides: id/kind/name (to point an
     edge at it) + `fields` (name/type) so an emit method whose receiver is this type can still resolve
     field-typed calls + `type_parameters` so an emit method on this (generic) receiver still flags
     dynamic dispatch exactly as a full ingest would (incremental == full, #792) + `uses` (a struct's
-    `_type_uses`) so its field types and alias target read names where it is declared. Never emitted."""
+    `_type_uses`) so its field types and alias target read names where it is declared + `qualified` so
+    an emit method is named under it as in a full ingest. Never emitted."""
     return _TypeEntry(type_id=type_id, kind=kind, name=name, scope_id=scope_id, scope_label="",
-                      file_id="", uses=tuple(uses), raw=RawType(kind=kind, name=name, fields=fields,
+                      file_id="", uses=tuple(uses), qualified=qualified or name, raw=RawType(kind=kind, name=name, fields=fields,
                                               type_parameters=list(type_parameters), aliased=aliased,
                                               alias_specialization=alias_specialization))
 
@@ -361,7 +364,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         # no manifest to read a name from) takes the project name -- the best guess a cross-repo
         # consumer would write, and nicer than the "crate" layout placeholder. (The id slug keeps the
         # path-derived form; git_sync's reconcile overrides the name from `[package].name`.)
-        cname = ct.name if ct.package_dir else project_id.split("://", 1)[-1]
+        cname = _crate_display_name(ct, project_id)
         crate_id_of[rf.path] = cid
         crate_name_of_fid[fid] = cname
         crate_id_of_fid[fid] = cid
@@ -423,6 +426,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
 
     type_index: dict[str, list[_TypeEntry]] = defaultdict(list)
     for e in c.types:
+        e.qualified = _qualified(crate_name_of_fid[e.file_id], dotted_by_id.get(e.scope_id), e.name)
         type_index[e.name].append(e)
     type_by_id = {e.type_id: e for e in c.types}
     type_fields = {
@@ -468,7 +472,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         for m in e.raw.trait_methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id,
-                                       uses=e.uses))
+                                       uses=e.uses, qualified=f"{e.qualified}::{m.name}"))
             method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
@@ -504,7 +508,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 origin = "stdlib" if qualified.split("::", 1)[0] in _STDLIB_ROOTS else "external"
                 owner = _TypeEntry(stub_id, "Struct", impl.type_name,
                                    scope_id=crate_id_of_fid.get(impl_file_id, ""), scope_label="Crate",
-                                   file_id=impl_file_id, raw=RawType(kind="Struct", name=impl.type_name))
+                                   file_id=impl_file_id, raw=RawType(kind="Struct", name=impl.type_name),
+                                   qualified=qualified)
                 foreign_stubs[stub_id] = (owner, qualified, origin)
                 type_by_id.setdefault(stub_id, owner)  # _real_linkage's owner lookup; NOT type_index
             foreign_defs.add((impl_file_id, stub_id))
@@ -515,13 +520,15 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             # type's (`impl a::Cfg` in `b`): identity stays the owner's, scope is the block's (#860).
             callables.append(_Callable(mid, "Method", impl_scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
-                                       impl_alias_ids=walk.via, uses=impl_uses))
+                                       impl_alias_ids=walk.via, uses=impl_uses,
+                                       qualified=f"{owner.qualified}::{m.name}"))
             method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
 
     # free functions.
     for scope_id, scope_label, fid, fn, uses in c.funcs:
         func_id = ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters])
-        callables.append(_Callable(func_id, "Function", scope_id, None, None, None, fn, file_id=fid, uses=uses))
+        callables.append(_Callable(func_id, "Function", scope_id, None, None, None, fn, file_id=fid, uses=uses,
+                                   qualified=_qualified(crate_name_of_fid[fid], dotted_by_id.get(scope_id), fn.name)))
         function_index[fn.name].append((func_id, scope_id))
 
     # Merge the seed's NON-emit functions/methods (seed excludes emit files, so no double node; a
@@ -768,6 +775,7 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
     rt = e.raw
     props = {
         "name": rt.name,
+        "qualified_name": e.qualified,
         "visibility": rt.visibility,
         "type_parameters": list(rt.type_parameters),
         "source": rt.source,
@@ -822,6 +830,7 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
     fn = cal.raw
     props = {
         "name": fn.name,
+        "qualified_name": cal.qualified,
         "visibility": fn.visibility,
         "modifiers": list(fn.modifiers),
         "is_async": "async" in fn.modifiers,
@@ -1318,6 +1327,17 @@ def _type_uses(rt: RawType, uses) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _crate_display_name(target: cargo.CrateTarget, project_id: str) -> str:
+    return target.name if target.package_dir else project_id.split("://", 1)[-1]
+
+
+def _qualified(crate_name: str, dotted: str | None, name: str) -> str:
+    """The path Rust code writes for an item: `crate::module::Name` (`dotted`: its module path, empty at
+    the crate root). It lets a `Type::method` / `module::function` lookup hit the qualified-name tiers
+    of core's find_symbol; items sharing a path (two trait impls' `fmt`) stay ambiguous."""
+    return "::".join((crate_name, *(dotted.split(".") if dotted else ()), name))
+
+
 def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> str | None:
     """ADR 0004 cross-repo `linkage_key` for a real callable, or None for a non-`pub` one (only a
     `pub` item is visible outside the crate, so only it can be a cross-repo target). Name-based, in
@@ -1332,9 +1352,8 @@ def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> 
         if owner is None:
             return None
         return ids.extern_function_key(f"{owner.name}::{fn.name}")
-    dotted = dotted_by_id.get(cal.scope_id)  # None/"" for a crate-root free function
-    parts = [crate_name, *(dotted.split(".") if dotted else []), fn.name]
-    return ids.extern_function_key("::".join(parts))
+    # None/"" for a crate-root free function
+    return ids.extern_function_key(_qualified(crate_name, dotted_by_id.get(cal.scope_id), fn.name))
 
 
 def _path_segments(call) -> list[str]:
