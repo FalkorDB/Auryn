@@ -42,6 +42,9 @@ jobs:
     # runs everything.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # the Codecov upload authenticates with OIDC: no token secret
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
       # (tests/core/test_clone_into_cwd.py) drives the `ingest repo` CLI against a real server on
@@ -84,7 +87,19 @@ jobs:
         run: |
           ignores=""
           for t in $HEAVY_TESTS; do ignores="$ignores --ignore=$t"; done
-          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing
+          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing --cov-report=xml
+
+      # Every test's coverage, under `tests`: what a pull request's selection carries forward for the
+      # tests it skipped (codecov.yml, test-impact.yml). Pushes to main only: that is the base a pull
+      # request compares with.
+      - name: Upload coverage
+        if: github.event_name == 'push' && !cancelled() && hashFiles('coverage.xml') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          files: coverage.xml
+          disable_search: true
+          flags: tests
 
   # Install what users install -- the umbrella, and the core with a few plugin extras -- from wheels
   # built from THIS checkout, then run `pip check`, the CLI, and check that the expected plugins load.

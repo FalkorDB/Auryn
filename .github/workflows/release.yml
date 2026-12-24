@@ -69,6 +69,11 @@ jobs:
   # Runs in parallel with `build`; the publish jobs below require BOTH to succeed.
   test:
     uses: ./.github/workflows/tests.yml
+    # the suite's job may ask for an OIDC token (its Codecov upload, on pushes only); a called
+    # workflow gets no more than this grants. PyPI trusts only the publish jobs' `pypi` environment.
+    permissions:
+      contents: read
+      id-token: write
 
   build:
     runs-on: ubuntu-latest

@@ -22,6 +22,7 @@ permissions:
   contents: read
   actions: write              # to replace the graph's cache entry, not pile them up
   pull-requests: write        # the action's one comment on a PR: tests selected, and a link to its report
+  id-token: write             # the Codecov upload authenticates with OIDC: no token secret
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
@@ -86,11 +87,25 @@ jobs:
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
+          COV: --cov=auryn --cov-report=xml   # as the full suite measures it
         run: |
-          if [ "$ALL" = true ]; then uv run pytest -n 2
+          if [ "$ALL" = true ]; then uv run pytest -n 2 $COV
           elif [ -s "$TESTS_FILE" ]; then
             # one id per line (ids can hold spaces: parameter cases), minus the excluded files
             grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true
-            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
+            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2 $COV
             else echo "No tests affected (outside the excluded files)."; fi
           else echo "No tests affected."; fi
+
+      # Coverage gates (docs/coverage-gates.md in auryn-test-impact): a selection uploads under
+      # `tests-selected`, and Codecov carries main's `tests` forward for the tests it skipped
+      # (codecov.yml). A run of every test -- `run-all`, or the action failed -- uploads under `tests`.
+      # No tests selected: no coverage.xml, nothing to upload, and Codecov carries all of `tests`.
+      - name: Upload coverage
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && hashFiles('coverage.xml') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          files: coverage.xml
+          disable_search: true   # the tests' own Cobertura fixtures are not coverage
+          flags: tests${{ steps.auryn.outputs.run-all == 'false' && '-selected' || '' }}

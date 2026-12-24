@@ -1,0 +1,17 @@
+# Codecov, set up as the auryn-test-impact action's docs/coverage-gates.md recommends.
+# A pull request runs only the tests Auryn selects (test-impact.yml) and uploads them under
+# `tests-selected`. The full suite on main (tests.yml) uploads under `tests`, and Codecov carries that
+# forward to a pull request that has no `tests` upload of its own. So the project's coverage stays
+# main's, plus what the pull request changed, instead of dropping to the few tests that ran.
+flag_management:
+  individual_flags:
+    - name: tests
+      carryforward: true
+
+coverage:
+  status:
+    project:
+      default:
+        # 1% or more: a pull request whose base commit Codecov hasn't finished processing carries part
+        # of its coverage and shows a small drop.
+        threshold: 1%
