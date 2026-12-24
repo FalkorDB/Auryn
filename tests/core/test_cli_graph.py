@@ -722,8 +722,8 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     assert "lib/helpers.tcl" not in got and "tests/old.tcl" not in got  # not a pattern's; deleted
     # a selected test file's own functions are the test, not code no test runs
     out = pr(declared, "--fail-on-uncovered", code=None)  # exit 2: the edited helper is run by no test
-    assert not any(fid.endswith(("check_new", "check_case")) for fid in out["uncovered"]), out["uncovered"]
-    assert any(fid.endswith("unused") for fid in out["uncovered"])  # in the file, but nothing calls it
+    assert not any("brand_new.tcl" in fid or "case.tcl" in fid for fid in out["uncovered"]), out["uncovered"]
+    assert any("helpers.tcl" in fid for fid in out["uncovered"])  # an edited helper outside the tests still is
     # the runner's own list, which speaks for .tcl and leaves brand_new.tcl out: the runner would refuse it
     listing = tmp_path / "list.txt"
     listing.write_text("tests/add.tcl\ntests/mul.tcl\ntests/case.tcl\n")

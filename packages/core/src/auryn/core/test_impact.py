@@ -3623,8 +3623,8 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
     unknown until a recording saw it, and only the tests near it would run. Read from the change
     alone: nothing is run to list the tests. With the runner's list (`test_list`), a file it doesn't
     have, in a language it speaks for, is left out as `select_tests` leaves it out: the runner would
-    refuse it (and is reported in `not_listed`). The functions a selected file's own code calls,
-    and theirs, are no longer reported as run by no test; one nothing calls still is."""
+    refuse it (and is reported in `not_listed`). A selected file's own functions are the test, as a
+    new test function is: they are no longer reported as run by no test."""
     import fnmatch
 
     patterns = list(patterns)
@@ -3649,14 +3649,14 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
         if path not in sel.tests:
             sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
     if added and sel.uncovered:
-        # what a selected test file runs: the functions its own code calls, and theirs -- not every
-        # function it defines (a helper nothing calls is still code no test runs)
+        # a selected test file's own functions are the test, as a new test function is in select_tests:
+        # not code no test runs. Found through the file's own node in this project, not by following calls.
         rows = graph.ro_query(
-            "MATCH (f) WHERE (f:File OR f:Module) AND coalesce(f.path, f.file_path) IN $files "
-            "MATCH (f)-[:CALLS*1..8]->(n) WHERE n.id IN $ids RETURN DISTINCT n.id",
-            {"files": sorted(added), "ids": sel.uncovered}).result_set
-        reached = {r[0] for r in rows}
-        sel.uncovered = [fid for fid in sel.uncovered if fid not in reached]
+            "MATCH (f) WHERE (f:File OR f:Module OR f:Package) AND coalesce(f.path, f.file_path) IN $files "
+            "MATCH (f)-[:HAS_FUNCTION|HAS_METHOD|DEFINES|HAS_NESTED_TYPE*1..4]->(n) WHERE n.id IN $ids "
+            "RETURN DISTINCT f.id, n.id", {"files": sorted(added), "ids": sel.uncovered}).result_set
+        own = {nid for fid, nid in rows if project is None or _project_of(fid) == project}
+        sel.uncovered = [fid for fid in sel.uncovered if fid not in own]
     return sel
 
 
