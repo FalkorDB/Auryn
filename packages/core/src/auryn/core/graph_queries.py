@@ -2337,7 +2337,9 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
 def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, set[str]]:
     """For each (bare name, reference ending in it), the ids find_symbol's qualified-name and name tiers
     find for the reference, external placeholders left out as resolve_hits does -- unless the lookup
-    would be cut at its row cap, which no narrowing makes unique (lookup_truncated)."""
+    would be cut at its row cap, which no narrowing makes unique (lookup_truncated). None for a reference
+    that doesn't end in the name (a Go root package `main`, qualified `demo`): `qualified_name` has no
+    index to find the others by."""
     names = sorted({name for name, _ref in refs if name})
     # `name` is indexed per kind, not on the shared label: a seek per kind instead of one full scan
     kinds = [k for k in node_kinds(graph) if k not in _UNRESOLVABLE_LABELS] if names else []
@@ -2359,6 +2361,8 @@ def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, se
         same = named.get(name, {})
         ids = ({i for i, q in same.items() if q == ref} or (set(same) if ref == name else set())
                or {i for i, q in same.items() if q.endswith(("." + ref, ":" + ref))})
+        if not ref.endswith(name):
+            ids = set()
         found[ref] = ids if lookup_truncated(len(ids)) else (ids - external) or ids
     return found
 

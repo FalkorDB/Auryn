@@ -316,6 +316,26 @@ def test_a_name_past_the_lookup_cap_needs_its_id(graph):
     assert hit is None and "  save  Function  a.c:1  id=a" in text.splitlines()
 
 
+def test_a_capped_lookup_offers_only_ids(graph):
+    # A symbol past the cap may share any candidate's qualified name.
+    graph.query(f"UNWIND range(1, {gq.SYMBOL_LOOKUP_LIMIT}) AS i CREATE (:Function "
+                "{id:'f' + toString(i), name:'save', qualified_name:'m' + toString(i) + '.save'})")
+    _hit, text = compact.resolve(graph, "save")
+    listed = [line for line in text.splitlines()[1:] if "Function" in line]
+    assert len(listed) == 12 and all("  id=f" in line for line in listed)
+
+
+def test_locate_shows_the_id_of_a_name_its_line_cannot_carry(graph):
+    long = "A" * 120
+    graph.query(
+        "CREATE (:Method {id:'long', name:'commit', qualified_name:$qn, file_path:'k/src/s.rs', line_start:1}), "
+        # a Go root package: named `main`, but its qualified name is the module's
+        "(:Package {id:'pkg', name:'main', qualified_name:'demo'}), "
+        "(:Module {id:'mod', name:'demo', qualified_name:'demo'})", {"qn": f"k::s::{long}::commit"})
+    assert compact.locate(graph, "commit").splitlines()[-1].endswith("…  Method  id=long")  # cut short
+    assert compact.locate(graph, "main").splitlines()[-1].endswith("demo  Package  id=pkg")
+
+
 def test_checking_names_reads_only_nodes_of_those_names(graph):
     # Regression: the check scanned every node, on each locate.
     for label in ("Function", "Method"):

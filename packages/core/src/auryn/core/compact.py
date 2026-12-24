@@ -240,13 +240,13 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
 def needs_id(pool: list[Hit], total: int) -> set[str]:
     """The ids of an ambiguous reference's candidates that only their id can pick: another has the same
     qualified name, or it has none and another has the same name (a bare name finds every one of them).
-    A lookup of `total` rows cut at the cap leaves the others unknown, so having none is then enough."""
-    cut = gq.lookup_truncated(total)
+    Every one, when the lookup's `total` rows were cut at the cap: what is past it is unknown."""
+    if gq.lookup_truncated(total):
+        return {h.id for h in pool}
     qualified = Counter(h.qualified for h in pool)
     named = Counter(h.props.get("name") for h in pool)
     return {h.id for h in pool
-            if qualified[h.qualified] > 1
-            or (not h.props.get("qualified_name") and (cut or named[h.props.get("name")] > 1))}
+            if qualified[h.qualified] > 1 or (not h.props.get("qualified_name") and named[h.props.get("name")] > 1)}
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
@@ -637,12 +637,15 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 
 def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
     """Mark the hits whose printed name, passed back to a tool, would not pick them alone, so their line
-    adds the id. No name leads to a Parameter, and its id repeats the whole signature: only a search
-    for parameters shows those."""
+    adds the id: the graph has others of that name, or the line cuts it short. No name leads to a
+    Parameter, and its id repeats the whole signature: only a search for parameters shows those."""
     printed = {h.id: h.short() for h in hits if h.label != "Parameter"}
     picked = gq.symbols_named(graph, [(str(h.props.get("name") or ""), printed[h.id]) for h in hits if h.id in printed])
     for h in hits:
-        h.show_id = kind == "Parameter" if h.label == "Parameter" else picked[printed[h.id]] != {h.id}
+        if h.label == "Parameter":
+            h.show_id = kind == "Parameter"
+        else:
+            h.show_id = picked[printed[h.id]] != {h.id} or printed[h.id] not in h.display()
 
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
