@@ -261,8 +261,98 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 pass
 
 
-# A module added AFTER the file that imports it: that importer was resolved without the module, so
-# no edge ties the two and the resync has to find it by what its import and calls left behind.
+# The ingested directory is itself a package (a root `__init__.py`, dotted path ""). A caller's
+# `from . import exported` must depend on the root Package whether or not the root defines
+# `exported` yet, so an edit that only adds (or drops) it in `__init__.py` re-emits the caller.
+_ROOT_CALLER = "from . import exported\n\n\ndef call_root():\n    return exported()\n"
+_ROOT_DEFINES = "def exported():\n    return 1\n"
+
+
+@pytest.mark.parametrize("before,after,extra", [
+    ("", _ROOT_DEFINES, {}),
+    (_ROOT_DEFINES, "", {}),
+    # `exported.py` exists too: the import names the module until the root defines `exported`
+    ("", _ROOT_DEFINES, {"exported.py": "def other():\n    return 2\n"}),
+], ids=["added", "removed", "added_over_a_same_named_module"])
+def test_incremental_matches_full_for_a_root_package_member(before, after, extra, falkordb_connection, tmp_path):
+    root = tmp_path / "rootpkg"
+    _write(root, {"__init__.py": before, "caller.py": _ROOT_CALLER, **extra})
+    g_inc = falkordb_connection.select_graph(f"equiv_root_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_root_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        (root / "__init__.py").write_text(after)
+        _incremental(g_inc, root, ChangeSet(modified=["__init__.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (root package member):\n" + "\n".join(problems)
+        calls = g_full.ro_query("MATCH (:Function {name: 'call_root'})-[:CALLS]->(t) RETURN t.name").result_set
+        assert calls == ([["exported"]] if after else [])
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_adding_a_root_initializer_matches_full_recompute(falkordb_connection, tmp_path):
+    """A root `__init__.py` that appears turns `from . import exported` from an import of an
+    external module `exported` into one of the root package; no edge ties the caller to the new
+    file, so the git-routed resync re-emits every file rather than leave it stale."""
+    import git
+
+    from auryn.ingestors.python.git_sync import sync
+
+    root = tmp_path / "rootinit"
+    _write(root, {"caller.py": _ROOT_CALLER})
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@example.com")
+        cw.set_value("user", "name", "T")
+    repo.git.add(A=True)
+    repo.index.commit("init")
+    cfg = GitPythonProjectConfig(repo_uri=str(root), project_name=_PROJECT)
+    g_inc = falkordb_connection.select_graph(f"equiv_rootinit_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_rootinit_full_{uuid4().hex}")
+    try:
+        sync(GraphWriter(g_inc), cfg, "main", cache_root=tmp_path / "c_inc", engine="ast")
+        _write(root, {"__init__.py": _ROOT_DEFINES})
+        repo.git.add(A=True)
+        repo.index.commit("add a root __init__")
+        sync(GraphWriter(g_inc), cfg, "main", cache_root=tmp_path / "c_inc", engine="ast")
+        sync(GraphWriter(g_full), cfg, "main", cache_root=tmp_path / "c_full", engine="ast")
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (root __init__ added):\n" + "\n".join(problems)
+        calls = g_full.ro_query("MATCH (:Function {name: 'call_root'})-[:CALLS]->(t) RETURN t.name").result_set
+        assert calls == [["exported"]]
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_any_change_to_the_root_initializer_reemits_every_file():
+    """The working-tree route reports an added root `__init__.py` as modified, so the widening can't
+    wait for `added`; a nested package's initializer stays on the blast radius."""
+    from auryn.ingestors.python.incremental import PYTHON_SPEC
+
+    widens = PYTHON_SPEC.reemit_all_on_changes
+    assert widens(ChangeSet(modified=["__init__.py"]))
+    assert widens(ChangeSet(added=["__init__.py"]))
+    assert widens(ChangeSet(deleted=["__init__.py"]))
+    assert widens(ChangeSet(renamed=[("__init__.py", "core.py")]))
+    assert not widens(ChangeSet(modified=["pkg/__init__.py", "caller.py"], added=["pkg/new.py"]))
+
+
 _NEWMOD = (
     "def fn():\n    return 1\n\n\n"
     "class Thing:\n    def __init__(self):\n        self.x = 1\n"
@@ -284,17 +374,24 @@ def _uses(import_line: str, receiver: str) -> str:
     ("user.py", _uses("import pkg.newmod as nm", "nm"), "pkg/newmod.py"),
     ("user.py", "from pkg.newmod import Thing\n\n\nclass Sub(Thing):\n    pass\n\n\ndef make() -> Thing:\n"
                 "    return Thing()\n", "pkg/newmod.py"),
-    ("user.py", _uses("from . import newmod", "newmod"), "newmod.py"),  # against a root __init__.py
-], ids=["from_package", "aliased", "relative", "package_init", "subpackage", "import_as", "from_module", "root"])
+    # against a root __init__.py, whose importers leave no placeholder for the module itself
+    ("user.py", _uses("from . import newmod", "newmod"), "newmod.py"),
+    ("user.py", _uses("from . import newmod as nm", "nm"), "newmod.py"),
+    ("user.py", "from . import newmod as nm\n", "newmod.py"),
+    ("__init__.py", _uses("from . import newmod", "newmod"), "newmod.py"),
+    ("__init__.py", "from .newmod import Thing\n\n\ndef use():\n    return Thing()\n", "newmod.py"),
+    ("__init__.py", "from . import newmod\n", "newmod/__init__.py"),
+], ids=["from_package", "aliased", "relative", "package_init", "subpackage", "import_as", "from_module",
+        "root", "root_aliased", "root_import_only", "root_init", "root_init_from_module", "root_init_subpackage"])
 @pytest.mark.parametrize("renamed_in", [False, True], ids=["added", "renamed_in"])
 def test_adding_a_module_reemits_the_files_that_import_it(
         importer, source, new_file, renamed_in, falkordb_connection, tmp_path):
     root = tmp_path / "newmod"
-    _write(root, {**_BASELINE, importer: source,
+    # the root initializer is always re-emitted: its own import of the module leaves no trace
+    emitted = {new_file, importer} | ({"__init__.py"} if new_file.startswith("newmod") else set())
+    _write(root, {**_BASELINE, **({"__init__.py": ""} if "__init__.py" in emitted else {}), importer: source,
                   # imports another submodule of the same package: not affected
                   "bystander.py": "from pkg import sentinel\n\n\ndef b():\n    return sentinel.alpha(1)\n"})
-    if new_file == "newmod.py":
-        _write(root, {"__init__.py": ""})
     if renamed_in:
         _write(root, {"oldmod.py": _NEWMOD})
     g_inc = falkordb_connection.select_graph(f"equiv_newmod_inc_{uuid4().hex}")
@@ -313,7 +410,7 @@ def test_adding_a_module_reemits_the_files_that_import_it(
         ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
         assert not problems, "incremental != full (module added after its importer):\n" + "\n".join(problems)
-        assert stats.files_parsed == 2, "only the new module and its importer are re-emitted"
+        assert stats.files_parsed == len(emitted), "only the new module and its importers are re-emitted"
     finally:
         for g in (g_inc, g_full):
             try:

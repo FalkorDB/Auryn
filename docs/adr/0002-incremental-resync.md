@@ -168,7 +168,8 @@ type ripples; ADR 0002 scope).
   that module, so when one is added its importers are found by what they left instead: its name in
   the `names` of an `IMPORTS` edge to its package, or an `extern://` placeholder their import or
   call points at -- or, in a shared graph, the other project's definition that placeholder was
-  folded into (`incremental._new_module_importers`).
+  folded into (`incremental._new_module_importers`). A top-level module next to a root `__init__.py`
+  can leave less than that, so the root initializer and every file importing from it are re-emitted.
 - **Scoped read-back ownership rule.** Lateral edges (`CALLS/EXTENDS/IMPLEMENTS/RETURNS/
   IMPORTS`) are read by **source-in-scope**; the containment spine (`HAS_*`) by
   **target-in-scope** — mirroring which module re-emits each edge, so `compute_delta` never

@@ -140,7 +140,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     ).result_set:
         if dotted not in exclude_keys:
             index.packages.add(dotted)
-            index.module_dotteds.add(dotted)
+            if dotted:  # a root package (dotted "") is no importable module, as in resolution._Index
+                index.module_dotteds.add(dotted)
     for (dotted,) in writer.ro_query(
         "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dotted_path", {"lo": lo, "hi": hi}
     ).result_set:
@@ -184,6 +185,17 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _root_init_changed(changes: ChangeSet) -> bool:
+    """A root `__init__.py` appearing or disappearing turns every top-level `from . import foo`
+    into an import of the root package (or back into one of a module `foo`) -- importers that no
+    edge ties to the change, so the resync re-emits every file (a broken one keeps its last-good
+    subgraph). The working-tree route reports an added file as modified, so any change to the root
+    initializer counts: a checkout whose root is a package re-emits everything on an edit to it."""
+    root = "__init__.py"
+    return (root in changes.modified or root in changes.added or root in changes.deleted
+            or any(root in pair for pair in changes.renamed))
+
+
 def _may_be_folded(dotted: str, target: str | None) -> bool:
     """Whether a placeholder for module `dotted` is, or may have been folded into, module `target`:
     the same path, or one that differs only by leading components (core/linkage.py)."""
@@ -201,6 +213,11 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
     - a call through any of these: a CALLS edge to a `<newmod>::<name>` placeholder. It is the only
       trace of `from pkg import newmod as nm` (`names` holds `nm`) and of an import in `pkg`'s own
       `__init__.py` (a self-import has no edge).
+
+    A top-level module of a project with a root `__init__.py` can leave less. Unless it is called,
+    `from . import newmod as nm` leaves only an IMPORTS edge to the root Package that says `nm`, and
+    the root's own import of it nothing. So the root initializer and every file importing from it
+    are returned.
 
     In a shared graph the linkage pass may have folded that placeholder into another project's
     definition, whose dotted path is the same or differs by leading components. Its key is then that
@@ -222,6 +239,9 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
     for dotted in new.values():
         package, _, name = dotted.rpartition(".")
         submodules[ids.package_id(proj_id, package)].add(name)
+    root = ids.package_id(proj_id, "")
+    if root in submodules:
+        out.add(root)  # no file owns it unless the project has a root `__init__.py`
     for xid, pkg_id, names in ro_rows_chunked(
         writer,
         "MATCH (x)-[r:IMPORTS]->(p:Package) WHERE p.id IN $ids AND x.id STARTS WITH $own "
@@ -229,7 +249,7 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
         {"ids": list(submodules), "own": own},
         "ids",
     ):
-        if submodules[pkg_id].intersection(names or ()):
+        if pkg_id == root or submodules[pkg_id].intersection(names or ()):
             out.add(xid)
 
     by_name: dict[str, list[str]] = defaultdict(list)  # last component -> the new dotted paths
@@ -279,6 +299,7 @@ PYTHON_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
+    reemit_all_on_changes=_root_init_changed,
     displaced_caller_files=_new_module_importers,  # an added module satisfies imports that predate it
 )
 
