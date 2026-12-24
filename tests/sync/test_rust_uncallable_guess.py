@@ -25,7 +25,7 @@ def test_a_changed_visibility_re_decides_untouched_callers(tmp_path, falkordb_co
     refs = {}
     for visibility, callers in (
         ("", {"below"}), ("pub(crate) ", {"below", "beside", "h"}), ("pub(super) ", {"below", "beside"}),
-        ("pub (crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
+        ("pub (/* all */ crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
         ("pub(self) ", {"below"}), ("pub ( in tree ) ", {"below", "beside"}),  # 2015: from the crate root
     ):
         ref = repo.write({"src/lib.rs": _LIB, "src/caller.rs": _CALLER, "src/tree.rs": _tree(visibility)}).commit("next")
@@ -105,14 +105,15 @@ def test_a_method_in_a_path_module_is_not_ruled_out(tmp_path, falkordb_connectio
                     project="visible", label="Rust path module method", check_hop=check)
 
 
-@pytest.mark.parametrize(("declarer", "path"), [
-    ("src/lib.rs", "../wire.rs"),  # read from src/tree/, the inline module's directory
-    ("src/host.rs", "../../wire.rs"),  # not a mod.rs: read from src/host/tree/
+@pytest.mark.parametrize(("declarer", "attribute", "path"), [
+    ("src/lib.rs", "", "../wire.rs"),  # read from src/tree/, the inline module's directory
+    ("src/host.rs", "", "../../wire.rs"),  # not a mod.rs: read from src/host/tree/
+    ("src/lib.rs", '#[path = "a/b"] ', "../../wire.rs"),  # read from src/a/b/
 ])
-def test_a_path_module_declared_in_an_inline_module(tmp_path, falkordb_connection, declarer, path):
+def test_a_path_module_declared_in_an_inline_module(tmp_path, falkordb_connection, declarer, attribute, path):
     repo = GitRepo.init(tmp_path / "repo")
     head = "pub mod host;\n" if declarer == "src/lib.rs" else ""
-    tree = ("pub mod tree {{\n    pub struct Header;\n    impl Header {{ fn data(&self) {{}} }}\n    {}\n}}\n")
+    tree = (attribute + "pub mod tree {{\n    pub struct Header;\n    impl Header {{ fn data(&self) {{}} }}\n    {}\n}}\n")
     files = {"src/lib.rs": "pub mod host;\n", "src/host.rs": "", "src/wire.rs": _CALLER}
     plain = repo.write({**files, declarer: head + tree.format("")}).commit("not loaded")
     loaded = repo.write({declarer: head + tree.format(f'#[path = "{path}"] pub mod wire;')}).commit("loaded")

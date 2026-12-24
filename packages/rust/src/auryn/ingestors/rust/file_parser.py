@@ -102,7 +102,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def visibility(node) -> str:
         vm = next((c for c in node.children if c.type == "visibility_modifier"), None)
-        return " ".join(txt(vm).split()) if vm is not None else "private"
+        if vm is None:
+            return "private"
+        written = txt(vm)
+        for c in vm.children:  # a comment inside it is only whitespace: `pub(/* why */ crate)`
+            if c.type.endswith("_comment"):
+                written = written.replace(txt(c), " ")
+        return " ".join(written.split())
 
     def modifiers(node) -> list[str]:
         fm = next((c for c in node.children if c.type == "function_modifiers"), None)
@@ -861,10 +867,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_start=ls,
             line_end=le,
         )
+        rm.path_attr = path_attribute(node)
         body = fieldn(node, "body")
         if body is None:
             rm.is_declaration = True  # `mod foo;` -- body lives in another file
-            rm.path_attr = path_attribute(node)
             return rm
         collect_scope(body, rm, only_for_tests(node, in_test))
         return rm
