@@ -1385,7 +1385,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE))
                     weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
                 proc = batch[0]
-                proc.stdin.write(f"{rev}:{path}\n".encode())
+                proc.stdin.write(f"{rev}:{path}\n".encode("utf-8", "surrogateescape"))  # a name git gave raw
                 proc.stdin.flush()
                 header = proc.stdout.readline().split()
                 if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
@@ -1501,8 +1501,10 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
             click.echo(f"# run every test: {run_all_reason} (exit 3)", err=True)
             raise SystemExit(3)
-        for rid in ids:
-            click.echo(rid)
+        from auryn.core.source_filter import is_storable_path
+
+        for rid in ids:  # a name that isn't UTF-8 (lone surrogates) as its own bytes, for the runner to open
+            click.echo(rid if is_storable_path(rid) else rid.encode("utf-8", "surrogateescape"))
         for fid in sel.uncovered:
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:

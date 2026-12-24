@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from auryn.core import lockfiles
 from auryn.core.graph_client import lift_resultset_cap
 from auryn.core.impact import symbols_in_ranges
+from auryn.core.source_filter import is_storable_path
 from redis.exceptions import ResponseError
 
 COVERS = "COVERS"
@@ -347,6 +348,7 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
 def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
     """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
     BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
+    files = [f for f in files if is_storable_path(f)]  # one no graph can hold: no class there
     out = []
     for path, chain, name, ann, kid in _rows(
             graph, "UNWIND $ids AS path MATCH (f)-[:DEFINES]->(top) WHERE coalesce(f.path, f.file_path) = path "
@@ -2105,15 +2107,16 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     # a test file run as a whole (Jest, Vitest, Playwright): its Module node is the test -- or,
     # not marked yet, a file named like one (its path is its runner id)
     marked += [f for f in files if looks_like_test_file(f)]
+    stored = [f for f in files if is_storable_path(f)]  # a name no graph can hold (not UTF-8) has no node
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
-                                              "RETURN m.id, m.test_ids", files)
-               if in_project(mid, project) for r in tids or ()] if files else []
+                                              "RETURN m.id, m.test_ids", stored)
+               if in_project(mid, project) for r in tids or ()] if stored else []
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
     out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
-    py = [f for f in files if f.endswith(".py") and _TEST_FILE.search(f)]
+    py = [f for f in stored if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
         rows = []
@@ -2521,8 +2524,8 @@ def _cython_users(graph, path: str, source_root, old_root, spans: dict[str, list
     that might miss a test, so the change takes the rules of a file nothing covers, as before: a change at import (anything
     outside a function body, on either side of the diff), the module used at import, another
     Cython source that may use it (any naming it: `cimport`, `include`), sources not listable."""
-    if not _CYTHON_MODULE.search(path):
-        return None  # a .pxd or .pxi is compiled into whatever cimports or includes it
+    if not _CYTHON_MODULE.search(path) or not is_storable_path(path):
+        return None  # a .pxd or .pxi is compiled into whatever cimports or includes it; a name the graph can't hold has no users there
     old, new = _read(old_root, path), _read(source_root, path)
     if old is None or new is None:
         return None

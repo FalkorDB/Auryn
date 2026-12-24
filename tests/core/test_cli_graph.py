@@ -781,3 +781,44 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
         # ... and is an error for a selection
         res, _ = change({".auryn/tests.toml": bad_config, "lib/helpers.tcl": "proc helper {} {\n  puts h3\n}\n"}, "a helper")
         assert res.exit_code != 0 and "tests.toml" in res.output, res.output
+
+
+def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, graph, tmp_path, commit_raw_names):
+    """git hands a file named in bytes that aren't UTF-8 over as lone surrogates, its name in the
+    diff octal-quoted (core.quotePath, the default) or raw. Such a name is the same in the diff and
+    in the changed-file list, so a declared test named so runs itself, not its folder's tests; and
+    no graph can hold it, so it never reaches a graph query: tests-for answers either way."""
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "add.tcl").write_text("proc check_add {} {\n  puts ok\n}\ncheck_add\n")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\ntests = ["tests/*.tcl"]\n')
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/add.tcl": {"src/lib.py": {2}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def tests_for(files, *extra):
+        repo.git.checkout(base)
+        repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
+        head = commit_raw_names(root, files, "non-UTF-8 names")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, *extra])
+        assert res.exit_code == 0, res.output
+        return res
+
+    def selected(files):
+        res = tests_for(files, "--json")
+        return json.loads("\n".join(line for line in res.stdout.splitlines() if not line.startswith("# ")))
+
+    for quote_path in ("true", "false"):
+        repo.git.config("core.quotePath", quote_path)
+        cafe = {b"tests/caf\xe9.tcl": b"proc check_cafe {} {\n  puts ok\n}\ncheck_cafe\n"}
+        out = selected(cafe)
+        assert out["tests"] == {"tests/caf\udce9.tcl": ["new test file (tests/*.tcl)"]}, (quote_path, out)
+        assert tests_for(cafe).stdout_bytes == b"tests/caf\xe9.tcl\n"  # the runner's list: the name's own bytes
+        selected({b"src/na\xefve.py": b"def f():\n    return 1\n"})  # not a test: still an answer
