@@ -337,3 +337,16 @@ def test_adding_a_root_initializer_matches_full_recompute(falkordb_connection, t
                 g.delete()
             except Exception:
                 pass
+
+
+def test_any_change_to_the_root_initializer_forces_a_full_recompute():
+    """The working-tree route reports an added root `__init__.py` as modified, so the fallback can't
+    wait for `added`; a nested package's initializer stays incremental."""
+    from auryn.ingestors.python.incremental import PYTHON_SPEC
+
+    forces = PYTHON_SPEC.force_full_on_changes
+    assert forces(ChangeSet(modified=["__init__.py"]), None, "")
+    assert forces(ChangeSet(added=["__init__.py"]), None, "")
+    assert forces(ChangeSet(deleted=["__init__.py"]), None, "")
+    assert forces(ChangeSet(renamed=[("__init__.py", "core.py")]), None, "")
+    assert not forces(ChangeSet(modified=["pkg/__init__.py", "caller.py"], added=["pkg/new.py"]), None, "")

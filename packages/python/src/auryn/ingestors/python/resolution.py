@@ -160,8 +160,8 @@ class _Index:
         at a module (`from .sub import tools`) or outside the project (`from json import dumps`)."""
         cur, seen = qname, {qname}
         for _ in range(_MAX_ALIAS_HOPS):
-            if cur in self.callable_by_qname or cur in self.class_by_qname:
-                break
+            if cur in self.callable_by_qname or cur in self.class_by_qname or "." not in cur:
+                break  # defined, or a bare module name (a root member is spelled `.foo`)
             package, _, name = cur.rpartition(".")
             key = self.reexports.get(package, {}).get(name)
             if not key:
@@ -815,8 +815,17 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
     import of a package re-export to its definition (_Index.through_reexports). Only the jedi
     fallback does: the ast engine's incremental resync records no dependency from such a caller on
     the module that defines the name, so it could not re-bind it when that module changes."""
-    def bound(target: str) -> str:
-        return ctx.idx.through_reexports(target) if follow_reexports else target
+    def bound(imp: RawImport) -> str:
+        if not follow_reexports:
+            return imp.target
+        if "." not in imp.target:
+            # `from . import helper` naming a module: the root's re-export of `helper`, if it has
+            # one, is what Python binds (the package attribute wins over the submodule).
+            if imp.is_module or "" not in ctx.idx.packages:
+                return imp.target
+            rooted = ctx.idx.through_reexports(f".{imp.target}")
+            return imp.target if rooted == f".{imp.target}" else rooted
+        return ctx.idx.through_reexports(imp.target)
 
     # ast path: import-bound or same-module direct name calls -> project functions first.
     if call.is_simple_name:
@@ -827,7 +836,7 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # edge. The default jedi engine resolves the real nested target by inference.
         if call.name in scope_locals:
             return None
-        imported = bound(ctx.import_map[call.name].target) if call.name in ctx.import_map else None
+        imported = bound(ctx.import_map[call.name]) if call.name in ctx.import_map else None
         if imported is not None:
             hit = ctx.idx.callable_by_qname.get(imported)
             if hit and hit[1] == "Function":
@@ -865,7 +874,7 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # ...except a dotted `import pkg.core`: it binds `pkg`, the package, so `pkg.helper()` is
         # the package's own `helper`, not `pkg.core.helper` (`import pkg.core as pkg` does bind it).
         unaliased_dotted = imp.is_module and not imp.aliased and imp.target.startswith(f"{imp.local}.")
-        target_dotted = imp.local if unaliased_dotted else bound(imp.target)
+        target_dotted = imp.local if unaliased_dotted else bound(imp)
         full = f"{target_dotted}.{call.name}"
         hit = ctx.idx.callable_by_qname.get(full)
         if hit and hit[1] == "Function":

@@ -685,3 +685,31 @@ def test_root_member_import_prefers_the_root_definition_over_a_same_named_module
     assert sorted(e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller) == [
         f"{_PROJ}/module/helper", root,
     ]
+
+
+class _NoAnswerOracle:
+    """An oracle that binds nothing -- what Jedi answers for imports it can't follow -- so every call
+    takes the jedi engine's ast fallback."""
+
+    def infer_type(self, module_path, line, col):
+        return None
+
+    def resolve_call(self, module_path, line, col):
+        return None
+
+
+def test_jedi_fallback_prefers_a_root_reexport_over_a_same_named_module():
+    """`from .helper import helper` in the root `__init__.py` makes `from . import helper` bind the
+    function (the package attribute wins over the submodule); the ast engine leaves it unbound
+    (it follows no re-exports), and either way the import still depends on the root Package."""
+    texts = {
+        "__init__.py": "from .helper import helper\n",
+        "helper.py": "def helper():\n    return 1\n",
+        "caller.py": "from . import helper\n\ndef call_root():\n    return helper()\n",
+    }
+    modules = [parse_module(text, path) for path, text in texts.items()]
+    caller = f"{_PROJ}/module/caller"
+    for oracle, expected in [(_NoAnswerOracle(), [f"{_PROJ}/module/helper.func.helper()"]), (None, [])]:
+        items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+        assert [e.to_key["id"] for e in _edges_of(items, "CALLS")] == expected
+        assert f"{_PROJ}/package/" in {e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller}

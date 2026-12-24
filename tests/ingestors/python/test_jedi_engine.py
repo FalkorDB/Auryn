@@ -1197,16 +1197,19 @@ def test_import_of_a_root_package_reexport_binds_to_its_definition(tmp_path, ora
     follow the root's relative imports, so `from . import work` falls back to the ast rules, which
     follow the re-export to `helper.work` -- as Jedi does for `from . import work` inside package
     `pkg`. They hop through a sub-package's own re-export, bind a class constructor alike, reach a
-    re-exported module (`tools.run()`) and an external name (`dumps` -> json's placeholder), and
-    leave a name nothing defines unbound (no placeholder)."""
+    re-exported module (`tools.run()`) and an external name (`dumps` -> json's placeholder), leave
+    a name nothing defines unbound (no placeholder), and never apply to a bare `import
+    notinstalled_lib` the root also re-exports."""
     modules = _materialize(tmp_path, {
-        "__init__.py": "from json import dumps\nfrom .helper import work, Tool\nfrom .sub import deep, tools\n",
+        "__init__.py": "from json import dumps\nfrom .helper import work, Tool\nfrom .helper import work as notinstalled_lib\n"
+                       "from .sub import deep, tools\n",
         "helper.py": "def work():\n    return 1\n\n\nclass Tool:\n    def __init__(self):\n        pass\n",
         "sub/__init__.py": "from .impl import deep\n",
         "sub/impl.py": "def deep():\n    return 3\n",
         "sub/tools.py": "def run():\n    return 4\n",
-        "caller.py": "from . import work, Tool, deep, tools, dumps, missing\n\n\n"
-                     "def call():\n    work()\n    Tool()\n    deep()\n    tools.run()\n    dumps({})\n    missing()\n",
+        "caller.py": "import notinstalled_lib\nfrom . import work, Tool, deep, tools, dumps, missing\n\n\n"
+                     "def call():\n    work()\n    Tool()\n    deep()\n    tools.run()\n    dumps({})\n"
+                     "    missing()\n    notinstalled_lib.fetch()\n",
     })
     oracle = JediOracle(str(tmp_path), modules) if oracle_kind == "inline" else build_precomputed_oracle(str(tmp_path), modules, workers=1)
     items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
@@ -1219,6 +1222,7 @@ def test_import_of_a_root_package_reexport_binds_to_its_definition(tmp_path, ora
         f"{_PROJ}/module/sub.impl.func.deep()",
         f"{_PROJ}/module/sub.tools.func.run()",
         "extern://python/json::dumps",
+        "extern://python/notinstalled_lib::fetch",
     }
     assert {str(n.key["id"]) for n in _nodes(items) if str(n.key["id"]).startswith("extern://")} >= {
         "extern://python/json::dumps"}
