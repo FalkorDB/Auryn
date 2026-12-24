@@ -87,7 +87,8 @@ jobs:
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
-          COV: --cov=auryn --cov-report=xml   # as the full suite measures it
+          # as the full suite measures it; --cov-append: xargs may split a long selection into batches
+          COV: --cov=auryn --cov-report=xml --cov-append
         run: |
           if [ "$ALL" = true ]; then uv run pytest -n 2 $COV
           elif [ -s "$TESTS_FILE" ]; then
