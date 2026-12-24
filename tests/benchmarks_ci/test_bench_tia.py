@@ -289,3 +289,22 @@ def test_a_failing_stage_is_noted_for_ci(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):  # unset: nothing noted, the failure still raised
         stage_cov.main([bench_stages.STAGE_ID + "queries", str(tmp_path / "out.lcov")])
     assert note.read_text(encoding="utf-8") == "embed\n"
+
+
+def test_a_late_failure_in_the_chain_keeps_the_earlier_snapshots(tmp_path, monkeypatch):
+    monkeypatch.setenv("BENCH_COV_CACHE", str(tmp_path / "cache"))
+    calls = []
+
+    def native(cmd, env, **kw):  # saves ingest_cold's and resync_noop's snapshots, then fails
+        calls.append(cmd)
+        for stage in ("ingest_cold", "resync_noop"):
+            (Path(env["BENCH_SNAPSHOTS"]) / stage / "home").mkdir(parents=True)
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(stage_cov.subprocess, "run", native)
+    monkeypatch.setattr(stage_cov, "_git", lambda *a: "")
+    snapshots = stage_cov.chain(tmp_path / "corpus")
+    assert stage_cov.snapshot(snapshots, "resync_noop").name == "resync_noop"
+    with pytest.raises(SystemExit, match="no snapshot after resync_edit"):
+        stage_cov.snapshot(snapshots, "resync_edit")
+    assert stage_cov.chain(tmp_path / "corpus") == snapshots and len(calls) == 1  # built once, failed or not

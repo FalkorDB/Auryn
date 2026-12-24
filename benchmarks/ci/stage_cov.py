@@ -131,7 +131,9 @@ def _locked(path: Path):
 
 def chain(corpus: Path) -> Path:
     """The snapshots of every stage, built once per checkout (commit and uncommitted changes),
-    corpus and interpreter."""
+    corpus and interpreter. A stage that fails in that run leaves the snapshots of the stages before
+    it: those recordings still run (`snapshot`), and only the stages after it fail -- a late failure
+    must not fail every recording, or the collect rejects the whole run, pytest's coverage too."""
     key = hashlib.sha256("\0".join([
         str(REPO), _git("rev-parse", "HEAD"), _git("diff", "HEAD", "--", "packages", "benchmarks"),
         str(corpus), sys.executable]).encode()).hexdigest()[:16]
@@ -142,12 +144,24 @@ def chain(corpus: Path) -> Path:
             cache.mkdir(parents=True)
             env = _env(cache / "home", cache / "work")
             env["BENCH_SNAPSHOTS"] = str(cache / "snapshots")
-            subprocess.run([sys.executable, str(HERE / "harness.py"), "native", str(corpus), str(cache / "native.json")],
-                           env=env, check=True, stdout=subprocess.DEVNULL)
+            res = subprocess.run([sys.executable, str(HERE / "harness.py"), "native", str(corpus),
+                                  str(cache / "native.json")], env=env, stdout=subprocess.DEVNULL)
+            if res.returncode != 0:
+                print(f"the native run that builds the snapshots exited with code {res.returncode}: the stages "
+                      f"after the one that failed have no snapshot ({cache})", file=sys.stderr)
             shutil.rmtree(cache / "work", ignore_errors=True)  # the snapshots hold what the stages need
             shutil.rmtree(cache / "home", ignore_errors=True)
-            (cache / "done").write_text("")
+            (cache / "done").write_text(str(res.returncode))
     return cache / "snapshots"
+
+
+def snapshot(snapshots: Path, stage: str) -> Path:
+    """The snapshot the chain saved after `stage`; it fails the recording when the chain has none."""
+    path = snapshots / stage
+    if not (path / "home").is_dir():  # the last thing a snapshot copies (harness.py)
+        raise SystemExit(f"no snapshot after {stage}: it (or a stage before it) failed in the native run "
+                         f"that builds them; its log is above")
+    return path
 
 
 def _recording(env: dict[str, str], cov_dir: Path) -> dict[str, str]:
@@ -174,7 +188,7 @@ def record(stage: str, out: str | Path) -> None:
             for part in parts:
                 env = _recording(_env(tmp / f"home-{part}", tmp / f"work-{part}"), cov_dir)
                 if part in run._PREVIOUS:  # else the first stage: from the corpus, as in the chain
-                    env["BENCH_RESTORE"] = str(snapshots / run._PREVIOUS[part])
+                    env["BENCH_RESTORE"] = str(snapshot(snapshots, run._PREVIOUS[part]))
                 env["BENCH_PRELUDE"] = str(CHILD / "bench_cov.py")
                 # cachegrind's mode without valgrind: no database metering, only the stage's window
                 subprocess.run([sys.executable, str(HERE / "harness.py"), f"cachegrind:{part}", str(corpus),
