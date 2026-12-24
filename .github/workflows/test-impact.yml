@@ -88,15 +88,25 @@ jobs:
       # test-impact stages Go, a JDK and Maven -- as in bench.yml, with the same caches. A recording
       # of every stage adds ~5 minutes (one native bench run builds the stages' snapshots, then each
       # stage runs again from the one before's, four at a time).
+      # This setup must not cost main its pytest coverage: a step of it that fails doesn't stop the
+      # job; the recording then runs the pytest runner alone (the bench stages keep the coverage they
+      # had), and the last step fails the job so the miss shows. Not a job of its own: the action
+      # keeps the graph in one cache entry per run, so a second job recording into it would lose
+      # one of the two recordings (and a bench runner that fails inside the recording still fails
+      # all of it: Auryn ingests no coverage from a collect with errors).
       - name: Install Go (the bench's test-impact stages)
+        id: go
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: '1.25.x'
           cache: false
 
       - name: Install a JDK and Maven's cache (the bench's test-impact stages)
+        id: java
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00  # v4.7.1
         with:
           distribution: temurin
@@ -106,13 +116,16 @@ jobs:
 
       - name: Restore the bench's corpus
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true   # a miss is no failure: the next step fetches it
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~/bench-corpus
           key: bench-corpus-${{ hashFiles('benchmarks/ci/corpus.py') }}
 
       - name: Fetch the bench's corpus (pinned commits; cached after the first run)
+        id: corpus
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
         run: python3 benchmarks/ci/corpus.py ~/bench-corpus
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
@@ -124,6 +137,8 @@ jobs:
         with:
           auryn-version: 1.9.3   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
+          # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
+          runners: ${{ (steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure') && 'pytest' || '' }}
 
       # The bench stages the `bench` job measures: those of the selection (the `bench` runner's ids),
       # each with the stages that start from what it leaves; every stage when the selection can't be
@@ -200,6 +215,13 @@ jobs:
           name: shards
           path: shards/
           retention-days: 1
+
+      # After the graph was saved: the pytest coverage is in; the bench stages' was not re-recorded.
+      - name: Fail when the bench's setup failed
+        if: steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure'
+        run: |
+          echo "::error::The bench's setup failed (Go, the JDK or the corpus: see above), so this run recorded the pytest runner's coverage alone; the bench stages keep their previous coverage."
+          exit 1
 
   # The tests selected, when not run in place: on as many runners as their expected run time
   # (main's timings) makes fastest, at most four, split by file and balanced by time
