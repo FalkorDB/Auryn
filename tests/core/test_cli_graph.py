@@ -610,7 +610,7 @@ def test_tests_for_reads_the_right_file_after_a_name_with_a_line_break(monkeypat
 
     root = tmp_path / "r"
     root.mkdir()
-    (root / "ok.py").write_text("ok = 1\n")
+    (root / "ok.py").write_bytes(b"ok = 1\n")
     repo = _repo(root)
     base = _commit_all(repo, "base")
     texts = {"bad\nname.py": b"bad = 2\n", "cr\rname.py": b"cr = 2\n", "ok.py": b"ok = 2\n"}
