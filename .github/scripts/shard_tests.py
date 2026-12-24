@@ -1,7 +1,7 @@
 """Split a pytest run across CI runners, by test file, balanced by expected run time.
 
-    shard_tests.py plan  SELECTED|-     ->  the shard numbers to run, as JSON ([1] ... [1, 2, 3, 4])
-    shard_tests.py pick  SELECTED|-  N  ->  shard N's test ids (or files), one per line
+    shard_tests.py plan  SELECTED|-     ->  the new runners to start, as JSON: [] (run in place), [1] ... [1, 2, 3, 4]
+    shard_tests.py pick  SELECTED|-  N  ->  runner N's test ids (or files), one per line (N=1 in place)
     shard_tests.py durations JUNIT.xml  ->  {test id: seconds} as JSON, from a pytest run's JUnit report
 
 SELECTED is the selection, one test id per line; `-` means the whole suite (every tests/**/test_*.py,
@@ -9,10 +9,9 @@ less $EXCLUDED). Tests stay with their file, so a module's fixtures run on one r
 
 What a test is expected to take comes from $DURATIONS (the `durations` JSON of main's last full run,
 kept in the Actions cache), or for a test it doesn't know, the median of those it does
-(DEFAULT_SECONDS without any). `runners_for` turns the total into a runner count: enough that each
-runner's share takes about TARGET_SECONDS on its WORKERS processes, at most MAX_RUNNERS. A second
-runner costs its start-up (a checkout and a uv sync, ~40 s) once, in parallel, so it pays as soon as
-it takes more than that off the longest share.
+(DEFAULT_SECONDS without any). `runners_for` weighs running them in place, on the runner that
+selected them, against starting runners (each pays a ~40 s start-up once, in parallel), and takes
+the fastest.
 """
 from __future__ import annotations
 
@@ -27,14 +26,24 @@ import xml.etree.ElementTree as ET
 
 MAX_RUNNERS = 4        # never more, however long the run
 WORKERS = 2            # pytest -n on each runner: each worker runs an embedded FalkorDB (tests.yml)
-TARGET_SECONDS = 20    # what each runner's tests should take
+STARTUP_SECONDS = 40   # what a new runner costs before its first test: a checkout and a uv sync
+WORTH_SECONDS = 10     # what one more runner must save to be started
 DEFAULT_SECONDS = 0.2  # a test's run time when no run has timed any
 
 
 def runners_for(seconds: float) -> int:
-    """How many runners tests expected to take `seconds` (one process) need: each runner's share should
-    take about TARGET_SECONDS on its WORKERS processes. At least 1, at most MAX_RUNNERS."""
-    return max(1, min(MAX_RUNNERS, math.ceil(seconds / (WORKERS * TARGET_SECONDS))))
+    """How many NEW runners tests expected to take `seconds` (in one process) should get: 0 runs them
+    in place, on the runner that selected them (no start-up to pay). Each option's wall time:
+    in place, seconds / WORKERS; on n runners, STARTUP_SECONDS + seconds / (WORKERS * n). The
+    fastest wins, at most MAX_RUNNERS, and each runner beyond the first option must save
+    WORTH_SECONDS: 5 s of tests run in place, never on a runner that takes 40 s to start."""
+    def wall(n: int) -> float:
+        return seconds / WORKERS if n == 0 else STARTUP_SECONDS + seconds / (WORKERS * n)
+    best = 0
+    for n in range(1, MAX_RUNNERS + 1):
+        if wall(n) + WORTH_SECONDS <= wall(best):
+            best = n
+    return best
 
 
 def _excluded() -> set[str]:
@@ -93,14 +102,15 @@ def _seconds(units: dict[str, list[str]], whole: bool) -> dict[str, float]:
 def plan(selected: str) -> list[int]:
     units = _units(selected)
     secs = _seconds(units, selected == "-")
-    return list(range(1, min(runners_for(sum(secs.values())), max(1, len(units))) + 1))
+    n = min(runners_for(sum(secs.values())), max(1, len(units)))
+    return list(range(1, n + 1))  # [] : run in place
 
 
 def pick(selected: str, shard: int) -> list[str]:
     units = _units(selected)
     secs = _seconds(units, selected == "-")
     n = min(runners_for(sum(secs.values())), max(1, len(units)))
-    if n == 1:
+    if n <= 1:  # in place, or one runner: everything
         return [i for ids in units.values() for i in ids]
     # longest first, each to the least loaded runner (ties: the lowest number): the same on every runner
     load = [0.0] * n

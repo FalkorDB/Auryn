@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 60  # a full collection takes ~5 min: anything near this is a hang
     outputs:
       mode: ${{ steps.plan.outputs.mode }}       # all, some or none
-      shards: ${{ steps.plan.outputs.shards }}   # [1] or [1, 2, 3, 4]
+      shards: ${{ steps.plan.outputs.shards }}   # the new runners: [] (in place), [1] ... [1, 2, 3, 4]
     permissions:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
@@ -117,31 +117,40 @@ jobs:
             else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
           fi
           export DURATIONS=durations.json
-          shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[1]')
+          shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[]')
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
           # every runner's list, made here once: runners reading the timings themselves could split
           # differently (a newer cache entry) and drop or repeat tests
           mkdir -p shards
           if [ -n "$sel" ]; then
-            for n in $(tr -d '[] ' <<<"$shards" | tr ',' ' '); do
+            # in place ([]): everything is list 1, run below by this job
+            for n in $( [ "$shards" = "[]" ] && echo 1 || tr -d '[] ' <<<"$shards" | tr ',' ' ' ); do
               python3 .github/scripts/shard_tests.py pick "$sel" "$n" > "shards/$n.txt"
               echo "runner $n: $(grep -c . "shards/$n.txt") test ids or files"
             done
           fi
 
+      # Few enough to beat a new runner's start-up: run them here, already checked out and synced
+      - name: Run the tests here
+        if: steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
+        run: |
+          echo "in place: $(grep -c . shards/1.txt) test ids or files"
+          xargs -r -d '\n' -a shards/1.txt uv run pytest -n 2   # each worker runs its own embedded FalkorDB
+
       - name: Keep each runner's list
-        if: steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some'
+        if: steps.plan.outputs.shards != '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: shards
           path: shards/
           retention-days: 1
 
-  # The tests selected: on as many runners as their expected run time needs (main's timings), at
-  # most four, split by file and balanced by time (.github/scripts/shard_tests.py).
+  # The tests selected, when too many to run in place: on as many runners as their expected run
+  # time (main's timings) makes fastest, at most four, split by file and balanced by time
+  # (.github/scripts/shard_tests.py).
   run-tests:
     needs: test-impact
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none' && needs.test-impact.outputs.shards != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
