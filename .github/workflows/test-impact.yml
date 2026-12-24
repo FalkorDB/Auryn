@@ -88,7 +88,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.9.3   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.9.4   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
 
       - name: Plan the run
