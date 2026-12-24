@@ -2596,7 +2596,8 @@ def test_a_deleted_test_module_the_resync_took_runs_nothing_for_it(graph, tmp_pa
     the mark says it was one: nothing runs for it -- not its folder's other tests."""
     root, repo = _repo(tmp_path)
     other = root / "pkg" / "tests" / "test_other.py"
-    other.write_text("from pkg.lib import area\n\n\ndef test_other():\n    assert area(1, 1) == 2\n")
+    other.write_text("from pkg.lib import area\n\n\ndef test_other():\n    assert area(1, 1) == 2\n\n\n"
+                     "def test_unmeasured():\n    assert True\n")
     _commit(repo, "another test module")
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_other.py::test_other": {"pkg/lib.py": {2}}})
@@ -2607,9 +2608,13 @@ def test_a_deleted_test_module_the_resync_took_runs_nothing_for_it(graph, tmp_pa
     def head(path):  # the change's new side: the module is gone
         f = root / path
         return f.read_text() if f.is_file() else None
-    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 5)]}, source_root=head)
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head)
     assert sel.tests == {} and sel.run_all == []
     assert list(sel.removed_tests) == ["pkg/tests/test_other.py::test_other"]
+    # the mark names only the test coverage saw; a stale list names the other too: neither runs
+    stale = [*COVERAGE, "pkg/tests/test_other.py::test_other", "pkg/tests/test_other.py::test_unmeasured"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head, test_list=stale)
+    assert sel.tests == {} and sel.run_all == []
 
 
 def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):

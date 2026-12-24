@@ -3301,17 +3301,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
         "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
         if in_project(fid, project)}
-    lost_by_file: dict[str, list[str]] = defaultdict(list)  # a test file -> its lost runner ids
+    lost_by_file: dict[str, dict[str, None]] = defaultdict(dict)  # a test file -> its lost runner ids, in order
     for rids in lost_fns.values():
         for r in rids or ():
-            if r not in lost_by_file[r.split("::", 1)[0]]:
-                lost_by_file[r.split("::", 1)[0]].append(r)
+            lost_by_file[r.split("::", 1)[0]][r] = None
     test_files, gone = set(), set()
     for path in changed:
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
-        lost = lost_by_file.get(path)  # the resync took its tests (its Module, its functions)
+        lost = list(lost_by_file.get(path, ()))  # the resync took its tests (its Module, its functions)
         # named like a test (test_x.py, x_test.go) counts only with code in it: a fixture so named isn't one
         if deleted and (tids or named or lost or looks_like_test_file(path)
                         or any(fnmatch.fnmatchcase(path, p) for p in test_patterns)
@@ -3319,7 +3318,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # a deleted test file (the graph not yet resynced or since, a list or a runner's `tests`
             # naming it): nothing to run -- not its folder's other tests; the code it ran is reported,
             # as a resync reports a removed test
-            gone.update(tids or lost or [path])
+            # (by its path too: a mark may name only some of its tests, a stale list the others)
+            gone.update(tids or [*lost, path])
             ran = [r[0] for r in graph.ro_query(f"MATCH (:Entity {{id: $id}})-[:{COVERS}]->(f) RETURN f.id",
                                                 {"id": modules[path]}).result_set] if path in modules else []
             for rid in tids or lost or [path]:
