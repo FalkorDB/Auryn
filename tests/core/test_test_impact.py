@@ -3081,6 +3081,26 @@ def test_a_new_test_module_below_a_folder_that_is_no_package_selects_its_own_tes
     assert not [u for u in sel.uncovered if ".test_" in u]  # its tests are tests, not code no test runs
 
 
+def test_a_test_id_takes_its_module_from_the_node_not_from_a_repeated_name(graph, tmp_path):
+    """tests/Test_test/Test_test/Test_test.py, only its own folder a package, is the module
+    `Test_test.Test_test`: its class Test_test's test is `...::Test_test::test_one`. Matching the
+    qualified name against the path alone also fits `Test_test.Test_test.Test_test` and would drop
+    the class; the node id says where the module ends."""
+    root = tmp_path / "proj"
+    pkg = root / "tests" / "Test_test" / "Test_test"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "Test_test.py").write_text("class Test_test:\n    def test_one(self):\n        pass\n\n\n"
+                                      "def test_two():\n    pass\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    path = "tests/Test_test/Test_test/Test_test.py"
+    ids = sorted(test_impact.runner_id_for(s) for s in test_impact.callable_spans(graph)[path])
+    assert ids == [f"{path}::Test_test::test_one", f"{path}::test_two"]
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""

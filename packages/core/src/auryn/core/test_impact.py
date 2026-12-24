@@ -278,16 +278,28 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
     return where, [_PARAMS.sub("", n) for n in names]
 
 
+def _python_module_of(span: Span) -> str | None:
+    """The dotted module a Python function's file is, as its node id names it: from the top of its
+    package, which may be below the root (tests/ with no __init__.py names tests/sync/test_x.py
+    `sync.test_x`). Of the path's dotted suffixes, the one the id spells before a `.class.`,
+    `.func.` or `.method.` (python ids.py); None when more than one fits -- a wrong id is worse
+    than none. An id of another shape: the whole path, as before."""
+    parts = span.path[:-3].split("/")
+    marker = "/module/"
+    if marker not in span.id:
+        return ".".join(parts)
+    rest = span.id.rsplit(marker, 1)[1]  # (a module, class or function name holds no "/")
+    fits = [m for m in (".".join(parts[i:]) for i in range(len(parts)))
+            if rest.startswith(tuple(f"{m}.{kind}." for kind in ("class", "func", "method")))]
+    return fits[0] if len(fits) == 1 else None
+
+
 def runner_id_for(span: Span) -> str | None:
     """The id a test runner would give a test function or method, from its node."""
     if span.path.endswith(".py") and span.qualified_name:
-        # its module is named from the top of its package, which may be below the root: tests/
-        # with no __init__.py names tests/sync/test_x.py `sync.test_x` -- the longest match wins
-        parts = span.path[:-3].split("/")
-        for i in range(len(parts)):
-            module = ".".join(parts[i:])
-            if span.qualified_name.startswith(module + "."):
-                return "::".join([span.path, *span.qualified_name[len(module) + 1:].split(".")])
+        module = _python_module_of(span)
+        if module is not None and span.qualified_name.startswith(module + "."):
+            return "::".join([span.path, *span.qualified_name[len(module) + 1:].split(".")])
     if span.path.endswith(".go"):
         return f"{os.path.dirname(span.path) or '.'}::{span.name}"
     return None
