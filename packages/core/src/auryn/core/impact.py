@@ -86,7 +86,7 @@ def diff_header_path(raw: str) -> str | None:
                 out.append(_C_ESCAPES[raw[i + 1]])
                 i += 2
                 continue
-        out += ch.encode("utf-8")
+        out += ch.encode("utf-8", "surrogateescape")  # a byte git left raw (core.quotePath off)
         i += 1
     return _strip_ab(out.decode("utf-8", errors="surrogateescape"))
 
