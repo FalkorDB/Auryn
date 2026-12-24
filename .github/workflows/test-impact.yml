@@ -78,7 +78,7 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@5cc02fe474d84c900b285ba4bea41f2ca74fe00a  # v1.7.2
+        uses: FalkorDB/auryn-test-impact@85f7371d2f1c1f6058f2e9a6e408dd4d2047fad1  # v1.8.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
