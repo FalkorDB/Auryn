@@ -49,7 +49,8 @@ members carry `namespace` (part of their ids) -- an older pickle would miss ever
 was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` calls are recorded (receiver
 "super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10. v12: RawFunction
 gained `name_line` (a `const f = () =>` value's name line, where SCIP anchors its definition) -- a v11 pickle
-would deserialize it as 0 and miss every declaration Prettier split across lines."""
+would deserialize it as 0 and miss every declaration Prettier split across lines. v12 also adds
+`declaration` (const / let / var); a pickle from before it reads the class default, `const`."""
 
 logger = logging.getLogger(__name__)
 

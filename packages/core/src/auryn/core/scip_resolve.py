@@ -102,7 +102,8 @@ class CallableLocation:
     for it (C++ keeps one location per free-function id; Java one per repeated type). Its deep CALLS then
     carry `lines: None`, as the fast pass gives them -- the same as when two locations name two files."""
     is_function_value: bool = False
-    """True for a function bound to a variable (`const f = () => {}`, `let g = function () {}`). SCIP names
+    """True for a function bound to a `const` (`const f = () => {}`, `const g = function () {}`); a `let` / `var`
+    can be reassigned, so the producer leaves it unflagged and its calls keep their name edge. SCIP names
     it as a *term* with no `#` owner (`f.`, `Ev/f.`, not `f().`), so the normal callable gate rejects it; when
     a location sets this, `resolve_calls` also maps that term form to this node, in addition to a callable
     symbol (unlike `is_interface_method`, which accepts only the term). Only flagged locations accept the term,

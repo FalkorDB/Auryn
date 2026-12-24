@@ -900,6 +900,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     fn = function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
                     fn.namespace = ns
                     fn.name_line = lines(name_node)[0]
+                    keyword = decl.children[0].type if decl.children else ""
+                    fn.declaration = keyword if keyword in ("const", "let", "var") else ""
                     rf.functions.append(fn)
 
     for child in tree.root_node.children:

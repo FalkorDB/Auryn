@@ -342,7 +342,9 @@ def callable_locations(files, proj_id: str):
                 frozenset((c.name, c.line) for c in fn.calls),
                 frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls),
                 # `const f = () =>` / `= function`: SCIP names it as a term (`f.`), defined on its name's line
-                is_function_value=fn.kind in FUNCTION_VALUE_KINDS.values(), name_line=fn.name_line))
+                is_function_value=fn.kind in FUNCTION_VALUE_KINDS.values()
+                and getattr(fn, "declaration", "") == "const",  # a `let` / `var` can be reassigned
+                name_line=fn.name_line))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:

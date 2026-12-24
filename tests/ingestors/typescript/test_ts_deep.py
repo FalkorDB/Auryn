@@ -229,6 +229,21 @@ def _callees(deep, caller_id):
     return {e.to_key["id"] for e in deep.edges if e.from_key["id"] == caller_id}
 
 
+def test_only_a_const_binding_is_flagged_a_function_value():
+    # `export let f = () => 1; f = other;`: SCIP's symbol names the variable, and a `let` / `var` can be
+    # reassigned, so `f()` may run `other`. Only a `const` binding always holds the function it was declared
+    # with; a `let` / `var` keeps its name-matched edge, labelled a guess, as on main. (Review, #1143)
+    src = (b"function other() { return 2; }\n"
+           b"export let f = () => 1;\nf = other;\n"
+           b"export var g = function () { return 3; };\n"
+           b"export const h = () => 4;\n"
+           b"export function viaLet() { return f() + g() + h(); }\n")
+    files = [parse_source(src, "src/a.ts")]
+    flagged = {loc.name: loc.is_function_value for loc in resolution.callable_locations(files, project_id("p"))}
+    assert flagged["h"] is True
+    assert flagged["f"] is False and flagged["g"] is False
+
+
 def test_function_valued_consts_are_flagged_function_values():
     files, locs, _ = _tsarrow()
     shapes = next(f for f in files if f.path == "src/hooks/shapes.tsx")
