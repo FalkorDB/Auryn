@@ -2768,6 +2768,39 @@ def test_a_selections_durations_name_each_test_it_runs_with_its_time():
     assert _selection_durations(known, test_impact.Selection(tests={})) == {}
 
 
+def test_a_python_file_selected_as_a_whole_gets_its_tests_summed_time():
+    """A Python test file selected by its path (its tests' ids unclear) runs all its tests: its
+    duration is theirs, summed under the file -- what a CI job splitting by time needs -- and a
+    test of it also selected by id is not counted twice."""
+    from auryn.cli import _selection_durations
+
+    known = [([AREA], [f"2.0 {AREA}"]), ([PERIM], [f"3.0 {PERIM}"]), (["other.py::t"], ["1.0 other.py::t"])]
+    path = AREA.split("::", 1)[0]
+    sel = test_impact.Selection(tests={path: ["new test"], AREA: ["covers area"], "other.py::t": ["why"]})
+    assert _selection_durations(known, sel) == {path: 5.0, "other.py::t": 1.0}
+    from auryn.cli import _selection_time  # and the time it takes: all of the file's
+    assert _selection_time(known, sel)["selected_s"] == 6.0
+
+
+def test_the_runners_list_takes_a_python_file_selected_as_a_whole_as_its_listed_tests():
+    """A Python file selected by its path is not an id the runner's list has: it stands for the
+    file's listed tests, not dropped as unlisted (it would run nothing). A file the list has no
+    test in is still dropped."""
+    class Resolver:
+        modules = {}
+
+        def resolve(self, rid):
+            return "node:" + rid
+
+    spans = {"a/test_x.py": [test_impact.Span("node:a/test_x.py::test_one", "test_one", "a/test_x.py", 1, 2, None, None)]}
+    listed = test_impact.TestList(["a/test_x.py::test_one", "a/test_x.py::test_two[1]"], Resolver(), spans)
+    listed.suffixes.add(".py")
+    sel = test_impact.Selection(tests={"a/test_x.py": ["new test"], "a/test_gone.py": ["new test"]})
+    sel = test_impact._drop_unlisted(sel, listed)
+    assert sorted(sel.tests) == ["a/test_x.py::test_one", "a/test_x.py::test_two"]
+    assert sel.tests["a/test_x.py::test_one"] == ["new test"] and sel.not_listed == ["a/test_gone.py"]
+
+
 def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_path):
     """A module of types (no function) that no coverage run measured and nothing imports: its
     folder's tests run -- and at the top of the repository, where the folder is everything, all."""

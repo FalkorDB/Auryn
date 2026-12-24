@@ -3750,12 +3750,17 @@ def _runnable(rid: str, listed: TestList | None) -> bool:
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
     """An id the runner's own list does not have (a test since renamed or deleted, a class the
     runner does not collect) is not passed on: the runner would refuse it. Only in the languages the
-    list speaks for; such ids are reported."""
+    list speaks for; such ids are reported. A Python file selected as a whole (its tests' ids
+    unclear, see _guessed_test_ids) stands for the tests the list has in it."""
     if listed is None:
         return sel
     known = set(listed.ids)
     for rid in list(sel.tests):
         where = rid.split("::", 1)[0]
+        if rid == where and rid.endswith(".py") and rid not in known and listed.by_file.get(rid):
+            for why in sel.tests.pop(rid):
+                sel.add(sorted(listed.by_file[rid]), why)
+            continue
         if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where):
             sel.not_listed.append(rid)
             del sel.tests[rid]

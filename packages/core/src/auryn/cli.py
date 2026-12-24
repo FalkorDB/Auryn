@@ -1532,7 +1532,15 @@ def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str
     if sel.run_all:
         return dict(sorted(secs.items()))
     chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
-    return {rid: v for rid, v in sorted(secs.items()) if rid in chosen}
+    # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
+    # times summed under the file, and not also each on its own
+    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid}
+    out = {rid: v for rid, v in sorted(secs.items()) if rid in chosen and rid.split("::", 1)[0] not in files}
+    for f in sorted(files):
+        timed = [v for rid, v in secs.items() if rid.split("::", 1)[0] == f and rid != f]
+        if timed:
+            out[f] = sum(timed)
+    return dict(sorted(out.items()))
 
 
 def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
@@ -1565,8 +1573,10 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
             return out
         picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):
-            # the test itself, or every case the runner lists of it
-            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
+            # the test itself, every case the runner lists of it, or its Python file as a whole
+            where = rid.split("::", 1)[0]
+            if (rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid))
+                    or (where != rid and where.endswith(".py") and where in sel.tests)):
                 chosen[rid] = s
             elif rid in picked:  # some of its cases only
                 del secs[rid]
