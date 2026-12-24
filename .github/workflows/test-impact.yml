@@ -12,6 +12,9 @@ name: PR tests (Auryn-selected)
 #   pull request   -> selects and runs the tests it affects, and measures the bench stages it
 #                     affects (`bench`: .github/workflows/bench.yml)
 # The graph lives in the Actions cache (embedded FalkorDB): no server, no secrets.
+# The selected tests' coverage goes to Codecov (`coverage-upload`, codecov.yml): under `tests-selected`
+# for a selection, under `tests` when every test ran; Codecov carries main's `tests` (tests.yml) forward
+# for the tests a selection skipped.
 on:
   push:
     branches: [main]
@@ -212,7 +215,17 @@ jobs:
         if: steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
         run: |
           echo "in place: $(grep -c . shards/1.txt) test ids or files"
-          xargs -r -d '\n' -a shards/1.txt uv run pytest -n 2   # each worker runs its own embedded FalkorDB
+          xargs -r -d '\n' -a shards/1.txt uv run pytest -n 2 --cov=auryn --cov-report=xml --cov-append   # each worker runs its own embedded FalkorDB
+
+      # The tests measure coverage as the full suite does (tests.yml); --cov-append: xargs may split a
+      # long list into batches, each adding to the same data. Failed tests still wrote what ran: kept.
+      - name: Keep the coverage for its upload
+        if: "!cancelled() && steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-1
+          path: coverage.xml
+          retention-days: 1
 
       - name: Keep each runner's list
         if: steps.plan.outputs.shards != '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
@@ -280,8 +293,17 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           echo "runner $SHARD: $(grep -c . "shards/$SHARD.txt") test ids or files"
-          if [ -s "shards/$SHARD.txt" ]; then xargs -r -d '\n' -a "shards/$SHARD.txt" uv run pytest -n 2   # each worker runs its own embedded FalkorDB: more can exhaust memory (tests.yml)
+          if [ -s "shards/$SHARD.txt" ]; then xargs -r -d '\n' -a "shards/$SHARD.txt" uv run pytest -n 2 --cov=auryn --cov-report=xml --cov-append   # each worker runs its own embedded FalkorDB: more can exhaust memory (tests.yml)
           else echo "Nothing for this runner."; fi
+
+      # Failed tests still wrote what ran: kept, as the full suite does. Codecov adds up the runners'.
+      - name: Keep the coverage for its upload
+        if: "!cancelled()"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage.xml
+          retention-days: 1
 
   # The bench gate (.github/workflows/bench.yml; its required check is `bench / bench`): the stages the
   # selection reaches, measured on the PR and its base. Every stage when the selection didn't say
@@ -296,6 +318,57 @@ jobs:
       pull-requests: read
     with:
       stages: ${{ github.event_name == 'merge_group' && '[]' || needs.test-impact.outputs.bench-stages || 'all' }}
+
+  # Sends the tests' coverage to Codecov: every runner's (or the one run in place), as one upload. A
+  # job of its own, the only one that can ask for an OIDC token, so neither the tests nor their
+  # dependencies can. A selection goes under `tests-selected`, and Codecov carries main's `tests`
+  # forward for the tests it skipped; a run of every test (`all`: run-all, or the action failed) goes
+  # under `tests`. No tests selected: nothing to send, and Codecov posts no status on the commit (an
+  # empty upload fails both statuses when code changed; an empty report gets none either). A runner's
+  # report that is missing fails this job and sends nothing: a part of the tests under `tests` would
+  # show as a drop the change didn't cause. In the merge queue too, so Codecov's statuses report on
+  # the queue's commit as on the pull request's.
+  coverage-upload:
+    needs: [test-impact, run-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && (needs.test-impact.outputs.mode == 'all' || needs.test-impact.outputs.mode == 'some') }}
+    runs-on: ubuntu-latest
+    env:
+      MODE: ${{ needs.test-impact.outputs.mode }}   # all or some
+    permissions:
+      contents: read
+      id-token: write   # Codecov authenticates with OIDC: no token secret
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: coverage-*
+          path: ${{ runner.temp }}/coverage
+
+      - name: Check every runner's report is here
+        id: reports
+        env:
+          SHARDS: ${{ needs.test-impact.outputs.shards }}   # [] = run in place: one report
+          DIR: ${{ runner.temp }}/coverage
+        run: |
+          expected=$(python3 -c 'import json, sys; print(len(json.loads(sys.argv[1])) or 1)' "$SHARDS")
+          found=$(find "$DIR" -name coverage.xml | sort)
+          echo "reports: $(grep -c . <<<"$found") of $expected"; echo "$found"
+          if [ "$(grep -c . <<<"$found")" != "$expected" ]; then
+            echo "::error::$expected coverage report(s) expected, $(grep -c . <<<"$found") found: a runner wrote none (it crashed or timed out). Nothing sent to Codecov."
+            exit 1
+          fi
+          echo "files=$(paste -sd, <<<"$found")" >> "$GITHUB_OUTPUT"
+
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: true   # a report Codecov didn't get must show here
+          files: ${{ steps.reports.outputs.files }}
+          disable_search: true   # the tests' own Cobertura fixtures are not coverage
+          flags: ${{ env.MODE == 'all' && 'tests' || 'tests-selected' }}
 
   # The required check: the selection worked and every runner passed (none ran when nothing was affected).
   selected-tests:
