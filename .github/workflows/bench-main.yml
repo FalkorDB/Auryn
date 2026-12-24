@@ -1,0 +1,66 @@
+name: bench (main)
+
+# Every push to main measures every bench stage (bench.yml, the workflow pull requests call with the
+# stages their change reaches) and appends the numbers to the history charts. Its own workflow
+# because the history job pushes to gh-pages: a reusable workflow's job may not ask for more than its
+# caller grants, and a pull request's run must not hold that permission.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-main
+  cancel-in-progress: false   # every merge's numbers belong in the history: queue
+
+jobs:
+  bench:
+    uses: ./.github/workflows/bench.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      stages: all
+
+  # Every merge to main appends its numbers to the `gh-pages` branch (bench/), which
+  # github-action-benchmark renders as trend charts once GitHub Pages serves that branch.
+  history:
+    needs: bench
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0  # zizmor: ignore[artipacked] -- this job pushes gh-pages
+
+      - name: Create the gh-pages branch on first use
+        run: |
+          if ! git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch --orphan gh-pages
+            git commit --allow-empty -m "Benchmark history"
+            git push origin gh-pages
+            git checkout -q --detach "$GITHUB_SHA"   # back to the commit (a detached checkout has no `-`)
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: bench-results
+
+      - uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1
+        with:
+          name: Auryn benchmarks
+          tool: customSmallerIsBetter
+          output-file-path: history.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: bench
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          fail-on-alert: false      # the gate is the PR comparison above, not this
+          comment-on-alert: false
+          max-items-in-chart: 300

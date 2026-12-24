@@ -816,6 +816,63 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
         assert res.exit_code != 0 and "tests.toml" in res.output, res.output
 
 
+def test_tests_for_a_deleted_declared_test_file_runs_nothing_for_it(monkeypatch, graph, tmp_path):
+    """A command runner's test file deleted (Valkey's tests/unit/*.tcl): no name marks it as a test
+    and the resync took its Module, but the resync's `_lost_tests` mark, or the runner's `tests`
+    patterns, say it was one. Nothing is left to run for it -- not its folder's other tests, which a
+    change to a file of that folder would select. Only the `always` tests run. A deleted file under
+    tests/ that is no test (a helper no pattern names) still takes the folder fallback."""
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n")
+    (root / "tests" / "unit").mkdir(parents=True)
+    (root / "tests" / "helpers").mkdir()
+    for name in ("add", "mul", "old", "fuzz"):
+        (root / "tests" / "unit" / f"{name}.tcl").write_text(f"start_server {{}} {{\n  puts {name}\n}}\n")
+    (root / "tests" / "helpers" / "util.tcl").write_text("proc util {} {\n  puts u\n}\n")
+    (root / ".auryn").mkdir()
+    runner = ('[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\n'
+              'always = ["tests/unit/fuzz.tcl"]\n')
+    declared = runner + 'tests = ["tests/unit/*.tcl"]\n'
+    (root / ".auryn" / "tests.toml").write_text(declared)
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    coverage = {"tests/unit/add.tcl": {"src/lib.py": {2}}, "tests/unit/mul.tcl": {"src/lib.py": {6}},
+                "tests/unit/old.tcl": {"src/lib.py": {2}}, "tests/unit/fuzz.tcl": {"src/lib.py": {2, 6}}}
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def pr(gone, config=declared, lost=True):
+        """Delete `gone` on a branch off base; tests-for's JSON once the graph is resynced to it."""
+        repo.git.checkout(base, force=True)
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        test_impact.ingest_coverage(graph, coverage, complete=True)
+        test_impact.set_coverage_commit(graph, base)
+        repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
+        (root / ".auryn" / "tests.toml").write_text(config)
+        (root / gone).unlink()
+        head = _commit_all(repo, f"delete {gone}")
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        if not lost:  # a graph with no mark of it: only the patterns tell
+            graph.query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        assert res.exit_code == 0, res.output
+        return json.loads("\n".join(line for line in res.stdout.splitlines() if not line.startswith("# ")))
+
+    # the resync marked it lost: only the always test runs, and the deleted file is reported removed
+    out = pr("tests/unit/old.tcl")
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    assert "tests/unit/old.tcl" in out["removed_tests"]
+    # no mark (a graph whose coverage never named it): its runner's `tests` pattern says it was a test
+    out = pr("tests/unit/old.tcl", lost=False)
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    # the mark alone, with no `tests` patterns, says it too
+    out = pr("tests/unit/old.tcl", config=runner)
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    # a deleted helper under tests/, no pattern's and no test: its folder's tests, the safe path
+    out = pr("tests/helpers/util.tcl")
+    assert {"tests/unit/add.tcl", "tests/unit/mul.tcl", "tests/unit/old.tcl"} <= set(out["tests"]), out["tests"]
+
+
 def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, graph, tmp_path, commit_raw_names):
     """git hands a file named in bytes that aren't UTF-8 over as lone surrogates, its name in the
     diff octal-quoted (core.quotePath, the default) or raw. Such a name is the same in the diff and
