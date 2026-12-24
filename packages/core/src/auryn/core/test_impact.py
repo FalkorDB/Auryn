@@ -3637,7 +3637,7 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
     for path in sorted(set(files)):
         if "\n" in path or "\r" in path:  # one id per line: a name that breaks the line isn't passed on
             continue
-        if path in sel.removed_tests or path in sel.not_listed:
+        if path in sel.not_listed:
             continue
         pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
         if pat is None:
@@ -3646,6 +3646,9 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
             sel.not_listed.append(path)  # reported, as select_tests reports the ids it leaves out
             continue
         added.add(path)
+        # it is in head (the change keeps it), so not removed -- whatever an earlier resync's
+        # `_lost_tests` mark says, as when a deleted test file is restored
+        sel.removed_tests.pop(path, None)
         if path not in sel.tests:
             sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
     if added and sel.uncovered:

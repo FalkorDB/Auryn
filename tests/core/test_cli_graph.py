@@ -731,6 +731,11 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     got = out_listed["tests"]
     assert "tests/brand_new.tcl" not in got and "tests/case.tcl" in got
     assert "tests/brand_new.tcl" in out_listed["not_listed"]
+    # an earlier resync marked a test lost (deleted then); restoring the file selects it again
+    graph.query("MATCH (n:Entity) WITH n LIMIT 1 SET n._lost_tests = ['tests/brand_new.tcl']")
+    restored = pr(declared)
+    assert restored["tests"]["tests/brand_new.tcl"] == ["new test file (tests/*.tcl)"]
+    graph.query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests")
     # without `tests`: the new file is unknown, as before
     assert "tests/brand_new.tcl" not in pr(runner)["tests"]
     # a malformed pattern is an error, never dropped
