@@ -30,71 +30,77 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
           script: |
-            // the pull request the run was for: open, from that branch, still at that commit.
-            // A fork's run lists no pull request, so it is looked up by its head branch.
+            // the pull requests the run was for: open, from that branch, still at that commit (a
+            // stale run labels nothing). A fork's run lists none, so they're looked up by head branch.
             const run = context.payload.workflow_run;
-            const open = await github.paginate(github.rest.pulls.list,
-              { owner: context.repo.owner, repo: context.repo.repo, state: "open", per_page: 100,
-                head: `${run.head_repository.owner.login}:${run.head_branch}` });
-            const pr = open.find(p => p.head.sha === run.head_sha);
-            if (!pr) {
-              core.info(`no open pull request at ${run.head_sha}: nothing to label`);
-              return;
-            }
-            const labels = new Set();
-
-            // the type: the title's conventional-commit prefix
-            const m = /^(\w+)(\(([^)]*)\))?!?:/.exec(pr.title || "");
-            const kind = m ? m[1].toLowerCase() : "";
-            const scope = m && m[3] ? m[3].toLowerCase() : "";
-            const types = { fix: "bug", feat: "enhancement", docs: "documentation", ci: "ci",
-                            test: "test", perf: "enhancement", build: "ci" };
-            if (types[kind]) labels.add(types[kind]);
-            if (kind === "chore" && scope === "deps") labels.add("dependencies");
-            if (/(^|[^a-z])security([^a-z]|$)/i.test(pr.title)) labels.add("security");
-
-            // the title's scope names an area, when it is one
-            const scopes = { "test-impact": "area: test-impact", tia: "area: test-impact",
-                             rust: "lang: rust", typescript: "lang: typescript", python: "lang: python",
-                             mcp: "mcp", viewer: "area: viewer", sync: "area: sync",
-                             install: "area: agents", plugin: "area: agents", hook: "area: agents" };
-            if (scopes[scope]) labels.add(scopes[scope]);
-
-            // the areas and languages, from the files it changes
-            const files = await github.paginate(github.rest.pulls.listFiles,
-              { owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100 });
-            const rules = [
-              [/^packages\/core\/src\/auryn\/core\/(test_impact|test_collect|coverage[^/]*)\.py$/, "area: test-impact"],
-              [/^packages\/rust\//, "lang: rust"],
-              [/^packages\/typescript\//, "lang: typescript"],
-              [/^packages\/python\//, "lang: python"],
-              [/^packages\/core\/src\/auryn\/mcp\//, "mcp"],
-              [/^(packages\/core\/src\/auryn\/viewer\/|deploy\/code-graph\/)/, "area: viewer"],
-              [/(^|\/)(git_sync|graph_sync|deep_sync|sync_lock|incremental[^/]*|resync[^/]*)\.py$/, "area: sync"],
-              [/^((claude|antigravity|codex)-plugin\/|packages\/core\/src\/auryn\/(assets\/skills\/|core\/(agents|nudge_hook|session_hook)\.py))/, "area: agents"],
-              [/^\.github\/(workflows|actions)\//, "ci"],
-            ];
-            // a rename counts where it came from too
-            const paths = files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
-            for (const path of paths)
-              for (const [re, label] of rules)
-                if (re.test(path)) labels.add(label);
-            // the API lists at most 3,000 files: past that, "only docs" can't be told
-            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst)$|^docs\//i.test(p));
-            if (docsOnly) labels.add("documentation");
-
-            // `external`: an author outside FalkorDB
-            if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(pr.author_association)
-                && pr.user.type !== "Bot")
-              labels.add("external");
+            const { owner, repo } = context.repo;
+            const listed = (run.pull_requests || [])
+              .filter(p => p.base.repo.id === run.repository.id && p.head.sha === run.head_sha);
+            const candidates = listed.length
+              ? await Promise.all(listed.map(async p =>
+                  (await github.rest.pulls.get({ owner, repo, pull_number: p.number })).data))
+              : await github.paginate(github.rest.pulls.list, { owner, repo, state: "open", per_page: 100,
+                  head: `${run.head_repository.owner.login}:${run.head_branch}` });
+            const prs = candidates.filter(p => p.state === "open" && p.head.sha === run.head_sha);
+            if (!prs.length) core.info(`no open pull request at ${run.head_sha}: nothing to label`);
 
             // only labels the repository has: a rule never creates one
             const have = new Set((await github.paginate(github.rest.issues.listLabelsForRepo,
-              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 })).map(l => l.name));
-            const current = new Set(pr.labels.map(l => l.name));
-            const add = [...labels].filter(l => have.has(l) && !current.has(l));
-            if (add.length) {
-              await github.rest.issues.addLabels(
-                { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr.number, labels: add });
+              { owner, repo, per_page: 100 })).map(l => l.name));
+
+            for (const pr of prs) {
+              const labels = new Set();
+
+              // the type: the title's conventional-commit prefix
+              const m = /^(\w+)(\(([^)]*)\))?!?:/.exec(pr.title || "");
+              const kind = m ? m[1].toLowerCase() : "";
+              const scope = m && m[3] ? m[3].toLowerCase() : "";
+              const types = { fix: "bug", feat: "enhancement", docs: "documentation", ci: "ci",
+                              test: "test", perf: "enhancement", build: "ci" };
+              if (types[kind]) labels.add(types[kind]);
+              if (kind === "chore" && scope === "deps") labels.add("dependencies");
+              if (/(^|[^a-z])security([^a-z]|$)/i.test(pr.title)) labels.add("security");
+
+              // the title's scope names an area, when it is one
+              const scopes = { "test-impact": "area: test-impact", tia: "area: test-impact",
+                               rust: "lang: rust", typescript: "lang: typescript", python: "lang: python",
+                               mcp: "mcp", viewer: "area: viewer", sync: "area: sync",
+                               install: "area: agents", plugin: "area: agents", hook: "area: agents" };
+              if (scopes[scope]) labels.add(scopes[scope]);
+
+              // the areas and languages, from the files it changes
+              const files = await github.paginate(github.rest.pulls.listFiles,
+                { owner, repo, pull_number: pr.number, per_page: 100 });
+              const rules = [
+                [/^packages\/core\/src\/auryn\/core\/(test_impact|test_collect|coverage[^/]*)\.py$/, "area: test-impact"],
+                [/^packages\/rust\//, "lang: rust"],
+                [/^packages\/typescript\//, "lang: typescript"],
+                [/^packages\/python\//, "lang: python"],
+                [/^packages\/core\/src\/auryn\/mcp\//, "mcp"],
+                [/^(packages\/core\/src\/auryn\/viewer\/|deploy\/code-graph\/)/, "area: viewer"],
+                [/(^|\/)(git_sync|graph_sync|deep_sync|sync_lock|incremental[^/]*|resync[^/]*)\.py$/, "area: sync"],
+                [/^((claude|antigravity|codex)-plugin\/|packages\/core\/src\/auryn\/(assets\/skills\/|core\/(agents|nudge_hook|session_hook)\.py))/, "area: agents"],
+                [/^\.github\/(workflows|actions)\//, "ci"],
+              ];
+              // a rename counts where it came from too
+              const paths = files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
+              for (const path of paths)
+                for (const [re, label] of rules)
+                  if (re.test(path)) labels.add(label);
+              // the API lists at most 3,000 files: past that, "only docs" can't be told
+              const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst)$|^docs\//i.test(p));
+              if (docsOnly) labels.add("documentation");
+
+              // `external`: an author outside FalkorDB
+              if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(pr.author_association)
+                  && pr.user.type !== "Bot")
+                labels.add("external");
+
+              const current = new Set(pr.labels.map(l => l.name));
+              const add = [...labels].filter(l => have.has(l) && !current.has(l));
+              if (add.length) {
+                await github.rest.issues.addLabels(
+                  { owner, repo, issue_number: pr.number, labels: add });
+              }
+              core.info(`#${pr.number}: labels added: ${add.join(", ") || "none"}`);
             }
-            core.info(`labels added: ${add.join(", ") || "none"}`);
