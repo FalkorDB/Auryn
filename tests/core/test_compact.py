@@ -304,6 +304,39 @@ def test_locate_checks_its_names_against_the_whole_graph(graph):
     assert "L1  only  Function" in lines("only")
 
 
+def test_a_name_past_the_lookup_cap_needs_its_id(graph):
+    # One project `save` among enough external ones to fill the lookup: find_symbol can't tell it is the
+    # only one, so asking for `save` again would list it again.
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1})")
+    graph.query(f"UNWIND range(1, {cap - 1}) AS i "
+                "CREATE (:Function {id:'extern://c/save' + toString(i), name:'save', resolved:false})")
+    assert "  L1  save  Function  id=a" in compact.locate(graph, "save", limit=cap).splitlines()
+    hit, text = compact.resolve(graph, "save")
+    assert hit is None and "  save  Function  a.c:1  id=a" in text.splitlines()
+
+
+def test_checking_names_reads_only_nodes_of_those_names(graph):
+    # Regression: the check scanned every node, on each locate.
+    for label in ("Function", "Method"):
+        graph.create_node_range_index(label, "name")
+    graph.query("UNWIND range(1, 500) AS i CREATE (:Function {id:'f' + toString(i), name:'f' + toString(i)})")
+    graph.query("CREATE (:Method {id:'m', name:'save'})")
+    plans = []
+
+    class Explaining:
+        def __getattr__(self, attr):
+            return getattr(graph, attr)
+
+        def ro_query(self, q, params=None, **kw):
+            if "UNION ALL" in q:
+                plans.append(str(graph.explain(q, params)))
+            return graph.ro_query(q, params, **kw)
+
+    assert gq.symbols_named(Explaining(), [("save", "save")]) == {"save": {"m"}}
+    assert len(plans) == 1 and "Node By Index Scan" in plans[0] and "Label Scan" not in plans[0]
+
+
 def test_locate_shows_parameter_ids_only_when_asked_for_parameters(graph):
     graph.query("CREATE (:Parameter {id:'p', name:'save'}), (:Function {id:'a', name:'save_all'})")
     assert "  -  save  Parameter  id=p" in compact.locate(graph, "save", kind="Parameter")

@@ -237,17 +237,20 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     return None, ambiguous_text(ref, pool, total=total)
 
 
-def needs_id(pool: list[Hit]) -> set[str]:
+def needs_id(pool: list[Hit], total: int) -> set[str]:
     """The ids of an ambiguous reference's candidates that only their id can pick: another has the same
-    qualified name, or it has none and another has the same name (a bare name finds every one of them)."""
+    qualified name, or it has none and another has the same name (a bare name finds every one of them).
+    A lookup of `total` rows cut at the cap leaves the others unknown, so having none is then enough."""
+    cut = gq.lookup_truncated(total)
     qualified = Counter(h.qualified for h in pool)
     named = Counter(h.props.get("name") for h in pool)
     return {h.id for h in pool
-            if qualified[h.qualified] > 1 or (not h.props.get("qualified_name") and named[h.props.get("name")] > 1)}
+            if qualified[h.qualified] > 1
+            or (not h.props.get("qualified_name") and (cut or named[h.props.get("name")] > 1))}
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
-    by_id = needs_id(pool)
+    by_id = needs_id(pool, total)
     if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
         count = f"at least {total}"
     else:
