@@ -482,6 +482,11 @@ the graph (a framework whose tests are not named functions) runs when its file c
 tests are recognised by their names and files. An id the runner's list does not have is left out (`not_listed` in
 `--json`): the runner would refuse it.
 
+Without `--test-list`, the command runners of `.auryn/tests.toml` give theirs: `tests-for` runs each one's `list` in
+the checkout, so a test file no coverage run has seen yet (a pull request's new `tests/unit/x.tcl`) runs itself rather
+than the tests near it. Only when the checkout is the side selected from (the working tree, or `--head` at `HEAD`);
+`--no-runner-lists` turns it off. A list that fails is reported and selection carries on without it.
+
 A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
 (`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
 the functions no test runs any more join `uncovered`, until coverage is next ingested.

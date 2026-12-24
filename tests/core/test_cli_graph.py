@@ -667,3 +667,52 @@ def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_pa
     res.errors.append("pytest: 23 of 23 tests failed")
     out = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root)])
     assert out.exit_code != 0 and "failed: t.py::test_00" in out.output
+
+
+def test_tests_for_runs_a_new_test_file_of_a_command_runner(monkeypatch, graph, tmp_path):
+    """A command runner's tests are files no name marks as tests (Valkey's tests/unit/*.tcl). A pull
+    request's new one is known only from the runner's own list: tests-for runs that `list` in the
+    checkout, so the new file runs itself, not the tests near it."""
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n")
+    (root / "tests").mkdir()
+    for name in ("add", "mul"):
+        (root / "tests" / f"{name}.sh").write_text(f"check_{name}() {{\n  echo ok\n}}\ncheck_{name}\n")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "command"\nlist = "ls tests/*.sh"\nrun = "true {id} {coverage_out}"\n')
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/add.sh": {"src/lib.py": {2}}, "tests/mul.sh": {"src/lib.py": {6}}},
+                                complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    (root / "tests" / "brand_new.sh").write_text("check_new() {\n  echo ok\n}\ncheck_new\n")
+    head = _commit_all(repo, "a new test file")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def tests(*extra):
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head,
+                                           "--json", *extra])
+        assert res.exit_code == 0, res.output
+        # (an older click mixes the `# ...` notes on stderr into stdout)
+        body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
+        return json.loads(body)["tests"], res.output
+
+    got, _ = tests()
+    assert got == {"tests/brand_new.sh": ["new test file"]}
+    # without the lists: the new file is unknown, and the tests beside it run instead
+    got, _ = tests("--no-runner-lists")
+    assert "tests/brand_new.sh" not in got
+    # the checkout isn't the side selected from: its list could be another commit's, so it isn't run
+    repo.git.checkout(base)
+    got, _ = tests()
+    assert "tests/brand_new.sh" not in got
+    repo.git.checkout(head)
+    # a list that fails: said so, and selection carries on as without it
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "true {id} {coverage_out}"\n')
+    got, out = tests()
+    assert "tests/brand_new.sh" not in got and "couldn't list the command runners' tests" in out

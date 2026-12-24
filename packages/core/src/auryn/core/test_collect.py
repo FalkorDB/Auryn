@@ -1413,15 +1413,34 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     _check_runs(r, len(ids), failed, out)
 
 
+def _listed(repo_root: str, r: Runner) -> list[str]:
+    """A command runner's tests, as its `list` command prints them (runner-folder-relative)."""
+    cwd = os.path.join(repo_root, r.root)
+    lst = _sh(r.list, cwd, _env(r), r.timeout)
+    if lst.returncode != 0:  # what it printed may be part of the list
+        raise ValueError(f"the list command exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
+    return test_impact.read_test_list(lst.stdout, cwd, "ids")
+
+
+def command_lists(repo_root: str) -> list[str] | None:
+    """Every test the command runners of `.auryn/tests.toml` list, repository-relative: the runners'
+    own list `tests-for` takes, so a test file no coverage run has seen yet (a pull request's new
+    one) is known as a test. None when the repository names no command runner. A built-in runner
+    is left out: its list needs the project's environment, and its tests are found by their names."""
+    if not os.path.exists(os.path.join(repo_root, CONFIG)):
+        return None
+    cmd = [r for r in runners(repo_root) if r.kind == "command"]
+    if not cmd:
+        return None
+    return [_prefix(r.root, i) for r in cmd for i in _listed(repo_root, r)]
+
+
 def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     out.commands += [r.list, r.run]
     if dry:
         return
-    lst = _sh(r.list, cwd, _env(r), r.timeout)
-    if lst.returncode != 0:  # what it printed may be part of the list
-        raise ValueError(f"the list command exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
-    ids = test_impact.read_test_list(lst.stdout, cwd, "ids")
+    ids = _listed(repo_root, r)
     out.listed += [_prefix(r.root, i) for i in ids]
     ids = [i for i in ids if r.want(_prefix(r.root, i))]
     log(f"  {len(ids)} tests listed; running each alone, {r.jobs or os.cpu_count()} at a time")
