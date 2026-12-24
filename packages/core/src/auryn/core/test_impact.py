@@ -279,11 +279,55 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
     return where, [_PARAMS.sub("", n) for n in names]
 
 
+def _python_module_of(span: Span) -> str | None:
+    """The dotted module of a Python function's file: _python_module."""
+    return _python_module(span.path, span.id)
+
+
+def _python_module(path: str, node_id: str) -> str | None:
+    """The dotted module a Python file is, as the id of a node in it names it: from the top of its
+    package, which may be below the root (tests/ with no __init__.py names tests/sync/test_x.py
+    `sync.test_x`). Of the path's dotted suffixes, the one the id spells before a `.class.`,
+    `.func.` or `.method.` (python ids.py). The whole path when it fits (the root is the package
+    root); else None when more than one fits -- a wrong id is worse than none (the caller runs the
+    file). An id of another shape: the whole path, as before. An `__init__.py` is its package
+    (`.../package/pkg`): the module is the folder's."""
+    parts = path[:-3].split("/")
+    marker = "/module/"
+    if parts[-1] == "__init__" and len(parts) > 1 and "/package/" in node_id:
+        parts, marker = parts[:-1], "/package/"
+    if marker not in node_id:
+        return ".".join(parts)
+    rest = node_id.rsplit(marker, 1)[1]  # (a module, class or function name holds no "/")
+    fits = [m for m in (".".join(parts[i:]) for i in range(len(parts)))
+            if rest.startswith(tuple(f"{m}.{kind}." for kind in ("class", "func", "method")))]
+    if ".".join(parts) in fits:
+        return ".".join(parts)
+    return fits[0] if len(fits) == 1 else None
+
+
+def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
+    """Defined inside another function or method (a closure, a class within a function): no
+    runner collects it as a test of its own -- it is code the enclosing function runs."""
+    return any(o.id != span.id and o.lo <= span.lo and span.hi <= o.hi and (o.lo, o.hi) != (span.lo, span.hi)
+               for o in file_spans)
+
+
+def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
+    """The runner id of a test the coverage map has not seen yet, by its name; a Python test whose
+    id is unclear (two module names fit its node) runs by its file, rather than not at all. And
+    for a function defined inside another, which is no test of its own: none."""
+    if _nested(span, file_spans):
+        return []
+    rid = runner_id_for(span)
+    return [rid] if rid else [span.path] if span.path.endswith(".py") else []
+
+
 def runner_id_for(span: Span) -> str | None:
     """The id a test runner would give a test function or method, from its node."""
     if span.path.endswith(".py") and span.qualified_name:
-        module = span.path[:-3].replace("/", ".")
-        if span.qualified_name.startswith(module + "."):
+        module = _python_module_of(span)
+        if module is not None and span.qualified_name.startswith(module + "."):
             return "::".join([span.path, *span.qualified_name[len(module) + 1:].split(".")])
     if span.path.endswith(".go"):
         return f"{os.path.dirname(span.path) or '.'}::{span.name}"
@@ -2063,14 +2107,16 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     """A test method also runs under every subclass of its class: pytest ids `path::Sub::name` for
     the subclasses that do not define `name` themselves."""
     out = []
-    for path, qn in graph.ro_query(
+    for path, qn, sid in graph.ro_query(
             "MATCH (c:Class)-[:HAS_METHOD]->(:Entity {id: $id}) "
             "MATCH (sub:Class)-[:EXTENDS*1..10]->(c) "
-            "WHERE NOT (sub)-[:HAS_METHOD]->({name: $name}) RETURN DISTINCT sub.file_path, sub.qualified_name",
+            "WHERE NOT (sub)-[:HAS_METHOD]->({name: $name}) RETURN DISTINCT sub.file_path, sub.qualified_name, sub.id",
             {"id": method_id, "name": name}).result_set:
         if path and qn and path.endswith(".py"):
-            module = path[:-3].replace("/", ".")
-            if qn.startswith(module + "."):
+            module = _python_module(path, sid)
+            if module is None:
+                out.append(path)  # its module is unclear (see runner_id_for): the subclass's file
+            elif qn.startswith(module + "."):
                 out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
     return out
 
@@ -2111,7 +2157,8 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
                                               "RETURN m.id, m.test_ids", stored)
                if in_project(mid, project) for r in tids or ()] if stored else []
-    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s)
+                    for rid in _guessed_test_ids(s, spans[f])]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
@@ -2121,7 +2168,7 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
         rows = []
         for chunk in _chunks(py, 500):
-            rows += [r[1:] for r in graph.ro_query(
+            rows += [r for r in graph.ro_query(
                 "MATCH (sub:Class)-[:EXTENDS*1..10]->(:Class)-[:HAS_METHOD]->(m) WHERE sub.file_path IN $files "
                 "RETURN DISTINCT sub.id, sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set
                 if in_project(r[0], project)]
@@ -2130,9 +2177,13 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                     "RETURN sub.id, sub.file_path, sub.qualified_name, m.name", {"files": chunk}).result_set:
                 if in_project(sid, project):
                     own[(path, qn)].add(name)
-        for path, qn, name in rows:
-            module = path[:-3].replace("/", ".")
-            if qn and qn.startswith(module + ".") and _PY_TEST_NAME.match(name or "") and name not in own[(path, qn)]:
+        for sid, path, qn, name in rows:
+            if not (qn and _PY_TEST_NAME.match(name or "") and name not in own[(path, qn)]):
+                continue
+            module = _python_module(path, sid)
+            if module is None:
+                out.append(path)  # its module is unclear (see runner_id_for): the subclass's file
+            elif qn.startswith(module + "."):
                 out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
     return out
 
@@ -3507,10 +3558,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if rids:
                 select_direct_tests(rids, "new test")
                 continue
-        if guess and looks_like_test(s):
-            rid = runner_id_for(s)
-            if rid:
-                select_direct_tests([rid], "new test")
+        # (a function defined inside a test is code that test runs: as any new code, below)
+        if guess and looks_like_test(s) and not _nested(s, spans.get(s.path, ())):
+            rids = _guessed_test_ids(s, spans.get(s.path, ()))
+            if rids:
+                select_direct_tests(rids, "new test")
             else:  # a test with no runner id would be dropped without a word: flag it
                 sel.uncovered.append(fid)
             select_direct_tests(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
@@ -3701,12 +3753,17 @@ def _runnable(rid: str, listed: TestList | None) -> bool:
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
     """An id the runner's own list does not have (a test since renamed or deleted, a class the
     runner does not collect) is not passed on: the runner would refuse it. Only in the languages the
-    list speaks for; such ids are reported."""
+    list speaks for; such ids are reported. A Python file selected as a whole (its tests' ids
+    unclear, see _guessed_test_ids) stands for the tests the list has in it."""
     if listed is None:
         return sel
     known = set(listed.ids)
     for rid in list(sel.tests):
         where = rid.split("::", 1)[0]
+        if rid == where and rid.endswith(".py") and rid not in known and listed.by_file.get(rid):
+            for why in sel.tests.pop(rid):
+                sel.add(sorted(listed.by_file[rid]), why)
+            continue
         if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where):
             sel.not_listed.append(rid)
             del sel.tests[rid]

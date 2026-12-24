@@ -154,6 +154,7 @@ class _Callable:
     # edges, so retargeting P re-resolves this method's file (each alias is a reverse-dependency handle)
     uses: tuple[str, ...] = ()  # the enclosing scope's `use` paths: `use crate::util as u; u::f()`
     qualified: str = ""  # `crate::module::function` | `crate::module::Type::method` (`_qualified`)
+    impl_scope: str | None = None  # a method's `_restricted_scope`
 
 
 @dataclass
@@ -200,7 +201,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self, reach)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -459,10 +460,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
-    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # name -> (owner_id, mid, owner_name, param_count, takes_self, reach) -- param_count excludes `self`,
     # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
     # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
-    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
+    method_index: dict[str, list[tuple[str, str, str, int, bool, _Reach | None]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -473,7 +474,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id,
                                        uses=e.uses, qualified=f"{e.qualified}::{m.name}"))
-            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated, None))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
     # An impl whose `Self` type is NOT a project type -- `impl LocalTrait for orx_tree::DynNode` --
@@ -516,13 +517,15 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         impl_methods.append((owner, impl, impl_file_id, impl_scope_id, impl_uses))
         for m in impl.methods:
             mid = _impl_method_id(owner.type_id, impl, m, walk)
+            restricted = _restricted_scope(impl, m, impl_scope_id)
             # The method's body reads names from the impl block's own module, which need not be its
             # type's (`impl a::Cfg` in `b`): identity stays the owner's, scope is the block's (#860).
             callables.append(_Callable(mid, "Method", impl_scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
                                        impl_alias_ids=walk.via, uses=impl_uses,
-                                       qualified=f"{owner.qualified}::{m.name}"))
-            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
+                                       qualified=f"{owner.qualified}::{m.name}", impl_scope=restricted))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated,
+                                         _reach(m.visibility, restricted)))
 
     # free functions.
     for scope_id, scope_label, fid, fn, uses in c.funcs:
@@ -667,25 +670,44 @@ def file_scope(path: str, crate_id: str) -> tuple[str, str]:
 
 def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     """`(declared module scope id, scope id of the file it loads)` for each `#[path = "x.rs"] mod m;` the
-    file declares at its top level (#860). Item ids stay path-derived (the loaded file's own module), so
-    a full ingest, a resync and the SCIP join key them alike; resolution reads the declared name through
-    this pair. A path is relative to the declaring file's directory. A file whose path names no module
-    (a crate root, an unconventional location) gets no pair: aliasing a crate root would put every
-    crate-root item under `m`."""
+    file declares, at its top level or in an inline module (#860). Item ids stay path-derived (the loaded
+    file's own module), so a full ingest, a resync and the SCIP join key them alike; resolution reads the
+    declared name through this pair. A top-level path is relative to the declaring file's directory; one in
+    `mod a { mod b { .. } }` to `a/b` below it, or below `x/` when the file is an `x.rs` that is neither a
+    crate root nor a `mod.rs`. An ordinary `mod m;` counts too where a `#[path]` on an enclosing inline module
+    moved its directory (`#[path = "physical"] mod tree { mod wire; }` loads `physical/wire.rs`). A file whose path names no module (a crate root, an unconventional location)
+    gets no pair: aliasing a crate root would put every crate-root item under `m`."""
     out = []
     declarer = cargo.crate_target_for_path(raw.path)
     crate_id = ids.crate_id(project_id, declarer.package_dir, declarer.kind, declarer.name)
-    _scope, dotted = file_scope(raw.path, crate_id)
-    for m in getattr(raw, "modules", ()):
-        if not (m.is_declaration and m.path_attr):
-            continue
-        declared = ids.module_id(crate_id, f"{dotted}.{m.name}" if dotted else m.name)
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(_norm(raw.path)), m.path_attr.replace("\\", "/")))
-        loaded = cargo.crate_target_for_path(target)
-        target_scope, target_dotted = file_scope(
-            target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
-        if target_dotted and target_scope != declared:
-            out.append((declared, target_scope))
+    _scope, file_dotted = file_scope(raw.path, crate_id)
+    here, base = posixpath.split(_norm(raw.path))
+    stem = posixpath.splitext(base)[0]
+    inline_dir = posixpath.join(here, stem) if file_dotted and stem != "mod" else here
+    # (scope, its module path, the directory a path in it starts from, the one its inline modules' start
+    # from, whether a `#[path]` on an enclosing inline module moved that directory)
+    stack = [(raw, file_dotted, here, inline_dir, False)]
+    while stack:
+        scope, dotted, directory, below, moved = stack.pop()
+        for m in getattr(scope, "modules", ()):
+            name = f"{dotted}.{m.name}" if dotted else m.name
+            if not m.is_declaration:
+                inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr is not None else (
+                    posixpath.join(below, m.name.removeprefix("r#")))  # `mod r#tree`'s directory is `tree`
+                stack.append((m, name, inner, inner, moved or m.path_attr is not None))
+                continue
+            if not (m.path_attr or moved):
+                continue
+            declared = ids.module_id(crate_id, name)
+            # an ordinary `mod m;` loads `m.rs` below its module's directory, which isn't the usual one
+            # when a `#[path]` on an enclosing inline module moved it
+            target = posixpath.normpath(posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr
+                                        else posixpath.join(below, f"{m.name.removeprefix('r#')}.rs"))
+            loaded = cargo.crate_target_for_path(target)
+            target_scope, target_dotted = file_scope(
+                target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
+            if target_dotted and target_scope != declared:
+                out.append((declared, target_scope))
     return out
 
 
@@ -713,7 +735,7 @@ def iter_scopes(raw, crate_id: str):
     while stack:
         scope, sid, dot = stack.pop()
         yield scope, sid, dot
-        for m in getattr(scope, "modules", []):
+        for m in reversed(getattr(scope, "modules", [])):  # pushed reversed: popped in _collect's order
             child = f"{dot}.{m.name}" if dot else m.name
             stack.append((m, ids.module_id(crate_id, child), child))
 
@@ -816,11 +838,11 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
 
 def _node_test_roles(callables: list[_Callable]) -> dict[str, str | None]:
     """RawFunction.test_role per node id. Definitions can share a node (`#[cfg(test)] fn now` beside
-    `#[cfg(not(test))] fn now`): one that builds outside tests makes the node production code."""
+    `#[cfg(not(test))] fn now`): it is a test if any of them is, and support only if all are test-only."""
     found: dict[str, set[str | None]] = defaultdict(set)
     for cal in callables:
         found[cal.id].add(cal.raw.test_role)
-    return {node_id: None if None in roles else "test" if "test" in roles else "support"
+    return {node_id: "test" if "test" in roles else None if None in roles else "support"
             for node_id, roles in found.items()}
 
 
@@ -863,7 +885,9 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
     if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
         props["linkage_key"] = linkage_key
     if cal.label == "Method":
-        props.update(is_associated=fn.is_associated, self_kind=fn.self_kind, has_body=fn.has_body)
+        # `_impl_scope`: hidden, for a resync's seed; None, not absent, so a method made `pub` clears it
+        props.update(is_associated=fn.is_associated, self_kind=fn.self_kind, has_body=fn.has_body,
+                     _impl_scope=cal.impl_scope)
         yield GraphNode("Method", {"id": cal.id}, props)
         yield GraphEdge("HAS_METHOD", cal.owner_label, {"id": cal.owner_id}, "Method", {"id": cal.id})
     else:
@@ -1181,6 +1205,60 @@ def _specialized_tie(cands, name: str, refs: set[str] | None) -> bool:
     return True
 
 
+# Where a method that isn't callable everywhere can be called: (the scope it is visible in, its impl block's own)
+_Reach = tuple[str, str]
+
+
+def _restricted_scope(impl: RawImpl, method: RawFunction, scope_id: str) -> str | None:
+    """`scope_id`, an impl block's module or crate, when `method` can't be called from everywhere; None for a
+    `pub` method and for a trait's, which is as visible as the trait."""
+    return None if impl.trait_name or method.visibility == "pub" else scope_id
+
+
+def _reach(visibility: str, impl_scope: str | None) -> _Reach | None:
+    """A method's reach, from its written visibility and `_restricted_scope`; None: not limited, or not read."""
+    if impl_scope is None:
+        return None
+    if visibility == "private":
+        return impl_scope, impl_scope
+    written = re.fullmatch(r"pub\s*\(\s*(?:in\s+)?(.+?)\s*\)", visibility)
+    if written is None:
+        return None
+    segs = [s.removeprefix("r#") for s in re.split(r"\s*::\s*", written[1]) if s]  # `r#tree` is `tree`
+    if not segs:  # `pub(in ::)`: not Rust, but the parser keeps the item
+        return None
+    # a path that starts with none of these is a 2015-edition one, read from the crate root
+    visible_in = _module_scope_of(segs, impl_scope, rooted=segs[0] not in ("crate", "self", "super"))
+    return None if visible_in is None else (visible_in, impl_scope)
+
+
+def _can_call(scope_id: str, reach: _Reach | None, path_modules) -> bool:
+    """Whether code in the module or crate `scope_id` can name a method of this reach. Ids follow file paths, so
+    where those don't tell the module tree nothing is ruled out: between a package's targets, which can share
+    files (`src/main.rs` declaring `mod worker;`), and for `path_modules`, the scopes loaded through `#[path]`."""
+    if reach is None or _in_scope(scope_id, reach[0]):
+        return True
+    crate, home = _scope_parts(scope_id)[0], _scope_parts(reach[1])[0]
+    if crate != home and _package_part(crate) == _package_part(home):
+        return True
+    return any(_in_scope(s, loaded) for loaded in path_modules for s in (scope_id, reach[1]))
+
+
+def _package_part(crate_id: str) -> str:
+    return crate_id.rpartition("/")[0]  # `{proj}/crate/{package dir}` of `{proj}/crate/{package dir}/lib.name`
+
+
+def _in_scope(scope_id: str, outer: str) -> bool:
+    scope_id, outer = _unraw(scope_id), _unraw(outer)  # an inline `mod r#type` keeps `r#` in its id
+    if scope_id == outer:
+        return True
+    return scope_id.startswith(outer + ("." if _scope_parts(outer)[2] else "/module/"))
+
+
+def _unraw(scope_id: str) -> str:
+    return scope_id.replace("/module/r#", "/module/").replace(".r#", ".") if "r#" in scope_id else scope_id
+
+
 def _method_on_type(type_id: str, name: str, method_index, refs: set[str] | None = None) -> tuple[str | None, bool]:
     """The fast target, and whether specialized impls tie for it (`_specialized_tie`)."""
     cands = [c for c in method_index.get(name, ()) if c[0] == type_id]
@@ -1336,6 +1414,11 @@ def _qualified(crate_name: str, dotted: str | None, name: str) -> str:
     the crate root). It lets a `Type::method` / `module::function` lookup hit the qualified-name tiers
     of core's find_symbol; items sharing a path (two trait impls' `fmt`) stay ambiguous."""
     return "::".join((crate_name, *(dotted.split(".") if dotted else ()), name))
+
+
+def _owner_name(cal: _Callable) -> str:
+    """The simple name of a method's owning type."""
+    return cal.qualified.rsplit("::", 2)[-2]
 
 
 def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> str | None:
@@ -1508,7 +1591,7 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
-                  workspace_crates=frozenset(), bindings=()):
+                  workspace_crates=frozenset(), bindings=(), path_modules=()):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
@@ -1518,7 +1601,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     workspace crate it bound in, a project type that suppresses its placeholder), the head of a `use` it
     spells out, and -- when project functions were in play -- the called name. A method call that
     specialized impls leave tied adds `Owner::name` (`_specialized_tie`); one on a receiver of
-    unknown type that project methods of its name decide adds `*::name`."""
+    unknown type that project methods of its name decide adds `*::name`.
+
+    A call that binds nothing adds what it looked for, or adding that in another file would leave the
+    caller unlinked: `Owner::name` on a known type, `name` for a bare `name()`, `*::name` otherwise."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "block_import":
@@ -1534,6 +1620,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if call.kind == "free":
         cands = function_index.get(call.name)
         if not cands:
+            if path_refs is not None:
+                path_refs.add(call.name)
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
         if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
             for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
@@ -1550,6 +1638,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 return None
             if mid:
                 return mid, "Method", {}
+            if path_refs is not None:
+                path_refs.add(f"{_owner_name(cal)}::{call.name}")
         elif bindings:
             b = bindings[0]
             if b.parent_bound and b.target is None:
@@ -1561,9 +1651,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
+                if path_refs is not None:
+                    path_refs.add(f"{owner.name}::{call.name}")
                 if b.parent_owner:
-                    if path_refs is not None:
-                        path_refs.add(f"{owner.name}::{call.name}")
                     return None
             else:
                 # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
@@ -1615,6 +1705,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             mid, _ = _method_on_type(cal.self_type_id, call.name, method_index, path_refs)
             if mid:
                 return mid, "Method", {}
+            if path_refs is not None:
+                path_refs.add(f"{_owner_name(cal)}::{call.name}")
         return None  # a missing method on our own type -> intra-project dangling -> drop
     if recv is not None:
         rtype = member_types.get(recv)
@@ -1637,10 +1729,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
+                    if path_refs is not None:  # an added method can re-decide this call without an edge
+                        path_refs.add(f"{owner.name}::{call.name}")
                     if b.parent_owner:
                         parent_head = parent_head or i < outer
-                        if path_refs is not None:  # an added method can re-decide this call without an edge
-                            path_refs.add(f"{owner.name}::{call.name}")
             if parent_head:
                 return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
@@ -1686,8 +1778,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     # OUT of this: the trait's own declaration is the conservative pre-stub target and must keep
     # winning (counting the stub's method too would make every such call ambiguous -> dropped,
     # a recall regression; the deep pass re-points trait-decl edges at the concrete impl).
+    std_arities = _STD_METHOD_ARITIES.get(call.name)
+    if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
+        # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
+        # same-arity method the project index can't list: a second candidate -> ambiguous, whatever the
+        # project defines. No ref either: nothing an edit adds or removes can bind it.
+        return None
     cands = [cand for cand in method_index.get(call.name, ()) if ".externtype." not in cand[0]]
     if not cands:
+        if path_refs is not None:
+            path_refs.add(f"*::{call.name}")
         return None  # unknown receiver, no project method by that name -> can't name it -> drop
     # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
     # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
@@ -1699,23 +1799,21 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
     # target of `x.name()`, so it must not block the one method that can be (#872 review).
     picked = [cand for cand in by_id.values() if cand[4]]
+    # A method the caller can't name (private to another module) can't be the target either: a foreign
+    # crate's `node.data()` must not edge to the project's one, private `data`.
+    picked = [cand for cand in picked if _can_call(cal.scope_id, cand[5], path_modules)]
     if call.arg_count is not None:
         # Rust has no overloading, so a same-named method with a different parameter count can never
         # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
         # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
         picked = [cand for cand in picked if cand[3] == call.arg_count]
     if path_refs is not None:
-        # The outcome rests on every project method named `name` (their ids and shapes), wherever it
+        # The outcome rests on every project method named `name` (their ids, shapes and visibility), wherever it
         # is defined: adding, removing or reshaping one can bind, unbind or retarget this call with no
         # edge of it removed. incremental._unknown_receiver_caller_files pulls callers by this ref.
         path_refs.add(f"*::{call.name}")
     if not picked:
         return None  # every same-named project method has the wrong shape -> drop, don't guess
-    std_arities = _STD_METHOD_ARITIES.get(call.name)
-    if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
-        # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
-        # same-arity method the project index can't list: a second candidate -> ambiguous.
-        return None
     if len(picked) > 1:
         # Several same-named, same-arity project methods and no receiver type: a pick would be a
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
@@ -1815,7 +1913,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             bindings.append(_Binding(bound, target, parent_bound,
                                      *_bind_type(target, type_index, project_modules, path_parents)))
         hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs, workspace_crates, bindings)
+                            project_modules, caller_crate_id, path_refs, workspace_crates, bindings, path_parents)
         for alias_id in _call_alias_deps(bindings):
             if alias_id not in emitted:
                 emitted.add(alias_id)

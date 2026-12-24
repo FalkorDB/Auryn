@@ -1532,7 +1532,16 @@ def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str
     if sel.run_all:
         return dict(sorted(secs.items()))
     chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
-    return {rid: v for rid, v in sorted(secs.items()) if rid in chosen}
+    # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
+    # times summed under the file, and not also each on its own -- unless the file is a test of its
+    # own with its own time (a command runner's script), kept as recorded
+    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid and rid not in secs}
+    out = {rid: v for rid, v in sorted(secs.items()) if rid in chosen and rid.split("::", 1)[0] not in files}
+    for f in sorted(files):
+        timed = [v for rid, v in secs.items() if rid.split("::", 1)[0] == f and rid != f]
+        if timed:
+            out[f] = sum(timed)
+    return dict(sorted(out.items()))
 
 
 def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
@@ -1565,8 +1574,10 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
             return out
         picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):
-            # the test itself, or every case the runner lists of it
-            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
+            # the test itself, every case the runner lists of it, or its Python file as a whole
+            where = rid.split("::", 1)[0]
+            if (rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid))
+                    or (where != rid and where.endswith(".py") and where in sel.tests)):
                 chosen[rid] = s
             elif rid in picked:  # some of its cases only
                 del secs[rid]
@@ -1967,6 +1978,7 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
     import dataclasses
 
     from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
     from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
@@ -2009,9 +2021,11 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
         # which failed, so a failed background pass is surfaced like an inline one (#857).
         embed = "inline" if host else None
         writer = GraphWriter(connect(config))
-        with _surfaced_background_deep() as bg:
+        filters = (reg.ingest_filters() or {}) if reg else {}
+        # Keep the recorded dependency policy in effect until the deep threads have joined.
+        with ingest_deps_override(reg.include_deps if reg else None), _surfaced_background_deep() as bg:
             report = ingest_directory(writer, str(root), project_name=project, deep=deep,
-                                      auto_install=False, embed=embed, defer_embed=True)
+                                      auto_install=False, embed=embed, defer_embed=True, **filters)
     embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
