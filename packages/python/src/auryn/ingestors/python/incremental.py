@@ -135,7 +135,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     ).result_set:
         if dotted not in exclude_keys:
             index.packages.add(dotted)
-            index.module_dotteds.add(dotted)
+            if dotted:  # a root package (dotted "") is no importable module, as in resolution._Index
+                index.module_dotteds.add(dotted)
     for (dotted,) in writer.ro_query(
         "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dotted_path", {"lo": lo, "hi": hi}
     ).result_set:
@@ -179,6 +180,17 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _root_init_changed(changes: ChangeSet) -> bool:
+    """A root `__init__.py` appearing or disappearing turns every top-level `from . import foo`
+    into an import of the root package (or back into one of a module `foo`) -- importers that no
+    edge ties to the change, so the resync re-emits every file (a broken one keeps its last-good
+    subgraph). The working-tree route reports an added file as modified, so any change to the root
+    initializer counts: a checkout whose root is a package re-emits everything on an edit to it."""
+    root = "__init__.py"
+    return (root in changes.modified or root in changes.added or root in changes.deleted
+            or any(root in pair for pair in changes.renamed))
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -202,6 +214,7 @@ PYTHON_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
+    reemit_all_on_changes=_root_init_changed,
 )
 
 

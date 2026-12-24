@@ -2590,6 +2590,33 @@ def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
 
 
+def test_a_deleted_test_module_the_resync_took_runs_nothing_for_it(graph, tmp_path):
+    """The pytest analogue of a deleted declared test file: the resync took the module's nodes and
+    marked its tests lost. Its path is no test by name once its code is gone from the graph, but
+    the mark says it was one: nothing runs for it -- not its folder's other tests."""
+    root, repo = _repo(tmp_path)
+    other = root / "pkg" / "tests" / "test_other.py"
+    other.write_text("from pkg.lib import area\n\n\ndef test_other():\n    assert area(1, 1) == 2\n\n\n"
+                     "def test_unmeasured():\n    assert True\n")
+    _commit(repo, "another test module")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_other.py::test_other": {"pkg/lib.py": {2}}})
+    other.unlink()
+    _commit(repo, "delete it")
+    _ingest(graph, root)
+
+    def head(path):  # the change's new side: the module is gone
+        f = root / path
+        return f.read_text() if f.is_file() else None
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head)
+    assert sel.tests == {} and sel.run_all == []
+    assert list(sel.removed_tests) == ["pkg/tests/test_other.py::test_other"]
+    # the mark names only the test coverage saw; a stale list names the other too: neither runs
+    stale = [*COVERAGE, "pkg/tests/test_other.py::test_other", "pkg/tests/test_other.py::test_unmeasured"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head, test_list=stale)
+    assert sel.tests == {} and sel.run_all == []
+
+
 def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):
     """`test_input.py` holding only data (no function) is named like a test but isn't one: deleting
     it runs its folder's tests."""
@@ -2766,6 +2793,44 @@ def test_a_selections_durations_name_each_test_it_runs_with_its_time():
     assert _selection_durations(known, sel) == {AREA: 2.0, PERIM: 3.0}
     assert _selection_durations(known, sel, listed=[AREA]) == {AREA: 2.0}  # only what the runner lists
     assert _selection_durations(known, test_impact.Selection(tests={})) == {}
+
+
+def test_a_python_file_selected_as_a_whole_gets_its_tests_summed_time():
+    """A Python test file selected by its path (its tests' ids unclear) runs all its tests: its
+    duration is theirs, summed under the file -- what a CI job splitting by time needs -- and a
+    test of it also selected by id is not counted twice."""
+    from auryn.cli import _selection_durations
+
+    known = [([AREA], [f"2.0 {AREA}"]), ([PERIM], [f"3.0 {PERIM}"]), (["other.py::t"], ["1.0 other.py::t"])]
+    path = AREA.split("::", 1)[0]
+    sel = test_impact.Selection(tests={path: ["new test"], AREA: ["covers area"], "other.py::t": ["why"]})
+    assert _selection_durations(known, sel) == {path: 5.0, "other.py::t": 1.0}
+    from auryn.cli import _selection_time  # and the time it takes: all of the file's
+    assert _selection_time(known, sel)["selected_s"] == 6.0
+    # a runner whose test is the file itself (a command runner's script): its own time, as recorded
+    script = [(["tests/test_script.py"], ["5.0 tests/test_script.py"])]
+    sel = test_impact.Selection(tests={"tests/test_script.py": ["changed test file"]})
+    assert _selection_durations(script, sel) == {"tests/test_script.py": 5.0}
+    assert _selection_time(script, sel)["selected_s"] == 5.0
+
+
+def test_the_runners_list_takes_a_python_file_selected_as_a_whole_as_its_listed_tests():
+    """A Python file selected by its path is not an id the runner's list has: it stands for the
+    file's listed tests, not dropped as unlisted (it would run nothing). A file the list has no
+    test in is still dropped."""
+    class Resolver:
+        modules = {}
+
+        def resolve(self, rid):
+            return "node:" + rid
+
+    spans = {"a/test_x.py": [test_impact.Span("node:a/test_x.py::test_one", "test_one", "a/test_x.py", 1, 2, None, None)]}
+    listed = test_impact.TestList(["a/test_x.py::test_one", "a/test_x.py::test_two[1]"], Resolver(), spans)
+    listed.suffixes.add(".py")
+    sel = test_impact.Selection(tests={"a/test_x.py": ["new test"], "a/test_gone.py": ["new test"]})
+    sel = test_impact._drop_unlisted(sel, listed)
+    assert sorted(sel.tests) == ["a/test_x.py::test_one", "a/test_x.py::test_two"]
+    assert sel.tests["a/test_x.py::test_one"] == ["new test"] and sel.not_listed == ["a/test_gone.py"]
 
 
 def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_path):
@@ -3065,6 +3130,202 @@ def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, cal
     _ingest(graph, root)
     sel = test_impact.select_tests(graph, {"pkg/tests/test_new.py": [(1, 12)]}, str(root), old_root=str(tmp_path / "old"))
     assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
+
+
+def test_a_new_test_module_below_a_folder_that_is_no_package_selects_its_own_tests(graph, tmp_path):
+    """A new test module in tests/sync/ (a package) under tests/ (none): its functions are named
+    from tests/sync/ (`sync.test_new.test_one`), not from the root. Its tests are still known by
+    their runner ids and selected -- not taken for a change to its folder, whose helpers every
+    recorded test runs (the whole suite)."""
+    root = tmp_path / "proj"
+    (root / "tests" / "sync").mkdir(parents=True)
+    (root / "tests" / "sync" / "__init__.py").write_text("")
+    (root / "tests" / "sync" / "_helpers.py").write_text("def make():\n    return 1\n")
+    (root / "tests" / "sync" / "test_old.py").write_text(
+        "from ._helpers import make\n\n\ndef test_old():\n    assert make()\n")
+    (root / "tests" / "test_top.py").write_text("from sync._helpers import make\n\n\ndef test_top():\n    assert make()\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "tests/sync/test_old.py::test_old": {"tests/sync/_helpers.py": {2}, "tests/sync/test_old.py": {5}},
+        "tests/test_top.py::test_top": {"tests/sync/_helpers.py": {2}, "tests/test_top.py": {5}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "tests" / "sync" / "test_new.py").write_text(
+        "import pytest\n\nfrom ._helpers import make\n\nLIMIT = 2\n\n\ndef _check(x):\n    assert x\n\n\n"
+        "def test_one():\n    _check(make())\n\n\n@pytest.mark.parametrize('n', [1, LIMIT])\n"
+        "def test_two(n):\n    run = lambda: _check(n)\n    run()\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/sync/test_new.py": [(1, 19)]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all) == (["tests/sync/test_new.py::test_one", "tests/sync/test_new.py::test_two"], [])
+    assert not [w for why in sel.tests.values() for w in why if "runs code under" in w]
+    assert not [u for u in sel.uncovered if ".test_" in u]  # its tests are tests, not code no test runs
+
+
+def test_a_test_id_takes_its_module_from_the_node_not_from_a_repeated_name(graph, tmp_path):
+    """tests/Test_test/Test_test/Test_test.py, only its own folder a package, is the module
+    `Test_test.Test_test`: its class Test_test's test is `...::Test_test::test_one`. Matching the
+    qualified name against the path alone also fits `Test_test.Test_test.Test_test` and would drop
+    the class; the node id says where the module ends."""
+    root = tmp_path / "proj"
+    pkg = root / "tests" / "Test_test" / "Test_test"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("")
+    (pkg / "Test_test.py").write_text("class Test_test:\n    def test_one(self):\n        pass\n\n\n"
+                                      "def test_two():\n    pass\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    path = "tests/Test_test/Test_test/Test_test.py"
+    ids = sorted(test_impact.runner_id_for(s) for s in test_impact.callable_spans(graph)[path])
+    assert ids == [f"{path}::Test_test::test_one", f"{path}::test_two"]
+
+
+def _new_test_module(graph, tmp_path, files, new_path, new_text):
+    """A repository with `files` (committed, ingested, a test recorded), then the new test module
+    `new_path`: what `select_tests` picks for it, given only the new file's lines."""
+    root = tmp_path / "proj"
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / new_path).parent.mkdir(parents=True, exist_ok=True)
+    (root / new_path).write_text(new_text)
+    _ingest(graph, root)
+    return test_impact.select_tests(graph, {new_path: [(1, new_text.count("\n"))]}, str(root),
+                                    old_root=str(tmp_path / "old"))
+
+
+@pytest.mark.parametrize("top", ["", "a-b/"])
+def test_a_new_test_whose_module_two_path_suffixes_fit_still_runs(graph, tmp_path, top):
+    """test_x/method/test_x.py in packages test_x and test_x.method: its node id
+    `test_x.method.test_x.func.test_one()` also reads as module `test_x` and method `test_x`. The
+    whole path wins when it fits (the root is the package root); when it doesn't (`a-b/` above the
+    packages) and two suffixes still fit, the test runs by its file rather than not at all."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", f"{top}test_x/__init__.py": "",
+             f"{top}test_x/method/__init__.py": ""}
+    new = f"{top}test_x/method/test_x.py"
+    sel = _new_test_module(graph, tmp_path, files, new, "def test_one():\n    pass\n")
+    assert sorted(sel.tests) == [f"{new}::test_one" if not top else new] and sel.run_all == []
+
+
+def test_a_test_defined_inside_a_test_is_not_a_test_of_its_own(graph, tmp_path):
+    """pytest collects no function defined inside another: `test_inner` within `test_outer` is code
+    `test_outer` runs, not `...::test_outer::test_inner` (an id pytest refuses), and not a reason
+    for the folder's tests either."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "tests/sync/__init__.py": "",
+             "tests/sync/test_mid.py": "def test_mid():\n    pass\n"}
+    sel = _new_test_module(graph, tmp_path, files, "tests/sync/test_new.py",
+                           "def test_outer():\n    def test_inner():\n        pass\n\n    test_inner()\n")
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["tests/sync/test_new.py::test_outer"], [], [])
+    # nor do a folder's tests name it (the fallbacks list them so)
+    spans = test_impact.callable_spans(graph)
+    assert test_impact._tests_in_files(graph, spans, ["tests/sync/test_new.py"]) == ["tests/sync/test_new.py::test_outer"]
+
+
+def test_an_inherited_test_below_a_folder_that_is_no_package_runs_under_its_subclass(graph, tmp_path):
+    """A test method TestSub inherits, in tests/sync/ (a package) under tests/ (none): it runs as
+    `...::TestSub::test_a` too, though the class is named from tests/sync/ (`sync.test_inh.TestSub`)."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "tests/sync/__init__.py": ""}
+    new = "tests/sync/test_inh.py"
+    sel = _new_test_module(graph, tmp_path, files, new,
+                           "class TestBase:\n    def test_a(self):\n        pass\n\n\nclass TestSub(TestBase):\n    pass\n")
+    want = [f"{new}::TestBase::test_a", f"{new}::TestSub::test_a"]
+    assert sorted(sel.tests) == want
+    assert sorted(test_impact._tests_in_files(graph, test_impact.callable_spans(graph), [new])) == want
+
+
+def _measured_test_module(graph, tmp_path, old, new, changed, test_list=None):
+    """tests/test_old.py as `old`, its helper _two and test_old recorded, then changed to `new`:
+    what `select_tests` picks for the `changed` lines."""
+    root = tmp_path / "proj"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_old.py").write_text(old)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2, 6}},
+                                        "tests/test_old.py::test_outer": {"tests/test_old.py": {10, 13}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "tests" / "test_old.py").write_text(new)
+    _ingest(graph, root)
+    return test_impact.select_tests(graph, {"tests/test_old.py": changed}, str(root), old_root=str(tmp_path / "old"),
+                                    test_list=test_list)
+
+
+_OUTER = ("def _two():\n    return 2\n\n\ndef test_old():\n    assert _two()\n\n\n"
+          "def test_outer():\n    def _inner():\n        return {}\n\n    assert _two()\n")
+
+
+def test_an_edited_uncalled_function_inside_a_recorded_test_stays_reported(graph, tmp_path):
+    """An existing function inside test_outer that test_outer never calls, edited: test_outer runs
+    (its lines changed), but the edit is still code no test runs."""
+    sel = _measured_test_module(graph, tmp_path, _OUTER.format(1), _OUTER.format(2), [(11, 11)])
+    assert "tests/test_old.py::test_outer" in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_a_new_function_inside_a_test_the_runner_wont_take_stays_reported(graph, tmp_path):
+    """A new function inside test_outer, which the runner's list leaves out (it won't run): not
+    credited to test_outer, so still reported -- not dropped with it."""
+    old = _OUTER.replace("    def _inner():\n        return {}\n\n", "")
+    sel = _measured_test_module(graph, tmp_path, old, _OUTER.format(1), [(10, 12)],
+                                test_list=["tests/test_old.py::test_old"])
+    assert "tests/test_old.py::test_outer" not in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_a_new_function_inside_a_test_that_never_calls_it_stays_reported(graph, tmp_path):
+    """A new function inside test_outer that test_outer never calls: test_outer runs, but nothing
+    shows the function does -- still reported. (The graph has no CALLS from a function to one it
+    defines, so a function inside a test is reported whether or not the test calls it.)"""
+    old = _OUTER.replace("    def _inner():\n        return {}\n\n", "")
+    sel = _measured_test_module(graph, tmp_path, old, _OUTER.format(1), [(10, 12)])
+    assert "tests/test_old.py::test_outer" in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_an_inherited_test_in_a_file_whose_module_is_unclear_runs_by_that_file(graph, tmp_path):
+    """TestSub, in a file whose module two names fit (test_x/method/test_x.py, packages test_x
+    and test_x.method, under a non-package a-b/), inherits a new test from another file: the
+    subclass's file runs, rather than not at all."""
+    top = "a-b/test_x/method/"
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "a-b/test_x/__init__.py": "",
+             f"{top}__init__.py": "",
+             f"{top}test_x.py": "from test_x.method.test_base import TestBase\n\n\nclass TestSub(TestBase):\n    pass\n",
+             f"{top}test_base.py": "class TestBase:\n    pass\n"}
+    sel = _new_test_module(graph, tmp_path, files, f"{top}test_base.py",
+                           "class TestBase:\n    def test_a(self):\n        pass\n")
+    assert sorted(sel.tests) == [f"{top}test_base.py::TestBase::test_a", f"{top}test_x.py"]
+    spans = test_impact.callable_spans(graph)
+    assert test_impact._tests_in_files(graph, spans, [f"{top}test_x.py"]) == [f"{top}test_x.py"]
+    # (the subclass's file also imports the base's: the inherited ids alone must name it too)
+    test_a = next(s.id for s in spans[f"{top}test_base.py"] if s.name == "test_a")
+    assert test_impact._inherited_runner_ids(graph, test_a, "test_a") == [f"{top}test_x.py"]
+
+
+def test_a_test_in_a_packages_init_gets_its_id(graph, tmp_path):
+    """A test function in tests/sync/__init__.py (a runner told to collect it): its node is the
+    package's (`.../package/sync`, `sync.test_x`), and its id is `tests/sync/__init__.py::test_x`."""
+    root = tmp_path / "proj"
+    (root / "tests" / "sync").mkdir(parents=True)
+    (root / "tests" / "sync" / "__init__.py").write_text("def test_x():\n    pass\n\n\nclass TestC:\n    def test_m(self):\n        pass\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    path = "tests/sync/__init__.py"
+    ids = sorted(test_impact.runner_id_for(s) or "" for s in test_impact.callable_spans(graph)[path])
+    assert ids == [f"{path}::TestC::test_m", f"{path}::test_x"]
 
 
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
