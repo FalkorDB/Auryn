@@ -1,9 +1,11 @@
 name: PR tests (Auryn-selected)
 
-# Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request this is
-# the required `selected-tests` check that runs the PR's tests (every test when Auryn can't decide,
-# except the Docker/.NET/server tests excluded below); the `full suite` workflow (tests.yml) runs
-# the whole suite, those included, on every commit landing on main.
+# Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request (and in
+# the merge queue) `select-tests` selects, `run-tests` runs them -- on one runner, or split across
+# four when there are many (every test when Auryn can't decide, except the Docker/.NET/server tests
+# excluded below) -- and `selected-tests`, the required check, passes when they all did. The
+# `full suite` workflow (tests.yml) runs the whole suite, those included, on every commit landing
+# on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
@@ -46,9 +48,12 @@ env:
 
 jobs:
   test-impact:
-    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'selected-tests' || 'update-tia-graph' }}
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'select-tests' || 'update-tia-graph' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
+    timeout-minutes: 60  # a full collection takes ~5 min: anything near this is a hang
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}       # all, some or none
+      shards: ${{ steps.plan.outputs.shards }}   # [1] or [1, 2, 3, 4]
     permissions:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
@@ -86,17 +91,89 @@ jobs:
           auryn-version: 1.9.2   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
 
-      - name: Run the selected tests
+      - name: Plan the run
+        id: plan
         if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
-          if [ "$ALL" = true ]; then uv run pytest -n 2
-          elif [ -s "$TESTS_FILE" ]; then
+          if [ "$ALL" = true ]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"; sel=-
+          else
             # one id per line (ids can hold spaces: parameter cases), minus the excluded files
-            grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true
-            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
-            else echo "No tests affected (outside the excluded files)."; fi
-          else echo "No tests affected."; fi
+            : > selected.txt
+            [ -s "$TESTS_FILE" ] && { grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true; }
+            if [ -s selected.txt ]; then echo "mode=some" >> "$GITHUB_OUTPUT"; sel=selected.txt
+            else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
+          fi
+          echo "shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[1]')" >> "$GITHUB_OUTPUT"
 
+      - name: Keep the selection for the runners
+        if: steps.plan.outputs.mode == 'some'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: selection
+          path: selected.txt
+          retention-days: 1
+
+  # The tests selected: on one runner, or (many, or all) split by file across four, balanced by
+  # their test counts (.github/scripts/shard_tests.py).
+  run-tests:
+    needs: test-impact
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false   # every shard's failures are worth seeing
+      matrix:
+        shard: ${{ fromJSON(needs.test-impact.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
+      - name: Fetch the release tag the Claude Code plugin pins
+        run: |
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
+          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+
+      - name: Install uv (with cache)
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync workspace
+        run: uv sync --frozen
+
+      - name: Fetch the selection
+        if: needs.test-impact.outputs.mode == 'some'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: selection
+
+      - name: Run this shard's tests
+        env:
+          MODE: ${{ needs.test-impact.outputs.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 .github/scripts/shard_tests.py pick "$([ "$MODE" = all ] && echo - || echo selected.txt)" "$SHARD" > mine.txt
+          echo "shard $SHARD: $(grep -c . mine.txt) test ids or files"
+          if [ -s mine.txt ]; then xargs -r -d '\n' -a mine.txt uv run pytest -n 4
+          else echo "Nothing for this shard."; fi
+
+  # The required check: the selection worked and every runner passed (none ran when nothing was affected).
+  selected-tests:
+    needs: [test-impact, run-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          SELECT: ${{ needs.test-impact.result }}
+          RUN: ${{ needs.run-tests.result }}
+        run: |
+          echo "select-tests: $SELECT, run-tests: $RUN"
+          [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
