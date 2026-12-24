@@ -68,7 +68,7 @@ jobs:
               for (const [re, label] of rules)
                 if (re.test(path)) labels.add(label);
             // the API lists at most 3,000 files: past that, "only docs" can't be told
-            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.md$|^docs\//.test(p));
+            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst|txt)$|^docs\//i.test(p));
             if (docsOnly) labels.add("documentation");
 
             // `external`: an author outside FalkorDB
