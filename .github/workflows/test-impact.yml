@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 60  # a full collection takes ~5 min: anything near this is a hang
     outputs:
       mode: ${{ steps.plan.outputs.mode }}       # all, some or none
-      shards: ${{ steps.plan.outputs.shards }}   # the runners: [] (none), [1] ... [1, 2, 3, 4]
+      shards: ${{ steps.plan.outputs.shards }}   # the new runners: [] (in place, or none), [1] ... [1, 2, 3, 4]
       bench-stages: ${{ steps.bench.outputs.stages }}   # JSON list: the bench stages to measure
     permissions:
       contents: read
@@ -156,6 +156,12 @@ jobs:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           # {test id: seconds}: each test's time as main's coverage recording measured it
           DURATIONS: ${{ steps.auryn.outputs.durations-file }}
+          # In place or on a runner: a few tests run in place here (no ~40 s runner start-up) only when
+          # the bench measures nothing (or runs no stages: off PRs, the merge queue) -- the tests are then
+          # the critical path. When it measures
+          # something, bench is the slowest gate and starts only once this job ends, so even a few
+          # tests go to one runner of their own and this job ends right after the selection.
+          IN_PLACE: ${{ github.event_name != 'pull_request' || steps.bench.outputs.stages == '[]' }}
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
           if [ "$ALL" = true ]; then
@@ -170,18 +176,22 @@ jobs:
             else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
           fi
           shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[]')
-          # Few enough to run in place ([]) still go to a runner of their own: this job's outputs (the
-          # bench stages) reach the `bench` job only once it ends, and bench is the slowest gate
-          [ -n "$sel" ] && [ "$shards" = "[]" ] && shards='[1]'
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
           # every runner's list, made here once, so all runners split the same way
           mkdir -p shards
           if [ -n "$sel" ]; then
-            for n in $(tr -d '[] ' <<<"$shards" | tr ',' ' '); do
+            # in place ([]): everything is list 1, run below by this job
+            for n in $( [ "$shards" = "[]" ] && echo 1 || tr -d '[] ' <<<"$shards" | tr ',' ' ' ); do
               python3 .github/scripts/shard_tests.py pick "$sel" "$n" > "shards/$n.txt"
               echo "runner $n: $(grep -c . "shards/$n.txt") test ids or files"
             done
           fi
+
+      - name: Run the tests here
+        if: steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
+        run: |
+          echo "in place: $(grep -c . shards/1.txt) test ids or files"
+          xargs -r -d '\n' -a shards/1.txt uv run pytest -n 2   # each worker runs its own embedded FalkorDB
 
       - name: Keep each runner's list
         if: steps.plan.outputs.shards != '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
@@ -191,9 +201,9 @@ jobs:
           path: shards/
           retention-days: 1
 
-  # The tests selected: on as many runners as their expected run time (main's timings) makes
-  # fastest, at most four, split by file and balanced by time (.github/scripts/shard_tests.py); one
-  # when few.
+  # The tests selected, when not run in place: on as many runners as their expected run time
+  # (main's timings) makes fastest, at most four, split by file and balanced by time
+  # (.github/scripts/shard_tests.py).
   run-tests:
     needs: test-impact
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none' && needs.test-impact.outputs.shards != '[]'

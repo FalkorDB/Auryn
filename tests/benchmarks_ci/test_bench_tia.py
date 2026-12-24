@@ -222,3 +222,44 @@ def test_changed_files_reads_unusual_names_as_they_are(tmp_path, monkeypatch):
     changed = bench_stages.changed_files("HEAD^", "HEAD")
     assert changed == ["packages/core/src/café.py"]
     assert bench_stages.select([], False, changed) == ALL  # Auryn's Python, no stage: every stage
+
+
+# --- shard_tests: in place only when the bench measures nothing ------------------------------------
+
+shard_tests = _load("shard_tests", ROOT / ".github" / "scripts" / "shard_tests.py")
+
+
+def _few(tmp_path, monkeypatch, in_place: str | None) -> Path:
+    """A 2-test selection, quick enough to run in place; $IN_PLACE as given (None: unset)."""
+    sel = tmp_path / "selected.txt"
+    sel.write_text("tests/a/test_x.py::test_one\ntests/b/test_y.py::test_two\n", encoding="utf-8")
+    monkeypatch.setenv("DURATIONS", str(tmp_path / "none.json"))  # no timings: the default per test
+    if in_place is None:
+        monkeypatch.delenv("IN_PLACE", raising=False)
+    else:
+        monkeypatch.setenv("IN_PLACE", in_place)
+    return sel
+
+
+@pytest.mark.parametrize("in_place", [None, "true"])
+def test_a_few_tests_run_in_place_when_the_bench_measures_nothing(tmp_path, monkeypatch, capsys, in_place):
+    sel = _few(tmp_path, monkeypatch, in_place)
+    assert shard_tests.plan(str(sel)) == []
+    assert "in place: ~0 s  <- chosen" in capsys.readouterr().err
+    assert shard_tests.pick(str(sel), 1) == ["tests/a/test_x.py::test_one", "tests/b/test_y.py::test_two"]
+
+
+def test_a_few_tests_go_to_one_runner_when_the_bench_measures_something(tmp_path, monkeypatch, capsys):
+    sel = _few(tmp_path, monkeypatch, "false")
+    assert shard_tests.plan(str(sel)) == [1]
+    err = capsys.readouterr().err
+    assert "in place: ~0 s  (not allowed: IN_PLACE=false)" in err
+    assert "1 runner(s): ~40 s  <- chosen" in err
+    assert "mode: 1 runner, not in place" in err
+    assert shard_tests.pick(str(sel), 1) == ["tests/a/test_x.py::test_one", "tests/b/test_y.py::test_two"]
+
+
+def test_without_in_place_runners_still_split_a_long_run():
+    files = {f"tests/test_{i}.py": (200.0, 20.0) for i in range(8)}
+    assert shard_tests.runners_for(files, in_place=False) == shard_tests.runners_for(files) == 4
+    assert shard_tests.runners_for({}, in_place=False) == 0  # nothing selected: no runner
