@@ -104,7 +104,8 @@ jobs:
       # (codecov.yml). A run of every test -- `run-all`, or the action failed -- uploads under `tests`.
       # No tests selected: no coverage.xml, and Codecov carries all of `tests`.
       - name: Keep the coverage for its upload
-        if: github.event_name == 'pull_request' && github.event.action != 'closed' && hashFiles('coverage.xml') != ''
+        # failed tests still wrote what ran: keep it, as the full suite does
+        if: "!cancelled() && github.event_name == 'pull_request' && github.event.action != 'closed' && hashFiles('coverage.xml') != ''"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: coverage
@@ -115,7 +116,7 @@ jobs:
   # OIDC token, so neither the tests nor their dependencies can.
   coverage-upload:
     needs: test-impact
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    if: "!cancelled() && github.event_name == 'pull_request' && github.event.action != 'closed'"
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -22,3 +22,5 @@ coverage:
 comment:
   layout: "condensed_header, diff, flags, condensed_files, condensed_footer"
   behavior: default
+  show_carryforward_flags: true   # `tests`, carried from main, beside the run's `tests-selected`
+  require_head: false             # a pull request that selected no tests uploads nothing
