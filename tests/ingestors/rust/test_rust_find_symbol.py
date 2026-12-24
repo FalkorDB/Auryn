@@ -9,6 +9,7 @@ import pytest
 from auryn.core import compact, ingest
 from auryn.core import graph_queries as gq
 from auryn.core.graph_client import GraphWriter
+from auryn.ingestors.rust.incremental import read_rust_index
 
 _FILES = {
     "shop/Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\n',
@@ -98,3 +99,11 @@ def test_a_resync_names_a_method_by_a_type_in_an_untouched_file(tmp_path, falkor
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs,
                     project="qnames", label="Rust qualified names", check_hop=check)
+
+
+def test_a_resync_names_a_method_in_a_graph_older_than_the_names(shop):
+    # The untouched type has no qualified_name of its own yet: its module gives it.
+    shop.query("MATCH (t) WHERE t:Struct OR t:Interface REMOVE t.qualified_name")
+    idx = read_rust_index(GraphWriter(shop), "rust://ws", {"shop/src/cart.rs"}, set())
+    assert sorted(t.raw.name + " " + t.qualified for t in idx.types) == [
+        "Sink shop::store::Sink", "Store shop::store::Store"]

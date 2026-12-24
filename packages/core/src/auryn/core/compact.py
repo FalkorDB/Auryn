@@ -237,15 +237,17 @@ def resolve(graph, ref: str, *, prefer_callable: bool = True) -> tuple[Hit | Non
     return None, ambiguous_text(ref, pool, total=total)
 
 
-def needs_id(ref: str, pool: list[Hit]) -> set[str]:
-    """The ids of an ambiguous `ref`'s candidates that only their id can pick: another candidate has the
-    same qualified name, or it is `ref` itself (a node without one), so asking again changes nothing."""
-    counts = Counter(h.qualified for h in pool)
-    return {h.id for h in pool if counts[h.qualified] > 1 or h.qualified == ref}
+def needs_id(pool: list[Hit]) -> set[str]:
+    """The ids of an ambiguous reference's candidates that only their id can pick: another has the same
+    qualified name, or it has none and another has the same name (a bare name finds every one of them)."""
+    qualified = Counter(h.qualified for h in pool)
+    named = Counter(h.props.get("name") for h in pool)
+    return {h.id for h in pool
+            if qualified[h.qualified] > 1 or (not h.props.get("qualified_name") and named[h.props.get("name")] > 1)}
 
 
 def ambiguous_text(ref: str, pool: list[Hit], total: int, show: int = 12) -> str:
-    by_id = needs_id(ref, pool)
+    by_id = needs_id(pool)
     if gq.lookup_truncated(total):  # the lookup stopped at its cap: there may be more
         count = f"at least {total}"
     else:
@@ -630,18 +632,14 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
                   narrow='max_depth=2, budget=<more> or format="json"')
 
 
-def _show_ids(hits: list[Hit]) -> None:
-    """Mark the hits whose printed name would not lead back to them (find_symbol: a bare name is every
-    symbol of that name, a longer one every qualified name ending in it), so their line adds the id.
-    Parameters don't count: a callable is picked over one, and its id repeats the whole signature."""
-    named: dict[str, list[Hit]] = {}
-    for h in (h for h in hits if h.label != "Parameter"):
-        named.setdefault(str(h.props.get("name") or h.id), []).append(h)
-    for name, same in named.items():
-        shown = Counter(h.short() for h in same)
-        for h in same:
-            short = h.short()
-            h.show_id = len(same) > 1 and (short == name or shown[short] > 1)
+def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
+    """Mark the hits whose printed name, passed back to a tool, would not pick them alone, so their line
+    adds the id. No name leads to a Parameter, and its id repeats the whole signature: only a search
+    for parameters shows those."""
+    printed = {h.id: h.short() for h in hits if h.label != "Parameter"}
+    picked = gq.symbols_named(graph, [(str(h.props.get("name") or ""), printed[h.id]) for h in hits if h.id in printed])
+    for h in hits:
+        h.show_id = kind == "Parameter" if h.label == "Parameter" else picked[printed[h.id]] != {h.id}
 
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
@@ -659,7 +657,7 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
             + (f"; {hidden} in tests hidden" if hidden else "")
             + (f"; {gq.LOCATE_CAPPED_HINT}" if capped else "")
             + ("; pass a name below (its id, where shown) to related / path_between" if hits else "")]
-    _show_ids(hits)
+    _show_ids(graph, shown, kind)
     for i, h in enumerate(shown):
         h.depth = i  # keep the relevance order through render()'s ranking
     return render(head, shown, budget=budget, show_label=True, show_test=include_tests,

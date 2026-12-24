@@ -281,6 +281,43 @@ def test_a_qualified_locate_does_not_list_what_the_module_holds(graph):
     assert compact.locate(graph, "pkg.util").startswith("0 symbol(s)")
 
 
+def test_locate_checks_its_names_against_the_whole_graph(graph):
+    # Regression: a name was compared only with the other matches. `a.Store.save` alone matches here, yet
+    # the `Store.save` its line prints also ends b's name; and two files hold one full name.
+    graph.query(
+        """
+        CREATE (:Method {id:'a', name:'save', qualified_name:'a.Store.save', file_path:'a.py', line_start:1}),
+               (:Method {id:'b', name:'save', qualified_name:'b.Store.save', file_path:'b.py', line_start:1}),
+               (:Method {id:'c', name:'fmt', qualified_name:'k::s::S::fmt', file_path:'k/src/s.rs', line_start:1}),
+               (:Method {id:'d', name:'fmt', qualified_name:'k::s::S::fmt', file_path:'k/src/t.rs', line_start:1}),
+               (:Function {id:'e', name:'only', file_path:'a.c', line_start:1}),
+               (:Function {id:'extern://c/only', name:'only', resolved:false})
+        """
+    )
+
+    def lines(name, **kw):
+        return sorted(ln.strip() for ln in compact.locate(graph, name, **kw).splitlines() if ln.startswith("  "))
+
+    assert lines("a.Store.save") == ["L1  Store.save  Method  id=a"]
+    assert lines("fmt") == ["L1  S::fmt  Method  id=c", "L1  k::s::S::fmt  Method  id=d"]
+    # an external placeholder never competes with project code (resolve_hits)
+    assert "L1  only  Function" in lines("only")
+
+
+def test_locate_shows_parameter_ids_only_when_asked_for_parameters(graph):
+    graph.query("CREATE (:Parameter {id:'p', name:'save'}), (:Function {id:'a', name:'save_all'})")
+    assert "  -  save  Parameter  id=p" in compact.locate(graph, "save", kind="Parameter")
+    assert "id=p" not in compact.locate(graph, "save")
+
+
+@pytest.mark.parametrize("ref", ["save", "save()", "`save`", "SAVE"])
+def test_ambiguity_list_reads_the_reference_as_the_lookup_does(graph, ref):
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}), "
+                "(:Method {id:'d', name:'save', qualified_name:'x.Doc.save', file_path:'x.py', line_start:4})")
+    _hit, text = compact.resolve(graph, ref)
+    assert "  save  Function  a.c:1  id=a" in text.splitlines()
+
+
 def test_ambiguity_list_gives_the_id_of_a_candidate_its_name_cannot_pick(graph):
     # `save` has no qualified name, so asking again for "save" lists the same two.
     graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}), "

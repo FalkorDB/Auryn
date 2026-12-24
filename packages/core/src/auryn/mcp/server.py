@@ -317,7 +317,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 for h in pool[:25]
             ],
             "hint": "call again with one candidate's id" + (
-                " (a qualified_name here names more than one)" if compact.needs_id(ref, pool) else " or qualified_name"),
+                " (a qualified_name here names more than one)" if compact.needs_id(pool) else " or qualified_name"),
         }
 
     def _text(g, projects_before, fn, *args, **kwargs) -> str:

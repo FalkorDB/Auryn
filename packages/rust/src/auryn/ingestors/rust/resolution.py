@@ -364,7 +364,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         # no manifest to read a name from) takes the project name -- the best guess a cross-repo
         # consumer would write, and nicer than the "crate" layout placeholder. (The id slug keeps the
         # path-derived form; git_sync's reconcile overrides the name from `[package].name`.)
-        cname = ct.name if ct.package_dir else project_id.split("://", 1)[-1]
+        cname = _crate_display_name(ct, project_id)
         crate_id_of[rf.path] = cid
         crate_name_of_fid[fid] = cname
         crate_id_of_fid[fid] = cid
@@ -1311,6 +1311,10 @@ def _type_uses(rt: RawType, uses) -> tuple[str, ...]:
         if u.endswith("::*") or (alias.strip() or path.strip().rsplit("::", 1)[-1]) in names:
             out.append(u)
     return tuple(out)
+
+
+def _crate_display_name(target: cargo.CrateTarget, project_id: str) -> str:
+    return target.name if target.package_dir else project_id.split("://", 1)[-1]
 
 
 def _qualified(crate_name: str, dotted: str | None, name: str) -> str:

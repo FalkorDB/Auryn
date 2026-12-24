@@ -698,6 +698,11 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     if not seed_file_ids:
         return idx
 
+    crate_names: dict[str, str] = {}  # crate id -> the name its items' qualified names start with
+    for seed_fid in seed_file_ids:
+        ct = cargo.crate_target_for_path(seed_fid[len(proj_id) + len("/file/"):])
+        crate_names[ids.crate_id(proj_id, ct.package_dir, ct.kind, ct.name)] = resolution._crate_display_name(ct, proj_id)
+
     # Named types (Struct/Enum/Interface) defined by the surviving files -> _TypeEntry stubs, with a
     # struct's fields attached (so an emit method on a non-emit receiver types field calls).
     fields_by_tid: dict[str, list] = defaultdict(list)
@@ -706,13 +711,13 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         "AND t.id >= $lo AND t.id < $hi RETURN t.id, fld.name, fld.type", {"lo": lo, "hi": hi},
     ).result_set:
         fields_by_tid[str(tid)].append(RawField(name=str(fname), type=str(ftype) if ftype is not None else ""))
-    for tid, label, tname, tparams, aliased, alias_specialization, scope_id, uses, qualified in _distinct_rows(ro_rows_chunked(
+    for tid, label, tname, tparams, aliased, alias_specialization, scope_id, uses, dotted in _distinct_rows(ro_rows_chunked(
         writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Struct OR t:Enum OR t:Interface OR t:TypeAlias) "
         f"OPTIONAL MATCH (scope)-[:HAS_TYPE]->(t) "
         f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.type_parameters, t.aliased, t.alias_specialization, "
-        f"scope.id, t._uses, t.qualified_name",
+        f"scope.id, t._uses, CASE WHEN scope:Module THEN scope.qualified_name END",
         {"fids": seed_file_ids}, "fids",
     )):
         if ".externtype." in str(tid):
@@ -732,8 +737,11 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
             scope_id=str(scope_id) if scope_id is not None else "",
             # the imports a struct's field types / an alias's target read (`_uses`), so they resolve as in a full ingest
             uses=[str(u) for u in uses] if uses else (),
-            # its full path, so an emit method on it is named as a full ingest would
-            qualified=str(qualified) if qualified is not None else "",
+            # its full path, so an emit method on it is named as in a full ingest. Built from its scope, not
+            # read from the type: a graph older than the property has none there.
+            qualified=resolution._qualified(
+                crate_names.get(resolution._scope_parts(str(scope_id))[0], ""), dotted, str(tname))
+            if scope_id is not None else "",
         ))
 
     # Free functions defined by the surviving files -> name -> [(func_id, scope_id)] (scope = the

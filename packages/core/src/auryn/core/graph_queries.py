@@ -2334,6 +2334,29 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
     return []
 
 
+def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, set[str]]:
+    """For each (bare name, reference ending in it), the ids find_symbol's qualified-name and name tiers
+    find for the reference, external placeholders left out as resolve_hits does. One query for them all."""
+    rows = graph.ro_query(
+        f"MATCH (n:Entity) WHERE n.name IN $names AND {_LABEL_EXCLUSION} "
+        "RETURN n.name, n.id, coalesce(n.qualified_name, ''), n.resolved",
+        {"names": sorted({name for name, _ref in refs})}, timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set if refs else []
+    named: dict[str, list[tuple[str, str]]] = {}
+    external: set[str] = set()
+    for name, node_id, qualified, resolved in rows:
+        named.setdefault(name, []).append((node_id, qualified))
+        if is_external({"id": node_id, "resolved": resolved}):
+            external.add(node_id)
+    found: dict[str, set[str]] = {}
+    for name, ref in refs:
+        same = named.get(name, [])
+        ids = ({i for i, q in same if q == ref} or ({i for i, _q in same} if ref == name else set())
+               or {i for i, q in same if q.endswith(("." + ref, ":" + ref))})
+        found[ref] = (ids - external) or ids
+    return found
+
+
 def walk_levels(
     graph: Graph,
     node_id: str,
