@@ -17,6 +17,9 @@ ingest writes one). A session opened in a plain folder above several repos that 
 into one shared graph (`--graph-name`) gets that graph: a multi-repo workspace, where the agent
 starts above the repos. This never contacts FalkorDB, so it stays fast, and it never fails: any
 error means "print nothing", exit 0.
+
+Codex runs the same hook from ~/.codex/hooks.json, as `hook session-start --agent codex`: its event
+has the same fields, and it adds the `additionalContext` of the printed JSON to the session.
 """
 
 from __future__ import annotations
@@ -157,10 +160,27 @@ def graph_name_for(cwd: Path) -> str | None:
     return default_graph_name(root)
 
 
-def note(root: Path) -> str:
+def _codex_note() -> str:
+    """Codex's rule: the one call that answers each kind of question. The find -> explore -> hydrate
+    steps of Claude Code's note made Codex spend ~40% more tokens than no note, for the same answers.
+    `ask` needs a symbol's name, and doesn't know subtypes, so those go to other tools. It leaves out
+    the folder's name, which whoever made the repo chose and Codex would read as part of the rule."""
+    return (
+        "[auryn] This repository has an Auryn code graph. For a question about a function or class you can "
+        "name (who calls it, what it calls, what a change to it affects, how it reaches another), make "
+        "one mcp__auryn__ask call in plain words: it returns the lines and code. For subclasses or "
+        "implementers, call mcp__auryn__related with edge_types; when you don't know the name, "
+        "mcp__auryn__search_code. Open files only for lines the answer doesn't show. Plain text "
+        "searches don't need the graph."
+    )
+
+
+def note(root: Path, agent: str | None = None) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts."""
+    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex has its own."""
+    if agent == "codex":
+        return _codex_note()
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
@@ -182,22 +202,24 @@ def _session_cwd(stdin_text: str) -> Path:
     return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
-def session_start(stdin_text: str = "") -> str:
+def session_start(stdin_text: str = "", agent: str | None = None) -> str:
     """The text to print for a SessionStart event ('' when the repo has no graph). Never raises."""
     try:
         found = registered_graph(_session_cwd(stdin_text))
-        return note(found[0]) if found else ""
+        return note(found[0], agent) if found else ""
     except Exception:
         return ""
 
 
-def main() -> int:
+def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook session-start`: always exits 0."""
     try:
         text = sys.stdin.read() if not sys.stdin.isatty() else ""
     except Exception:
         text = ""
-    out = session_start(text)
+    out = session_start(text, agent)
+    if out and agent == "codex":  # Codex takes plain output starting with "[" for broken JSON, and drops it
+        out = json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_EVENT, "additionalContext": out}})
     if out:
         try:
             sys.stdout.write(out + "\n")
@@ -207,7 +229,7 @@ def main() -> int:
     return 0
 
 
-# -- registration in Claude Code's settings.json ---------------------------------------------
+# -- registration in Claude Code's settings.json and Codex's hooks.json (same shape) ----------
 
 _HOOK_EVENTS = frozenset({HOOK_ARGS[-1], "pre-tool-use"})  # the events we register under `auryn hook`
 
@@ -219,19 +241,25 @@ def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_A
     return base + list(event_args)
 
 
-def hook_entries(server_command: list[str]) -> dict[str, dict]:
-    """The settings.json entries `auryn install` adds, keyed by hook event: the SessionStart
-    note, and the PreToolUse nudge on the first search (core/nudge_hook.py)."""
+def hook_entries(server_command: list[str], agent: str | None = None) -> dict[str, dict]:
+    """The entries `auryn install` adds, keyed by hook event: the SessionStart note, and the
+    PreToolUse nudge on the first search (core/nudge_hook.py). `agent="codex"` makes the Codex
+    ones: the commands name the agent, and the matcher only the tools Codex has (it runs every
+    search in the shell, which its hooks call `Bash`)."""
     import shlex
 
     from auryn.core import nudge_hook
 
+    extra = ("--agent", agent) if agent else ()
+    matcher = nudge_hook.CODEX_MATCHER if agent == "codex" else nudge_hook.MATCHER
+
     return {
         HOOK_EVENT: {"hooks": [{"type": "command", "timeout": 10,
-                                "command": shlex.join(hook_command(server_command))}]},
-        nudge_hook.HOOK_EVENT: {"matcher": nudge_hook.MATCHER,
+                                "command": shlex.join(hook_command(server_command, HOOK_ARGS + extra))}]},
+        nudge_hook.HOOK_EVENT: {"matcher": matcher,
                                 "hooks": [{"type": "command", "timeout": 5,
-                                           "command": shlex.join(hook_command(server_command, nudge_hook.HOOK_ARGS))}]},
+                                           "command": shlex.join(hook_command(
+                                               server_command, nudge_hook.HOOK_ARGS + extra))}]},
     }
 
 
@@ -253,10 +281,9 @@ def _is_our_command(command) -> bool:
         return True
     # module form: `<python> -m auryn hook <event>` -- the `-m auryn` is what makes it an invocation
     # rather than a mention (a user's `echo auryn hook ...` has no preceding `-m auryn`).
-    return any(
-        toks[i] == "-m" and toks[i + 1] == "auryn" and toks[i + 2] == "hook" and toks[i + 3] in _HOOK_EVENTS
-        for i in range(len(toks) - 3)
-    )
+    # Only the interpreter's flags may come before it: `echo python -m auryn hook ...` is a mention too.
+    m = next((i for i, tok in enumerate(toks[1:], 1) if tok == "-m" or not tok.startswith("-")), len(toks))
+    return toks[m:m + 3] == ["-m", "auryn", "hook"] and len(toks) > m + 3 and toks[m + 3] in _HOOK_EVENTS
 
 
 def _strip_ours(entry):
@@ -275,8 +302,8 @@ def _strip_ours(entry):
 
 
 def add_to_settings(settings: dict, entries: dict[str, dict]) -> dict:
-    """Merge our hook entries ({event: entry}) into a Claude Code settings dict. Idempotent: an
-    earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
+    """Merge our hook entries ({event: entry}) into a Claude Code settings or Codex hooks dict.
+    Idempotent: an earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
     sharing the same group -- is kept."""
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
