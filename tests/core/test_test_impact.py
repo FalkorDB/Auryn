@@ -3166,27 +3166,6 @@ def test_a_test_defined_inside_a_test_is_not_a_test_of_its_own(graph, tmp_path):
     assert test_impact._tests_in_files(graph, spans, ["tests/sync/test_new.py"]) == ["tests/sync/test_new.py::test_outer"]
 
 
-def test_a_function_inside_a_new_test_in_a_measured_module_is_not_reported_uncovered(graph, tmp_path):
-    """A new test_outer, in a test module a coverage run measured (its helper ran), defining and
-    calling test_inner: test_outer runs, and test_inner is code it runs -- not code no test runs
-    (which --fail-on-uncovered fails on)."""
-    old = "def _two():\n    return 2\n\n\ndef test_old():\n    assert _two()\n"
-    root = tmp_path / "proj"
-    (root / "tests").mkdir(parents=True)
-    (root / "tests" / "test_old.py").write_text(old)
-    repo = git.Repo.init(str(root), initial_branch="main")
-    repo.git.add(A=True)
-    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
-    _ingest(graph, root)
-    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2, 6}}})
-    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
-    (root / "tests" / "test_old.py").write_text(
-        old + "\n\ndef test_outer():\n    def test_inner():\n        pass\n\n    test_inner()\n")
-    _ingest(graph, root)
-    sel = test_impact.select_tests(graph, {"tests/test_old.py": [(7, 13)]}, str(root), old_root=str(tmp_path / "old"))
-    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["tests/test_old.py::test_outer"], [], [])
-
-
 def test_an_inherited_test_below_a_folder_that_is_no_package_runs_under_its_subclass(graph, tmp_path):
     """A test method TestSub inherits, in tests/sync/ (a package) under tests/ (none): it runs as
     `...::TestSub::test_a` too, though the class is named from tests/sync/ (`sync.test_inh.TestSub`)."""
@@ -3237,6 +3216,16 @@ def test_a_new_function_inside_a_test_the_runner_wont_take_stays_reported(graph,
     sel = _measured_test_module(graph, tmp_path, old, _OUTER.format(1), [(10, 12)],
                                 test_list=["tests/test_old.py::test_old"])
     assert "tests/test_old.py::test_outer" not in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_a_new_function_inside_a_test_that_never_calls_it_stays_reported(graph, tmp_path):
+    """A new function inside test_outer that test_outer never calls: test_outer runs, but nothing
+    shows the function does -- still reported. (The graph has no CALLS from a function to one it
+    defines, so a function inside a test is reported whether or not the test calls it.)"""
+    old = _OUTER.replace("    def _inner():\n        return {}\n\n", "")
+    sel = _measured_test_module(graph, tmp_path, old, _OUTER.format(1), [(10, 12)])
+    assert "tests/test_old.py::test_outer" in sel.tests
     assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
 
 

@@ -3327,28 +3327,6 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # (function id or None for the file's top-level code, its file, whether anything imports it)
     unreached: list[tuple[str | None, str, bool]] = []
 
-    props: dict[str, tuple] = {}  # a changed function's (is_test, test_ids), once known
-
-    def run_by_enclosing_test(fid: str) -> bool:
-        """A new function defined inside a test that will run: code that test runs (_nested), not
-        code no test runs. An existing one keeps its report: its test running (the edit is within
-        its lines) doesn't show the function is called."""
-        s = changed_spans.get(fid)
-        file_spans = spans.get(s.path, ()) if s else ()
-        if s is None or not _nested(s, file_spans):
-            return False
-        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
-            return False
-        for o in file_spans:
-            if o.id == s.id or not (o.lo <= s.lo and s.hi <= o.hi) or _nested(o, file_spans):
-                continue
-            is_test, tids = props.get(o.id, (None, None))
-            rids = list(tids or ()) if is_test else _guessed_test_ids(o, file_spans) if looks_like_test(o) else []
-            rids += listed.by_node.get(o.id, []) if listed is not None else []
-            if any(r in sel.tests and live(r) and _runnable(r, listed) for r in rids):
-                return True
-        return False
-
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
         already_runs = {path: runs_tests_in(path, sel.tests) for _, path, _ in unreached}
@@ -3362,7 +3340,6 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # Imports and folder fallbacks select candidates without showing the helper runs.
             if fid is not None and path not in directly_runs:
                 sel.uncovered.append(fid)
-        sel.uncovered = [u for u in sel.uncovered if not run_by_enclosing_test(u)]
         return _drop_unlisted(_drop_gone(sel, gone), listed)
 
     for path, ranges in changed.items():
@@ -3525,7 +3502,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     if not changed_spans:
         return finish()
     ids = list(changed_spans)
-    props.update((r[0], (r[1], r[2])) for r in graph.ro_query(
+    props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
     # code that runs once per process: its coverage names only the first test to reach it
     for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
