@@ -154,6 +154,7 @@ class _Callable:
     # edges, so retargeting P re-resolves this method's file (each alias is a reverse-dependency handle)
     uses: tuple[str, ...] = ()  # the enclosing scope's `use` paths: `use crate::util as u; u::f()`
     qualified: str = ""  # `crate::module::function` | `crate::module::Type::method` (`_qualified`)
+    visible_in: str | None = None  # a method's `_visible_in`
 
 
 @dataclass
@@ -200,7 +201,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self, visible_in)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -459,10 +460,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
-    # name -> (owner_id, mid, owner_name, param_count, takes_self) -- param_count excludes `self`,
+    # name -> (owner_id, mid, owner_name, param_count, takes_self, visible_in) -- param_count excludes `self`,
     # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
     # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
-    method_index: dict[str, list[tuple[str, str, str, int, bool]]] = defaultdict(list)
+    method_index: dict[str, list[tuple[str, str, str, int, bool, str | None]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -473,7 +474,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.parameters])
             callables.append(_Callable(mid, "Method", e.scope_id, e.type_id, e.kind, e.type_id, m, file_id=e.file_id,
                                        uses=e.uses, qualified=f"{e.qualified}::{m.name}"))
-            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated))
+            method_index[m.name].append((e.type_id, mid, e.name, len(m.parameters), not m.is_associated, None))
 
     # impl-block methods bind to their resolved target type (the impl block's own file DEFINES them).
     # An impl whose `Self` type is NOT a project type -- `impl LocalTrait for orx_tree::DynNode` --
@@ -516,13 +517,15 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         impl_methods.append((owner, impl, impl_file_id, impl_scope_id, impl_uses))
         for m in impl.methods:
             mid = _impl_method_id(owner.type_id, impl, m, walk)
+            visible = _visible_in(impl, m, impl_scope_id)
             # The method's body reads names from the impl block's own module, which need not be its
             # type's (`impl a::Cfg` in `b`): identity stays the owner's, scope is the block's (#860).
             callables.append(_Callable(mid, "Method", impl_scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
                                        impl_alias_ids=walk.via, uses=impl_uses,
-                                       qualified=f"{owner.qualified}::{m.name}"))
-            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated))
+                                       qualified=f"{owner.qualified}::{m.name}", visible_in=visible))
+            method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated,
+                                         visible))
 
     # free functions.
     for scope_id, scope_label, fid, fn, uses in c.funcs:
@@ -860,10 +863,13 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # internal, hidden from query output; None, not absent, when empty, so a resync clears a stale list.
         RESOLUTION_REFS: resolution_refs_value(path_refs),
     }
-    if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
-        props["linkage_key"] = linkage_key
+    # ADR 0004: a `pub` callable is externally visible -> cross-repo key. None otherwise, not absent: the
+    # writer merges properties, so only a null clears the key of a callable that stops being `pub`.
+    props["linkage_key"] = linkage_key
     if cal.label == "Method":
-        props.update(is_associated=fn.is_associated, self_kind=fn.self_kind, has_body=fn.has_body)
+        # `_visible_in`: hidden, for a resync's seed; None, not absent, so a method made `pub` clears it
+        props.update(is_associated=fn.is_associated, self_kind=fn.self_kind, has_body=fn.has_body,
+                     _visible_in=cal.visible_in)
         yield GraphNode("Method", {"id": cal.id}, props)
         yield GraphEdge("HAS_METHOD", cal.owner_label, {"id": cal.owner_id}, "Method", {"id": cal.id})
     else:
@@ -1179,6 +1185,31 @@ def _specialized_tie(cands, name: str, refs: set[str] | None) -> bool:
     if refs is not None:
         refs.update(f"{c[2]}::{name}" for c in cands)
     return True
+
+
+def _visible_in(impl: RawImpl, method: RawFunction, scope_id: str) -> str | None:
+    """The scope (crate or module id) an impl block's method can be called in, `scope_id` being the block's
+    own; None when nothing limits it: a `pub` method, a trait's (the trait decides), or a path not read here."""
+    written = method.visibility
+    if impl.trait_name or written == "pub":
+        return None
+    path = "self" if written == "private" else written.removeprefix("pub(").removesuffix(")").strip()
+    return _module_scope_of([s.strip() for s in path.removeprefix("in ").split("::")], scope_id)
+
+
+def _can_call(scope_id: str, visible_in: str | None, path_modules) -> bool:
+    """Whether code in the module or crate `scope_id` can name a method visible in `visible_in`: that scope
+    and everything nested in it. `path_modules`: the scopes loaded through `#[path]`, whose ids don't tell
+    their place in the module tree -- nothing is ruled out from or for those."""
+    if visible_in is None or _in_scope(scope_id, visible_in):
+        return True
+    return any(_in_scope(s, loaded) for loaded in path_modules for s in (scope_id, visible_in))
+
+
+def _in_scope(scope_id: str, outer: str) -> bool:
+    if scope_id == outer:
+        return True
+    return scope_id.startswith(outer + ("." if _scope_parts(outer)[2] else "/module/"))
 
 
 def _method_on_type(type_id: str, name: str, method_index, refs: set[str] | None = None) -> tuple[str | None, bool]:
@@ -1508,7 +1539,7 @@ def _qualified_function_candidates(segs, cands, project_modules, caller_crate_id
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index,
                   method_index, project_modules, caller_crate_id: str = "", path_refs: set[str] | None = None,
-                  workspace_crates=frozenset(), bindings=()):
+                  workspace_crates=frozenset(), bindings=(), path_modules=()):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize).
@@ -1705,12 +1736,15 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         # (#872). `param_count` excludes `self`, matching `arg_count`'s receiver exclusion.
         picked = [cand for cand in picked if cand[3] == call.arg_count]
     if path_refs is not None:
-        # The outcome rests on every project method named `name` (their ids and shapes), wherever it
+        # The outcome rests on every project method named `name` (their ids, shapes and visibility), wherever it
         # is defined: adding, removing or reshaping one can bind, unbind or retarget this call with no
         # edge of it removed. incremental._unknown_receiver_caller_files pulls callers by this ref.
         path_refs.add(f"*::{call.name}")
+    # A method the caller can't name (private to another module) can't be the target either: a foreign
+    # crate's `node.data()` must not edge to the project's one, private `data`.
+    picked = [cand for cand in picked if _can_call(cal.scope_id, cand[5], path_modules)]
     if not picked:
-        return None  # every same-named project method has the wrong shape -> drop, don't guess
+        return None  # no same-named project method has the right shape and is callable here -> drop, don't guess
     std_arities = _STD_METHOD_ARITIES.get(call.name)
     if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
         # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
@@ -1815,7 +1849,7 @@ def _resolve_calls(cal: _Callable, type_fields, type_index, function_index, meth
             bindings.append(_Binding(bound, target, parent_bound,
                                      *_bind_type(target, type_index, project_modules, path_parents)))
         hit = _resolve_call(call, cal, receiver_types, type_index, function_index, method_index,
-                            project_modules, caller_crate_id, path_refs, workspace_crates, bindings)
+                            project_modules, caller_crate_id, path_refs, workspace_crates, bindings, path_parents)
         for alias_id in _call_alias_deps(bindings):
             if alias_id not in emitted:
                 emitted.add(alias_id)
