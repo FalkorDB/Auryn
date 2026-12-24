@@ -80,13 +80,17 @@ def select(selected: list[str], run_all: bool, changed: list[str] | None) -> lis
 
 def changed_files(base: str, head: str) -> list[str] | None:
     """The files the change touches, both sides of a rename; None when git can't tell."""
-    res = subprocess.run(["git", "diff", "--name-status", "-M", base, head], capture_output=True, text=True,
-                         check=False)
+    # NUL-separated: no quoting of unusual names (git C-quotes a non-ASCII one otherwise)
+    res = subprocess.run(["git", "diff", "--name-status", "-M", "-z", base, head], capture_output=True, check=False)
     if res.returncode != 0:
         return None
+    fields = [f.decode("utf-8", "surrogateescape") for f in res.stdout.split(b"\0")]
     files: list[str] = []
-    for line in res.stdout.splitlines():
-        files += line.split("\t")[1:]
+    i = 0
+    while i < len(fields) and fields[i]:
+        n = 2 if fields[i][0] in "RC" else 1  # a rename or copy names both sides
+        files += fields[i + 1:i + 1 + n]
+        i += 1 + n
     return files
 
 

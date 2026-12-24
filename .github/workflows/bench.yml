@@ -222,16 +222,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          EVENT_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
         run: |
           [ -f head.json ] || { echo "::error::the PR couldn't be measured (see the measure (head) job)"; exit 1; }
           base_arg=""
           [ -f base.json ] && base_arg="--base base.json"
           accept=""
           if [ -n "$PR" ]; then
-            # the labels now; the event's (as the run started) if the API can't say
-            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' || echo "$EVENT_LABELS")
-            if grep -qx perf-regression-accepted < <(tr ' ' '\n' <<<"$labels"); then accept=--accept; fi
+            # the labels as they are now, one per line (a re-run after labelling sees the label)
+            if labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name'); then
+              if grep -qxF perf-regression-accepted <<<"$labels"; then accept=--accept; fi
+            else
+              echo "::warning::couldn't read the pull request's labels: a perf-regression-accepted label is not applied"
+            fi
           fi
           python3 benchmarks/ci/compare.py $base_arg --head head.json \
             --summary "$GITHUB_STEP_SUMMARY" --history history.json $accept

@@ -89,7 +89,11 @@ def _git(*args: str) -> str:
 def _corpus() -> Path:
     corpus = Path(os.environ.get("BENCH_CORPUS") or Path.home() / "bench-corpus").resolve()
     if not (corpus / "main").is_dir():
-        subprocess.run([sys.executable, str(HERE / "corpus.py"), str(corpus)], check=True, stdout=subprocess.DEVNULL)
+        # one fetch, whatever the number of stages recorded at once
+        with _locked(corpus.parent / f".{corpus.name}.lock"):
+            if not (corpus / "main").is_dir():
+                subprocess.run([sys.executable, str(HERE / "corpus.py"), str(corpus)], check=True,
+                               stdout=subprocess.DEVNULL)
     return corpus
 
 

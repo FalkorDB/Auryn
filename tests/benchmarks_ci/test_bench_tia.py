@@ -202,3 +202,23 @@ def test_a_whole_suite_run_for_other_jobs_files_reads_the_scoped_selection(tmp_p
     assert json.loads(capsys.readouterr().out) == ALL   # files unknown
     assert bench_stages.main([*args[:-4], "--run-all-files", "x/pyproject.toml", "--action-ok", "false"]) == 0
     assert json.loads(capsys.readouterr().out) == ALL
+
+
+def test_changed_files_reads_unusual_names_as_they_are(tmp_path, monkeypatch):
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                       capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "keep.txt").write_text("x\n")
+    git("add", "-A")
+    git("commit", "-qm", "a")
+    name = tmp_path / "packages" / "core" / "src" / "café.py"
+    name.parent.mkdir(parents=True)
+    name.write_text("x = 1\n")
+    git("add", "-A")
+    git("commit", "-qm", "b")
+    monkeypatch.chdir(tmp_path)
+    changed = bench_stages.changed_files("HEAD^", "HEAD")
+    assert changed == ["packages/core/src/café.py"]
+    assert bench_stages.select([], False, changed) == ALL  # Auryn's Python, no stage: every stage
