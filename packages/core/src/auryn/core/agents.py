@@ -300,9 +300,12 @@ class CodexCli:
             return None
         return str(path)
 
-    def _remove_hooks(self, path: Path) -> None:
+    def _remove_hooks(self, recorded: str | None) -> None:
+        """Take our hooks out of the file install recorded. Failing there is an error, so uninstall keeps
+        the agent on record to retry. With no file recorded, none were written: just look, best-effort."""
         from auryn.core import session_hook
 
+        path = Path(recorded) if recorded else self._hooks_file()
         try:
             data = _read_config(path)
             if not session_hook.remove_from_settings(data):
@@ -312,6 +315,8 @@ class CodexCli:
             else:  # it held only our hooks
                 path.unlink()
         except (RuntimeError, OSError) as e:
+            if recorded:
+                raise
             logger.warning("Skipped removing the Codex session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
@@ -341,7 +346,7 @@ class CodexCli:
         finally:
             if reg.skill_path:
                 _remove_skill(Path(reg.skill_path))
-            self._remove_hooks(Path(reg.config_path) if reg.config_path else self._hooks_file())
+            self._remove_hooks(reg.config_path)
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─

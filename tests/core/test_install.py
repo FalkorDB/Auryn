@@ -591,6 +591,23 @@ def test_codex_uninstall_uses_the_profile_it_installed_into(tmp_path, monkeypatc
     assert (other / "hooks.json").exists()
 
 
+def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path):
+    from auryn.core.app_config import Config, load_config, save_config
+    from auryn.core.install import do_uninstall
+
+    hooks_file = tmp_path / "codex-home" / "hooks.json"
+    cx = _codex()
+    save_config(Config(agents=(cx.register(["/py", "-m", "auryn", "mcp"]),)))
+    good = hooks_file.read_text()
+    hooks_file.write_text("// a comment\n" + good)
+    assert do_uninstall(adapters=[cx]).agents == ()
+    assert [a.name for a in load_config().agents] == ["codex"]
+
+    hooks_file.write_text(good)  # the user fixed the file: a second uninstall finishes
+    assert [a.name for a in do_uninstall(adapters=[cx]).agents] == ["codex"]
+    assert load_config().agents == () and not hooks_file.exists()
+
+
 def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
     from auryn.core.agents import CodexCli
 
