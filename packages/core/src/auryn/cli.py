@@ -1967,6 +1967,7 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
     import dataclasses
 
     from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
     from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
@@ -2009,9 +2010,11 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
         # which failed, so a failed background pass is surfaced like an inline one (#857).
         embed = "inline" if host else None
         writer = GraphWriter(connect(config))
-        with _surfaced_background_deep() as bg:
+        filters = (reg.ingest_filters() or {}) if reg else {}
+        # Keep the recorded dependency policy in effect until the deep threads have joined.
+        with ingest_deps_override(reg.include_deps if reg else None), _surfaced_background_deep() as bg:
             report = ingest_directory(writer, str(root), project_name=project, deep=deep,
-                                      auto_install=False, embed=embed, defer_embed=True)
+                                      auto_install=False, embed=embed, defer_embed=True, **filters)
     embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)

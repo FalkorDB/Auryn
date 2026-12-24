@@ -23,10 +23,10 @@ Note on `satisfied_linkage_keys` (left None, unlike C/Go): Rust's fast resolver 
 bare/name-based call rather than materializing a placeholder, and a cross-module/crate placeholder's
 id embeds the caller-written path (`extern://rust/a::b::f`) which a definer can't predict -- so the
 linkage-key placeholder-satisfaction closure doesn't fit. Cross-repo re-binding still works via the
-standard reconcile/demote path (ADR 0004). The only uncovered case is an *untouched* caller whose
-name-based call would newly resolve to a like-named callee added in another file this sync -- the
-deep rust-analyzer pass's job; every corpus transition edits the caller alongside its callee (as a
-full recompute would see it), so the differential oracle stays exact.
+standard reconcile/demote path (ADR 0004). An *untouched* caller whose dropped call would newly resolve
+to a callee added in another file this sync is pulled by the name it recorded when the call bound
+nothing (core RESOLUTION_REFS, `resolution._resolve_call`) -- once the caller has been read by a resolver
+that records it; a graph built before keeps missing it until the caller's file is next re-read.
 """
 
 from __future__ import annotations
@@ -436,9 +436,13 @@ def _unknown_receiver_caller_files(writer: GraphWriter, proj_id: str, emit_raws,
                         "", m.name, [p.type for p in m.parameters], trait_name=impl.trait_name,
                         specialization=(impl.self_specialization, impl.trait_specialization, *specs)), m,
                         resolution._reach(m.visibility, resolution._restricted_scope(impl, m, scope_id)))
-    names = {key[0] for fid in before.keys() | after.keys() for key in before[fid] | after[fid]
-             if before[fid][key] != after[fid][key]}
-    out = resolution_ref_caller_files(writer, proj_id, {f"*::{n}" for n in names})
+    changed = {key[:2] for fid in before.keys() | after.keys() for key in before[fid] | after[fid]
+               if before[fid][key] != after[fid][key]}
+    names = {name for name, _ in changed}
+    # A typed call that bound nothing recorded `Owner::name`. _specialized_caller_files pulls those for
+    # impl methods; a method declared in a trait (`trait Bag { fn frob(&self) {} }`) is only seen here.
+    out = resolution_ref_caller_files(
+        writer, proj_id, {f"*::{n}" for n in names} | {f"{owner}::{name}" for name, owner in changed})
     # A method a file newly takes an existing id for (`impl Cs<u16>` respelled `Cs<u8>` beside an
     # untouched `impl Cs<u8>`, cfg alternatives) is one node with several definers, written by the
     # first in path order. The engine's co-definer closure only sees ids a file defined BEFORE the edit,
