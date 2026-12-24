@@ -43,9 +43,10 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > files.txt \
             || { echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; }   # can't tell: measure
-          # no code: docs, Markdown, the license, and CI files other than this workflow
+          # no code: docs, Markdown, the license, and CI files -- but this workflow or anything under
+          # benchmarks/ (its Markdown too) always measures
           if [ "$(wc -l < files.txt)" -lt 3000 ] && ! grep -vE '\.(md|markdown|mdx|rst)$|^docs/|^LICENSE|^\.gitignore$|^\.github/' files.txt | grep -q . \
-             && ! grep -qxF '.github/workflows/bench.yml' files.txt; then
+             && ! grep -qE '^\.github/workflows/bench\.yml$|^benchmarks/' files.txt; then
             echo "code=false" >> "$GITHUB_OUTPUT"; echo "No code changed: not measured."
           else
             echo "code=true" >> "$GITHUB_OUTPUT"

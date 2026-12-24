@@ -4,7 +4,7 @@
     shard_tests.py pick  SELECTED|-  N  ->  runner N's test ids (or files), one per line (N=1 in place)
     shard_tests.py durations JUNIT.xml  ->  {test id: seconds} as JSON, from a pytest run's JUnit report
 
-SELECTED is the selection, one test id per line; `-` means the whole suite (every tests/**/test_*.py,
+SELECTED is the selection, one test id per line; `-` means the whole suite (every tests/**/test_*.py and *_test.py, pytest's patterns,
 less $EXCLUDED). Tests stay with their file, so a module's fixtures run on one runner only.
 
 What a test is expected to take comes from $DURATIONS (the `durations` JSON of main's last full run,
@@ -27,6 +27,7 @@ MAX_RUNNERS = 4        # never more, however long the run
 WORKERS = 2            # pytest -n on each runner: each worker runs an embedded FalkorDB (tests.yml)
 STARTUP_SECONDS = 40   # what a new runner costs before its first test: a checkout and a uv sync
 DEFAULT_SECONDS = 0.2  # a test's run time when no run has timed any
+MIN_GAIN_SECONDS = 5   # what one more runner must take off the expected time: estimates are no finer
 
 Weights = dict[str, tuple[float, float]]  # {file: (its tests' seconds, its longest test's seconds)}
 
@@ -59,9 +60,13 @@ def runners_for(files: Weights) -> int:
     """How many new runners make the testing time shortest, by the tests' weights and a runner's
     start-up: 0 (in place) to MAX_RUNNERS, never more than files. A tie goes to fewer runners. A
     selection that runs in 5 s stays in place; one held up by one long file gets no runners that
-    cannot shorten it."""
-    options = range(0, min(MAX_RUNNERS, len(files)) + 1)
-    return min(options, key=lambda n: (round(wall_seconds(files, n), 1), n))
+    cannot shorten it. More runners must take MIN_GAIN_SECONDS off, or the fewer win."""
+    best, best_wall = 0, wall_seconds(files, 0)
+    for n in range(1, min(MAX_RUNNERS, len(files)) + 1):
+        wall = wall_seconds(files, n)
+        if wall <= best_wall - MIN_GAIN_SECONDS:  # more runners only for a real gain
+            best, best_wall = n, wall
+    return best
 
 
 def _excluded() -> set[str]:
@@ -89,7 +94,7 @@ def _units(selected: str) -> dict[str, list[str]]:
         return units
     files = subprocess.run(["git", "ls-files", "-z", "tests"], capture_output=True, check=True,
                            text=True).stdout.split("\0")
-    return {p: [p] for p in files if re.search(r"(^|/)test_[^/]*\.py$", p) and p not in _excluded()}
+    return {p: [p] for p in files if re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", p) and p not in _excluded()}
 
 
 def _weights(units: dict[str, list[str]], whole: bool) -> Weights:
