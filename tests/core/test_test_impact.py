@@ -3101,6 +3101,53 @@ def test_a_test_id_takes_its_module_from_the_node_not_from_a_repeated_name(graph
     assert ids == [f"{path}::Test_test::test_one", f"{path}::test_two"]
 
 
+def _new_test_module(graph, tmp_path, files, new_path, new_text):
+    """A repository with `files` (committed, ingested, a test recorded), then the new test module
+    `new_path`: what `select_tests` picks for it, given only the new file's lines."""
+    root = tmp_path / "proj"
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / new_path).parent.mkdir(parents=True, exist_ok=True)
+    (root / new_path).write_text(new_text)
+    _ingest(graph, root)
+    return test_impact.select_tests(graph, {new_path: [(1, new_text.count("\n"))]}, str(root),
+                                    old_root=str(tmp_path / "old"))
+
+
+@pytest.mark.parametrize("top", ["", "a-b/"])
+def test_a_new_test_whose_module_two_path_suffixes_fit_still_runs(graph, tmp_path, top):
+    """test_x/method/test_x.py in packages test_x and test_x.method: its node id
+    `test_x.method.test_x.func.test_one()` also reads as module `test_x` and method `test_x`. The
+    whole path wins when it fits (the root is the package root); when it doesn't (`a-b/` above the
+    packages) and two suffixes still fit, the test runs by its file rather than not at all."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", f"{top}test_x/__init__.py": "",
+             f"{top}test_x/method/__init__.py": ""}
+    new = f"{top}test_x/method/test_x.py"
+    sel = _new_test_module(graph, tmp_path, files, new, "def test_one():\n    pass\n")
+    assert sorted(sel.tests) == [f"{new}::test_one" if not top else new] and sel.run_all == []
+
+
+def test_a_test_defined_inside_a_test_is_not_a_test_of_its_own(graph, tmp_path):
+    """pytest collects no function defined inside another: `test_inner` within `test_outer` is code
+    `test_outer` runs, not `...::test_outer::test_inner` (an id pytest refuses), and not a reason
+    for the folder's tests either."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "tests/sync/__init__.py": "",
+             "tests/sync/test_mid.py": "def test_mid():\n    pass\n"}
+    sel = _new_test_module(graph, tmp_path, files, "tests/sync/test_new.py",
+                           "def test_outer():\n    def test_inner():\n        pass\n\n    test_inner()\n")
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["tests/sync/test_new.py::test_outer"], [], [])
+    # nor do a folder's tests name it (the fallbacks list them so)
+    spans = test_impact.callable_spans(graph)
+    assert test_impact._tests_in_files(graph, spans, ["tests/sync/test_new.py"]) == ["tests/sync/test_new.py::test_outer"]
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""

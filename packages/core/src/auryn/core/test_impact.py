@@ -282,8 +282,9 @@ def _python_module_of(span: Span) -> str | None:
     """The dotted module a Python function's file is, as its node id names it: from the top of its
     package, which may be below the root (tests/ with no __init__.py names tests/sync/test_x.py
     `sync.test_x`). Of the path's dotted suffixes, the one the id spells before a `.class.`,
-    `.func.` or `.method.` (python ids.py); None when more than one fits -- a wrong id is worse
-    than none. An id of another shape: the whole path, as before."""
+    `.func.` or `.method.` (python ids.py). The whole path when it fits (the root is the package
+    root); else None when more than one fits -- a wrong id is worse than none (the caller runs the
+    file). An id of another shape: the whole path, as before."""
     parts = span.path[:-3].split("/")
     marker = "/module/"
     if marker not in span.id:
@@ -291,7 +292,26 @@ def _python_module_of(span: Span) -> str | None:
     rest = span.id.rsplit(marker, 1)[1]  # (a module, class or function name holds no "/")
     fits = [m for m in (".".join(parts[i:]) for i in range(len(parts)))
             if rest.startswith(tuple(f"{m}.{kind}." for kind in ("class", "func", "method")))]
+    if ".".join(parts) in fits:
+        return ".".join(parts)
     return fits[0] if len(fits) == 1 else None
+
+
+def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
+    """Defined inside another function or method (a closure, a class within a function): no
+    runner collects it as a test of its own -- it is code the enclosing function runs."""
+    return any(o.id != span.id and o.lo <= span.lo and span.hi <= o.hi and (o.lo, o.hi) != (span.lo, span.hi)
+               for o in file_spans)
+
+
+def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
+    """The runner id of a test the coverage map has not seen yet, by its name; a Python test whose
+    id is unclear (two module names fit its node) runs by its file, rather than not at all. And
+    for a function defined inside another, which is no test of its own: none."""
+    if _nested(span, file_spans):
+        return []
+    rid = runner_id_for(span)
+    return [rid] if rid else [span.path] if span.path.endswith(".py") else []
 
 
 def runner_id_for(span: Span) -> str | None:
@@ -2124,7 +2144,8 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
                                               "RETURN m.id, m.test_ids", files)
                if in_project(mid, project) for r in tids or ()] if files else []
-    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s) for rid in [runner_id_for(s)] if rid]
+    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s)
+                    for rid in _guessed_test_ids(s, spans[f])]
     jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
@@ -3511,10 +3532,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if rids:
                 select_direct_tests(rids, "new test")
                 continue
-        if guess and looks_like_test(s):
-            rid = runner_id_for(s)
-            if rid:
-                select_direct_tests([rid], "new test")
+        # (a function defined inside a test is code that test runs: as any new code, below)
+        if guess and looks_like_test(s) and not _nested(s, spans.get(s.path, ())):
+            rids = _guessed_test_ids(s, spans.get(s.path, ()))
+            if rids:
+                select_direct_tests(rids, "new test")
             else:  # a test with no runner id would be dropped without a word: flag it
                 sel.uncovered.append(fid)
             select_direct_tests(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
