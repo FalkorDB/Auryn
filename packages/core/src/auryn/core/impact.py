@@ -179,16 +179,7 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     it -- a graph indexed from a subfolder stores its paths that way. Raises CalledProcessError
     if git fails."""
     cmd = ["git", "-C", repo_dir, "diff", "-U0", "--no-color", *(["--relative"] if relative else [])]
-    if base and head:
-        cmd += [base, head]
-    elif base and staged:  # the index against base
-        cmd += ["--staged", base]
-    elif base:
-        cmd += [base]
-    elif staged:
-        cmd += ["--staged"]
-    else:
-        cmd += ["HEAD"]
+    cmd += _diff_revs(base, head, staged)
     # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
     # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
     # refused here the way git refuses any other bad revision. Checked in Python rather than with
@@ -197,6 +188,29 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
         if rev and rev.startswith("-"):
             raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+
+def _diff_revs(base: str | None, head: str | None, staged: bool) -> list[str]:
+    if base and head:
+        return [base, head]
+    if base and staged:  # the index against base
+        return ["--staged", base]
+    if base:
+        return [base]
+    return ["--staged"] if staged else ["HEAD"]
+
+
+def git_new_paths(repo_dir: str, base: str | None = None, head: str | None = None, *,
+                  staged: bool = False) -> list[str]:
+    """The files the change leaves in place, as `git_diff` takes the range: added, edited, renamed
+    or copied to (their new paths), or with a new mode -- every one but those it deletes, even with
+    no changed line (a rename alone has no hunk). Paths from the top of the repository."""
+    for rev in (base, head):
+        if rev and rev.startswith("-"):
+            raise subprocess.CalledProcessError(129, ["git", "diff"], stderr=f"fatal: bad revision '{rev}'")
+    out = subprocess.run(["git", "-C", repo_dir, "diff", "--name-only", "-z", "--diff-filter=d",
+                          *_diff_revs(base, head, staged)], capture_output=True, check=True).stdout
+    return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
 # ── symbol mapping ─────────────────────────────────────────────────────────────────────

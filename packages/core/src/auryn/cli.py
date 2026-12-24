@@ -1433,6 +1433,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     from auryn.core import test_collect
     always: list[str] = []
     docs: list[str] = []
+    test_files: list[str] = []
     if not sel.run_all and not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         config = (read(new_rev)(config_path) if new_rev is not None
@@ -1440,9 +1441,16 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         try:
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
+            test_files = test_collect.runner_patterns(config, "tests") if config else []
         except ValueError as e:
             raise click.ClickException(str(e)) from e
     test_impact.add_always(graph, sel, always, listed, project)
+    if test_files:  # the files the change leaves in place (renamed or moved in too) that are tests
+        try:
+            new_paths = impact_mod.git_new_paths(str(root), base, head, staged=staged)
+        except subprocess.CalledProcessError as e:
+            raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
+        test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
