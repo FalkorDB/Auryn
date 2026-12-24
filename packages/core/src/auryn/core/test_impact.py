@@ -281,9 +281,13 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
 def runner_id_for(span: Span) -> str | None:
     """The id a test runner would give a test function or method, from its node."""
     if span.path.endswith(".py") and span.qualified_name:
-        module = span.path[:-3].replace("/", ".")
-        if span.qualified_name.startswith(module + "."):
-            return "::".join([span.path, *span.qualified_name[len(module) + 1:].split(".")])
+        # its module is named from the top of its package, which may be below the root: tests/
+        # with no __init__.py names tests/sync/test_x.py `sync.test_x` -- the longest match wins
+        parts = span.path[:-3].split("/")
+        for i in range(len(parts)):
+            module = ".".join(parts[i:])
+            if span.qualified_name.startswith(module + "."):
+                return "::".join([span.path, *span.qualified_name[len(module) + 1:].split(".")])
     if span.path.endswith(".go"):
         return f"{os.path.dirname(span.path) or '.'}::{span.name}"
     return None

@@ -3049,6 +3049,38 @@ def test_a_new_test_modules_helpers_need_only_its_own_tests(graph, tmp_path, cal
     assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["pkg/tests/test_new.py::test_new"], [], [])
 
 
+def test_a_new_test_module_below_a_folder_that_is_no_package_selects_its_own_tests(graph, tmp_path):
+    """A new test module in tests/sync/ (a package) under tests/ (none): its functions are named
+    from tests/sync/ (`sync.test_new.test_one`), not from the root. Its tests are still known by
+    their runner ids and selected -- not taken for a change to its folder, whose helpers every
+    recorded test runs (the whole suite)."""
+    root = tmp_path / "proj"
+    (root / "tests" / "sync").mkdir(parents=True)
+    (root / "tests" / "sync" / "__init__.py").write_text("")
+    (root / "tests" / "sync" / "_helpers.py").write_text("def make():\n    return 1\n")
+    (root / "tests" / "sync" / "test_old.py").write_text(
+        "from ._helpers import make\n\n\ndef test_old():\n    assert make()\n")
+    (root / "tests" / "test_top.py").write_text("from sync._helpers import make\n\n\ndef test_top():\n    assert make()\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "tests/sync/test_old.py::test_old": {"tests/sync/_helpers.py": {2}, "tests/sync/test_old.py": {5}},
+        "tests/test_top.py::test_top": {"tests/sync/_helpers.py": {2}, "tests/test_top.py": {5}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "tests" / "sync" / "test_new.py").write_text(
+        "import pytest\n\nfrom ._helpers import make\n\nLIMIT = 2\n\n\ndef _check(x):\n    assert x\n\n\n"
+        "def test_one():\n    _check(make())\n\n\n@pytest.mark.parametrize('n', [1, LIMIT])\n"
+        "def test_two(n):\n    run = lambda: _check(n)\n    run()\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/sync/test_new.py": [(1, 19)]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all) == (["tests/sync/test_new.py::test_one", "tests/sync/test_new.py::test_two"], [])
+    assert not [w for why in sel.tests.values() for w in why if "runs code under" in w]
+    assert not [u for u in sel.uncovered if ".test_" in u]  # its tests are tests, not code no test runs
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
