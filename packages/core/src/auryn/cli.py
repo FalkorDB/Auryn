@@ -1533,8 +1533,9 @@ def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str
         return dict(sorted(secs.items()))
     chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
     # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
-    # times summed under the file, and not also each on its own
-    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid}
+    # times summed under the file, and not also each on its own -- unless the file is a test of its
+    # own with its own time (a command runner's script), kept as recorded
+    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid and rid not in secs}
     out = {rid: v for rid, v in sorted(secs.items()) if rid in chosen and rid.split("::", 1)[0] not in files}
     for f in sorted(files):
         timed = [v for rid, v in secs.items() if rid.split("::", 1)[0] == f and rid != f]

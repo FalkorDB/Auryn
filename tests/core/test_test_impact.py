@@ -2780,6 +2780,11 @@ def test_a_python_file_selected_as_a_whole_gets_its_tests_summed_time():
     assert _selection_durations(known, sel) == {path: 5.0, "other.py::t": 1.0}
     from auryn.cli import _selection_time  # and the time it takes: all of the file's
     assert _selection_time(known, sel)["selected_s"] == 6.0
+    # a runner whose test is the file itself (a command runner's script): its own time, as recorded
+    script = [(["tests/test_script.py"], ["5.0 tests/test_script.py"])]
+    sel = test_impact.Selection(tests={"tests/test_script.py": ["changed test file"]})
+    assert _selection_durations(script, sel) == {"tests/test_script.py": 5.0}
+    assert _selection_time(script, sel)["selected_s"] == 5.0
 
 
 def test_the_runners_list_takes_a_python_file_selected_as_a_whole_as_its_listed_tests():
