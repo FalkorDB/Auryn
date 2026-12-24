@@ -1379,6 +1379,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 text = p.read_text(errors="replace") if p.is_file() else None
             elif path.rstrip("/") in submodules():  # a commit of another repository: no text
                 text = None
+            elif "\n" in path or "\r" in path:  # the batch takes one name per line: ask for this one alone
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{rev}:{path}"], capture_output=True)
+                text = blob.stdout.decode("utf-8", errors="replace") if blob.returncode == 0 else None
             else:
                 if not batch:
                     batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
