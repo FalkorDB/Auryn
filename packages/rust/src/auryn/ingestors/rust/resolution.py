@@ -1338,6 +1338,11 @@ def _qualified(crate_name: str, dotted: str | None, name: str) -> str:
     return "::".join((crate_name, *(dotted.split(".") if dotted else ()), name))
 
 
+def _owner_name(cal: _Callable) -> str:
+    """The simple name of a method's owning type."""
+    return cal.qualified.rsplit("::", 2)[-2]
+
+
 def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> str | None:
     """ADR 0004 cross-repo `linkage_key` for a real callable, or None for a non-`pub` one (only a
     `pub` item is visible outside the crate, so only it can be a cross-repo target). Name-based, in
@@ -1518,7 +1523,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     workspace crate it bound in, a project type that suppresses its placeholder), the head of a `use` it
     spells out, and -- when project functions were in play -- the called name. A method call that
     specialized impls leave tied adds `Owner::name` (`_specialized_tie`); one on a receiver of
-    unknown type that project methods of its name decide adds `*::name`."""
+    unknown type that project methods of its name decide adds `*::name`.
+
+    A call that binds nothing adds what it looked for, or adding that in another file would leave the
+    caller unlinked: `Owner::name` on a known type, `name` for a bare `name()`, `*::name` otherwise."""
     if call.kind == "indirect":
         return None  # a call through a binding doesn't identify a static target by name
     if call.kind == "block_import":
@@ -1534,6 +1542,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     if call.kind == "free":
         cands = function_index.get(call.name)
         if not cands:
+            if path_refs is not None:
+                path_refs.add(call.name)
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
         if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
             for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
@@ -1550,6 +1560,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 return None
             if mid:
                 return mid, "Method", {}
+            if path_refs is not None:
+                path_refs.add(f"{_owner_name(cal)}::{call.name}")
         elif bindings:
             b = bindings[0]
             if b.parent_bound and b.target is None:
@@ -1561,9 +1573,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                     return None
                 if mid:
                     return mid, "Method", {"receiver_type": owner.name}
+                if path_refs is not None:
+                    path_refs.add(f"{owner.name}::{call.name}")
                 if b.parent_owner:
-                    if path_refs is not None:
-                        path_refs.add(f"{owner.name}::{call.name}")
                     return None
             else:
                 # `DynNode::assoc()` / `foo::Thing::assoc()` where the type is a foreign one a local
@@ -1615,6 +1627,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             mid, _ = _method_on_type(cal.self_type_id, call.name, method_index, path_refs)
             if mid:
                 return mid, "Method", {}
+            if path_refs is not None:
+                path_refs.add(f"{_owner_name(cal)}::{call.name}")
         return None  # a missing method on our own type -> intra-project dangling -> drop
     if recv is not None:
         rtype = member_types.get(recv)
@@ -1637,10 +1651,10 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                         return None
                     if mid:
                         return mid, "Method", {"receiver_type": owner.name}
+                    if path_refs is not None:  # an added method can re-decide this call without an edge
+                        path_refs.add(f"{owner.name}::{call.name}")
                     if b.parent_owner:
                         parent_head = parent_head or i < outer
-                        if path_refs is not None:  # an added method can re-decide this call without an edge
-                            path_refs.add(f"{owner.name}::{call.name}")
             if parent_head:
                 return None
             # A foreign receiver type whose method a local `impl Trait for <foreign>` block defined
@@ -1688,6 +1702,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     # a recall regression; the deep pass re-points trait-decl edges at the concrete impl).
     cands = [cand for cand in method_index.get(call.name, ()) if ".externtype." not in cand[0]]
     if not cands:
+        std = _STD_METHOD_ARITIES.get(call.name)  # a std-named call stays ambiguous whatever is added (below)
+        if path_refs is not None and (std is None or (call.arg_count is not None and call.arg_count not in std)):
+            path_refs.add(f"*::{call.name}")
         return None  # unknown receiver, no project method by that name -> can't name it -> drop
     # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
     # an ambiguity), and keeping the FIRST entry keeps this judgment aligned with the node the
