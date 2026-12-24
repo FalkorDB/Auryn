@@ -3650,12 +3650,10 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
             sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
     if added and sel.uncovered:
         # a selected test file's own functions are the test, as a new test function is in select_tests:
-        # not code no test runs. Found through the file's own node in this project, not by following calls.
-        rows = graph.ro_query(
-            "MATCH (f) WHERE (f:File OR f:Module OR f:Package) AND coalesce(f.path, f.file_path) IN $files "
-            "MATCH (f)-[:HAS_FUNCTION|HAS_METHOD|DEFINES|HAS_NESTED_TYPE*1..4]->(n) WHERE n.id IN $ids "
-            "RETURN DISTINCT f.id, n.id", {"files": sorted(added), "ids": sel.uncovered}).result_set
-        own = {nid for fid, nid in rows if project is None or _project_of(fid) == project}
+        # not code no test runs. Which file a function is in: callable_spans, the same reading of the
+        # graph select_tests uses (methods and nested functions included, this project only).
+        spans = callable_spans(graph, project)
+        own = {sp.id for path in added for sp in spans.get(path, ())}
         sel.uncovered = [fid for fid in sel.uncovered if fid not in own]
     return sel
 
