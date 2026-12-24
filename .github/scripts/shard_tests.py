@@ -106,15 +106,17 @@ def _weights(units: dict[str, list[str]], whole: bool) -> Weights:
         by_file.setdefault(tid.split("::", 1)[0], []).append(sec)
     out: Weights = {}
     for path, ids in units.items():
-        if whole and path in by_file:
-            secs = by_file[path]
-        elif whole:  # never timed (a new file): its test functions at the typical time
+        if whole:
+            # its recorded tests' times, plus the typical time for each test function more than
+            # it has recorded (new ones; a new file has none recorded)
+            secs = list(by_file.get(path, ()))
             try:
                 with open(path, encoding="utf-8") as f:
-                    n = len(re.findall(r"^\s*(?:async\s+)?def test_", f.read(), re.M))
+                    defs = len(re.findall(r"^\s*(?:async\s+)?def test_", f.read(), re.M))
             except OSError:
-                n = 1
-            secs = [typical] * max(1, n)
+                defs = 0
+            secs += [typical] * max(0, defs - len(secs))
+            secs = secs or [typical]
         else:  # the selected ids: a test's time (its parameter cases share it), or the typical one
             cases: dict[str, int] = {}
             for i in ids:
