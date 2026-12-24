@@ -5,21 +5,22 @@ name: label
 # it changes, and `external` when its author isn't in FalkorDB. Labels are only ever added: one a
 # maintainer removes by hand isn't fought over on the next push, unless the rule still matches.
 #
-# pull_request_target, so a fork's pull request can be labelled too (its own token is read-only).
-# Safe here: nothing from the pull request is checked out or run -- only its title, author and the
-# list of its file names are read, through the API.
+# It runs on workflow_run, after label-trigger.yml completes for the pull request, so a fork's pull
+# request can be labelled too (its own token is read-only). Not pull_request_target: GitHub blocks
+# that event on public repositories by default, and every run failed to start. Safe here: nothing
+# from the pull request is checked out or run -- only its title, author and the list of its file
+# names are read, through the API. The run names only a branch and a commit; the pull request is
+# looked up from them and must still be at that commit, so a stale run labels nothing.
 on:
-  pull_request_target:  # zizmor: ignore[dangerous-triggers] -- no checkout; reads the PR's metadata only
-    types: [opened, reopened, edited, synchronize, ready_for_review]
+  workflow_run:  # zizmor: ignore[dangerous-triggers] -- no checkout; reads the PR's metadata only
+    workflows: [label-trigger]
+    types: [completed]
 
 permissions: {}
 
-concurrency:
-  group: label-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   label:
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write   # to add labels
@@ -29,7 +30,17 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
           script: |
-            const pr = context.payload.pull_request;
+            // the pull request the run was for: open, from that branch, still at that commit.
+            // A fork's run lists no pull request, so it is looked up by its head branch.
+            const run = context.payload.workflow_run;
+            const open = await github.paginate(github.rest.pulls.list,
+              { owner: context.repo.owner, repo: context.repo.repo, state: "open", per_page: 100,
+                head: `${run.head_repository.owner.login}:${run.head_branch}` });
+            const pr = open.find(p => p.head.sha === run.head_sha);
+            if (!pr) {
+              core.info(`no open pull request at ${run.head_sha}: nothing to label`);
+              return;
+            }
             const labels = new Set();
 
             // the type: the title's conventional-commit prefix
