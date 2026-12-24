@@ -713,6 +713,7 @@ def test_a_tcl_builtin_an_alias_or_rename_redefines_takes_data():
     use = "catch {\n    # one\n}\n"
     for name in ("catch", "::catch", "{catch}", "{::catch}", '"catch"'):
         for definition in (f"interp alias {{}} {name} {{}} sink", f"interp alias {{}} \\\n    {name} {{}} sink",
+                           f"interp alias {{ }} {name} {{}} sink", f'interp alias " " {name} {{}} sink',
                            f"rename sink {name}", f"rename ::sink {name}", f"rename {{sink}} {name}",
                            f"rename sink \\\n    {name}", f"rename sink {name};"):
             at = definition.count("\n") + 3  # the `#` line

@@ -1825,7 +1825,7 @@ _TCL_ODD_NAME = re.compile(r"""\$(?:\{[^}]*[\s"\[\];]|(?:\w|::)*\((?:\\[\s\S]|\[
 _TCL_BODY = {"proc": 3, "while": 2, "for": 4, "catch": 1, "try": 1}
 _TCL_PROC = re.compile(r"""\bproc(?:[ \t]|\\\r?\n)+["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\])""")  # the unqualified name
 # Other ways to define a command: `interp alias {} NAME ...` and `rename X NAME`, read like `_TCL_PROC`.
-_TCL_ALIAS = re.compile(r"""\binterp(?:[ \t]|\\\r?\n)+alias(?:[ \t]|\\\r?\n)+(?:\{\}|"")(?:[ \t]|\\\r?\n)+"""
+_TCL_ALIAS = re.compile(r"""\binterp(?:[ \t]|\\\r?\n)+alias(?:[ \t]|\\\r?\n)+(?:\{\s*\}|"\s*")(?:[ \t]|\\\r?\n)+"""
                         r"""["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\])""")
 _TCL_RENAME = re.compile(r"""\brename(?:[ \t]|\\\r?\n)+(?:\{[^{}]*\}|"[^"]*"|\S+)(?:[ \t]|\\\r?\n)+"""
                          r"""["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\;\]]|\Z)""")  # NAME can end the command
