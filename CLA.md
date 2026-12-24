@@ -1,10 +1,11 @@
 # Auryn Contributor License Agreement
 
 > **Draft for legal review.** Adapted from the Apache Software Foundation's Individual Contributor
-> License Agreement (v2.2). `[FalkorDB legal entity]` is to be filled in by counsel. Accepted by
+> License Agreement (v2.2). Counsel to confirm the contracting entity (FalkorDB Ltd., Israel; or a
+> parent company that holds the IP). Accepted by
 > submitting a Contribution: there is nothing to sign.
 
-Thank you for your interest in Auryn, a project of `[FalkorDB legal entity]` ("FalkorDB"). To
+Thank you for your interest in Auryn, a project of FalkorDB Ltd. ("FalkorDB"). To
 clarify the intellectual property license granted with Contributions from any person or entity,
 every Contribution is made under this Contributor License Agreement ("Agreement"). This license
 is for your
