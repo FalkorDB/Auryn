@@ -363,17 +363,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for part in attr.named_children
         ) for attr in node.named_children)
 
-    def requires_test(tokens) -> bool:
-        """Whether a cfg predicate, given as its tokens, can only hold in a test build: `test`, an `all(..)`
-        with such a part, or an `any(..)` of nothing else. `any(test, feature = "x")` and `not(test)`
-        also build outside tests."""
+    def requires_test(tokens, holds: bool = True) -> bool:
+        """Whether a cfg predicate, given as its tokens, can only hold (`holds=False`: only fail) in a
+        test build: `test`, an `all(..)` with such a part, or an `any(..)` of nothing else.
+        `any(test, feature = "x")` and `not(test)` also build outside tests."""
         if len(tokens) == 1:
-            return tokens[0].type == "identifier" and txt(tokens[0]) == "test"
+            return holds and tokens[0].type == "identifier" and txt(tokens[0]) == "test"
         if len(tokens) != 2 or tokens[1].type != "token_tree":
             return False  # `feature = "test"`, or nothing
-        parts = [requires_test(part) for part in cfg_parts(tokens[1])]
-        operator = txt(tokens[0])
-        return any(parts) if operator == "all" else operator == "any" and bool(parts) and all(parts)
+        operator, parts = txt(tokens[0]), cfg_parts(tokens[1])
+        if operator == "not":
+            return len(parts) == 1 and requires_test(parts[0], not holds)
+        if operator not in ("all", "any") or not parts:
+            return False
+        # `all` holds, and `any` fails, only when every part does: one that needs a test build is enough
+        enough = any if (operator == "all") == holds else all
+        return enough(requires_test(part, holds) for part in parts)
 
     def cfg_parts(token_tree) -> list[list]:
         """The comma-separated predicates inside a cfg's `(...)`, each as its list of tokens."""
@@ -404,11 +409,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return found
 
     def only_for_tests(item, inherited: bool) -> bool:
-        """Whether `item` is compiled only for tests: by what encloses it, or by its own `#[cfg(test)]`."""
-        return inherited or any(test_cfg(attr) for attr in attributes_of(item))
+        """Whether `item` is compiled only for tests: by what encloses it, or by its own `#[cfg(test)]`,
+        written above it or as `#![cfg(test)]` in its body (a module, an impl, a trait, a function)."""
+        body = fieldn(item, "body")
+        return (inherited or any(test_cfg(attr) for attr in attributes_of(item))
+                or (body is not None and inner_test_cfg(body)))
 
     def inner_test_cfg(container) -> bool:
-        """`#![cfg(test)]` inside a file or a module body: it covers everything in there."""
+        """`#![cfg(test)]` directly inside a file or an item's body: it covers everything in there."""
         return any(test_cfg(attr) for child in container.named_children if child.type == "inner_attribute_item"
                    for attr in child.named_children if attr.type == "attribute")
 
@@ -863,7 +871,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def collect_scope(container_node, target, in_test: bool) -> None:
         """Fill `target` (a RawFile or RawModule) from the items of `container_node`
         (a `source_file` or a `declaration_list`). `in_test`: it is compiled only for tests."""
-        in_test = in_test or inner_test_cfg(container_node)
         for child in container_node.named_children:
             t = child.type
             if t in _TYPE_ITEMS:
@@ -927,5 +934,5 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return paths
 
     rf = RawFile(path=path_label)
-    collect_scope(tree.root_node, rf, False)
+    collect_scope(tree.root_node, rf, inner_test_cfg(tree.root_node))
     return rf

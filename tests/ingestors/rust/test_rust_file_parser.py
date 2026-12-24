@@ -462,6 +462,14 @@ def test_code_compiled_only_for_tests_is_test_support():
 def test_an_inner_cfg_test_covers_its_whole_file_or_module():
     assert _roles("#![cfg(test)]\nfn helper() {}\nmod a { fn deep() {} }") == {"helper": "support", "deep": "support"}
     assert _roles("mod a { #![cfg(test)] fn deep() {} }\nfn outside() {}") == {"deep": "support", "outside": None}
+    # ...and inside the body of an impl, a trait or a function, for that item alone
+    assert _roles("""
+        impl Store { #![cfg(test)] fn peek(&self) {} }
+        trait Spy { #![cfg(test)] fn spy(&self); }
+        fn only_in_tests() { #![cfg(test)] work(); }
+        impl Store { #![allow(dead_code)] fn get(&self) {} }
+        fn work() { #![cfg(not(test))] }
+    """) == {"peek": "support", "spy": "support", "only_in_tests": "support", "get": None, "work": None}
 
 
 def test_only_a_cfg_that_requires_test_makes_test_support():
@@ -474,9 +482,14 @@ def test_only_a_cfg_that_requires_test_makes_test_support():
         #[cfg(not(test))] fn release() {}
         #[cfg(all(unix, not(test)))] fn unix_release() {}
         #[cfg(any())] fn never() {}
+        #[cfg(not(not(test)))] fn twice_negated() {}
+        #[cfg(not(any(not(test), windows)))] fn neither() {}
+        #[cfg(not(all(test, unix)))] fn not_both() {}
+        #[cfg(not(all(not(test), unix)))] fn release_elsewhere() {}
         #[cfg(feature = "test")] fn a_feature() {}
         #[cfg(target_os = "test", unix)] fn malformed() {}
         #[cfg_attr(test, derive(Debug))] fn conditional_attribute() {}
         """
     ) == {"all_of": "support", "each_way": "support", "shared": None, "release": None, "unix_release": None,
-          "never": None, "a_feature": None, "malformed": None, "conditional_attribute": None}
+          "never": None, "twice_negated": "support", "neither": "support", "not_both": None,
+          "release_elsewhere": None, "a_feature": None, "malformed": None, "conditional_attribute": None}

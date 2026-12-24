@@ -2,7 +2,7 @@
 from auryn.core import compact
 from auryn.core.impact import impact_of_diff
 
-from ._helpers import GitRepo, walk_and_assert
+from ._helpers import GitRepo, lang_report, walk_and_assert
 
 _LIB = "pub mod store;\n"
 _STORE = "pub fn commit() -> u8 {{ 1 }}\n\n{cfg}mod checks {{\n    use super::*;\n    fn setup() {{ commit(); }}\n" \
@@ -30,6 +30,8 @@ def test_rust_test_role_resync(tmp_path, falkordb_connection):
         shown = compact.locate(graph, "setup")
         assert ("1 in tests hidden" in shown) == (ref != plain), shown
 
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache",
-                    [marked, no_test, plain, no_test, marked, plain, marked],
-                    project="rust-test-role", label="Rust test role", check_hop=check)
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache",
+                              [marked, no_test, plain, no_test, marked, plain, marked],
+                              project="rust-test-role", label="Rust test role", check_hop=check)
+    # Every hop after the first is incremental: it re-reads store.rs and leaves lib.rs alone.
+    assert [lang_report(r, "rust").result.files_cached for r in reports] == [0, 1, 1, 1, 1, 1, 1]
