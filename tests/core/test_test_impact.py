@@ -2750,6 +2750,24 @@ def test_a_selections_time_counts_the_timed_tests_only():
         {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}
 
 
+def test_a_selections_durations_name_each_test_it_runs_with_its_time():
+    """What a CI job splits a run by: each selected test's time, a parameter case by its test's."""
+    from auryn.cli import _selection_durations
+
+    def rows(*pairs):
+        return [([rid], [f"{secs} {rid}"] if secs is not None else None) for rid, secs in pairs]
+
+    known = rows((AREA, 2.0), (PERIM, 3.0), ("t::untimed", None))
+    sel = test_impact.Selection(tests={AREA: ["why"], "t::untimed": ["why"]})
+    assert _selection_durations(known, sel) == {AREA: 2.0}  # untimed: absent, never 0
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"]})  # one case: its test's whole time
+    assert _selection_durations(known, sel) == {PERIM: 3.0}
+    sel = test_impact.Selection(tests={}, run_all=["setup.cfg"])  # a full run: every timed test
+    assert _selection_durations(known, sel) == {AREA: 2.0, PERIM: 3.0}
+    assert _selection_durations(known, sel, listed=[AREA]) == {AREA: 2.0}  # only what the runner lists
+    assert _selection_durations(known, test_impact.Selection(tests={})) == {}
+
+
 def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_path):
     """A module of types (no function) that no coverage run measured and nothing imports: its
     folder's tests run -- and at the top of the repository, where the folder is everything, all."""
@@ -3254,3 +3272,11 @@ def test_changed_inherited_test_runs_its_subclass_helper(graph, tmp_path):
     assert inherited in sel.tests and "new test" in sel.tests[inherited]
     assert not sel.run_all
     assert sel.uncovered == []
+
+
+def test_test_files_named_in_bytes_that_are_not_utf8_never_reach_a_query(graph):
+    """A file whose name isn't UTF-8 (lone surrogates: a Cython module's Python user found on
+    disk, a changed file) has no node, and no query can carry its name: it is looked up in none."""
+    names = ["tests/test_caf\udce9.py", "src/Caf\udce9Test.java"]
+    assert test_impact._tests_in_files(graph, {}, names) == []
+    assert test_impact.jvm_inherited_test_ids(graph, names[1:]) == []

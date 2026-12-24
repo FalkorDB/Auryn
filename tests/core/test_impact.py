@@ -362,6 +362,49 @@ def test_impact_of_diff_counts_tests_by_their_role_before_their_name(graph):
     assert "no test coverage found on the blast radius" in report["flags"]
 
 
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+def test_impact_of_diff_passes_over_a_file_whose_name_is_not_utf8(graph, tmp_path, commit_raw_names, quote_path):
+    """A file named in bytes that aren't UTF-8 (`caf\\xe9.py`) reaches Python as lone surrogates
+    (surrogateescape), however git writes the name: octal-quoted (core.quotePath, the default) or
+    raw. The diff and the list of changed files name it alike, so a runner-declared test with such
+    a name is recognised; and no graph can hold it, so it is never sent to one (the client would
+    refuse to encode it): it is unmapped, and the rest of the change still maps."""
+    r = tmp_path / "repo"
+    r.mkdir()
+    def git(*a): subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("config", "core.quotePath", quote_path)
+    (r / "m.py").write_text("x = 1\n")
+    git("add", "."); git("commit", "-m", "init")
+    base = subprocess.run(["git", "-C", str(r), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    head = commit_raw_names(r, {b"orders/caf\xe9.py": b"def f():\n    return 1\n"}, "a non-UTF-8 name")
+
+    changed, _ = parse_unified_diff(git_diff(str(r), base, head))
+    assert list(changed) == impact_mod.git_new_paths(str(r), base, head) == ["orders/caf\udce9.py"]
+
+    report = impact_of_diff(graph, {**changed, "orders/db.py": [(10, 12)]}, repo=str(r))
+    assert [s["name"] for s in report["changed_symbols"]] == ["get_connection"]
+    assert report["unmapped_files"] == ["orders/caf\\xe9.py"]  # its stray byte escaped: printable
+
+
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+def test_git_diff_reads_a_quoted_name_holding_a_byte_that_is_not_utf8(tmp_path, commit_raw_names, quote_path):
+    """A tab makes git quote a name even with core.quotePath off, which leaves a byte that isn't
+    UTF-8 raw inside the quotes: it is read as the same lone surrogate the file list gives."""
+    r = tmp_path / "repo"
+    r.mkdir()
+    def git(*a): subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("config", "core.quotePath", quote_path)
+    (r / "m.py").write_text("x = 1\n")
+    git("add", "."); git("commit", "-m", "init")
+    base = subprocess.run(["git", "-C", str(r), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    head = commit_raw_names(r, {b"caf\xe9\tx.py": b"x = 1\n"}, "a tab and a non-UTF-8 byte")
+
+    changed, _ = parse_unified_diff(git_diff(str(r), base, head))
+    assert list(changed) == impact_mod.git_new_paths(str(r), base, head) == ["caf\udce9\tx.py"]
+
+
 def test_impact_of_diff_maps_via_line_overlap_only(graph):
     # a change to lines 42-45 hits cancel_order (42-55), not get_connection (10-14)
     report = impact_of_diff(graph, {"orders/svc.py": [(42, 45)]})
