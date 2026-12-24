@@ -50,13 +50,19 @@ jobs:
       # valgrind's packages are cached, so the install needs no mirror: a slow Ubuntu mirror once held
       # apt for the whole 15-minute job. The key names the image (whose archive pins the version,
       # 3.22): a new image fetches them once.
+      # ImageOS/ImageVersion are the runner's process environment, not the `env` context: read them
+      - name: Name the runner image
+        if: steps.active.outputs.run == 'true'
+        id: image
+        run: echo "id=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
       - name: Restore valgrind's packages
         if: steps.active.outputs.run == 'true'
         id: vg-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~/valgrind-debs
-          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ env.ImageVersion }}
+          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.id }}
 
       - name: Install valgrind
         if: steps.active.outputs.run == 'true'
@@ -64,9 +70,10 @@ jobs:
         # fresh package lists). man-db's trigger re-indexes every man page after an install: skipped.
         run: |
           sudo rm -f /var/lib/man-db/auto-update
-          if ls ~/valgrind-debs/*.deb >/dev/null 2>&1; then
-            sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null
+          if ls ~/valgrind-debs/*.deb >/dev/null 2>&1 && sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null; then
+            :
           else
+            rm -rf ~/valgrind-debs   # none cached, or a set that won't install here: fetch afresh
             fetch() { sudo timeout 180 apt-get install -y -qq --download-only valgrind >/dev/null; }
             fetch || { sudo timeout 120 apt-get update -qq && fetch; }
             mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/
@@ -79,7 +86,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~/valgrind-debs
-          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ env.ImageVersion }}
+          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.id }}
 
       - name: Install uv (with cache)
         if: steps.active.outputs.run == 'true'
