@@ -9,9 +9,9 @@ less $EXCLUDED). Tests stay with their file, so a module's fixtures run on one r
 
 What a test is expected to take comes from $DURATIONS (the `durations` JSON of main's last full run,
 kept in the Actions cache), or for a test it doesn't know, the median of those it does
-(DEFAULT_SECONDS without any). `runners_for` weighs running them in place, on the runner that
-selected them, against starting runners (each pays a ~40 s start-up once, in parallel), and takes
-the fastest.
+(DEFAULT_SECONDS without any). `runners_for` picks the runner count with the shortest expected
+testing time: in place (on the job that selected them, already set up) or 1-4 new runners, each
+paying a ~40 s start-up once, in parallel, then its share of the tests split by the same weights.
 """
 from __future__ import annotations
 
@@ -27,23 +27,42 @@ import xml.etree.ElementTree as ET
 MAX_RUNNERS = 4        # never more, however long the run
 WORKERS = 2            # pytest -n on each runner: each worker runs an embedded FalkorDB (tests.yml)
 STARTUP_SECONDS = 40   # what a new runner costs before its first test: a checkout and a uv sync
-WORTH_SECONDS = 10     # what one more runner must save to be started
 DEFAULT_SECONDS = 0.2  # a test's run time when no run has timed any
 
+Weights = dict[str, tuple[float, float]]  # {file: (its tests' seconds, its longest test's seconds)}
 
-def runners_for(seconds: float) -> int:
-    """How many NEW runners tests expected to take `seconds` (in one process) should get: 0 runs them
-    in place, on the runner that selected them (no start-up to pay). Each option's wall time:
-    in place, seconds / WORKERS; on n runners, STARTUP_SECONDS + seconds / (WORKERS * n). The
-    fastest wins, at most MAX_RUNNERS, and each runner beyond the first option must save
-    WORTH_SECONDS: 5 s of tests run in place, never on a runner that takes 40 s to start."""
-    def wall(n: int) -> float:
-        return seconds / WORKERS if n == 0 else STARTUP_SECONDS + seconds / (WORKERS * n)
-    best = 0
-    for n in range(1, MAX_RUNNERS + 1):
-        if wall(n) + WORTH_SECONDS <= wall(best):
-            best = n
-    return best
+
+def _split(files: Weights, n: int) -> list[list[str]]:
+    """n runners' files: longest first, each to the least loaded runner (ties: the lowest number)."""
+    load, out = [0.0] * n, [[] for _ in range(n)]
+    for path in sorted(files, key=lambda p: (-files[p][0], p)):
+        k = min(range(n), key=lambda i: (load[i], i))
+        load[k] += files[path][0]
+        out[k].append(path)
+    return out
+
+
+def _runner_seconds(files: Weights, paths: list[str]) -> float:
+    """One runner's test time: its tests spread over WORKERS processes (xdist hands out single tests),
+    never shorter than its longest test."""
+    return max(sum(files[p][0] for p in paths) / WORKERS, max((files[p][1] for p in paths), default=0.0))
+
+
+def wall_seconds(files: Weights, n: int) -> float:
+    """The expected testing time on n new runners (0: in place, on the job that selected them, already
+    set up, so no start-up): the slowest runner's share, plus a new runner's start-up."""
+    if n == 0:
+        return _runner_seconds(files, list(files))
+    return STARTUP_SECONDS + max(_runner_seconds(files, part) for part in _split(files, n))
+
+
+def runners_for(files: Weights) -> int:
+    """How many new runners make the testing time shortest, by the tests' weights and a runner's
+    start-up: 0 (in place) to MAX_RUNNERS, never more than files. A tie goes to fewer runners. A
+    selection that runs in 5 s stays in place; one held up by one long file gets no runners that
+    cannot shorten it."""
+    options = range(0, min(MAX_RUNNERS, len(files)) + 1)
+    return min(options, key=lambda n: (round(wall_seconds(files, n), 1), n))
 
 
 def _excluded() -> set[str]:
@@ -74,53 +93,44 @@ def _units(selected: str) -> dict[str, list[str]]:
     return {p: [p] for p in files if re.search(r"(^|/)test_[^/]*\.py$", p) and p not in _excluded()}
 
 
-def _seconds(units: dict[str, list[str]], whole: bool) -> dict[str, float]:
-    """{file: its tests' expected run time}."""
+def _weights(units: dict[str, list[str]], whole: bool) -> Weights:
     known = _durations()
     typical = statistics.median(known.values()) if known else DEFAULT_SECONDS
-    by_file: dict[str, float] = {}
-    for tid, s in known.items():
-        by_file[tid.split("::", 1)[0]] = by_file.get(tid.split("::", 1)[0], 0.0) + s
-    out = {}
+    by_file: dict[str, list[float]] = {}
+    for tid, sec in known.items():
+        by_file.setdefault(tid.split("::", 1)[0], []).append(sec)
+    out: Weights = {}
     for path, ids in units.items():
-        if whole:
-            if path in by_file:
-                out[path] = by_file[path]
-            else:  # never timed (a new file): its test functions at the typical time
-                try:
-                    with open(path, encoding="utf-8") as f:
-                        n = len(re.findall(r"^\s*(?:async\s+)?def test_", f.read(), re.M))
-                except OSError:
-                    n = 1
-                out[path] = max(1, n) * typical
-        else:
-            # a selected id: its time; a parameter case not timed: its siblings' typical one
-            out[path] = sum(known.get(i, typical) for i in ids)
+        if whole and path in by_file:
+            secs = by_file[path]
+        elif whole:  # never timed (a new file): its test functions at the typical time
+            try:
+                with open(path, encoding="utf-8") as f:
+                    n = len(re.findall(r"^\s*(?:async\s+)?def test_", f.read(), re.M))
+            except OSError:
+                n = 1
+            secs = [typical] * max(1, n)
+        else:  # a selected id: its time; one never timed (new, or a new parameter case): the typical
+            secs = [known.get(i, typical) for i in ids]
+        out[path] = (sum(secs), max(secs))
     return out
 
 
 def plan(selected: str) -> list[int]:
-    units = _units(selected)
-    secs = _seconds(units, selected == "-")
-    n = min(runners_for(sum(secs.values())), max(1, len(units)))
-    return list(range(1, n + 1))  # [] : run in place
+    files = _weights(_units(selected), selected == "-")
+    n = runners_for(files)
+    for k in range(0, min(MAX_RUNNERS, len(files)) + 1):  # the log says why
+        print(f"{'in place' if k == 0 else f'{k} runner(s)'}: ~{wall_seconds(files, k):.0f} s"
+              + ("  <- chosen" if k == n else ""), file=sys.stderr)
+    return list(range(1, n + 1))  # []: in place
 
 
 def pick(selected: str, shard: int) -> list[str]:
     units = _units(selected)
-    secs = _seconds(units, selected == "-")
-    n = min(runners_for(sum(secs.values())), max(1, len(units)))
-    if n <= 1:  # in place, or one runner: everything
-        return [i for ids in units.values() for i in ids]
-    # longest first, each to the least loaded runner (ties: the lowest number): the same on every runner
-    load = [0.0] * n
-    mine: list[str] = []
-    for path in sorted(units, key=lambda p: (-secs[p], p)):
-        k = min(range(n), key=lambda i: (load[i], i))
-        load[k] += secs[path]
-        if k + 1 == shard:
-            mine.extend(units[path])
-    return mine
+    files = _weights(units, selected == "-")
+    n = runners_for(files)
+    paths = list(units) if n <= 1 else _split(files, n)[shard - 1]
+    return [i for p in paths for i in units[p]]
 
 
 def durations(junit: str) -> dict[str, float]:
