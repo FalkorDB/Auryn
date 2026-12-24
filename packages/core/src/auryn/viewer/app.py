@@ -149,7 +149,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         if not public:
             return str(e)
         # %r: the path is the visitor's, and a decoded line break in it would forge a log line
-        logger.warning("%s %r: graph query failed", request.method, request.path, exc_info=e)
+        logger.warning("%s %r: graph query failed: %r", request.method, request.path, e)
         return PUBLIC_QUERY_TIMED_OUT if "timed out" in str(e).lower() else PUBLIC_QUERY_FAILED
 
     if _binds_loopback(host):

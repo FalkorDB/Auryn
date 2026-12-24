@@ -352,7 +352,9 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
         caplog.clear()
         resp = call(public)
         assert (resp.status_code, resp.get_json()) == (400, {"error": "query failed"}), name
-        assert db_error in caplog.text, name
+        [record] = [r for r in caplog.records if r.name == "auryn.viewer.app"]
+        assert repr(RuntimeError(db_error)) in record.getMessage(), name
+        assert record.exc_info is None, name  # a visitor can fail queries at will: no traceback each time
         resp = call(local)
         assert (resp.status_code, resp.get_json()) == (400, {"error": db_error}), name
 
@@ -363,7 +365,7 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
     caplog.clear()
     assert public.post("/api/graphs/x%0D%0Aforged/communities", json={"ids": ["a"]}).status_code == 400
     assert [r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [
-        r"POST '/api/graphs/x\r\nforged/communities': graph query failed"
+        r"POST '/api/graphs/x\r\nforged/communities': graph query failed: RuntimeError('Query timed out')"
     ]
 
     # a bad argument is the caller's own, and says what to change
