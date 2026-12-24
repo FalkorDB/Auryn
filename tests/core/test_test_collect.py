@@ -521,7 +521,6 @@ def test_go_a_failed_test_listing_is_an_error(tmp_path):
     assert any("go test -list exited with code 1" in e for e in out.errors), out.errors
 
 
-@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_a_python_file_asked_for_runs_its_tests():
     """`tests-for` names a Python test file whose test ids it can't tell (its module is unclear):
     a subset recording runs every test of that file -- not none."""
@@ -531,6 +530,7 @@ def test_a_python_file_asked_for_runs_its_tests():
     assert not test_collect._wanted({"a/util"})("a/util::TestA")  # only a Python file widens so
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_subset(tmp_path):
     _write(tmp_path, {
         "go.mod": "module example.com/m\n\ngo 1.21\n",
