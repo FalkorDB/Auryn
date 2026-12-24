@@ -359,6 +359,13 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
         monkeypatch.setattr(f"auryn.viewer.app.queries.{name}", lambda *a, **k: fail(message="Query timed out"))
         assert "timed out" in call(public).get_json()["error"], name
 
+    # an encoded line break in the path stays on the log line it belongs to
+    caplog.clear()
+    assert public.post("/api/graphs/x%0D%0Aforged/communities", json={"ids": ["a"]}).status_code == 400
+    assert [r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [
+        r"POST '/api/graphs/x\r\nforged/communities': graph query failed"
+    ]
+
     # a bad argument is the caller's own, and says what to change
     monkeypatch.undo()
     resp = public.get(f"{g}/path?from=a&to=a&max_depth=100000")
