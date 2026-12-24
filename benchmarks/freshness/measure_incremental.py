@@ -99,6 +99,7 @@ def _row(total: float, ph: dict) -> dict:
         "read_fingerprints_s": round(ph.get("read_fingerprints", 0), 3),
         "diff_s": round(ph.get("diff", 0), 3),
         "write_s": round(ph.get("write", 0), 3),
+        "apply_s": round(apply_s, 3),  # read_fingerprints + diff + write
     }
 
 

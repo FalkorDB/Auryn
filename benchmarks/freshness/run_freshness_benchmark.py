@@ -48,14 +48,13 @@ import argparse
 import json
 import logging
 import os
-import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
