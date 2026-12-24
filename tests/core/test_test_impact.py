@@ -674,16 +674,17 @@ def test_a_cython_docstring_or_tcl_comment_edit_is_documentation_not_code():
     assert changes("a.tcl", ["set l {", "    # a", "}"], ["set l {", "    # b", "}"]) == ({"a.tcl": [(2, 2)]}, set())
 
 
-def test_a_pxd_encoding_line_is_code_where_python_reads_one():
+def test_an_encoding_line_is_code_where_python_reads_one():
     from auryn.core.test_impact import code_changes, inert_lines
 
     for line in ("# coding: utf-8", "# -*- coding: latin-1 -*-", "# vim: set fileencoding=utf-8 :"):
-        assert sorted(inert_lines("a.pxd", f"{line}\n# a comment\n{line}\n")) == [2, 3, 4]
-        assert sorted(inert_lines("a.pxd", f"# a comment\n{line}\n{line}\n")) == [1, 3, 4]
-        assert sorted(inert_lines("a.pyx", f"{line}\n{line}\n")) == [1, 2, 3]
-    assert sorted(inert_lines("a.pxd", "# a coding style\n")) == [1, 2]
+        for path in ("a.py", "a.pyx", "a.pxd"):
+            assert sorted(inert_lines(path, f"{line}\n# a comment\n{line}\n")) == [2, 3, 4], path
+            assert sorted(inert_lines(path, f"# a comment\n{line}\n{line}\n")) == [1, 3, 4], path
+            assert sorted(inert_lines(path, f"{line}\n{line}\n")) == [3], path
+            assert sorted(inert_lines(path, "# a coding style\n")) == [1, 2], path
     # also without the file's text
-    for path, n, changed in (("a.pxd", 1, True), ("a.pxd", 2, True), ("a.pxd", 3, False), ("a.pyx", 1, False)):
+    for path, n, changed in ((p, n, n <= 2) for p in ("a.py", "a.pyx", "a.pxd") for n in (1, 2, 3)):
         diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n} +{n} @@\n-# coding: utf-8\n+# coding: latin-1\n"
         docs = set()
         assert code_changes(diff, lambda p: None, lambda p: None, docs) == ({path: [(n, n)]} if changed else {})
@@ -704,6 +705,22 @@ def test_a_tcl_builtin_the_file_redefines_takes_data():
         for other in (f"{name}_all", f"{name}-all", f"{name}::all", f"my{name}"):
             tcl = f"proc {other} args {{\n    # a comment\n}}\n{use}"
             assert sorted(inert_lines("a.tcl", tcl)) == [2, 5, 7], other
+
+
+def test_a_tcl_builtin_an_alias_or_rename_redefines_takes_data():
+    from auryn.core.test_impact import inert_lines
+
+    use = "catch {\n    # one\n}\n"
+    for name in ("catch", "::catch", "{catch}", "{::catch}", '"catch"'):
+        for definition in (f"interp alias {{}} {name} {{}} sink", f"interp alias {{}} \\\n    {name} {{}} sink",
+                           f"rename sink {name}", f"rename ::sink {name}", f"rename {{sink}} {name}",
+                           f"rename sink \\\n    {name}", f"rename sink {name};"):
+            at = definition.count("\n") + 3  # the `#` line
+            assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [at + 2], definition
+    for definition in ("interp alias {} other {} sink", "interp alias {} catch_all {} sink",
+                       "interp alias {} other {} catch", "rename sink other", "rename sink ::other",
+                       "rename sink catch-all"):
+        assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [3, 5], definition
 
 
 def test_a_parenthesized_cython_docstring_is_documentation():

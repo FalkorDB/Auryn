@@ -1824,6 +1824,11 @@ _TCL_ODD_NAME = re.compile(r"""\$(?:\{[^}]*[\s"\[\];]|(?:\w|::)*\((?:\\[\s\S]|\[
 # The built-ins whose braced word at this index is a script (see `_tcl_script_next` for the others).
 _TCL_BODY = {"proc": 3, "while": 2, "for": 4, "catch": 1, "try": 1}
 _TCL_PROC = re.compile(r"""\bproc(?:[ \t]|\\\r?\n)+["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\])""")  # the unqualified name
+# Other ways to define a command: `interp alias {} NAME ...` and `rename X NAME`, read like `_TCL_PROC`.
+_TCL_ALIAS = re.compile(r"""\binterp(?:[ \t]|\\\r?\n)+alias(?:[ \t]|\\\r?\n)+(?:\{\}|"")(?:[ \t]|\\\r?\n)+"""
+                        r"""["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\])""")
+_TCL_RENAME = re.compile(r"""\brename(?:[ \t]|\\\r?\n)+(?:\{[^{}]*\}|"[^"]*"|\S+)(?:[ \t]|\\\r?\n)+"""
+                         r"""["{]?(?:[^\s"{}]*::)?(\w+)(?=[\s"}\\;\]]|\Z)""")  # NAME can end the command
 
 
 def _tcl_script_next(words: list[str], last: bool, procs: set[str]) -> bool:
@@ -1892,7 +1897,7 @@ def _tcl_code_lines(text: str) -> set[int]:
     """`_code_lines` for Tcl: reads its commands, and those of the braced scripts in them."""
     code: set[int] = set()
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
-    procs = set(_TCL_PROC.findall(text))
+    procs = {name for defined in (_TCL_PROC, _TCL_ALIAS, _TCL_RENAME) for name in defined.findall(text)}
 
     def mark(lo: int, hi: int) -> None:
         first = bisect.bisect_right(starts, lo)
@@ -2013,7 +2018,7 @@ def inert_lines(path: str, text: str | None) -> set[int] | None:
         code |= {k + 1 for k, ln in enumerate(lines) if _GO_DIRECTIVE.match(ln)}
     if path.endswith((".pyx", ".pxd")):
         code |= {k + 1 for k, ln in enumerate(lines) if _CYTHON_DIRECTIVE.match(ln)}
-    if path.endswith(".pxd"):
+    if path.endswith((".py", ".pyx", ".pxd")):
         code |= {k + 1 for k, ln in enumerate(lines[:2]) if _ENCODING.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
     return out | _docstring_lines(path, text) | _lint_lines(path, lines)
@@ -2030,7 +2035,7 @@ def _inert_line(path: str, line: str, at: int) -> bool:
         return False
     if path.endswith((".pyx", ".pxd")) and _CYTHON_DIRECTIVE.match(line):
         return False
-    if path.endswith(".pxd") and at <= 2 and _ENCODING.match(line):
+    if path.endswith((".py", ".pyx", ".pxd")) and at <= 2 and _ENCODING.match(line):
         return False
     if syn == "slash":
         return s.startswith("//") or s.startswith("/*") and s.endswith("*/")
