@@ -693,7 +693,7 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
             name = f"{dotted}.{m.name}" if dotted else m.name
             if not m.is_declaration:
                 inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr else (
-                    posixpath.join(below, m.name))
+                    posixpath.join(below, m.name.removeprefix("r#")))  # `mod r#tree`'s directory is `tree`
                 stack.append((m, name, inner, inner, moved or bool(m.path_attr)))
                 continue
             if not (m.path_attr or moved):
@@ -1225,6 +1225,8 @@ def _reach(visibility: str, impl_scope: str | None) -> _Reach | None:
     if written is None:
         return None
     segs = [s.removeprefix("r#") for s in re.split(r"\s*::\s*", written[1]) if s]  # `r#tree` is `tree`
+    if not segs:  # `pub(in ::)`: not Rust, but the parser keeps the item
+        return None
     # a path that starts with none of these is a 2015-edition one, read from the crate root
     visible_in = _module_scope_of(segs, impl_scope, rooted=segs[0] not in ("crate", "self", "super"))
     return None if visible_in is None else (visible_in, impl_scope)

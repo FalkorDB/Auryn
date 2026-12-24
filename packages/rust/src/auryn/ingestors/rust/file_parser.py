@@ -446,7 +446,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     continue
                 value = fieldn(attr, "value")
                 content = next((c for c in value.named_children if c.type == "string_content"), None) \
-                    if value is not None and value.type == "string_literal" else None
+                    if value is not None and value.type in ("string_literal", "raw_string_literal") else None
                 if content is not None:
                     return txt(content)
             prev = prev.prev_named_sibling

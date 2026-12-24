@@ -196,3 +196,24 @@ def test_the_first_of_two_cfg_alternatives_decides_the_reach(tmp_path, falkordb_
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [public, private, public, private],
                     project="visible", label="Rust cfg alternatives", check_hop=check)
+
+
+@pytest.mark.parametrize("files", [
+    # `mod r#tree`'s directory is src/tree
+    {"src/lib.rs": "pub mod r#tree {\n    pub struct Header;\n    impl Header { fn data(&self) {} }\n"
+                   "    #[path = \"x.rs\"] pub mod inner;\n}\n", "src/tree/x.rs": _CALLER},
+    # a raw string names a path like any other
+    {"src/lib.rs": "pub mod tree;\n", "src/wire.rs": _CALLER,
+     "src/tree.rs": "pub struct Header;\nimpl Header { fn data(&self) {} }\n#[path = r\"wire.rs\"] pub mod wire;\n"},
+])
+def test_a_raw_spelling_still_loads_its_path_module(tmp_path, falkordb_connection, files):
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write(files).commit("one")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="visible",
+                    check_hop=lambda graph, _ref: _assert_called(graph))
+
+
+def test_an_empty_restricted_path_is_not_read_as_a_scope():
+    # `pub(in ::)` doesn't parse as Rust, but the parser keeps the item: no reach, rather than an IndexError.
+    from auryn.ingestors.rust import resolution
+    assert resolution._reach("pub(in ::)", "rust://p/crate/lib.p") is None
