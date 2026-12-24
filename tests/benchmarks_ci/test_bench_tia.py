@@ -171,6 +171,13 @@ def test_a_stage_not_measured_is_not_gated_and_is_named():
     assert "Not measured" in text and "Cold ingest" in text
 
 
+def test_a_base_skip_does_not_hide_a_stage_the_head_measured():
+    base = {"env": {}, "stages": {}, "skipped": ["tia_select"]}
+    head = {"env": {}, "stages": {"tia_select": {"tests_missed": 1}}, "skipped": []}
+    assert compare.skipped(base, head) == []
+    assert [r.status for r in compare.compare(base, head) if r.metric == "tests_missed"] == ["broken"]
+
+
 def test_the_gate_passes_on_skipped_stages(tmp_path):
     head = {"env": {}, "stages": {"startup": {"wall_s": 0.1}}, "skipped": [s for s in run.MEASURED if s != "startup"]}
     base = dict(head)

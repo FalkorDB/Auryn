@@ -85,8 +85,9 @@ class Row:
 
 def skipped(base: dict | None, head: dict) -> list[str]:
     """The stages this run didn't measure (run.py --stages): no change of the PR reaches them, so
-    neither side measured them, and they aren't gated."""
-    names = set(head.get("skipped") or ()) | set((base or {}).get("skipped") or ())
+    neither side measured them, and they aren't gated. The head's selection decides: a stage the
+    head measured is checked even if a base run (made with other --stages) skipped it."""
+    names = set(head.get("skipped") or ())
     order = {s: i for i, s in enumerate(STAGE_TITLES)}
     return sorted(names, key=lambda s: (order.get(s, len(order)), s))
 
