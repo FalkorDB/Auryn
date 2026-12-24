@@ -126,7 +126,9 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     whose simple name is in `names` (what the blast radius references) -- an indexed lookup
     instead of the whole project. The small package/module lists and inheritance `parents`
     (needed transitively for MRO) are still read in full."""
-    lo, hi = _range(proj_id + "/")  # the separator keeps out a project whose id starts with this one
+    # The separator keeps out a project whose id starts with this one. Like the other readers of an
+    # id, this takes the project name to end at the first "/", so a name can't hold one itself.
+    lo, hi = _range(proj_id + "/")
     index = resolution.GraphIndex()
     name_list = list(names)
 
