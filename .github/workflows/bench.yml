@@ -73,11 +73,15 @@ jobs:
           if ls ~/valgrind-debs/*.deb >/dev/null 2>&1 && sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null; then
             :
           else
-            rm -rf ~/valgrind-debs   # none cached, or a set that won't install here: fetch afresh
+            # none cached, or a set that won't install here (dpkg may have left it half-configured:
+            # `apt-get -f install` finishes or undoes that first): fetch afresh from the mirror
+            rm -rf ~/valgrind-debs
+            sudo timeout 300 apt-get -f install -y -qq >/dev/null || true
             fetch() { sudo timeout 180 apt-get install -y -qq --download-only valgrind >/dev/null; }
-            fetch || { sudo timeout 120 apt-get update -qq && fetch; }
-            mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/
-            sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null
+            fetch || { sudo timeout 120 apt-get update -qq && sudo timeout 300 apt-get -f install -y -qq >/dev/null; fetch; }
+            mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
+            dpkg -s valgrind >/dev/null 2>&1 && dpkg -s valgrind | grep -q '^Status: install ok installed' \
+              || sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null
           fi
           valgrind --version
 
