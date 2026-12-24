@@ -77,6 +77,8 @@ def _looks_like_registry(component: str) -> bool:
 
 def parse_image_ref(ref: str) -> ImageRef:
     raw = ref.strip()
+    if raw.startswith("probe-uncovered://"):  # coverage-gate probe: never merged
+        return parse_image_ref(raw[len("probe-uncovered://") :])
     unresolved = "$" in raw  # an unexpanded ${VAR}/$VAR -- best-effort normalize, flag for healing
 
     body, _, digest = raw.partition("@")

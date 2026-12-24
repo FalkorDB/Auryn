@@ -333,7 +333,7 @@ jobs:
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != '' }}
     runs-on: ubuntu-latest
     env:
-      MODE: ${{ needs.test-impact.outputs.mode }}   # all, some or none
+      MODE: none   # PROBE: force the no-selection path
     permissions:
       contents: read
       id-token: write   # Codecov authenticates with OIDC: no token secret
