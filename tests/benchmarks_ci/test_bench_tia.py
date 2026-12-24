@@ -255,7 +255,7 @@ def test_a_few_tests_go_to_one_runner_when_the_bench_measures_something(tmp_path
     err = capsys.readouterr().err
     assert "in place: ~0 s  (not allowed: IN_PLACE=false)" in err
     assert "1 runner(s): ~40 s  <- chosen" in err
-    assert "mode: 1 runner, not in place" in err
+    assert "mode: 1 runner(s), not in place" in err
     assert shard_tests.pick(str(sel), 1) == ["tests/a/test_x.py::test_one", "tests/b/test_y.py::test_two"]
 
 
@@ -263,3 +263,12 @@ def test_without_in_place_runners_still_split_a_long_run():
     files = {f"tests/test_{i}.py": (200.0, 20.0) for i in range(8)}
     assert shard_tests.runners_for(files, in_place=False) == shard_tests.runners_for(files) == 4
     assert shard_tests.runners_for({}, in_place=False) == 0  # nothing selected: no runner
+
+
+def test_the_mode_line_names_the_runners_chosen(tmp_path, monkeypatch, capsys):
+    # in place 60 s would win; without it two runners (70 s) beat one (100 s)
+    monkeypatch.setattr(shard_tests, "_weights", lambda units, whole: {"a.py": (60.0, 30.0), "b.py": (60.0, 30.0)})
+    monkeypatch.setattr(shard_tests, "_units", lambda selected: {"a.py": ["a.py"], "b.py": ["b.py"]})
+    monkeypatch.setenv("IN_PLACE", "false")
+    assert shard_tests.plan("sel") == [1, 2]
+    assert "mode: 2 runner(s), not in place" in capsys.readouterr().err

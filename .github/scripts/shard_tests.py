@@ -146,7 +146,7 @@ def plan(selected: str) -> list[int]:
         note = "  <- chosen" if k == n else ("  (not allowed: IN_PLACE=false)" if k == 0 and not allowed else "")
         print(f"{'in place' if k == 0 else f'{k} runner(s)'}: ~{wall_seconds(files, k):.0f} s{note}", file=sys.stderr)
     if not allowed and files and runners_for(files, True) == 0:
-        print("mode: 1 runner, not in place: the selecting job ends now, for a slower job waiting on it",
+        print(f"mode: {n} runner(s), not in place: the selecting job ends now, for a slower job waiting on it",
               file=sys.stderr)
     return list(range(1, n + 1))  # []: in place
 
