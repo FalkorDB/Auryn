@@ -188,8 +188,12 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
         if rev and rev.startswith("-"):
             raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
     # a file that isn't UTF-8 (a binary-ish config, a Latin-1 source) mustn't fail the whole diff:
-    # its bytes survive as surrogates, as git_new_paths reads names
-    return subprocess.run(cmd, capture_output=True, check=True).stdout.decode("utf-8", "surrogateescape")
+    # its bytes survive as surrogates, as git_new_paths reads names; git's own errors stay text
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode:
+        raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout,
+                                            res.stderr.decode("utf-8", "replace"))
+    return res.stdout.decode("utf-8", "surrogateescape")
 
 
 def _diff_revs(base: str | None, head: str | None, staged: bool) -> list[str]:

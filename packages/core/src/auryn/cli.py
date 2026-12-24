@@ -1437,8 +1437,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         try:  # any failure -- unreadable, not UTF-8, the wrong shape ([runner], runner = 1) -- is deferred
-            config = (read(new_rev)(config_path) if new_rev is not None
-                      else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
+            # its own bytes, strictly UTF-8: the source reader replaces bad bytes, which in a pattern
+            # would quietly match nothing (head's commit, or the index: new_rev "" -> ":path")
+            if new_rev is None:
+                cfg = root / test_collect.CONFIG
+                config = cfg.read_bytes().decode("utf-8") if cfg.is_file() else None
+            else:
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{new_rev}:{config_path}"],
+                                      capture_output=True)
+                config = blob.stdout.decode("utf-8") if blob.returncode == 0 else None
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
             test_files = test_collect.runner_patterns(config, "tests") if config else []
@@ -1457,7 +1464,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:
-        why = str(config_error) if isinstance(config_error, ValueError) else f"{config_path}: {config_error!r}"
+        why = str(config_error)
+        if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
+            why = f"{config_path}: {why}"
         raise click.ClickException(why) from config_error
     test_impact.add_always(graph, sel, always, listed, project)
     if test_files:

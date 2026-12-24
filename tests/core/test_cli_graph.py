@@ -766,6 +766,14 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
                        "roundtrip.tcl": "start_server {} {\n  puts rt\n}\n"}, "a root test")
     assert res.exit_code == 0, res.output
     assert out["run_all"] == [] and out["tests"]["roundtrip.tcl"] == ["new test file (*.tcl)"], out
+    # ... and so does one with a symbol but no function (a class), which no coverage measured
+    res, out = change({".auryn/tests.toml": runner + 'tests = ["rt_*.py"]\n',
+                       "rt_case.py": "class Case:\n    pass\n\nassert Case\n"}, "a root script")
+    assert res.exit_code == 0, res.output
+    assert out["run_all"] == [] and out["tests"]["rt_case.py"] == ["new test file (rt_*.py)"], out
+    # git's errors read as text, not b'...'
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "no-such-rev", "--json"])
+    assert res.exit_code != 0 and "b'" not in res.output and 'b"' not in res.output, res.output
     # a config of the wrong shape, or not UTF-8, never blocks a full run (a root build file changed) ...
     for bad_config in (b'[runner]\nkind = "command"\n', b"runner = 1\n", b"\xff\xfe not utf-8\n"):
         res, out = change({".auryn/tests.toml": bad_config, "Makefile": "all:\n\ttrue\n"}, "a root build file")

@@ -3369,7 +3369,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     scope = _non_code_scope(path)
                     if scope:
                         by_folder(path, scope)
-                    else:
+                    elif path not in declared:  # a declared test at the root runs itself (add_test_files)
                         sel.run_all.append(path)
             if not symbols and path in modules and not measured(path) and not _is_doc(path):
                 # code no test was seen to load (a module of constants, a script): as for unmeasured
