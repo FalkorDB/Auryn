@@ -395,3 +395,88 @@ def test_impl_type_path_captures_qualified_self_type():
         by_name.setdefault(impl.type_name, impl)
     assert by_name["DynNode"].type_path == "orx_tree::DynNode"
     assert by_name["Plain"].type_path is None
+
+
+def _roles(src: str) -> dict[str, str | None]:
+    """{callable name: test_role} over every scope of a parsed file."""
+    roles: dict[str, str | None] = {}
+
+    def walk(scope) -> None:
+        fns = [*scope.functions, *(m for i in scope.impls for m in i.methods),
+               *(m for t in scope.types for m in t.trait_methods)]
+        roles.update({f.name: f.test_role for f in fns})
+        for module in scope.modules:
+            walk(module)
+
+    walk(_parse(src))
+    return roles
+
+
+def test_a_test_attribute_marks_the_function_whatever_its_name_or_module():
+    # Rust names a test by its attribute alone: neither the name nor the module says "test" here.
+    assert _roles(
+        """
+        fn production() {}
+        mod cancelled {
+            #[test] fn a_refused_commit_publishes_nothing() {}
+            #[tokio::test(flavor = "multi_thread")] async fn waits_for_the_writer() {}
+            #[test]
+            // a comment between the attributes
+            #[should_panic(expected = "full")]
+            /// a doc comment after them
+            fn overflows() {}
+            #[rstest] fn takes_a_fixture() {}
+            #[test_case(1; "one")] fn takes_a_case() {}
+        }
+        """
+    ) == {"production": None, "a_refused_commit_publishes_nothing": "test", "waits_for_the_writer": "test",
+          "overflows": "test", "takes_a_fixture": "test", "takes_a_case": "test"}
+
+
+def test_an_attribute_belongs_to_the_item_right_after_it():
+    assert _roles("#[test] fn first() {}\nfn second() {}\n#[inline] fn test_data() {}") == {
+        "first": "test", "second": None, "test_data": None}
+
+
+def test_code_compiled_only_for_tests_is_test_support():
+    # Helpers, methods and nested modules under `#[cfg(test)]`, on a module, an impl, a trait or a function.
+    assert _roles(
+        """
+        #[cfg(test)]
+        mod checks {
+            fn fixture() {}
+            struct Probe;
+            impl Probe { fn read(&self) {} }
+            trait Ask { fn ask(&self); }
+            mod deeper { fn nested() {} #[test] fn holds() {} }
+        }
+        #[cfg(test)] impl Store { fn peek(&self) {} }
+        #[cfg(test)] trait Spy { fn spy(&self) {} }
+        #[cfg(test)] fn only_in_tests() {}
+        impl Store { fn get(&self) {} #[cfg(test)] fn reset(&self) {} }
+        """
+    ) == {"fixture": "support", "read": "support", "ask": "support", "nested": "support", "holds": "test",
+          "peek": "support", "spy": "support", "only_in_tests": "support", "get": None, "reset": "support"}
+
+
+def test_an_inner_cfg_test_covers_its_whole_file_or_module():
+    assert _roles("#![cfg(test)]\nfn helper() {}\nmod a { fn deep() {} }") == {"helper": "support", "deep": "support"}
+    assert _roles("mod a { #![cfg(test)] fn deep() {} }\nfn outside() {}") == {"deep": "support", "outside": None}
+
+
+def test_only_a_cfg_that_requires_test_makes_test_support():
+    # `any(test, ...)` and `not(test)` also build outside tests: that code is production code.
+    assert _roles(
+        """
+        #[cfg(all(unix, test))] fn all_of() {}
+        #[cfg(any(all(test, unix), all(test, windows)))] fn each_way() {}
+        #[cfg(any(test, feature = "bench"))] fn shared() {}
+        #[cfg(not(test))] fn release() {}
+        #[cfg(all(unix, not(test)))] fn unix_release() {}
+        #[cfg(any())] fn never() {}
+        #[cfg(feature = "test")] fn a_feature() {}
+        #[cfg(target_os = "test", unix)] fn malformed() {}
+        #[cfg_attr(test, derive(Debug))] fn conditional_attribute() {}
+        """
+    ) == {"all_of": "support", "each_way": "support", "shared": None, "release": None, "unix_release": None,
+          "never": None, "a_feature": None, "malformed": None, "conditional_attribute": None}

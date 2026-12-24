@@ -169,7 +169,7 @@ def make_hits(graph, nodes: list[tuple[Node | dict, dict]]) -> list[Hit]:
     for h, path in zip(hits, gq.node_files(graph, [h.props for h in hits])):
         h.path = path
         h.external = gq.is_external(h.props)
-        h.test = gq.is_test(path, h.props.get("qualified_name"))
+        h.test = gq.is_test(path, h.props.get("qualified_name"), h.props.get("test_role"))
     if (collected := _hit_ids.get()) is not None:
         collected.update(h.id for h in hits)
     return hits

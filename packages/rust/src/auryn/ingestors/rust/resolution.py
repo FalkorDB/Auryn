@@ -814,6 +814,8 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         "modifiers": list(fn.modifiers),
         "is_async": "async" in fn.modifiers,
         "is_unsafe": "unsafe" in fn.modifiers,
+        # "test" / "support" / None (RawFunction.test_role). Always written, so a resync clears a stale one.
+        "test_role": fn.test_role,
         "return_type": fn.return_type,
         "source": fn.source,
         "doc": fn.doc,

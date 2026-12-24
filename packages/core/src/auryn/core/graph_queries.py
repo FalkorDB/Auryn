@@ -568,7 +568,7 @@ def locate_nodes(
             return [((n, None), False) for n in nodes]
         props = [n.properties for n in nodes]
         files = node_files(graph, props)
-        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name"), p.get("test_role")))
                 for n, p, f in zip(nodes, props, files)]
 
     try:
@@ -2200,8 +2200,11 @@ _TEST_PATH = re.compile(
 _TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
 
 
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    """A symbol in test code: by its file path, else (no file known) by its qualified name."""
+def is_test(path: str | None, qualified_name: str | None, test_role: str | None = None) -> bool:
+    """A symbol in test code: by the `test_role` its ingestor read from the code (a test, or code compiled
+    only for tests), else by its file path, else (no file known) by its qualified name."""
+    if test_role:
+        return True
     if path:
         return bool(_TEST_PATH.search(path.replace("\\", "/")))
     return bool(qualified_name and _TEST_QNAME.search(qualified_name))

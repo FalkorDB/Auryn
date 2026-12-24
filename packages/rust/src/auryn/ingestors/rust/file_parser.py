@@ -75,6 +75,10 @@ from auryn.ingestors.rust.raw_model import (
 
 _TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Interface"}
 
+# The last path segment of the attributes that make a function a test: std's `#[test]`, a runtime's
+# (`#[tokio::test]`), and the common parameterized or fixture ones.
+_TEST_ATTRIBUTES = frozenset({"test", "rstest", "test_case", "quickcheck", "wasm_bindgen_test"})
+
 
 def parse_file(path: str) -> RawFile:
     return parse_source(Path(path).read_bytes(), path)
@@ -359,6 +363,64 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for part in attr.named_children
         ) for attr in node.named_children)
 
+    def requires_test(tokens) -> bool:
+        """Whether a cfg predicate, given as its tokens, can only hold in a test build: `test`, an `all(..)`
+        with such a part, or an `any(..)` of nothing else. `any(test, feature = "x")` and `not(test)`
+        also build outside tests."""
+        if len(tokens) == 1:
+            return tokens[0].type == "identifier" and txt(tokens[0]) == "test"
+        if len(tokens) != 2 or tokens[1].type != "token_tree":
+            return False  # `feature = "test"`, or nothing
+        parts = [requires_test(part) for part in cfg_parts(tokens[1])]
+        operator = txt(tokens[0])
+        return any(parts) if operator == "all" else operator == "any" and bool(parts) and all(parts)
+
+    def cfg_parts(token_tree) -> list[list]:
+        """The comma-separated predicates inside a cfg's `(...)`, each as its list of tokens."""
+        parts: list[list] = [[]]
+        for token in token_tree.children[1:-1]:  # without the parentheses
+            if token.type == ",":
+                parts.append([])
+            elif not token.type.endswith("_comment"):
+                parts[-1].append(token)
+        return [part for part in parts if part]
+
+    def test_cfg(attribute_node) -> bool:
+        """Whether an attribute is a `cfg(..)` that only holds in a test build."""
+        path = attribute_node.named_children[0] if attribute_node.named_children else None
+        arguments = fieldn(attribute_node, "arguments")
+        if path is None or txt(path) != "cfg" or arguments is None:
+            return False
+        parts = cfg_parts(arguments)
+        return len(parts) == 1 and requires_test(parts[0])
+
+    def attributes_of(item) -> list:
+        """The `attribute` nodes of the `#[..]` stack above `item` (comments may sit between them)."""
+        found = []
+        prev = item.prev_named_sibling
+        while prev is not None and (prev.type == "attribute_item" or prev.type.endswith("_comment")):
+            found.extend(attr for attr in prev.named_children if attr.type == "attribute")
+            prev = prev.prev_named_sibling
+        return found
+
+    def only_for_tests(item, inherited: bool) -> bool:
+        """Whether `item` is compiled only for tests: by what encloses it, or by its own `#[cfg(test)]`."""
+        return inherited or any(test_cfg(attr) for attr in attributes_of(item))
+
+    def inner_test_cfg(container) -> bool:
+        """`#![cfg(test)]` inside a file or a module body: it covers everything in there."""
+        return any(test_cfg(attr) for child in container.named_children if child.type == "inner_attribute_item"
+                   for attr in child.named_children if attr.type == "attribute")
+
+    def test_role(node, in_test: bool) -> str | None:
+        """RawFunction.test_role. A test attribute is known by its last path segment, so every runtime's
+        `#[<runtime>::test]` counts."""
+        for attr in attributes_of(node):
+            path = attr.named_children[0] if attr.named_children else None
+            if path is not None and txt(path).rsplit("::", 1)[-1].strip() in _TEST_ATTRIBUTES:
+                return "test"
+        return "support" if only_for_tests(node, in_test) else None
+
     def path_attribute(node) -> str | None:
         """The file a `#[path = "x.rs"]` attribute on `node` names (`x.rs`), else None."""
         prev = node.prev_named_sibling
@@ -586,7 +648,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             stack.extend(n.children)
         return total, tuple(nested_ranges)
 
-    def build_function(node, kind: str, has_body: bool) -> RawFunction:
+    def build_function(node, kind: str, has_body: bool, in_test: bool) -> RawFunction:
         param_list = fieldn(node, "parameters")
         params, self_kind = parameters(param_list)
         body = fieldn(node, "body")
@@ -609,6 +671,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             doc=doc_of(node),
             line_start=ls,
             line_end=le,
+            test_role=test_role(node, in_test),
             nested_function_ranges=nested_ranges,
             source_range=(tuple(node.start_point), tuple(node.end_point)),
         )
@@ -716,7 +779,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 )
         return rt
 
-    def build_trait(node) -> RawType:
+    def build_trait(node, in_test: bool) -> RawType:
         ls, le = lines(node)
         rt = RawType(
             kind="Interface",
@@ -735,16 +798,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if nm:
                     rt.supertraits.append(nm)
                     rt.supertrait_paths.append(scoped_type_path(c))
+        in_test = only_for_tests(node, in_test)
         body = fieldn(node, "body")
         if body is not None:
             for c in body.named_children:
                 if c.type == "function_item":
-                    rt.trait_methods.append(build_function(c, "METHOD", has_body=True))
+                    rt.trait_methods.append(build_function(c, "METHOD", has_body=True, in_test=in_test))
                 elif c.type == "function_signature_item":
-                    rt.trait_methods.append(build_function(c, "METHOD", has_body=False))
+                    rt.trait_methods.append(build_function(c, "METHOD", has_body=False, in_test=in_test))
         return rt
 
-    def build_impl(node) -> RawImpl:
+    def build_impl(node, in_test: bool) -> RawImpl:
         ls, le = lines(node)
         ri = RawImpl(
             type_name=simple_type_name(fieldn(node, "type")) or "",
@@ -757,13 +821,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_start=ls,
             line_end=le,
         )
+        in_test = only_for_tests(node, in_test)
         body = fieldn(node, "body")
         if body is not None:
             for c in body.named_children:
                 if c.type == "function_item":
-                    ri.methods.append(build_function(c, "METHOD", has_body=True))
+                    ri.methods.append(build_function(c, "METHOD", has_body=True, in_test=in_test))
                 elif c.type == "function_signature_item":
-                    ri.methods.append(build_function(c, "METHOD", has_body=False))
+                    ri.methods.append(build_function(c, "METHOD", has_body=False, in_test=in_test))
         return ri
 
     def build_const(node) -> RawConst:
@@ -778,7 +843,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_end=le,
         )
 
-    def build_module(node) -> RawModule:
+    def build_module(node, in_test: bool) -> RawModule:
         ls, le = lines(node)
         rm = RawModule(
             name=txt(fieldn(node, "name")),
@@ -792,12 +857,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             rm.is_declaration = True  # `mod foo;` -- body lives in another file
             rm.path_attr = path_attribute(node)
             return rm
-        collect_scope(body, rm)
+        collect_scope(body, rm, only_for_tests(node, in_test))
         return rm
 
-    def collect_scope(container_node, target) -> None:
+    def collect_scope(container_node, target, in_test: bool) -> None:
         """Fill `target` (a RawFile or RawModule) from the items of `container_node`
-        (a `source_file` or a `declaration_list`)."""
+        (a `source_file` or a `declaration_list`). `in_test`: it is compiled only for tests."""
+        in_test = in_test or inner_test_cfg(container_node)
         for child in container_node.named_children:
             t = child.type
             if t in _TYPE_ITEMS:
@@ -806,17 +872,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 elif t == "enum_item":
                     target.types.append(build_enum(child))
                 else:
-                    target.types.append(build_trait(child))
+                    target.types.append(build_trait(child, in_test))
             elif t == "type_item":
                 target.types.append(build_alias(child))
             elif t == "function_item":
-                target.functions.append(build_function(child, "FUNCTION", has_body=True))
+                target.functions.append(build_function(child, "FUNCTION", has_body=True, in_test=in_test))
             elif t == "impl_item":
-                target.impls.append(build_impl(child))
+                target.impls.append(build_impl(child, in_test))
             elif t in ("const_item", "static_item"):
                 target.consts.append(build_const(child))
             elif t == "mod_item":
-                target.modules.append(build_module(child))
+                target.modules.append(build_module(child, in_test))
             elif t == "use_declaration" and hasattr(target, "uses"):
                 target.uses.extend(_expand_use(fieldn(child, "argument")))
 
@@ -861,5 +927,5 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return paths
 
     rf = RawFile(path=path_label)
-    collect_scope(tree.root_node, rf)
+    collect_scope(tree.root_node, rf, False)
     return rf

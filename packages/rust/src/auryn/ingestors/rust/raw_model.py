@@ -79,6 +79,8 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
     line_end: int = 0
+    test_role: str | None = None  # "test": the test runner calls it (`#[test]`, `#[tokio::test]`); "support":
+    # compiled only for tests (`#[cfg(test)]` on it or around it); None: neither, as far as its file shows
     nested_function_ranges: tuple[SourceRange, ...] = ()  # half-open, 0-based rows and UTF-8 byte columns
     source_range: SourceRange | None = None  # half-open declaration span in the same coordinates
 
