@@ -437,16 +437,16 @@ def _ingest_from_source(
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
-    """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
+    """Ingest, keeping the per-test coverage the graph holds (see core/coverage_graph.py): a resync
     rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
     back on the rebuilt nodes, by id, once the ingest is done."""
-    from auryn.core import schema_migration, test_impact
+    from auryn.core import coverage_graph, schema_migration
 
     # One read of the project's :Project nodes serves both: the schema it was built under, and the
     # commit(s) it is at (which files this sync changes).
     projects = _project_rows(writer, project_name)
     current = schema_migration.check_graph(writer, project_name, rows=projects)
-    coverage = test_impact.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
+    coverage = coverage_graph.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
@@ -454,7 +454,7 @@ def _ingest_from_source(
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
             defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
     finally:
-        test_impact.restore_coverage(writer, coverage)
+        coverage_graph.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
     # language came through, so a stale or half-built graph is never marked current.
     if current and not any(lr.error for lr in report.languages):
