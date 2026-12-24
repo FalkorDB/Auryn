@@ -76,9 +76,12 @@ jobs:
             # none cached, or a set that won't install here (dpkg may have left it half-configured:
             # `apt-get -f install` finishes or undoes that first): fetch afresh from the mirror
             rm -rf ~/valgrind-debs
-            sudo timeout 300 apt-get -f install -y -qq >/dev/null || true
-            fetch() { sudo timeout 180 apt-get install -y -qq --download-only valgrind >/dev/null; }
-            fetch || { sudo timeout 120 apt-get update -qq && sudo timeout 300 apt-get -f install -y -qq >/dev/null; fetch; }
+            # one deadline for all of it (6 min), so the measurement still has the job's other 9
+            deadline=$((SECONDS + 360))
+            t() { local left=$((deadline - SECONDS)); [ "$left" -gt 0 ] && sudo timeout "$left" "$@"; }
+            t apt-get -f install -y -qq >/dev/null || true
+            fetch() { t apt-get install -y -qq --download-only valgrind >/dev/null; }
+            fetch || { t apt-get update -qq && { t apt-get -f install -y -qq >/dev/null || true; } && fetch; }
             mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
             dpkg -s valgrind >/dev/null 2>&1 && dpkg -s valgrind | grep -q '^Status: install ok installed' \
               || sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null
