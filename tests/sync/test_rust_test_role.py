@@ -35,3 +35,18 @@ def test_rust_test_role_resync(tmp_path, falkordb_connection):
                               project="rust-test-role", label="Rust test role", check_hop=check)
     # Every hop after the first is incremental: it re-reads store.rs and leaves lib.rs alone.
     assert [lang_report(r, "rust").result.files_cached for r in reports] == [0, 1, 1, 1, 1, 1, 1]
+
+
+def test_rust_test_role_of_a_function_with_a_production_twin(tmp_path, falkordb_connection):
+    # `#[cfg(test)] fn now` beside `#[cfg(not(test))] fn now` is one node: the first one's role hid it.
+    repo = GitRepo.init(tmp_path / "repo")
+    fake, real = "#[cfg(test)]\nfn now() -> u8 { 0 }\n", "#[cfg(not(test))]\nfn now() -> u8 { 1 }\n"
+    refs = {}
+    for text, role in ((fake + real, None), (fake, "support"), (real + fake, None)):
+        refs[repo.write({"src/lib.rs": _LIB, "src/store.rs": text}).commit("next")] = role
+
+    def check(graph, ref):
+        assert graph.ro_query("MATCH (f:Function {name: 'now'}) RETURN f.test_role").result_set == [[refs[ref]]]
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *refs],
+                    project="rust-twin", label="Rust test role of a twin", check_hop=check)

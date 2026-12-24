@@ -493,3 +493,8 @@ def test_only_a_cfg_that_requires_test_makes_test_support():
     ) == {"all_of": "support", "each_way": "support", "shared": None, "release": None, "unix_release": None,
           "never": None, "twice_negated": "support", "neither": "support", "not_both": None,
           "release_elsewhere": None, "a_feature": None, "malformed": None, "conditional_attribute": None}
+
+
+def test_a_cfg_nested_past_any_real_code_is_not_read():
+    # Regression: the predicate was read to any depth, so a generated one overflowed the stack.
+    assert _roles(f"#[cfg({'all(' * 5000}test{')' * 5000})] fn f() {{}}") == {"f": None}

@@ -75,6 +75,7 @@ from auryn.ingestors.rust.raw_model import (
 
 _TYPE_ITEMS = {"struct_item": "Struct", "enum_item": "Enum", "trait_item": "Interface"}
 
+_MAX_CFG_DEPTH = 64  # how deep a cfg predicate is read; generated source can nest one without bound
 # The last path segment of the attributes that make a function a test: std's `#[test]`, a runtime's
 # (`#[tokio::test]`), and the common parameterized or fixture ones.
 _TEST_ATTRIBUTES = frozenset({"test", "rstest", "test_case", "quickcheck", "wasm_bindgen_test"})
@@ -363,22 +364,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             for part in attr.named_children
         ) for attr in node.named_children)
 
-    def requires_test(tokens, holds: bool = True) -> bool:
+    def requires_test(tokens, holds: bool = True, depth: int = 0) -> bool:
         """Whether a cfg predicate, given as its tokens, can only hold (`holds=False`: only fail) in a
         test build: `test`, an `all(..)` with such a part, or an `any(..)` of nothing else.
         `any(test, feature = "x")` and `not(test)` also build outside tests."""
         if len(tokens) == 1:
             return holds and tokens[0].type == "identifier" and txt(tokens[0]) == "test"
-        if len(tokens) != 2 or tokens[1].type != "token_tree":
-            return False  # `feature = "test"`, or nothing
+        if len(tokens) != 2 or tokens[1].type != "token_tree" or depth == _MAX_CFG_DEPTH:
+            return False  # `feature = "test"`, nothing, or nested past any real code
         operator, parts = txt(tokens[0]), cfg_parts(tokens[1])
         if operator == "not":
-            return len(parts) == 1 and requires_test(parts[0], not holds)
+            return len(parts) == 1 and requires_test(parts[0], not holds, depth + 1)
         if operator not in ("all", "any") or not parts:
             return False
         # `all` holds, and `any` fails, only when every part does: one that needs a test build is enough
         enough = any if (operator == "all") == holds else all
-        return enough(requires_test(part, holds) for part in parts)
+        return enough(requires_test(part, holds, depth + 1) for part in parts)
 
     def cfg_parts(token_tree) -> list[list]:
         """The comma-separated predicates inside a cfg's `(...)`, each as its list of tokens."""
