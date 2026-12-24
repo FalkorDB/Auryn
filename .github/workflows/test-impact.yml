@@ -15,13 +15,12 @@ on:
   schedule:
     - cron: "0 2 * * 0"       # Sunday 02:00 UTC
   workflow_dispatch:
+  merge_group:   # the merge queue: Auryn selects the group's tests against main, as for a pull request
   pull_request:
     types: [opened, synchronize, reopened, closed]   # "closed" clears the PR's cache entries
 
 permissions:
   contents: read
-  actions: write              # to replace the graph's cache entry, not pile them up
-  pull-requests: write        # the action's one comment on a PR: tests selected, and a link to its report
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
@@ -47,9 +46,13 @@ env:
 
 jobs:
   test-impact:
-    name: ${{ github.event_name == 'pull_request' && 'selected-tests' || 'update-tia-graph' }}
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'selected-tests' || 'update-tia-graph' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
+    permissions:
+      contents: read
+      actions: write          # to replace the graph's cache entry, not pile them up
+      pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -75,16 +78,16 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@5cc02fe474d84c900b285ba4bea41f2ca74fe00a  # v1.7.2
+        uses: FalkorDB/auryn-test-impact@85f7371d2f1c1f6058f2e9a6e408dd4d2047fad1  # v1.8.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
           auryn-version: 1.9.2   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
 
       - name: Run the selected tests
-        if: github.event_name == 'pull_request' && github.event.action != 'closed'
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
@@ -96,3 +99,4 @@ jobs:
             if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
             else echo "No tests affected (outside the excluded files)."; fi
           else echo "No tests affected."; fi
+
