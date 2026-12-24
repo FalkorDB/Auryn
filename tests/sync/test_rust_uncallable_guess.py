@@ -2,6 +2,7 @@
 
 import pytest
 
+from . import _helpers
 from ._helpers import GitRepo, walk_and_assert
 
 _CALLER = "pub fn h() { for n in all() { n.data(); } }\n"
@@ -148,3 +149,50 @@ def test_another_package_is_ruled_out(tmp_path, falkordb_connection):
 
 def _assert_no_callers(graph) -> None:
     assert _callers(graph) == set()
+
+
+def test_an_ordinary_child_of_an_inline_path_module(tmp_path, falkordb_connection):
+    # `mod wire;` in `#[path = "physical"] mod tree { .. }` loads src/physical/wire.rs as `tree::wire`.
+    repo = GitRepo.init(tmp_path / "repo")
+    tree = ("{}pub mod tree {{\n    pub struct Header;\n    impl Header {{ fn data(&self) {{}} }}\n"
+            "    pub mod wire;\n}}\n")
+    files = {"src/physical/wire.rs": _CALLER, "src/tree/wire.rs": ""}
+    plain = repo.write({**files, "src/lib.rs": tree.format("")}).commit("tree's wire is src/tree/wire.rs")
+    loaded = repo.write({"src/lib.rs": tree.format('#[path = "physical"] ')}).commit("now src/physical/wire.rs")
+
+    def check(graph, ref):
+        assert _callers(graph) == ({"h"} if ref == loaded else set())
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [plain, loaded, plain, loaded],
+                    project="visible", label="Rust child of an inline path module", check_hop=check)
+
+
+def test_a_raw_named_inline_module(tmp_path, falkordb_connection):
+    # `mod r#type` keeps `r#type` in its scope id; `pub(in crate::r#type)` must still name it.
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write({"src/lib.rs": "pub mod r#type {\n    pub struct Header;\n"
+                      "    impl Header { pub(in crate::r#type) fn data(&self) {} }\n"
+                      "    pub fn h() { for n in all() { n.data(); } }\n}\n"}).commit("one")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="visible",
+                    check_hop=lambda graph, _ref: _assert_called(graph))
+
+
+def test_the_first_of_two_cfg_alternatives_decides_the_reach(tmp_path, falkordb_connection, monkeypatch):
+    # Both modules' `Header::data` are one node, the first one's. Making only the first private leaves
+    # `Doc::data` the one candidate the untouched caller can reach.
+    # A method that stops being `pub` keeps its linkage_key on a resync (#1176, item 4): leave it out here.
+    monkeypatch.setattr(_helpers, "NODE_CACHE_FIELDS", _helpers.NODE_CACHE_FIELDS | {"linkage_key"})
+    repo = GitRepo.init(tmp_path / "repo")
+    hdr = ("pub struct Header;\n#[cfg(unix)] mod a {{ impl crate::hdr::Header {{ {}fn data(&self) {{}} }} }}\n"
+           "#[cfg(not(unix))] mod b {{ impl crate::hdr::Header {{ pub fn data(&self) {{}} }} }}\n")
+    files = {"src/lib.rs": _LIB + "pub mod hdr;\npub mod doc;\n", "src/caller.rs": _CALLER, "src/tree.rs": "",
+             "src/doc.rs": "pub struct Doc; impl Doc { pub fn data(&self) {} }\n"}
+    public = repo.write({**files, "src/hdr.rs": hdr.format("pub ")}).commit("both public: ambiguous")
+    private = repo.write({"src/hdr.rs": hdr.format("")}).commit("the first is private")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH ({name: 'h'})-[:CALLS]->(m:Method) RETURN m.qualified_name").result_set
+        assert rows == ([["visible::doc::Doc::data"]] if ref == private else [])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [public, private, public, private],
+                    project="visible", label="Rust cfg alternatives", check_hop=check)

@@ -237,7 +237,7 @@ def _scopes(raw):
     while stack:
         scope = stack.pop()
         yield scope
-        stack.extend(getattr(scope, "modules", []))
+        stack.extend(reversed(getattr(scope, "modules", [])))  # popped in declaration order, as emitted
 
 
 def _crate_id_of(raw, proj_id: str) -> str:

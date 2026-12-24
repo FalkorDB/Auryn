@@ -674,7 +674,8 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     file's own module), so a full ingest, a resync and the SCIP join key them alike; resolution reads the
     declared name through this pair. A top-level path is relative to the declaring file's directory; one in
     `mod a { mod b { .. } }` to `a/b` below it, or below `x/` when the file is an `x.rs` that is neither a
-    crate root nor a `mod.rs`. A file whose path names no module (a crate root, an unconventional location)
+    crate root nor a `mod.rs`. An ordinary `mod m;` counts too where a `#[path]` on an enclosing inline module
+    moved its directory (`#[path = "physical"] mod tree { mod wire; }` loads `physical/wire.rs`). A file whose path names no module (a crate root, an unconventional location)
     gets no pair: aliasing a crate root would put every crate-root item under `m`."""
     out = []
     declarer = cargo.crate_target_for_path(raw.path)
@@ -683,21 +684,25 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     here, base = posixpath.split(_norm(raw.path))
     stem = posixpath.splitext(base)[0]
     inline_dir = posixpath.join(here, stem) if file_dotted and stem != "mod" else here
-    # (scope, its module path, the directory a path in it starts from, the one its inline modules' start from)
-    stack = [(raw, file_dotted, here, inline_dir)]
+    # (scope, its module path, the directory a path in it starts from, the one its inline modules' start
+    # from, whether a `#[path]` on an enclosing inline module moved that directory)
+    stack = [(raw, file_dotted, here, inline_dir, False)]
     while stack:
-        scope, dotted, directory, below = stack.pop()
+        scope, dotted, directory, below, moved = stack.pop()
         for m in getattr(scope, "modules", ()):
             name = f"{dotted}.{m.name}" if dotted else m.name
             if not m.is_declaration:
                 inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr else (
                     posixpath.join(below, m.name))
-                stack.append((m, name, inner, inner))
+                stack.append((m, name, inner, inner, moved or bool(m.path_attr)))
                 continue
-            if not m.path_attr:
+            if not (m.path_attr or moved):
                 continue
             declared = ids.module_id(crate_id, name)
-            target = posixpath.normpath(posixpath.join(directory, m.path_attr.replace("\\", "/")))
+            # an ordinary `mod m;` loads `m.rs` below its module's directory, which isn't the usual one
+            # when a `#[path]` on an enclosing inline module moved it
+            target = posixpath.normpath(posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr
+                                        else posixpath.join(below, f"{m.name.removeprefix('r#')}.rs"))
             loaded = cargo.crate_target_for_path(target)
             target_scope, target_dotted = file_scope(
                 target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
@@ -730,7 +735,7 @@ def iter_scopes(raw, crate_id: str):
     while stack:
         scope, sid, dot = stack.pop()
         yield scope, sid, dot
-        for m in getattr(scope, "modules", []):
+        for m in reversed(getattr(scope, "modules", [])):  # pushed reversed: popped in _collect's order
             child = f"{dot}.{m.name}" if dot else m.name
             stack.append((m, ids.module_id(crate_id, child), child))
 
@@ -1242,9 +1247,14 @@ def _package_part(crate_id: str) -> str:
 
 
 def _in_scope(scope_id: str, outer: str) -> bool:
+    scope_id, outer = _unraw(scope_id), _unraw(outer)  # an inline `mod r#type` keeps `r#` in its id
     if scope_id == outer:
         return True
     return scope_id.startswith(outer + ("." if _scope_parts(outer)[2] else "/module/"))
+
+
+def _unraw(scope_id: str) -> str:
+    return scope_id.replace("/module/r#", "/module/").replace(".r#", ".") if "r#" in scope_id else scope_id
 
 
 def _method_on_type(type_id: str, name: str, method_index, refs: set[str] | None = None) -> tuple[str | None, bool]:
