@@ -6,6 +6,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7   # a release a week old, not one an hour old
     groups:
       actions:
         patterns: ["*"]
