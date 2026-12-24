@@ -47,12 +47,17 @@ def test_an_untouched_caller_binds_a_callee_added_elsewhere(case, tmp_path, falk
 
 
 def test_a_std_named_call_records_no_ref(tmp_path, falkordb_connection):
-    # `x.len()` on an unknown receiver stays unresolved whatever the project adds (it may be std's).
+    # `x.len()` on an unknown receiver may be std's, so it stays unresolved whatever the project defines:
+    # a ref for it would only differ between a caller read before and after the project's own `len` came.
     repo = GitRepo.init(tmp_path / "repo")
-    ref = repo.write({"src/lib.rs": "pub fn h() { for x in all() { x.len(); x.trim().frob(); } }\n"}).commit("one")
+    without = repo.write({
+        "src/lib.rs": "pub mod bag;\npub fn h() { for x in all() { x.len(); x.trim().frob(); } }\n",
+        "src/bag.rs": "pub struct Bag;\n"}).commit("only std has len")
+    added = repo.write({"src/bag.rs": "pub struct Bag;\nimpl Bag { pub fn len(&self) {} }\n"}).commit("Bag::len")
 
     def check(graph, _ref):
         refs = graph.ro_query("MATCH (f:Function {name: 'h'}) RETURN f._resolution_refs").result_set[0][0]
         assert "*::frob" in refs and not {"*::len", "*::trim"} & set(refs)
 
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="std", check_hop=check)
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [without, added, without], project="std",
+                    check_hop=check)

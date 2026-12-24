@@ -1700,10 +1700,15 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     # OUT of this: the trait's own declaration is the conservative pre-stub target and must keep
     # winning (counting the stub's method too would make every such call ambiguous -> dropped,
     # a recall regression; the deep pass re-points trait-decl edges at the concrete impl).
+    std_arities = _STD_METHOD_ARITIES.get(call.name)
+    if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
+        # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
+        # same-arity method the project index can't list: a second candidate -> ambiguous, whatever the
+        # project defines. No ref either: nothing an edit adds or removes can bind it.
+        return None
     cands = [cand for cand in method_index.get(call.name, ()) if ".externtype." not in cand[0]]
     if not cands:
-        std = _STD_METHOD_ARITIES.get(call.name)  # a std-named call stays ambiguous whatever is added (below)
-        if path_refs is not None and (std is None or (call.arg_count is not None and call.arg_count not in std)):
+        if path_refs is not None:
             path_refs.add(f"*::{call.name}")
         return None  # unknown receiver, no project method by that name -> can't name it -> drop
     # One entry per method id FIRST: cfg-gated duplicate definitions share the id (one target, not
@@ -1728,11 +1733,6 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         path_refs.add(f"*::{call.name}")
     if not picked:
         return None  # every same-named project method has the wrong shape -> drop, don't guess
-    std_arities = _STD_METHOD_ARITIES.get(call.name)
-    if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
-        # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
-        # same-arity method the project index can't list: a second candidate -> ambiguous.
-        return None
     if len(picked) > 1:
         # Several same-named, same-arity project methods and no receiver type: a pick would be a
         # coin flip that poisons `who_calls` in both directions. No edge, per the module contract
