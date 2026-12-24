@@ -102,6 +102,15 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+On Codex you can install the plugin instead. It also needs uv. See
+[codex-plugin/README.md](codex-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+codex plugin marketplace add FalkorDB/Auryn
+codex plugin add auryn@auryn
+```
+
 Google Antigravity users can install the plugin from an Auryn checkout with
 `agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
 from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
