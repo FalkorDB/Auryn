@@ -102,7 +102,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def visibility(node) -> str:
         vm = next((c for c in node.children if c.type == "visibility_modifier"), None)
-        return " ".join(txt(vm).split()) if vm is not None else "private"
+        if vm is None:
+            return "private"
+        written = txt(vm)
+        stack = list(vm.children)
+        while stack:  # a comment anywhere inside it is only whitespace: `pub(in crate::/* why */ tree)`
+            c = stack.pop()
+            if c.type.endswith("_comment"):
+                written = written.replace(txt(c), " ")
+            else:
+                stack.extend(c.children)
+        return " ".join(written.split())
 
     def modifiers(node) -> list[str]:
         fm = next((c for c in node.children if c.type == "function_modifiers"), None)
@@ -439,10 +449,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         part.type == "identifier" and txt(part) == "path" for part in attr.named_children):
                     continue
                 value = fieldn(attr, "value")
-                content = next((c for c in value.named_children if c.type == "string_content"), None) \
-                    if value is not None and value.type == "string_literal" else None
-                if content is not None:
-                    return txt(content)
+                if value is not None and value.type in ("string_literal", "raw_string_literal"):
+                    content = next((c for c in value.named_children if c.type == "string_content"), None)
+                    return txt(content) if content is not None else ""  # `#[path = ""]` on an inline module
             prev = prev.prev_named_sibling
         return None
 
@@ -861,10 +870,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             line_start=ls,
             line_end=le,
         )
+        rm.path_attr = path_attribute(node)
         body = fieldn(node, "body")
         if body is None:
             rm.is_declaration = True  # `mod foo;` -- body lives in another file
-            rm.path_attr = path_attribute(node)
             return rm
         collect_scope(body, rm, only_for_tests(node, in_test))
         return rm

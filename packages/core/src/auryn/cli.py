@@ -1379,6 +1379,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 text = p.read_text(errors="replace") if p.is_file() else None
             elif path.rstrip("/") in submodules():  # a commit of another repository: no text
                 text = None
+            elif "\n" in path or "\r" in path:  # the batch takes one name per line: ask for this one alone
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{rev}:{path}"], capture_output=True)
+                text = blob.stdout.decode("utf-8", errors="replace") if blob.returncode == 0 else None
             else:
                 if not batch:
                     batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
@@ -1492,6 +1495,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         known = sum(len(ids or []) for ids, _ in rows)
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
                                 "known_tests": known, "time": _selection_time(rows, sel, listed),
+                                "durations": _selection_durations(rows, sel, listed),
                                 "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
@@ -1509,6 +1513,35 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str, float]:
+    """`tests-for --json`'s "durations": {runner id: seconds} of the tests this run will run, as the
+    last recording measured them -- the selected ones, or on a full run every timed test (only the
+    runner's own, with `listed`) -- for a CI job to split them across machines by time. An id is a
+    whole test's, without a parameter case, its time every case of it: a test only some of whose
+    cases are selected gets its whole time (more than its cases take). A test never timed is absent."""
+    from auryn.core import test_impact
+
+    secs: dict[str, float] = {}
+    for ids, s in rows:
+        secs.update(test_impact.test_seconds(ids, s))
+    if listed is not None:
+        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        secs = {rid: v for rid, v in secs.items() if rid in runnable}
+    if sel.run_all:
+        return dict(sorted(secs.items()))
+    chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
+    # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
+    # times summed under the file, and not also each on its own -- unless the file is a test of its
+    # own with its own time (a command runner's script), kept as recorded
+    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid and rid not in secs}
+    out = {rid: v for rid, v in sorted(secs.items()) if rid in chosen and rid.split("::", 1)[0] not in files}
+    for f in sorted(files):
+        timed = [v for rid, v in secs.items() if rid.split("::", 1)[0] == f and rid != f]
+        if timed:
+            out[f] = sum(timed)
+    return dict(sorted(out.items()))
 
 
 def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
@@ -1541,8 +1574,10 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
             return out
         picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):
-            # the test itself, or every case the runner lists of it
-            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
+            # the test itself, every case the runner lists of it, or its Python file as a whole
+            where = rid.split("::", 1)[0]
+            if (rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid))
+                    or (where != rid and where.endswith(".py") and where in sel.tests)):
                 chosen[rid] = s
             elif rid in picked:  # some of its cases only
                 del secs[rid]
@@ -1943,6 +1978,7 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
     import dataclasses
 
     from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
     from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
@@ -1985,9 +2021,11 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
         # which failed, so a failed background pass is surfaced like an inline one (#857).
         embed = "inline" if host else None
         writer = GraphWriter(connect(config))
-        with _surfaced_background_deep() as bg:
+        filters = (reg.ingest_filters() or {}) if reg else {}
+        # Keep the recorded dependency policy in effect until the deep threads have joined.
+        with ingest_deps_override(reg.include_deps if reg else None), _surfaced_background_deep() as bg:
             report = ingest_directory(writer, str(root), project_name=project, deep=deep,
-                                      auto_install=False, embed=embed, defer_embed=True)
+                                      auto_install=False, embed=embed, defer_embed=True, **filters)
     embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
