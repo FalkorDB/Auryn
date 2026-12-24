@@ -144,17 +144,19 @@ def _tail(text: str, lines: int = 25) -> str:
 # -- detection ---------------------------------------------------------------------------------
 
 def _globs(value, i: int, key: str = "always") -> list[str]:
-    """A runner's `always` or `docs`: test-id patterns (fnmatch) as a list, or one as a string."""
+    """A runner's `always`, `docs` or `tests`: patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of test-id patterns")
+        what = "test-file patterns" if key == "tests" else "test-id patterns"
+        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of {what}")
     return value
 
 
 def runner_patterns(text: str, key: str) -> list[str]:
-    """Every runner's test-id patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
-    (tests every selection adds) or `docs` (tests that check the documentation written in the
-    code: added when a change touches a docstring or a comment). A malformed file or pattern raises
+    """Every runner's patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
+    (tests every selection adds), `docs` (tests that check the documentation written in the
+    code: added when a change touches a docstring or a comment) or `tests` (the files that are a
+    runner's tests, for one whose test ids are files: a new or changed one runs itself). A malformed file or pattern raises
     ValueError: a safety rule is never dropped silently."""
     try:
         data = tomllib.loads(text)
@@ -1413,34 +1415,15 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     _check_runs(r, len(ids), failed, out)
 
 
-def _listed(repo_root: str, r: Runner) -> list[str]:
-    """A command runner's tests, as its `list` command prints them (runner-folder-relative)."""
-    cwd = os.path.join(repo_root, r.root)
-    lst = _sh(r.list, cwd, _env(r), r.timeout)
-    if lst.returncode != 0:  # what it printed may be part of the list
-        raise ValueError(f"the list command exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
-    return test_impact.read_test_list(lst.stdout, cwd, "ids")
-
-
-def command_lists(repo_root: str) -> list[str] | None:
-    """Every test the command runners of `.auryn/tests.toml` list, repository-relative: the runners'
-    own list `tests-for` takes, so a test file no coverage run has seen yet (a pull request's new
-    one) is known as a test. None when the repository names no command runner. A built-in runner
-    is left out: its list needs the project's environment, and its tests are found by their names."""
-    if not os.path.exists(os.path.join(repo_root, CONFIG)):
-        return None
-    cmd = [r for r in runners(repo_root) if r.kind == "command"]
-    if not cmd:
-        return None
-    return [_prefix(r.root, i) for r in cmd for i in _listed(repo_root, r)]
-
-
 def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     out.commands += [r.list, r.run]
     if dry:
         return
-    ids = _listed(repo_root, r)
+    lst = _sh(r.list, cwd, _env(r), r.timeout)
+    if lst.returncode != 0:  # what it printed may be part of the list
+        raise ValueError(f"the list command exited with code {lst.returncode}: {_tail(lst.stderr or lst.stdout)}")
+    ids = test_impact.read_test_list(lst.stdout, cwd, "ids")
     out.listed += [_prefix(r.root, i) for i in ids]
     ids = [i for i in ids if r.want(_prefix(r.root, i))]
     log(f"  {len(ids)} tests listed; running each alone, {r.jobs or os.cpu_count()} at a time")

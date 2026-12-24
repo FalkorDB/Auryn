@@ -3615,6 +3615,29 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
     return sel
 
 
+def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterable[str],
+                   project: str | None = None) -> Selection:
+    """The files a change adds or edits that a runner's `tests` patterns (.auryn/tests.toml) name
+    as its tests -- for a runner whose test ids are files, such as a Tcl suite run one file at a
+    time: each runs itself. No name marks such a file as a test, so a new one would otherwise be
+    unknown until a recording saw it, and only the tests near it would run. Read from the change
+    alone: nothing is run to list the tests."""
+    import fnmatch
+
+    patterns = list(patterns)
+    if not patterns or sel.run_all:
+        return sel
+    recorded = {r for tids in _marked(graph, project) for r in tids}
+    for path in sorted(set(files)):
+        if path in sel.tests or path in sel.removed_tests:
+            continue
+        for pat in patterns:
+            if fnmatch.fnmatchcase(path, pat):
+                sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
+                break
+    return sel
+
+
 def _runnable(rid: str, listed: TestList | None) -> bool:
     """Whether the runner takes `rid`: always without its list; with it, if listed or in a
     language the list doesn't speak for (see _drop_unlisted)."""

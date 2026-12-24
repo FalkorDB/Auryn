@@ -1306,14 +1306,10 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "each runner; languages no list covers are still guessed from names.")
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
-@click.option("--runner-lists/--no-runner-lists", default=True, show_default=True,
-              help="Without --test-list, run the `list` of each command runner in .auryn/tests.toml and use "
-                   "that as the runners' list, so a new test file runs itself. Only when the checkout is the "
-                   "diff's new side (the working tree, or --head at HEAD).")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, runner_lists, project, host, port, username, password, ssl) -> None:
+              test_list_format, project, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
@@ -1424,17 +1420,6 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if not ids:
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
         listed = (listed or []) + ids
-    # The command runners' own lists, run in the checkout: only when it is the side selected from
-    # (the working tree, or --head at HEAD), as with a pull request's job. A list that fails leaves
-    # selection as without one: still safe, a new test file then runs the tests near it instead.
-    at_checkout = new_rev is None or (bool(head) and not staged and _commit(root, head) == _commit(root, "HEAD"))
-    if listed is None and runner_lists and at_checkout and not missing:
-        from auryn.core import test_collect as _tc
-        try:
-            listed = _tc.command_lists(str(root))
-        except (ValueError, OSError, subprocess.SubprocessError) as e:
-            why = " ".join(str(e).split())  # one line, the list's output tail included
-            click.echo(f"# couldn't list the command runners' tests ({why}): new test files aren't known", err=True)
     doc_files: set[str] = set()  # files where a docstring or a comment changed
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
@@ -1448,6 +1433,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     from auryn.core import test_collect
     always: list[str] = []
     docs: list[str] = []
+    test_files: list[str] = []
     if not sel.run_all and not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         config = (read(new_rev)(config_path) if new_rev is not None
@@ -1455,9 +1441,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         try:
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
+            test_files = test_collect.runner_patterns(config, "tests") if config else []
         except ValueError as e:
             raise click.ClickException(str(e)) from e
     test_impact.add_always(graph, sel, always, listed, project)
+    if test_files:  # the files the change adds or edits (not those it deletes) that are tests
+        diff_changed, diff_deleted = impact_mod.parse_unified_diff(diff)
+        test_impact.add_test_files(graph, sel, set(diff_changed) - set(diff_deleted), test_files, project)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))

@@ -669,50 +669,52 @@ def test_coverage_collect_names_the_tests_that_failed(monkeypatch, graph, tmp_pa
     assert out.exit_code != 0 and "failed: t.py::test_00" in out.output
 
 
-def test_tests_for_runs_a_new_test_file_of_a_command_runner(monkeypatch, graph, tmp_path):
-    """A command runner's tests are files no name marks as tests (Valkey's tests/unit/*.tcl). A pull
-    request's new one is known only from the runner's own list: tests-for runs that `list` in the
-    checkout, so the new file runs itself, not the tests near it."""
+
+def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, tmp_path):
+    """A command runner's tests are files no name marks as tests (Valkey's tests/unit/*.tcl). Its
+    `tests` patterns say which files are tests: a pull request's new one runs itself, not the tests
+    near it. Read from the change and head's config: nothing is run (the runner's `list` would fail)."""
     root = tmp_path / "r"
     (root / "src").mkdir(parents=True)
     (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n")
     (root / "tests").mkdir()
-    for name in ("add", "mul"):
+    for name in ("add", "mul", "old"):
         (root / "tests" / f"{name}.sh").write_text(f"check_{name}() {{\n  echo ok\n}}\ncheck_{name}\n")
+    (root / "tests" / "helpers.bash").write_text("helper() {\n  echo h\n}\n")
     (root / ".auryn").mkdir()
-    (root / ".auryn" / "tests.toml").write_text(
-        '[[runner]]\nkind = "command"\nlist = "ls tests/*.sh"\nrun = "true {id} {coverage_out}"\n')
+    runner = '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\n'
+    (root / ".auryn" / "tests.toml").write_text(runner)
     repo = _repo(root)
     base = _commit_all(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
-    test_impact.ingest_coverage(graph, {"tests/add.sh": {"src/lib.py": {2}}, "tests/mul.sh": {"src/lib.py": {6}}},
-                                complete=True)
+    test_impact.ingest_coverage(graph, {"tests/add.sh": {"src/lib.py": {2}}, "tests/mul.sh": {"src/lib.py": {6}},
+                                        "tests/old.sh": {"src/lib.py": {2}}}, complete=True)
     test_impact.set_coverage_commit(graph, base)
-    (root / "tests" / "brand_new.sh").write_text("check_new() {\n  echo ok\n}\ncheck_new\n")
-    head = _commit_all(repo, "a new test file")
-    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
 
-    def tests(*extra):
-        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head,
-                                           "--json", *extra])
+    def pr(config):
+        repo.git.checkout(base)
+        repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
+        (root / ".auryn" / "tests.toml").write_text(config)
+        (root / "tests" / "brand_new.sh").write_text("check_new() {\n  echo ok\n}\ncheck_new\n")
+        (root / "tests" / "helpers.bash").write_text("helper() {\n  echo h2\n}\n")
+        (root / "tests" / "old.sh").unlink()
+        head = _commit_all(repo, "a new test file, an edited helper, a deleted test")
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
         assert res.exit_code == 0, res.output
-        # (an older click mixes the `# ...` notes on stderr into stdout)
         body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
-        return json.loads(body)["tests"], res.output
+        return json.loads(body)["tests"]
 
-    got, _ = tests()
-    assert got == {"tests/brand_new.sh": ["new test file"]}
-    # without the lists: the new file is unknown, and the tests beside it run instead
-    got, _ = tests("--no-runner-lists")
-    assert "tests/brand_new.sh" not in got
-    # the checkout isn't the side selected from: its list could be another commit's, so it isn't run
+    got = pr(runner + 'tests = ["tests/*.sh"]\n')
+    assert got["tests/brand_new.sh"] == ["new test file (tests/*.sh)"]
+    assert "tests/helpers.bash" not in got and "tests/old.sh" not in got  # not a pattern's; deleted
+    # without `tests`: the new file is unknown, as before
+    assert "tests/brand_new.sh" not in pr(runner)
+    # a malformed pattern is an error, never dropped
     repo.git.checkout(base)
-    got, _ = tests()
-    assert "tests/brand_new.sh" not in got
-    repo.git.checkout(head)
-    # a list that fails: said so, and selection carries on as without it
-    (root / ".auryn" / "tests.toml").write_text(
-        '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "true {id} {coverage_out}"\n')
-    got, out = tests()
-    assert "tests/brand_new.sh" not in got and "couldn't list the command runners' tests" in out
+    repo.git.checkout("-B", "bad")
+    (root / ".auryn" / "tests.toml").write_text(runner + "tests = [1]\n")
+    bad = _commit_all(repo, "bad pattern")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
+    assert res.exit_code != 0 and "test-file patterns" in res.output

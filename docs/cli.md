@@ -437,6 +437,7 @@ jobs = 4
 timeout = 600
 always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the repository's root) every `tests-for` selects
 docs = ["tests/test_docstrings.py"]      # optional: tests `tests-for` selects when a docstring or a comment changes
+tests = ["tests/flow/test_*.py"]         # optional: for a runner whose test ids are files, the files that are its tests
 ```
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
@@ -450,6 +451,12 @@ that compares docstrings with signatures. They read docstrings without running t
 coverage ties them to it, and a change that only touches docstrings or comments selects no test
 otherwise. `tests-for` adds them whenever a changed line that is not blank is a docstring or a
 whole-line comment, with code beside it or not. Read like `always`.
+
+`tests` is for a runner whose test ids are files (a Tcl suite run one file at a time): the files that
+are its tests, as patterns from the repository's root. No name marks such a file as a test, so a
+pull request's new one would be unknown until a recording saw it, and only the tests near it would
+run. `tests-for` selects each file the change adds or edits that a pattern matches: a new test file
+runs itself. Nothing is run to find them, and it touches no other runner's tests. Read like `always`.
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
@@ -481,11 +488,6 @@ inherits a test method), a test-named helper is ordinary code, and a listed test
 the graph (a framework whose tests are not named functions) runs when its file changes. Without it,
 tests are recognised by their names and files. An id the runner's list does not have is left out (`not_listed` in
 `--json`): the runner would refuse it.
-
-Without `--test-list`, the command runners of `.auryn/tests.toml` give theirs: `tests-for` runs each one's `list` in
-the checkout, so a test file no coverage run has seen yet (a pull request's new `tests/unit/x.tcl`) runs itself rather
-than the tests near it. Only when the checkout is the side selected from (the working tree, or `--head` at `HEAD`);
-`--no-runner-lists` turns it off. A list that fails is reported and selection carries on without it.
 
 A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
 (`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
