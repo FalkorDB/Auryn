@@ -318,7 +318,7 @@ class CodexCli:
         except (RuntimeError, OSError) as e:
             ours = bool(recorded)
             with contextlib.suppress(OSError):
-                ours = ours or b"auryn hook " in path.read_bytes()
+                ours = ours or b"-m auryn hook " in path.read_bytes()  # as hook_command writes it
             if ours:
                 raise
             logger.warning("Skipped removing the Codex session hooks (%s): %s", path, e)

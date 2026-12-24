@@ -517,12 +517,13 @@ def test_codex_reinstall_is_idempotent_and_keeps_the_users_own(tmp_path):
 def test_codex_leaves_a_hooks_file_it_cannot_parse_alone(tmp_path):
     hooks_file = tmp_path / "codex-home" / "hooks.json"
     hooks_file.parent.mkdir()
-    hooks_file.write_text("{ // mine\n")
+    mine = '{ // mine\n"command": "echo auryn hook session-start"\n'  # a mention, not our hook
+    hooks_file.write_text(mine)
     cx = _codex()
     reg = cx.register(["/py", "-m", "auryn", "mcp"])  # the MCP server and skill still install
     assert reg.skill_path and reg.config_path is None  # None: `install` won't ask to approve hooks
     cx.deregister(reg)
-    assert hooks_file.read_text() == "{ // mine\n"
+    assert hooks_file.read_text() == mine
 
 
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
