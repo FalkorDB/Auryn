@@ -9,9 +9,13 @@ language-specific functions -- reconstructing the resolution symbol table from t
 
 Correctness (== a full recompute) is enforced by tests/ingestors/
 test_python_incremental_equivalence.py. Fast (`ast`) engine only; the deep (jedi) engine's
-transitive type ripples are out of scope. A *newly-satisfiable* import IS covered by the
-module-level IMPORTS breadcrumb; the residual gaps (importing a not-yet-existing module,
-cross-module MRO ordering) are documented on resolve_incremental.
+transitive type ripples are out of scope. A *newly-satisfiable* import IS covered: by the
+module-level IMPORTS breadcrumb when the module exists, by `_new_module_importers` when the
+module itself is new. The residual gaps are cross-module MRO ordering (documented on
+resolve_incremental); a new module reached only through its package (`import pkg`, then a base
+`pkg.newmod.Cls`); and an existing `mod` that gains a name, or is deleted, while a
+`from pkg import mod` importer calls a name it didn't define (that importer's IMPORTS edge
+points at `pkg`).
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, ro_rows_chunked
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.python import ids, resolution
@@ -179,6 +183,58 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_scope_ids=()) -> set[str]:
+    """Nodes of untouched files that import a module (or package) this resync ADDS. They were
+    resolved while it didn't exist, so no edge leads from it to them; what they left instead is:
+
+    - `from pkg import newmod`: an IMPORTS edge to `pkg` with `newmod` among its `names`;
+    - `import pkg.newmod`, `from pkg.newmod import x`, or a top-level `newmod`: an IMPORTS edge to
+      the module's `extern://` placeholder;
+    - a call through any of these: a CALLS edge to a `<newmod>::<name>` placeholder. It is the only
+      trace of `from pkg import newmod as nm` (`names` holds `nm`) and of an import in `pkg`'s own
+      `__init__.py` (a self-import has no edge).
+
+    Returns nothing, after one id lookup, when every emitted module is already in the graph."""
+    new = {resolution._scope_id(proj_id, m): m.dotted for m in emit_raws if m.parse_ok and m.dotted}
+    for (nid,) in ro_rows_chunked(
+        writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": list(new)}, "ids"
+    ):
+        new.pop(nid, None)
+    if not new:
+        return set()
+
+    out: set[str] = set()
+    submodules: dict[str, set[str]] = defaultdict(set)  # package id -> the new names under it
+    for dotted in new.values():
+        package, _, name = dotted.rpartition(".")
+        submodules[ids.package_id(proj_id, package)].add(name)
+    for xid, pkg_id, names in ro_rows_chunked(
+        writer,
+        "MATCH (x)-[r:IMPORTS]->(p:Package) WHERE p.id IN $ids RETURN x.id, p.id, r.names",
+        {"ids": list(submodules)},
+        "ids",
+    ):
+        if submodules[pkg_id].intersection(names or ()):
+            out.add(xid)
+
+    keys = [ids.extern_module_key(dotted) for dotted in new.values()]
+    for label in ("Module", "Package"):  # Package: another project's, which a placeholder was folded into
+        out |= {xid for (xid,) in ro_rows_chunked(
+            writer,
+            f"MATCH (x)-[:IMPORTS]->(m:{label}) WHERE m.linkage_key IN $keys RETURN DISTINCT x.id",
+            {"keys": keys},
+            "keys",
+        )}
+    out |= {xid for (xid,) in ro_rows_chunked(
+        writer,
+        "MATCH (x)-[:CALLS]->(f:Function) WHERE f.resolved = false "
+        "AND any(p IN $prefixes WHERE f.linkage_key STARTS WITH p) RETURN DISTINCT x.id",
+        {"prefixes": [f"{key}::" for key in keys]},
+        "prefixes",
+    )}
+    return out
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -202,6 +258,7 @@ PYTHON_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
+    displaced_caller_files=_new_module_importers,  # an added module satisfies imports that predate it
 )
 
 

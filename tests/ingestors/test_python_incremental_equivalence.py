@@ -258,3 +258,97 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 g.delete()
             except Exception:
                 pass
+
+
+# A module added AFTER the file that imports it: that importer was resolved without the module, so
+# no edge ties the two and the resync has to find it by what its import and calls left behind.
+_NEWMOD = (
+    "def fn():\n    return 1\n\n\n"
+    "class Thing:\n    def __init__(self):\n        self.x = 1\n"
+)
+
+
+def _uses(import_line: str, receiver: str) -> str:
+    # `missing` is a name the module does not define: a dangling reference once the module exists
+    return (f"{import_line}\n\n\ndef use():\n    {receiver}.missing()\n"
+            f"    return {receiver}.fn(), {receiver}.Thing()\n")
+
+
+@pytest.mark.parametrize("importer,source,new_file", [
+    ("user.py", _uses("from pkg import newmod", "newmod"), "pkg/newmod.py"),
+    ("user.py", _uses("from pkg import newmod as nm", "nm"), "pkg/newmod.py"),
+    ("pkg/user.py", _uses("from . import newmod", "newmod"), "pkg/newmod.py"),
+    ("pkg/__init__.py", _uses("from . import newmod", "newmod"), "pkg/newmod.py"),
+    ("user.py", _uses("from pkg import newmod", "newmod"), "pkg/newmod/__init__.py"),
+    ("user.py", _uses("import pkg.newmod as nm", "nm"), "pkg/newmod.py"),
+    ("user.py", "from pkg.newmod import Thing\n\n\nclass Sub(Thing):\n    pass\n\n\ndef make() -> Thing:\n"
+                "    return Thing()\n", "pkg/newmod.py"),
+    ("user.py", _uses("from . import newmod", "newmod"), "newmod.py"),  # against a root __init__.py
+], ids=["from_package", "aliased", "relative", "package_init", "subpackage", "import_as", "from_module", "root"])
+@pytest.mark.parametrize("renamed_in", [False, True], ids=["added", "renamed_in"])
+def test_adding_a_module_reemits_the_files_that_import_it(
+        importer, source, new_file, renamed_in, falkordb_connection, tmp_path):
+    root = tmp_path / "newmod"
+    _write(root, {**_BASELINE, importer: source,
+                  # imports another submodule of the same package: not affected
+                  "bystander.py": "from pkg import sentinel\n\n\ndef b():\n    return sentinel.alpha(1)\n"})
+    if new_file == "newmod.py":
+        _write(root, {"__init__.py": ""})
+    if renamed_in:
+        _write(root, {"oldmod.py": _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_newmod_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_newmod_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        _write(root, {new_file: _NEWMOD})
+        if renamed_in:
+            (root / "oldmod.py").unlink()
+        changes = ChangeSet(renamed=[("oldmod.py", new_file)]) if renamed_in else ChangeSet(added=[new_file])
+        src = LocalDirectorySource(root)
+        stats = incremental_ast_sync(GraphWriter(g_inc), _config(), src, src.tree_sha(), changes)
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (module added after its importer):\n" + "\n".join(problems)
+        assert stats.files_parsed == 2, "only the new module and its importer are re-emitted"
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_a_new_module_reemits_importers_bound_to_another_project(falkordb_connection, tmp_path):
+    """The placeholder a call left may be gone: folded into the one definition in the shared graph
+    whose dotted path only has a longer prefix. The importer is still found by the name it imports."""
+    root, other = tmp_path / "app", tmp_path / "other"
+    _write(root, {"pkg/__init__.py": "", "user.py": _uses("from pkg import newmod", "newmod")})
+    _write(other, {"libs/pkg/newmod.py": _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_shared_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_shared_full_{uuid4().hex}")
+    try:
+        other_src = LocalDirectorySource(other)
+        for g in (g_inc, g_full):
+            sync_at(GraphWriter(g), GitPythonProjectConfig(repo_uri="test://other", project_name="other"),
+                    other_src, other_src.tree_sha(), None, engine="ast")
+        _full(g_inc, root)
+        calls = "MATCH (:Function {name: 'use'})-[:CALLS]->(t) RETURN t.id"
+        bound = [i for (i,) in g_inc.ro_query(calls).result_set]
+        assert any(i.startswith("python://other/") for i in bound), bound
+        _write(root, {"pkg/newmod.py": _NEWMOD})
+        _incremental(g_inc, root, ChangeSet(added=["pkg/newmod.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (importer bound to another project):\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
