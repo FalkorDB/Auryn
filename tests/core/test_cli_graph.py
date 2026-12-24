@@ -603,6 +603,39 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     assert "deps/dep" in out["run_all"]
 
 
+def test_tests_for_reads_the_right_file_after_a_name_with_a_line_break(monkeypatch, tmp_path):
+    """`git cat-file --batch` takes one name per line, so a name holding a line break was two
+    requests, and every file read after it got the text of the one before."""
+    import click
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "ok.py").write_bytes(b"ok = 1\n")
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    texts = {"bad\nname.py": b"bad = 2\n", "cr\rname.py": b"cr = 2\n", "ok.py": b"ok = 2\n"}
+    tree = b""  # written as a tree: Windows can't have such names in the work tree or the index
+    for name, text in texts.items():
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=text, cwd=root,
+                              capture_output=True, check=True).stdout.strip()
+        tree += b"100644 blob " + blob + b"\t" + name.encode() + b"\0"
+    tree = subprocess.run(["git", "mktree", "-z"], input=tree, cwd=root, capture_output=True, check=True).stdout
+    head = repo.git.commit_tree(tree.decode().strip(), "-p", base, "-m", "names with line breaks")
+    seen = {}
+
+    def code_changes(diff, old, new, **kw):
+        seen.update({name: new(name) for name in [*texts, "gone\nname.py"]})
+        seen["old ok.py"] = [old("bad\nname.py"), old("ok.py")]
+        raise click.ClickException("read")  # the selection itself needs a graph
+
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, None, None))
+    monkeypatch.setattr(test_impact, "coverage_commit", lambda *a: None)
+    monkeypatch.setattr(test_impact, "code_changes", code_changes)
+    CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head])
+    assert seen == {**{name: text.decode() for name, text in texts.items()}, "gone\nname.py": None,
+                    "old ok.py": [None, "ok = 1\n"]}
+
+
 def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(monkeypatch, graph, tmp_path):
     """`always` comes from the side tests-for selects (--head's commit), not the working tree; a
     malformed rule fails the command instead of silently running without it."""
@@ -719,6 +752,9 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     got = pr(declared)["tests"]
     assert got["tests/brand_new.tcl"] == ["new test file (tests/*.tcl)"]
     assert got["tests/case.tcl"] == ["new test file (tests/*.tcl)"]  # renamed in, no line changed
+    # a declared test file is a test: its change selects itself, not its folder's other tests
+    assert not any("brand_new.tcl changed" in why for whys in got.values() for why in whys), got
+    assert not any("case.tcl changed" in why for whys in got.values() for why in whys), got
     assert "lib/helpers.tcl" not in got and "tests/old.tcl" not in got  # not a pattern's; deleted
     # a selected test file's own functions are the test, not code no test runs
     out = pr(declared, "--fail-on-uncovered", code=None)  # exit 2: the edited helper is run by no test
@@ -745,3 +781,134 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     bad = _commit_all(repo, "bad pattern")
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
     assert res.exit_code != 0 and "test-file patterns" in res.output
+
+    def change(files, msg):  # a commit on base writing `files`; tests-for's result and output
+        repo.git.checkout(base)
+        repo.git.checkout("-B", f"c-{uuid4().hex[:6]}")
+        for rel, text in files.items():
+            (root / rel).write_bytes(text if isinstance(text, bytes) else text.encode())
+        head = _commit_all(repo, msg)
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
+        return res, (json.loads(body) if res.exit_code == 0 else None)
+
+    # a declared test at the root runs itself too: not the whole suite
+    res, out = change({".auryn/tests.toml": runner + 'tests = ["*.tcl"]\n',
+                       # no proc: only top-level calls, as Valkey's tests are (nothing for coverage to hold)
+                       "roundtrip.tcl": "start_server {} {\n  puts rt\n}\n"}, "a root test")
+    assert res.exit_code == 0, res.output
+    assert out["run_all"] == [] and out["tests"]["roundtrip.tcl"] == ["new test file (*.tcl)"], out
+    # ... and so does one with a symbol but no function (a class), which no coverage measured
+    res, out = change({".auryn/tests.toml": runner + 'tests = ["rt_*.py"]\n',
+                       "rt_case.py": "class Case:\n    pass\n\nassert Case\n"}, "a root script")
+    assert res.exit_code == 0, res.output
+    assert out["run_all"] == [] and out["tests"]["rt_case.py"] == ["new test file (rt_*.py)"], out
+    # git's errors read as text, not b'...'
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "no-such-rev", "--json"])
+    assert res.exit_code != 0 and "b'" not in res.output and 'b"' not in res.output, res.output
+    # a config of the wrong shape, or not UTF-8, never blocks a full run (a root build file changed) ...
+    for bad_config in (b'[runner]\nkind = "command"\n', b"runner = 1\n", b"\xff\xfe not utf-8\n"):
+        res, out = change({".auryn/tests.toml": bad_config, "Makefile": "all:\n\ttrue\n"}, "a root build file")
+        assert res.exit_code == 0 and out["run_all"] == ["Makefile"], res.output
+        # ... and is an error for a selection
+        res, _ = change({".auryn/tests.toml": bad_config, "lib/helpers.tcl": "proc helper {} {\n  puts h3\n}\n"}, "a helper")
+        assert res.exit_code != 0 and "tests.toml" in res.output, res.output
+
+
+def test_tests_for_a_deleted_declared_test_file_runs_nothing_for_it(monkeypatch, graph, tmp_path):
+    """A command runner's test file deleted (Valkey's tests/unit/*.tcl): no name marks it as a test
+    and the resync took its Module, but the resync's `_lost_tests` mark, or the runner's `tests`
+    patterns, say it was one. Nothing is left to run for it -- not its folder's other tests, which a
+    change to a file of that folder would select. Only the `always` tests run. A deleted file under
+    tests/ that is no test (a helper no pattern names) still takes the folder fallback."""
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n")
+    (root / "tests" / "unit").mkdir(parents=True)
+    (root / "tests" / "helpers").mkdir()
+    for name in ("add", "mul", "old", "fuzz"):
+        (root / "tests" / "unit" / f"{name}.tcl").write_text(f"start_server {{}} {{\n  puts {name}\n}}\n")
+    (root / "tests" / "helpers" / "util.tcl").write_text("proc util {} {\n  puts u\n}\n")
+    (root / ".auryn").mkdir()
+    runner = ('[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\n'
+              'always = ["tests/unit/fuzz.tcl"]\n')
+    declared = runner + 'tests = ["tests/unit/*.tcl"]\n'
+    (root / ".auryn" / "tests.toml").write_text(declared)
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    coverage = {"tests/unit/add.tcl": {"src/lib.py": {2}}, "tests/unit/mul.tcl": {"src/lib.py": {6}},
+                "tests/unit/old.tcl": {"src/lib.py": {2}}, "tests/unit/fuzz.tcl": {"src/lib.py": {2, 6}}}
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def pr(gone, config=declared, lost=True):
+        """Delete `gone` on a branch off base; tests-for's JSON once the graph is resynced to it."""
+        repo.git.checkout(base, force=True)
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        test_impact.ingest_coverage(graph, coverage, complete=True)
+        test_impact.set_coverage_commit(graph, base)
+        repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
+        (root / ".auryn" / "tests.toml").write_text(config)
+        (root / gone).unlink()
+        head = _commit_all(repo, f"delete {gone}")
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        if not lost:  # a graph with no mark of it: only the patterns tell
+            graph.query("MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL REMOVE n._lost_tests")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        assert res.exit_code == 0, res.output
+        return json.loads("\n".join(line for line in res.stdout.splitlines() if not line.startswith("# ")))
+
+    # the resync marked it lost: only the always test runs, and the deleted file is reported removed
+    out = pr("tests/unit/old.tcl")
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    assert "tests/unit/old.tcl" in out["removed_tests"]
+    # no mark (a graph whose coverage never named it): its runner's `tests` pattern says it was a test
+    out = pr("tests/unit/old.tcl", lost=False)
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    # the mark alone, with no `tests` patterns, says it too
+    out = pr("tests/unit/old.tcl", config=runner)
+    assert out["run_all"] == [] and sorted(out["tests"]) == ["tests/unit/fuzz.tcl"], out["tests"]
+    # a deleted helper under tests/, no pattern's and no test: its folder's tests, the safe path
+    out = pr("tests/helpers/util.tcl")
+    assert {"tests/unit/add.tcl", "tests/unit/mul.tcl", "tests/unit/old.tcl"} <= set(out["tests"]), out["tests"]
+
+
+def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, graph, tmp_path, commit_raw_names):
+    """git hands a file named in bytes that aren't UTF-8 over as lone surrogates, its name in the
+    diff octal-quoted (core.quotePath, the default) or raw. Such a name is the same in the diff and
+    in the changed-file list, so a declared test named so runs itself, not its folder's tests; and
+    no graph can hold it, so it never reaches a graph query: tests-for answers either way."""
+    root = tmp_path / "r"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "add.tcl").write_text("proc check_add {} {\n  puts ok\n}\ncheck_add\n")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\ntests = ["tests/*.tcl"]\n')
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/add.tcl": {"src/lib.py": {2}}}, complete=True)
+    test_impact.set_coverage_commit(graph, base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def tests_for(files, *extra):
+        repo.git.checkout(base)
+        repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
+        head = commit_raw_names(root, files, "non-UTF-8 names")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, *extra])
+        assert res.exit_code == 0, res.output
+        return res
+
+    def selected(files):
+        res = tests_for(files, "--json")
+        return json.loads("\n".join(line for line in res.stdout.splitlines() if not line.startswith("# ")))
+
+    for quote_path in ("true", "false"):
+        repo.git.config("core.quotePath", quote_path)
+        cafe = {b"tests/caf\xe9.tcl": b"proc check_cafe {} {\n  puts ok\n}\ncheck_cafe\n"}
+        out = selected(cafe)
+        assert out["tests"] == {"tests/caf\udce9.tcl": ["new test file (tests/*.tcl)"]}, (quote_path, out)
+        assert tests_for(cafe).stdout_bytes == b"tests/caf\xe9.tcl\n"  # the runner's list: the name's own bytes
+        selected({b"src/na\xefve.py": b"def f():\n    return 1\n"})  # not a test: still an answer

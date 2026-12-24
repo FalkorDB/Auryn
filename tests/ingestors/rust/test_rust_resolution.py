@@ -2372,3 +2372,15 @@ def test_callables_carry_their_test_role():
     roles = {n.properties["name"]: n.properties["test_role"] for n in nodes if n.label in ("Function", "Method")}
     # None, not an absent key: the writer merges properties, so only a null clears a role a resync drops.
     assert roles == {"get": None, "peek": "support", "fixture": "support", "it_reads": "test"}
+
+
+@pytest.mark.parametrize(("one", "other", "role"), [
+    ("#[cfg(test)]", "#[cfg(not(test))]", None),  # a test double beside the real function
+    ("#[test]", "#[cfg(not(test))]", "test"),  # the test runner calls it, whatever else shares its node
+    ("#[test]", "#[cfg(test)]", "test"),
+    ("#[cfg(all(test, unix))]", "#[cfg(all(test, windows))]", "support"),
+])
+def test_definitions_sharing_a_node_share_one_test_role(one, other, role):
+    for first, second in ((one, other), (other, one)):
+        nodes, _ = _resolve({"lib.rs": f"{first} fn now() {{}}\n{second} fn now() {{}}"})
+        assert [n.properties["test_role"] for n in nodes if n.label == "Function"] == [role]

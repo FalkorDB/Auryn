@@ -1,13 +1,15 @@
 name: full suite
 
-# The whole test suite, on every commit landing on main (and before a release, called from
-# release.yml). On a pull request only `package-install` and `delta-sync-perf` run here: the PR's
-# tests are the ones Auryn selects, run by the `selected-tests` check (test-impact.yml).
+# The whole test suite, on every commit landing on main and before a release (called from
+# release.yml). On a pull request and in the merge queue only `package-install` and
+# `delta-sync-perf` run here: the tests are the ones Auryn selects, run by the `selected-tests`
+# check (test-impact.yml); main's full run is the safety net behind both.
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:        # the merge queue: package-install and delta-sync-perf (the tests: test-impact.yml)
   workflow_dispatch:
   workflow_call:      # lets release.yml invoke the whole suite as a pre-publish gate
 
@@ -38,9 +40,9 @@ jobs:
   # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
     name: full-suite
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
@@ -100,7 +102,6 @@ jobs:
           path: coverage.xml
           retention-days: 1
 
-
   # Sends the coverage the tests wrote to Codecov. A job of its own: the only one that can ask for an
   # OIDC token, so neither the tests nor their dependencies can.
   coverage-upload:
@@ -114,15 +115,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
-      - id: report
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        continue-on-error: true   # no artifact: the run selected no tests, so there is nothing to send
+      # main always runs every test: a missing report is a failure, not "nothing to send"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: coverage
-      - if: steps.report.outcome == 'success'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           use_oidc: true
+          fail_ci_if_error: true   # the base every pull request compares with: a miss must show
           files: coverage.xml
           disable_search: true   # the tests' own Cobertura fixtures are not coverage
           flags: tests
@@ -233,9 +233,9 @@ jobs:
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
     name: full-suite-integration
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -282,9 +282,9 @@ jobs:
   # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
   windows:
     name: full-suite-windows
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
