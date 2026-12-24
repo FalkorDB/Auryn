@@ -61,3 +61,23 @@ def test_a_std_named_call_records_no_ref(tmp_path, falkordb_connection):
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [without, added, without], project="std",
                     check_hop=check)
+
+
+def test_an_untouched_caller_binds_a_method_added_to_a_trait(tmp_path, falkordb_connection):
+    # The first `frob` is a default method of an existing trait, in a file the caller doesn't touch.
+    repo = GitRepo.init(tmp_path / "repo")
+    trait = "pub trait Bag {{ fn known(&self) {{}}{} }}\n"
+    without = repo.write({
+        "src/lib.rs": "pub mod caller; pub mod late;\n",
+        "src/caller.rs": "use crate::late::Bag;\npub fn h(b: &dyn Bag) { b.frob(); }\n",
+        "src/late.rs": trait.format(""),
+    }).commit("Bag has no frob")
+    added = repo.write({"src/late.rs": trait.format(" fn frob(&self) {}")}).commit("Bag::frob")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH ({name: 'h'})-[:CALLS]->(t {name: 'frob'}) RETURN count(t)").result_set
+        assert rows == [[1 if ref == added else 0]]
+
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [without, added, without, added],
+                              project="trait-callee", label="Rust trait method", check_hop=check)
+    assert all(lang_report(r, "rust").result.files_cached for r in reports[1:])
