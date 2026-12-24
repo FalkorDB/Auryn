@@ -3623,7 +3623,8 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
     unknown until a recording saw it, and only the tests near it would run. Read from the change
     alone: nothing is run to list the tests. With the runner's list (`test_list`), a file it doesn't
     have, in a language it speaks for, is left out as `select_tests` leaves it out: the runner would
-    refuse it. A selected file's functions are no longer reported as run by no test."""
+    refuse it (and is reported in `not_listed`). The functions a selected file's own code calls,
+    and theirs, are no longer reported as run by no test; one nothing calls still is."""
     import fnmatch
 
     patterns = list(patterns)
