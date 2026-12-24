@@ -271,3 +271,81 @@ def test_ingest_directory_file_path_raises_valueerror(graph, tmp_path):
 
     with pytest.raises(ValueError, match="not a directory"):
         ingest.ingest_directory(GraphWriter(graph), str(a_file))
+
+
+@pytest.mark.parametrize("as_git_worktree", [False, True])
+def test_a_file_modified_between_walk_and_parse_does_not_poison_the_snapshot(
+    graph, tmp_path, monkeypatch, as_git_worktree
+):
+    """Regression (#1184): `_walk()` hashes the tree into `tree_sha`, then `read_blob` reads the files
+    to parse. If `a.py` changes on disk in between, the transient bytes (`def g`) must not be ingested
+    under the snapshot hash of `def f` -- otherwise restoring `a.py` to `def f` and resyncing hits the
+    `tree_sha` no-op check and keeps `g` in the graph."""
+    from auryn.core.local_source import LocalDirectorySource
+
+    root = tmp_path / "app"
+    initial = {"__init__.py": "", "a.py": "def f():\n    return 1\n"}
+    if as_git_worktree:
+        _make_repo(root, initial)
+    else:
+        _make_dir(root, initial)
+    cache = tmp_path / "cache"
+    ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+
+    # Trigger a full-recompute resync (editing root `__init__.py` forces full recompute in a worktree too).
+    (root / "__init__.py").write_text("# resync\n")
+    real_read_blob = LocalDirectorySource.read_blob
+    mutated = False
+
+    def racing_read_blob(self, content_hash: str) -> bytes:
+        nonlocal mutated
+        if not mutated and self._by_hash.get(content_hash) == (root / "a.py").resolve():
+            mutated = True
+            (root / "a.py").write_text("def g():\n    return 2\n")
+        return real_read_blob(self, content_hash)
+
+    with monkeypatch.context() as m:
+        m.setattr(LocalDirectorySource, "read_blob", racing_read_blob)
+        mid = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert mutated
+    assert any(r.error and "changed" in r.error for r in mid.languages)
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+    # Restore `a.py` to `def f` (matching the `tree_sha` computed before the transient edit) and resync.
+    (root / "a.py").write_text("def f():\n    return 1\n")
+    settled = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert not any(r.error for r in settled.languages)
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+
+def test_a_file_modified_before_deep_upgrade_does_not_poison_the_snapshot(graph, tmp_path, monkeypatch):
+    """Regression (#1184, deep upgrade): when the fast graph is already at `target_sha` (`depth='fast'`)
+    and a `deep='inline'` pass upgrades it, `_jedi_sync_at` must verify file bytes through `read_blob`
+    rather than re-reading `(workdir / rel).read_bytes()` unchecked and stamping `depth='deep'`."""
+    from auryn.ingestors.python import git_sync as py_sync
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.py": "def f():\n    return 1\n"})
+    cache = tmp_path / "cache"
+    ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+
+    real_jedi = py_sync._jedi_sync_at
+
+    def racing_jedi(*args, **kwargs):
+        (root / "a.py").write_text("def g():\n    return 2\n")
+        return real_jedi(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(py_sync, "_jedi_sync_at", racing_jedi)
+        mid = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="inline")
+    assert any(r.deep_status == "error" and r.deep_error and "changed" in r.deep_error for r in mid.languages)
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+    # Restore `a.py` and run the deep upgrade again: it must complete cleanly with `f` and no `g`.
+    (root / "a.py").write_text("def f():\n    return 1\n")
+    settled = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="inline")
+    assert [r.deep_status for r in settled.languages if r.language == "python"] == ["inline"]
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]

@@ -60,6 +60,10 @@ def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
     logger.info("generated/vendored: skipping %d file(s): %s%s", len(skipped), sample, more)
 
 
+class SnapshotChangedError(RuntimeError):
+    """A file in a local directory changed on disk after `_walk()` hashed the snapshot."""
+
+
 class LocalDirectorySource:
     """A directory-backed stand-in for GitRepoCache. The `sha` arguments to
     `list_files`/`working_tree` are accepted for signature-compatibility but ignored
@@ -169,12 +173,23 @@ class LocalDirectorySource:
 
     def read_blob(self, content_hash: str) -> bytes:
         """The bytes of the file with this content hash. Since the key IS the content
-        hash, identical files share a key and any of them serves the same bytes."""
+        hash, identical files share a key and any of them serves the same bytes.
+
+        Verifies that the bytes read from disk still match `content_hash`: if the file
+        changed between `_walk()` and this read, raising aborts the sync before it
+        stamps `tree_sha` on the graph (or stores the new bytes under the old hash)."""
         self._walk()
         path = self._by_hash.get(content_hash)
         if path is None:
             raise KeyError(f"no file with content hash {content_hash!r} under {self._root}")
-        return path.read_bytes()
+        data = path.read_bytes()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != content_hash:
+            rel = path.relative_to(self._root).as_posix()
+            raise SnapshotChangedError(
+                f"{rel} changed during ingestion (expected {content_hash[:12]}, got {actual[:12]})"
+            )
+        return data
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:

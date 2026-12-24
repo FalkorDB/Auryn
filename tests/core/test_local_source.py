@@ -131,6 +131,19 @@ def test_read_blob_unknown_hash_raises(tmp_path):
         raise AssertionError("expected KeyError for an unknown content hash")
 
 
+def test_read_blob_rejects_bytes_that_changed_after_walk(tmp_path):
+    """If a file changes on disk after `_walk()` hashed it, `read_blob` must refuse the new bytes
+    rather than return content that disagrees with `content_hash` and `tree_sha` (#1184)."""
+    _build(tmp_path, {"a.py": "def f():\n    return 1\n"})
+    source = LocalDirectorySource(tmp_path)
+    (_, content_hash), = source.list_files(_SHA, ".py", set())
+
+    (tmp_path / "a.py").write_text("def g():\n    return 2\n")
+
+    with pytest.raises(RuntimeError, match="a.py.*changed"):
+        source.read_blob(content_hash)
+
+
 def test_working_tree_yields_the_directory_itself(tmp_path):
     _build(tmp_path, {"src/A.cs": "x"})
     source = LocalDirectorySource(tmp_path)
