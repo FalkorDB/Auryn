@@ -1,13 +1,15 @@
 name: full suite
 
-# The whole test suite, on every commit landing on main (and before a release, called from
-# release.yml). On a pull request only `package-install` and `delta-sync-perf` run here: the PR's
-# tests are the ones Auryn selects, run by the `selected-tests` check (test-impact.yml).
+# The whole test suite, on every commit landing on main, in the merge queue (the pull requests
+# queued ahead, merged, before they land) and before a release (called from release.yml). On a pull
+# request only `package-install` and `delta-sync-perf` run here: the PR's tests are the ones Auryn
+# selects, run by the `selected-tests` check (test-impact.yml).
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:        # the merge queue: the full suite on what main is about to become
   workflow_dispatch:
   workflow_call:      # lets release.yml invoke the whole suite as a pre-publish gate
 

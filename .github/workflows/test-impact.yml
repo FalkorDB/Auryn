@@ -15,13 +15,12 @@ on:
   schedule:
     - cron: "0 2 * * 0"       # Sunday 02:00 UTC
   workflow_dispatch:
+  merge_group:   # answers the required check only: the queue runs the full suite (tests.yml)
   pull_request:
     types: [opened, synchronize, reopened, closed]   # "closed" clears the PR's cache entries
 
 permissions:
   contents: read
-  actions: write              # to replace the graph's cache entry, not pile them up
-  pull-requests: write        # the action's one comment on a PR: tests selected, and a link to its report
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
@@ -48,8 +47,13 @@ env:
 jobs:
   test-impact:
     name: ${{ github.event_name == 'pull_request' && 'selected-tests' || 'update-tia-graph' }}
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
+    permissions:
+      contents: read
+      actions: write          # to replace the graph's cache entry, not pile them up
+      pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -96,3 +100,13 @@ jobs:
             if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
             else echo "No tests affected (outside the excluded files)."; fi
           else echo "No tests affected."; fi
+
+  # The merge queue runs every test (tests.yml's full-suite), so it selects none; this answers the
+  # required `selected-tests` check there, which would otherwise hold the queue.
+  queue:
+    name: selected-tests
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "The merge queue runs the full suite (tests.yml full-suite) on the merged commit."

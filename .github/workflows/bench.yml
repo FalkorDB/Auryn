@@ -11,6 +11,7 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:   # skipped there (a skipped required check passes): measured on the PR, against its base
   workflow_dispatch:
 
 permissions:
@@ -29,6 +30,7 @@ jobs:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
     # 3.22 (a point update could still move it -- both sides always share one, so only the history
     # charts would see a step).
+    if: github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -130,7 +132,7 @@ jobs:
   # The gate (the required check): compare the two sides.
   bench:
     needs: measure
-    if: always()
+    if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
