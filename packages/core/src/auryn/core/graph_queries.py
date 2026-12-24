@@ -2180,13 +2180,32 @@ def is_external(props: dict) -> bool:
 _LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
 
 
+_NAME_SEPARATOR = re.compile(r"[.:#]")
+
+
+def owned_name(q: str) -> str | None:
+    """The bare name a `locate` query with an owner in front ends in (`commit` for `Store::commit`,
+    `save` for `Store.save`), or None when `q` is a bare name."""
+    owner, sep, bare = _NAME_SEPARATOR.sub("\n", q).rpartition("\n")
+    return bare if sep and owner.strip("\n") and bare else None
+
+
+def name_match(q: str, props: dict) -> int:
+    """How a `locate` match answers `q`, ignoring case: 0 its name (or the end of its qualified name,
+    when `q` has an owner in front), 1 a name starting with `q`, 2 one holding it."""
+    name, low, bare = str(props.get("name") or "").lower(), q.lower(), owned_name(q)
+    qualified = str(props.get("qualified_name") or "").lower()
+    if name == low or (bare and (qualified == low or qualified.endswith(("." + low, ":" + low)))):
+        return 0
+    return 1 if name.startswith(low) or (bare and name.startswith(bare.lower())) else 2
+
+
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
     """`locate`'s order, shared by its text and JSON answers: real definitions before external
-    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring; then
-    callables/types before modules before the rest; then by file and line."""
-    bare, low = str(props.get("name") or "").lower(), q.lower()
+    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring
+    (name_match); then callables/types before modules before the rest; then by file and line."""
     return (is_external(props), label in ("Parameter", "Attribute"),
-            0 if bare == low else 1 if bare.startswith(low) else 2,
+            name_match(q, props),
             _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
             path or "~", node_line(props) or 0)
 
@@ -2408,22 +2427,30 @@ def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
 ) -> list[tuple[Node, tuple]]:
     """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
-    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page."""
+    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
+    A `q` with an owner in front (`Store::commit`) also matches a qualified name holding it, on a node
+    whose own name holds the last part -- so `pkg.util` doesn't list everything in that module."""
+    matches, exact = "toLower(n.name) CONTAINS toLower($q)", "toLower(n.name) = toLower($q)"
+    if bare := owned_name(q):
+        qualified = "toLower(coalesce(n.qualified_name, ''))"
+        matches = f"({matches} OR (toLower(n.name) CONTAINS toLower($bare) AND {qualified} CONTAINS toLower($q)))"
+        exact = (f"({exact} OR {qualified} = toLower($q) OR {qualified} ENDS WITH toLower('.' + $q)"
+                 f" OR {qualified} ENDS WITH toLower(':' + $q))")
     page = "" if after is None else (
-        "AND (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END > $rank"
-        " OR (CASE WHEN toLower(n.name) = toLower($q) THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
+        f"AND (CASE WHEN {exact} THEN 0 ELSE 1 END > $rank"
+        f" OR (CASE WHEN {exact} THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
     )
     rows = graph.ro_query(
         f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)
+          AND n.name IS NOT NULL AND {matches}
           {page}
-        RETURN n, toLower(n.name) = toLower($q) AS exact
+        RETURN n, {exact} AS exact
         ORDER BY exact DESC, id(n)
         LIMIT $limit
         """,
-        {"label": label, "q": q, "limit": limit,
+        {"label": label, "q": q, "bare": bare, "limit": limit,
          "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set

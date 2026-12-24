@@ -237,6 +237,58 @@ def test_locate_ranks_exact_callables_first_and_hides_parameters_last(graph):
     assert "1 in tests hidden" in text.splitlines()[0]
 
 
+def test_locate_shows_an_id_only_where_the_printed_name_is_not_enough(graph):
+    # Regression: the header said "pass an id below", but no line showed one.
+    graph.query(
+        """
+        CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}),
+               (:Function {id:'b', name:'save', file_path:'b.c', line_start:2}),
+               (:Function {id:'c', name:'save_all', file_path:'a.c', line_start:3}),
+               (:Method {id:'d', name:'save_as', qualified_name:'x.Doc.save_as', file_path:'x.py', line_start:4}),
+               (:Method {id:'e', name:'save_as', qualified_name:'x.Img.save_as', file_path:'x.py', line_start:5}),
+               (:Parameter {id:'p', name:'save'})
+        """
+    )
+    head, *lines = compact.locate(graph, "save").splitlines()
+    assert head.endswith("; pass a name below (its id, where shown) to related / path_between")
+    body = [line.strip() for line in lines if line.startswith("  ")]
+    assert sorted(body) == [
+        "-  save  Parameter",
+        "L1  save  Function  id=a",
+        "L2  save  Function  id=b",
+        "L3  save_all  Function",
+        "L4  Doc.save_as  Method",
+        "L5  Img.save_as  Method",
+    ]
+    # what a line shows does name that one symbol
+    for ref, node_id in (("a", "a"), ("b", "b"), ("save_all", "c"), ("Doc.save_as", "d"), ("Img.save_as", "e")):
+        hit, _text = compact.resolve(graph, ref)
+        assert hit is not None and hit.id == node_id
+
+
+@pytest.mark.parametrize("name", ["Store.save", "svc.Store.save", "store.SAVE", "Store.sa"])
+def test_locate_matches_an_owner_qualified_name(graph, name):
+    # Regression: the search read bare names only, so an owner in front of the name found nothing.
+    _seed(graph)
+    lines = compact.locate(graph, name).splitlines()
+    assert lines[0].startswith("1 symbol(s) named like")
+    assert ("1 exact" in lines[0]) == name.lower().endswith("save")
+    assert lines[-1].startswith("  L20  Store.save(")
+
+
+def test_a_qualified_locate_does_not_list_what_the_module_holds(graph):
+    _seed(graph)  # `pkg.util` prefixes sanitize's qualified name, but does not name sanitize
+    assert compact.locate(graph, "pkg.util").startswith("0 symbol(s)")
+
+
+def test_ambiguity_list_gives_the_id_of_a_candidate_its_name_cannot_pick(graph):
+    # `save` has no qualified name, so asking again for "save" lists the same two.
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}), "
+                "(:Method {id:'d', name:'save', qualified_name:'x.Doc.save', file_path:'x.py', line_start:4})")
+    _hit, text = compact.resolve(graph, "save")
+    assert text.splitlines()[1:] == ["  save  Function  a.c:1  id=a", "  x.Doc.save  Method  x.py:4"]
+
+
 # -- ask ---------------------------------------------------------------------------------------
 
 
