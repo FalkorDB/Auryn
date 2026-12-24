@@ -1424,17 +1424,17 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     # (the index's, with --staged: a staged lockfile bump must be read from there)
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
-                                   test_list=listed, project=project, old_root=read(old_rev))
     # a runner's `always` tests join every selection, its `docs` tests one that changes a docstring
-    # or a comment: read from the side selected (head's commit, the index with --staged), like the
-    # code; a malformed rule is an error, never dropped (a full run needs none of it, so a bad file
-    # can't block that)
+    # or a comment, its `tests` files run themselves: read from the side selected (head's commit,
+    # the index with --staged), like the code; a malformed rule is an error, never dropped -- but a
+    # full run needs none of it, so a bad file can't block that (raised once the selection says so)
     from auryn.core import test_collect
     always: list[str] = []
     docs: list[str] = []
     test_files: list[str] = []
-    if not sel.run_all and not missing:
+    new_paths: list[str] = []
+    config_error: ValueError | None = None
+    if not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
         config = (read(new_rev)(config_path) if new_rev is not None
                   else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
@@ -1443,13 +1443,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             docs = test_collect.runner_patterns(config, "docs") if config else []
             test_files = test_collect.runner_patterns(config, "tests") if config else []
         except ValueError as e:
-            raise click.ClickException(str(e)) from e
-    test_impact.add_always(graph, sel, always, listed, project)
-    if test_files:  # the files the change leaves in place (renamed or moved in too) that are tests
+            config_error = e
+    if test_files and config_error is None:  # the files the change leaves in place (renamed or moved in too)
         try:
             new_paths = impact_mod.git_new_paths(str(root), base, head, staged=staged)
         except subprocess.CalledProcessError as e:
             raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
+    declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev),
+                                   declared_tests=declared)
+    if sel.run_all:
+        always, docs, test_files = [], [], []
+    elif config_error is not None:
+        raise click.ClickException(str(config_error)) from config_error
+    test_impact.add_always(graph, sel, always, listed, project)
+    if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")

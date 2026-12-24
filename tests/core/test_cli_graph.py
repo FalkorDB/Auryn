@@ -719,6 +719,9 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     got = pr(declared)["tests"]
     assert got["tests/brand_new.tcl"] == ["new test file (tests/*.tcl)"]
     assert got["tests/case.tcl"] == ["new test file (tests/*.tcl)"]  # renamed in, no line changed
+    # a declared test file is a test: its change selects itself, not its folder's other tests
+    assert not any("brand_new.tcl changed" in why for whys in got.values() for why in whys), got
+    assert not any("case.tcl changed" in why for whys in got.values() for why in whys), got
     assert "lib/helpers.tcl" not in got and "tests/old.tcl" not in got  # not a pattern's; deleted
     # a selected test file's own functions are the test, not code no test runs
     out = pr(declared, "--fail-on-uncovered", code=None)  # exit 2: the edited helper is run by no test

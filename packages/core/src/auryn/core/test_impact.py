@@ -3094,15 +3094,20 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
-                 test_list: Iterable[str] | None = None, project: str | None = None, old_root=None) -> Selection:
+                 test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
+                 declared_tests: Iterable[str] = ()) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
     (`read_test_list`), says which functions are tests instead of their names and files. `project`:
     the project the diff is of, in a graph shared by several repositories. `old_root`, the diff's
     old side (as `source_root`), lets a JavaScript lockfile change run only the tests of the
-    workspaces whose dependencies moved (see lockfiles.py); without it, every test."""
+    workspaces whose dependencies moved (see lockfiles.py); without it, every test.
+    `declared_tests`: the changed files a runner declares as its tests and will take
+    (`declared_test_files`). Each runs itself (`add_test_files`), so it is not also a change to
+    its folder: the folder's other tests are not selected for it."""
     sel = Selection()
+    declared = set(declared_tests)
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
@@ -3177,6 +3182,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         widens to the nearest folder holding tests -- every test, when only the root does. A folder
         with neither (CI scripts, deployment files) stops it: no test run reads it. True when it
         selected something."""
+        if path in declared:
+            return True  # a test that runs itself (add_test_files), not a change to its folder
         candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
             found = [r for tids in _marked(graph, project) for r in tids
@@ -3615,6 +3622,32 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
     return sel
 
 
+def declared_test_files(files: Iterable[str], patterns: Iterable[str],
+                        test_list: Iterable[str] | None = None) -> tuple[dict[str, str], list[str]]:
+    """Which of `files` a runner's `tests` patterns (.auryn/tests.toml) name as its tests: {path:
+    the pattern naming it}, and the paths the runner's list (`test_list`) leaves out, in a language
+    it speaks for (the runner would refuse them). A path that breaks its line is neither: one id
+    per line. Shared by `add_test_files` and `select_tests`, so the two agree on what such a file is."""
+    import fnmatch
+
+    patterns = list(patterns)
+    listed = set(test_list) if test_list is not None else None
+    spoken = ({_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed} if listed is not None else set())
+    accepted: dict[str, str] = {}
+    refused: list[str] = []
+    for path in sorted(set(files)):
+        if "\n" in path or "\r" in path:
+            continue
+        pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
+        if pat is None:
+            continue
+        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
+            refused.append(path)
+        else:
+            accepted[path] = pat
+    return accepted, refused
+
+
 def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterable[str],
                    project: str | None = None, test_list: Iterable[str] | None = None) -> Selection:
     """The files a change adds, edits or moves in that a runner's `tests` patterns (.auryn/tests.toml)
@@ -3625,25 +3658,16 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
     have, in a language it speaks for, is left out as `select_tests` leaves it out: the runner would
     refuse it (and is reported in `not_listed`). A selected file's own functions are the test, as a
     new test function is: they are no longer reported as run by no test."""
-    import fnmatch
-
     patterns = list(patterns)
     if not patterns or sel.run_all:
         return sel
-    listed = set(test_list) if test_list is not None else None
-    spoken = ({_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed} if listed is not None else set())
+    accepted, refused = declared_test_files(files, patterns, test_list)
+    # reported, as select_tests reports the ids it leaves out
+    sel.not_listed.extend(p for p in refused if p not in sel.not_listed)
     recorded = {r for tids in _marked(graph, project) for r in tids}
     added: set[str] = set()
-    for path in sorted(set(files)):
-        if "\n" in path or "\r" in path:  # one id per line: a name that breaks the line isn't passed on
-            continue
+    for path, pat in accepted.items():
         if path in sel.not_listed:
-            continue
-        pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
-        if pat is None:
-            continue
-        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
-            sel.not_listed.append(path)  # reported, as select_tests reports the ids it leaves out
             continue
         added.add(path)
         # it is in head (the change keeps it), so not removed -- whatever an earlier resync's
