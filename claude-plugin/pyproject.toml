@@ -3,7 +3,7 @@ name = "auryn-claude-plugin"
 version = "0.0.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "falkordb-auryn[embedded]==1.9.2",
+    "falkordb-auryn[embedded]==1.9.3",
     "fastembed>=0.4",
     # 1.20+ requires macOS 13 or later; 1.19.2 has a CPython 3.12 universal2 wheel.
     "onnxruntime<1.20; sys_platform == 'darwin'",
