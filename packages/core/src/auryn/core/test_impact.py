@@ -290,9 +290,12 @@ def _python_module(path: str, node_id: str) -> str | None:
     `sync.test_x`). Of the path's dotted suffixes, the one the id spells before a `.class.`,
     `.func.` or `.method.` (python ids.py). The whole path when it fits (the root is the package
     root); else None when more than one fits -- a wrong id is worse than none (the caller runs the
-    file). An id of another shape: the whole path, as before."""
+    file). An id of another shape: the whole path, as before. An `__init__.py` is its package
+    (`.../package/pkg`): the module is the folder's."""
     parts = path[:-3].split("/")
     marker = "/module/"
+    if parts[-1] == "__init__" and len(parts) > 1 and "/package/" in node_id:
+        parts, marker = parts[:-1], "/package/"
     if marker not in node_id:
         return ".".join(parts)
     rest = node_id.rsplit(marker, 1)[1]  # (a module, class or function name holds no "/")

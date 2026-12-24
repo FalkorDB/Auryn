@@ -3286,6 +3286,21 @@ def test_an_inherited_test_in_a_file_whose_module_is_unclear_runs_by_that_file(g
     assert test_impact._inherited_runner_ids(graph, test_a, "test_a") == [f"{top}test_x.py"]
 
 
+def test_a_test_in_a_packages_init_gets_its_id(graph, tmp_path):
+    """A test function in tests/sync/__init__.py (a runner told to collect it): its node is the
+    package's (`.../package/sync`, `sync.test_x`), and its id is `tests/sync/__init__.py::test_x`."""
+    root = tmp_path / "proj"
+    (root / "tests" / "sync").mkdir(parents=True)
+    (root / "tests" / "sync" / "__init__.py").write_text("def test_x():\n    pass\n\n\nclass TestC:\n    def test_m(self):\n        pass\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    path = "tests/sync/__init__.py"
+    ids = sorted(test_impact.runner_id_for(s) or "" for s in test_impact.callable_spans(graph)[path])
+    assert ids == [f"{path}::TestC::test_m", f"{path}::test_x"]
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
