@@ -1,33 +1,184 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/auryn-wordmark-dark.png">
-  <img src="docs/images/auryn-wordmark-light.png" alt="Auryn" width="420">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-wordmark-dark.png">
+  <img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-wordmark-light.png" alt="Auryn" width="320">
 </picture>
 
-### The codegraph for your coding agents
+### Give your coding agent a map of your&nbsp;code
 
-Auryn turns any codebase into a queryable codegraph in FalkorDB.<br>
-Your agent traverses it over MCP and answers from real structure, with file and line citations, instead of grepping and guessing.
+*“Who calls this?”* &nbsp;&nbsp; *“What breaks if I change it?”*
 
-<br>
+Auryn builds a graph of your code, on your machine.<br>
+Your agent asks the graph and answers with file and line, instead of reading its way through the repo.
 
-**[Quickstart](#quickstart)** &nbsp;·&nbsp; **[Connect your agent](#connect-your-agent)** &nbsp;·&nbsp; **[Languages](#what-it-can-read)** &nbsp;·&nbsp; **[Docs](#documentation)** &nbsp;·&nbsp; **[Website](https://www.falkordb.com/products/codegraph-auryn)**
+**[See it work](#see-it-work)** &nbsp;·&nbsp; **[Quickstart](#quickstart)** &nbsp;·&nbsp; **[Connect your agent](#connect-your-agent)** &nbsp;·&nbsp; **[Is it for you?](#is-auryn-for-you)** &nbsp;·&nbsp; **[Languages](#what-it-can-read)** &nbsp;·&nbsp; **[Docs](#documentation)** &nbsp;·&nbsp; **[Website](https://www.falkordb.com/products/codegraph-auryn)**
 
-<br>
-
+[![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
+[![License: MIT](https://img.shields.io/badge/license-MIT-5980a6?style=flat-square)](https://github.com/FalkorDB/Auryn/blob/main/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue?style=flat-square)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-ready-5980a6?style=flat-square)](https://modelcontextprotocol.io/)
 [![FalkorDB](https://img.shields.io/badge/graph-FalkorDB-5980a6?style=flat-square)](https://www.falkordb.com/)
-[![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
 [![Forum](https://img.shields.io/badge/Forum-falkordb-blue)](https://github.com/orgs/FalkorDB/discussions)
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square)](https://discord.com/invite/TJ4SaPTptf)
 
 <sub>WORKS WITH</sub><br>
 **Claude Code** &nbsp;·&nbsp; **Codex** &nbsp;·&nbsp; **Cursor** &nbsp;·&nbsp; **Windsurf** &nbsp;·&nbsp; **GitHub Copilot** &nbsp;·&nbsp; **VS Code Copilot Chat** &nbsp;·&nbsp; **Gemini CLI** &nbsp;·&nbsp; **Antigravity** &nbsp;·&nbsp; **Aider** &nbsp;·&nbsp; any agent that reads AGENTS.md or connects over MCP
 
+Open source, built by [FalkorDB](https://www.falkordb.com/). Runs on your machine: no account, no API key, [no telemetry](#your-code-stays-yours).
+
+<img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/quickstart-viewer.png" alt="The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy." width="600">
+
+<sub>The payments app that ships with Auryn, as a graph: functions, classes, endpoints, and what calls what.</sub>
+
 </div>
 
 ---
+
+## See it work
+
+A real session with Claude Code on the [httpx](https://github.com/encode/httpx) repo (60 Python files), starting without a graph:
+
+> **You:** What code calls `BaseClient._merge_url` in this repo, directly or indirectly, up to the public API functions? List each caller with file:line.
+
+```text
+● index_repository → graph in 6 seconds
+● related          → 148 callers
+● grep ×2          → 8 more callers
+```
+
+> **Agent:** `BaseClient._merge_url` (`httpx/_client.py:391`) has one direct caller, `BaseClient.build_request`. Every public entry point reaches it through that method. […]
+
+**30 seconds from question to answer.** The full answer lists 29 callers, each with its line: 21 from the graph (its other 127 are in the tests), and 8 that the agent added with grep because the graph had no link to them.
+
+<sub>One run, shortened here. Auryn 1.8.4, Claude Code with Sonnet 5.5, 22 Dec 2026.</sub>
+
+## Quickstart
+
+Two commands, zero infrastructure. The first installs Auryn. The second, run inside your repo, connects your coding agents and builds the repo's codegraph. [uv](https://docs.astral.sh/uv/) brings its own Python 3.12, so this works whatever Python your system has.
+
+```bash
+uv tool install --python 3.12 falkordb-auryn
+auryn install
+```
+
+No uv? `brew install uv`, or see [uv's install page](https://docs.astral.sh/uv/getting-started/installation/). With Python 3.12 or newer, pip works too: `pip install falkordb-auryn`.
+
+If your shell cannot find `auryn`, run it by its full path this once: `~/.local/bin/auryn install`. To fix it for good, run `uv tool update-shell` and open a new terminal.
+
+> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The local database is downloaded by `auryn install` when you pick **Local** or by the first `auryn quickstart`, on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. With uv 0.12.14 or newer, `uv tool upgrade` keeps the local database that `auryn install` added; with an older uv, run `auryn install` again after an upgrade. For an install that must work offline, include the DB up front: `uv tool install --python 3.12 "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
+
+## Connect your agent
+
+The payoff is your agent querying the graph itself. `auryn install`, run once inside your repo, asks a few short questions, and Enter takes each default:
+
+- the FalkorDB backend: **local** (setup downloads the database; it starts on demand) or **remote** (host, port, credentials);
+- how to keep the graph fresh: on commit, on save, or manual;
+- whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
+- whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).
+
+It then registers the `auryn` MCP server with every agent it detects (Claude Code also gets a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
+
+Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn` and the agent's own config. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. `--no-index` skips the index.
+
+On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
+
+```text
+/plugin marketplace add FalkorDB/Auryn
+/plugin install auryn@auryn
+```
+
+See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
+
+Google Antigravity users can install the plugin from an Auryn checkout with
+`agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
+from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
+setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
+from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
+
+Restart your agent once the index is done, and ask:
+
+> **You:** What breaks if I change the signature of `charge_card`?
+
+```text
+● auryn_status()          → this repo's graph is ready
+● locate(name="charge_card")   → Function  app/billing.py:10  id: python://…charge_card(...)
+● related(node_id="python://…charge_card(...)", direction="in")
+    → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
+```
+
+> **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
+> *(cites `app/api.py:17`, `app/billing.py:10`)*
+
+No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
+
+<details>
+<summary><b>The tools your agent gets</b></summary>
+
+<br>
+
+| Tool | | What it does |
+|---|---|---|
+| `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
+| `index_repository` | **write** | Build or update the graph for a local directory. |
+| `locate` | read | Find a node by name → its `id`, exact name first; `kind` in any case. The entry point: other tools take the `id` it returns. |
+| `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
+| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
+| `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
+| `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
+| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
+
+`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
+
+</details>
+
+## See the graph yourself
+
+The viewer is a one-shot look that needs no agent. You'll be looking at a real graph in about a second:
+
+```bash
+auryn quickstart
+```
+
+This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
+
+Your own project is the same command with a path:
+
+```bash
+auryn quickstart path/to/your/repo
+```
+
+Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
+
+![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/auryn-viewer-path.png)
+
+The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
+
+## What to ask
+
+A few questions to start with. Put your own names in:
+
+| When you are about to… | Ask your agent |
+|---|---|
+| change a shared function | “Who calls `charge_card`, directly or through other functions?” |
+| change its arguments | “What breaks if I change the signature of `charge_card`?” |
+| merge a pull request | “What does the diff on this branch reach?” |
+| work on code you don't know yet | “How does `POST /charges` get to the database?” |
+
+## Is Auryn for you?
+
+**It fits when**
+
+- you change or review code that many other places use, in one repo or in several services that call each other;
+- your questions are about structure: who calls this, what breaks if I change it, how a request gets from A to B;
+- you run agents often enough to care about minutes and cost.
+
+**It won't add much when**
+
+- the project is a few hundred lines: there is little structure to ask about;
+- you mostly ask the agent to write new features or tests;
+- the question is a simple lookup, like “where is X defined?”: a text search is already fast;
+- the path runs through interfaces, generated files or events: the graph can miss those links, and the agent falls back to reading files.
 
 ## Results
 
@@ -56,94 +207,7 @@ flowchart LR
 2. **Store.** The codegraph lives in [FalkorDB](https://www.falkordb.com/), on your machine or a server you run.
 3. **Query.** Your agent traverses it through MCP and cites file and line for every claim.
 
-## Quickstart
-
-Two commands, zero infrastructure. You'll be looking at a real graph in about a second. Requires **Python 3.12 or newer**.
-
-```bash
-pip install falkordb-auryn
-auryn quickstart
-```
-
-This boots FalkorDB **embedded** (in-process, no daemon), ingests a small payments API that ships inside the package, and opens the viewer at <http://127.0.0.1:8080>.
-
-![The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy.](docs/images/quickstart-viewer.png)
-
-Your own project is the same command with a path:
-
-```bash
-auryn quickstart path/to/your/repo
-```
-
-Find a path between any two symbols and the viewer shows every hop, with the edge it followed:
-
-![The viewer tracing a path from GB_uop__identity_fc32_int32.c to GB_nnz_full in 3 hops: INCLUDES, INCLUDES, DECLARES.](docs/images/auryn-viewer-path.png)
-
-The codegraph persists at `<path>/.auryn/graph.db`, so re-running reuses it.
-
-> **Requirements:** Python ≥ 3.12 (Ubuntu 22.04's system Python is 3.10). `falkordb-auryn` includes every plugin out of the box; for a custom install, see [Choose your plugins](#choose-your-plugins). The in-process database is fetched automatically on first `auryn quickstart` on Apple-silicon macOS and on Linux with glibc ≥ 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+). On native Windows, Intel macOS or older Linux, point at a remote FalkorDB with `auryn install --backend remote`. Add live-DB drivers with `"falkordb-auryn[all]"`. For an isolated tool install, include the DB up front: `uv tool install "falkordb-auryn[embedded]"`. From a clone: `uv sync`, then `uv run auryn quickstart`.
-
-## Connect your agent
-
-The viewer is a one-shot look. The real payoff is your agent querying the graph itself. Install once:
-
-```bash
-auryn install
-```
-
-This asks for a FalkorDB backend, **local** (bundled server, starts on demand) or **remote** (host, port, credentials), and how to keep the graph fresh (manual, on commit, or on save). It then registers the `auryn` MCP server and skill with every agent it detects. It writes only to `~/.auryn` and the agent's own config. Nothing is written to your repositories.
-
-On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
-
-```text
-/plugin marketplace add FalkorDB/Auryn
-/plugin install auryn@auryn
-```
-
-See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
-
-Google Antigravity users can install the plugin from an Auryn checkout with
-`agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
-from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
-setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
-from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
-
-Restart your agent and ask:
-
-> **You:** What breaks if I change the signature of `charge_card`?
-
-```text
-● auryn_status()          → no graph for this repo yet
-● index_repository(path=".")   → indexed: functions, calls, endpoints, inheritance
-● locate(name="charge_card")   → Function  app/billing.py:9  id: python://…charge_card(...)
-● related(node_id="python://…charge_card(...)", direction="in")
-    → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
-```
-
-> **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
-> *(cites `app/api.py:15`, `app/billing.py:9`)*
-
-No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
-
-<details>
-<summary><b>The tools your agent gets</b></summary>
-
-<br>
-
-| Tool | | What it does |
-|---|---|---|
-| `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
-| `index_repository` | **write** | Build or update the graph for a local directory. |
-| `locate` | read | Find a node by name → its `id`, exact name first; `kind` in any case. The entry point: other tools take the `id` it returns. |
-| `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
-| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
-| `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
-| `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
-| `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
-
-`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
-
-</details>
+You can open the same graph yourself with `auryn view`.
 
 ## Why a graph
 
@@ -180,7 +244,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 ## Your code stays yours
 
 > [!NOTE]
-> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` touches nothing but `~/.auryn` and your agent's config. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
+> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
 
 ## What it can read
 
@@ -250,6 +314,13 @@ Omit `--host`/`--port` and it uses the backend from `auryn install`. Full refere
 | [CLI reference](docs/cli.md) | Every command and flag. |
 | [Adding a language](docs/adding-a-language.md) | A worked, line-by-line new ingestor. |
 | [Docs index](docs/README.md) | Everything, including the ADRs. |
+
+## Questions, bugs and ideas
+
+- **Stuck, or just curious?** Ask in [GitHub Discussions](https://github.com/orgs/FalkorDB/discussions) or on the [FalkorDB Discord](https://discord.com/invite/TJ4SaPTptf).
+- **Auryn missed a caller, or named a wrong one?** [Open an issue](https://github.com/FalkorDB/Auryn/issues/new) with the function, the language and the caller you expected.
+- **Your language or your agent is missing?** Tell us in an issue. Or add it yourself: [Adding a language](https://github.com/FalkorDB/Auryn/blob/main/docs/adding-a-language.md) is a worked example, line by line.
+- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of the GitHub page. The [changelog](https://github.com/FalkorDB/Auryn/blob/main/CHANGELOG.md) says what changed.
 
 ## Contributing
 
