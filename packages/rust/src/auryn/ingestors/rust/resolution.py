@@ -1219,7 +1219,7 @@ def _reach(visibility: str, impl_scope: str | None) -> _Reach | None:
     written = re.fullmatch(r"pub\s*\(\s*(?:in\s+)?(.+?)\s*\)", visibility)
     if written is None:
         return None
-    segs = [s for s in re.split(r"\s*::\s*", written[1]) if s]
+    segs = [s.removeprefix("r#") for s in re.split(r"\s*::\s*", written[1]) if s]  # `r#tree` is `tree`
     # a path that starts with none of these is a 2015-edition one, read from the crate root
     visible_in = _module_scope_of(segs, impl_scope, rooted=segs[0] not in ("crate", "self", "super"))
     return None if visible_in is None else (visible_in, impl_scope)

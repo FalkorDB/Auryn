@@ -27,6 +27,7 @@ def test_a_changed_visibility_re_decides_untouched_callers(tmp_path, falkordb_co
         ("", {"below"}), ("pub(crate) ", {"below", "beside", "h"}), ("pub(super) ", {"below", "beside"}),
         ("pub (/* all */ crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
         ("pub(self) ", {"below"}), ("pub ( in tree ) ", {"below", "beside"}),  # 2015: from the crate root
+        ("pub(in crate::r#tree) ", {"below", "beside"}),  # a raw identifier names the same module
     ):
         ref = repo.write({"src/lib.rs": _LIB, "src/caller.rs": _CALLER, "src/tree.rs": _tree(visibility)}).commit("next")
         refs[ref] = callers
