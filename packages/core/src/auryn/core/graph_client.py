@@ -1474,10 +1474,10 @@ class GraphWriter:
         written = 0
         member_revisions = member_revisions or {}
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
-        for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
+        for kind_label, node_id, vector, fp in _skip_nul_keys(
             items, lambda item: ({"id": item[1]},), "embeddings"
         ):
-            by_label[kind_label].append((node_id, vector, fingerprint))
+            by_label[kind_label].append((node_id, vector, fp))
         for kind_label, group in by_label.items():
             for chunk in _chunked(group, _WRITE_BATCH_SIZE):
                 # Only the short strings go through _replace_nul (fp is a hex digest in practice, but

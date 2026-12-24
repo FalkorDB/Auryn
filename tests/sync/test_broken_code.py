@@ -6,7 +6,6 @@ has_error) via the working-tree file-save trigger.
 
 from __future__ import annotations
 
-import pytest
 
 from ._helpers import GitRepo, assert_graphs_equal, drop, dump, fresh_graph, ingest_dir
 from auryn.core.graph_client import GraphWriter
