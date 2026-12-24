@@ -3148,6 +3148,39 @@ def test_a_test_defined_inside_a_test_is_not_a_test_of_its_own(graph, tmp_path):
     assert test_impact._tests_in_files(graph, spans, ["tests/sync/test_new.py"]) == ["tests/sync/test_new.py::test_outer"]
 
 
+def test_a_function_inside_a_new_test_in_a_measured_module_is_not_reported_uncovered(graph, tmp_path):
+    """A new test_outer, in a test module a coverage run measured (its helper ran), defining and
+    calling test_inner: test_outer runs, and test_inner is code it runs -- not code no test runs
+    (which --fail-on-uncovered fails on)."""
+    old = "def _two():\n    return 2\n\n\ndef test_old():\n    assert _two()\n"
+    root = tmp_path / "proj"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_old.py").write_text(old)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2, 6}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "tests" / "test_old.py").write_text(
+        old + "\n\ndef test_outer():\n    def test_inner():\n        pass\n\n    test_inner()\n")
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/test_old.py": [(7, 13)]}, str(root), old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all, sel.uncovered) == (["tests/test_old.py::test_outer"], [], [])
+
+
+def test_an_inherited_test_below_a_folder_that_is_no_package_runs_under_its_subclass(graph, tmp_path):
+    """A test method TestSub inherits, in tests/sync/ (a package) under tests/ (none): it runs as
+    `...::TestSub::test_a` too, though the class is named from tests/sync/ (`sync.test_inh.TestSub`)."""
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "tests/sync/__init__.py": ""}
+    new = "tests/sync/test_inh.py"
+    sel = _new_test_module(graph, tmp_path, files, new,
+                           "class TestBase:\n    def test_a(self):\n        pass\n\n\nclass TestSub(TestBase):\n    pass\n")
+    want = [f"{new}::TestBase::test_a", f"{new}::TestSub::test_a"]
+    assert sorted(sel.tests) == want
+    assert sorted(test_impact._tests_in_files(graph, test_impact.callable_spans(graph), [new])) == want
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""
