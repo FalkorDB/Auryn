@@ -604,6 +604,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     # A callable id several files define (two crate-root `fn main`) is ONE node, written by its first
     # definer, while every definer's CALLS flow. Its resolution refs must name every definer's path calls too,
     # or a resync can't find the later ones: resolve those (rare) callables once up front for their refs.
+    test_roles = _node_test_roles(callables)
     definers = Counter(cal.id for cal in callables)
     shared_refs: dict[str, set[str]] = defaultdict(set)
     for cal in callables:
@@ -631,7 +632,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
                 if isinstance(it, GraphEdge) and it.rel_type == "CALLS":
                     it.properties["lines"] = None
         for it in _emit_callable_node(cal, _real_linkage(cal, cal_crate, dotted_by_id, type_by_id),
-                                      unresolved_calls, path_refs):
+                                      unresolved_calls, path_refs, test_roles[cal.id]):
             if _once(it):
                 yield it
         yield from call_items
@@ -805,8 +806,19 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
             yield GraphEdge("HAS_ENUM_MEMBER", "Enum", {"id": e.type_id}, "EnumMember", {"id": vid})
 
 
+def _node_test_roles(callables: list[_Callable]) -> dict[str, str | None]:
+    """RawFunction.test_role per node id. Definitions can share a node (`#[cfg(test)] fn now` beside
+    `#[cfg(not(test))] fn now`): one that builds outside tests makes the node production code."""
+    found: dict[str, set[str | None]] = defaultdict(set)
+    for cal in callables:
+        found[cal.id].add(cal.raw.test_role)
+    return {node_id: None if None in roles else "test" if "test" in roles else "support"
+            for node_id, roles in found.items()}
+
+
 def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_calls: int = 0,
-                        path_refs: list[str] = ()) -> Iterator[GraphNode | GraphEdge]:
+                        path_refs: list[str] = (),
+                        test_role: str | None = None) -> Iterator[GraphNode | GraphEdge]:
     fn = cal.raw
     props = {
         "name": fn.name,
@@ -814,6 +826,8 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         "modifiers": list(fn.modifiers),
         "is_async": "async" in fn.modifiers,
         "is_unsafe": "unsafe" in fn.modifiers,
+        # "test" / "support" / None (_node_test_roles). Always written, so a resync clears a stale one.
+        "test_role": test_role,
         "return_type": fn.return_type,
         "source": fn.source,
         "doc": fn.doc,
