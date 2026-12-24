@@ -679,21 +679,22 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     (root / "src" / "lib.py").write_text("def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n")
     (root / "tests").mkdir()
     for name in ("add", "mul", "old"):
-        (root / "tests" / f"{name}.sh").write_text(f"check_{name}() {{\n  echo ok\n}}\ncheck_{name}\n")
-    (root / "tests" / "helpers.bash").write_text("helper() {\n  echo h\n}\n")
+        (root / "tests" / f"{name}.tcl").write_text(f"proc check_{name} {{}} {{\n  puts ok\n}}\ncheck_{name}\n")
+    (root / "lib").mkdir()
+    (root / "lib" / "helpers.tcl").write_text("proc helper {} {\n  puts h\n}\n")
     (root / ".auryn").mkdir()
     runner = '[[runner]]\nkind = "command"\nlist = "exit 3"\nrun = "false {id} {coverage_out}"\n'
     (root / ".auryn" / "tests.toml").write_text(runner)
     repo = _repo(root)
     base = _commit_all(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
-    test_impact.ingest_coverage(graph, {"tests/add.sh": {"src/lib.py": {2}}, "tests/mul.sh": {"src/lib.py": {6}},
-                                        "tests/old.sh": {"src/lib.py": {2}}}, complete=True)
+    test_impact.ingest_coverage(graph, {"tests/add.tcl": {"src/lib.py": {2}}, "tests/mul.tcl": {"src/lib.py": {6}},
+                                        "tests/old.tcl": {"src/lib.py": {2}}}, complete=True)
     test_impact.set_coverage_commit(graph, base)
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
 
     (root / "fixtures").mkdir()
-    (root / "fixtures" / "case.sh").write_text("check_case() {\n  echo c\n}\ncheck_case\n")
+    (root / "fixtures" / "case.tcl").write_text("proc check_case {} {\n  puts c\n}\ncheck_case\n")
     base = _commit_all(repo, "a fixture")
     test_impact.set_coverage_commit(graph, base)
 
@@ -701,11 +702,12 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
         repo.git.checkout(base)
         repo.git.checkout("-B", f"pr-{uuid4().hex[:6]}")
         (root / ".auryn" / "tests.toml").write_text(config)
-        (root / "tests" / "brand_new.sh").write_text("check_new() {\n  echo ok\n}\ncheck_new\n")
-        (root / "tests" / "helpers.bash").write_text("helper() {\n  echo h2\n}\n")
-        (root / "tests" / "old.sh").unlink()
-        repo.git.mv("fixtures/case.sh", "tests/case.sh")  # moved in unchanged: a rename with no hunk
-        head = _commit_all(repo, "a new test file, an edited helper, a deleted test, one moved in")
+        (root / "tests" / "brand_new.tcl").write_text(
+            "proc check_new {} {\n  puts ok\n}\nproc unused {} {\n  puts untested\n}\ncheck_new\n")
+        (root / "lib" / "helpers.tcl").write_text("proc helper {} {\n  puts h2\n}\n")
+        (root / "tests" / "old.tcl").unlink()
+        repo.git.mv("fixtures/case.tcl", "tests/case.tcl")  # moved in unchanged: a rename with no hunk
+        head = _commit_all(repo, "a new test file, an edited helper (lib/), a deleted test, one moved in")
         ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
         res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head,
                                            "--json", *extra])
@@ -713,21 +715,24 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
         body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
         return json.loads(body)
 
-    declared = runner + 'tests = ["tests/*.sh"]\n'
+    declared = runner + 'tests = ["tests/*.tcl"]\n'
     got = pr(declared)["tests"]
-    assert got["tests/brand_new.sh"] == ["new test file (tests/*.sh)"]
-    assert got["tests/case.sh"] == ["new test file (tests/*.sh)"]  # renamed in, no line changed
-    assert "tests/helpers.bash" not in got and "tests/old.sh" not in got  # not a pattern's; deleted
+    assert got["tests/brand_new.tcl"] == ["new test file (tests/*.tcl)"]
+    assert got["tests/case.tcl"] == ["new test file (tests/*.tcl)"]  # renamed in, no line changed
+    assert "lib/helpers.tcl" not in got and "tests/old.tcl" not in got  # not a pattern's; deleted
     # a selected test file's own functions are the test, not code no test runs
     out = pr(declared, "--fail-on-uncovered", code=None)  # exit 2: the edited helper is run by no test
-    assert out["uncovered"] and not any("brand_new.sh" in fid or "case.sh" in fid for fid in out["uncovered"])
-    # the runner's own list, which speaks for .sh and leaves brand_new.sh out: the runner would refuse it
+    assert not any(fid.endswith(("check_new", "check_case")) for fid in out["uncovered"]), out["uncovered"]
+    assert any(fid.endswith("unused") for fid in out["uncovered"])  # in the file, but nothing calls it
+    # the runner's own list, which speaks for .tcl and leaves brand_new.tcl out: the runner would refuse it
     listing = tmp_path / "list.txt"
-    listing.write_text("tests/add.sh\ntests/mul.sh\ntests/case.sh\n")
-    got = pr(declared, "--test-list", str(listing), "--test-list-format", "ids")["tests"]
-    assert "tests/brand_new.sh" not in got and "tests/case.sh" in got
+    listing.write_text("tests/add.tcl\ntests/mul.tcl\ntests/case.tcl\n")
+    out_listed = pr(declared, "--test-list", str(listing), "--test-list-format", "ids")
+    got = out_listed["tests"]
+    assert "tests/brand_new.tcl" not in got and "tests/case.tcl" in got
+    assert "tests/brand_new.tcl" in out_listed["not_listed"]
     # without `tests`: the new file is unknown, as before
-    assert "tests/brand_new.sh" not in pr(runner)["tests"]
+    assert "tests/brand_new.tcl" not in pr(runner)["tests"]
     # a malformed pattern is an error, never dropped
     repo.git.checkout(base)
     repo.git.checkout("-B", "bad")

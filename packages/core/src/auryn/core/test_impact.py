@@ -3638,20 +3638,24 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
             continue
         if path in sel.removed_tests or path in sel.not_listed:
             continue
-        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
-            continue
         pat = next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
         if pat is None:
+            continue
+        if listed is not None and path not in listed and _lang(os.path.splitext(path)[1]) in spoken:
+            sel.not_listed.append(path)  # reported, as select_tests reports the ids it leaves out
             continue
         added.add(path)
         if path not in sel.tests:
             sel.add([path], f"{'changed' if path in recorded else 'new'} test file ({pat})")
-    if added and sel.uncovered:  # a selected test file's own functions run: they are the test
+    if added and sel.uncovered:
+        # what a selected test file runs: the functions its own code calls, and theirs -- not every
+        # function it defines (a helper nothing calls is still code no test runs)
         rows = graph.ro_query(
-            "UNWIND $ids AS id MATCH (n:Entity {id: id}) OPTIONAL MATCH (m)-[:HAS_FUNCTION|HAS_METHOD]->(n) "
-            "RETURN n.id, coalesce(n.file_path, n.path, m.file_path, m.path)", {"ids": sel.uncovered}).result_set
-        inside = {fid for fid, path in rows if path in added}
-        sel.uncovered = [fid for fid in sel.uncovered if fid not in inside]
+            "MATCH (f) WHERE (f:File OR f:Module) AND coalesce(f.path, f.file_path) IN $files "
+            "MATCH (f)-[:CALLS*1..8]->(n) WHERE n.id IN $ids RETURN DISTINCT n.id",
+            {"files": sorted(added), "ids": sel.uncovered}).result_set
+        reached = {r[0] for r in rows}
+        sel.uncovered = [fid for fid in sel.uncovered if fid not in reached]
     return sel
 
 
