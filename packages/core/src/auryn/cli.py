@@ -1385,7 +1385,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE))
                     weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
                 proc = batch[0]
-                proc.stdin.write(f"{rev}:{path}\n".encode())
+                proc.stdin.write(f"{rev}:{path}\n".encode("utf-8", "surrogateescape"))  # a name git gave raw
                 proc.stdin.flush()
                 header = proc.stdout.readline().split()
                 if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
@@ -1424,32 +1424,52 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     # (the index's, with --staged: a staged lockfile bump must be read from there)
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
-                                   test_list=listed, project=project, old_root=read(old_rev))
     # a runner's `always` tests join every selection, its `docs` tests one that changes a docstring
-    # or a comment: read from the side selected (head's commit, the index with --staged), like the
-    # code; a malformed rule is an error, never dropped (a full run needs none of it, so a bad file
-    # can't block that)
+    # or a comment, its `tests` files run themselves: read from the side selected (head's commit,
+    # the index with --staged), like the code; a malformed rule is an error, never dropped -- but a
+    # full run needs none of it, so a bad file can't block that (raised once the selection says so)
     from auryn.core import test_collect
     always: list[str] = []
     docs: list[str] = []
     test_files: list[str] = []
-    if not sel.run_all and not missing:
+    new_paths: list[str] = []
+    config_error: Exception | None = None
+    if not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
-        config = (read(new_rev)(config_path) if new_rev is not None
-                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
-        try:
+        try:  # any failure -- unreadable, not UTF-8, the wrong shape ([runner], runner = 1) -- is deferred
+            # its own bytes, strictly UTF-8: the source reader replaces bad bytes, which in a pattern
+            # would quietly match nothing (head's commit, or the index: new_rev "" -> ":path")
+            if new_rev is None:
+                cfg = root / test_collect.CONFIG
+                config = cfg.read_bytes().decode("utf-8") if cfg.is_file() else None
+            else:
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{new_rev}:{config_path}"],
+                                      capture_output=True)
+                config = blob.stdout.decode("utf-8") if blob.returncode == 0 else None
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
             test_files = test_collect.runner_patterns(config, "tests") if config else []
-        except ValueError as e:
-            raise click.ClickException(str(e)) from e
-    test_impact.add_always(graph, sel, always, listed, project)
-    if test_files:  # the files the change leaves in place (renamed or moved in too) that are tests
+        except Exception as e:  # noqa: BLE001 -- reported below, unless the run is a full one
+            always, docs, test_files = [], [], []
+            config_error = e
+    if test_files and config_error is None:  # the files the change leaves in place (renamed or moved in too)
         try:
             new_paths = impact_mod.git_new_paths(str(root), base, head, staged=staged)
         except subprocess.CalledProcessError as e:
             raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
+    declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev),
+                                   declared_tests=declared)
+    if sel.run_all:
+        always, docs, test_files = [], [], []
+    elif config_error is not None:
+        why = str(config_error)
+        if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
+            why = f"{config_path}: {why}"
+        raise click.ClickException(why) from config_error
+    test_impact.add_always(graph, sel, always, listed, project)
+    if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
@@ -1481,8 +1501,10 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
             click.echo(f"# run every test: {run_all_reason} (exit 3)", err=True)
             raise SystemExit(3)
-        for rid in ids:
-            click.echo(rid)
+        from auryn.core.source_filter import is_storable_path
+
+        for rid in ids:  # a name that isn't UTF-8 (lone surrogates) as its own bytes, for the runner to open
+            click.echo(rid if is_storable_path(rid) else rid.encode("utf-8", "surrogateescape"))
         for fid in sel.uncovered:
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:

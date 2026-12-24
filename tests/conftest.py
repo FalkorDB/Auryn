@@ -309,6 +309,28 @@ def graph(falkordb_connection):
         pass
 
 
+@pytest.fixture
+def commit_raw_names():
+    """commit(repo_dir, {raw byte name: content}, msg) -> the new commit's sha. The files go in
+    through git's index alone, never the disk: a filesystem may refuse a name that isn't UTF-8
+    (macOS APFS does), git takes any. The work tree is left without them. Skips on Windows, whose
+    command lines are UTF-16 text: no way to hand git such a name there."""
+    if os.name == "nt":
+        pytest.skip("a non-UTF-8 file name can't be passed to git on Windows")
+
+    def commit(repo_dir, files: dict[bytes, bytes], msg: str) -> str:
+        def git(*args, **kw):
+            return subprocess.run([b"git", b"-C", os.fsencode(repo_dir), *args], check=True,
+                                  capture_output=True, **kw).stdout.strip()
+        for name, data in files.items():
+            sha = git(b"hash-object", b"-w", b"--stdin", input=data)
+            git(b"update-index", b"--add", b"--cacheinfo", b"100644," + sha + b"," + name)
+        git(b"commit", b"-q", b"-m", msg.encode())
+        return git(b"rev-parse", b"HEAD").decode()
+
+    return commit
+
+
 @pytest.fixture(scope="session")
 def oracle_container():
     """Unlike FalkorDB, nobody has Oracle "already running" for unrelated reasons --

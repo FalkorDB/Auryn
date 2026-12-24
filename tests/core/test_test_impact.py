@@ -3122,3 +3122,11 @@ def test_changed_inherited_test_runs_its_subclass_helper(graph, tmp_path):
     assert inherited in sel.tests and "new test" in sel.tests[inherited]
     assert not sel.run_all
     assert sel.uncovered == []
+
+
+def test_test_files_named_in_bytes_that_are_not_utf8_never_reach_a_query(graph):
+    """A file whose name isn't UTF-8 (lone surrogates: a Cython module's Python user found on
+    disk, a changed file) has no node, and no query can carry its name: it is looked up in none."""
+    names = ["tests/test_caf\udce9.py", "src/Caf\udce9Test.java"]
+    assert test_impact._tests_in_files(graph, {}, names) == []
+    assert test_impact.jvm_inherited_test_ids(graph, names[1:]) == []
