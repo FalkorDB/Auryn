@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4.4.0  # zizmor: ignore[artipacked] -- this job pushes gh-pages
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1  # zizmor: ignore[artipacked] -- this job pushes gh-pages
 
       - name: Create the gh-pages branch on first use
         run: |
