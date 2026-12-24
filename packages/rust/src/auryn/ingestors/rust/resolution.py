@@ -670,25 +670,39 @@ def file_scope(path: str, crate_id: str) -> tuple[str, str]:
 
 def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     """`(declared module scope id, scope id of the file it loads)` for each `#[path = "x.rs"] mod m;` the
-    file declares at its top level (#860). Item ids stay path-derived (the loaded file's own module), so
-    a full ingest, a resync and the SCIP join key them alike; resolution reads the declared name through
-    this pair. A path is relative to the declaring file's directory. A file whose path names no module
-    (a crate root, an unconventional location) gets no pair: aliasing a crate root would put every
-    crate-root item under `m`."""
+    file declares, at its top level or in an inline module (#860). Item ids stay path-derived (the loaded
+    file's own module), so a full ingest, a resync and the SCIP join key them alike; resolution reads the
+    declared name through this pair. A top-level path is relative to the declaring file's directory; one in
+    `mod a { mod b { .. } }` to `a/b` below it, or below `x/` when the file is an `x.rs` that is neither a
+    crate root nor a `mod.rs`. A file whose path names no module (a crate root, an unconventional location)
+    gets no pair: aliasing a crate root would put every crate-root item under `m`."""
     out = []
     declarer = cargo.crate_target_for_path(raw.path)
     crate_id = ids.crate_id(project_id, declarer.package_dir, declarer.kind, declarer.name)
-    _scope, dotted = file_scope(raw.path, crate_id)
-    for m in getattr(raw, "modules", ()):
-        if not (m.is_declaration and m.path_attr):
-            continue
-        declared = ids.module_id(crate_id, f"{dotted}.{m.name}" if dotted else m.name)
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(_norm(raw.path)), m.path_attr.replace("\\", "/")))
-        loaded = cargo.crate_target_for_path(target)
-        target_scope, target_dotted = file_scope(
-            target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
-        if target_dotted and target_scope != declared:
-            out.append((declared, target_scope))
+    _scope, file_dotted = file_scope(raw.path, crate_id)
+    here, base = posixpath.split(_norm(raw.path))
+    stem = posixpath.splitext(base)[0]
+    inline_dir = posixpath.join(here, stem) if file_dotted and stem != "mod" else here
+    # (scope, its module path, the directory a path in it starts from, the one its inline modules' start from)
+    stack = [(raw, file_dotted, here, inline_dir)]
+    while stack:
+        scope, dotted, directory, below = stack.pop()
+        for m in getattr(scope, "modules", ()):
+            name = f"{dotted}.{m.name}" if dotted else m.name
+            if not m.is_declaration:
+                inner = posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr else (
+                    posixpath.join(below, m.name))
+                stack.append((m, name, inner, inner))
+                continue
+            if not m.path_attr:
+                continue
+            declared = ids.module_id(crate_id, name)
+            target = posixpath.normpath(posixpath.join(directory, m.path_attr.replace("\\", "/")))
+            loaded = cargo.crate_target_for_path(target)
+            target_scope, target_dotted = file_scope(
+                target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
+            if target_dotted and target_scope != declared:
+                out.append((declared, target_scope))
     return out
 
 

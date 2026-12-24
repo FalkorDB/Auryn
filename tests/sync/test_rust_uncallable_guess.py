@@ -85,17 +85,16 @@ def test_a_path_module_is_not_ruled_out(tmp_path, falkordb_connection):
                     project="visible", label="Rust path module", check_hop=check)
 
 
-@pytest.mark.parametrize(("home", "visibility"), [
-    # the method sits in wire.rs, on a type from another module, and is visible in wire's logical parent
-    ("src/wire.rs", "pub(super) "), ("src/wire/deep.rs", "pub(in super::super) "),
+@pytest.mark.parametrize("wire", [
+    # the method is on a type from another module, and is visible in wire's logical parent
+    "impl crate::Header { pub(super) fn data(&self) {} }\n",
+    "pub mod deep { impl crate::Header { pub(in super::super) fn data(&self) {} } }\n",
 ])
-def test_a_method_in_a_path_module_is_not_ruled_out(tmp_path, falkordb_connection, home, visibility):
+def test_a_method_in_a_path_module_is_not_ruled_out(tmp_path, falkordb_connection, wire):
     repo = GitRepo.init(tmp_path / "repo")
-    impl = f"impl crate::Header {{ {visibility}fn data(&self) {{}} }}\n"
-    files = {"src/lib.rs": "pub struct Header;\npub mod tree;\n", "src/tree/mod.rs": "pub mod caller;\n",
-             "src/tree/caller.rs": _CALLER, "src/physical.rs": "", "src/physical/wire.rs": "pub mod deep;\n",
-             home.replace("src/", "src/physical/"): impl}
-    plain = repo.write(files).commit("not loaded")
+    plain = repo.write({
+        "src/lib.rs": "pub struct Header;\npub mod tree;\n", "src/tree/mod.rs": "pub mod caller;\n",
+        "src/tree/caller.rs": _CALLER, "src/physical/wire.rs": wire}).commit("not loaded")
     loaded = repo.write({"src/tree/mod.rs": 'pub mod caller;\n#[path = "../physical/wire.rs"] pub mod wire;\n'}).commit(
         "loaded as tree::wire")
 
@@ -104,6 +103,25 @@ def test_a_method_in_a_path_module_is_not_ruled_out(tmp_path, falkordb_connectio
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [plain, loaded, plain, loaded],
                     project="visible", label="Rust path module method", check_hop=check)
+
+
+@pytest.mark.parametrize(("declarer", "path"), [
+    ("src/lib.rs", "../wire.rs"),  # read from src/tree/, the inline module's directory
+    ("src/host.rs", "../../wire.rs"),  # not a mod.rs: read from src/host/tree/
+])
+def test_a_path_module_declared_in_an_inline_module(tmp_path, falkordb_connection, declarer, path):
+    repo = GitRepo.init(tmp_path / "repo")
+    head = "pub mod host;\n" if declarer == "src/lib.rs" else ""
+    tree = ("pub mod tree {{\n    pub struct Header;\n    impl Header {{ fn data(&self) {{}} }}\n    {}\n}}\n")
+    files = {"src/lib.rs": "pub mod host;\n", "src/host.rs": "", "src/wire.rs": _CALLER}
+    plain = repo.write({**files, declarer: head + tree.format("")}).commit("not loaded")
+    loaded = repo.write({declarer: head + tree.format(f'#[path = "{path}"] pub mod wire;')}).commit("loaded")
+
+    def check(graph, ref):
+        assert _callers(graph) == ({"h"} if ref == loaded else set())
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [plain, loaded, plain, loaded],
+                    project="visible", label="Rust inline path module", check_hop=check)
 
 
 @pytest.mark.parametrize(("home", "caller"), [
