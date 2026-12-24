@@ -159,3 +159,9 @@ touched. Removing the binary itself stays a separate `uv tool uninstall auryn`.
 - **Deferred:** Phase 2 (the ingest/use flow polish) and the opt-in OS-service lifecycle.
   (`run`/`git-sync` were wired to the backend config later: with no `--host` they resolve it
   like the commands above.)
+- **Added later (2026-12-23):** `install`, run inside a git repo, also asks to index that repo. On a
+  yes (`-y` is one) it starts the repo's first ingest and reports how it went; `--no-index` keeps
+  the two steps apart. With the local backend, `install` also gets the database (`falkordb-lite`)
+  when it is missing. The two lifecycles stay as decided: install once per machine, ingest once
+  per repo. The index `install` starts is the same `ingest dir`, and the agent still ingests every
+  other repo on its first question.

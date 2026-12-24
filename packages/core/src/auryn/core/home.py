@@ -90,6 +90,13 @@ def resync_log_path() -> Path:
     return run_dir() / "resync.log"
 
 
+def index_log_path() -> Path:
+    """Where the index `auryn install` starts in the background (lifecycle.index_in_background)
+    writes its output: the ingest's progress, its summary, and the reason when it fails. Appended
+    to, each run under a line naming its command."""
+    return run_dir() / "index.log"
+
+
 def holds_lock_file(lock_file, path: Path) -> bool:
     """Whether the open `lock_file` is still the file at `path` (same device and inode). A daemon's
     flock guards single-flight only while its file stays on disk: wiping AURYN_HOME under a live

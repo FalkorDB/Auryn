@@ -13,5 +13,5 @@ app/db.py        connect() / Connection.execute   (billing's callees)
 
 It ships inside the `auryn` package so `auryn quickstart` works the same whether
 you cloned the repo or `pip install`ed it. See the top-level
-[README](../../../../../../README.md#quickstart-no-server-no-docker) for the full
+[README](../../../../../../README.md#see-the-graph-yourself) for the full
 walkthrough, including letting a coding agent query the same graph over MCP.

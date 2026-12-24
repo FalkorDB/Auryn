@@ -27,18 +27,63 @@ started on demand); the default graph is one per repository/directory.
 
 ### `install`
 Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server with
-every detected agent (e.g. Claude Code).
+every detected agent (e.g. Claude Code). Run inside a git repository, it also indexes that repo,
+so the first agent session there starts with a graph.
 - `--backend local|remote` — bundled falkordb-lite vs. an existing server (prompted if omitted).
 - `--host/--port/--username/--password/--ssl` — the remote server (with `--backend remote`).
 - `--trigger manual|commit|save` — how the graph is kept fresh after an edit (prompted if omitted).
+- With the local backend, `install` also installs its database when it is missing: falkordb-lite
+  is a package of its own (a download), fetched here, before the index, rather than
+  unseen on first use. With `AURYN_AUTO_INSTALL=0`, or when the download fails, `install` names
+  the command that installs it and starts no index; the install itself still succeeds.
+  Where Auryn was installed with a plain `uv tool install falkordb-auryn`, `install` has uv add the
+  database to the tool itself, as `uv tool install "falkordb-auryn[embedded]"` does, so that
+  `uv tool upgrade` keeps it — an upgrade removes a package that is in a tool's environment and
+  not among the tool's own requirements. Like an upgrade, this step removes the packages Auryn
+  fetched on demand earlier (for embeddings, say); each is fetched again when it is next needed.
+  Auryn itself, its Python and the tool's own settings stay as they are. This needs uv 0.12.14
+  or newer. A tool installed from a folder, at a pinned version or with options of its own is
+  left as it is, and so is one outside the folders uv keeps its tools and launchers in now, one
+  where uv would now pick another Python than the tool's own, or one where uv has settings that
+  a `uv tool install` goes by (a `UV_…` variable such as `UV_PYTHON` or `UV_CONSTRAINT`, or a
+  `uv.toml` for the user or the machine): there, and where uv fails, the database is fetched as
+  on any other install. Should uv leave the tool without Auryn itself, `install` stops with an
+  error that names the command to run.
 - `--git-info on|off` — collect local Git history and public GitHub metadata after ingestion
   (prompted if omitted; defaults to the saved setting, else off).
 - `--include-deps on|off` — machine-wide default: also ingest dependency source (vendor,
   `node_modules`, …) on every ingest and resync (default: the saved setting, off). Makes graphs much larger.
 - `--agents-md/--no-agents-md` — also write an Auryn block into `~/AGENTS.md` (off by default).
 - `--no-agents` — set up only the backend: no agent's config is touched (each agent's user-wide MCP entry and Claude Code's hooks). Use it in CI, with a scratch `AURYN_HOME`, or from a throwaway environment, whose path would otherwise end up in every agent's config. The agents' entries don't carry `AURYN_HOME`, so registering them from a custom home prints a note.
+- `--index/--no-index` — index the git repository the command runs in (prompted if omitted,
+  default yes; with `--no-agents` the default is no). The question needs a terminal: where there
+  is none and `-y` is not given (a script or an agent's shell that passes the other answers as
+  options), `install` does not index, and one line says so. The question says what a yes does to the
+  repo: with the `commit` trigger the index adds Auryn's resync block to the repo's git hooks. The
+  index is `auryn ingest dir <repo>`, the same index an agent's `index_repository` builds, run as
+  a process of its own with its output in `~/.auryn/run/index.log`. It registers the repo as its
+  last step, once the graph can be queried; the deep pass and the embeddings go on after that. A
+  repo that is already indexed is resynced instead (`auryn sync`, not asked about and not waited
+  for), which changes nothing when the code hasn't changed. Outside a git repository, and in a
+  home directory that is itself one, nothing is indexed and one line says how to index later. A
+  failed index never fails the install: `install` shows the end of the log and the command to
+  run again. For another repo, run `auryn ingest dir .` in it.
+  When this install changes the backend, a registered repo's graph is still in the database used
+  before: `install` builds it in the new one with `auryn sync --deep inline` (a plain `sync` is
+  the fast pass alone), follows that run and sums it up like a first index.
+- `--wait/--no-wait` — `install` follows the index for up to a minute, with a live progress line
+  on a terminal, and ends with what was indexed (files per language, the repo's own functions and
+  methods) and the index's line about the resync trigger (with `commit`: the git hooks it
+  installed). After a minute, or on Ctrl-C, it stops following and the index runs on in the
+  background. Each run ends its part of the log with a line of its own, `index <id> done` or
+  `index <id> failed (exit code N)`: `install` prints the two to look for, since the log also
+  holds earlier runs. `--no-wait` returns at once (for scripts). Restart the
+  agent after the index is done: a session opened earlier gets no session note from Claude Code's
+  hooks, and no reminder at all if its first search comes before the repo is registered. A repo
+  with no files in a language Auryn can read has nothing to index, and `install` says so.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
-  or `--git-info` keeps the saved setting).
+  or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
+  or `--no-agents` is given.
 
 ### `uninstall`
 Reverse `install`: stop the local server and deregister Auryn from every agent.
@@ -498,7 +543,9 @@ the functions no test runs any more join `uncovered`, until coverage is next ing
 ## Examples
 
 ```bash
-auryn install -y                       # local backend, register the MCP server
+auryn install -y                       # local backend, register the MCP server, index this repo
+auryn install -y --no-wait             # …without waiting for the index (it runs on in the background)
+auryn install -y --no-index            # …without indexing the repo it runs in
 auryn ingest dir .                     # ingest the current repo (all languages)
 auryn ingest --graph-name system dir . # …into a SHARED graph (cross-repo edges; see demo/multi-repo)
 auryn list                             # what's ingested

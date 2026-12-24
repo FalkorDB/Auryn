@@ -572,6 +572,12 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
     return open_embedded(db_path)
 
 
+# falkordb-lite, the local backend's database: the module its client is in, and the package that
+# provides it. Named here because two places ask for it: open_embedded on first use, and `install`,
+# which fetches it up front (cli._install_local_database).
+EMBEDDED_MODULE = "redislite.falkordb_client"
+EMBEDDED_PACKAGE = "falkordblite>=0.13.1"
+
 # How long redislite may wait for its redis-server to answer once started. Loading the store is
 # what takes the time, and it grows with the graphs in it (a 400 MB store loads in ~18s).
 _EMBEDDED_START_TIMEOUT_S = 600
@@ -587,7 +593,7 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     still carry their own per-query timeout."""
     from auryn.core.plugins import ensure_importable
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
+    module = ensure_importable(EMBEDDED_MODULE, EMBEDDED_PACKAGE)
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
     return module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)

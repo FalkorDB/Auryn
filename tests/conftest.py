@@ -97,6 +97,34 @@ def _embeddings_off_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def background_index_requests(monkeypatch):
+    """An `auryn install` run inside a git repository starts an index of it, in a detached process
+    (lifecycle.index_in_background), and follows it for a while. The suite runs inside this
+    repository, so every test that invokes `install` would start a real `auryn ingest dir` of it,
+    against whatever backend that test configured. Stand a recorder in for the start: this fixture
+    is the list of commands (`auryn` arguments) that would have been started. What the stand-in
+    hands back is an index still running however long it is followed, so no test waits on one. A
+    test of the detached start itself imports the real function by name (an import binds it before
+    this replaces the module's attribute)."""
+    from auryn.core import lifecycle
+
+    class StillRunning:
+        mark = "index 0a1b2c"
+
+        def follow(self, seconds, progress=None):
+            return None
+
+    requests: list[list[str]] = []
+
+    def start(args):
+        requests.append(args)
+        return StillRunning()
+
+    monkeypatch.setattr(lifecycle, "index_in_background", start)
+    return requests
+
+
+@pytest.fixture(autouse=True)
 def _tiny_list_chunks(monkeypatch):
     """Split every `ro_rows_chunked` list into slices of 3 instead of 2,000 (#975). Test repos are far
     smaller than one real chunk, so at the real size every chunked read would be a single query and the
