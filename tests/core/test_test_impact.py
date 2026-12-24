@@ -3199,6 +3199,66 @@ def test_an_inherited_test_below_a_folder_that_is_no_package_runs_under_its_subc
     assert sorted(test_impact._tests_in_files(graph, test_impact.callable_spans(graph), [new])) == want
 
 
+def _measured_test_module(graph, tmp_path, old, new, changed, test_list=None):
+    """tests/test_old.py as `old`, its helper _two and test_old recorded, then changed to `new`:
+    what `select_tests` picks for the `changed` lines."""
+    root = tmp_path / "proj"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_old.py").write_text(old)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"tests/test_old.py": {2, 6}},
+                                        "tests/test_old.py::test_outer": {"tests/test_old.py": {10, 13}}})
+    shutil.copytree(root, tmp_path / "old", ignore=shutil.ignore_patterns(".git"))
+    (root / "tests" / "test_old.py").write_text(new)
+    _ingest(graph, root)
+    return test_impact.select_tests(graph, {"tests/test_old.py": changed}, str(root), old_root=str(tmp_path / "old"),
+                                    test_list=test_list)
+
+
+_OUTER = ("def _two():\n    return 2\n\n\ndef test_old():\n    assert _two()\n\n\n"
+          "def test_outer():\n    def _inner():\n        return {}\n\n    assert _two()\n")
+
+
+def test_an_edited_uncalled_function_inside_a_recorded_test_stays_reported(graph, tmp_path):
+    """An existing function inside test_outer that test_outer never calls, edited: test_outer runs
+    (its lines changed), but the edit is still code no test runs."""
+    sel = _measured_test_module(graph, tmp_path, _OUTER.format(1), _OUTER.format(2), [(11, 11)])
+    assert "tests/test_old.py::test_outer" in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_a_new_function_inside_a_test_the_runner_wont_take_stays_reported(graph, tmp_path):
+    """A new function inside test_outer, which the runner's list leaves out (it won't run): not
+    credited to test_outer, so still reported -- not dropped with it."""
+    old = _OUTER.replace("    def _inner():\n        return {}\n\n", "")
+    sel = _measured_test_module(graph, tmp_path, old, _OUTER.format(1), [(10, 12)],
+                                test_list=["tests/test_old.py::test_old"])
+    assert "tests/test_old.py::test_outer" not in sel.tests
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["_inner()"]
+
+
+def test_an_inherited_test_in_a_file_whose_module_is_unclear_runs_by_that_file(graph, tmp_path):
+    """TestSub, in a file whose module two names fit (test_x/method/test_x.py, packages test_x
+    and test_x.method, under a non-package a-b/), inherits a new test from another file: the
+    subclass's file runs, rather than not at all."""
+    top = "a-b/test_x/method/"
+    files = {"tests/test_old.py": "def test_old():\n    pass\n", "a-b/test_x/__init__.py": "",
+             f"{top}__init__.py": "",
+             f"{top}test_x.py": "from test_x.method.test_base import TestBase\n\n\nclass TestSub(TestBase):\n    pass\n",
+             f"{top}test_base.py": "class TestBase:\n    pass\n"}
+    sel = _new_test_module(graph, tmp_path, files, f"{top}test_base.py",
+                           "class TestBase:\n    def test_a(self):\n        pass\n")
+    assert sorted(sel.tests) == [f"{top}test_base.py::TestBase::test_a", f"{top}test_x.py"]
+    spans = test_impact.callable_spans(graph)
+    assert test_impact._tests_in_files(graph, spans, [f"{top}test_x.py"]) == [f"{top}test_x.py"]
+    # (the subclass's file also imports the base's: the inherited ids alone must name it too)
+    test_a = next(s.id for s in spans[f"{top}test_base.py"] if s.name == "test_a")
+    assert test_impact._inherited_runner_ids(graph, test_a, "test_a") == [f"{top}test_x.py"]
+
+
 def test_a_top_level_change_in_a_script_no_test_loads_selects_its_nearby_tests(graph, tmp_path):
     """A constant in a script no coverage run measured and nothing imports (run as a process),
     its functions unchanged: the tests of the nearest folder holding tests, as for its code."""

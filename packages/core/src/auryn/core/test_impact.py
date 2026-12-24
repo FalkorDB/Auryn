@@ -2111,7 +2111,9 @@ def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
             {"id": method_id, "name": name}).result_set:
         if path and qn and path.endswith(".py"):
             module = _python_module(path, sid)
-            if module is not None and qn.startswith(module + "."):
+            if module is None:
+                out.append(path)  # its module is unclear (see runner_id_for): the subclass's file
+            elif qn.startswith(module + "."):
                 out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
     return out
 
@@ -2173,9 +2175,12 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                 if in_project(sid, project):
                     own[(path, qn)].add(name)
         for sid, path, qn, name in rows:
+            if not (qn and _PY_TEST_NAME.match(name or "") and name not in own[(path, qn)]):
+                continue
             module = _python_module(path, sid)
-            if (module is not None and qn and qn.startswith(module + ".") and _PY_TEST_NAME.match(name or "")
-                    and name not in own[(path, qn)]):
+            if module is None:
+                out.append(path)  # its module is unclear (see runner_id_for): the subclass's file
+            elif qn.startswith(module + "."):
                 out.append("::".join([path, *qn[len(module) + 1:].split("."), name]))
     return out
 
@@ -3325,11 +3330,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     props: dict[str, tuple] = {}  # a changed function's (is_test, test_ids), once known
 
     def run_by_enclosing_test(fid: str) -> bool:
-        """A function defined inside a test that runs: code that test runs (_nested), not code no
-        test runs."""
+        """A new function defined inside a test that will run: code that test runs (_nested), not
+        code no test runs. An existing one keeps its report: its test running (the edit is within
+        its lines) doesn't show the function is called."""
         s = changed_spans.get(fid)
         file_spans = spans.get(s.path, ()) if s else ()
         if s is None or not _nested(s, file_spans):
+            return False
+        if not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path))):
             return False
         for o in file_spans:
             if o.id == s.id or not (o.lo <= s.lo and s.hi <= o.hi) or _nested(o, file_spans):
@@ -3337,7 +3345,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             is_test, tids = props.get(o.id, (None, None))
             rids = list(tids or ()) if is_test else _guessed_test_ids(o, file_spans) if looks_like_test(o) else []
             rids += listed.by_node.get(o.id, []) if listed is not None else []
-            if any(r in sel.tests for r in rids):
+            if any(r in sel.tests and live(r) and _runnable(r, listed) for r in rids):
                 return True
         return False
 
