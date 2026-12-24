@@ -78,13 +78,17 @@ jobs:
             rm -rf ~/valgrind-debs
             # one deadline for all of it (6 min), so the measurement still has the job's other 9
             deadline=$((SECONDS + 360))
-            t() { local left=$((deadline - SECONDS)); [ "$left" -gt 0 ] && sudo timeout "$left" "$@"; }
-            t apt-get -f install -y -qq >/dev/null || true
-            fetch() { t apt-get install -y -qq --download-only valgrind >/dev/null; }
-            fetch || { t apt-get update -qq && { t apt-get -f install -y -qq >/dev/null || true; } && fetch; }
+            # t [CAP] CMD: CMD within the time left, and within CAP seconds when given
+            t() { local cap=999999; case "$1" in [0-9]*) cap=$1; shift;; esac
+                  local left=$((deadline - SECONDS)); [ "$left" -gt "$cap" ] && left=$cap
+                  [ "$left" -gt 0 ] && sudo timeout "$left" "$@"; }
+            t 60 apt-get -f install -y -qq >/dev/null || true
+            fetch() { t "$1" apt-get install -y -qq --download-only valgrind >/dev/null; }
+            # a stalled mirror can't eat the retry's time: the first try gets 3 minutes at most
+            fetch 180 || { t 60 apt-get update -qq && { t 60 apt-get -f install -y -qq >/dev/null || true; } && fetch 120; }
             mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
             dpkg -s valgrind >/dev/null 2>&1 && dpkg -s valgrind | grep -q '^Status: install ok installed' \
-              || sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null
+              || t dpkg -i ~/valgrind-debs/*.deb >/dev/null
           fi
           valgrind --version
 
