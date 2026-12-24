@@ -258,3 +258,36 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 g.delete()
             except Exception:
                 pass
+
+
+# The ingested directory is itself a package (a root `__init__.py`, dotted path ""). A caller's
+# `from . import exported` must depend on the root Package whether or not the root defines
+# `exported` yet, so an edit that only adds (or drops) it in `__init__.py` re-emits the caller.
+_ROOT_CALLER = "from . import exported\n\n\ndef call_root():\n    return exported()\n"
+_ROOT_DEFINES = "def exported():\n    return 1\n"
+
+
+@pytest.mark.parametrize("before,after", [("", _ROOT_DEFINES), (_ROOT_DEFINES, "")], ids=["added", "removed"])
+def test_incremental_matches_full_for_a_root_package_member(before, after, falkordb_connection, tmp_path):
+    root = tmp_path / "rootpkg"
+    _write(root, {"__init__.py": before, "caller.py": _ROOT_CALLER})
+    g_inc = falkordb_connection.select_graph(f"equiv_root_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_root_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        (root / "__init__.py").write_text(after)
+        _incremental(g_inc, root, ChangeSet(modified=["__init__.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (root package member):\n" + "\n".join(problems)
+        calls = g_full.ro_query("MATCH (:Function {name: 'call_root'})-[:CALLS]->(t) RETURN t.name").result_set
+        assert calls == ([["exported"]] if after else [])
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass

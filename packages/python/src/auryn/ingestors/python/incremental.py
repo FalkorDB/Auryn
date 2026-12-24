@@ -135,7 +135,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     ).result_set:
         if dotted not in exclude_keys:
             index.packages.add(dotted)
-            index.module_dotteds.add(dotted)
+            if dotted:  # a root package (dotted "") is no importable module, as in resolution._Index
+                index.module_dotteds.add(dotted)
     for (dotted,) in writer.ro_query(
         "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dotted_path", {"lo": lo, "hi": hi}
     ).result_set:
