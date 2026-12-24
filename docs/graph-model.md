@@ -59,10 +59,11 @@ Every ingestor stamps these on each callable and named type (`Function`, `Method
 
 | Property | Meaning |
 |---|---|
-| `name` / `qualified_name` | The symbol's short and fully-qualified name. |
+| `name` / `qualified_name` | The symbol's short and fully-qualified name, the latter as the language writes it: `pkg.mod.Store.save`, `crate::store::Store::save`. |
 | **`source`** | The exact source text of the declaration (signature + body, including in-body comments) — the declaration's byte span. |
 | **`doc`** | The documentation comment **immediately preceding** the declaration, with comment markers stripped (`//`, `#`, `--`, `/* */`, leading `*`) — the natural-language description a human wrote. `""` when there is none. Captured uniformly by `core.docstrings` (a preceding-sibling walk for tree-sitter engines; a source-text scan above the declaration for the `ast`/Roslyn engines). |
 | `line_start` / `line_end` | 1-based inclusive line span (`0` when a source position isn't available). |
+| `test_role` | Whether the code itself marks the callable as test code: `"test"` (the test runner calls it) or `"support"` (compiled only for tests). Absent or null when it doesn't say; readers then guess from the path and name. Written by Rust so far, from `#[test]` / `#[<runtime>::test]` and `#[cfg(test)]`. Not `is_test`, which marks the tests a coverage run or a test list named. |
 
 `source` + `doc` are the two halves of the text an embedding is built from: `doc` is the
 intent, `source` is the implementation. Together they make a symbol semantically searchable

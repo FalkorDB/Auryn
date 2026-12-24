@@ -348,6 +348,20 @@ def test_impact_of_diff_full_report(graph):
     assert all("id" in a for a in imp["affected"])
 
 
+def test_impact_of_diff_counts_tests_by_their_role_before_their_name(graph):
+    # A language that marks its tests (Rust's #[test]) says so in `test_role`; the name is only a guess.
+    # `support` runs for tests but is none itself, whatever it is called.
+    graph.query("MATCH (n {name: 'test_place_order'}) SET n.test_role = 'support'")
+    graph.query("MATCH (n {name: 'nightly_totals'}) SET n.test_role = 'test'")
+    report = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})
+    assert report["impact"]["tests_covering"] == ["nightly_totals"]
+
+    graph.query("MATCH (n {name: 'nightly_totals'}) SET n.test_role = 'support'")
+    report = impact_of_diff(graph, {"orders/db.py": [(10, 12)]})
+    assert report["impact"]["tests_covering"] == []
+    assert "no test coverage found on the blast radius" in report["flags"]
+
+
 def test_impact_of_diff_maps_via_line_overlap_only(graph):
     # a change to lines 42-45 hits cancel_order (42-55), not get_connection (10-14)
     report = impact_of_diff(graph, {"orders/svc.py": [(42, 45)]})

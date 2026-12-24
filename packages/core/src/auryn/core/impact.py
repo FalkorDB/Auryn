@@ -179,16 +179,7 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     it -- a graph indexed from a subfolder stores its paths that way. Raises CalledProcessError
     if git fails."""
     cmd = ["git", "-C", repo_dir, "diff", "-U0", "--no-color", *(["--relative"] if relative else [])]
-    if base and head:
-        cmd += [base, head]
-    elif base and staged:  # the index against base
-        cmd += ["--staged", base]
-    elif base:
-        cmd += [base]
-    elif staged:
-        cmd += ["--staged"]
-    else:
-        cmd += ["HEAD"]
+    cmd += _diff_revs(base, head, staged)
     # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
     # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
     # refused here the way git refuses any other bad revision. Checked in Python rather than with
@@ -197,6 +188,29 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
         if rev and rev.startswith("-"):
             raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+
+def _diff_revs(base: str | None, head: str | None, staged: bool) -> list[str]:
+    if base and head:
+        return [base, head]
+    if base and staged:  # the index against base
+        return ["--staged", base]
+    if base:
+        return [base]
+    return ["--staged"] if staged else ["HEAD"]
+
+
+def git_new_paths(repo_dir: str, base: str | None = None, head: str | None = None, *,
+                  staged: bool = False) -> list[str]:
+    """The files the change leaves in place, as `git_diff` takes the range: added, edited, renamed
+    or copied to (their new paths), or with a new mode -- every one but those it deletes, even with
+    no changed line (a rename alone has no hunk). Paths from the top of the repository."""
+    for rev in (base, head):
+        if rev and rev.startswith("-"):
+            raise subprocess.CalledProcessError(129, ["git", "diff"], stderr=f"fatal: bad revision '{rev}'")
+    out = subprocess.run(["git", "-C", repo_dir, "diff", "--name-only", "-z", "--diff-filter=d",
+                          *_diff_revs(base, head, staged)], capture_output=True, check=True).stdout
+    return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
 # ── symbol mapping ─────────────────────────────────────────────────────────────────────
@@ -427,7 +441,11 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
 
 
 # ── impact ─────────────────────────────────────────────────────────────────────────────
-def _looks_like_test(name: str, node_id: str) -> bool:
+def _looks_like_test(name: str, node_id: str, test_role: str | None = None) -> bool:
+    """Whether a symbol is a test: by the `test_role` its ingestor read from the code, else by its name
+    or id. A `support` symbol only helps tests, so reaching it covers nothing."""
+    if test_role:
+        return test_role == "test"
     n = (name or "").lower()
     return n.startswith("test") or n.endswith("_test") or "/test" in node_id.lower()
 
@@ -502,17 +520,17 @@ def impact_of_diff(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
             f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
-            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}",
+            f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}, dep.test_role",
             {"ids": sorted({i for i, _k in frontier})},
             "ids",
         )
-        for cid, ckind, nid, name, kind in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
+        for cid, ckind, nid, name, kind, role in sorted(rows, key=lambda r: tuple(str(v) for v in r)):
             if nid is None or (cid, ckind) not in frontier or (nid, kind) in visited:
                 continue
             visited.add((nid, kind))
             nxt.add((nid, kind))
             if nid not in changed_set and nid not in found:
-                found[nid] = (nid, name, kind, hop)
+                found[nid] = (nid, name, kind, hop, role)
         frontier = nxt
 
     everything = sorted(found.values(), key=lambda r: (r[3], r[0]))
@@ -521,7 +539,7 @@ def impact_of_diff(
     start, end, next_offset = page_bounds(limit, offset, total)
     page = everything[start:end]
 
-    affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop in page]
+    affected = [{"id": nid, "name": name, "kind": kind, "direct": hop == 1} for nid, name, kind, hop, _role in page]
 
     endpoints = _endpoint_names(ro_rows_chunked(
         reader,
@@ -530,7 +548,7 @@ def impact_of_diff(
         {"ids": all_ids + changed_ids},
         "ids",
     ))
-    tests = sorted({name for nid, name, _k, _h in everything if _looks_like_test(name, nid)})
+    tests = sorted({name for nid, name, _k, _h, role in everything if _looks_like_test(name, nid, role)})
     # Measured coverage (#1029): the tests a coverage run saw execute each changed symbol, recorded as
     # `(test)-[:COVERS]->(symbol)` by `auryn coverage ingest`, named by their runner ids (`test_ids`,
     # what `tests-for` prints), else by name. Aggregated in the query -- one row per changed symbol,

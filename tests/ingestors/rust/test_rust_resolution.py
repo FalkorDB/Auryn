@@ -2360,3 +2360,15 @@ def test_path_parent_receiver_missing_method_skips_foreign_stubs():
     caller = _nodes(nodes, "Function")["load"]
     assert caller.properties["unresolved_calls"] == 1
     assert "Request::read" in caller.properties["_resolution_refs"]
+
+
+def test_callables_carry_their_test_role():
+    nodes, _ = _resolve({"lib.rs": """
+        pub struct Store;
+        impl Store { pub fn get(&self) {} #[cfg(test)] fn peek(&self) {} }
+        #[cfg(test)]
+        mod checks { fn fixture() {} #[test] fn it_reads() {} }
+    """})
+    roles = {n.properties["name"]: n.properties["test_role"] for n in nodes if n.label in ("Function", "Method")}
+    # None, not an absent key: the writer merges properties, so only a null clears a role a resync drops.
+    assert roles == {"get": None, "peek": "support", "fixture": "support", "it_reads": "test"}
