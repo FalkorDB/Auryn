@@ -20,7 +20,7 @@ def _build(root, files: dict[str, str]) -> None:
     for rel, content in files.items():
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_bytes(content.encode())  # byte-exact: write_text would turn \n into \r\n on Windows
 
 
 @pytest.fixture(autouse=True)
