@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write   # to add labels
+      issues: write          # labels go through the issues API, a pull request's too
       contents: read         # to list the pull request's files
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -68,7 +69,7 @@ jobs:
               for (const [re, label] of rules)
                 if (re.test(path)) labels.add(label);
             // the API lists at most 3,000 files: past that, "only docs" can't be told
-            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst|txt)$|^docs\//i.test(p));
+            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst)$|^docs\//i.test(p));
             if (docsOnly) labels.add("documentation");
 
             // `external`: an author outside FalkorDB
