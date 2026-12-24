@@ -1433,16 +1433,17 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     docs: list[str] = []
     test_files: list[str] = []
     new_paths: list[str] = []
-    config_error: ValueError | None = None
+    config_error: Exception | None = None
     if not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
-        config = (read(new_rev)(config_path) if new_rev is not None
-                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
-        try:
+        try:  # any failure -- unreadable, not UTF-8, the wrong shape ([runner], runner = 1) -- is deferred
+            config = (read(new_rev)(config_path) if new_rev is not None
+                      else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
             test_files = test_collect.runner_patterns(config, "tests") if config else []
-        except ValueError as e:
+        except Exception as e:  # noqa: BLE001 -- reported below, unless the run is a full one
+            always, docs, test_files = [], [], []
             config_error = e
     if test_files and config_error is None:  # the files the change leaves in place (renamed or moved in too)
         try:
@@ -1456,7 +1457,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:
-        raise click.ClickException(str(config_error)) from config_error
+        why = str(config_error) if isinstance(config_error, ValueError) else f"{config_path}: {config_error!r}"
+        raise click.ClickException(why) from config_error
     test_impact.add_always(graph, sel, always, listed, project)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)

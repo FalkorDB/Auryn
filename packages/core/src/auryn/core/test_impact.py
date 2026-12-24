@@ -3390,6 +3390,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                             _select_workspace(graph, sel, spans, modules, posixpath.join(base, w) if base else w,
                                               listed, project, f"{path}: the dependencies of {w} changed", path)
                         continue
+                if not scope and path in declared:
+                    continue  # a declared test at the root runs itself (add_test_files): not "anything"
                 if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
                         or (_DEPENDENCY_NAME.search(os.path.basename(path))
                             and os.path.basename(path) not in lockfiles.LOCKFILES)):

@@ -748,3 +748,28 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     bad = _commit_all(repo, "bad pattern")
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", bad, "--json"])
     assert res.exit_code != 0 and "test-file patterns" in res.output
+
+    def change(files, msg):  # a commit on base writing `files`; tests-for's result and output
+        repo.git.checkout(base)
+        repo.git.checkout("-B", f"c-{uuid4().hex[:6]}")
+        for rel, text in files.items():
+            (root / rel).write_bytes(text if isinstance(text, bytes) else text.encode())
+        head = _commit_all(repo, msg)
+        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        body = "\n".join(line for line in res.stdout.splitlines() if not line.startswith("# "))
+        return res, (json.loads(body) if res.exit_code == 0 else None)
+
+    # a declared test at the root runs itself too: not the whole suite
+    res, out = change({".auryn/tests.toml": runner + 'tests = ["*.tcl"]\n',
+                       # no proc: only top-level calls, as Valkey's tests are (nothing for coverage to hold)
+                       "roundtrip.tcl": "start_server {} {\n  puts rt\n}\n"}, "a root test")
+    assert res.exit_code == 0, res.output
+    assert out["run_all"] == [] and out["tests"]["roundtrip.tcl"] == ["new test file (*.tcl)"], out
+    # a config of the wrong shape, or not UTF-8, never blocks a full run (a root build file changed) ...
+    for bad_config in (b'[runner]\nkind = "command"\n', b"runner = 1\n", b"\xff\xfe not utf-8\n"):
+        res, out = change({".auryn/tests.toml": bad_config, "Makefile": "all:\n\ttrue\n"}, "a root build file")
+        assert res.exit_code == 0 and out["run_all"] == ["Makefile"], res.output
+        # ... and is an error for a selection
+        res, _ = change({".auryn/tests.toml": bad_config, "lib/helpers.tcl": "proc helper {} {\n  puts h3\n}\n"}, "a helper")
+        assert res.exit_code != 0 and "tests.toml" in res.output, res.output
