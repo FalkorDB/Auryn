@@ -23,10 +23,9 @@ Note on `satisfied_linkage_keys` (left None, unlike C/Go): Rust's fast resolver 
 bare/name-based call rather than materializing a placeholder, and a cross-module/crate placeholder's
 id embeds the caller-written path (`extern://rust/a::b::f`) which a definer can't predict -- so the
 linkage-key placeholder-satisfaction closure doesn't fit. Cross-repo re-binding still works via the
-standard reconcile/demote path (ADR 0004). The only uncovered case is an *untouched* caller whose
-name-based call would newly resolve to a like-named callee added in another file this sync -- the
-deep rust-analyzer pass's job; every corpus transition edits the caller alongside its callee (as a
-full recompute would see it), so the differential oracle stays exact.
+standard reconcile/demote path (ADR 0004). An *untouched* caller whose dropped call would newly resolve
+to a callee added in another file this sync is pulled by the name it recorded when the call bound
+nothing (core RESOLUTION_REFS, `resolution._resolve_call`).
 """
 
 from __future__ import annotations
