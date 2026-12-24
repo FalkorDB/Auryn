@@ -102,7 +102,8 @@ asserts that parity, and changing the scheme means changing it in both places (P
   There is nothing to sign. In short: you keep the copyright to your work and grant FalkorDB a
   broad copyright and patent license to it (so FalkorDB may distribute it under any license),
   you confirm it is yours to give (or your employer permits it), and contributing doesn't
-  confer ownership of or control over the project.
+  confer ownership of or control over the project. A submission you mark "Not a Contribution"
+  isn't covered.
 
 - Keep new code covered — run the coverage command above and confirm your lines are hit.
 - Match the surrounding style (naming, docstrings, comment density). The existing ingestors

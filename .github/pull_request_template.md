@@ -3,4 +3,4 @@
 <!-- How it was tested. -->
 
 ---
-By submitting this pull request, I agree to the [Contributor License Agreement](https://github.com/FalkorDB/Auryn/blob/main/CLA.md).
+By submitting this pull request, I agree to the [Contributor License Agreement](https://github.com/FalkorDB/Auryn/blob/main/CLA.md), unless I mark it "Not a Contribution".
