@@ -16,7 +16,6 @@ paying a ~40 s start-up once, in parallel, then its share of the tests split by 
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import statistics
@@ -129,7 +128,10 @@ def pick(selected: str, shard: int) -> list[str]:
     units = _units(selected)
     files = _weights(units, selected == "-")
     n = runners_for(files)
-    paths = list(units) if n <= 1 else _split(files, n)[shard - 1]
+    if n <= 1:  # in place, or one runner: everything
+        return [i for ids in units.values() for i in ids]
+    parts = _split(files, n)
+    paths = parts[shard - 1] if 1 <= shard <= n else []  # a runner the plan didn't start: nothing
     return [i for p in paths for i in units[p]]
 
 
