@@ -51,6 +51,12 @@ def test_readme_pins_the_same_release_as_the_server():
     assert pins and set(pins) == {_manifest()["version"]}
 
 
+def _without_tool_loading(skill: str) -> str:
+    skill, steps = re.subn(r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )", "", skill)
+    assert steps == 1
+    return skill.replace("the ToolSearch tool", "the tool_search tool")
+
+
 def test_skill_is_the_pinned_release_skill():
     tag = f"v{_manifest()['version']}"
     released = subprocess.run(["git", "show", f"{tag}:{PACKAGED_SKILL}"], cwd=ROOT, capture_output=True, check=False)
@@ -59,7 +65,10 @@ def test_skill_is_the_pinned_release_skill():
             pytest.fail(f"tag {tag} is missing; CI must fetch the tag the plugin pins")
         pytest.skip(f"tag {tag} isn't in this clone (git fetch origin tag {tag})")
 
-    assert (PLUGIN / "skills" / "auryn" / "SKILL.md").read_bytes() == released.stdout
+    # The one difference is how to load deferred tools: Codex calls `tool_search`, not `ToolSearch`.
+    skill = (PLUGIN / "skills" / "auryn" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ToolSearch" not in skill and "`tool_search`" in skill
+    assert _without_tool_loading(skill) == _without_tool_loading(released.stdout.decode())
 
 
 def test_marketplace_lists_the_plugin():
