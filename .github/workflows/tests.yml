@@ -1,15 +1,15 @@
 name: full suite
 
-# The whole test suite, on every commit landing on main, in the merge queue (the pull requests
-# queued ahead, merged, before they land) and before a release (called from release.yml). On a pull
-# request only `package-install` and `delta-sync-perf` run here: the PR's tests are the ones Auryn
-# selects, run by the `selected-tests` check (test-impact.yml).
+# The whole test suite, on every commit landing on main and before a release (called from
+# release.yml). On a pull request and in the merge queue only `package-install` and
+# `delta-sync-perf` run here: the tests are the ones Auryn selects, run by the `selected-tests`
+# check (test-impact.yml); main's full run is the safety net behind both.
 
 on:
   push:
     branches: [main]
   pull_request:
-  merge_group:        # the merge queue: the full suite on what main is about to become
+  merge_group:        # the merge queue: package-install and delta-sync-perf (the tests: test-impact.yml)
   workflow_dispatch:
   workflow_call:      # lets release.yml invoke the whole suite as a pre-publish gate
 
@@ -40,9 +40,9 @@ jobs:
   # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
     name: full-suite
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
@@ -196,9 +196,9 @@ jobs:
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
     name: full-suite-integration
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -245,9 +245,9 @@ jobs:
   # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
   windows:
     name: full-suite-windows
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
