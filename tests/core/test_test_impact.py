@@ -2750,6 +2750,24 @@ def test_a_selections_time_counts_the_timed_tests_only():
         {"timed_tests": 2, "all_s": 5.0, "selected_timed": 1, "selected_s": 3.0}
 
 
+def test_a_selections_durations_name_each_test_it_runs_with_its_time():
+    """What a CI job splits a run by: each selected test's time, a parameter case by its test's."""
+    from auryn.cli import _selection_durations
+
+    def rows(*pairs):
+        return [([rid], [f"{secs} {rid}"] if secs is not None else None) for rid, secs in pairs]
+
+    known = rows((AREA, 2.0), (PERIM, 3.0), ("t::untimed", None))
+    sel = test_impact.Selection(tests={AREA: ["why"], "t::untimed": ["why"]})
+    assert _selection_durations(known, sel) == {AREA: 2.0}  # untimed: absent, never 0
+    sel = test_impact.Selection(tests={PERIM + "[1]": ["always"]})  # one case: its test's whole time
+    assert _selection_durations(known, sel) == {PERIM: 3.0}
+    sel = test_impact.Selection(tests={}, run_all=["setup.cfg"])  # a full run: every timed test
+    assert _selection_durations(known, sel) == {AREA: 2.0, PERIM: 3.0}
+    assert _selection_durations(known, sel, listed=[AREA]) == {AREA: 2.0}  # only what the runner lists
+    assert _selection_durations(known, test_impact.Selection(tests={})) == {}
+
+
 def test_an_unmeasured_type_only_module_at_the_top_runs_everything(graph, tmp_path):
     """A module of types (no function) that no coverage run measured and nothing imports: its
     folder's tests run -- and at the top of the repository, where the folder is everything, all."""
