@@ -88,20 +88,7 @@ jobs:
         run: |
           ignores=""
           for t in $HEAVY_TESTS; do ignores="$ignores --ignore=$t"; done
-          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing -o junit_family=xunit1 --junitxml=junit.xml
-
-      # Each test's run time, for the pull requests' runners (test-impact.yml sizes and balances them
-      # by it). Only a push to main saves it: pull requests and the merge queue read the newest.
-      - name: Keep the tests' run times
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled() && hashFiles('junit.xml') != ''
-        run: python3 .github/scripts/shard_tests.py durations junit.xml > durations.json
-
-      - name: Save the tests' run times
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled() && hashFiles('durations.json') != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        with:
-          path: durations.json
-          key: test-durations-${{ github.sha }}
+          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing
 
   # Install what users install -- the umbrella, and the core with a few plugin extras -- from wheels
   # built from THIS checkout, then run `pip check`, the CLI, and check that the expected plugins load.

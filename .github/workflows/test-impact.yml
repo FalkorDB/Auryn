@@ -83,28 +83,21 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@85f7371d2f1c1f6058f2e9a6e408dd4d2047fad1  # v1.8.0
+        uses: FalkorDB/auryn-test-impact@ccf32c9b1fef110d13f29570735a9782e17f2f71  # FalkorDB/auryn-test-impact#27 (durations-file), until its release
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.9.2   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.9.3   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
-
-      # main's last full run's timings (tests.yml saves them): what each test is expected to take
-      - name: Restore the tests' run times
-        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        with:
-          path: durations.json
-          key: test-durations-${{ github.sha }}
-          restore-keys: test-durations-
 
       - name: Plan the run
         id: plan
         if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
+          # {test id: seconds}: each test's time as main's coverage recording measured it
+          DURATIONS: ${{ steps.auryn.outputs.durations-file }}
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
           if [ "$ALL" = true ]; then
@@ -116,11 +109,9 @@ jobs:
             if [ -s selected.txt ]; then echo "mode=some" >> "$GITHUB_OUTPUT"; sel=selected.txt
             else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
           fi
-          export DURATIONS=durations.json
           shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[]')
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          # every runner's list, made here once: runners reading the timings themselves could split
-          # differently (a newer cache entry) and drop or repeat tests
+          # every runner's list, made here once, so all runners split the same way
           mkdir -p shards
           if [ -n "$sel" ]; then
             # in place ([]): everything is list 1, run below by this job
