@@ -23,6 +23,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A pull request that changes no code -- only docs or CI files (this workflow and the bench's own
+  # files excepted) -- is not measured: nothing it changes runs in the benchmark. Pushes to main always
+  # are, for the history.
+  changes:
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read   # to list the pull request's files
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > files.txt \
+            || { echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; }   # can't tell: measure
+          # no code: docs, Markdown, the license, and CI files -- but this workflow or anything under
+          # benchmarks/ (its Markdown too) always measures
+          if [ "$(wc -l < files.txt)" -lt 3000 ] && ! grep -vE '\.(md|markdown|mdx|rst)$|^docs/|^LICENSE$|^\.gitignore$|^\.github/' files.txt | grep -q . \
+             && ! grep -qE '^\.github/workflows/bench\.yml$|^benchmarks/' files.txt; then
+            echo "code=false" >> "$GITHUB_OUTPUT"; echo "No code changed: not measured."
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
   # The PR and its base are measured on two runners at once: each side is ~7 single-threaded
   # cachegrind processes, and on one 4-core runner the two sides queue behind each other. Instruction
   # counts don't depend on which runner of the same image produced them.
@@ -30,7 +59,8 @@ jobs:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
     # 3.22 (a point update could still move it -- both sides always share one, so only the history
     # charts would see a step).
-    if: github.event_name != 'merge_group'
+    needs: changes
+    if: github.event_name != 'merge_group' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -176,7 +206,7 @@ jobs:
 
   # The gate (the required check): compare the two sides.
   bench:
-    needs: measure
+    needs: [changes, measure]
     if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     steps:
@@ -190,7 +220,12 @@ jobs:
           pattern: bench-*
           merge-multiple: true
 
+      - name: Nothing to measure
+        if: needs.changes.outputs.code == 'false'
+        run: echo '::notice title=bench::No code changed (docs or CI files only), not measured.'
+
       - name: Compare
+        if: needs.changes.outputs.code != 'false'
         env:
           ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'perf-regression-accepted') && '--accept' || '' }}
         run: |
