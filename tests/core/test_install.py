@@ -591,7 +591,8 @@ def test_codex_uninstall_uses_the_profile_it_installed_into(tmp_path, monkeypatc
     assert (other / "hooks.json").exists()
 
 
-def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path):
+@pytest.mark.parametrize("reinstalled", [False, True])  # over the broken file: records no hooks path
+def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path, reinstalled):
     from auryn.core.app_config import Config, load_config, save_config
     from auryn.core.install import do_uninstall
 
@@ -600,6 +601,8 @@ def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path):
     save_config(Config(agents=(cx.register(["/py", "-m", "auryn", "mcp"]),)))
     good = hooks_file.read_text()
     hooks_file.write_text("// a comment\n" + good)
+    if reinstalled:
+        save_config(Config(agents=(cx.register(["/py", "-m", "auryn", "mcp"]),)))
     assert do_uninstall(adapters=[cx]).agents == ()
     assert [a.name for a in load_config().agents] == ["codex"]
 

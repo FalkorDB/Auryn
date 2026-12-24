@@ -301,8 +301,9 @@ class CodexCli:
         return str(path)
 
     def _remove_hooks(self, recorded: str | None) -> None:
-        """Take our hooks out of the file install recorded. Failing there is an error, so uninstall keeps
-        the agent on record to retry. With no file recorded, none were written: just look, best-effort."""
+        """Take our hooks out of the file install recorded. Failing is an error when they are in there, so
+        uninstall keeps the agent on record to retry. With no file recorded, the last install wrote none,
+        but an earlier one may have: the file's text tells."""
         from auryn.core import session_hook
 
         path = Path(recorded) if recorded else self._hooks_file()
@@ -315,7 +316,10 @@ class CodexCli:
             else:  # it held only our hooks
                 path.unlink()
         except (RuntimeError, OSError) as e:
-            if recorded:
+            ours = bool(recorded)
+            with contextlib.suppress(OSError):
+                ours = ours or b"auryn hook " in path.read_bytes()
+            if ours:
                 raise
             logger.warning("Skipped removing the Codex session hooks (%s): %s", path, e)
 
