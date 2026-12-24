@@ -323,8 +323,8 @@ jobs:
   # job of its own, the only one that can ask for an OIDC token, so neither the tests nor their
   # dependencies can. A selection goes under `tests-selected`, and Codecov carries main's `tests`
   # forward for the tests it skipped; a run of every test (`all`: run-all, or the action failed) goes
-  # under `tests`. No tests selected: an empty upload, so Codecov still reports on the commit, with all
-  # of `tests` carried forward (only a change Codecov ignores passes outright). A runner's
+  # under `tests`. No tests selected: an empty report under `tests-selected`, so Codecov still reports
+  # on the commit, with all of `tests` carried forward (a changed line no test ran shows as missed). A runner's
   # report that is missing fails this job and sends nothing: a part of the tests under `tests` would
   # show as a drop the change didn't cause. In the merge queue too, so Codecov's statuses report on
   # the queue's commit as on the pull request's.
@@ -349,12 +349,18 @@ jobs:
           path: ${{ runner.temp }}/coverage
 
       - name: Check every runner's report is here
-        if: env.MODE != 'none'
         id: reports
         env:
           SHARDS: ${{ needs.test-impact.outputs.shards }}   # [] = run in place: one report
           DIR: ${{ runner.temp }}/coverage
         run: |
+          if [ "$MODE" = none ]; then
+            # nothing ran: a report with no lines, so the commit gets an upload to carry `tests` onto
+            mkdir -p "$DIR"
+            echo '<?xml version="1.0" ?><coverage version="7" timestamp="0" lines-valid="0" lines-covered="0" line-rate="0" branches-covered="0" branches-valid="0" branch-rate="0" complexity="0"><sources><source>.</source></sources><packages/></coverage>' > "$DIR/coverage.xml"
+            echo "files=$DIR/coverage.xml" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           expected=$(python3 -c 'import json, sys; print(len(json.loads(sys.argv[1])) or 1)' "$SHARDS")
           found=$(find "$DIR" -name coverage.xml | sort)
           echo "reports: $(grep -c . <<<"$found") of $expected"; echo "$found"
@@ -364,21 +370,13 @@ jobs:
           fi
           echo "files=$(paste -sd, <<<"$found")" >> "$GITHUB_OUTPUT"
 
-      - if: env.MODE != 'none'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           use_oidc: true
           fail_ci_if_error: true   # a report Codecov didn't get must show here
           files: ${{ steps.reports.outputs.files }}
           disable_search: true   # the tests' own Cobertura fixtures are not coverage
           flags: ${{ env.MODE == 'all' && 'tests' || 'tests-selected' }}
-
-      - if: env.MODE == 'none'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
-        with:
-          use_oidc: true
-          fail_ci_if_error: true
-          run_command: empty-upload   # not forced: a change to code Codecov measures is still judged
 
   # The required check: the selection worked and every runner passed (none ran when nothing was affected).
   selected-tests:
