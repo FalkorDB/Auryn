@@ -808,11 +808,11 @@ def _emit_type(e: _TypeEntry) -> Iterator[GraphNode | GraphEdge]:
 
 def _node_test_roles(callables: list[_Callable]) -> dict[str, str | None]:
     """RawFunction.test_role per node id. Definitions can share a node (`#[cfg(test)] fn now` beside
-    `#[cfg(not(test))] fn now`): one that builds outside tests makes the node production code."""
+    `#[cfg(not(test))] fn now`): it is a test if any of them is, and support only if all are test-only."""
     found: dict[str, set[str | None]] = defaultdict(set)
     for cal in callables:
         found[cal.id].add(cal.raw.test_role)
-    return {node_id: None if None in roles else "test" if "test" in roles else "support"
+    return {node_id: "test" if "test" in roles else None if None in roles else "support"
             for node_id, roles in found.items()}
 
 
