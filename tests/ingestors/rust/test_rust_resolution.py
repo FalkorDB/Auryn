@@ -795,7 +795,7 @@ def test_real_pub_callables_carry_cross_repo_linkage_key():
     fns = _nodes(nodes, "Function")
     assert fns["compute"].properties["linkage_key"] == "extern://rust/demo::compute"
     assert fns["helper"].properties["linkage_key"] == "extern://rust/demo::util::helper"
-    assert fns["hidden"].properties["linkage_key"] is None  # non-pub -> not externally visible
+    assert "linkage_key" not in fns["hidden"].properties  # non-pub -> not externally visible
     assert _nodes(nodes, "Method")["make"].properties["linkage_key"] == "extern://rust/S::make"
 
 

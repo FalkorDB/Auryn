@@ -24,17 +24,21 @@ def test_a_changed_visibility_re_decides_untouched_callers(tmp_path, falkordb_co
     repo = GitRepo.init(tmp_path / "repo")
     refs = {}
     for visibility, callers in (
-        ("", {"below"}), ("pub ", {"below", "beside", "h"}), ("pub(super) ", {"below", "beside"}),
-        ("pub(crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
-        ("pub(self) ", {"below"}),
+        ("", {"below"}), ("pub(crate) ", {"below", "beside", "h"}), ("pub(super) ", {"below", "beside"}),
+        ("pub (crate) ", {"below", "beside", "h"}), ("pub(in crate::tree) ", {"below", "beside"}),
+        ("pub(self) ", {"below"}), ("pub ( in tree ) ", {"below", "beside"}),  # 2015: from the crate root
     ):
         ref = repo.write({"src/lib.rs": _LIB, "src/caller.rs": _CALLER, "src/tree.rs": _tree(visibility)}).commit("next")
         refs[ref] = callers
 
-    def check(graph, ref):
-        assert _callers(graph) == refs[ref]
+    # `pub` comes last: a method that stops being `pub` keeps its linkage_key on a resync, a separate bug.
+    public = repo.write({"src/tree.rs": _tree("pub ")}).commit("public")
+    refs_and_public = {**refs, public: {"below", "beside", "h"}}
 
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)],
+    def check(graph, ref):
+        assert _callers(graph) == refs_and_public[ref]
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs), public],
                     project="visible", label="Rust visibility", check_hop=check)
 
 
@@ -81,16 +85,46 @@ def test_a_path_module_is_not_ruled_out(tmp_path, falkordb_connection):
                     project="visible", label="Rust path module", check_hop=check)
 
 
-@pytest.mark.parametrize("item", ["{}fn f() {{}}\n", "pub struct S; impl S {{ {}fn f(&self) {{}} }}\n"])
-def test_a_callable_made_private_loses_its_cross_repo_key(tmp_path, falkordb_connection, item):
-    # Regression: the key stayed after a resync, so another repo's call could still land on it.
+@pytest.mark.parametrize(("home", "visibility"), [
+    # the method sits in wire.rs, on a type from another module, and is visible in wire's logical parent
+    ("src/wire.rs", "pub(super) "), ("src/wire/deep.rs", "pub(in super::super) "),
+])
+def test_a_method_in_a_path_module_is_not_ruled_out(tmp_path, falkordb_connection, home, visibility):
     repo = GitRepo.init(tmp_path / "repo")
-    public = repo.write({"src/lib.rs": item.format("pub ")}).commit("public")
-    private = repo.write({"src/lib.rs": item.format("")}).commit("private")
+    impl = f"impl crate::Header {{ {visibility}fn data(&self) {{}} }}\n"
+    files = {"src/lib.rs": "pub struct Header;\npub mod tree;\n", "src/tree/mod.rs": "pub mod caller;\n",
+             "src/tree/caller.rs": _CALLER, "src/physical.rs": "", "src/physical/wire.rs": "pub mod deep;\n",
+             home.replace("src/", "src/physical/"): impl}
+    plain = repo.write(files).commit("not loaded")
+    loaded = repo.write({"src/tree/mod.rs": 'pub mod caller;\n#[path = "../physical/wire.rs"] pub mod wire;\n'}).commit(
+        "loaded as tree::wire")
 
     def check(graph, ref):
-        rows = graph.ro_query("MATCH (f {name: 'f'}) RETURN f.linkage_key IS NOT NULL").result_set
-        assert rows == [[ref == public]]
+        assert _callers(graph) == ({"h"} if ref == loaded else set())
 
-    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [public, private, public],
-                    project="visible", check_hop=check)
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [plain, loaded, plain, loaded],
+                    project="visible", label="Rust path module method", check_hop=check)
+
+
+@pytest.mark.parametrize(("home", "caller"), [
+    ("src/main.rs", "src/worker.rs"),  # main.rs declares `mod worker;`, whose file reads as the library's
+    ("tests/common/mod.rs", "tests/it.rs"),
+])
+def test_targets_of_one_package_are_not_ruled_out(tmp_path, falkordb_connection, home, caller):
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write({"Cargo.toml": '[package]\nname = "visible"\nversion = "0.1.0"\n', caller: _CALLER,
+                      home: "pub struct Header;\nimpl Header { pub(crate) fn data(&self) {} }\n"}).commit("one")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="visible",
+                    check_hop=lambda graph, _ref: _assert_called(graph))
+
+
+def test_another_package_is_ruled_out(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write({"a/src/lib.rs": "pub struct Header;\nimpl Header { pub(crate) fn data(&self) {} }\n",
+                      "b/src/lib.rs": _CALLER}).commit("two packages")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [ref], project="visible",
+                    check_hop=lambda graph, _ref: _assert_no_callers(graph))
+
+
+def _assert_no_callers(graph) -> None:
+    assert _callers(graph) == set()

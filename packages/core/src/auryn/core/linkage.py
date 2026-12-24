@@ -84,7 +84,7 @@ def collect_linkages(items) -> tuple[list[str], list[str]]:
     real: list[str] = []
     placeholder: list[str] = []
     for n in items:
-        if not isinstance(n, GraphNode) or n.properties.get("linkage_key") is None:
+        if not isinstance(n, GraphNode) or "linkage_key" not in n.properties:
             continue
         if n.properties.get("resolved") is False:
             placeholder.append(str(n.key["id"]))

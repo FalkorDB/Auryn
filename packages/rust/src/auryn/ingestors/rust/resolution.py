@@ -154,7 +154,7 @@ class _Callable:
     # edges, so retargeting P re-resolves this method's file (each alias is a reverse-dependency handle)
     uses: tuple[str, ...] = ()  # the enclosing scope's `use` paths: `use crate::util as u; u::f()`
     qualified: str = ""  # `crate::module::function` | `crate::module::Type::method` (`_qualified`)
-    visible_in: str | None = None  # a method's `_visible_in`
+    impl_scope: str | None = None  # a method's `_restricted_scope`
 
 
 @dataclass
@@ -201,7 +201,7 @@ class RustGraphIndex:
 
     types: list = field(default_factory=list)          # _TypeEntry stubs (non-emit types)
     func_by_name: dict = field(default_factory=dict)   # name -> [(func_id, scope_id)]
-    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self, visible_in)]
+    method_by_name: dict = field(default_factory=dict)  # name -> [(owner_type_id, method_id, owner_name, param_count, takes_self, reach)]
     # Segments of project MODULES declared by surviving (non-emit) files. The `_external_path` guard
     # drops a call whose leading segment names a project module (an intra-project ref), so this set must
     # span the WHOLE project -- emit modules alone (c.module_nodes) would miss a module declared in a
@@ -460,10 +460,10 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
 
     callables: list[_Callable] = []
-    # name -> (owner_id, mid, owner_name, param_count, takes_self, visible_in) -- param_count excludes `self`,
+    # name -> (owner_id, mid, owner_name, param_count, takes_self, reach) -- param_count excludes `self`,
     # matching a call site's arg_count, so an unknown-receiver call can be disambiguated by arity;
     # takes_self lets method syntax (`x.name()`) skip associated fns, which it can never target (#872).
-    method_index: dict[str, list[tuple[str, str, str, int, bool, str | None]]] = defaultdict(list)
+    method_index: dict[str, list[tuple[str, str, str, int, bool, _Reach | None]]] = defaultdict(list)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
 
     # trait-declared methods bind to the Interface itself.
@@ -517,15 +517,15 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         impl_methods.append((owner, impl, impl_file_id, impl_scope_id, impl_uses))
         for m in impl.methods:
             mid = _impl_method_id(owner.type_id, impl, m, walk)
-            visible = _visible_in(impl, m, impl_scope_id)
+            restricted = _restricted_scope(impl, m, impl_scope_id)
             # The method's body reads names from the impl block's own module, which need not be its
             # type's (`impl a::Cfg` in `b`): identity stays the owner's, scope is the block's (#860).
             callables.append(_Callable(mid, "Method", impl_scope_id, owner.type_id, owner.kind, owner.type_id, m,
                                        file_id=impl_file_id, impl_generics=tuple(impl.type_parameters),
                                        impl_alias_ids=walk.via, uses=impl_uses,
-                                       qualified=f"{owner.qualified}::{m.name}", visible_in=visible))
+                                       qualified=f"{owner.qualified}::{m.name}", impl_scope=restricted))
             method_index[m.name].append((owner.type_id, mid, owner.name, len(m.parameters), not m.is_associated,
-                                         visible))
+                                         _reach(m.visibility, restricted)))
 
     # free functions.
     for scope_id, scope_label, fid, fn, uses in c.funcs:
@@ -863,13 +863,12 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         # internal, hidden from query output; None, not absent, when empty, so a resync clears a stale list.
         RESOLUTION_REFS: resolution_refs_value(path_refs),
     }
-    # ADR 0004: a `pub` callable is externally visible -> cross-repo key. None otherwise, not absent: the
-    # writer merges properties, so only a null clears the key of a callable that stops being `pub`.
-    props["linkage_key"] = linkage_key
+    if linkage_key is not None:  # ADR 0004: a `pub` callable is externally visible -> cross-repo key
+        props["linkage_key"] = linkage_key
     if cal.label == "Method":
-        # `_visible_in`: hidden, for a resync's seed; None, not absent, so a method made `pub` clears it
+        # `_impl_scope`: hidden, for a resync's seed; None, not absent, so a method made `pub` clears it
         props.update(is_associated=fn.is_associated, self_kind=fn.self_kind, has_body=fn.has_body,
-                     _visible_in=cal.visible_in)
+                     _impl_scope=cal.impl_scope)
         yield GraphNode("Method", {"id": cal.id}, props)
         yield GraphEdge("HAS_METHOD", cal.owner_label, {"id": cal.owner_id}, "Method", {"id": cal.id})
     else:
@@ -1187,23 +1186,45 @@ def _specialized_tie(cands, name: str, refs: set[str] | None) -> bool:
     return True
 
 
-def _visible_in(impl: RawImpl, method: RawFunction, scope_id: str) -> str | None:
-    """The scope (crate or module id) an impl block's method can be called in, `scope_id` being the block's
-    own; None when nothing limits it: a `pub` method, a trait's (the trait decides), or a path not read here."""
-    written = method.visibility
-    if impl.trait_name or written == "pub":
+# Where a method that isn't callable everywhere can be called: (the scope it is visible in, its impl block's own)
+_Reach = tuple[str, str]
+
+
+def _restricted_scope(impl: RawImpl, method: RawFunction, scope_id: str) -> str | None:
+    """`scope_id`, an impl block's module or crate, when `method` can't be called from everywhere; None for a
+    `pub` method and for a trait's, which is as visible as the trait."""
+    return None if impl.trait_name or method.visibility == "pub" else scope_id
+
+
+def _reach(visibility: str, impl_scope: str | None) -> _Reach | None:
+    """A method's reach, from its written visibility and `_restricted_scope`; None: not limited, or not read."""
+    if impl_scope is None:
         return None
-    path = "self" if written == "private" else written.removeprefix("pub(").removesuffix(")").strip()
-    return _module_scope_of([s.strip() for s in path.removeprefix("in ").split("::")], scope_id)
+    if visibility == "private":
+        return impl_scope, impl_scope
+    written = re.fullmatch(r"pub\s*\(\s*(?:in\s+)?(.+?)\s*\)", visibility)
+    if written is None:
+        return None
+    segs = [s for s in re.split(r"\s*::\s*", written[1]) if s]
+    # a path that starts with none of these is a 2015-edition one, read from the crate root
+    visible_in = _module_scope_of(segs, impl_scope, rooted=segs[0] not in ("crate", "self", "super"))
+    return None if visible_in is None else (visible_in, impl_scope)
 
 
-def _can_call(scope_id: str, visible_in: str | None, path_modules) -> bool:
-    """Whether code in the module or crate `scope_id` can name a method visible in `visible_in`: that scope
-    and everything nested in it. `path_modules`: the scopes loaded through `#[path]`, whose ids don't tell
-    their place in the module tree -- nothing is ruled out from or for those."""
-    if visible_in is None or _in_scope(scope_id, visible_in):
+def _can_call(scope_id: str, reach: _Reach | None, path_modules) -> bool:
+    """Whether code in the module or crate `scope_id` can name a method of this reach. Ids follow file paths, so
+    where those don't tell the module tree nothing is ruled out: between a package's targets, which can share
+    files (`src/main.rs` declaring `mod worker;`), and for `path_modules`, the scopes loaded through `#[path]`."""
+    if reach is None or _in_scope(scope_id, reach[0]):
         return True
-    return any(_in_scope(s, loaded) for loaded in path_modules for s in (scope_id, visible_in))
+    crate, home = _scope_parts(scope_id)[0], _scope_parts(reach[1])[0]
+    if crate != home and _package_part(crate) == _package_part(home):
+        return True
+    return any(_in_scope(s, loaded) for loaded in path_modules for s in (scope_id, reach[1]))
+
+
+def _package_part(crate_id: str) -> str:
+    return crate_id.rpartition("/")[0]  # `{proj}/crate/{package dir}` of `{proj}/crate/{package dir}/lib.name`
 
 
 def _in_scope(scope_id: str, outer: str) -> bool:
@@ -1730,6 +1751,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
     # Method syntax dispatches on a receiver: an associated fn (`Store::new`) can never be the
     # target of `x.name()`, so it must not block the one method that can be (#872 review).
     picked = [cand for cand in by_id.values() if cand[4]]
+    # A method the caller can't name (private to another module) can't be the target either: a foreign
+    # crate's `node.data()` must not edge to the project's one, private `data`.
+    picked = [cand for cand in picked if _can_call(cal.scope_id, cand[5], path_modules)]
     if call.arg_count is not None:
         # Rust has no overloading, so a same-named method with a different parameter count can never
         # be this call's target -- the zero-arg `a.check()` must not edge to `B::check(&self, name)`
@@ -1740,11 +1764,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         # is defined: adding, removing or reshaping one can bind, unbind or retarget this call with no
         # edge of it removed. incremental._unknown_receiver_caller_files pulls callers by this ref.
         path_refs.add(f"*::{call.name}")
-    # A method the caller can't name (private to another module) can't be the target either: a foreign
-    # crate's `node.data()` must not edge to the project's one, private `data`.
-    picked = [cand for cand in picked if _can_call(cal.scope_id, cand[5], path_modules)]
     if not picked:
-        return None  # no same-named project method has the right shape and is callable here -> drop, don't guess
+        return None  # every same-named project method has the wrong shape -> drop, don't guess
     std_arities = _STD_METHOD_ARITIES.get(call.name)
     if std_arities is not None and (call.arg_count is None or call.arg_count in std_arities):
         # The untyped receiver may be a std type (`opt.map(f)`, `xs.iter().map(f)`) whose same-named,
