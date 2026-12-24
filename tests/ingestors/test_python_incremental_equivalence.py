@@ -267,10 +267,15 @@ _ROOT_CALLER = "from . import exported\n\n\ndef call_root():\n    return exporte
 _ROOT_DEFINES = "def exported():\n    return 1\n"
 
 
-@pytest.mark.parametrize("before,after", [("", _ROOT_DEFINES), (_ROOT_DEFINES, "")], ids=["added", "removed"])
-def test_incremental_matches_full_for_a_root_package_member(before, after, falkordb_connection, tmp_path):
+@pytest.mark.parametrize("before,after,extra", [
+    ("", _ROOT_DEFINES, {}),
+    (_ROOT_DEFINES, "", {}),
+    # `exported.py` exists too: the import names the module until the root defines `exported`
+    ("", _ROOT_DEFINES, {"exported.py": "def other():\n    return 2\n"}),
+], ids=["added", "removed", "added_over_a_same_named_module"])
+def test_incremental_matches_full_for_a_root_package_member(before, after, extra, falkordb_connection, tmp_path):
     root = tmp_path / "rootpkg"
-    _write(root, {"__init__.py": before, "caller.py": _ROOT_CALLER})
+    _write(root, {"__init__.py": before, "caller.py": _ROOT_CALLER, **extra})
     g_inc = falkordb_connection.select_graph(f"equiv_root_inc_{uuid4().hex}")
     g_full = falkordb_connection.select_graph(f"equiv_root_full_{uuid4().hex}")
     try:
@@ -285,6 +290,47 @@ def test_incremental_matches_full_for_a_root_package_member(before, after, falko
         assert not problems, "incremental != full (root package member):\n" + "\n".join(problems)
         calls = g_full.ro_query("MATCH (:Function {name: 'call_root'})-[:CALLS]->(t) RETURN t.name").result_set
         assert calls == ([["exported"]] if after else [])
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_adding_a_root_initializer_matches_full_recompute(falkordb_connection, tmp_path):
+    """A root `__init__.py` that appears turns `from . import exported` from an import of an
+    external module `exported` into one of the root package; no edge ties the caller to the new
+    file, so the git-routed resync falls back to a full recompute rather than leave it stale."""
+    import git
+
+    from auryn.ingestors.python.git_sync import sync
+
+    root = tmp_path / "rootinit"
+    _write(root, {"caller.py": _ROOT_CALLER})
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@example.com")
+        cw.set_value("user", "name", "T")
+    repo.git.add(A=True)
+    repo.index.commit("init")
+    cfg = GitPythonProjectConfig(repo_uri=str(root), project_name=_PROJECT)
+    g_inc = falkordb_connection.select_graph(f"equiv_rootinit_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_rootinit_full_{uuid4().hex}")
+    try:
+        sync(GraphWriter(g_inc), cfg, "main", cache_root=tmp_path / "c_inc", engine="ast")
+        _write(root, {"__init__.py": _ROOT_DEFINES})
+        repo.git.add(A=True)
+        repo.index.commit("add a root __init__")
+        sync(GraphWriter(g_inc), cfg, "main", cache_root=tmp_path / "c_inc", engine="ast")
+        sync(GraphWriter(g_full), cfg, "main", cache_root=tmp_path / "c_full", engine="ast")
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (root __init__ added):\n" + "\n".join(problems)
+        calls = g_full.ro_query("MATCH (:Function {name: 'call_root'})-[:CALLS]->(t) RETURN t.name").result_set
+        assert calls == [["exported"]]
     finally:
         for g in (g_inc, g_full):
             try:

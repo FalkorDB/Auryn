@@ -1193,27 +1193,33 @@ def test_a_long_method_binds_its_last_self_call(tmp_path, oracle_kind):
 
 @pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
 def test_import_of_a_root_package_reexport_binds_to_its_definition(tmp_path, oracle_kind):
-    """The ingested directory is itself a package whose `__init__.py` re-exports names from its
-    submodules. Jedi can't follow the root's relative imports, so `from . import work` falls back to
-    the ast rules, which follow the re-export to `helper.work` -- as Jedi does for `from . import
-    work` inside package `pkg`. Hops through a sub-package's own re-export too, a class constructor
-    binds through it alike, and a name nothing defines stays unbound (no placeholder)."""
+    """The ingested directory is itself a package whose `__init__.py` re-exports names. Jedi can't
+    follow the root's relative imports, so `from . import work` falls back to the ast rules, which
+    follow the re-export to `helper.work` -- as Jedi does for `from . import work` inside package
+    `pkg`. They hop through a sub-package's own re-export, bind a class constructor alike, reach a
+    re-exported module (`tools.run()`) and an external name (`dumps` -> json's placeholder), and
+    leave a name nothing defines unbound (no placeholder)."""
     modules = _materialize(tmp_path, {
-        "__init__.py": "from .helper import work, Tool\nfrom .sub import deep\n",
+        "__init__.py": "from json import dumps\nfrom .helper import work, Tool\nfrom .sub import deep, tools\n",
         "helper.py": "def work():\n    return 1\n\n\nclass Tool:\n    def __init__(self):\n        pass\n",
         "sub/__init__.py": "from .impl import deep\n",
         "sub/impl.py": "def deep():\n    return 3\n",
-        "caller.py": "from . import work, Tool, deep, missing\n\n\n"
-                     "def run():\n    work()\n    Tool()\n    deep()\n    missing()\n",
+        "sub/tools.py": "def run():\n    return 4\n",
+        "caller.py": "from . import work, Tool, deep, tools, dumps, missing\n\n\n"
+                     "def call():\n    work()\n    Tool()\n    deep()\n    tools.run()\n    dumps({})\n    missing()\n",
     })
     oracle = JediOracle(str(tmp_path), modules) if oracle_kind == "inline" else build_precomputed_oracle(str(tmp_path), modules, workers=1)
     items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
 
     targets = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
-               if e.from_key["id"] == f"{_PROJ}/module/caller.func.run()"}
+               if e.from_key["id"] == f"{_PROJ}/module/caller.func.call()"}
     assert targets == {
         f"{_PROJ}/module/helper.func.work()",
         f"{_PROJ}/module/helper.class.tool.method.__init__(self)",
         f"{_PROJ}/module/sub.impl.func.deep()",
+        f"{_PROJ}/module/sub.tools.func.run()",
+        "extern://python/json::dumps",
     }
-    assert not [n for n in _nodes(items) if str(n.key["id"]).startswith("extern://")]
+    assert {str(n.key["id"]) for n in _nodes(items) if str(n.key["id"]).startswith("extern://")} >= {
+        "extern://python/json::dumps"}
+    assert not [n for n in _nodes(items) if "missing" in str(n.key["id"])]

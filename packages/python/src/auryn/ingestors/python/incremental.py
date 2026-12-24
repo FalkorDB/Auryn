@@ -180,6 +180,14 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _root_init_added_or_removed(changes: ChangeSet, _source, _target_sha) -> bool:
+    """A root `__init__.py` appearing or disappearing turns every top-level `from . import foo`
+    into an import of the root package (or back into one of a module `foo`) -- importers that no
+    edge ties to the change, so only a full recompute re-binds them."""
+    root = "__init__.py"
+    return root in changes.added or root in changes.deleted or any(root in pair for pair in changes.renamed)
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -203,6 +211,7 @@ PYTHON_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
+    force_full_on_changes=_root_init_added_or_removed,
 )
 
 

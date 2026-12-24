@@ -643,3 +643,45 @@ def test_import_from_the_root_initializer_binds_to_its_symbols(mode):
     ]
     assert [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "IMPORTS")] == [(caller, root)]
     assert not [n for n in _nodes(items) if n.key["id"].startswith("extern://")]
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_root_member_import_prefers_the_root_definition_over_a_same_named_module(mode):
+    """`from . import exported` binds the root package's `exported` even when `exported.py` exists
+    (Python looks up the package attribute before the submodule), while `from . import helper`
+    names module `helper` -- and still depends on the root Package, so an incremental resync that
+    makes the root define `helper` re-emits this importer."""
+    texts = {
+        "__init__.py": "def exported():\n    return 1\n",
+        "exported.py": "def other():\n    return 2\n",
+        "helper.py": "def work():\n    return 3\n",
+        "caller.py": "from . import exported, helper\n\ndef call_root():\n    exported()\n    helper.work()\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    root = f"{_PROJ}/package/"
+    exported = f"{root}.func.exported()"
+    work = f"{_PROJ}/module/helper.func.work()"
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            [load("caller.py", None)], _PROJ, resolution.GraphIndex(
+                packages={""}, module_dotteds={"exported", "helper"},
+                callable_by_qname={".exported": (exported, "Function"), "helper.work": (work, "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve([load(path, None) for path in texts], _PROJ))
+
+    caller = f"{_PROJ}/module/caller"
+    assert sorted((e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "CALLS")) == sorted([
+        (f"{caller}.func.call_root()", exported),
+        (f"{caller}.func.call_root()", work),
+    ])
+    assert sorted(e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller) == [
+        f"{_PROJ}/module/helper", root,
+    ]

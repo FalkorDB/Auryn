@@ -153,25 +153,26 @@ class _Index:
             self.reexports.pop(package, None)
 
     def through_reexports(self, qname: str) -> str:
-        """The project definition `qname` names once package re-exports are followed: `pkg.foo`,
-        with `pkg/__init__.py` doing `from .mod import foo`, is `pkg.mod.foo` (the root package's
-        members are `.foo`). The same tables and hop rule cross-repo linkage uses (core/linkage.py):
-        an exact definition wins at every hop. `qname` itself when it is defined, or when the chain
-        does not end at a project definition."""
+        """What `qname` names once package re-exports are followed: `pkg.foo`, with
+        `pkg/__init__.py` doing `from .mod import foo`, is `pkg.mod.foo` (the root package's members
+        are `.foo`). The same tables and hop rule cross-repo linkage uses (core/linkage.py): an
+        exact definition wins at every hop, else the package's re-export entry, so the chain may end
+        at a module (`from .sub import tools`) or outside the project (`from json import dumps`)."""
         cur, seen = qname, {qname}
-        for _ in range(_MAX_ALIAS_HOPS + 1):
+        for _ in range(_MAX_ALIAS_HOPS):
             if cur in self.callable_by_qname or cur in self.class_by_qname:
-                return cur
+                break
             package, _, name = cur.rpartition(".")
             key = self.reexports.get(package, {}).get(name)
             if not key:
                 break
             target_mod, _, target_name = key.removeprefix(ids.extern_module_key("")).partition("::")
-            cur = f"{target_mod}.{target_name}"
-            if cur in seen:
+            nxt = f"{target_mod}.{target_name}"
+            if nxt in seen:
                 break
-            seen.add(cur)
-        return qname
+            seen.add(nxt)
+            cur = nxt
+        return cur
 
     def _index_class(self, cls: RawClass, scope_dotted: str, scope_id: str):
         qname = f"{scope_dotted}.{cls.name}"
@@ -194,18 +195,25 @@ class _Index:
         return None
 
 
+def _is_root_member(imp: RawImport, idx: "_Index") -> bool:
+    """`from . import foo` naming a member of a root `__init__.py` (dotted path "")."""
+    return not imp.is_module and "." not in imp.target and "" in idx.packages
+
+
 def _root_member_import(imp: RawImport, idx: "_Index") -> RawImport:
     """`from . import foo` against a root `__init__.py` parses to target `foo`, but the root
-    package's dotted path is empty, so its members are `.foo`. Point the import there unless `foo`
-    is a project module (`from . import helper` keeps naming module `helper`). This holds whether or
-    not the root defines `foo` yet: the import always edges to the root Package (as `from . import
-    foo` in package `pkg` edges to Package `pkg`), so an incremental resync that adds `foo` to the
-    root re-emits this importer. A call through a missing member is dropped like any intra-project
-    dangling reference (the empty qualifier is a project package, so no placeholder is made)."""
-    if (imp.is_module or "." in imp.target or "" not in idx.packages
-            or imp.target in idx.module_dotteds or imp.target in idx.packages):
+    package's dotted path is empty, so its members are `.foo`. Point the import there unless the
+    root does not define `foo` and `foo` is a project module (`from . import helper` names module
+    `helper`), as Python looks up the package attribute before the submodule. A call through a
+    missing member is dropped like any intra-project dangling reference (the empty qualifier is a
+    project package, so no placeholder is made)."""
+    if not _is_root_member(imp, idx):
         return imp
-    return replace(imp, target=f".{imp.target}")
+    rooted = f".{imp.target}"
+    if (rooted not in idx.callable_by_qname and rooted not in idx.class_by_qname
+            and (imp.target in idx.module_dotteds or imp.target in idx.packages)):
+        return imp
+    return replace(imp, target=rooted)
 
 
 def _scope_id(proj_id: str, m: RawModule) -> str:
@@ -407,9 +415,15 @@ def _emit_imports(m: RawModule, scope_id: str, scope_label: str, idx: _Index) ->
     project: dict[str, set[str]] = {}
     external: dict[str, set[str]] = {}
     for imp in m.imports:
+        root_member = _is_root_member(imp, idx)
         imp = _root_member_import(imp, idx)
         rooted = imp.target.startswith(".")  # a member of the root package, whose dotted path is ""
         target_module = imp.target if imp.is_module else imp.target.rsplit(".", 1)[0]
+        if root_member and m.dotted:
+            # `from . import foo` always depends on the root package -- as `from . import foo` in
+            # package `pkg` edges to Package `pkg` -- even when `foo` is a submodule or not defined
+            # yet, so an incremental resync that adds or drops `foo` in the root re-emits this importer.
+            project.setdefault("", set()).add(imp.local)
         if (not target_module and not rooted) or target_module == m.dotted:
             continue
         bucket = project if rooted or target_module in idx.module_dotteds else external
@@ -830,8 +844,8 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         if same_module_cls in ctx.idx.class_by_qname:
             return _constructor_call(same_module_cls, ctx)
         # not a project function -> external when we can name it (import-bound, or a builtin).
-        if call.name in ctx.import_map:
-            target = ctx.import_map[call.name].target
+        if imported is not None:
+            target = imported
             if _project_defines(target, ctx):
                 return None
             qualifier, name = _split_qualifier(target)
