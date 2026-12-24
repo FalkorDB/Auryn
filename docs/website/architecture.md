@@ -16,7 +16,7 @@ cites* structure instead of grepping and guessing.
           │
           ▼
  ┌──────────────────────┐   auto-detects each language present
- │  Language ingestors  │   17 languages (Python · TypeScript/JS · C# · Java · Go · Rust · C/C++ · Lean …) + SQL
+ │  Language ingestors  │   18 languages (Python · TypeScript/JS · C# · Java · Go · Rust · C/C++ · Lean …) + SQL
  │  (fast parsers +     │   fast structural pass, then a deeper semantic pass where available
  │   deep engines)      │
  └──────────┬───────────┘

@@ -100,6 +100,15 @@ class Collected:
     commands: list[str] = field(default_factory=list)  # what ran (or, dry, would run)
     everywhere: dict[str, set[int]] = field(default_factory=dict)  # {path: lines} every test depends on
     skipped: list[str] = field(default_factory=list)  # listed but not run (removed meanwhile): coverage partial
+    # runner ids (without a parameter case) of tests every case of which was skipped: what they test
+    # never ran, so no change can be told to need them -- each runs on every pull request until a
+    # recording sees it run (a test skipped here, for a platform or a missing dependency, may run
+    # in a test job that has them)
+    unmeasured: list[str] = field(default_factory=list)
+    # runner ids (without a parameter case) of tests a case of which ran (passed, failed, or an
+    # expected failure that ran): a mark `unmeasured` left by an earlier recording goes, coverage
+    # context or not
+    measured: list[str] = field(default_factory=list)
     # runner id (without a parameter case: `t.py::test_x`) -> the seconds its passing run took, every
     # listed case of it added up, where the runner measures it (pytest's junit report, Jest's and
     # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
@@ -134,22 +143,31 @@ def _tail(text: str, lines: int = 25) -> str:
 
 # -- detection ---------------------------------------------------------------------------------
 
-def _globs(value, i: int) -> list[str]:
-    """A runner's `always`: test-id patterns (fnmatch) as a list, or one as a string."""
+def _globs(value, i: int, key: str = "always") -> list[str]:
+    """A runner's `always`, `docs` or `tests`: patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ValueError(f"{CONFIG}: runner {i}: `always` is a list of test-id patterns")
+        what = "test-file patterns" if key == "tests" else "test-id patterns"
+        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of {what}")
     return value
 
 
-def always_patterns(text: str) -> list[str]:
-    """Every runner's `always` patterns, from the text of a `.auryn/tests.toml`. A malformed file or
-    pattern raises ValueError: a safety rule is never dropped silently."""
+def runner_patterns(text: str, key: str) -> list[str]:
+    """Every runner's patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
+    (tests every selection adds), `docs` (tests that check the documentation written in the
+    code: added when a change touches a docstring or a comment) or `tests` (the files that are a
+    runner's tests, for one whose test ids are files: a new or changed one runs itself). A malformed file or pattern raises
+    ValueError: a safety rule is never dropped silently."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"{CONFIG}: {e}") from e
-    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get("always", []), i)]
+    return [p for i, r in enumerate(data.get("runner", [])) for p in _globs(r.get(key, []), i, key)]
+
+
+def always_patterns(text: str) -> list[str]:
+    """Every runner's `always` patterns (see runner_patterns)."""
+    return runner_patterns(text, "always")
 
 
 def runners(repo_root: str) -> list[Runner]:
@@ -666,6 +684,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         data, junit, js = os.path.join(tmp, ".coverage"), os.path.join(tmp, "junit.xml"), os.path.join(tmp, "cov.json")
         run = run_cmd(junit)
         env = _env(r, {"COVERAGE_FILE": data, "PYTHONDONTWRITEBYTECODE": "1"})  # leave the tree clean
+        # a tracer, not coverage.py's sys.monitoring core (the default from Python 3.14, or a
+        # project's own COVERAGE_CORE=sysmon): that records a line once per process, so with per-test
+        # contexts only the first test to run a line would be credited with it. The C tracer, or the
+        # Python one where coverage.py was installed without its C extension
+        has_ctracer = _sh(py + ["-c", "import coverage.tracer"], cwd, env, 60).returncode == 0
+        env["COVERAGE_CORE"] = "ctrace" if has_ctracer else "pytrace"
         lst = _sh(listing, cwd, env, r.timeout)
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
@@ -741,7 +765,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
-        if ids and not cov:  # pytest ran, but none of the tests it listed: an error, not "no coverage"
+        unmeasured, ran_ok = (
+            [_prefix(r.root, i) for i in fam] for fam in _junit_skipped(junit, cwd))
+        # pytest ran, but recorded none of the tests it listed: an error -- unless every one was
+        # skipped (nothing ran, so nothing to record)
+        if ids and not cov and (ran_ok or not unmeasured):
             raise ValueError(f"pytest listed {len(ids)} tests but recorded none running: {_tail(res.stdout + res.stderr)}")
         # every listed test has an outcome, by id: stopped early (a `--stepwise` in addopts, a crash),
         # or another test run in its place (a collection hook), the rest never ran. Parameter cases
@@ -763,7 +791,13 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
-        out.coverage.update(cov)
+        ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
+        for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
+            if u not in ran_bare:
+                cov[u] = {}
+        out.unmeasured += unmeasured
+        out.measured += ran_ok
+        _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
 
@@ -807,6 +841,47 @@ def _junit_key(nodeid: str) -> tuple[str, str]:
     return ".".join(names[:-1]), names[-1]
 
 
+def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[str, set[int]]]) -> None:
+    """Add `more`'s coverage to `into`, by test, file and line: two runners recording one test (two
+    environments) each add what their run of it ran, rather than the last one replacing it."""
+    for rid, files in more.items():
+        dst = into.setdefault(rid, {})
+        for path, lines in files.items():
+            dst.setdefault(path, set()).update(lines)
+
+
+def _junit_module_id(case, cwd: str) -> str | None:
+    """A junit testcase's pytest id: classname `pkg.tests.test_x.TestC` + name ->
+    `pkg/tests/test_x.py::TestC::name`, the module part being the longest prefix that is a file."""
+    parts, name = case.get("classname", "").split("."), case.get("name", "")
+    for k in range(len(parts), 0, -1):
+        mod = "/".join(parts[:k]) + ".py"
+        if os.path.exists(os.path.join(cwd, mod)):
+            return "::".join([mod, *parts[k:], name])
+    return None
+
+
+def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
+    """pytest's junit report -> the ids (without a parameter case) of (the tests every case of which
+    was skipped, the tests a case of which ran). A case ran when it passed, failed or errored (a
+    skipped test whose teardown errs too), or ran as an expected failure; `xfail(run=False)`
+    ([NOTRUN]) did not."""
+    if not os.path.exists(path):
+        return [], []
+    outcome: dict[str, set[bool]] = defaultdict(set)  # id -> {skipped?} over its cases
+    for case in ET.parse(path).iter("testcase"):
+        rid = _junit_module_id(case, cwd)
+        if rid is None:
+            continue
+        skip = case.find("skipped")
+        failed = case.find("failure") is not None or case.find("error") is not None
+        not_run = skip is not None and (skip.get("type") != "pytest.xfail"
+                                        or (skip.get("message") or "").startswith("[NOTRUN]"))
+        outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
+    return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
+            sorted(rid for rid, skips in outcome.items() if False in skips))
+
+
 def _junit_failures(path: str, cwd: str) -> list[str]:
     """pytest's junit report -> the ids of the tests that failed or errored: classname
     `pkg.tests.test_x.TestC` + name -> `pkg/tests/test_x.py::TestC::name`, the module part being
@@ -817,12 +892,9 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
     for case in ET.parse(path).iter("testcase"):
         if case.find("failure") is None and case.find("error") is None:
             continue
-        parts, name = case.get("classname", "").split("."), case.get("name", "")
-        for k in range(len(parts), 0, -1):
-            mod = "/".join(parts[:k]) + ".py"
-            if os.path.exists(os.path.join(cwd, mod)):
-                out.append("::".join([mod, *parts[k:], name]))
-                break
+        rid = _junit_module_id(case, cwd)
+        if rid is not None:
+            out.append(rid)
     return out
 
 
@@ -1401,9 +1473,16 @@ _JAVA_PACKAGE = re.compile(r"^\s*package\s+([\w.]+)", re.M)
 _GRADLE_INIT = """\
 allprojects {
     tasks.withType(Test).configureEach {
-        jvmArgs(%s)
-        // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
-        doFirst { def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false }
+        // a provider, not added jvmArgs: a build that assigns `jvmArgs = [...]` after this runs
+        // (Kafka's does) would drop the agents, and its tests would record nothing
+        def aurynArgs = [%s]
+        jvmArgumentProviders.add({ aurynArgs } as CommandLineArgumentProvider)
+        doFirst {
+            // the project's own `jacoco` plugin would load a second JaCoCo agent, which fails the JVM
+            def j = extensions.findByName('jacoco'); if (j != null) j.enabled = false
+            // again here: the build may set its own after this configuration
+            ignoreFailures = true
+        }
         ignoreFailures = true
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
@@ -1433,7 +1512,10 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         sources = _jvm_source_index(repo_root)
         includes = _jvm_includes(repo_root, cwd)
         # JaCoCo's agent first: Auryn's wraps the classes JaCoCo instrumented (see Wrap.java)
-        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes}",
+        # classdumpdir: the bytes each class ran as, for a class rewritten after compiling (a shadow
+        # jar's relocation), whose compiled file no longer matches the run (see Analyze)
+        dump = os.path.join(tmp, "dump")
+        args = [f"-javaagent:{t.jacoco_agent}=output=none,includes={includes},classdumpdir={dump}",
                 f"-javaagent:{t.auryn_agent}={includes}", f"-Dauryn.out={rec}",
                 # one test at a time: coverage is read from probes every test shares (a system
                 # property overrides junit-platform.properties)
@@ -1476,6 +1558,7 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             fh.writelines(f"classes {d}\n" for d in class_dirs)
             fh.writelines(f"exec {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".exec"))
             fh.writelines(f"events {os.path.join(rec, f)}\n" for f in sorted(os.listdir(rec)) if f.endswith(".events"))
+            fh.write(f"dump {dump}\n")
         ana = _sh([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", spec, cov], cwd, env, None)
         if ana.returncode != 0:
             raise ValueError(f"analyzing the coverage failed: {_tail(ana.stderr or ana.stdout)}")
@@ -1495,6 +1578,13 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                              f"(generated tests aren't supported yet), e.g. {unplaced[0]}")
         out.listed += sorted({rid for rid in rid_of.values() if rid})
         ran = [j for j in listed if rid_of[j] and j not in skipped and (not r.subset or j in keep)]
+        n_skipped = 0
+        for jid in sorted(skipped):  # none of its invocations ran: recorded, to run until one does
+            if rid_of.get(jid) and (not r.subset or jid in keep):
+                out.coverage.setdefault(rid_of[jid], {})
+                out.unmeasured.append(rid_of[jid])
+                n_skipped += 1
+        out.measured += [rid_of[j] for j in ran]
         # a module whose tests ran but whose classes we found none of: built somewhere we don't read
         missing = _jvm_modules_without_classes(
             cwd, class_dirs, {os.path.join(repo_root, rid_of[j].split("::", 1)[0]) for j in ran})
@@ -1521,7 +1611,8 @@ def _jvm(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if ran and not r.subset and not any(out.coverage.get(rid_of[j]) for j in ran):
             raise ValueError(f"{len(ran)} tests ran and none covered a line of the compiled classes "
                              f"({', '.join(class_dirs)}): the classes the tests ran are elsewhere")
-        _check_runs(r, len(ran), n_failed, out)
+        # the failure rate is of the tests that ran; a suite all skipped still lists tests
+        _check_runs(r, len(ran) or n_skipped, n_failed, out)
 
 
 def _jvm_events(rec: str) -> tuple[list[str], set[str], set[str], set[str]]:
@@ -1644,30 +1735,63 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
+# a source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
+_JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
+
+
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     """The classes that ran without a class file read whose source is the project's: built somewhere
-    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't."""
+    not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
+    those compiled at run time from sources kept as test resources."""
+    def project(key):
+        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
-        any(n.split("$")[0] + ext in sources for ext in (".java", ".kt", ".groovy", ".scala"))
-        or (n.endswith("Kt") and n[:-2] + ".kt" in sources)))
+        any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
+        or (n.endswith("Kt") and project(n[:-2] + ".kt"))))
+
+
+# a type a source declares, wherever it is (after annotations, modifiers, ...): linear, and a
+# false match only names a class file that won't be there
+_JVM_TYPE = re.compile(r"\b(?:class|interface|enum|record|object|trait)\s+([\w$]+)")
+_JVM_SOURCE_ROOT = re.compile(r"(^|/)src/[^/]+/(java|kotlin|scala|groovy)/")
 
 
 def _jvm_modules_without_classes(cwd: str, class_dirs: list[str], test_files: set[str]) -> list[str]:
-    """The modules (the nearest folder with a pom.xml or build.gradle) of `test_files` -- tests that
-    ran -- none of `class_dirs` belongs to: built somewhere we don't read, so their coverage would
-    be lost. Modules the run didn't include (a profile, an example) aren't checked."""
+    """The modules of `test_files` -- tests that ran -- whose compiled classes none of
+    `class_dirs` holds: built somewhere we don't read, so their coverage would be lost. A test is
+    found by a class file of a type it declares (its package and type name, in any class
+    directory), whatever the layout: a module configured from the root's build file (Kafka's), test
+    sources another project compiles, a package named `src`. Failing that, a class directory in the
+    build folder (build/ or target/) of any folder above the test counts. Tests outside `cwd`, or
+    the run didn't include, aren't checked."""
     out = set()
     top = os.path.abspath(cwd)
+    roots = [os.path.abspath(c) for c in class_dirs]
     for f in test_files:
-        d = os.path.dirname(os.path.abspath(f))
-        while d.startswith(top) and not any(os.path.exists(os.path.join(d, b))
-                                            for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
-            d = os.path.dirname(d)
-        if not d.startswith(top):
+        f = os.path.abspath(f)
+        if not f.startswith(top + os.sep):
             continue
-        if not any(os.path.abspath(c).startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep))
-                   for c in class_dirs):
-            out.add(os.path.relpath(d, top))
+        text = ""
+        with contextlib.suppress(OSError):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        m = re.search(r"^\s*package\s+([\w.]+)", text, re.M)
+        pkg = m.group(1).split(".") if m else []
+        names = set(_JVM_TYPE.findall(text)) | {os.path.splitext(os.path.basename(f))[0]}
+        if any(os.path.exists(os.path.join(c, *pkg, n + ".class")) for c in roots for n in names):
+            continue
+        # else a class directory in the build folder of a folder on the way up to, and including,
+        # the nearest one with a build file (a root build file may configure the module below it)
+        d, owned = os.path.dirname(f), False
+        while d.startswith(top) and not owned:
+            owned = any(c.startswith((os.path.join(d, "target") + os.sep, os.path.join(d, "build") + os.sep)) for c in roots)
+            if any(os.path.exists(os.path.join(d, b)) for b in ("pom.xml", "build.gradle", "build.gradle.kts")):
+                break
+            d = os.path.dirname(d)
+        if not owned:  # named by its module: the folder holding its outermost src/<set>/<language>/
+            rel = os.path.relpath(f, top).replace(os.sep, "/")
+            m = _JVM_SOURCE_ROOT.search(rel)
+            out.add(rel[:m.start()] or "." if m else os.path.dirname(rel) or ".")
     return sorted(out)
 
 

@@ -151,6 +151,7 @@ Auto-detected and ingested in a single pass:
 | **C#** | tree-sitter | Roslyn (semantic model + DI resolution; needs .NET SDK) |
 | **Java** | tree-sitter | scip-java (opt-in: runs the build) |
 | **Kotlin · Ruby · Swift · PHP · Julia · Bash** | tree-sitter | — |
+| **Tcl** | built-in reader | — |
 | **Go** | tree-sitter | scip-go |
 | **Rust** | tree-sitter | rust-analyzer |
 | **C++** | tree-sitter | scip-clang (opt-in: needs `compile_commands.json`) |

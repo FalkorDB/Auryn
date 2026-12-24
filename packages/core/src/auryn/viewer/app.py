@@ -12,11 +12,11 @@ import socket
 
 import git
 from falkordb import FalkorDB
-from flask import Flask, abort, jsonify, request
+from flask import Flask, abort, jsonify, make_response, request
 
 from auryn.core import graph_queries as queries
 from auryn.core.embeddings import hybrid_search
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, read_cap
 
 
 def _loopback_ip(address: str) -> bool:
@@ -100,9 +100,41 @@ def _sync_blocker(project: dict) -> str | None:
     return None
 
 
-def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
-    """`host` is the address the server is bound to (the `--host` of `view` / `quickstart`)."""
+# Public mode: the most results one request returns (search hits, whole-graph nodes, query rows and
+# the nodes and edges in them, community assignments).
+PUBLIC_MAX_RESULTS = 2000
+PUBLIC_MAX_BODY_BYTES = 1024 * 1024
+PUBLIC_MAX_QUERY_BYTES = 4 * 1024 * 1024  # a query's answer: the same node repeated in its rows counts each time
+PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs read-only."
+
+
+def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False,
+               default_graph: str | None = None) -> Flask:
+    """`host` is the address the server is bound to (the `--host` of `view` / `quickstart`).
+
+    `public`: for a viewer anyone can reach (a demo site). Only the graph reads stay: git-sync, the
+    git endpoints (a fetch, local paths) and AI community naming (an LLM call on the server's key)
+    answer 404, semantic search loads no model (keyword ranking only, by name when the graph has
+    no full-text index), and no request returns more
+    than PUBLIC_MAX_RESULTS results (a query page: rows, and the nodes and edges in them), nor takes a
+    body over PUBLIC_MAX_BODY_BYTES. A query's run time is the database's to bound (FalkorDB's
+    `TIMEOUT_MAX`)."""
     app = Flask(__name__, static_folder="static", static_url_path="")
+
+    if public:  # every request body this viewer takes is small: a query, or the canvas's node ids
+        app.config["MAX_CONTENT_LENGTH"] = PUBLIC_MAX_BODY_BYTES
+
+    def _capped(limit: int) -> int:
+        """In public mode, `limit` at most PUBLIC_MAX_RESULTS -- and so is 0 (\"all of them\")."""
+        if not public:
+            return limit
+        return PUBLIC_MAX_RESULTS if limit <= 0 else min(limit, PUBLIC_MAX_RESULTS)
+
+    def _not_public():
+        # 404, flagged `sync_unavailable` (as git-projects/git-refs flag a project that can't sync), so
+        # a git card says why instead of offering a Sync that can only fail
+        if public:
+            abort(make_response(jsonify({"error": PUBLIC_UNAVAILABLE, "sync_unavailable": PUBLIC_UNAVAILABLE}), 404))
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
@@ -121,6 +153,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
     @app.get("/")
     def index():
         return app.send_static_file("index.html")
+
+    @app.get("/api/viewer")
+    def viewer_settings():
+        """What the page opens on: `default_graph`, shown to a visitor who hasn't picked a graph yet."""
+        return jsonify({"default_graph": default_graph, "public": public})
 
     @app.get("/api/graphs")
     def list_graphs():
@@ -141,7 +178,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         graph = client.select_graph(graph_name)
         label = request.args.get("label") or None
         q = request.args.get("q") or None
-        limit = request.args.get("limit", type=int) or queries.DEFAULT_SEARCH_LIMIT
+        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_SEARCH_LIMIT)
         return jsonify(queries.search_nodes(graph, label, q, limit))
 
     _embedder_cache: dict = {}
@@ -149,6 +186,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
     def _embedder():
         """The query embedder, loaded once per viewer process (the model download/load is
         expensive). Uses the configured model so it matches whatever the graph was embedded with."""
+        if public:  # no model in a public viewer's memory: keyword ranking only
+            return None
         if "e" not in _embedder_cache:
             from auryn.core.embeddings import configured_model, get_embedder
 
@@ -164,12 +203,14 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         full-text nor the vector index exists yet."""
         graph = client.select_graph(graph_name)
         q = request.args.get("q") or None
-        k = request.args.get("k", type=int) or queries.DEFAULT_SEARCH_LIMIT
+        k = _capped(request.args.get("k", type=int) or queries.DEFAULT_SEARCH_LIMIT)
         if not q:
             return jsonify([])
         hits = hybrid_search(
             GraphWriter(graph), _embedder(), q, k, return_properties=("name", "qualified_name")
         )
+        if public and not hits:  # a graph without a full-text or vector index: search by name instead
+            return jsonify(queries.search_nodes(graph, None, q, k))
         return jsonify(
             [
                 {
@@ -199,9 +240,16 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         node_id = request.args.get("id")
         if not node_id:
             return jsonify({"error": "missing 'id' query parameter"}), 400
-        result = queries.neighbors(graph, node_id)
+        limit = request.args.get("limit", type=int) or queries.DEFAULT_ROOT_LIMIT
+        if public:  # `limit` is per direction: both together stay within the cap
+            limit = min(limit, PUBLIC_MAX_RESULTS // 2) if limit > 0 else PUBLIC_MAX_RESULTS // 2
+        server_cap = read_cap(graph, lift=not public) if request.args.get("offset") is not None else None
+        if server_cap:  # a page the server would cut short would make the next offset skip neighbors
+            limit = min(limit, server_cap - 1)
+        result = queries.neighbors(graph, node_id, max(limit, 1), offset=request.args.get("offset", type=int))
         if result is None:
             return jsonify({"error": "node not found"}), 404
+        result["page_size"] = max(limit, 1)  # a paging caller's next offset: offset + page_size
         return jsonify(result)
 
     @app.get("/api/graphs/<graph_name>/path")
@@ -231,8 +279,19 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
     @app.get("/api/graphs/<graph_name>/all")
     def graph_all(graph_name: str):
         graph = client.select_graph(graph_name)
-        limit = request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT
-        return jsonify(queries.all_nodes_and_edges(graph, limit))
+        limit = _capped(request.args.get("limit", type=int) or queries.DEFAULT_ALL_LIMIT)
+        # the whole graph, a page at a time: its nodes (`after`), then its edges (`edges_after`)
+        after = request.args.get("after", type=int)
+        if after is not None:
+            return jsonify(queries.graph_nodes_page(graph, after, limit))
+        edges_after = request.args.get("edges_after", type=int)
+        if edges_after is not None:
+            return jsonify(queries.graph_edges_page(graph, edges_after, limit))
+        result = queries.all_nodes_and_edges(graph, limit)
+        if public and len(result["edges"]) > PUBLIC_MAX_RESULTS:  # dense nodes: bound their edges too
+            result["edges"] = result["edges"][:PUBLIC_MAX_RESULTS]
+            result["truncated"] = True
+        return jsonify(result)
 
     @app.post("/api/graphs/<graph_name>/communities")
     def graph_communities(graph_name: str):
@@ -241,6 +300,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         graph = client.select_graph(graph_name)
         body = request.get_json(silent=True) or {}
         ids = body.get("ids") or None
+        if public and (not isinstance(ids, list) or len(ids) > PUBLIC_MAX_RESULTS):
+            # the canvas's node ids, as the viewer sends: never every node's assignment at once
+            return jsonify({"error": f"'ids' must list at most {PUBLIC_MAX_RESULTS} node ids on this public viewer"}), 400
         try:
             return jsonify(queries.detect_communities(graph, ids))
         except Exception as e:  # noqa: BLE001 -- algo unsupported / query error -> 400, not 500
@@ -253,6 +315,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # it degrades to a 503 -- not a 500 -- when the anthropic SDK or an API
         # credential (ANTHROPIC_API_KEY) is absent; the viewer then keeps its
         # heuristic names. See viewer/community_names.py.
+        _not_public()
         body = request.get_json(silent=True) or {}
         communities = body.get("communities") or []
         if not communities:
@@ -282,12 +345,22 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
             # type(), not isinstance: a JSON true/false is an int to isinstance ("limit": false would mean all)
             if type(limit) is not int or type(offset) is not int or limit < 0 or offset < 0:
                 return jsonify({"error": "'limit' and 'offset' must be non-negative integers"}), 400
-            return jsonify(queries.run_read_query(graph, cypher, limit, offset=offset))
+            result = queries.run_read_query(graph, cypher, _capped(limit), offset=offset, lift_cap=not public)
+            # rows are capped, but one row can hold a collection (`RETURN collect(n)`): bound the page too
+            if public and max(len(result["nodes"]), len(result["edges"])) > PUBLIC_MAX_RESULTS:
+                return jsonify({"error": f"the result holds more than {PUBLIC_MAX_RESULTS} nodes or edges, the most "
+                                         "this public viewer returns: narrow the query"}), 400
+            response = jsonify(result)
+            if public and response.content_length and response.content_length > PUBLIC_MAX_QUERY_BYTES:
+                return jsonify({"error": f"the result is over {PUBLIC_MAX_QUERY_BYTES // (1024 * 1024)} MiB, the most "
+                                         "this public viewer returns: narrow the query"}), 400
+            return response
         except Exception as e:  # noqa: BLE001 -- surface any query error as 400
             return jsonify({"error": str(e)}), 400
 
     @app.get("/api/graphs/<graph_name>/git-projects")
     def graph_git_projects(graph_name: str):
+        _not_public()
         if graph_name not in client.list_graphs():
             return jsonify({"error": "graph not found"}), 404
         graph = client.select_graph(graph_name)
@@ -303,6 +376,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # The only endpoint besides git-sync that does real I/O beyond a Cypher
         # query: it fetches from the remote so the branch/tag list is current,
         # not whatever this cache last had. Still never writes to the graph.
+        _not_public()
         from auryn.core.git_source import GitRepoCache, repos_cache_dir
 
         project_id = request.args.get("project_id")
@@ -330,6 +404,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1") -> Flask:
         # The one write-capable endpoint in this file -- see module docstring.
         # Everything it needs (repo_uri/solution_name/dto_name_suffixes) comes from
         # the Project node's own properties, not a separate config store.
+        _not_public()
         body = request.get_json(silent=True) or {}
         project_id = body.get("project_id")
         if not project_id:

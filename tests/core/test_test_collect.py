@@ -3,12 +3,15 @@ on tiny projects, one per runner kind (each skipped when its toolchain is missin
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import textwrap
 import time
+
+from pathlib import Path
 
 import pytest
 from auryn.core import test_collect
@@ -211,6 +214,48 @@ def test_family_times_need_every_listed_case():
     assert test_collect._family_times(listed, {"t.py::a[x1]": 1.0, "t.py::a[x2]": 1.0}) == {"t.py::a": 2.0}
     # one id run twice (two binaries): both runs, as pairs
     assert test_collect._family_times(["x", "x"], [("x", 1.0), ("x", 2.0)]) == {"x": 3.0}
+
+
+def test_pytest_credits_a_shared_line_to_every_test_that_runs_it(tmp_path, monkeypatch):
+    """coverage.py's sys.monitoring core (Python 3.14's default, or a project's COVERAGE_CORE)
+    records a line once: only the first test running it would be credited."""
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("COVERAGE_CORE", "sysmon")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            from pkg.lib import one
+
+
+            def test_a():
+                assert one() == 1
+
+
+            def test_b():
+                assert one() == 1
+
+
+            def test_c():
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
+    # coverage.py without its C extension: the Python tracer, which credits every test too
+    _write(tmp_path, {"shadow/coverage/tracer.py": "raise ImportError('no C tracer')\n"})
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "shadow"))
+    import coverage
+    (tmp_path / "shadow" / "coverage" / "__init__.py").write_text(
+        f"__path__ = [{os.path.dirname(coverage.__file__)!r}, {str(tmp_path / 'shadow' / 'coverage')!r}][::-1]\n"
+        f"exec(open({coverage.__file__!r}).read())\n")
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
 
 
 def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
@@ -863,6 +908,56 @@ def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_p
     assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
 
 
+def test_pytest_a_test_whose_every_case_was_skipped_is_recorded_unmeasured(tmp_path, monkeypatch):
+    # skipped in every case: what it tests never ran. One case run, or an expected failure (its code
+    # ran), is a measured test
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n"
+                           "@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_cases(x):\n    if x == 2:\n"
+                           "        pytest.skip('only one')\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_all_cases_skipped(x):\n"
+                           "    pytest.skip('no pandas')\n\n\n"
+                           "@pytest.mark.xfail(reason='known')\ndef test_xfail():\n    assert False\n\n\n"
+                           "@pytest.mark.xfail(run=False, reason='hangs')\ndef test_not_run():\n    pass\n\n\n"
+                           "@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError('teardown')\n\n\n"
+                           "def test_skip_then_teardown_error(broken):\n    pytest.skip('later')\n\n\n"
+                           "class TestC:\n    @pytest.mark.skip(reason='no rich')\n    def test_m(self):\n        pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.unmeasured) == ["tests/test_a.py::TestC::test_m", "tests/test_a.py::test_all_cases_skipped",
+                                      "tests/test_a.py::test_gpu", "tests/test_a.py::test_not_run"]
+    assert all(any(k.split("[")[0] == u for k in out.coverage) for u in out.unmeasured)
+    assert {"tests/test_a.py::test_cases", "tests/test_a.py::test_xfail",
+            "tests/test_a.py::test_skip_then_teardown_error"} <= set(out.measured)
+
+
+def test_two_runners_coverage_of_one_test_is_merged():
+    # one environment ran the test through, another skipped it part way: both runs' lines stay
+    into = {"t.py::test_x": {"a.py": {1, 2, 3}}}
+    test_collect._merge_coverage(into, {"t.py::test_x": {"a.py": {1}, "b.py": {9}}, "t.py::test_y": {}})
+    assert into == {"t.py::test_x": {"a.py": {1, 2, 3}, "b.py": {9}}, "t.py::test_y": {}}
+
+
+def test_pytest_a_run_whose_every_test_was_skipped_is_recorded(tmp_path, monkeypatch):
+    # nothing ran, so there may be no coverage at all: still a result, not "pytest recorded none"
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.unmeasured == ["tests/test_a.py::test_gpu"] and out.coverage["tests/test_a.py::test_gpu"] == {}
+
+
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_go_a_failed_test_with_no_profile_is_still_recorded_as_failed(tmp_path):
     _write(tmp_path, {
@@ -1501,7 +1596,10 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
                                          setup + "a", setup + "b", never, param, plain,
                                          ex + "AbortTest.java::AbortTest::never"])
-    assert ex + "AbortTest.java::AbortTest::never" not in res.coverage  # every repetition aborted: it didn't run
+    # every repetition aborted: it didn't run -- recorded with no coverage, to run until it does
+    assert res.coverage[ex + "AbortTest.java::AbortTest::never"] == {}
+    assert res.unmeasured == [ex + "AbortTest.java::AbortTest::never"]
+    assert param in res.measured  # one invocation skipped by an assumption, the other ran
     assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
     fixture = "src/main/java/org/ex/Fixture.java"
     for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
@@ -1586,6 +1684,173 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     import pytest
     with pytest.raises(ValueError, match="always"):
         test_collect.always_patterns(bad)
+    assert test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = "tests/test_doc*.py"\n',
+                                        "docs") == ["tests/test_doc*.py"]
+    with pytest.raises(ValueError, match="`docs`"):
+        test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = [""]\n', "docs")
     # a selection-only rule never blocks recording coverage
     (tmp_path / ".auryn" / "tests.toml").write_text(bad)
     assert len(test_collect.runners(str(tmp_path))) == 1
+
+
+def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
+    """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
+    jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
+    failures are ignored again when the task runs."""
+    init = test_collect._GRADLE_INIT % "'-javaagent:a.jar'"
+    assert "jvmArgumentProviders.add(" in init
+    assert "jvmArgs(" not in init
+    first = init[init.index("doFirst {"):]
+    first = first[:first.index("\n        }")]  # the doFirst block
+    assert "ignoreFailures = true" in first
+
+
+def test_a_module_without_a_build_file_of_its_own_is_the_folder_holding_src(tmp_path):
+    """Kafka's root build.gradle configures every module; `raft/` has no build file. Its tests'
+    classes are under raft/build, which is the module's, not the root's."""
+    (tmp_path / "build.gradle").write_text("")
+    test = tmp_path / "raft/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "raft/build/classes/java/test"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(test)}) == ["raft"]
+
+
+def test_a_package_named_src_is_not_a_module(tmp_path):
+    (tmp_path / "pom.xml").write_text("<project/>")
+    test = tmp_path / "src/test/java/org/src/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("")
+    classes = tmp_path / "target/test-classes"
+    classes.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_test_sources_another_project_compiles_are_not_a_module(tmp_path):
+    """A root project that compiles `shared/src/test/java` (srcDirs) into its own build/, and a
+    package path shaped like a source root (`org/src/util/java`): the root's classes count."""
+    (tmp_path / "build.gradle").write_text("")
+    classes = tmp_path / "build/classes/java/test"
+    classes.mkdir(parents=True)
+    tests = [tmp_path / "shared/src/test/java/org/x/FooTest.java",
+             tmp_path / "src/test/java/org/src/util/java/BarTest.java"]
+    for t in tests:
+        t.parent.mkdir(parents=True)
+        t.write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], set(map(str, tests))) == []
+
+
+def test_a_test_is_found_by_its_own_class_file_whatever_the_layout(tmp_path):
+    """A settings-only root whose app/ compiles ../shared/src/test/java: no folder above the test
+    builds anything, but its class file is in app's classes."""
+    test = tmp_path / "shared/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == ["shared"]
+    (classes / "org/x/FooTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+
+
+def test_a_test_file_is_found_by_the_types_it_declares_and_outside_tests_are_skipped(tmp_path):
+    test = tmp_path / "shared/src/test/java/org/x/Specs.java"
+    test.parent.mkdir(parents=True)
+    test.write_text('package org.x;\n\n@Tag("unit-test") final class ParamTest {}\n')
+    classes = tmp_path / "app/build/classes/java/test"
+    (classes / "org/x").mkdir(parents=True)
+    (classes / "org/x/ParamTest.class").write_text("")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(classes)], {str(test)}) == []
+    outside = tmp_path.parent / (tmp_path.name + "-other") / "src/test/java/YTest.java"
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(outside)}) == []
+    deep = tmp_path / "raft/src/test/java/org/src/util/java/FooTest.java"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("package org.src.util.java;\nclass FooTest {}\n")
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [], {str(deep)}) == ["raft"]
+
+
+def test_unrelated_root_output_does_not_hide_a_module_built_elsewhere(tmp_path):
+    (tmp_path / "build.gradle").write_text("")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b/build.gradle").write_text("")
+    test = tmp_path / "b/src/test/java/org/x/FooTest.java"
+    test.parent.mkdir(parents=True)
+    test.write_text("package org.x;\nclass FooTest {}\n")
+    root_out = tmp_path / "build/classes/java/main"
+    root_out.mkdir(parents=True)
+    assert test_collect._jvm_modules_without_classes(str(tmp_path), [str(root_out)], {str(test)}) == ["b"]
+
+
+def test_the_type_scan_is_linear_on_many_imports():
+    import time
+    text = "".join(f"import a.b.C{i}\n" for i in range(5000)) + '@Suppress("UNUSED", "NAME")\nclass K\n'
+    t0 = time.perf_counter()
+    assert test_collect._JVM_TYPE.findall(text) == ["K"]
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
+    assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
+    assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]
+
+
+
+@pytest.mark.skipif(not (shutil.which("javac") and shutil.which("java")), reason="needs a JDK")
+def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_as(tmp_path):
+    """A shadow jar's relocation rewrites a class (its references to `dep.Box` become `shaded.dep.Box`):
+    its id no longer matches the compiled file. JaCoCo's dump of the bytes it ran as gives its lines,
+    credited to the compiled source -- for the run's probes and for a method an exception left."""
+    from auryn.core import junit_tools
+    t = junit_tools.tools(dict(os.environ))
+    # the JDK that runs them compiles them: a newer javac on PATH would write classes it can't load
+    javac = Path(t.java).resolve().with_name("javac.exe" if os.name == "nt" else "javac")  # past a `java` link
+    javac = str(javac) if javac.exists() else shutil.which("javac")
+    foo = textwrap.dedent("""\
+        package p;
+        import {pkg}.Box;
+        public class Foo {{
+            public static int f(Box b) {{
+                return b.v + 1;
+            }}
+            public static void main(String[] a) {{ System.exit(f(new Box()) == 2 ? 0 : 1); }}
+        }}
+        """)
+    for name, pkg in (("build", "dep"), ("run", "shaded.dep")):
+        src = tmp_path / f"{name}-src"
+        _write(src, {"p/Foo.java": foo.format(pkg=pkg),
+                     f"{pkg.replace('.', '/')}/Box.java": f"package {pkg};\npublic class Box {{ public int v = 1; }}\n"})
+        subprocess.run([javac, "-d", str(tmp_path / name), *map(str, src.rglob("*.java"))], check=True)
+    exec_, dump = tmp_path / "run.exec", tmp_path / "dump"
+    subprocess.run([t.java, f"-javaagent:{t.jacoco_agent}=destfile={exec_},sessionid=T1,includes=p.*,"
+                            f"classdumpdir={dump}", "-cp", str(tmp_path / "run"), "p.Foo"], check=True)
+    (tmp_path / "run.events").write_text("P p/Foo.f(Lshaded/dep/Box;)I\tT2\n")
+    build = tmp_path / "build"
+
+    def analyze(with_dump):
+        spec, out = tmp_path / "spec", tmp_path / "out.json"
+        spec.write_text(f"classes {build}\nexec {exec_}\nevents {tmp_path / 'run.events'}\n"
+                        + (f"dump {dump}\n" if with_dump else ""))
+        subprocess.run([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", str(spec),
+                        str(out)], check=True)
+        return json.loads(out.read_text())
+
+    src = f"{build}!p/Foo.java"
+    got = analyze(True)
+    assert 5 in got["tests"]["T1"][src] and 7 in got["tests"]["T1"][src]
+    assert got["tests"]["T2"] == {src: [5]}  # f's first line, found in the bytes it ran as
+    assert got["unmatched"] == []
+    without = analyze(False)  # no dump: nothing to read it from, and it says so
+    assert without["unmatched"] == ["p/Foo"] and src not in without["tests"]["T1"]
+
+
+def test_classes_compiled_from_test_resources_while_tests_run_are_data():
+    """A test that compiles plugins from sources kept as resources (Kafka's TestPlugins) runs classes
+    no build directory holds: they are test data, not project code whose coverage would be lost.
+    The same class name with a source in the code too still counts."""
+    sources = {"test/plugins/Aliased.java": ["connect/src/testFixtures/resources/test-plugins/a/test/plugins/Aliased.java"],
+               "org/x/Foo.java": ["core/src/main/java/org/x/Foo.java"],
+               "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
+    assert test_collect._jvm_unread_project_classes(
+        ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
