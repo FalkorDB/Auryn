@@ -15,3 +15,10 @@ coverage:
         # 1% or more: a pull request whose base commit Codecov hasn't finished processing carries part
         # of its coverage and shows a small drop.
         threshold: 1%
+
+# One comment on each pull request: its coverage against main's, the flags (`tests` carried forward,
+# `tests-selected` from the run) and the files it changed, with a link to the full report. Updated on
+# every push.
+comment:
+  layout: "condensed_header, diff, flags, condensed_files, condensed_footer"
+  behavior: default

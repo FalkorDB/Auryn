@@ -22,7 +22,6 @@ permissions:
   contents: read
   actions: write              # to replace the graph's cache entry, not pile them up
   pull-requests: write        # the action's one comment on a PR: tests selected, and a link to its report
-  id-token: write             # the Codecov upload authenticates with OIDC: no token secret
 
 concurrency:
   group: test-impact-${{ github.event.pull_request.number || github.ref }}
@@ -51,6 +50,8 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && 'selected-tests' || 'update-tia-graph' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
+    outputs:
+      run-all: ${{ steps.auryn.outputs.run-all }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
@@ -101,12 +102,35 @@ jobs:
       # Coverage gates (docs/coverage-gates.md in auryn-test-impact): a selection uploads under
       # `tests-selected`, and Codecov carries main's `tests` forward for the tests it skipped
       # (codecov.yml). A run of every test -- `run-all`, or the action failed -- uploads under `tests`.
-      # No tests selected: no coverage.xml, nothing to upload, and Codecov carries all of `tests`.
-      - name: Upload coverage
+      # No tests selected: no coverage.xml, and Codecov carries all of `tests`.
+      - name: Keep the coverage for its upload
         if: github.event_name == 'pull_request' && github.event.action != 'closed' && hashFiles('coverage.xml') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 1
+
+  # Sends the coverage the tests wrote to Codecov. A job of its own: the only one that can ask for an
+  # OIDC token, so neither the tests nor their dependencies can.
+  coverage-upload:
+    needs: test-impact
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # Codecov authenticates with OIDC: no token secret
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - id: report
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        continue-on-error: true   # no artifact: the run selected no tests, so there is nothing to send
+        with:
+          name: coverage
+      - if: steps.report.outcome == 'success'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           use_oidc: true
           files: coverage.xml
           disable_search: true   # the tests' own Cobertura fixtures are not coverage
-          flags: tests${{ steps.auryn.outputs.run-all == 'false' && '-selected' || '' }}
+          flags: tests${{ needs.test-impact.outputs.run-all == 'false' && '-selected' || '' }}
