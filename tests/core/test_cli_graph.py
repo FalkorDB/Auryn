@@ -603,6 +603,39 @@ def test_tests_for_in_a_partial_clone_reads_past_a_new_submodule(monkeypatch, gr
     assert "deps/dep" in out["run_all"]
 
 
+def test_tests_for_reads_the_right_file_after_a_name_with_a_line_break(monkeypatch, tmp_path):
+    """`git cat-file --batch` takes one name per line, so a name holding a line break was two
+    requests, and every file read after it got the text of the one before."""
+    import click
+
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "ok.py").write_text("ok = 1\n")
+    repo = _repo(root)
+    base = _commit_all(repo, "base")
+    texts = {"bad\nname.py": b"bad = 2\n", "cr\rname.py": b"cr = 2\n", "ok.py": b"ok = 2\n"}
+    tree = b""  # written as a tree: Windows can't have such names in the work tree or the index
+    for name, text in texts.items():
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=text, cwd=root,
+                              capture_output=True, check=True).stdout.strip()
+        tree += b"100644 blob " + blob + b"\t" + name.encode() + b"\0"
+    tree = subprocess.run(["git", "mktree", "-z"], input=tree, cwd=root, capture_output=True, check=True).stdout
+    head = repo.git.commit_tree(tree.decode().strip(), "-p", base, "-m", "names with line breaks")
+    seen = {}
+
+    def code_changes(diff, old, new, **kw):
+        seen.update({name: new(name) for name in [*texts, "gone\nname.py"]})
+        seen["old ok.py"] = [old("bad\nname.py"), old("ok.py")]
+        raise click.ClickException("read")  # the selection itself needs a graph
+
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, None, None))
+    monkeypatch.setattr(test_impact, "coverage_commit", lambda *a: None)
+    monkeypatch.setattr(test_impact, "code_changes", code_changes)
+    CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head])
+    assert seen == {**{name: text.decode() for name, text in texts.items()}, "gone\nname.py": None,
+                    "old ok.py": [None, "ok = 1\n"]}
+
+
 def test_tests_for_reads_always_from_the_selected_head_and_rejects_a_bad_rule(monkeypatch, graph, tmp_path):
     """`always` comes from the side tests-for selects (--head's commit), not the working tree; a
     malformed rule fails the command instead of silently running without it."""
