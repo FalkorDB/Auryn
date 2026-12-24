@@ -52,7 +52,6 @@ Line numbers are 1-based (matching the other ingestors)."""
 from __future__ import annotations
 
 import bisect
-
 import re
 from pathlib import Path
 
@@ -110,6 +109,15 @@ class _Reader:
         self.s = text
         self.n = len(text)
 
+    def _eol_cont(self, i: int, end: int) -> int:
+        s = self.s
+        if s[i] == "\\":
+            if i + 2 < end and s[i + 1] == "\r" and s[i + 2] == "\n":
+                return 3
+            if i + 1 < end and s[i + 1] == "\n":
+                return 2
+        return 0
+
     def commands(self, start: int = 0, end: int | None = None):
         """Yield (words, line offsets) for every command of s[start:end]: each word as
         (kind, text, start offset), kind one of "brace" | "quote" | "bare"."""
@@ -117,34 +125,59 @@ class _Reader:
         end = self.n if end is None else end
         while i < end:
             # skip blanks, newlines and `;` between commands
-            while i < end and (s[i] in _BLANK or s[i] in "\n;" or (s[i] == "\\" and i + 1 < end and s[i + 1] == "\n")):
-                i += 2 if s[i] == "\\" else 1
+            while i < end:
+                if s[i] in _BLANK or s[i] in "\n;":
+                    i += 1
+                elif cont := self._eol_cont(i, end):
+                    i += cont
+                else:
+                    break
             if i >= end:
                 break
             if s[i] == "#":  # a comment, to the end of the line (a backslash-newline continues it)
                 while i < end and s[i] != "\n":
-                    i += 2 if s[i] == "\\" else 1
+                    cont = self._eol_cont(i, end)
+                    i += cont if cont else (2 if s[i] == "\\" else 1)
                 continue
             words = []
             while i < end and s[i] not in "\n;":
-                if s[i] in _BLANK or (s[i] == "\\" and i + 1 < end and s[i + 1] == "\n"):
-                    i += 2 if s[i] == "\\" else 1
+                if s[i] in _BLANK:
+                    i += 1
                     continue
-                if s.startswith("{*}", i) and i + 3 < end and s[i + 3] not in _BLANK + "\n;":
+                if cont := self._eol_cont(i, end):
+                    i += cont
+                    continue
+                expanded = False
+                if (
+                    s.startswith("{*}", i)
+                    and i + 3 < end
+                    and s[i + 3] not in _BLANK + "\n;"
+                    and not self._eol_cont(i + 3, end)
+                ):
+                    expanded = True
                     i += 3  # argument expansion: the word follows
                 w0 = i
                 if s[i] == "{":
                     j = self._close_brace(i, end)
-                    words.append(("brace", s[i + 1:j], i + 1))
+                    kind, wtext, wstart = "brace", s[i + 1:j], i + 1
                     i = j + 1
                 elif s[i] == '"':
                     j = self._close_quote(i, end)
-                    words.append(("quote", s[i + 1:j], i + 1))
+                    kind, wtext, wstart = "quote", s[i + 1:j], i + 1
                     i = j + 1
                 else:
                     j = self._bare_end(i, end)
-                    words.append(("bare", s[i:j], w0))
+                    kind, wtext, wstart = "bare", s[i:j], w0
                     i = j
+                elems = self.list_words(wstart, wstart + len(wtext)) if expanded and _static(kind, wtext) is not None else None
+                if elems is not None and not any(k != "brace" and "\\" in t for k, t, _ in elems):
+                    # a static list's elements are literal values: no substitution runs in them, so
+                    # one that looks like one (`[helper]`, `$x`) is kept as a braced word. A list
+                    # with a backslash escape outside braces (decoded by the list) isn't expanded.
+                    words.extend(("bare" if k != "brace" and _static("bare", t) is not None else "brace", t, o)
+                                 for k, t, o in elems)
+                else:
+                    words.append((kind, wtext, wstart))
             if words:
                 yield words
             i += 1
@@ -183,7 +216,12 @@ class _Reader:
                 continue
             if c == "#" and cmd_start:  # a comment, to the end of the line
                 while i < end and s[i] != "\n":
-                    i += 2 if s[i] == "\\" else 1
+                    cont = self._eol_cont(i, end)
+                    i += cont if cont else (2 if s[i] == "\\" else 1)
+                continue
+            if cont := self._eol_cont(i, end):
+                word_start = True
+                i += cont
                 continue
             if c == "\\":
                 i += 2
@@ -217,9 +255,9 @@ class _Reader:
         s = self.s
         while i < end:
             c = s[i]
+            if self._eol_cont(i, end):  # a backslash-newline is a blank: the word ends
+                return i
             if c == "\\":
-                if i + 1 < end and s[i + 1] == "\n":  # a backslash-newline is a blank: the word ends
-                    return i
                 i += 2
                 continue
             if c == "[":
@@ -238,6 +276,8 @@ class _Reader:
             c = s[i]
             if c in _BLANK or c == "\n":
                 i += 1
+            elif cont := self._eol_cont(i, end):
+                i += cont
             elif c == "{":
                 j = self._close_brace(i, end)
                 out.append(("brace", s[i + 1:j], i + 1))
@@ -248,7 +288,7 @@ class _Reader:
                 i = j + 1
             else:
                 j = i
-                while j < end and s[j] not in _BLANK and s[j] != "\n":
+                while j < end and s[j] not in _BLANK and s[j] != "\n" and not self._eol_cont(j, end):
                     j += 2 if s[j] == "\\" else 1
                 out.append(("bare", s[i:j], i))
                 i = j
@@ -293,6 +333,29 @@ def _control_positions(name: str, words) -> tuple[set[int], set[int], int | None
         return {i + 1 for i in range(1, n - 1) if lit[i] == "-command"}, set(), None
     if name in ("catch", "time", "tailcall"):  # `tailcall CMD ?arg ...?`: CMD is a call
         return {1}, set(), None
+    if name == "coroutine":  # `coroutine NAME CMD ?arg ...?`
+        return ({2} if n >= 3 else set()), set(), None
+    if name == "fileevent":  # `fileevent CHANNEL EVENT ?SCRIPT?`
+        return ({3} if n >= 4 else set()), set(), None
+    if name == "try":  # `try BODY ?on CODE VARLIST BODY ...? ?trap PAT VARLIST BODY ...? ?finally BODY?`
+        scripts = {1} if n >= 2 else set()
+        exprs: set[int] = set()
+        i = 2
+        while i < n:
+            if lit[i] in ("on", "trap"):
+                if i + 3 < n:
+                    if lit[i + 3] != "-":  # `-` (or `{-}`): falls through to the next handler's body
+                        scripts.add(i + 3)
+                    i += 4
+                else:
+                    break
+            elif lit[i] == "finally":
+                if i + 1 < n:
+                    scripts.add(i + 1)
+                break
+            else:
+                break
+        return scripts, exprs, None
     if name == "eval":
         return set(), set(), 1
     if name == "uplevel":
@@ -386,15 +449,29 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         static word as a script (an over-approximation) and the others' substitutions."""
         lits = [_static(k, w) for k, w, _ in ws]
         if len(ws) > 1 and all(lit is not None for lit in lits):
-            joined = " ".join(lits)
+            frags: list[tuple[int, str]] = []
+            for (_, _, woff), lit in zip(ws, lits):
+                assert lit is not None
+                lead = len(lit) - len(lit.lstrip(_BLANK))
+                body = lit[lead:].rstrip(_BLANK)
+                if len(body) < len(lit) - lead and (len(body) - len(body.rstrip("\\"))) % 2:
+                    body = lit[lead:lead + len(body) + 1]  # an escaped blank stays (Tcl's concat)
+                trimmed = body
+                if not trimmed:
+                    continue
+                frags.append((woff + lead, trimmed))
+            if not frags:
+                return
+            joined = " ".join(trimmed for _, trimmed in frags)
             starts, at = [], 0  # each fragment's offset in `joined`, mapped back to its own word
-            for lit in lits:
+            for _, trimmed in frags:
                 starts.append(at)
-                at += len(lit) + 1
+                at += len(trimmed) + 1
 
             def line_of(o: int) -> int:
                 i = bisect.bisect_right(starts, o) - 1
-                return src.line(ws[i][2] + min(o - starts[i], len(lits[i])))
+                foff, trimmed = frags[i]
+                return src.line(foff + min(o - starts[i], max(len(trimmed) - 1, 0)))
 
             walk(_Src(joined, line_of), 0, len(joined), calls, inner_ns, depth + 1, spec)
             return
@@ -431,18 +508,25 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 rf.sources.append(RawSource(path=path, is_dynamic=_static(k, path) is None, line_start=src.line(poff)))
             if head_lit is not None:  # a dynamic name (`$cmd`, `[get]`) is no static call
                 note_call(calls, head_lit, src.line(off), ns)
-            data = name in _DATA_COMMANDS or name == "switch"
+            # try: only its bodies are scripts; a pattern, a variable list or `-` is data
+            data = name in _DATA_COMMANDS or name in ("switch", "try")
             scripts, exprs, tail = _control_positions(name, words) if name else (set(), set(), None)
             if name == "switch" and min(scripts) < 0:  # `switch ?opts? STRING {PAT BODY ...}`
                 k, w, woff = words[-1]
                 if _static(k, w) is not None:
                     for body in src.reader.list_words(woff, woff + len(w))[1::2]:
-                        if body[1] != "-" and _static(*body[:2]) is not None:
+                        if body[1] != "-" and (_static(*body[:2]) is not None or body[0] == "quote"):
                             walk(src, body[2], body[2] + len(body[1]), calls, ns, depth + 1, spec)
             # `subst -nocommands {[x]}` runs no command.
             subst_cmds = name != "subst" or all(_static(k, w) != "-nocommands" for k, w, _ in words[1:-1])
             for idx, (k, w, woff) in enumerate(words[:tail]):
-                if idx in scripts and _static(k, w) is not None and not (name == "switch" and w == "-"):
+                if (
+                    idx in scripts
+                    and (_static(k, w) is not None or (name == "switch" and k == "quote"))
+                    and not (name == "switch" and w == "-")
+                ):
+                    if _static(k, w) is None:  # a quoted body: its substitutions run first, as it's built
+                        subst(src, (k, w, woff), calls, ns, depth, spec)
                     walk(src, woff, woff + len(w), calls, ns, depth + 1, spec)
                 elif k == "brace" and idx and not data and idx not in exprs:
                     walk(src, woff, woff + len(w), calls, ns, depth + 1, True)

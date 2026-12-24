@@ -49,7 +49,7 @@ flowchart LR
     Y([You]) -- plain-language question --> A[Your coding agent]
     A -- MCP tools --> M[Auryn]
     M -- read-only queries --> F[(FalkorDB codegraph)]
-    R[[Your repo<br/>17 languages + SQL]] -- ingest / incremental resync --> F
+    R[[Your repo<br/>18 languages + SQL]] -- ingest / incremental resync --> F
 ```
 
 1. **Parse.** Auryn reads every file and builds a codegraph of functions, types, tables and endpoints, plus the edges between them (`CALLS`, `EXTENDS`, `READS`/`WRITES`, `DEPENDS_ON`).
@@ -101,6 +101,12 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 ```
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
+
+Google Antigravity users can install the plugin from an Auryn checkout with
+`agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
+from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
+setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
+from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
 
 Restart your agent and ask:
 
@@ -178,7 +184,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 16 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -195,6 +201,7 @@ Seventeen languages plus live SQL and Oracle schemas, all **auto-detected** by `
 | Go · Rust | `go` `rust` | tree-sitter → scip-go / rust-analyzer (deep) |
 | PHP · Julia | `php` `julia` | tree-sitter |
 | Ruby · Kotlin · Swift · Bash | `ruby` `kotlin` `swift` `bash` | tree-sitter |
+| Tcl | `tcl` | built-in reader |
 | Lean 4 | `lean` | line scanner → Lean itself via `lake` (deep) |
 | PL/SQL files | `oracle` | vendored ANTLR |
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |

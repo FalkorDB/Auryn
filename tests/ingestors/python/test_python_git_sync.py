@@ -241,7 +241,7 @@ def test_invalid_deep_mode_is_rejected(graph):
 #    byte-for-byte equivalent of resolve() over the whole module list. --
 
 def test_emit_streaming_matches_resolve():
-    from auryn.core.graph_model import GraphEdge, GraphNode
+    from auryn.core.graph_model import GraphNode
     from auryn.ingestors.python import resolution
     from auryn.ingestors.python.file_parser import parse_module
     from auryn.ingestors.python.ids import package_dirs_from_paths

@@ -20,6 +20,12 @@ name: release
 # `claude plugin validate --strict claude-plugin` on Claude Code 2.1.328 or later; older versions
 # reject plugin.json's `network` field as unknown (they still install and load the plugin).
 #
+# The Antigravity Marketplace plugin is also version-pinned. In the same PR, update
+# antigravity-plugin/plugin.json and its `falkordb-auryn[embedded]==` pins in mcp_config.json and README.md, then
+# copy and adapt the skill from that release tag. tests/test_antigravity_plugin.py checks the pin
+# and package.
+# Validate it with `agy plugin validate antigravity-plugin`.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.
@@ -68,17 +74,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false   # a release builds from nothing a cache could have planted
 
       - name: Resolve version (dispatch input, else release tag)
         id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          v="${{ github.event.inputs.version }}"
+          v="$INPUT_VERSION"
           [ -z "$v" ] && v="${GITHUB_REF_NAME#v}"
           [ -z "$v" ] && { echo "::error::could not resolve a version"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"

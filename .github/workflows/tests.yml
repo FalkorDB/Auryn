@@ -1,13 +1,15 @@
 name: full suite
 
-# The whole test suite, on every commit landing on main (and before a release, called from
-# release.yml). On a pull request only `package-install` and `delta-sync-perf` run here: the PR's
-# tests are the ones Auryn selects, run by the `selected-tests` check (test-impact.yml).
+# The whole test suite, on every commit landing on main and before a release (called from
+# release.yml). On a pull request and in the merge queue only `package-install` and
+# `delta-sync-perf` run here: the tests are the ones Auryn selects, run by the `selected-tests`
+# check (test-impact.yml); main's full run is the safety net behind both.
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:        # the merge queue: package-install and delta-sync-perf (the tests: test-impact.yml)
   workflow_dispatch:
   workflow_call:      # lets release.yml invoke the whole suite as a pre-publish gate
 
@@ -38,16 +40,16 @@ jobs:
   # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
     name: full-suite
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
       # (tests/core/test_clone_into_cwd.py) drives the `ingest repo` CLI against a real server on
       # localhost:6379. Provide one so it passes; every other test still uses the embedded backend.
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:6.4.0@sha256:581f33b16b77e4eaf07ad5c862c470d02bd53113b06aad9b8030620e730d8977
         ports:
           - 6379:6379
         options: >-
@@ -57,6 +59,8 @@ jobs:
           --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       # tests/test_claude_plugin.py compares the plugin's skill with the skill of the release the
       # plugin pins, so fetch that one tag (the checkout above is shallow and has no tags).
@@ -107,6 +111,8 @@ jobs:
       LOCAL_VERSION: "0.0.0.dev0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
@@ -171,6 +177,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
@@ -188,12 +196,14 @@ jobs:
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
     name: full-suite-integration
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up .NET SDK
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
@@ -235,12 +245,14 @@ jobs:
   # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
   windows:
     name: full-suite-windows
-    # Pull requests run only the tests Auryn selects (`selected-tests`, test-impact.yml); main
-    # runs everything.
-    if: github.event_name != 'pull_request'
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       # Same as the Linux `test` job: tests/test_claude_plugin.py needs the tag the plugin pins.
       - name: Fetch the release tag the Claude Code plugin pins
