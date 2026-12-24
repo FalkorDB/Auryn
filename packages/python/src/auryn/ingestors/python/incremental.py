@@ -180,15 +180,21 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
-def _root_init_changed(changes: ChangeSet, _source, _target_sha) -> bool:
+def _root_init_changed(changes: ChangeSet, source, target_sha) -> bool:
     """A root `__init__.py` appearing or disappearing turns every top-level `from . import foo`
     into an import of the root package (or back into one of a module `foo`) -- importers that no
     edge ties to the change, so only a full recompute re-binds them. The working-tree route reports
     an added file as modified, so any change to the root initializer counts (a checkout whose root
-    is a package pays a full recompute for an edit to it)."""
+    is a package pays a full recompute for an edit to it) -- except one that leaves it unparseable:
+    the scoped path keeps a broken file's last-good subgraph, which a full recompute would drop, and
+    the save that fixes it takes this fallback then."""
     root = "__init__.py"
-    return (root in changes.modified or root in changes.added or root in changes.deleted
-            or any(root in pair for pair in changes.renamed))
+    if root in changes.deleted or any(root in pair for pair in changes.renamed):
+        return True
+    if root not in changes.modified and root not in changes.added:
+        return False
+    blob = next((b for p, b in source.list_files(target_sha, ".py", set(_EXCLUDED_DIR_NAMES)) if p == root), None)
+    return blob is None or parse_module(source.read_blob(blob), root).parse_ok
 
 
 PYTHON_SPEC = ScopedSpec(

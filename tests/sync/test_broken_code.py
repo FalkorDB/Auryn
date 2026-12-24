@@ -113,3 +113,16 @@ def test_typescript_has_error_but_recoverable_updates_on_resync(falkordb_connect
     finally:
         drop(g)
         drop(f)
+
+
+def test_python_broken_root_initializer_preserves_last_good(falkordb_connection, tmp_path):
+    # The checkout root is itself a package. Any change to its `__init__.py` routes the resync to a
+    # full recompute, which can't keep a broken file's last-good subgraph -- so a save that breaks
+    # the root initializer must stay on the scoped path that does.
+    repo = GitRepo.init(tmp_path / "pyroot").write({
+        "__init__.py": "def exported():\n    return 1\n",
+        "caller.py": "from . import exported\n\n\ndef call_root():\n    return exported()\n",
+    })
+    repo.commit("v1")
+    _roundtrip(falkordb_connection, repo, "__init__.py", "def exported()\n    return 1\n",
+               "def exported():\n    return 2\n\n\ndef added():\n    return 3\n", "brk_pyroot", "python")

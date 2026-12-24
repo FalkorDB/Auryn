@@ -701,7 +701,7 @@ class _NoAnswerOracle:
 def test_jedi_fallback_prefers_a_root_reexport_over_a_same_named_module():
     """`from .helper import helper` in the root `__init__.py` makes `from . import helper` bind the
     function (the package attribute wins over the submodule); the ast engine leaves it unbound
-    (it follows no re-exports), and either way the import still depends on the root Package."""
+    (it follows no re-exports), and either way the import depends on the root Package."""
     texts = {
         "__init__.py": "from .helper import helper\n",
         "helper.py": "def helper():\n    return 1\n",
@@ -712,4 +712,8 @@ def test_jedi_fallback_prefers_a_root_reexport_over_a_same_named_module():
     for oracle, expected in [(_NoAnswerOracle(), [f"{_PROJ}/module/helper.func.helper()"]), (None, [])]:
         items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
         assert [e.to_key["id"] for e in _edges_of(items, "CALLS")] == expected
-        assert f"{_PROJ}/package/" in {e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller}
+        # The root Package, and module `helper` too: the import binds the root's re-export (in the
+        # jedi fallback) but `_root_member_import` decides the target from the definition tables an
+        # incremental resync seeds, not the root's re-export table, so incremental == full holds.
+        assert {e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller} == {
+            f"{_PROJ}/package/", f"{_PROJ}/module/helper"}

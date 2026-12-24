@@ -339,14 +339,30 @@ def test_adding_a_root_initializer_matches_full_recompute(falkordb_connection, t
                 pass
 
 
+class _Blobs:
+    """The two source calls the fallback makes, over an in-memory tree."""
+
+    def __init__(self, files: dict[str, str]):
+        self.files = files
+
+    def list_files(self, _sha, suffix, _excluded):
+        return [(p, p) for p in self.files if p.endswith(suffix)]
+
+    def read_blob(self, blob):
+        return self.files[blob].encode()
+
+
 def test_any_change_to_the_root_initializer_forces_a_full_recompute():
     """The working-tree route reports an added root `__init__.py` as modified, so the fallback can't
-    wait for `added`; a nested package's initializer stays incremental."""
+    wait for `added`; a nested package's initializer stays incremental, and so does a root one that
+    no longer parses (the scoped path keeps its last-good subgraph; the fixing save falls back)."""
     from auryn.ingestors.python.incremental import PYTHON_SPEC
 
     forces = PYTHON_SPEC.force_full_on_changes
-    assert forces(ChangeSet(modified=["__init__.py"]), None, "")
-    assert forces(ChangeSet(added=["__init__.py"]), None, "")
-    assert forces(ChangeSet(deleted=["__init__.py"]), None, "")
-    assert forces(ChangeSet(renamed=[("__init__.py", "core.py")]), None, "")
-    assert not forces(ChangeSet(modified=["pkg/__init__.py", "caller.py"], added=["pkg/new.py"]), None, "")
+    clean, broken = _Blobs({"__init__.py": "x = 1\n"}), _Blobs({"__init__.py": "def f(\n"})
+    assert forces(ChangeSet(modified=["__init__.py"]), clean, "")
+    assert forces(ChangeSet(added=["__init__.py"]), clean, "")
+    assert forces(ChangeSet(deleted=["__init__.py"]), _Blobs({}), "")
+    assert forces(ChangeSet(renamed=[("__init__.py", "core.py")]), _Blobs({}), "")
+    assert not forces(ChangeSet(modified=["__init__.py"]), broken, "")
+    assert not forces(ChangeSet(modified=["pkg/__init__.py", "caller.py"], added=["pkg/new.py"]), clean, "")
