@@ -58,14 +58,17 @@ jobs:
               [/^packages\/python\//, "lang: python"],
               [/^packages\/core\/src\/auryn\/mcp\//, "mcp"],
               [/^(packages\/core\/src\/auryn\/viewer\/|deploy\/code-graph\/)/, "area: viewer"],
-              [/(^|\/)(git_sync|incremental|resync[^/]*)\.py$/, "area: sync"],
-              [/^((claude|antigravity|codex)-plugin\/|packages\/core\/src\/auryn\/(assets\/skills\/|core\/(agents|nudge_hook)\.py))/, "area: agents"],
+              [/(^|\/)(git_sync|graph_sync|deep_sync|sync_lock|incremental[^/]*|resync[^/]*)\.py$/, "area: sync"],
+              [/^((claude|antigravity|codex)-plugin\/|packages\/core\/src\/auryn\/(assets\/skills\/|core\/(agents|nudge_hook|session_hook)\.py))/, "area: agents"],
               [/^\.github\/(workflows|actions)\//, "ci"],
             ];
-            for (const f of files)
+            // a rename counts where it came from too
+            const paths = files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
+            for (const path of paths)
               for (const [re, label] of rules)
-                if (re.test(f.filename)) labels.add(label);
-            const docsOnly = files.length > 0 && files.every(f => /\.md$|^docs\//.test(f.filename));
+                if (re.test(path)) labels.add(label);
+            // the API lists at most 3,000 files: past that, "only docs" can't be told
+            const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.md$|^docs\//.test(p));
             if (docsOnly) labels.add("documentation");
 
             // `external`: an author outside FalkorDB
