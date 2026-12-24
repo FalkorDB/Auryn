@@ -22,7 +22,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod

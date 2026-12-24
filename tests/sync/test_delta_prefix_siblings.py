@@ -10,9 +10,7 @@ Both engines are covered: python exercises `read_scoped_fingerprints`, C exercis
 
 from __future__ import annotations
 
-from uuid import uuid4
 
-import pytest
 
 from auryn.core.graph_client import GraphWriter
 

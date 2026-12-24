@@ -1,0 +1,45 @@
+name: security
+
+# Checks that don't depend on what a change does, only on what it brings in:
+#   zizmor             -> the workflows themselves (injection, credentials left on disk, broad
+#                         permissions, unpinned actions and images), medium severity and up
+#   dependency-review  -> a pull request adding or upgrading a dependency with a known vulnerability
+# CodeQL runs as the repository's default setup (Settings > Code security), not from here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1  # v0.9.2
+        with:
+          advanced-security: false   # fail the job on a finding, rather than upload a report
+          min-severity: medium
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown   # dev tools run in CI too
