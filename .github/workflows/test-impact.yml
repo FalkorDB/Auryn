@@ -128,6 +128,12 @@ jobs:
         continue-on-error: true
         run: python3 benchmarks/ci/corpus.py ~/bench-corpus
 
+      # A stage that fails is to the recording a failed test (it reruns on every pull request) and
+      # doesn't fail it: stage_cov.py notes it here, and the last step fails the job for it.
+      - name: Note the bench stages that fail
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        run: echo "BENCH_COV_FAILURES=$RUNNER_TEMP/bench-cov-failures" >> "$GITHUB_ENV"
+
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
         uses: FalkorDB/auryn-test-impact@462a97ae73e6e697cc7a606d201c4cfdad04e4e0  # v1.9.0
@@ -216,12 +222,20 @@ jobs:
           path: shards/
           retention-days: 1
 
-      # After the graph was saved: the pytest coverage is in; the bench stages' was not re-recorded.
-      - name: Fail when the bench's setup failed
-        if: steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure'
+      # After the graph was saved, so the pytest coverage is in either way.
+      - name: Fail when the bench's stages weren't recorded
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        env:
+          SETUP_FAILED: ${{ steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure' }}
         run: |
-          echo "::error::The bench's setup failed (Go, the JDK or the corpus: see above), so this run recorded the pytest runner's coverage alone; the bench stages keep their previous coverage."
-          exit 1
+          if [ "$SETUP_FAILED" = true ]; then
+            echo "::error::The bench's setup failed (Go, the JDK or the corpus: see above), so this run recorded the pytest runner's coverage alone; the bench stages keep their previous coverage."
+            exit 1
+          fi
+          if [ -s "$BENCH_COV_FAILURES" ]; then
+            echo "::error::Bench stages failed to record: $(sort -u "$BENCH_COV_FAILURES" | paste -sd, -). They are marked failed (measured on every pull request until they pass); the action's log has the error."
+            exit 1
+          fi
 
   # The tests selected, when not run in place: on as many runners as their expected run time
   # (main's timings) makes fastest, at most four, split by file and balanced by time

@@ -19,6 +19,10 @@ The corpus is BENCH_CORPUS (default ~/bench-corpus), fetched there first if miss
 test-impact stages need Go, a JDK and Maven, as in the bench job. Recording needs Python 3.12+
 (sys.monitoring); the interpreter running this script is the one whose Auryn is recorded.
 
+A stage that fails is, to `auryn coverage collect`, a failed test: recorded as failed, so it runs on
+every pull request until it passes, and the recording still succeeds. With BENCH_COV_FAILURES set, a
+failing stage also appends its name to that file, so CI can fail the job for it.
+
 Each stage id names a function below (`benchmarks/ci/stage_cov.py::ingest_cold`): the node in Auryn's
 graph its coverage is recorded on.
 """
@@ -213,8 +217,20 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     stage = stage_of(argv[0])
-    globals()[stage](argv[1])
+    try:
+        globals()[stage](argv[1])
+    except BaseException:
+        _note_failure(stage)
+        raise
     return 0
+
+
+def _note_failure(stage: str) -> None:
+    """Append the stage to $BENCH_COV_FAILURES, if set (one line per failure)."""
+    path = os.environ.get("BENCH_COV_FAILURES")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(stage + "\n")
 
 
 if __name__ == "__main__":

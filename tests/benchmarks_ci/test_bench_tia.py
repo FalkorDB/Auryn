@@ -272,3 +272,20 @@ def test_the_mode_line_names_the_runners_chosen(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("IN_PLACE", "false")
     assert shard_tests.plan("sel") == [1, 2]
     assert "mode: 2 runner(s), not in place" in capsys.readouterr().err
+
+
+def test_a_failing_stage_is_noted_for_ci(tmp_path, monkeypatch):
+    note = tmp_path / "failures"
+    monkeypatch.setenv("BENCH_COV_FAILURES", str(note))
+
+    def boom(stage, out):
+        raise SystemExit(f"{stage}: broke")
+
+    monkeypatch.setattr(stage_cov, "record", boom)
+    with pytest.raises(SystemExit):
+        stage_cov.main([bench_stages.STAGE_ID + "embed", str(tmp_path / "out.lcov")])
+    assert note.read_text(encoding="utf-8") == "embed\n"
+    monkeypatch.delenv("BENCH_COV_FAILURES")
+    with pytest.raises(SystemExit):  # unset: nothing noted, the failure still raised
+        stage_cov.main([bench_stages.STAGE_ID + "queries", str(tmp_path / "out.lcov")])
+    assert note.read_text(encoding="utf-8") == "embed\n"
