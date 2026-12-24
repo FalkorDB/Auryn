@@ -3,55 +3,27 @@ name: bench
 # Performance regression gate. Measures the PR and its base commit side by side, on the same image
 # and the same pinned corpus, and fails if a work count got >10% worse, if test-impact analysis runs or
 # selects more tests, or if it leaves out a test a change broke (see benchmarks/ci/README.md).
-# Its own workflow (not a job in tests.yml) so it runs in parallel with the test suite, and so adding
-# or removing the `perf-regression-accepted` label re-runs only this.
+# A reusable workflow: a pull request's run measures only the stages its change reaches, as Auryn's
+# own test-impact analysis selects them (test-impact.yml); the others are reported as not measured.
+# After adding or removing the `perf-regression-accepted` label, re-run the `bench / bench` job: it
+# reads the pull request's labels when it runs.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  merge_group:   # skipped there (a skipped required check passes): measured on the PR, against its base
-  workflow_dispatch:
+  # Called by test-impact.yml on a pull request, with the stages Auryn's test selection says the change
+  # reaches (.github/scripts/bench_stages.py), and by bench-main.yml on every push to main (all stages).
+  workflow_call:
+    inputs:
+      stages:
+        description: >-
+          The stages to measure, a JSON list (benchmarks/ci/run.py's names); [] measures nothing (the
+          gate passes), "all" or empty measures every stage.
+        type: string
+        default: all
 
 permissions:
   contents: read
 
-concurrency:
-  group: bench-${{ github.ref }}
-  # A newer push supersedes a PR's run; on main every merge's numbers belong in the history, so queue.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # A pull request that changes no code -- only docs or CI files (this workflow and the bench's own
-  # files excepted) -- is not measured: nothing it changes runs in the benchmark. Pushes to main always
-  # are, for the history.
-  changes:
-    if: github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read   # to list the pull request's files
-    outputs:
-      code: ${{ steps.files.outputs.code }}
-    steps:
-      - id: files
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > files.txt \
-            || { echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; }   # can't tell: measure
-          # no code: docs, Markdown, the license, and CI files -- but this workflow or anything under
-          # benchmarks/ (its Markdown too) always measures
-          if [ "$(wc -l < files.txt)" -lt 3000 ] && ! grep -vE '\.(md|markdown|mdx|rst)$|^docs/|^LICENSE$|^\.gitignore$|^\.github/' files.txt | grep -q . \
-             && ! grep -qE '^\.github/workflows/bench\.yml$|^benchmarks/' files.txt; then
-            echo "code=false" >> "$GITHUB_OUTPUT"; echo "No code changed: not measured."
-          else
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          fi
-
   # The PR and its base are measured on two runners at once: each side is ~7 single-threaded
   # cachegrind processes, and on one 4-core runner the two sides queue behind each other. Instruction
   # counts don't depend on which runner of the same image produced them.
@@ -59,8 +31,7 @@ jobs:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
     # 3.22 (a point update could still move it -- both sides always share one, so only the history
     # charts would see a step).
-    needs: changes
-    if: github.event_name != 'merge_group' && needs.changes.outputs.code == 'true'
+    if: inputs.stages != '[]' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -190,11 +161,21 @@ jobs:
 
       - name: Measure
         if: steps.install.outputs.python
+        env:
+          PY: ${{ steps.install.outputs.python }}
+          SIDE: ${{ matrix.side }}
+          STAGES: ${{ inputs.stages }}
         run: |
-          python3 head/benchmarks/ci/run.py --python "${{ steps.install.outputs.python }}" \
-            --corpus ~/bench-corpus --out ${{ matrix.side }}.json --scratch "$RUNNER_TEMP/m" \
+          # ["a", "b"] -> a,b; all (or empty) -> every stage
+          stages="all"
+          if [ -n "$STAGES" ] && [ "$STAGES" != all ]; then
+            stages=$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1])))' "$STAGES")
+          fi
+          echo "Stages: $stages"
+          python3 head/benchmarks/ci/run.py --python "$PY" --stages "$stages" \
+            --corpus ~/bench-corpus --out "$SIDE.json" --scratch "$RUNNER_TEMP/m" \
             ${{ matrix.side == 'base' && '--tia-optional' || '' }} > /dev/null \
-            || { [ "${{ matrix.side }}" = base ] && rm -f base.json \
+            || { [ "$SIDE" = base ] && rm -f base.json \
                  && echo "::warning::base measurement failed -- no baseline this run"; }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -204,39 +185,59 @@ jobs:
           path: ${{ matrix.side }}.json
           if-no-files-found: ignore
 
-  # The gate (the required check): compare the two sides.
+  # The gate (the required check, `bench / bench` from test-impact.yml): compare the two sides.
   bench:
-    needs: [changes, measure]
-    if: always() && github.event_name != 'merge_group'
+    needs: measure
+    if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read   # the PR's labels as they are now (a re-run sees a label added since)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
         with:
           persist-credentials: false
           sparse-checkout: benchmarks/ci
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
         with:
           pattern: bench-*
           merge-multiple: true
 
       - name: Nothing to measure
-        if: needs.changes.outputs.code == 'false'
-        run: echo '::notice title=bench::No code changed (docs or CI files only), not measured.'
+        if: inputs.stages == '[]' || github.event_name == 'merge_group'
+        env:
+          QUEUE: ${{ github.event_name == 'merge_group' }}
+        run: |
+          if [ "$QUEUE" = true ]; then
+            echo '::notice title=bench::Measured on the pull request, against its base.'
+          else
+            echo '::notice title=bench::No change reaches a bench stage (docs or CI files, or code no stage runs): not measured.'
+          fi
 
       - name: Compare
-        if: needs.changes.outputs.code != 'false'
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
         env:
-          ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'perf-regression-accepted') && '--accept' || '' }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
         run: |
           [ -f head.json ] || { echo "::error::the PR couldn't be measured (see the measure (head) job)"; exit 1; }
           base_arg=""
           [ -f base.json ] && base_arg="--base base.json"
+          accept=""
+          if [ -n "$PR" ]; then
+            # the labels now; the event's (as the run started) if the API can't say
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' || echo "$EVENT_LABELS")
+            if grep -qx perf-regression-accepted < <(tr ' ' '\n' <<<"$labels"); then accept=--accept; fi
+          fi
           python3 benchmarks/ci/compare.py $base_arg --head head.json \
-            --summary "$GITHUB_STEP_SUMMARY" --history history.json $ACCEPT
+            --summary "$GITHUB_STEP_SUMMARY" --history history.json $accept
 
       - name: Keep the raw results
-        if: always()
+        if: always() && inputs.stages != '[]' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: bench-results
@@ -245,42 +246,3 @@ jobs:
             base.json
             history.json
           if-no-files-found: ignore
-
-  # Every merge to main appends its numbers to the `gh-pages` branch (bench/), which
-  # github-action-benchmark renders as trend charts once GitHub Pages serves that branch.
-  history:
-    needs: bench
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0  # zizmor: ignore[artipacked] -- this job pushes gh-pages
-
-      - name: Create the gh-pages branch on first use
-        run: |
-          if ! git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git switch --orphan gh-pages
-            git commit --allow-empty -m "Benchmark history"
-            git push origin gh-pages
-            git checkout -q --detach "$GITHUB_SHA"   # back to the commit (a detached checkout has no `-`)
-          fi
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          name: bench-results
-
-      - uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1
-        with:
-          name: Auryn benchmarks
-          tool: customSmallerIsBetter
-          output-file-path: history.json
-          gh-pages-branch: gh-pages
-          benchmark-data-dir-path: bench
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
-          fail-on-alert: false      # the gate is the PR comparison above, not this
-          comment-on-alert: false
-          max-items-in-chart: 300

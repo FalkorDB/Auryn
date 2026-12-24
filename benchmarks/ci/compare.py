@@ -13,6 +13,9 @@ peak memory, and for test-impact analysis the tests run and selected. Wall-clock
 context and recorded in the history, never gated: on a shared CI runner it varies far more than 10%
 between identical runs.
 
+A stage the PR's change doesn't reach (run.py --stages, from Auryn's test selection) is measured on
+neither side and listed as not measured; it can't fail the gate.
+
 Some counts are exact and cost on their own, so their threshold is zero: one more test selected or
 run is a regression. And one is an INVARIANT, not a comparison: a test that fails at a scenario's
 commit but wasn't selected (`tests_missed`) fails the check whatever the base did, and the
@@ -80,11 +83,19 @@ class Row:
         return (self.head - self.base) / self.base
 
 
+def skipped(base: dict | None, head: dict) -> list[str]:
+    """The stages this run didn't measure (run.py --stages): no change of the PR reaches them, so
+    neither side measured them, and they aren't gated."""
+    names = set(head.get("skipped") or ()) | set((base or {}).get("skipped") or ())
+    order = {s: i for i, s in enumerate(STAGE_TITLES)}
+    return sorted(names, key=lambda s: (order.get(s, len(order)), s))
+
+
 def compare(base: dict | None, head: dict) -> list[Row]:
     rows: list[Row] = []
     base_stages = (base or {}).get("stages", {})
     order = {s: i for i, s in enumerate(STAGE_TITLES)}
-    stages = set(head["stages"]) | set(base_stages)
+    stages = (set(head["stages"]) | set(base_stages)) - set(skipped(base, head))
     for stage in sorted(stages, key=lambda s: (order.get(s, len(order)), s)):
         metrics = head["stages"].get(stage, {})
         for name, spec in METRICS.items():
@@ -167,7 +178,8 @@ def lost_invariants(rows: list[Row]) -> list[Row]:
 
 
 def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str], head_env: dict,
-           base_scenarios: dict | None = None, head_scenarios: dict | None = None) -> str:
+           base_scenarios: dict | None = None, head_scenarios: dict | None = None,
+           not_measured: list[str] | None = None) -> str:
     regressions = [r for r in rows if r.status in FAILING]
     broken = [r for r in rows if r.status == "broken"]
     if broken:
@@ -189,6 +201,9 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
     else:
         verdict = f"🟢 **No regression over {THRESHOLD:.0%}.**"
     lines = ["## Benchmarks", "", verdict, ""]
+    if not_measured:
+        lines += [("⏭️ Not measured (no change reaches them, by Auryn's test selection): "
+                   + ", ".join(STAGE_TITLES.get(s, s) for s in not_measured) + "."), ""]
     if changed:
         lines += [(f"ℹ️ The resulting graph differs from the base in: {', '.join(changed)} — read any big drop in "
                   "work as an output change, not only a speedup."), ""]
@@ -256,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
         return (r or {}).get("stages", {}).get("tia_select", {}).get("scenarios")
 
     text = render(rows, base_ok=base is not None, accepted=args.accept, changed=output_changed(base, head),
-                  head_env=head.get("env", {}), base_scenarios=scen(base), head_scenarios=scen(head))
+                  head_env=head.get("env", {}), base_scenarios=scen(base), head_scenarios=scen(head),
+                  not_measured=skipped(base, head))
     print(text)
     if args.summary:
         args.summary.write_text(text)

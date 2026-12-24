@@ -11,7 +11,7 @@ import textwrap
 import git
 import pytest
 
-from auryn.core import ingest, test_impact
+from auryn.core import coverage_graph, ingest, test_impact
 from auryn.core.graph_client import GraphWriter
 
 LIB = '''\
@@ -1124,8 +1124,8 @@ def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_pa
     (root / "pkg" / "lib.py").write_text(LIB + "\n\ndef extra():\n    return 3\n")
     repo.git.commit("-am", "extra", author="T <t@example.com>")
     seen = []
-    real = test_impact.snapshot_coverage
-    monkeypatch.setattr(test_impact, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    real = coverage_graph.snapshot_coverage
+    monkeypatch.setattr(coverage_graph, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
     ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
     assert seen == [{"pkg/lib.py"}]
     assert _covers(graph) == before
@@ -1246,7 +1246,7 @@ def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypat
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE)
     calls = []
-    monkeypatch.setattr(test_impact, "lift_resultset_cap", lambda g: calls.append(g))
+    monkeypatch.setattr(coverage_graph, "lift_resultset_cap", lambda g: calls.append(g))
     test_impact.snapshot_coverage(graph, set())
     assert calls == []
     assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]

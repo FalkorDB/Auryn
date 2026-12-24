@@ -9,7 +9,8 @@ name: PR tests (Auryn-selected)
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
-#   pull request   -> selects and runs the tests it affects
+#   pull request   -> selects and runs the tests it affects, and measures the bench stages it
+#                     affects (`bench`: .github/workflows/bench.yml)
 # The graph lives in the Actions cache (embedded FalkorDB): no server, no secrets.
 on:
   push:
@@ -54,6 +55,7 @@ jobs:
     outputs:
       mode: ${{ steps.plan.outputs.mode }}       # all, some or none
       shards: ${{ steps.plan.outputs.shards }}   # the new runners: [] (in place), [1] ... [1, 2, 3, 4]
+      bench-stages: ${{ steps.bench.outputs.stages }}   # JSON list: the bench stages to measure
     permissions:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
@@ -81,6 +83,38 @@ jobs:
         if: github.event.action != 'closed'
         run: uv sync --frozen
 
+      # Recording coverage (not on a pull request) also runs the bench's stages, the `bench` runner of
+      # .auryn/tests.toml (benchmarks/ci/stage_cov.py): they need the bench's corpus, and their
+      # test-impact stages Go, a JDK and Maven -- as in bench.yml, with the same caches. A recording
+      # of every stage adds ~5 minutes (one native bench run builds the stages' snapshots, then each
+      # stage runs again from the one before's, four at a time).
+      - name: Install Go (the bench's test-impact stages)
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.25.x'
+          cache: false
+
+      - name: Install a JDK and Maven's cache (the bench's test-impact stages)
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00  # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: benchmarks/ci/corpus.py   # the Java project's pom is written there
+
+      - name: Restore the bench's corpus
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ~/bench-corpus
+          key: bench-corpus-${{ hashFiles('benchmarks/ci/corpus.py') }}
+
+      - name: Fetch the bench's corpus (pinned commits; cached after the first run)
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        run: python3 benchmarks/ci/corpus.py ~/bench-corpus
+
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
         uses: FalkorDB/auryn-test-impact@462a97ae73e6e697cc7a606d201c4cfdad04e4e0  # v1.9.0
@@ -90,6 +124,30 @@ jobs:
         with:
           auryn-version: 1.9.3   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
+
+      # The bench stages the `bench` job measures: those of the selection (the `bench` runner's ids),
+      # each with the stages that start from what it leaves; every stage when the selection can't be
+      # used or a file every stage runs on changed; none for a docs- or CI-only change.
+      - name: Pick the bench stages
+        id: bench
+        if: github.event_name == 'pull_request' && github.event.action != 'closed'
+        env:
+          TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}
+          ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
+          ACTION_OK: ${{ steps.auryn.outcome == 'success' }}
+          # a whole-suite selection only because of files other jobs need (the plugin's pyproject.toml):
+          # the rest of the selection, for the jobs those files don't concern
+          RUN_ALL_FILES: ${{ steps.auryn.outputs.run-all-files }}
+          SCOPED_TESTS_FILE: ${{ steps.auryn.outputs.scoped-tests-file }}
+          SCOPED_RUN_ALL: ${{ steps.auryn.outputs.scoped-run-all }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # the action fetched the base commit (without file contents: enough for a list of names)
+          stages=$(python3 .github/scripts/bench_stages.py --tests-file "$TESTS_FILE" --all "$ALL" \
+            --action-ok "$ACTION_OK" --run-all-files "$RUN_ALL_FILES" --scoped-tests-file "$SCOPED_TESTS_FILE" \
+            --scoped-run-all "${SCOPED_RUN_ALL:-false}" --base "$BASE" --head HEAD)
+          echo "stages=$stages" >> "$GITHUB_OUTPUT"
+          echo "Bench stages: $stages"
 
       - name: Plan the run
         id: plan
@@ -103,9 +161,11 @@ jobs:
           if [ "$ALL" = true ]; then
             echo "mode=all" >> "$GITHUB_OUTPUT"; sel=-
           else
-            # one id per line (ids can hold spaces: parameter cases), minus the excluded files
+            # one id per line (ids can hold spaces: parameter cases), minus the excluded files and the
+            # bench's stages (the `bench` job measures those)
             : > selected.txt
-            [ -s "$TESTS_FILE" ] && { grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true; }
+            [ -s "$TESTS_FILE" ] && { grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" \
+                                      | grep -v '^benchmarks/ci/' > selected.txt || true; }
             if [ -s selected.txt ]; then echo "mode=some" >> "$GITHUB_OUTPUT"; sel=selected.txt
             else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
           fi
@@ -181,6 +241,20 @@ jobs:
           echo "runner $SHARD: $(grep -c . "shards/$SHARD.txt") test ids or files"
           if [ -s "shards/$SHARD.txt" ]; then xargs -r -d '\n' -a "shards/$SHARD.txt" uv run pytest -n 2   # each worker runs its own embedded FalkorDB: more can exhaust memory (tests.yml)
           else echo "Nothing for this runner."; fi
+
+  # The bench gate (.github/workflows/bench.yml; its required check is `bench / bench`): the stages the
+  # selection reaches, measured on the PR and its base. Every stage when the selection didn't say
+  # (an empty output). In the merge queue nothing is measured -- the PR was, against its base -- but
+  # the check still reports, as the queue requires it.
+  bench:
+    needs: test-impact
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    uses: ./.github/workflows/bench.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      stages: ${{ github.event_name == 'merge_group' && '[]' || needs.test-impact.outputs.bench-stages || 'all' }}
 
   # The required check: the selection worked and every runner passed (none ran when nothing was affected).
   selected-tests:
