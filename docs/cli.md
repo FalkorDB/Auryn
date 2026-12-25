@@ -378,7 +378,9 @@ hash of its code with its own name masked out (`_body_hash`), and a resync that 
 re-attaches its marks and edges to the one new function with the same name (a signature change) or
 the same hash (a rename or move), renaming a test's runner ids to match. A rename together with an
 edit is a removed test and a new one. A test whose run failed keeps
-the coverage it had (a failed run stops early) and is selected again until it passes.
+the coverage it had (a failed run stops early) and is selected again until it passes. A test the
+recording saw (listed, ran or skipped) but found no function for in the graph is selected on every
+change (`no node in the graph`) until a recording finds its function.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a

@@ -1135,13 +1135,13 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
     if test_list:
         mrep = test_impact.mark_tests(graph, ids, str(root), project=project)
         click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
-                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
-                                         f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
+                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph, run "
+                                         f"on every change (e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
     if cov is None:
         return
     rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
-               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+               + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
     if second is not None:
         flagged = test_impact.mark_order_dependent(graph, cov, second, project=project)
         click.echo(f"{len(flagged['process'])} functions run once per process (a change runs every test); "
@@ -1232,7 +1232,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(res.unmeasured)} skipped every case (they run on every pull request until one runs)"
                   if res.unmeasured else "")
-               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+               + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
 
 
 def _git(root, *args, env: dict | None = None) -> str | None:

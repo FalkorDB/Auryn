@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import threading
+from collections.abc import Iterator
 from typing import NamedTuple
 
 from auryn.core.docstrings import leading_comment_from_source
@@ -137,9 +138,10 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
             for node in tree.body:
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     module.imports.extend(_imports(node, dotted, module.is_package))
-                elif isinstance(node, ast.ClassDef):
+            for node in _scope_defs(tree.body):
+                if isinstance(node, ast.ClassDef):
                     module.classes.append(_class(node, src, http_imports))
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                else:
                     module.functions.append(_function(node, src, http_imports=http_imports))
             module.calls = _module_calls(tree, http_imports)
             names, rebound = _bound_names(tree.body, module_scope=True)
@@ -302,6 +304,36 @@ def _decl_top_line(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) 
     return min([node.lineno, *(d.lineno for d in node.decorator_list)])
 
 
+_Def = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _scope_defs(body: list[ast.stmt]) -> Iterator[_Def]:
+    """The classes and functions a module or class body defines, in source order: its direct
+    children and those inside its `if`/`elif`/`else`, `try`/`except`/`else`/`finally`, `with` and
+    `match` blocks (`if not settings.TEST_SERVER_MODE: def test_x(): ...` defines a module-level
+    `test_x`). A def's own body is never entered -- its defs are nested ones (_nested_functions).
+    The typing-only branch of `if TYPE_CHECKING:` defines nothing at runtime and is skipped; its
+    `else:` is not. A name defined on two branches yields both defs, as two top-level defs do."""
+    for stmt in body:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield stmt
+        elif isinstance(stmt, ast.If):
+            if not _is_type_checking(stmt.test):
+                yield from _scope_defs(stmt.body)
+            yield from _scope_defs(stmt.orelse)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _scope_defs(stmt.body)
+            for handler in stmt.handlers:
+                yield from _scope_defs(handler.body)
+            yield from _scope_defs(stmt.orelse)
+            yield from _scope_defs(stmt.finalbody)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _scope_defs(stmt.body)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _scope_defs(case.body)
+
+
 def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = frozenset()) -> RawClass:
     cls = RawClass(
         name=node.name,
@@ -312,12 +344,13 @@ def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = froz
         source=src.segment(node),
         doc=src.leading_comment(_decl_top_line(node)),
     )
-    for stmt in node.body:
+    for stmt in _scope_defs(node.body):
         if isinstance(stmt, ast.ClassDef):
             cls.nested.append(_class(stmt, src, http_imports))
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        else:
             cls.methods.append(_function(stmt, src, in_class=True, http_imports=http_imports))
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+    for stmt in node.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             cls.class_attrs.append(
                 RawAttribute(stmt.target.id, ast.unparse(stmt.annotation), "class_body", True,
                              name_line=stmt.target.lineno, name_col=stmt.target.col_offset, bound=stmt.value is not None)

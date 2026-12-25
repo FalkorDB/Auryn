@@ -97,6 +97,7 @@ class Case:
     changeset: ChangeSet
     extra_baseline: dict[str, str] = field(default_factory=dict)
     xfail: str | None = None
+    expect: tuple[str, ...] = ()  # node ids the full graph must have (else the case proves nothing)
 
 
 def _edit(root: Path, rel: str, old: str, new: str) -> None:
@@ -107,6 +108,29 @@ def _edit(root: Path, rel: str, old: str, new: str) -> None:
 
 
 _SENT = "pkg/sentinel.py"
+
+_GUARDED = "pkg/guarded.py"
+_G = "python://equiv/module/pkg.guarded"
+_GUARDED_BASELINE = {
+    _GUARDED: (
+        "import os\n\n"
+        "if not os.environ.get('MODE'):\n"
+        "    def g1(x):\n        return x + 1\n\n"
+        "try:\n"
+        "    class K:\n"
+        "        if True:\n"
+        "            def m(self):\n                return g1(1)\n"
+        "except ImportError:\n    pass\n\n"
+        "if os.name == 'nt':\n"
+        "    def both(x):\n        return 'a'\n"
+        "else:\n"
+        "    def both(x):\n        return 'b'\n"
+    ),
+    "pkg/guser.py": (
+        "from pkg.guarded import K, both, g1, g2\n\n\n"
+        "def u():\n    return g1(1) + both(2) + g2(3) + K().m()\n"
+    ),
+}
 
 CASES: list[Case] = [
     Case("edit_body",
@@ -183,6 +207,24 @@ CASES: list[Case] = [
              "pkg/sub/__init__.py": "",
              "pkg/sub/mod.py": "class SubThing:\n    def x(self):\n        return 1\n",
          }),
+    # Defs under module- and class-level blocks (`if not settings.TEST_SERVER_MODE: def test_x()`)
+    # are the module's / class's: adding or removing one must re-emit what calls it, as for a top-level def.
+    Case("add_def_in_if",
+         lambda r: _edit(r, _GUARDED, "    def g1(x):", "    def g2(x):\n        return x\n\n    def g1(x):"),
+         ChangeSet(modified=[_GUARDED]),
+         extra_baseline=_GUARDED_BASELINE, expect=(f"{_G}.func.g1(x)", f"{_G}.func.g2(x)")),
+    Case("remove_def_in_if",  # g1 is called by guser
+         lambda r: _edit(r, _GUARDED, "    def g1(x):\n        return x + 1\n", "    pass\n"),
+         ChangeSet(modified=[_GUARDED]),
+         extra_baseline=_GUARDED_BASELINE, expect=(f"{_G}.class.k.method.m(self)",)),
+    Case("add_method_in_class_if",
+         lambda r: _edit(r, _GUARDED, "        def m(self):", "        def m2(self):\n                return 2\n\n            def m(self):"),
+         ChangeSet(modified=[_GUARDED]),
+         extra_baseline=_GUARDED_BASELINE, expect=(f"{_G}.class.k.method.m2(self)",)),
+    Case("edit_def_on_both_branches",
+         lambda r: _edit(r, _GUARDED, "return 'b'", "return 'bb'"),
+         ChangeSet(modified=[_GUARDED]),
+         extra_baseline=_GUARDED_BASELINE, expect=(f"{_G}.func.both(x)",)),
 ]
 
 
@@ -254,6 +296,7 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 pytest.fail(f"xfail scenario {case.id!r} unexpectedly PASSED -- gap may be fixed: {case.xfail}")
             pytest.xfail(f"{case.xfail}; divergences:\n" + "\n".join(problems))
         assert not problems, f"incremental != full for {case.id!r}:\n" + "\n".join(problems)
+        assert not set(case.expect) - {nid for _, nid in nf}, "the full graph lacks a node the case is about"
     finally:
         for g in (g_inc, g_full):
             try:

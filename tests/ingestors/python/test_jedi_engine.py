@@ -1228,3 +1228,38 @@ def test_import_of_a_root_package_reexport_binds_to_its_definition(tmp_path, ora
     assert {str(n.key["id"]) for n in _nodes(items) if str(n.key["id"]).startswith("extern://")} >= {
         "extern://python/json::dumps"}
     assert not [n for n in _nodes(items) if "missing" in str(n.key["id"])]
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_defs_under_module_and_class_level_blocks_are_nodes_jedi_resolves(tmp_path, oracle_kind):
+    """`if not settings.TEST_SERVER_MODE: def test_x(): ...` (moto) defines a module-level test: it
+    is a node, its calls resolve, and so does a call to it; a method under a class-level `if` too."""
+    modules = _materialize(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def put_object():\n    return 1\n",
+        "pkg/test_lib.py": (
+            "import os\n"
+            "from pkg.lib import put_object\n"
+            "\n"
+            "if not os.environ.get('SERVER_MODE'):\n"
+            "    def test_guarded():\n"
+            "        return put_object()\n"
+            "\n"
+            "try:\n"
+            "    class TestK:\n"
+            "        if True:\n"
+            "            def test_m(self):\n"
+            "                return test_guarded()\n"
+            "except ImportError:\n"
+            "    pass\n"
+        ),
+    })
+    oracle = (JediOracle(str(tmp_path), modules) if oracle_kind == "inline"
+              else build_precomputed_oracle(str(tmp_path), modules, workers=1))
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+    guarded = "python://demo/module/pkg.test_lib.func.test_guarded()"
+    method = "python://demo/module/pkg.test_lib.class.testk.method.test_m(self)"
+    assert _node(items, guarded) and _node(items, method)
+    calls = {(e.from_key["id"], str(e.to_key["id"])) for e in _edges_of(items, "CALLS")}
+    assert (guarded, "python://demo/module/pkg.lib.func.put_object()") in calls
+    assert (method, guarded) in calls
