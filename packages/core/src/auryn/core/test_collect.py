@@ -480,7 +480,7 @@ def _wanted(tests: set[str] | None):
     if tests is None:
         return lambda rid: True
     bare = {_bare_id(t) for t in tests}
-    # Python ids (`/` for a Windows `\\`), and folders: matched as the plugin does. Other runners'
+    # Python ids (`/` for a Windows `\`), and folders: matched as the plugin does. Other runners'
     # ids match exactly or by their case only (a Go package doesn't select its tests).
     py: set[str] = set()
     for t in tests:
