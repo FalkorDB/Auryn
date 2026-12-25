@@ -39,11 +39,10 @@ def _run(cwd: Path, args: list[str], env: dict | None = None) -> subprocess.Comp
 
 def _select(root: Path, ids: list[str], *extra: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """`tests-for --pytest-plugin` into a folder outside the project, then the recipe:
-    PYTHONPATH=DIR pytest -p auryn_select <the selection's files>."""
+    PYTHONPATH=DIR pytest -p auryn_select (extra: more options, or paths)."""
     plugin = root.parent / f"{root.name}-select"
     cli._write_pytest_plugin(str(plugin), ids)
-    files = (plugin / auryn_select.TEST_FILES_FILE).read_text().split()
-    return _run(cwd or root, ["-p", "auryn_select", *extra, *files], {"PYTHONPATH": str(plugin)})
+    return _run(cwd or root, ["-p", "auryn_select", *extra], {"PYTHONPATH": str(plugin)})
 
 
 def test_a_module_skipped_at_import_is_reported_and_the_rest_of_the_selection_runs(tmp_path):
@@ -59,6 +58,22 @@ def test_a_module_skipped_at_import_is_reported_and_the_rest_of_the_selection_ru
     assert "test_w" not in out.replace("deselected", "")       # not listed: deselected
     assert "1 passed, 1 skipped, 1 deselected" in out
     assert "no_such_module_auryn_1216" in out                  # the skip and its reason are reported
+    files = _select(root, ids, "-v", "tests/test_a.py", "tests/test_b.py")  # the files as arguments: the same
+    assert files.returncode == 0 and "1 passed, 1 skipped, 1 deselected" in files.stdout, files.stdout + files.stderr
+
+
+def test_only_the_selected_files_are_collected(tmp_path):
+    """A test file the selection doesn't name isn't even imported: an import that fails in this
+    environment there doesn't stop the selection, nor a folder of other tests."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN,
+                                     "tests/test_unrelated.py": "import no_such_module_auryn_1216\n",
+                                     "other/test_c.py": "import no_such_module_auryn_1216\n",
+                                     "tests/sub/test_d.py": "def test_d(): pass\n"})
+    res = _select(root, ["tests/test_b.py::test_y", "tests/sub"], "-v")   # a folder: every test in it
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "2 passed, 1 deselected" in out and "test_d PASSED" in out
+    assert _run(root, []).returncode == 2                        # unselected, pytest alone fails
 
 
 def test_every_selected_module_skipped_here_is_a_pass_not_exit_5(tmp_path):
@@ -152,20 +167,19 @@ def test_windows_separators_and_a_rootdir_below_the_repository(tmp_path):
     root = _project(tmp_path / "p", {"py/pytest.ini": "[pytest]\n", "py/tests/test_a.py": SKIPPED_AT_IMPORT,
                                      "py/tests/test_b.py": PLAIN})
     ids = ["py\\tests\\test_b.py::test_y", ".\\py\\tests\\test_a.py::test_x", "./py/tests/test_a.py::test_z"]
-    res = _select(root, ids, "-v")                               # run from the repository's root
+    res = _select(root, ids, "-v", "py")                         # from the repository's root, pytest given the folder
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
-    assert "tests/test_b.py::test_y PASSED" in out and "1 passed, 1 skipped, 1 deselected" in out
-    # from the runner's folder, with its own files
-    plugin = root.parent / f"{root.name}-select"
-    res = _run(root / "py", ["-p", "auryn_select", "tests/test_b.py"], {"PYTHONPATH": str(plugin)})
-    assert res.returncode == 0 and "1 passed, 1 deselected" in res.stdout, res.stdout + res.stderr
+    assert "test_y PASSED" in out and "1 passed, 1 skipped, 1 deselected" in out
+    res = _select(root, ids, "-v", cwd=root / "py")              # from the runner's folder
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "test_y PASSED" in out and "1 passed, 1 skipped, 1 deselected" in out, out
 
 
 def test_a_missing_selection_is_an_error(tmp_path):
     root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
     cli._write_pytest_plugin(str(tmp_path / "sel"), ["tests/test_b.py::test_y"])
-    res = _run(root, ["-p", "auryn_select", "tests/test_b.py"],
+    res = _run(root, ["-p", "auryn_select"],
                {"PYTHONPATH": str(tmp_path / "sel"), "AURYN_TESTS_FILE": str(tmp_path / "nope.txt")})
     assert res.returncode == 4 and "can't read the selection" in res.stdout + res.stderr
 

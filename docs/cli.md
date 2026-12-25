@@ -488,28 +488,30 @@ repositories, `--project` (default: the registered project, else the folder's na
 changes only, as a pull request shows them.
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
-library only), the selection (`auryn_tests.txt`) and its Python test files (`auryn_test_files.txt`),
-for a CI job that runs the tests in the project's environment, without Auryn. Pass pytest the
-**files** and let the plugin keep the selected tests:
+library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
+(`auryn_test_files.txt`), for a CI job that runs the tests in the project's environment, without
+Auryn. Run pytest as usual, without the ids, and let the plugin keep the selected tests:
 
 ```bash
 auryn tests-for --merge-base origin/main --pytest-plugin /tmp/sel   # exit 3: run every test instead
-PYTHONPATH=/tmp/sel xargs -r -d '\n' -a /tmp/sel/auryn_test_files.txt pytest -p auryn_select
+PYTHONPATH=/tmp/sel pytest -p auryn_select
 ```
 
 Passing the ids themselves (`pytest <ids>`, `pytest @file`) stops pytest with "found no collectors"
 (exit 4) when two ids come from a module skipped at import in that job (`pytest.importorskip` of an
-optional dependency the recording environment had), and the rest of the list never runs. With the
-plugin, such a module is reported as skipped. The plugin deselects every collected test the selection
-doesn't list (reported as deselected), with the rules of `coverage collect --tests`: an id keeps its
-test with all its parameter cases (`f.py::test_x[1]` keeps `f.py::test_x[2]`), a class or a file id
-every test in it; brackets in folder names are fine, and an id matches with `/` or `\` and from the
-repository's root or pytest's rootdir. When the selection names tests but none runs here (all of
-them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection error or a
-failing test still fails. The ids never reach a command line, so thousands of them are fine; only
-the unique files do. `$AURYN_TESTS_FILE` points it at another list; a missing list is an error (exit 4).
-Every test must run (exit 3): the lists are empty. The FalkorDB/auryn-test-impact action exposes the
-folder as its `pytest-plugin-dir` output.
+optional dependency the recording environment had), and the rest of the list never runs. The plugin
+collects only the selected test files (others aren't imported) and deselects every collected test
+the selection doesn't list (reported as deselected), so such a module is reported as skipped. It
+matches with the rules of `coverage collect --tests`, which uses the same plugin: an id keeps its
+test with all its parameter cases (`f.py::test_x[1]` keeps `f.py::test_x[2]`), a class, file or
+folder id every test in it; brackets in folder names are fine, and an id matches with `/` or `\`
+and from the repository's root or pytest's rootdir. When the selection names tests but none runs
+here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
+error or a failing test still fails. The ids never reach a command line, so thousands of them are
+fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
+the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
+is an error (exit 4). When every test must run (exit 3) the lists are empty. The
+FalkorDB/auryn-test-impact action exposes the folder as its `pytest-plugin-dir` output.
 
 `--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
 that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),

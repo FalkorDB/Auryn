@@ -1309,8 +1309,8 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
 @click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
               help="Also write, into DIR, a pytest plugin (auryn_select.py, standard library only) with the "
                    "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
-                   "the tests where Auryn isn't installed: `PYTHONPATH=DIR pytest -p auryn_select <the files>`. "
-                   "pytest collects the files and the plugin keeps only the selected tests, so a module "
+                   "the tests where Auryn isn't installed: `PYTHONPATH=DIR pytest -p auryn_select`. It "
+                   "collects only the selected files and keeps only the selected tests, so a module "
                    "skipped at import is reported as skipped. Empty lists when every test must run.")
 @_project_option
 @_conn_options

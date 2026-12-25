@@ -1,17 +1,20 @@
 """A pytest plugin that runs only the selected tests: `auryn tests-for --pytest-plugin DIR` writes
 this file to DIR, beside the selection (`auryn_tests.txt`) and its test files
 (`auryn_test_files.txt`). Standard library only: it runs in the project's environment, where Auryn
-usually isn't installed.
+usually isn't installed. pytest 7 or newer.
 
-    PYTHONPATH=DIR pytest -p auryn_select $(cat DIR/auryn_test_files.txt)
+    PYTHONPATH=DIR pytest -p auryn_select
 
-pytest collects the selected test files and the plugin deselects every test the selection doesn't
-list, so a module skipped at import (`pytest.importorskip`, an optional dependency this environment
-lacks) is reported as skipped instead of stopping the run with "found no collectors", and the ids
-never pass through a command line. A listed id keeps:
+Run pytest as the job always does, without the test ids: the plugin collects only the selected test
+files (every other test file and folder is ignored, so nothing else is imported) and deselects every
+collected test the selection doesn't list. A module skipped at import (`pytest.importorskip`, an
+optional dependency this environment lacks) is then reported as skipped, where pytest given the
+ids stops with "found no collectors"; and the ids never pass through a command line (no length
+limit, no `[...]` in a path argument, which pytest 9 refuses). Paths given to pytest still work:
+the plugin narrows what they collect. A listed id keeps:
 
 - that test, with all its parameter cases (`f.py::test_x[1]` keeps `f.py::test_x[2]` too);
-- a test class's or a file's every test (`f.py::TestX`, `f.py`).
+- every test of a class, a file or a folder (`f.py::TestX`, `f.py`, `tests/unit`).
 
 Ids are repository-relative (`/` on every platform). pytest's node ids are relative to its rootdir,
 which can be a folder below the repository: a test matches by either. When the selection names tests
@@ -72,9 +75,13 @@ def selected_files(ids) -> list[str]:
 
 
 def _keeps(whole: set[str], key: str) -> bool:
-    """The test, its class or its file is listed (`whole` holds the listed ids without cases)."""
+    """The test, its class, its file or a folder above it is listed (`whole` holds the listed ids
+    without cases)."""
     parts = bare(key).split("::")
-    return any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1))
+    if any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1)):
+        return True
+    folders = parts[0].split("/")
+    return any("/".join(folders[:n]) in whole for n in range(1, len(folders)))
 
 
 def _repo_root(start: str) -> str | None:
@@ -93,20 +100,22 @@ def _keys(item, roots: list[str]) -> set[str]:
     """The ids `item` may be listed under: its node id (rootdir-relative), and its file's path
     relative to the repository and to where pytest was started, with the rest of the node id."""
     nodeid = normalize(item.nodeid)
-    keys = {nodeid}
-    path = getattr(item, "path", None) or getattr(item, "fspath", None)
+    path = getattr(item, "path", None)
     if path is None:
-        return keys
+        return {nodeid}
     _, sep, rest = nodeid.partition("::")
+    return {nodeid} | {rel + sep + rest for rel in _rel(path, roots)}
+
+
+def _rel(path, roots: list[str]):
+    """`path` relative to each root it is under, with `/`."""
     for root in roots:
         try:
             rel = os.path.relpath(str(path), root)
         except ValueError:  # another drive (Windows)
             continue
-        rel = rel.replace(os.sep, "/")
-        if rel != ".." and not rel.startswith("../"):
-            keys.add(rel + sep + rest)
-    return keys
+        if rel != ".." and not rel.startswith(".." + os.sep):
+            yield rel.replace(os.sep, "/")
 
 
 def pytest_configure(config):
@@ -117,7 +126,38 @@ def pytest_configure(config):
         import pytest
 
         raise pytest.UsageError(f"auryn_select: can't read the selection {path}: {e}") from e
-    _state.update(path=path, ids=ids, whole={bare(t) for t in ids})
+    roots: list[str] = []  # the repository's root, pytest's rootdir, where pytest was started
+    for start in (str(config.rootpath), str(config.invocation_params.dir)):
+        for root in (_repo_root(start), os.path.abspath(start)):
+            if root and root not in roots:
+                roots.append(root)
+    paths = {t.split("::", 1)[0] for t in ids}  # the selected files (or folders)
+    folders = {"."}
+    for p in paths:
+        parts = p.split("/")
+        folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
+    _state.update(path=path, ids=ids, whole={bare(t) for t in ids}, roots=roots, paths=paths, folders=folders)
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Leave out a test file the selection doesn't name, and a folder holding none (a folder
+    the selection names is collected whole). None: pytest's own rules decide."""
+    if "paths" not in _state:
+        return None
+    rels = list(_rel(collection_path, _state["roots"]))
+    if not rels:
+        return None  # outside the repository: not ours to judge
+    paths = _state["paths"]
+    for r in rels:
+        parts = r.split("/")
+        if any("/".join(parts[:n]) in paths for n in range(1, len(parts) + 1)):
+            return None  # selected, or inside a selected folder
+    if collection_path.is_dir():
+        return None if any(r in _state["folders"] for r in rels) else True
+    name = collection_path.name
+    if name.endswith(".py") and name not in ("conftest.py", "__init__.py"):
+        return True
+    return None  # another kind of file: its tests, if any, are deselected item by item
 
 
 def pytest_report_header(config):
@@ -129,12 +169,7 @@ def pytest_report_header(config):
 def pytest_collection_modifyitems(session, config, items):
     if "whole" not in _state:
         return
-    whole = _state["whole"]
-    roots: list[str] = []
-    for start in (str(config.rootpath), str(config.invocation_params.dir)):
-        for root in (_repo_root(start), os.path.abspath(start)):
-            if root and root not in roots:
-                roots.append(root)
+    whole, roots = _state["whole"], _state["roots"]
     kept, dropped = [], []
     for item in items:
         (kept if any(_keeps(whole, k) for k in _keys(item, roots)) else dropped).append(item)
