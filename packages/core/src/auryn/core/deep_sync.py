@@ -15,7 +15,8 @@ from __future__ import annotations
 
 DEEP_BLIND_PROP = "_deep_blind"
 """Hidden edge property a fast pass sets on a name-CALLS edge whose call the deep indexer cannot see
-(scip-typescript records no occurrence for `super(...)`): the overlay never retires such an edge, since no
+(scip-typescript records no occurrence for `super(...)`, and reports a class component's JSX tag as the class
+symbol, never as a call to its `render`): the overlay never retires such an edge, since no
 deep edge can replace it. Its per-caller by-name rule would otherwise drop it whenever deep identified
 another call of the same target name in that caller. Hidden (`_`-prefixed) like all resync bookkeeping;
 a producer writes it as None when unset, so a resync clears a stale flag."""
