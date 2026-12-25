@@ -222,7 +222,8 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
     In a shared graph the linkage pass may have folded that placeholder into another project's
     definition, whose dotted path is the same or differs by leading components. Its key is then that
     definition's, but the last component is still `newmod`: those edges are found by the name of the
-    module they lead to. Only this project's importers are read.
+    module they lead to. Forgetting that other project demotes the edge to a placeholder with the
+    module's name but no dotted path, which matches too. Only this project's importers are read.
 
     Returns nothing, after one id lookup, when every emitted module is already in the graph."""
     new = {resolution._scope_id(proj_id, m): m.dotted for m in emit_raws if m.parse_ok and m.dotted}
@@ -264,7 +265,9 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
                 {"names": list(by_name), "own": own},
                 "names",
             ):
-                if not mid.startswith(own) and any(_may_be_folded(dotted, path) for dotted in by_name[name]):
+                # a placeholder demoted by forgetting its project has no dotted path; its name matched
+                if not mid.startswith(own) and (
+                        path is None or any(_may_be_folded(dotted, path) for dotted in by_name[name])):
                     out.add(xid)
     out |= {xid for (xid,) in ro_rows_chunked(
         writer,

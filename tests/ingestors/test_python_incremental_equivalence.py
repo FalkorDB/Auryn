@@ -30,6 +30,7 @@ from uuid import uuid4
 import pytest
 
 from auryn.core.graph_client import GraphWriter
+from auryn.core.lifecycle import execute_forget, plan_forget
 from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.python.file_parser import parse_module
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, sync_at
@@ -457,6 +458,38 @@ def test_a_new_module_reemits_importers_bound_to_another_project(
         ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
         assert not problems, "incremental != full (importer bound to another project):\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_a_new_module_reemits_importers_left_on_a_forgotten_projects_placeholder(falkordb_connection, tmp_path):
+    """Forgetting the project an importer was bound to demotes its edge to a placeholder with a name
+    but no dotted path. Adding the module here must still find that importer."""
+    root, other = tmp_path / "app", tmp_path / "other"
+    _write(root, {"pkg/__init__.py": "", "user.py": "from pkg.newmod import Thing\n\n\nclass Sub(Thing):\n    pass\n"})
+    _write(other, {"pkg/newmod.py": _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_forgot_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_forgot_full_{uuid4().hex}")
+    try:
+        other_src = LocalDirectorySource(other)
+        for g in (g_inc, g_full):
+            sync_at(GraphWriter(g), GitPythonProjectConfig(repo_uri="test://other", project_name="other"),
+                    other_src, other_src.tree_sha(), None, engine="ast")
+            _full(g, root)
+            execute_forget(falkordb_connection, plan_forget(falkordb_connection, g.name, "other"))
+        _write(root, {"pkg/newmod.py": _NEWMOD})
+        _incremental(g_inc, root, ChangeSet(added=["pkg/newmod.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (importer left on a demoted placeholder):\n" + "\n".join(problems)
+        assert any("EXTENDS" in str(e) for e in ei), "Sub extends the added module's Thing"
     finally:
         for g in (g_inc, g_full):
             try:
