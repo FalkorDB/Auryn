@@ -804,12 +804,13 @@ del _auryn
 """
 
 
-def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]]) -> set[str]:
+def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]], combined: bool = True) -> set[str]:
     """The children plugin's files -> the tests (pytest node ids) that started a Python process
     whose coverage didn't come back: under a context of the test, fewer children of some process
     saved their coverage than it started -- matched by the process that started them, so a Python
     started through a shell (counted by no one) can't stand in for a lost one. A shared fixture's
-    context is each of its users'."""
+    context is each of its users'. Not `combined` (the children's data couldn't be folded into the
+    run's): every test that started one."""
     started: dict[tuple[str, int], int] = defaultdict(int)
     saved: dict[tuple[str, int], int] = defaultdict(int)
     folder, base = os.path.split(prefix)
@@ -827,21 +828,23 @@ def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]])
                         saved[key] += 1
     out: set[str] = set()
     for (ctx, by), n in started.items():
-        if saved.get((ctx, by), 0) < n:
+        if not combined or saved.get((ctx, by), 0) < n:
             out |= {ctx.rsplit("|", 1)[0]} | (fixtures[ctx][1] if ctx in fixtures else set())
     return out
 
 
-def _combine_children(py: list[str], cwd: str, env: dict, data: str, timeout: int | None, log) -> None:
+def _combine_children(py: list[str], cwd: str, env: dict, data: str, timeout: int | None, log) -> bool:
     """Fold into the run's data file the child processes' parallel data files pytest-cov left
-    (it combines those written before it ends; a child may outlive it)."""
+    (it combines those written before it ends; a child may outlive it). False if that failed."""
     folder, base = os.path.split(data)
     left = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(base + "."))
     if not left:
-        return
+        return True
     res = _sh(py + ["-m", "coverage", "combine", "--append", "-q", *left], cwd, env, timeout)
     if res.returncode != 0:
-        log(f"  couldn't combine the coverage of {len(left)} child processes: {_tail(res.stderr or res.stdout, 3)}")
+        log(f"  couldn't combine the coverage of {len(left)} child processes ({_tail(res.stderr or res.stdout, 3)}): "
+            "the tests that started processes run on every change")
+    return res.returncode == 0
 
 
 def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
@@ -1022,7 +1025,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
-        _combine_children(py, cwd, env, data, r.timeout, log)
+        combined = _combine_children(py, cwd, env, data, r.timeout, log)
         rep = _coverage_report(py, cwd, env, data, js, tmp, r.timeout, r.jobs or os.cpu_count() or 1)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
@@ -1030,7 +1033,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed), r.root)
-        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(children_out, users))
+        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(children_out, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)

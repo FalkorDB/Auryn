@@ -123,6 +123,9 @@ def test_plain():
 def test_pool():  # leaving `with` terminates the workers, some still starting, some saving
     with multiprocessing.get_context("spawn").Pool(4) as pool:
         assert pool.map(lib.in_pool, range(8)) == [x * 2 for x in range(8)]
+        if sys.platform == "win32":  # TerminateProcess: no process saves anything there
+            pool.close()
+            pool.join()
 
 
 POOL = []
@@ -299,7 +302,9 @@ def test_the_mark_goes_once_a_recording_measures_the_test_whole(graph, tmp_path)
     assert test_impact.unrecorded_children(graph) == MARKED[:3]
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(18, 18)]}, source_root=str(root))
     assert sel.tests[T + "test_unmeasured"] != [UNRECORDED] and sel.tests[T + "test_killed"] == [UNRECORDED]
-    # a test the whole suite no longer lists loses its mark with it
+    # a test the whole suite no longer lists loses its mark with it; so does a dropped parameter case
     tests.write_text(tests.read_text().replace("def test_killed", "def _killed"))
+    test_impact._update_project_tests(graph, None, "_unrecorded_children", [T + "test_case[gone]"], [])
+    assert T + "test_case[gone]" in test_impact.unrecorded_children(graph)
     _record(graph, root)
     assert test_impact.unrecorded_children(graph) == []

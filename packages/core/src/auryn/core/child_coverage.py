@@ -87,7 +87,7 @@ def start(ctx):
     except Exception:
         return False
     _started.clear()  # counted by the process this one forked from, not by this one
-    _st.update(cov=cov, pid=os.getpid(), ctx=ctx, key=ctx, ppid=os.getppid(), done=False, cfg=cfg,
+    _st.update(cov=cov, pid=os.getpid(), ctx=ctx, ctxs=[ctx], ppid=os.getppid(), done=False, cfg=cfg,
                part=part + "." + suffix, final=cfg["data"] + "." + suffix)
     return True
 
@@ -102,6 +102,9 @@ def enter(ctx):
     except Exception:
         return
     _st["ctx"] = os.environ[CTX] = ctx
+    if ctx not in _st["ctxs"]:  # a later test's task: it counts on this worker's save too
+        _st["ctxs"].append(ctx)
+        _record({"ctx": ctx, "started": 1, "by": _st["ppid"]})
 
 
 class InContext:
@@ -149,7 +152,8 @@ def _save(cov):
             os.replace(_st["part"], _st["final"])
     except Exception:
         return
-    _record({"ctx": _st["key"], "by": _st["ppid"]})
+    for ctx in _st["ctxs"]:
+        _record({"ctx": ctx, "by": _st["ppid"]})
 
 
 def _record(rec):
@@ -222,7 +226,7 @@ def _patch_bootstrap():
                     cur.stop()
                 if ctx and ctx != _st["ctx"]:
                     cov.switch_context(ctx)
-                    _st["ctx"] = _st["key"] = ctx
+                    _st["ctx"], _st["ctxs"] = ctx, [ctx]
             except Exception:
                 pass
             ours = True
@@ -275,10 +279,13 @@ def _first_word(args):
         return os.fsdecode(args) if isinstance(args, os.PathLike) else None
 
 
-def is_python(args, executable=None, cwd=None, env=None) -> bool:
+def is_python(args, executable=None, cwd=None, env=None, shell=False) -> bool:
     """Whether a `subprocess.Popen(args, executable=..., cwd=..., env=...)` starts a Python: this
     interpreter, a `python*` / `pypy*` / `py` program, or (POSIX) a script whose `#!` line names
-    one, found as Popen finds it (a relative path from `cwd`, a bare name on `env`'s PATH)."""
+    one, found as Popen finds it (a relative path from `cwd`, a bare name on `env`'s PATH). Not
+    through a shell: the Python it runs is the shell's child, measured as any is, not counted."""
+    if shell and executable is None:
+        return False
     try:
         prog = os.fsdecode(executable) if executable is not None else _first_word(args)
     except TypeError:
@@ -348,7 +355,7 @@ def _wrap_starts():
         orig_init(self, args, *a, **kw)
         if CFG in os.environ and os.environ.get(CTX):
             executable = kw.get("executable", a[1] if len(a) > 1 else None)
-            if is_python(args, executable, kw.get("cwd"), kw.get("env")):
+            if is_python(args, executable, kw.get("cwd"), kw.get("env"), kw.get("shell", False)):
                 _count()
     start._auryn = __init__._auryn = True
     process.BaseProcess.start = start

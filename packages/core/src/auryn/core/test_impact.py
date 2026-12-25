@@ -573,7 +573,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
                     project: str | None = None, durations: dict[str, float] | None = None,
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
-                    unrecorded: Iterable[str] = ()) -> IngestReport:
+                    unrecorded: Iterable[str] | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -601,7 +601,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 
     `unrecorded` (runner ids, a parameter case's own): tests seen to start a process whose coverage
     wasn't recorded (`unrecorded_children`). A test (case) this coverage has lose its mark; one it
-    hasn't, or ran skipped, keeps it."""
+    hasn't, or ran skipped, keeps it. None: the coverage doesn't tell (a report read, not recorded
+    by `coverage collect`): the marks stay as they are."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -646,7 +647,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     seen = {_PARAMS.sub("", r) for r in coverage} | ran_ids | skipped_ids
     _update_unknown_tests(graph, project, unknown, seen)
     # by case: a case run measured whole says nothing of another, run or not
-    _update_project_tests(graph, project, "_unrecorded_children", unrecorded, set(coverage) - set(unmeasured))
+    if unrecorded is not None:
+        _update_project_tests(graph, project, "_unrecorded_children", unrecorded, set(coverage) - set(unmeasured))
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
@@ -795,6 +797,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     the list is only some of the runners' (another runner's tests, in the same language, are
     missing from it, not gone)."""
     spans = callable_spans(graph, project)
+    runner_ids = list(runner_ids)
     listed = TestList(runner_ids, _TestResolver(graph, spans, source_root, project), spans)
     rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
     rows = [{"id": n, "test_ids": sorted(r)} for n, r in listed.by_node.items()]
@@ -819,9 +822,10 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     gone = [r for r in unknown_tests(graph, project)
             if unmark and r not in listed.id_set and _speaks_for(listed, r)]
     _update_unknown_tests(graph, project, listed.unresolved, [*listed.ids, *gone])
+    # a marked case the whole list no longer has (a parameter case dropped) goes, its test listed or not
+    every = set(runner_ids)
     _update_project_tests(graph, project, "_unrecorded_children", (), [
-        r for r in unrecorded_children(graph, project)
-        if unmark and _PARAMS.sub("", r) not in listed.id_set and _speaks_for(listed, r)])
+        r for r in unrecorded_children(graph, project) if unmark and r not in every and _speaks_for(listed, r)])
     _stamp_body_hashes(graph, listed.by_node)
     return rep
 
