@@ -1221,7 +1221,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     complete = not only and tests is None
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
-                                      unmeasured=res.unmeasured, measured=res.measured)
+                                      unmeasured=res.unmeasured, measured=res.measured,
+                                      unrecorded=res.unrecorded)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -1232,6 +1233,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(res.unmeasured)} skipped every case (they run on every pull request until one runs)"
                   if res.unmeasured else "")
+               + (f"; {len(res.unrecorded)} started processes whose coverage wasn't recorded (they run on every "
+                  "pull request)" if res.unrecorded else "")
                + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
 
 

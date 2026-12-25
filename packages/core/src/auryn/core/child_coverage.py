@@ -1,0 +1,308 @@
+"""Credit the code a test runs in a child process to that test (issue #1218): a `multiprocessing`
+child (spawn, forkserver or fork: `torch.multiprocessing.spawn`, a `ProcessPoolExecutor`), or a
+Python started by `subprocess` (`subprocess.run([sys.executable, ...])`, a console script).
+
+Like `coverage_reader`, it runs under the PROJECT's Python, with no Auryn imports: `coverage
+collect` copies it next to its pytest plugins as `auryn_childcov.py`, which a plugin of the test run
+(`-p auryn_children`) imports, and puts a `sitecustomize.py` beside it that calls `child_main()` in
+every Python started from the run (the folder is on $PYTHONPATH, which children inherit).
+
+In the test run, at its first test (not in an xdist controller, which runs none), `arm()` exports
+$AURYN_COV_CHILD: where and how the run measures (its data file, source, branch, omit), read off
+the Coverage pytest-cov started. The fixture plugin keeps $AURYN_COV_CONTEXT at the context
+coverage records under (`<test>|setup`, `|run`, `|teardown`, a shared fixture's own). A Python
+started then measures itself from its first line, under that context: its data goes to a
+parallel data file beside the run's (`.coverage.<host>.<pid>.<n>`, written under another name and
+renamed, so a child killed mid-write leaves nothing half-written to combine), which pytest-cov
+combines at the end of the run (and `coverage collect` after it, for any it left). A
+multiprocessing child takes the context of the test that started it (`Process.start`), even from
+a forkserver started by an earlier test; a forked one stops the tracer it inherited and measures
+afresh, saving before `os._exit`. A SIGTERM (`terminate()`) saves too, where the process has no
+handler of its own.
+
+What can't be measured that way -- a child of another Python whose coverage.py differs, one
+started with `-E`/`-I` or an environment without these variables, one killed, one that never
+exits -- is told apart: the test run counts, per context, the Python children it starts (every
+`Process.start`, every `subprocess.Popen` of a Python: the interpreter, `python*`, or a script
+whose `#!` names one), and each child that saved its coverage writes its context to
+$AURYN_COV_CHILD's `out` file. A context with fewer saved than started belongs to a test whose
+coverage is incomplete: `coverage collect` marks it to run on every change. A non-Python child
+(git, a compiler) runs none of the project's Python; a Python it starts in turn inherits the
+environment and is measured.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+
+CFG = "AURYN_COV_CHILD"       # json: how the test run measures, while it records per-test contexts
+CTX = "AURYN_COV_CONTEXT"     # the context coverage records under now, in the test run
+_POPEN_CORE = ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COV_CORE_BRANCH", "COV_CORE_CONTEXT")
+
+_st = {"cov": None, "pid": None, "ctx": None, "done": True, "cfg": None, "part": None, "final": None}
+_started: dict = {}           # test run: context -> Python children started under it
+_PY = re.compile(r"(python|pypy|py)[0-9.]*w?(\.exe)?$")
+
+
+def _cfg():
+    raw = os.environ.get(CFG)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+# -- in a child --------------------------------------------------------------------------------
+def start(ctx):
+    """Measure this process under `ctx` from here on: True if it does. Whatever Coverage runs now
+    stops first -- inherited through a fork, or another starter's (pytest-cov's .pth, coverage's
+    own subprocess or multiprocessing support), which would record the child under no test."""
+    cfg = _cfg()
+    if cfg is None:
+        return False
+    try:
+        import random
+        import socket
+
+        import coverage
+        if coverage.__version__ != cfg["version"]:  # another Python's: its data might not combine
+            return False
+        cur = coverage.Coverage.current()
+        if cur is not None:
+            cur.stop()
+        suffix = "%s.%d.%06d" % (socket.gethostname(), os.getpid(), random.randint(0, 999999))
+        part = cfg["data"] + "-auryn"
+        cov = coverage.Coverage(data_file=part, data_suffix=suffix, config_file=False, source=cfg["source"],
+                                branch=cfg["branch"], omit=cfg["omit"] or None)
+        cov._warn = lambda *a, **k: None  # no "no data collected" in the child's own stderr
+        cov.start()
+        if ctx:
+            cov.switch_context(ctx)
+    except Exception:
+        return False
+    _st.update(cov=cov, pid=os.getpid(), ctx=ctx, done=False, cfg=cfg,
+               part=part + "." + suffix, final=cfg["data"] + "." + suffix)
+    return True
+
+
+def finish():
+    """Save this process's coverage, once, then say so in the run's `out` file."""
+    cov = _st["cov"]
+    if cov is None or _st["done"] or _st["pid"] != os.getpid():
+        return
+    _st["done"] = True
+    try:
+        cov.stop()
+        cov.save()
+        data = cov.get_data()
+        close = getattr(data, "close", None) or getattr(data, "_reset", None)  # Windows renames no open file
+        if close is not None:
+            close()
+        if os.path.exists(_st["part"]):
+            os.replace(_st["part"], _st["final"])
+    except Exception:
+        return
+    if _st["ctx"]:
+        try:
+            with open("%s.c%d" % (_st["cfg"]["out"], os.getpid()), "a") as fh:
+                fh.write(json.dumps({"ctx": _st["ctx"]}) + "\n")
+        except OSError:
+            pass
+
+
+def _on_sigterm():
+    """Save on SIGTERM (`terminate()`), then die of it, where the process has no handler of its own."""
+    if os.name == "nt":  # TerminateProcess: no handler runs
+        return
+    import signal
+    import threading
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        return
+
+    def handler(signum, frame):
+        finish()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+    signal.signal(signal.SIGTERM, handler)
+
+
+def _patch_bootstrap():
+    """A multiprocessing child measures under its starter's context, and saves before `os._exit`."""
+    import multiprocessing
+    from multiprocessing import process
+    orig = process.BaseProcess._bootstrap
+    if getattr(orig, "_auryn", False):
+        return
+    # coverage's own `concurrency = multiprocessing` patches it again in a spawned child (its
+    # Stowaway, unpickled with the child's preparation data), replacing this patch with one that
+    # records under no test: it is told it has patched already
+    setattr(multiprocessing, "_coverage$patched", True)
+
+    def _bootstrap(self, *args, **kwargs):
+        inner = orig
+        mp = sys.modules.get("coverage.multiproc")  # coverage's own `concurrency = multiprocessing`
+        if mp is not None and orig is getattr(getattr(mp, "ProcessWithCoverage", None), "_bootstrap", None):
+            inner = mp.original_bootstrap
+        if _cfg() is None:
+            return inner(self, *args, **kwargs)
+        ctx = getattr(self, "_auryn_ctx", None)
+        if ctx is None:
+            ctx = os.environ.get(CTX, "")
+        cov = _st["cov"]
+        if cov is not None and _st["pid"] == os.getpid() and not _st["done"]:  # spawned: measuring already
+            try:
+                import coverage
+                cur = coverage.Coverage.current()
+                if cur is not None and cur is not cov:  # coverage's multiprocessing child, on top of ours
+                    cur.stop()
+                if ctx and ctx != _st["ctx"]:
+                    cov.switch_context(ctx)
+                    _st["ctx"] = ctx
+            except Exception:
+                pass
+            ours = True
+        else:  # forked (from the test run, or a forkserver): the tracer it inherited isn't its own
+            ours = start(ctx)
+            if ours:
+                _on_sigterm()
+        try:
+            return inner(self, *args, **kwargs)
+        finally:
+            if ours:
+                finish()
+    _bootstrap._auryn = True
+    process.BaseProcess._bootstrap = _bootstrap
+
+
+def child_main():
+    """sitecustomize: in a Python started while a test runs, measure it under that test."""
+    if _cfg() is None:
+        return
+    if start(os.environ.get(CTX, "")):
+        import atexit
+        atexit.register(finish)
+        _on_sigterm()
+    try:
+        _patch_bootstrap()
+    except Exception:
+        pass
+
+
+# -- in the test run ---------------------------------------------------------------------------
+def _count():
+    ctx = os.environ.get(CTX)
+    if ctx and CFG in os.environ:
+        _started[ctx] = _started.get(ctx, 0) + 1
+    return ctx
+
+
+def _first_word(args):
+    if isinstance(args, (str, bytes)):
+        words = os.fsdecode(args).split()
+        return words[0].strip("\"'") if words else None
+    try:
+        return os.fsdecode(args[0]) if len(args) else None
+    except (TypeError, IndexError):
+        return os.fsdecode(args) if isinstance(args, os.PathLike) else None
+
+
+def is_python(args, executable=None) -> bool:
+    """Whether a `subprocess.Popen(args, executable=...)` starts a Python: this interpreter, a
+    `python*` / `pypy*` / `py` program, or (POSIX) a script whose `#!` line names one."""
+    try:
+        prog = os.fsdecode(executable) if executable is not None else _first_word(args)
+    except TypeError:
+        return False
+    if not prog:
+        return False
+    if _PY.match(os.path.basename(prog).lower()):
+        return True
+    try:
+        if os.path.realpath(prog) == os.path.realpath(sys.executable):
+            return True
+        if os.name == "nt":
+            return False
+        import shutil
+        path = prog if os.sep in prog else shutil.which(prog)
+        if not path:
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(256)
+        return head.startswith(b"#!") and b"python" in head.split(b"\n", 1)[0]
+    except (OSError, ValueError):
+        return False
+
+
+def _wrap_starts():
+    import subprocess
+    from multiprocessing import process
+    if getattr(process.BaseProcess.start, "_auryn", False):
+        return
+    orig_start, orig_init = process.BaseProcess.start, subprocess.Popen.__init__
+
+    def start(self):
+        ctx = os.environ.get(CTX)
+        if ctx is not None and CFG in os.environ:
+            try:
+                self._auryn_ctx = ctx  # pickled to a spawned or forkserver child with the process
+            except Exception:
+                pass
+        res = orig_start(self)
+        _count()
+        return res
+
+    def __init__(self, args, *a, **kw):
+        orig_init(self, args, *a, **kw)
+        if CFG in os.environ and os.environ.get(CTX):
+            executable = kw.get("executable", a[1] if len(a) > 1 else None)
+            if is_python(args, executable):
+                _count()
+    start._auryn = __init__._auryn = True
+    process.BaseProcess.start = start
+    subprocess.Popen.__init__ = __init__
+
+
+def setup(config):
+    """The test run's plugin, at configure: count the children its tests start."""
+    _st["invocation"] = str(getattr(getattr(config, "invocation_params", None), "dir", None) or os.getcwd())
+    _st["data"] = os.path.abspath(os.environ.get("COVERAGE_FILE", ".coverage"))
+    _wrap_starts()
+    _patch_bootstrap()
+
+
+def arm():
+    """At the first test of this process (an xdist controller runs none, so the workers it starts
+    aren't children): export how it measures, for the children to come."""
+    if _st.get("armed") or "data" not in _st:
+        return
+    _st["armed"] = True
+    out = os.environ.get("AURYN_COV_CHILD_OUT")
+    try:
+        import coverage
+        cov = coverage.Coverage.current()
+        if cov is None or not out:
+            return
+        conf, here = cov.config, _st["invocation"]
+        source = [os.path.join(here, s) if os.path.exists(os.path.join(here, s)) else s
+                  for s in (conf.source or [])] or [here]
+        os.environ[CFG] = json.dumps({"version": coverage.__version__, "data": _st["data"], "source": source,
+                                      "branch": bool(conf.branch), "omit": list(conf.run_omit or []), "out": out})
+    except Exception:
+        return
+    for k in _POPEN_CORE:  # pytest-cov's own child measurement (before 7): under no test
+        os.environ.pop(k, None)
+
+
+def write_started():
+    """At the end of the test run: the Python children started under each context."""
+    out = os.environ.get("AURYN_COV_CHILD_OUT")
+    if not _started or not out:
+        return
+    with open("%s.p%d" % (out, os.getpid()), "a") as fh:
+        for ctx, n in _started.items():
+            fh.write(json.dumps({"ctx": ctx, "started": n}) + "\n")
