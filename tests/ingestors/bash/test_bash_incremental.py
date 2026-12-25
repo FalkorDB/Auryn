@@ -189,3 +189,33 @@ def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):
             g.delete()
         except Exception:
             pass
+
+
+def test_incremental_ignores_a_project_whose_id_starts_with_this_one(falkordb_connection, tmp_path):
+    """Two copies of a repo in one graph, one project id a prefix of the other: a changed file still
+    binds to its own project's functions, not to the same-named ones of the copy. Its id continues
+    with a "-", which sorts before "/": the copy's functions would win the bare-name pick."""
+    root, other_root = tmp_path / "app", tmp_path / "app2"
+    _write(root, _BASELINE)
+    _write(other_root, _BASELINE)
+    g_inc = falkordb_connection.select_graph(f"equiv_bash_prefix_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_bash_prefix_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        src = LocalDirectorySource(other_root)
+        sync_at(GraphWriter(g_inc), src, src.tree_sha(), project_name=_PROJECT + "-copy", repo_uri="test://bash", ref=None)
+        _edit(root, _MAIN, "kubectl apply", "kubectl delete")
+        _incremental(g_inc, root, ChangeSet(modified=[_MAIN]))
+        _full(g_full, root)
+
+        prefix = f"bash://{_PROJECT}/"
+        nf, ef = dump(g_full, prefix)
+        ni, ei = dump(g_inc, prefix)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full beside a project with a longer id:\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
