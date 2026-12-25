@@ -23,7 +23,7 @@ pytest's exit code 5 ("no tests collected") becomes 0. An error, in collection o
 fails the run.
 
 The selection is read from $AURYN_TESTS_FILE, else from `auryn_tests.txt` beside this file. One id
-per line; blank lines and lines starting with `#` are ignored. A missing file is an error (exit 4),
+per line (an id may start with `#`); blank lines are ignored. A missing file is an error (exit 4),
 never a run of everything or nothing. `python auryn_select.py --files TESTS_FILE` prints the test
 files of a selection, one per line."""
 
@@ -64,7 +64,7 @@ def normalize(tid: str) -> str:
 def read_tests(path: str) -> list[str]:
     """The ids of a selection file."""
     with open(path, encoding="utf-8", errors="surrogateescape") as fh:
-        return [normalize(s) for s in (line.strip() for line in fh) if s and not s.startswith("#")]
+        return [normalize(s) for s in (line.strip() for line in fh) if s]
 
 
 def selected_files(ids) -> list[str]:

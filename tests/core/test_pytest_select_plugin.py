@@ -186,10 +186,10 @@ def test_a_missing_selection_is_an_error(tmp_path):
 
 def test_the_selection_files(tmp_path):
     ids = ["tests/test_b.py::test_y", "tests\\test_b.py::test_w[1]", "tests/[x]/t.py::T::m[a::b]", "lone.py",
-           "pkg/foo::TestGo", "crate::tests::it_works", "# a comment"]
+           "pkg/foo::TestGo", "crate::tests::it_works", "#checks/test_h.py::test_h"]
     cli._write_pytest_plugin(str(tmp_path / "sel"), ids)
-    assert (tmp_path / "sel" / auryn_select.TEST_FILES_FILE).read_text() == "lone.py\ntests/[x]/t.py\ntests/test_b.py\n"
+    assert (tmp_path / "sel" / auryn_select.TEST_FILES_FILE).read_text() == "#checks/test_h.py\nlone.py\ntests/[x]/t.py\ntests/test_b.py\n"
     assert (tmp_path / "sel" / auryn_select.TESTS_FILE).read_text().splitlines() == ids
     listing = subprocess.run([sys.executable, str(tmp_path / "sel" / "auryn_select.py"), "--files",
                               str(tmp_path / "sel" / auryn_select.TESTS_FILE)], capture_output=True, text=True)
-    assert listing.stdout.splitlines() == ["lone.py", "tests/[x]/t.py", "tests/test_b.py"], listing.stderr
+    assert listing.stdout.splitlines() == ["#checks/test_h.py", "lone.py", "tests/[x]/t.py", "tests/test_b.py"], listing.stderr

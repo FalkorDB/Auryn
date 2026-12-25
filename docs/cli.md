@@ -495,8 +495,9 @@ Auryn. Run pytest as usual, without the ids, and let the plugin keep the selecte
 ```bash
 auryn tests-for --merge-base origin/main --pytest-plugin /tmp/sel > /dev/null && rc=0 || rc=$?
 if [ "$rc" -eq 3 ]; then pytest                         # the change needs every test
-elif [ "$rc" -eq 0 ]; then PYTHONPATH=/tmp/sel pytest -p auryn_select
-else exit "$rc"; fi
+elif [ "$rc" -ne 0 ]; then exit "$rc"
+elif [ -s /tmp/sel/auryn_test_files.txt ]; then PYTHONPATH=/tmp/sel pytest -p auryn_select
+else echo "no pytest test affected"; fi
 ```
 
 Passing the ids themselves (`pytest <ids>`, `pytest @file`) stops pytest with "found no collectors"
