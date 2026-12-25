@@ -804,13 +804,9 @@ del _auryn
 """
 
 
-def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]], combined: bool = True) -> set[str]:
-    """The children plugin's files -> the tests (pytest node ids) that started a Python process
-    whose coverage didn't come back: under a context of the test, fewer children of some process
-    saved their coverage than it started -- matched by the process that started them, so a Python
-    started through a shell (counted by no one) can't stand in for a lost one. A shared fixture's
-    context is each of its users'. Not `combined` (the children's data couldn't be folded into the
-    run's): every test that started one."""
+def _child_records(prefix: str) -> tuple[dict[tuple[str, int], int], dict[tuple[str, int], int]]:
+    """The children plugin's files -> ({(context, pid): children that pid started under it},
+    {(context, pid): children of that pid that saved their coverage under it})."""
     started: dict[tuple[str, int], int] = defaultdict(int)
     saved: dict[tuple[str, int], int] = defaultdict(int)
     folder, base = os.path.split(prefix)
@@ -826,6 +822,18 @@ def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]],
                         started[key] += int(rec["started"])
                     else:
                         saved[key] += 1
+    return started, saved
+
+
+def _unrecorded_children(started: dict[tuple[str, int], int], saved: dict[tuple[str, int], int],
+                         fixtures: dict[str, tuple[str, set[str]]], combined: bool = True) -> set[str]:
+    """The tests (pytest node ids) that started a Python process whose coverage didn't come back:
+    under a context of the test, fewer children of some process saved their coverage than it
+    started -- matched by the process that started them, so a Python started through a shell
+    (counted by no one) can't stand in for a lost one. A shared fixture's context is each of its
+    users'. Not `combined` (the children's data couldn't be folded into the run's): every test that
+    started one. `saved` is read before the children's data is combined (a child saves its data,
+    then says so): a child saving later, past the run, has its data left out, and counts as lost."""
     out: set[str] = set()
     for (ctx, by), n in started.items():
         if not combined or saved.get((ctx, by), 0) < n:
@@ -1026,6 +1034,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
+        saved = _child_records(children_out)[1]  # before combining: see _unrecorded_children
         combined = _combine_children(py, cwd, env, data, r.timeout, log)
         rep = _coverage_report(py, cwd, env, data, js, tmp, r.timeout, r.jobs or os.cpu_count() or 1)
         if rep.returncode != 0 or not os.path.exists(js):
@@ -1034,7 +1043,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed), r.root)
-        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(children_out, users, combined))
+        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
