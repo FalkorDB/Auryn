@@ -30,9 +30,11 @@ from uuid import uuid4
 import pytest
 
 from auryn.core.graph_client import GraphWriter
+from auryn.core.lifecycle import execute_forget, plan_forget
 from auryn.core.local_source import LocalDirectorySource
+from auryn.ingestors.python.file_parser import parse_module
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, sync_at
-from auryn.ingestors.python.incremental import ChangeSet, incremental_ast_sync
+from auryn.ingestors.python.incremental import PYTHON_SPEC, ChangeSet, incremental_ast_sync
 from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "equiv"
@@ -350,3 +352,170 @@ def test_any_change_to_the_root_initializer_reemits_every_file():
     assert widens(ChangeSet(deleted=["__init__.py"]))
     assert widens(ChangeSet(renamed=[("__init__.py", "core.py")]))
     assert not widens(ChangeSet(modified=["pkg/__init__.py", "caller.py"], added=["pkg/new.py"]))
+
+
+_NEWMOD = (
+    "def fn():\n    return 1\n\n\n"
+    "class Thing:\n    def __init__(self):\n        self.x = 1\n"
+)
+
+
+def _uses(import_line: str, receiver: str) -> str:
+    # `missing` is a name the module does not define: a dangling reference once the module exists
+    return (f"{import_line}\n\n\ndef use():\n    {receiver}.missing()\n"
+            f"    return {receiver}.fn(), {receiver}.Thing()\n")
+
+
+@pytest.mark.parametrize("importer,source,new_file", [
+    ("user.py", _uses("from pkg import newmod", "newmod"), "pkg/newmod.py"),
+    ("user.py", _uses("from pkg import newmod as nm", "nm"), "pkg/newmod.py"),
+    ("pkg/user.py", _uses("from . import newmod", "newmod"), "pkg/newmod.py"),
+    ("pkg/__init__.py", _uses("from . import newmod", "newmod"), "pkg/newmod.py"),
+    ("user.py", _uses("from pkg import newmod", "newmod"), "pkg/newmod/__init__.py"),
+    ("user.py", _uses("import pkg.newmod as nm", "nm"), "pkg/newmod.py"),
+    ("user.py", "from pkg.newmod import Thing\n\n\nclass Sub(Thing):\n    pass\n\n\ndef make() -> Thing:\n"
+                "    return Thing()\n", "pkg/newmod.py"),
+    # against a root __init__.py, whose importers leave no placeholder for the module itself
+    ("user.py", _uses("from . import newmod", "newmod"), "newmod.py"),
+    ("user.py", _uses("from . import newmod as nm", "nm"), "newmod.py"),
+    ("user.py", "from . import newmod as nm\n", "newmod.py"),
+    ("__init__.py", _uses("from . import newmod", "newmod"), "newmod.py"),
+    ("__init__.py", "from .newmod import Thing\n\n\ndef use():\n    return Thing()\n", "newmod.py"),
+    ("__init__.py", "from . import newmod\n", "newmod/__init__.py"),
+], ids=["from_package", "aliased", "relative", "package_init", "subpackage", "import_as", "from_module",
+        "root", "root_aliased", "root_import_only", "root_init", "root_init_from_module", "root_init_subpackage"])
+@pytest.mark.parametrize("renamed_in", [False, True], ids=["added", "renamed_in"])
+def test_adding_a_module_reemits_the_files_that_import_it(
+        importer, source, new_file, renamed_in, falkordb_connection, tmp_path):
+    root = tmp_path / "newmod"
+    # the root initializer is always re-emitted: its own import of the module leaves no trace
+    emitted = {new_file, importer} | ({"__init__.py"} if new_file.startswith("newmod") else set())
+    _write(root, {**_BASELINE, **({"__init__.py": ""} if "__init__.py" in emitted else {}), importer: source,
+                  # imports another submodule of the same package: not affected
+                  "bystander.py": "from pkg import sentinel\n\n\ndef b():\n    return sentinel.alpha(1)\n"})
+    if renamed_in:
+        _write(root, {"oldmod.py": _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_newmod_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_newmod_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        _write(root, {new_file: _NEWMOD})
+        if renamed_in:
+            (root / "oldmod.py").unlink()
+        changes = ChangeSet(renamed=[("oldmod.py", new_file)]) if renamed_in else ChangeSet(added=[new_file])
+        src = LocalDirectorySource(root)
+        stats = incremental_ast_sync(GraphWriter(g_inc), _config(), src, src.tree_sha(), changes)
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (module added after its importer):\n" + "\n".join(problems)
+        assert stats.files_parsed == len(emitted), "only the new module and its importers are re-emitted"
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+@pytest.mark.parametrize("importer,source", [
+    ("user.py", "from pkg import newmod\n\n\ndef use():\n    return newmod.fn()\n"),
+    ("user.py", "from pkg import newmod as nm\n\n\ndef use():\n    return nm.fn()\n"),
+    ("user.py", "from pkg import newmod as nm\n\n\ndef use():\n    return nm.Thing()\n"),
+    ("user.py", "import pkg.newmod as nm\n"),
+    ("user.py", "from pkg.newmod import Thing\n\n\ndef use():\n    return Thing()\n"),
+    ("pkg/__init__.py", "from . import newmod\n\n\ndef use():\n    return newmod.fn()\n"),
+], ids=["from_package", "aliased", "aliased_class", "import_only", "from_module", "package_init"])
+@pytest.mark.parametrize("elsewhere", [
+    "pkg/newmod.py",  # the very path that is added here
+    "libs/pkg/newmod.py",  # the same with a longer prefix
+], ids=["same_path", "longer_path"])
+def test_a_new_module_reemits_importers_bound_to_another_project(
+        importer, source, elsewhere, falkordb_connection, tmp_path):
+    """The placeholders an importer left may be gone: folded into the one matching definition in the
+    shared graph. No reference here stays dangling, so only the folded edges lead to the importer."""
+    root, other = tmp_path / "app", tmp_path / "other"
+    _write(root, {"pkg/__init__.py": "", importer: source})
+    _write(other, {elsewhere: _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_shared_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_shared_full_{uuid4().hex}")
+    try:
+        other_src = LocalDirectorySource(other)
+        for g in (g_inc, g_full):
+            sync_at(GraphWriter(g), GitPythonProjectConfig(repo_uri="test://other", project_name="other"),
+                    other_src, other_src.tree_sha(), None, engine="ast")
+        _full(g_inc, root)
+        refs = "MATCH (x)-[:CALLS|IMPORTS]->(t) WHERE x.id STARTS WITH 'python://equiv/' RETURN t.id"
+        bound = [i for (i,) in g_inc.ro_query(refs).result_set]
+        assert any(i.startswith("python://other/") for i in bound), bound
+        _write(root, {"pkg/newmod.py": _NEWMOD})
+        _incremental(g_inc, root, ChangeSet(added=["pkg/newmod.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (importer bound to another project):\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_a_new_module_reemits_importers_left_on_a_forgotten_projects_placeholder(falkordb_connection, tmp_path):
+    """Forgetting the project an importer was bound to demotes its edge to a placeholder with a name
+    but no dotted path. Adding the module here must still find that importer."""
+    root, other = tmp_path / "app", tmp_path / "other"
+    _write(root, {"pkg/__init__.py": "", "user.py": "from pkg.newmod import Thing\n\n\nclass Sub(Thing):\n    pass\n"})
+    _write(other, {"pkg/newmod.py": _NEWMOD})
+    g_inc = falkordb_connection.select_graph(f"equiv_forgot_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_forgot_full_{uuid4().hex}")
+    try:
+        other_src = LocalDirectorySource(other)
+        for g in (g_inc, g_full):
+            sync_at(GraphWriter(g), GitPythonProjectConfig(repo_uri="test://other", project_name="other"),
+                    other_src, other_src.tree_sha(), None, engine="ast")
+            _full(g, root)
+            execute_forget(falkordb_connection, plan_forget(falkordb_connection, g.name, "other"))
+        _write(root, {"pkg/newmod.py": _NEWMOD})
+        _incremental(g_inc, root, ChangeSet(added=["pkg/newmod.py"]))
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (importer left on a demoted placeholder):\n" + "\n".join(problems)
+        assert any("EXTENDS" in str(e) for e in ei), "Sub extends the added module's Thing"
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_a_new_module_reads_only_its_own_projects_importers(falkordb_connection, tmp_path):
+    """Other projects of a shared graph may import a module of the same name; `equiv2` also shares
+    this project's id as a string prefix."""
+    graph = falkordb_connection.select_graph(f"equiv_own_{uuid4().hex}")
+    try:
+        for name in (_PROJECT, "equiv2", "other"):
+            root = tmp_path / name
+            _write(root, {"pkg/__init__.py": "", "user.py": _uses("from pkg import newmod", "newmod"),
+                          "dotted.py": _uses("import pkg.newmod as nm", "nm")})
+            src = LocalDirectorySource(root)
+            sync_at(GraphWriter(graph), GitPythonProjectConfig(repo_uri=f"test://{name}", project_name=name),
+                    src, src.tree_sha(), None, engine="ast")
+        found = PYTHON_SPEC.displaced_caller_files(
+            GraphWriter(graph), f"python://{_PROJECT}", [parse_module(_NEWMOD.encode(), "pkg/newmod.py")], [])
+        assert {i.split("/")[2] for i in found} == {_PROJECT}, found
+        assert {i.split("/module/")[1].split(".")[0] for i in found} == {"user", "dotted"}, found
+    finally:
+        try:
+            graph.delete()
+        except Exception:
+            pass
