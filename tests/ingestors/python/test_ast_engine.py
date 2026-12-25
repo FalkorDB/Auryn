@@ -717,3 +717,93 @@ def test_jedi_fallback_prefers_a_root_reexport_over_a_same_named_module():
         # incremental resync seeds, not the root's re-export table, so incremental == full holds.
         assert {e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller} == {
             f"{_PROJ}/package/", f"{_PROJ}/module/helper"}
+
+
+_GUARDED = """\
+import os
+from typing import TYPE_CHECKING
+
+
+def helper():
+    return 1
+
+
+if not os.environ.get("SERVER_MODE"):
+    def test_guarded():
+        return helper()
+elif os.name == "nt":
+    def test_elif():
+        return helper()
+else:
+    def test_else():
+        pass
+
+try:
+    class Tried:
+        if True:
+            def method_in_if(self):
+                return helper()
+        with open(os.devnull):
+            class Inner:
+                pass
+except ImportError:
+    def fallback():
+        pass
+else:
+    def no_error():
+        pass
+finally:
+    def last():
+        pass
+
+with open(os.devnull):
+    async def in_with():
+        pass
+
+match os.name:
+    case "posix":
+        def on_posix():
+            pass
+    case _:
+        def elsewhere():
+            pass
+
+if TYPE_CHECKING:
+    def typing_only():
+        pass
+
+
+def outer():
+    if True:
+        def nested():
+            pass
+    return nested()
+
+
+test_guarded()
+"""
+
+
+def test_defs_in_module_and_class_level_blocks_are_collected():
+    m = _module(_GUARDED)
+    assert [f.name for f in m.functions] == ["helper", "test_guarded", "test_elif", "test_else", "fallback",
+                                             "no_error", "last", "in_with", "on_posix", "elsewhere", "outer"]
+    (tried,) = m.classes
+    assert [x.name for x in tried.methods] == ["method_in_if"] and [c.name for c in tried.nested] == ["Inner"]
+    # a def's own body is its nested defs', never the module's
+    assert [n.name for n in m.functions[-1].nested] == ["nested"]
+    items = list(resolution.resolve([m], "python://demo"))
+    helper = "python://demo/module/m.func.helper()"
+    assert (helper, "resolved") in _calls_from(items, "python://demo/module/m.func.test_guarded()")
+    assert (helper, "resolved") in _calls_from(items, "python://demo/module/m.class.tried.method.method_in_if(self)")
+    # module code calling a guarded def reaches its node
+    assert ("python://demo/module/m.func.test_guarded()", "resolved") in _calls_from(items, "python://demo/module/m")
+
+
+def test_a_def_on_both_branches_is_one_node_like_two_top_level_defs():
+    two_branches = _module("import os\nif os.name:\n    def f(x):\n        return 1\nelse:\n    def f(x):\n        return 2\n")
+    top_level = _module("def f(x):\n    return 1\n\n\ndef f(x):\n    return 2\n")
+
+    def fs(m):
+        return [n.key["id"] for n in _nodes(resolution.resolve([m], "python://demo")) if n.key["id"].endswith(".f(x)")]
+    assert fs(two_branches) == fs(top_level) and len(set(fs(two_branches))) == 1
