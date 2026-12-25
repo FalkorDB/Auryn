@@ -50,9 +50,10 @@ _TERM_WAIT_S = 10.0
 _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n"
 
 # The owner's open pipe ends, one per server armed and not yet seen gone: (server pid, pidfile, the
-# server's command line when armed, pipe). redislite's atexit callback keeps every connection (and so
-# a pipe tied to it) until exit, so the pipes are closed here instead, on the next arm, once their
-# server is gone (#1212). The command line tells the server from a later process given its pid.
+# server's start time, pipe). redislite's atexit callback keeps every connection (and so a pipe tied
+# to it) until exit, so the pipes are closed here instead, on the next arm, once their server is gone
+# (#1212). The start time tells the server from a later process given its pid (a command line would
+# not: a server can retitle itself).
 _ARMED: list[tuple[int, str, str, object]] = []
 _ARMED_LOCK = threading.Lock()
 # Most time one arm spends checking earlier servers; those not checked in time are kept until the next.
@@ -130,23 +131,27 @@ def _prune() -> None:
     """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
     Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
     pipe is closed only once its server's pid is known and that server has exited: no such process,
-    a zombie nobody reaped (as under an init that does not reap), or a process with another command
-    line (its pid given to a later process). One whose state cannot be told is kept. The checks run
-    outside the lock, within _PRUNE_BUDGET_S."""
+    a zombie nobody reaped (as under an init that does not reap), or a process started at another
+    time (its pid given to a later process). One whose state cannot be told is kept. The checks run
+    outside the lock, within _PRUNE_BUDGET_S; entries checked go to the back, so the next arm starts
+    with those this one did not reach."""
     with _ARMED_LOCK:
         entries = list(_ARMED)
     deadline = time.monotonic() + _PRUNE_BUDGET_S
-    gone = []
+    checked, gone = [], []
     for entry in entries:
-        if time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if left <= 0:
             break
-        pid, pidfile, command, _pipe = entry
-        if _server_exited(pid or _read_pid(pidfile), command):
+        pid, pidfile, started, _pipe = entry
+        checked.append(entry)
+        if _server_exited(pid or _read_pid(pidfile), started, left):
             gone.append(entry)
-    if not gone:
-        return
     with _ARMED_LOCK:
-        _ARMED[:] = [entry for entry in _ARMED if not any(entry is g for g in gone)]
+        done = {id(entry) for entry in checked}
+        dropped = {id(entry) for entry in gone}
+        _ARMED[:] = ([entry for entry in _ARMED if id(entry) not in done]
+                     + [entry for entry in checked if id(entry) not in dropped])
     for *_, pipe in gone:
         try:
             pipe.close()
@@ -154,14 +159,14 @@ def _prune() -> None:
             pass
 
 
-def _server_exited(pid: int, command: str) -> bool:
+def _server_exited(pid: int, started: str, timeout: float = 2.0) -> bool:
     if not pid:
         return False
-    process = _process(pid)
+    process = _process(pid, timeout)
     if process is None:
         return True
     state, now = process
-    return state.startswith("Z") or bool(command and now and now != command)
+    return state.startswith("Z") or bool(started and now and now != started)
 
 
 def release(proc: subprocess.Popen | None) -> None:
@@ -246,25 +251,24 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
-def _process(pid: int) -> tuple[str, str] | None:
-    """`pid`'s state (``Z`` for a zombie, which still answers kill 0) and command line; None if there
-    is no such process, ``("", "")`` if they cannot be read."""
+def _process(pid: int, timeout: float = 2.0) -> tuple[str, str] | None:
+    """`pid`'s state (``Z`` for a zombie, which still answers kill 0) and start time, fixed for the
+    process's lifetime; None if there is no such process, ``("", "")`` if they cannot be read."""
     if not _alive(pid):
         return None
-    try:  # Linux: "pid (comm) STATE ...", and the NUL-separated command line
+    try:  # Linux: "pid (comm) STATE ... STARTTIME ...", start time the 22nd field (in clock ticks)
         with open(f"/proc/{pid}/stat") as fh:
-            state = fh.read().rpartition(")")[2].split()[0]
-        with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            return state, fh.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            fields = fh.read().rpartition(")")[2].split()
+        return fields[0], fields[19]
     except (OSError, IndexError):
         pass
     try:
-        out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=2).stdout.strip()
+        out = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=max(timeout, 0.1)).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return "", ""
-    state, _, command = out.partition(" ")
-    return state, command.strip()
+    state, _, started = out.partition(" ")
+    return state, " ".join(started.split())
 
 
 def _command(pid: int) -> str:
@@ -330,8 +334,9 @@ def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
 def _tidy(pidfile: str, pid: int, throwaway_dir: str) -> None:
     """Remove what redislite's own cleanup would have: its temp dir (socket, pidfile, config), and the
     throwaway store's dir, once the server is gone."""
-    if pid and _alive(pid):
-        return
+    process = _process(pid) if pid else None
+    if process is not None and not process[0].startswith("Z"):
+        return  # still running (a zombie nobody reaps has exited)
     rundir = os.path.dirname(pidfile)
     if os.path.basename(pidfile) == "redis.pid" and os.path.isfile(os.path.join(rundir, "redis.config")):
         shutil.rmtree(rundir, ignore_errors=True)
