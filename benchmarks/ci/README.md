@@ -99,7 +99,7 @@ alone would take minutes under valgrind.
 
 ## When it fails
 
-The job summary lists what moved. A failing test not selected can't be accepted by the label below:
+The job summary lists what moved. A failing test not selected is never acceptable:
 it's a correctness bug in test selection, not a trade-off. Fix it, or, if the scenario itself is
 wrong, fix `TIA_SCENARIOS` in a PR of its own. The project doesn't accept performance regressions,
 so fix the others too: a PR with a regression isn't merged.
