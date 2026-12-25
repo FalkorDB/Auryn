@@ -444,6 +444,373 @@ def test_pytest_xdist_records_each_test_apart(tmp_path, monkeypatch, capfd):
     assert "of 3 tests" in capfd.readouterr().err
 
 
+# A fixture wider than a test sets up once, inside the first test needing it (#1207): its code is
+# every user's -- a bug there fails them all -- and tests-for selects by what each test covers.
+_SHARED_FIXTURES = {
+    "pytest.ini": "[pytest]\n",
+    "pkg/__init__.py": "",
+    "pkg/lib.py": "".join(f"def {n}():\n    return {i}\n\n\n" for i, n in enumerate(
+        ["make", "close", "inner", "klass", "xunit", "auto", "package", "plain", "unit", "broken", "dyn",
+         "over", "sess", "ind", "early", "skips"], 1)),
+    # make: L2, close: L6, inner: L10, klass: L14, xunit: L18, auto: L22, package: L26, plain: L30,
+    # unit: L34, broken: L38, dyn: L42, over: L46, sess: L50, ind: L54, early: L58, skips: L62
+    "tests/__init__.py": "",
+    "tests/test_mod.py": """\
+        import unittest
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module")
+        def mod():
+            yield lib.make()
+            lib.close()
+
+
+        @pytest.fixture(scope="module")
+        def inner():
+            return lib.inner()
+
+
+        @pytest.fixture(scope="module")
+        def outer(inner):
+            return inner
+
+
+        def test_first(mod):
+            pass
+
+
+        def test_second(mod):
+            pass
+
+
+        @pytest.mark.parametrize("x", [1, 2])
+        def test_param(mod, x):
+            pass
+
+
+        def test_outer_1(outer):
+            pass
+
+
+        def test_outer_2(outer):
+            pass
+
+
+        def test_plain():
+            lib.plain()
+
+
+        @pytest.mark.skip
+        def test_skipped(mod):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def broken():
+            lib.broken()
+            raise RuntimeError("setup fails")
+
+
+        def test_broken_1(broken):
+            pass
+
+
+        def test_broken_2(broken):  # gets the error pytest cached: no setup of its own
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def dyn_inner():
+            return lib.dyn()
+
+
+        @pytest.fixture(scope="module")
+        def dyn_outer(request):
+            return request.getfixturevalue("dyn_inner")
+
+
+        def test_dyn_1(dyn_outer):
+            pass
+
+
+        def test_dyn_2(dyn_outer):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def early():
+            return lib.early()
+
+
+        @pytest.fixture(scope="module")
+        def late(request):  # finds `early` set up already
+            return request.getfixturevalue("early")
+
+
+        def test_early(early):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def skipping():
+            lib.skips()
+            pytest.skip("not here")
+
+
+        def test_skipping_1(skipping):
+            pass
+
+
+        def test_skipping_2(skipping):  # the skip pytest cached
+            pass
+
+
+        def test_late_1(late):
+            pass
+
+
+        def test_late_2(late):
+            pass
+
+
+        @pytest.fixture
+        def ind(request):
+            lib.ind()
+            return request.param
+
+
+        @pytest.mark.parametrize("ind", [1], indirect=True, scope="module")
+        class TestIndirect:
+            def test_1(self, ind):
+                pass
+
+            def test_2(self, ind):
+                pass
+
+
+        class TestClassFixture:
+            @pytest.fixture(scope="class")
+            def klass(self):
+                return lib.klass()
+
+            def test_1(self, klass):
+                pass
+
+            def test_2(self, klass):
+                pass
+
+
+        class TestSetupClass:
+            @classmethod
+            def setup_class(cls):
+                lib.xunit()
+
+            def test_1(self):
+                pass
+
+            def test_2(self):
+                pass
+
+
+        class TestUnit(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                lib.unit()
+
+            def test_1(self):
+                pass
+
+            def test_2(self):
+                pass
+    """,
+    "tests/test_auto.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module", autouse=True)
+        def auto():
+            lib.auto()
+
+
+        def test_1():
+            pass
+
+
+        def test_2():
+            pass
+    """,
+    "tests/sub/__init__.py": "",
+    "tests/sub/conftest.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="package")
+        def package():
+            return lib.package()
+    """,
+    "tests/sub/test_pkg.py": "def test_1(package):\n    pass\n\n\ndef test_2(package):\n    pass\n",
+    # overriding a fixture and asking for it by its own name: both are the tests'
+    "tests/sub/test_over.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module")
+        def package(package):
+            lib.over()
+            return package
+
+
+        def test_1(package):
+            pass
+
+
+        def test_2(package):
+            pass
+    """,
+    "tests/conftest.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="session")
+        def sess():
+            return lib.sess()
+    """,
+    "tests/test_sess.py": "def test_1(sess):\n    pass\n\n\ndef test_2(sess):\n    pass\n",
+    # overriding it without asking for it: the session's instance, still up, isn't this test's
+    "tests/test_sess_override.py": "import pytest\n\n\n@pytest.fixture\ndef sess():\n    return 0\n\n\n"
+                                   "def test_1(sess):\n    pass\n",
+}
+
+
+@pytest.fixture(scope="module")
+def shared_fixture_run(tmp_path_factory):
+    pytest.importorskip("pytest_cov")
+    root = tmp_path_factory.mktemp("shared-fixtures")
+    _write(root, _SHARED_FIXTURES)
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    return out
+
+
+def _lib_lines(out, test):
+    return out.coverage.get(test, {}).get("pkg/lib.py", set())
+
+
+@pytest.mark.parametrize("tests, line", [
+    (["tests/test_mod.py::test_first", "tests/test_mod.py::test_second"], 2),           # module fixture setup
+    (["tests/test_mod.py::test_first", "tests/test_mod.py::test_second"], 6),           # ... and its teardown
+    (["tests/test_mod.py::test_param[1]", "tests/test_mod.py::test_param[2]"], 2),      # parametrized users
+    (["tests/test_mod.py::test_outer_1", "tests/test_mod.py::test_outer_2"], 10),       # through another fixture
+    (["tests/test_mod.py::TestClassFixture::test_1", "tests/test_mod.py::TestClassFixture::test_2"], 14),
+    (["tests/test_mod.py::TestSetupClass::test_1", "tests/test_mod.py::TestSetupClass::test_2"], 18),
+    (["tests/test_mod.py::TestUnit::test_1", "tests/test_mod.py::TestUnit::test_2"], 34),  # unittest setUpClass
+    (["tests/test_auto.py::test_1", "tests/test_auto.py::test_2"], 22),                 # autouse module fixture
+    (["tests/sub/test_pkg.py::test_1", "tests/sub/test_pkg.py::test_2"], 26),           # conftest, package scope
+    (["tests/test_mod.py::test_broken_1", "tests/test_mod.py::test_broken_2"], 38),     # its setup failing
+    (["tests/test_mod.py::test_dyn_1", "tests/test_mod.py::test_dyn_2"], 42),           # asked for at run time
+    (["tests/test_mod.py::test_late_1", "tests/test_mod.py::test_late_2"], 58),         # ... set up before
+    (["tests/test_mod.py::test_skipping_1", "tests/test_mod.py::test_skipping_2"], 62), # its setup skipping
+    (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 46),         # an overriding fixture
+    (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 26),         # ... and the overridden
+    (["tests/test_sess.py::test_1", "tests/test_sess.py::test_2"], 50),                 # session scope
+    (["tests/test_mod.py::TestIndirect::test_1[1]", "tests/test_mod.py::TestIndirect::test_2[1]"], 54),
+], ids=["module", "module-teardown", "parametrized", "transitive", "class", "setup_class", "setUpClass",
+        "autouse", "package-conftest", "failing-setup", "getfixturevalue", "getfixturevalue-cached", "skipping-setup", "override", "overridden", "session",
+        "indirect-module-scope"])
+def test_pytest_a_shared_fixture_is_every_users_not_only_the_first(shared_fixture_run, tests, line):
+    for test in tests:
+        assert line in _lib_lines(shared_fixture_run, test), test
+
+
+def test_pytest_a_shared_fixture_is_not_credited_to_tests_not_using_it(shared_fixture_run):
+    out = shared_fixture_run
+    assert _lib_lines(out, "tests/test_mod.py::test_plain") == {30}
+    assert _lib_lines(out, "tests/test_mod.py::test_skipped") == set()   # skipped: needs none of it
+    assert {2, 6, 10} & _lib_lines(out, "tests/test_mod.py::TestClassFixture::test_1") == set()
+    assert 22 not in _lib_lines(out, "tests/test_mod.py::test_first")
+    assert 26 not in _lib_lines(out, "tests/test_auto.py::test_1")
+    assert 50 not in _lib_lines(out, "tests/test_sess_override.py::test_1")
+    assert 2 not in out.everywhere.get("pkg/lib.py", set())
+
+
+def test_pytest_tests_that_ran_only_a_fixture_every_test_uses_are_still_recorded(tmp_path):
+    """The tests' own files out of the coverage: all the repository code they ran is a fixture every
+    test used, kept once for all -- each test still ran, with nothing of its own."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n", ".coveragerc": "[run]\nomit = tests/*\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def boot():\n    return 1\n",
+        "tests/conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                             "@pytest.fixture(scope='session', autouse=True)\ndef boot():\n    lib.boot()\n",
+        "tests/test_a.py": "def test_0():\n    pass\n\n\ndef test_1():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]
+    assert {"tests/test_a.py::test_0", "tests/test_a.py::test_1"} <= set(out.coverage)
+
+
+def test_pytest_a_fixture_line_only_some_instances_ran_stays_with_their_tests(tmp_path):
+    """A parametrized session fixture every test uses: what both instances run is every test's, a
+    branch only one ran is the tests of that one -- and part of the suite says nothing of the rest."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def boot(x):\n    if x == 'a':\n        return 1\n    return 2\n",
+        "conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                       "@pytest.fixture(scope='session', params=['a', 'b'])\ndef boot(request):\n"
+                       "    return lib.boot(request.param)\n",
+        "tests/test_a.py": "def test_0(boot):\n    pass\n\n\ndef test_1(boot):\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]                    # the `if`: both instances ran it
+    assert {3, 4} & out.everywhere["pkg/lib.py"] == set()
+    for t in ("test_0", "test_1"):
+        assert out.coverage[f"tests/test_a.py::{t}[a]"]["pkg/lib.py"] == {3}
+        assert out.coverage[f"tests/test_a.py::{t}[b]"]["pkg/lib.py"] == {4}
+    # a part of the suite: its tests all using the fixture doesn't make it every test's
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1,
+                                 want=test_collect._wanted({"tests/test_a.py::test_0"}), subset=True)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 not in out.everywhere.get("pkg/lib.py", set())
+    assert {2, 3} <= out.coverage["tests/test_a.py::test_0[a]"]["pkg/lib.py"]
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_pytest_a_fixture_every_test_uses_is_kept_once_for_all(tmp_path, jobs):
+    """An autouse session fixture (one instance per xdist process) is code every test runs: kept
+    once, as import-time code is, rather than as COVERS of each test -- nor of the first alone."""
+    pytest.importorskip("pytest_cov")
+    if jobs > 1:
+        pytest.importorskip("xdist")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def boot():\n    return 1\n\n\ndef one():\n    return 2\n",
+        "conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                       "@pytest.fixture(scope='session', autouse=True)\ndef boot():\n    lib.boot()\n",
+        "tests/test_a.py": "".join(f"from pkg import lib\n\n\ndef test_{i}():\n    lib.one()\n\n\n"
+                                   for i in range(4)),
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=jobs)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]
+    for i in range(4):
+        assert out.coverage[f"tests/test_a.py::test_{i}"]["pkg/lib.py"] == {6}
+
+
 def test_pytest_xdist_refusing_changing_test_ids_falls_back_to_one_process(tmp_path, monkeypatch):
     """marshmallow: parameter ids that differ between processes make xdist's workers refuse to run
     ("Different tests were collected"); every test then runs in one process."""
