@@ -95,7 +95,16 @@ def start(ctx):
 def enter(ctx):
     """In a measured pool worker: the task about to run is `ctx`'s (InContext)."""
     cov = _st["cov"]
-    if not ctx or ctx == _st["ctx"] or cov is None or _st["pid"] != os.getpid() or _st["done"]:
+    if not ctx or ctx == _st["ctx"]:
+        return
+    if cov is None or _st["pid"] != os.getpid() or _st["done"]:
+        # a worker that couldn't measure itself (in a pool process, not the test run's thread
+        # pool): the task's test counts it, never to be saved
+        import multiprocessing
+        seen = _st.setdefault("unmeasured", set())
+        if multiprocessing.parent_process() is not None and _cfg() is not None and ctx not in seen:
+            seen.add(ctx)
+            _record({"ctx": ctx, "started": 1, "by": os.getppid()})
         return
     try:
         cov.switch_context(ctx)

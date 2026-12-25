@@ -841,10 +841,11 @@ def _combine_children(py: list[str], cwd: str, env: dict, data: str, timeout: in
     if not left:
         return True
     res = _sh(py + ["-m", "coverage", "combine", "--append", "-q", *left], cwd, env, timeout)
-    if res.returncode != 0:
+    ok = res.returncode == 0 and not any(os.path.exists(f) for f in left)  # it skips a file it can't read
+    if not ok:
         log(f"  couldn't combine the coverage of {len(left)} child processes ({_tail(res.stderr or res.stdout, 3)}): "
             "the tests that started processes run on every change")
-    return res.returncode == 0
+    return ok
 
 
 def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
