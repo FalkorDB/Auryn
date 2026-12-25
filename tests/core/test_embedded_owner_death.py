@@ -196,6 +196,21 @@ def test_pruning_closes_only_the_pipes_of_servers_that_are_gone(monkeypatch):
             os.close(ends[name][0])
 
 
+def test_a_watchdog_whose_server_is_gone_does_nothing_on_eof(tmp_path):
+    """The owner closes a pipe once its server's pid is gone; the watchdog then has nothing to stop,
+    even if a socket file is (again) at the named path."""
+    from auryn.core import embedded_watchdog as w
+
+    sock = tmp_path / "redis.socket"
+    sock.write_text("")
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    assert w._named_gone(f"{sock}\t\t{gone.pid}\n".encode())
+    assert not w._named_gone(f"{sock}\t\t{os.getpid()}\n".encode())
+    assert w._named_gone(f"{tmp_path / 'none.socket'}\t\t{os.getpid()}\n".encode())
+    assert w._named_gone(b"\n")
+
+
 def _daemon(tmp_path, monkeypatch, request) -> dict:
     home = str(tmp_path / "home")
     monkeypatch.setenv("AURYN_HOME", home)

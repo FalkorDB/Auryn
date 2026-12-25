@@ -182,8 +182,8 @@ def _await_owner(owner: int) -> tuple[bytes, str] | None:
         ready, _, _ = select.select([fd], [], [], 1.0)
         if ready:
             chunk = os.read(fd, 4096)
-            if not chunk:
-                return data, command
+            if not chunk:  # the owner is gone, or closed the pipe of a server it saw gone (#1212)
+                return None if b"\n" in data and _named_gone(data) else (data, command)
             data += chunk
         if not _alive(owner):
             return data, command
@@ -191,9 +191,15 @@ def _await_owner(owner: int) -> tuple[bytes, str] | None:
             named = _parse(data.split(b"\n", 1)[0])
             if named and named[2] and not command:
                 command = _command(named[2])
-            # a killed server leaves its socket file behind, but not its process
-            if not named or not os.path.exists(named[0]) or (named[2] and not _alive(named[2])):
+            if _named_gone(data):
                 return None
+
+
+def _named_gone(data: bytes) -> bool:
+    """Whether the server the owner named is gone (or none was named). A killed server leaves its
+    socket file behind, but not its process."""
+    named = _parse(data.split(b"\n", 1)[0])
+    return not named or not os.path.exists(named[0]) or bool(named[2] and not _alive(named[2]))
 
 
 def _target(data: bytes, registry: str, before: str) -> tuple[str, str, int] | None:
