@@ -50,10 +50,10 @@ _SHUTDOWN_WAIT_S = 120.0
 _TERM_WAIT_S = 10.0
 _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n"
 
-# The owner's open pipe ends, one per server armed and not yet seen gone: (server pid, pidfile, pipe).
+# The owner's open pipe ends, one per server armed (with a known pid) and not yet seen gone: (pid, pipe).
 # redislite's atexit callback keeps every connection (and so a pipe tied to it) until exit, so the
 # pipes are closed here instead, on the next arm, once their server is gone (#1212).
-_ARMED: list[tuple[int, str, object]] = []
+_ARMED: list[tuple[int, object]] = []
 _ARMED_LOCK = threading.Lock()
 
 
@@ -117,8 +117,9 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     _prune()
     if started:
         connection._auryn_watchdog = proc.stdin
-        with _ARMED_LOCK:
-            _ARMED.append((pid, pidfile, proc.stdin))
+        if pid:  # its watchdog knows the server's pid and command line: closing after it is gone is safe
+            with _ARMED_LOCK:
+                _ARMED.append((pid, proc.stdin))
     else:
         release(proc)
 
@@ -126,13 +127,12 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
 def _prune() -> None:
     """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
     Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
-    pipe is closed only once its server's pid is known and no such process exists. One whose pid
-    cannot be told, or that still answers (a zombie, or a later process given its pid), is kept."""
+    pipe is closed only once no process has its server's pid. One whose pid still answers (a zombie,
+    or a later process given that pid) is kept: at worst a pipe stays open longer."""
     with _ARMED_LOCK:
         kept, gone = [], []
         for entry in _ARMED:
-            pid = entry[0] or _read_pid(entry[1])
-            (gone if pid and not _alive(pid) else kept).append(entry)
+            (kept if _alive(entry[0]) else gone).append(entry)
         _ARMED[:] = kept
     for *_, pipe in gone:
         try:

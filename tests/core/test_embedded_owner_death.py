@@ -174,23 +174,20 @@ def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
 
 
 def test_pruning_closes_only_the_pipes_of_servers_that_are_gone(monkeypatch):
-    """A pipe is closed only once its server's pid no longer exists; a running server's never is,
-    nor one whose pid is unknown."""
+    """A pipe is closed only once its server's pid no longer exists; a running server's never is."""
     from auryn.core import embedded_watchdog as w
 
     live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait()
-    names = ("live", "gone", "unknown")
+    names = ("live", "gone")
     ends = {name: os.pipe() for name in names}
     pipes = {name: os.fdopen(ends[name][1], "wb") for name in names}
     try:
-        monkeypatch.setattr(w, "_ARMED", [(live.pid, "", pipes["live"]), (gone.pid, "", pipes["gone"]),
-                                          (0, "", pipes["unknown"])])
+        monkeypatch.setattr(w, "_ARMED", [(live.pid, pipes["live"]), (gone.pid, pipes["gone"])])
         w._prune()
-        assert pipes["gone"].closed
-        assert not pipes["live"].closed and not pipes["unknown"].closed
-        assert [entry[2] for entry in w._ARMED] == [pipes["live"], pipes["unknown"]]
+        assert pipes["gone"].closed and not pipes["live"].closed
+        assert w._ARMED == [(live.pid, pipes["live"])]
     finally:
         live.kill()
         live.wait()
