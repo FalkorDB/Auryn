@@ -680,7 +680,7 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
     scope is not seen inside a function (`scope_params` carries only the enclosing function's params, for
     shadowing) -- a documented limitation."""
     out: list[RawCall] = []
-    variables, defs = set(scope_params), set()
+    variables, defs, declared = set(scope_params), set(), set()
     rewrapped: set[ast.expr] = set()  # targets of `wrapper = wraps(fn)(wrapper)`: the name stays the def's
     detect_http = bool(http_import_names)
     http_clients: set[str] = (set(http_import_names) - scope_params) if detect_http else set()
@@ -779,12 +779,15 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
             variables.add(node.rest if isinstance(node, ast.MatchMapping) else node.name)  # None: binds nothing
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             defs.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, ast.Global):
+            declared.update(node.names)
         for child, use in _children(node, handed_on):
             visit(child, bound, use)
 
     for stmt in body:
         visit(stmt, frozenset())
-    return out, _Names(frozenset(variables), frozenset(defs))
+    # a `global` name is the module's: whether binding it rebinds the function is _bound_names' call
+    return out, _Names(frozenset(variables - declared), frozenset(defs))
 
 
 def _lambda_param_names(args: ast.arguments) -> frozenset[str]:

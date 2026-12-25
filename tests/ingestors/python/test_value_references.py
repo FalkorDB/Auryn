@@ -284,6 +284,7 @@ def test_a_function_wrapped_again_through_a_global_is_still_handed_on():
     definer = "def work():\n    pass\n\n\ndef install(traced):\n    global work\n    work = traced(work)\n"
     items = _resolve({"definer.py": definer, "use.py": "from definer import work\nTABLE = [work]\n"})
     assert _refs(items, "use") == {"definer.func.work()": [2]}
+    assert _refs(items, "definer.func.install(traced)") == {"definer.func.work()": [7]}
 
 
 @pytest.mark.parametrize("rebind", ["work = work()", "work = deco(work())", "work = deco(1)", "work = [work]"])
@@ -373,6 +374,13 @@ def test_only_a_decorator_named_a_property_makes_one(tmp_path, decorator, is_pro
                               "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
     expected = {} if is_property else {"m.class.view.method.close(self)": [6]}
     assert _refs(items, "m.class.view.method.go(self,run)") == expected
+
+
+@pytest.mark.parametrize("engine", ["inline", "precomputed"])
+def test_a_method_replacing_a_property_is_handed_on(tmp_path, engine):
+    items = _resolve({"m.py": "class View:\n    @property\n    def close(self): pass\n\n    def close(self): pass\n\n"
+                              "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
+    assert _refs(items, "m.class.view.method.go(self,run)") == {"m.class.view.method.close(self)": [8]}
 
 
 @pytest.mark.parametrize("engine", ["inline", "precomputed"])

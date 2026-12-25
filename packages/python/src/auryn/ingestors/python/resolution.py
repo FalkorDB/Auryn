@@ -207,6 +207,7 @@ class _Index:
                    or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds):
                 self.property_ids.add(mid)
             else:
+                self.property_ids.discard(mid)  # a plain def replacing a property: the later def wins
                 self.value_names.add(method.name)
             for nested in method.nested:  # a def inside a method is a nested Function scoped under it
                 self._index_function(nested, f"{qname}.{method.name}", mid)
