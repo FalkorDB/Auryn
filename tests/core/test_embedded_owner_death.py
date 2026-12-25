@@ -175,29 +175,36 @@ def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
 
 def test_pruning_closes_the_pipes_of_exited_servers_only(monkeypatch):
     """An exited server's pipe is closed even while it is a zombie nobody reaped (kill 0 still
-    finds it, as under an init that does not reap); a running server's never is."""
+    finds it, as under an init that does not reap), or once its pid runs another command; a running
+    server's never is, nor one whose pid is unknown."""
     from auryn.core import embedded_watchdog as w
 
     live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     zombie = subprocess.Popen([sys.executable, "-c", "pass"])
     deadline = time.monotonic() + 10
-    while not w._exited(zombie.pid) and time.monotonic() < deadline:  # exits, but is not reaped yet
-        time.sleep(0.05)
-    pipes = {name: os.fdopen(os.pipe()[1], "wb") for name in ("live", "zombie", "unknown")}
+    while (w._process(zombie.pid) or ("Z",))[0][:1] != "Z" and time.monotonic() < deadline:
+        time.sleep(0.05)  # it exits, but is not reaped yet
+    names = ("live", "zombie", "reused", "unknown")
+    ends = {name: os.pipe() for name in names}
+    pipes = {name: os.fdopen(ends[name][1], "wb") for name in names}
     try:
         assert _alive(zombie.pid), "the exited child is still a zombie: kill 0 finds it"
-        monkeypatch.setattr(w, "_ARMED", [(live.pid, "", pipes["live"]), (zombie.pid, "", pipes["zombie"]),
-                                          (0, "", pipes["unknown"])])
+        command = w._process(live.pid)[1]
+        assert command
+        armed = [(live.pid, "", command, pipes["live"]), (zombie.pid, "", "", pipes["zombie"]),
+                 (live.pid, "", "redis-server 127.0.0.1:1", pipes["reused"]), (0, "", "", pipes["unknown"])]
+        monkeypatch.setattr(w, "_ARMED", list(armed))
         w._prune()
-        assert pipes["zombie"].closed
+        assert pipes["zombie"].closed and pipes["reused"].closed
         assert not pipes["live"].closed and not pipes["unknown"].closed
-        assert [entry[2] for entry in w._ARMED] == [pipes["live"], pipes["unknown"]]
+        assert [entry[3] for entry in w._ARMED] == [pipes["live"], pipes["unknown"]]
     finally:
         live.kill()
         live.wait()
         zombie.wait()
-        for pipe in pipes.values():
-            pipe.close()
+        for name in names:
+            pipes[name].close()
+            os.close(ends[name][0])
 
 
 def _daemon(tmp_path, monkeypatch, request) -> dict:

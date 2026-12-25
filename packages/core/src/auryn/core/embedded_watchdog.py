@@ -49,11 +49,14 @@ _SHUTDOWN_WAIT_S = 120.0
 _TERM_WAIT_S = 10.0
 _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n"
 
-# The owner's open pipe ends, one per server armed and not yet seen gone: (server pid, pidfile, pipe).
-# redislite's atexit callback keeps every connection (and so a pipe tied to it) until exit, so the
-# pipes are closed here instead, on the next arm, once their server is gone (#1212).
-_ARMED: list[tuple[int, str, object]] = []
+# The owner's open pipe ends, one per server armed and not yet seen gone: (server pid, pidfile, the
+# server's command line when armed, pipe). redislite's atexit callback keeps every connection (and so
+# a pipe tied to it) until exit, so the pipes are closed here instead, on the next arm, once their
+# server is gone (#1212). The command line tells the server from a later process given its pid.
+_ARMED: list[tuple[int, str, str, object]] = []
 _ARMED_LOCK = threading.Lock()
+# Most time one arm spends checking earlier servers; those not checked in time are kept until the next.
+_PRUNE_BUDGET_S = 2.0
 
 
 def _reset_after_fork() -> None:
@@ -116,8 +119,9 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     _prune()
     if started:
         connection._auryn_watchdog = proc.stdin
+        process = _process(pid) if pid else None
         with _ARMED_LOCK:
-            _ARMED.append((pid, pidfile, proc.stdin))
+            _ARMED.append((pid, pidfile, process[1] if process else "", proc.stdin))
     else:
         release(proc)
 
@@ -125,20 +129,39 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
 def _prune() -> None:
     """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
     Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
-    pipe is closed only once its server's pid is known and that process has exited (gone, or a zombie
-    nobody reaped, as under an init that does not reap); one whose pid cannot be told is kept."""
+    pipe is closed only once its server's pid is known and that server has exited: no such process,
+    a zombie nobody reaped (as under an init that does not reap), or a process with another command
+    line (its pid given to a later process). One whose state cannot be told is kept. The checks run
+    outside the lock, within _PRUNE_BUDGET_S."""
     with _ARMED_LOCK:
-        kept = []
-        for pid, pidfile, pipe in _ARMED:
-            pid = pid or _read_pid(pidfile)
-            if pid and _exited(pid):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-            else:
-                kept.append((pid, pidfile, pipe))
-        _ARMED[:] = kept
+        entries = list(_ARMED)
+    deadline = time.monotonic() + _PRUNE_BUDGET_S
+    gone = []
+    for entry in entries:
+        if time.monotonic() >= deadline:
+            break
+        pid, pidfile, command, _pipe = entry
+        if _server_exited(pid or _read_pid(pidfile), command):
+            gone.append(entry)
+    if not gone:
+        return
+    with _ARMED_LOCK:
+        _ARMED[:] = [entry for entry in _ARMED if not any(entry is g for g in gone)]
+    for *_, pipe in gone:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def _server_exited(pid: int, command: str) -> bool:
+    if not pid:
+        return False
+    process = _process(pid)
+    if process is None:
+        return True
+    state, now = process
+    return state.startswith("Z") or bool(command and now and now != command)
 
 
 def release(proc: subprocess.Popen | None) -> None:
@@ -223,21 +246,25 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
-def _exited(pid: int) -> bool:
-    """True once `pid` has exited: no such process, or a zombie (which still answers kill 0)."""
+def _process(pid: int) -> tuple[str, str] | None:
+    """`pid`'s state (``Z`` for a zombie, which still answers kill 0) and command line; None if there
+    is no such process, ``("", "")`` if they cannot be read."""
     if not _alive(pid):
-        return True
-    try:
-        with open(f"/proc/{pid}/stat") as fh:  # Linux: "pid (comm) STATE ..."
-            return fh.read().rpartition(")")[2].split()[:1] == ["Z"]
-    except OSError:
+        return None
+    try:  # Linux: "pid (comm) STATE ...", and the NUL-separated command line
+        with open(f"/proc/{pid}/stat") as fh:
+            state = fh.read().rpartition(")")[2].split()[0]
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return state, fh.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except (OSError, IndexError):
         pass
     try:
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-                               timeout=5).stdout.strip()
+        out = subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2).stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return False
-    return state.startswith("Z")
+        return "", ""
+    state, _, command = out.partition(" ")
+    return state, command.strip()
 
 
 def _command(pid: int) -> str:
