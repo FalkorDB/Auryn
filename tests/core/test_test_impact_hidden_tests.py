@@ -177,3 +177,18 @@ def test_a_test_whose_node_is_gone_runs_on_every_change(graph, recorded):
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(9, 9)]}, source_root=str(root))
     assert sel.tests[T + "test_plain"] == ["no node in the graph"] and T + "test_in_try" in sel.tests
     assert not sel.run_all
+
+
+def test_an_unknown_test_the_change_or_the_runners_list_removes_is_not_selected(graph, recorded):
+    root, _, _, _, _ = recorded
+    made = T + "test_made"
+
+    def without_tests(path):  # the change deletes the test file
+        return None if path.startswith("tests/") else (root / path).read_text()
+    assert made in test_impact.select_tests(graph, {"pkg/lib.py": [(9, 9)]}, source_root=str(root)).tests
+    assert made not in test_impact.select_tests(graph, {"pkg/lib.py": [(9, 9)]}, source_root=without_tests).tests
+    # the runner's list no longer has it -- even a list of only tests with no node speaks for Python
+    assert made not in test_impact.select_tests(graph, {"pkg/lib.py": [(9, 9)]}, source_root=str(root),
+                                                test_list=[T + "test_renamed"]).tests
+    test_impact.mark_tests(graph, [T + "test_renamed"], str(root))
+    assert test_impact.unknown_tests(graph) == [T + "test_renamed"]

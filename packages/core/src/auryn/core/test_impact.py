@@ -806,9 +806,9 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
-    # longer has, in a language it speaks for, is gone
+    # longer has, in a language it speaks for (its unresolved ids' too), is gone
     gone = [r for r in unknown_tests(graph, project)
-            if unmark and r not in listed.id_set and listed.covers(r.split("::", 1)[0])]
+            if unmark and r not in listed.id_set and _speaks_for(listed, r)]
     _update_unknown_tests(graph, project, listed.unresolved, [*listed.ids, *gone])
     _stamp_body_hashes(graph, listed.by_node)
     return rep
@@ -3457,8 +3457,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
-    # nor has one the recording saw but found no node for: no coverage of it is stored
-    sel.add([r for r in unknown_tests(graph, project) if live(r)], "no node in the graph")
+    # nor has one the recording saw but found no node for: no coverage of it is stored. Not one the
+    # change deletes (its file gone from the new side), nor one the runner's list no longer has.
+    unknown = [r for r in unknown_tests(graph, project) if live(r)
+               and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))]
+    files_gone = {f for f in {r.split("::", 1)[0] for r in unknown}
+                  if os.path.splitext(f)[1] and source_root is not None and _read(source_root, f) is None}
+    sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()
@@ -3698,6 +3703,14 @@ def add_test_files(graph, sel: Selection, files: Iterable[str], patterns: Iterab
         own = {sp.id for path in added for sp in spans.get(path, ())}
         sel.uncovered = [fid for fid in sel.uncovered if fid not in own]
     return sel
+
+
+def _speaks_for(listed: TestList, rid: str) -> bool:
+    """Whether the runner's list speaks for `rid`'s language, counting the languages of the ids
+    it lists that have no node too (a list of only tests the parser can't see still speaks for
+    them): then an id it lacks is no test of the runner's."""
+    langs = {_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed.ids} - {""}
+    return listed.covers(rid.split("::", 1)[0]) or _lang(os.path.splitext(rid.split("::", 1)[0])[1]) in langs
 
 
 def _runnable(rid: str, listed: TestList | None) -> bool:
