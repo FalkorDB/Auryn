@@ -875,7 +875,8 @@ def set_coverage_commit(graph, sha: str | None, project: str | None = None) -> N
 # -- coverage readers --------------------------------------------------------------------------
 def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      first_imports: dict[str, set[str]] | None = None,
-                     everywhere: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
+                     everywhere: dict[str, set[int]] | None = None,
+                     fixtures: dict[str, tuple[str, set[str]]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -891,7 +892,12 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     module's own file is always first imported by its own import: its lines are its tests'.
 
     What belongs to every test goes into `everywhere` ({path: lines}) when given, instead of into
-    each test: networkx's import-time machinery would be 23 functions x 10,000 tests of COVERS."""
+    each test: networkx's import-time machinery would be 23 functions x 10,000 tests of COVERS.
+
+    `fixtures` ({context: (fixture, tests)}, from `test_collect`'s fixture plugin): a fixture wider
+    than a test sets up once, under a context of its own named after the first test needing it; its
+    lines belong to every test that used it. A fixture every test used (in each process of an xdist
+    run) goes into `everywhere`, when given. A context not listed is its test's own, as before."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
@@ -913,13 +919,32 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     outside: dict[str, set[int]] = defaultdict(set)
     test_of: dict[str, str] = {}
+    fixtures = fixtures or {}
+    shared: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))  # fixture context's lines
     for rel, groups in files(path):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if ctx in fixtures:
+                    shared[ctx][rel].update(lines)
+                    continue
                 test = test_of.get(ctx)
                 if test is None:
                     test = test_of[ctx] = ctx.rsplit("|", 1)[0]
                 (out[test][rel] if test else outside[rel]).update(lines)
+    if shared:
+        users: dict[str, set[str]] = defaultdict(set)  # fixture -> every test that used an instance of it
+        for fixture, tests in fixtures.values():
+            users[fixture] |= tests
+        every_test = set(out).union(*users.values())
+        for ctx, by_file in shared.items():
+            fixture, tests = fixtures[ctx]
+            if everywhere is not None and users[fixture] >= every_test:
+                for rel, lines in by_file.items():
+                    everywhere.setdefault(rel, set()).update(lines)
+                continue
+            for test in tests:
+                for rel, lines in by_file.items():
+                    out[test][rel] |= lines
     # A function's header (decorators, a signature over several lines and its default values) runs
     # where the function is defined: at import, its module's code, not the function's. Credited to
     # the function, every function with a multi-line signature would look like code every test runs.
