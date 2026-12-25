@@ -275,7 +275,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         to_id = request.args.get("to")
         if not from_id or not to_id:
             return jsonify({"error": "missing 'from' or 'to' query parameter"}), 400
-        max_depth = request.args.get("max_depth", type=int) or queries.DEFAULT_PATH_DEPTH
+        max_depth = request.args.get("max_depth", type=int)
+        if max_depth is None:  # absent (or not a number); an explicit 0 is out of range, not the default
+            max_depth = queries.DEFAULT_PATH_DEPTH
         # any truthy value except an explicit "false"/"0" means directed
         directed = (request.args.get("directed", "true").lower() not in ("false", "0", "no"))
         if not 1 <= max_depth <= queries.MAX_ALLOWED_DEPTH:  # checked here: no exception's text is answered as is

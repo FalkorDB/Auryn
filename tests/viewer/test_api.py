@@ -358,14 +358,21 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
         resp = call(local)
         assert (resp.status_code, resp.get_json()) == (400, {"error": db_error}), name
 
-        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}", lambda *a, **k: fail(message="Query timed out"))
-        assert "timed out" in call(public).get_json()["error"], name
+        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}",
+                            lambda *a, **k: fail(message="Query timed out: secret_detail"))
+        resp = call(public)
+        assert resp.status_code == 400, name
+        if name == "shortest_path":  # the path search's own hint, which names no database detail
+            assert resp.get_json()["error"].startswith("path search timed out"), name
+            assert "secret_detail" not in resp.get_json()["error"], name
+        else:
+            assert resp.get_json() == {"error": "query timed out"}, name
 
     # an encoded line break in the path stays on the log line it belongs to
     caplog.clear()
     assert public.post("/api/graphs/x%0D%0Aforged/communities", json={"ids": ["a"]}).status_code == 400
     assert [r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [
-        r"POST '/api/graphs/x\r\nforged/communities': graph query failed: RuntimeError('Query timed out')"
+        r"POST '/api/graphs/x\r\nforged/communities': graph query failed: RuntimeError('Query timed out: secret_detail')"
     ]
 
     # a ValueError from the database layer is the database's, not a bad argument: it stays in the log too
@@ -380,9 +387,10 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
 
     # a bad argument is the caller's own, and says what to change
     monkeypatch.undo()
-    resp = public.get(f"{g}/path?from=a&to=a&max_depth=100000")
-    assert resp.status_code == 400
-    assert "max_depth must be between" in resp.get_json()["error"]
+    for depth in (100000, 0):  # 0 too: it is out of range, not "the default"
+        resp = public.get(f"{g}/path?from=a&to=a&max_depth={depth}")
+        assert resp.status_code == 400, depth
+        assert "max_depth must be between" in resp.get_json()["error"], depth
 
 
 def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_connection, monkeypatch):
