@@ -584,13 +584,24 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     While FalkorDB decodes one large graph the server does not answer at all, so a ping with a
     socket timeout fails (redis-py 8 made that timeout 5s by default) and redislite gives up.
     The embedded server is local and ours, so its client waits without a socket timeout; queries
-    still carry their own per-query timeout."""
+    still carry their own per-query timeout.
+
+    The server dies with this process, however it ends (SIGKILL included): a watchdog started
+    beside it stops it once this process is gone (see embedded_watchdog, #1206)."""
+    from auryn.core import embedded_watchdog
     from auryn.core.plugins import ensure_importable
 
     module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
-    return module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    watchdog = embedded_watchdog.watch(db_path)  # before the start: it also covers a long store load
+    try:
+        client = module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    except BaseException:
+        embedded_watchdog.release(watchdog)  # a server that started but never answered is stopped
+        raise
+    embedded_watchdog.arm(watchdog, client.connection)
+    return client
 
 
 def connect(config: FalkorDBConfig) -> Graph:
