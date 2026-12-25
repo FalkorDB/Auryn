@@ -137,6 +137,42 @@ def test_a_clean_exit_still_saves(tmp_path):
         _kill(server)
 
 
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+
+def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
+    """redislite's atexit keeps every connection until exit, so a pipe tied only to it stayed open
+    for each server ever started (#1212). Pipes of stopped servers are now closed on the next start,
+    and a live server's pipe never is: closing it would make its watchdog stop it."""
+    from auryn.core.graph_client import open_embedded
+
+    def start_and_stop(name: str) -> None:
+        client = open_embedded(str(tmp_path / name))
+        pid = client.connection.pid
+        client.connection.shutdown(nosave=True)
+        client.connection.connection_pool.disconnect()
+        assert _await_gone(pid)
+
+    live = open_embedded(str(tmp_path / "live.db"))
+    live_pid = live.connection.pid
+    try:
+        live_pipe = live.connection._auryn_watchdog
+        start_and_stop("warm.db")  # first start: imports, lazily opened files
+        before = _open_fds()
+        for i in range(4):
+            start_and_stop(f"s{i}.db")
+        assert _open_fds() - before <= 1, "the owner kept a pipe per stopped server"
+        assert not live_pipe.closed
+        time.sleep(1.5)  # a watchdog that saw EOF would be stopping the server by now
+        assert _alive(live_pid)
+        assert live.select_graph("g").query("RETURN 1").result_set == [[1]]
+    finally:
+        with contextlib.suppress(Exception):
+            live.connection.shutdown(nosave=True)
+        _kill(live_pid)
+
+
 def _daemon(tmp_path, monkeypatch, request) -> dict:
     home = str(tmp_path / "home")
     monkeypatch.setenv("AURYN_HOME", home)

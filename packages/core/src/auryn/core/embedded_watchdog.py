@@ -8,7 +8,7 @@ parent pid 1, and such servers piled up.
 :func:`watch` starts this file as a tiny watchdog process beside the server, before the server
 starts. Its stdin is the read end of a pipe whose write end only the owner holds. Once the server
 answers, the owner writes one line naming it (``SOCKET<TAB>PIDFILE<TAB>PID``) and keeps the pipe
-open for as long as it uses the server. The pipe reaches EOF when the owner exits for any reason,
+open for as long as it uses the server (closing it on a later arm once the server is gone, #1212). The pipe reaches EOF when the owner exits for any reason,
 SIGKILL included. The watchdog then stops the server the way redislite's own clean shutdown does:
 ``SHUTDOWN SAVE NOW FORCE`` (the RDB is saved), with SIGTERM, then SIGKILL, as fallbacks sent only to
 a process whose command line is still the server's. It also acts once the owner's pid is gone though a forked
@@ -39,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 # How long the server may take to save and exit after SHUTDOWN (or a SIGTERM its owner sent just
@@ -47,6 +48,12 @@ import time
 _SHUTDOWN_WAIT_S = 120.0
 _TERM_WAIT_S = 10.0
 _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n"
+
+# The owner's open pipe ends, one per server armed and not yet seen gone: (server pid, pidfile, pipe).
+# redislite's atexit callback keeps every connection (and so a pipe tied to it) until exit, so the
+# pipes are closed here instead, on the next arm, once their server is gone (#1212).
+_ARMED: list[tuple[int, str, object]] = []
+_ARMED_LOCK = threading.Lock()
 
 
 # ── owner side ───────────────────────────────────────────────────────────────
@@ -93,10 +100,32 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     except (OSError, ValueError):
         started = False
     _reap(proc)
+    _prune()
     if started:
         connection._auryn_watchdog = proc.stdin
+        with _ARMED_LOCK:
+            _ARMED.append((connection.pid or 0, connection.pidfile or "", proc.stdin))
     else:
         release(proc)
+
+
+def _prune() -> None:
+    """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
+    Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
+    pipe is closed only once its server's pid is known and that process no longer exists; one whose
+    pid cannot be told is kept."""
+    with _ARMED_LOCK:
+        kept = []
+        for pid, pidfile, pipe in _ARMED:
+            pid = pid or _read_pid(pidfile)
+            if pid and not _alive(pid):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            else:
+                kept.append((pid, pidfile, pipe))
+        _ARMED[:] = kept
 
 
 def release(proc: subprocess.Popen | None) -> None:
