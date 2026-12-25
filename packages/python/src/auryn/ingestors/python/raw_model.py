@@ -125,7 +125,7 @@ class RawModule:
     functions: list[RawFunction] = field(default_factory=list)
     calls: list[RawCall] = field(default_factory=list)  # module-scope (top-level) call sites
     local_names: list[str] = field(default_factory=list)  # names the top-level code rebinds (file_parser._local_names)
-    value_rebound: list[str] = field(default_factory=list)  # local_names for a reference: repeated defs aside
+    value_rebound: list[str] = field(default_factory=list)  # the same for a name used as a value (see there)
     # Package re-exports (`__init__.py` only): every `from .x import Y [as Z]` the package exposes as
     # `pkg.Z`, incl. those inside `if TYPE_CHECKING:` and a lazy `_dynamic_imports` table. Kept apart
     # from `imports` (which drives call resolution) -- used only to publish linkage aliases so a

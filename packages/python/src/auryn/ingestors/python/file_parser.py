@@ -604,6 +604,7 @@ _FIELD_USES: dict[type[ast.AST], dict[str, bool | str]] = {
     ast.IfExp: {"body": _OPERAND, "orelse": _OPERAND}, ast.BoolOp: {"values": _OPERAND},
     ast.BinOp: {"left": _OPERAND, "right": _OPERAND},
     ast.Compare: {"left": False, "comparators": False}, ast.Subscript: {"slice": False},
+    ast.UnaryOp: {"operand": False}, ast.FormattedValue: {"value": False},  # `not x`, f"{x}": never x itself
 }
 
 
@@ -697,8 +698,8 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
             defs.add(node.name)
             return  # a nested def/class -- its own node owns its calls
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            args = {a.id for a in node.value.args if isinstance(a, ast.Name)}
-            rewrapped.update(t for t in node.targets if isinstance(t, ast.Name) and t.id in args & defs)
+            wrapped = _passed_on(node.value) & defs
+            rewrapped.update(t for t in node.targets if isinstance(t, ast.Name) and t.id in wrapped)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             # its targets are variables too, but in here only
             targets = {n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
@@ -793,7 +794,16 @@ def _calls(node: ast.FunctionDef | ast.AsyncFunctionDef, http_imports: frozenset
     return _shadow(calls, names), names
 
 
-def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_defs: bool = True) -> list[str]:
+def _passed_on(value: ast.expr | None) -> set[str]:
+    """The names a call takes as arguments, directly or through another call: `log(retry(fn))`."""
+    if not isinstance(value, ast.Call):
+        return set()
+    args = [*value.args, *(k.value for k in value.keywords)]
+    return {a.id for a in args if isinstance(a, ast.Name)}.union(*map(_passed_on, args))
+
+
+def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_defs: bool = True,
+                 module_bound: dict[str, object] | None = None) -> list[str]:
     """The names a scope's own code binds, parameters aside: an assignment / `for` / `with` /
     walrus target, `except ... as e`, a `case` capture -- and, in a function body, a nested def or
     class, an `import` and a `del` target. There such a name is that local, whatever the module
@@ -807,15 +817,24 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_d
     def or class body is its own scope, as in _calls_in_body, but its decorators, defaults and a
     class's bases run here, and so does a lambda's body, whose calls _calls_in_body counts as this
     scope's. A comprehension's targets are counted although they end with it -- a call through
-    one, inside it, is just as dynamic. Without `repeated_defs`, a def of a name only defs have bound
-    (`@overload` stubs, a def on each branch) doesn't count: every one of them is a function."""
+    one, inside it, is just as dynamic. Without `repeated_defs`, the rule for a name used as a value,
+    a def of a name only defs have bound (`@overload` stubs, a def on each branch) doesn't count:
+    every one of them is a function. Nor does wrapping it again (`fn = deco(fn)`; `module_bound` says so
+    of a module's function that a def wraps as a `global`), or a `global` that its def only reads."""
     names: set[str] = set()
-    bound: dict[str, object] = {}  # module scope: what a def / class / import first bound a name to
+    bound = module_bound or {}  # module scope: what a def / class / import first bound a name to
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
 
     def visit(n: ast.AST) -> None:
         nested_scope = isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         if module_scope and isinstance(n, ast.AnnAssign) and n.value is None:
             return  # `fetch: Callable` declares the name, it doesn't bind it (in a function it does)
+        if not repeated_defs and isinstance(n, (ast.Assign, ast.AnnAssign)):
+            wrapped = {name for name in _passed_on(n.value) if isinstance(bound.get(name), functions)}
+            for child in ast.iter_child_nodes(n):
+                if not (isinstance(child, ast.Name) and child.id in wrapped):
+                    visit(child)
+            return
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             if isinstance(n.ctx, ast.Store) or not module_scope:  # module-level `del _os` only ends a name
                 names.add(n.id)
@@ -825,7 +844,6 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_d
             names.add(n.rest)
         elif nested_scope:
             prior = bound.setdefault(n.name, n) if module_scope else None
-            functions = (ast.FunctionDef, ast.AsyncFunctionDef)
             redefined = isinstance(n, functions) and isinstance(prior, functions)
             if prior is not n and (repeated_defs or not redefined):
                 names.add(n.name)
@@ -853,8 +871,29 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_d
     for stmt in body:
         visit(stmt)
     if module_scope:  # a def's `global db` rebinds the module's `db` when the def runs
-        names.update(g for stmt in body for n in ast.walk(stmt) if isinstance(n, ast.Global) for g in n.names)
+        nodes = [n for stmt in body for n in ast.walk(stmt)]
+        if repeated_defs:
+            names.update(g for n in nodes if isinstance(n, ast.Global) for g in n.names)
+        else:
+            names.update(g for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                         for g in _rebound_globals(n, bound))
     return sorted(names)
+
+
+def _rebound_globals(scope: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+                     module_bound: dict[str, object]) -> set[str]:
+    """The names `scope` declares `global` and also binds; a def nested in it speaks for itself."""
+    declared: set[str] = set()
+    todo: list[ast.AST] = list(scope.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Global):
+            declared.update(node.names)
+        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            todo.extend(ast.iter_child_nodes(node))
+    if not declared:
+        return declared
+    return declared.intersection(_local_names(scope.body, repeated_defs=False, module_bound=module_bound))
 
 
 def _module_calls(tree: ast.Module, http_imports: frozenset[str] = frozenset()) -> list[RawCall]:

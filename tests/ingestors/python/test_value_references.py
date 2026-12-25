@@ -51,11 +51,14 @@ _HANDED_ON = [
     "run(x := fn)", "return fn", "yield fn", "return fn if o else None", "return o or fn", "return [o] + [fn]",
     "for f in (fn,):\n        f()", "{'k': fn}[o]()", "{'k': fn}.get(o)()", "run(lambda: fn)",
     "run(lambda cb=fn: cb())", "return [fn for _ in o]", "return {k: fn for k in o}", "with o(fn):\n        pass",
+    "return [fn]", "for f in [fn, o]:\n        f()", "return not o([fn])", "return f'{o(fn)}'", "return f'{o([fn])}'",
 ]
 _NOT_HANDED_ON = [
     "if fn:\n        pass", "return fn is o", "return o in (fn, None)", "x = o[fn]", "x = o[fn, 1]", "x: fn = 1",
     "x: o[[fn], fn] = 1", "return fn.__name__", "return f'{fn}'", "del o[fn]", "fn", "return not fn",
     "return o if fn else None", "x = '%s' % fn", "return o - fn", "run(fn * 2)",
+    "return not [fn]", "return not {'k': fn}", "return not [[fn], o]", "return not (o or [fn])",
+    "return f'{[fn]}'", "return f'{(o, {fn})}'", "return f'{o:{[fn]}}'",
 ]
 
 
@@ -225,6 +228,76 @@ def test_a_function_binding_again_what_the_module_rebinds_is_followed(tmp_path, 
     assert _refs(items, "use.func.go(run)") == {"pkg.lib.func.fn()": [9], "use.func.go(run).func.work()": [9]}
 
 
+_GLOBAL_BINDS = {
+    "assignment": "fn = 1", "augmented": "fn += 1", "loop_target": "for fn in run():\n        pass",
+    "with": "with run() as fn:\n        pass", "walrus": "run(fn := 1)", "import": "from missing_lib import fn",
+    "except": "try:\n        run()\n    except ValueError as fn:\n        pass", "def": "def fn(): pass",
+    "class": "class fn: pass", "del": "del fn",
+}
+
+
+@pytest.mark.parametrize("engine", ["ast", "inline", "precomputed"])
+def test_a_global_a_function_only_reads_is_no_rebinding(tmp_path, engine):
+    items = _resolve({"m.py": "def fn():\n    pass\n\n\ndef go():\n    global fn\n    return fn\n\n\nTABLE = [fn]\n"},
+                     tmp_path, engine)
+    assert _refs(items, "m.func.go()") == {"m.func.fn()": [7]}
+    assert _refs(items, "m") == {"m.func.fn()": [10]}
+
+
+@pytest.mark.parametrize("case", sorted(_GLOBAL_BINDS))
+def test_a_global_a_function_binds_is_a_rebinding(case):
+    items = _resolve({"m.py": f"def fn():\n    pass\n\n\ndef init(run):\n    global fn\n    {_GLOBAL_BINDS[case]}\n\n\n"
+                              "TABLE = [fn]\n"})
+    assert _refs(items, "m") == {}
+
+
+# -- a function its own module rebinds -------------------------------------------------------------
+
+_REBOUND = {"definer.py": "def work():\n    pass\n\n\nwork = 5\n"}
+
+
+@pytest.mark.parametrize("engine", ["ast", "inline", "precomputed"])
+@pytest.mark.parametrize("files", [
+    {"use.py": "from definer import work\nTABLE = [work]\n"},
+    {"use.py": "import definer\nTABLE = [definer.work]\n"},
+    {"pkg/__init__.py": "from definer import work\n", "use.py": "from pkg import work\nTABLE = [work]\n"},
+    {"use.py": "from definer import work\n\n\ndef go():\n    return work\n"},
+], ids=["from_import", "module_attribute", "reexport", "in_a_function"])
+def test_a_function_its_own_module_rebinds_is_not_handed_on(tmp_path, files, engine):
+    items = _resolve({**_REBOUND, **files}, tmp_path, engine)
+    assert not [e for e in items if isinstance(e, GraphEdge) and e.rel_type == "CALLS"]
+
+
+@pytest.mark.parametrize("engine", ["ast", "inline", "precomputed"])
+@pytest.mark.parametrize("rewrap", [
+    "work = deco(work)", "work = deco(work, 1)", "alias = work = deco(work)", "work = deco(deco(work))",
+    "work = deco(fn=work)", "work: object = deco(work)",
+])
+def test_a_function_its_own_module_wraps_again_is_still_handed_on(tmp_path, rewrap, engine):
+    definer = f"def deco(fn, n=0):\n    return fn\n\n\ndef work():\n    pass\n\n\n{rewrap}\n"
+    items = _resolve({"definer.py": definer, "use.py": "from definer import work\nTABLE = [work]\n"}, tmp_path, engine)
+    assert _refs(items, "use") == {"definer.func.work()": [2]}
+    assert _refs(items, "definer") == {"definer.func.work()": [9]}
+
+
+def test_a_function_wrapped_again_through_a_global_is_still_handed_on():
+    definer = "def work():\n    pass\n\n\ndef install(traced):\n    global work\n    work = traced(work)\n"
+    items = _resolve({"definer.py": definer, "use.py": "from definer import work\nTABLE = [work]\n"})
+    assert _refs(items, "use") == {"definer.func.work()": [2]}
+
+
+@pytest.mark.parametrize("rebind", ["work = work()", "work = deco(work())", "work = deco(1)", "work = [work]"])
+def test_a_function_replaced_by_a_value_is_not_handed_on(rebind):
+    definer = f"def deco(fn):\n    return fn\n\n\ndef work():\n    pass\n\n\n{rebind}\n"
+    items = _resolve({"definer.py": definer, "use.py": "from definer import work\nTABLE = [work]\n"})
+    assert _refs(items, "use") == {}
+
+
+def test_a_direct_call_of_a_function_its_module_rebinds_keeps_its_edge():
+    items = _resolve({**_REBOUND, "use.py": "from definer import work\nwork()\n"})
+    assert _calls(items, "use") == {"definer.func.work()": ("resolved", [2])}
+
+
 # -- methods: the deep pass infers the receiver ----------------------------------------------------
 
 _STORE = '''import functools
@@ -287,6 +360,19 @@ def test_a_decorators_arguments_do_not_make_a_property(tmp_path, engine):
                               "    def listing(self): pass\n\n    def go(self, run):\n        run(self.listing)\n"},
                      tmp_path, engine)
     assert _refs(items, "m.class.view.method.go(self,run)") == {"m.class.view.method.listing(self)": [10]}
+
+
+@pytest.mark.parametrize("engine", ["inline", "precomputed"])
+@pytest.mark.parametrize("decorator,is_property", [
+    ("log_property_access", False), ("property_setter_hook", False), ("cached_property", True),
+    ("hybrid_property", True), ("abc.abstractproperty", True), ("classproperty", True),
+    ("cached_property_with_ttl(ttl=5)", True), ("threaded_cached_property_with_ttl(ttl=5)", True),
+])
+def test_only_a_decorator_named_a_property_makes_one(tmp_path, decorator, is_property, engine):
+    items = _resolve({"m.py": f"class View:\n    @{decorator}\n    def close(self): pass\n\n"
+                              "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
+    expected = {} if is_property else {"m.class.view.method.close(self)": [6]}
+    assert _refs(items, "m.class.view.method.go(self,run)") == expected
 
 
 @pytest.mark.parametrize("engine", ["inline", "precomputed"])

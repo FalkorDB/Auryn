@@ -159,15 +159,17 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
             # fire on an incremental resync for a class that DOES define __init__ -- diverging from a
             # full recompute (which targets the __init__ Method). See _constructor_call.
             q_names = name_list + ["__init__"] if label == "Method" else name_list
-            for qname, nid in ro_rows_chunked(
+            for qname, nid, rebound in ro_rows_chunked(
                 writer,
                 f"MATCH (f:{label}) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names "
-                "RETURN f.qualified_name, f.id",
+                f"RETURN f.qualified_name, f.id, f.{resolution.VALUE_REBOUND}",
                 {"lo": lo, "hi": hi, "names": q_names},
                 "names",
             ):
                 if _module_dotted_from_id(nid) not in exclude_keys:
                     index.callable_by_qname[qname] = (nid, label)
+                    if rebound:
+                        index.rebound_ids.add(nid)
 
     parents: dict[str, list[str]] = defaultdict(list)
     for cid, cq, bq in writer.ro_query(
@@ -193,13 +195,14 @@ def _root_init_changed(changes: ChangeSet) -> bool:
 
 
 def _value_ref_callers(writer: GraphWriter, proj_id: str, raws, _removed_scope_ids) -> set[str]:
-    """The nodes handing on, as a value, a function the emit set adds. While nothing defines it, such
-    a name leaves no edge and no placeholder to follow (resolution._resolve_reference), only its dotted
-    path in the RESOLUTION_REFS of the scope naming it."""
-    defined = [(m, fn) for m in raws for fn in m.functions]
+    """The nodes handing on, as a value, a function the emit set adds, or one its module stops rebinding.
+    Until then such a name leaves no edge and no placeholder to follow (resolution._resolve_reference),
+    only its dotted path in the RESOLUTION_REFS of the scope naming it."""
+    defined = [(m, fn) for m in raws for fn in m.functions if fn.name not in m.value_rebound]
     fids = [ids.function_id(resolution._scope_id(proj_id, m), fn.name, [p.name for p in fn.params]) for m, fn in defined]
     known = {resolution.value_ref_key(qname) for (qname,) in ro_rows_chunked(
-        writer, "MATCH (f:Function) WHERE f.id IN $ids RETURN f.qualified_name", {"ids": fids}, "ids")}
+        writer, f"MATCH (f:Function) WHERE f.id IN $ids AND f.{resolution.VALUE_REBOUND} IS NULL "
+        "RETURN f.qualified_name", {"ids": fids}, "ids")}
     # compared by name: an id doesn't tell `Work` from `work`
     added = {resolution.value_ref_key(f"{m.dotted}.{fn.name}") for m, fn in defined} - known
     if not added:

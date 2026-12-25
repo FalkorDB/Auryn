@@ -90,9 +90,11 @@ A function named as a value is called by the scope naming it (`resolution: "refe
   calls in them have no edge either.
 - **A name the module's top-level code also binds to something else**: which one is live isn't known.
   A top-level comprehension's own target (`[fn for fn in fns]`) counts too, though it ends with it.
+  This holds in the other modules that import the function as well. Wrapping it again
+  (`fn = deco(fn)`) doesn't count.
 - **A method under another descriptor** that reads as a value (its class in another module or only
-  inheriting `__get__`, and named neither `*property` nor `reify`): reading `self.x` counts as handing
-  the method on.
+  inheriting `__get__`, and named neither `*property`, `*cached_property*` nor `reify`): reading `self.x`
+  counts as handing the method on.
 - **A function of another repo**: no edge, as an unresolved name leaves no placeholder to heal.
 
 ---

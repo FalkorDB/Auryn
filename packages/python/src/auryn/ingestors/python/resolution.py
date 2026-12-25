@@ -32,6 +32,10 @@ from auryn.core.linkage import _MAX_ALIAS_HOPS
 from auryn.ingestors.python import ids
 from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawImport, RawModule
 
+# On a Function node: its module binds its name to something else too, so handing that name on may not
+# hand on the function (see _resolve_reference). Kept for a resync that doesn't parse the module.
+VALUE_REBOUND = "_value_rebound"
+
 _PROTOCOL_BASES = {"Protocol", "typing.Protocol"}
 _ABC_BASES = {"ABC", "abc.ABC"}
 
@@ -107,6 +111,7 @@ class _Index:
         # by, bar properties, which reading runs; and the properties' ids.
         self.value_names: set[str] = set()
         self.property_ids: set[str] = set()
+        self.rebound_ids: set[str] = set()  # top-level functions whose module rebinds their name
         self.parents: dict[str, list[str]] = {}
         self.emitted_externs: set[str] = set()  # placeholder ids already emitted this pass (dedup)
         # Package re-exports, per package dotted path: exposed name `Z` -> the linkage key it points
@@ -135,6 +140,8 @@ class _Index:
         scope_id = _scope_id(self.proj_id, m)
         for fn in m.functions:
             self._index_function(fn, m.dotted, scope_id)
+            if fn.name in m.value_rebound:
+                self.rebound_ids.add(ids.function_id(scope_id, fn.name, [p.name for p in fn.params]))
         descriptors = {c.name for c in m.classes if any(f.name == "__get__" for f in c.methods)}
         for cls in m.classes:
             self._index_class(cls, m.dotted, scope_id, descriptors)
@@ -193,10 +200,11 @@ class _Index:
         for method in cls.methods:
             mid = ids.method_id(cls_id, method.name, [p.name for p in method.params])
             self.callable_by_qname[f"{qname}.{method.name}"] = (mid, "Method")
-            # a decorator's own name, without its arguments; `cached_property`, `reify` and a descriptor
-            # class of this module make properties too
+            # a decorator's own name, without its arguments; `cached_property` and the like, `reify` and a
+            # descriptor class of this module make properties too
             kinds = [d.split("(", 1)[0].rsplit(".", 1)[-1] for d in method.decorators]
-            if any("property" in k or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds):
+            if any(k.endswith("property") or "cached_property" in k  # `cached_property_with_ttl`
+                   or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds):
                 self.property_ids.add(mid)
             else:
                 self.value_names.add(method.name)
@@ -262,6 +270,7 @@ class GraphIndex:
     class_by_qname: dict[str, str] = field(default_factory=dict)
     callable_by_qname: dict[str, tuple[str, str]] = field(default_factory=dict)
     parents: dict[str, list[str]] = field(default_factory=dict)
+    rebound_ids: set[str] = field(default_factory=set)
 
 
 def resolve_incremental(
@@ -281,6 +290,7 @@ def resolve_incremental(
     idx = _Index(proj_id, emit_modules)
     idx.packages |= seed.packages
     idx.module_dotteds |= seed.module_dotteds
+    idx.rebound_ids |= seed.rebound_ids
     for qname, cid in seed.class_by_qname.items():
         idx.class_by_qname.setdefault(qname, cid)
     for qname, target in seed.callable_by_qname.items():
@@ -674,6 +684,8 @@ def _emit_function(fn: RawFunction, scope_id: str, qual_prefix: str, scope_dotte
     }
     if is_method:
         props.update(kind=_method_kind(fn), is_abstract=_method_is_abstract(fn), overrides=None)
+    else:
+        props[VALUE_REBOUND] = True if fn_id in ctx.idx.rebound_ids else None  # None clears a stale one
     if container_rel == "HAS_NESTED_FUNCTION":
         # A nested def is TWO containment hops from its Module (Module -> outer -> nested), but impact's
         # symbols_in_ranges does only a SINGLE hop for Python -- so carry file_path on the node itself,
@@ -869,15 +881,18 @@ def may_hand_on(ref: RawCall, rebound, value_names) -> bool:
 
 def _resolve_reference(ref: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset()) -> _Call | None:
     """The project function or method a name used as a value hands on: resolved as a call of that name
-    is, but only a function counts. A class, a property, a variable or an external symbol is no edge, and
-    never a placeholder. The ast rules bind a call whatever shadows its name; a reference has to be sure."""
+    is, but only a function counts. A class, a property, a variable, a function its own module rebinds or
+    an external symbol is no edge, and never a placeholder. The ast rules bind a call whatever shadows
+    its name; a reference has to be sure."""
     if ctx.oracle is not None:
         if not may_hand_on(ref, ctx.value_rebound, ctx.idx.value_names):
             return None
     elif ref.local or (ref.name if ref.is_simple_name else ref.receiver) in ctx.value_rebound:
         return None
     res = _resolve_call(ref, ctx, scope_locals)
-    if not isinstance(res, _Call) or res.resolution == "constructor" or res.id in ctx.idx.property_ids:
+    if not isinstance(res, _Call) or res.resolution == "constructor":
+        return None
+    if res.id in ctx.idx.property_ids or res.id in ctx.idx.rebound_ids:
         return None
     return replace(res, resolution="reference")
 
