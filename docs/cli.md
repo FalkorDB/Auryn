@@ -473,7 +473,8 @@ its package for a changed Go build directive (`//go:build`, `// +build`), and fo
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
 test id per line, or `--json` with each test's reasons and `durations`: the seconds the last
 recording measured for each test the run will run (every timed test on a full run), for a CI job to
-split the run across machines by time. A test never timed is absent. `--fail-on-uncovered` exits 2 when the change
+split the run across machines by time. A key is the whole test, without a parameter case (`test_x`
+for `test_x[1]`), with the time of all its cases. A test never timed is absent. `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read

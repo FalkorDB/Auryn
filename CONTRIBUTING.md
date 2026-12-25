@@ -119,10 +119,10 @@ These must pass before a pull request can merge:
 
 | Check | What it does |
 |---|---|
-| `selected-tests` | Runs the tests Auryn selects for the change (its own test impact), not the whole suite. The full suite runs on every push to main. |
+| `selected-tests` | Runs the tests Auryn selects for the change (its own test impact), or the whole suite when the change needs it or the selection fails. The full suite runs on every push to main. |
 | `full-suite` | The whole suite. It runs on main, not on a pull request, where it shows as skipped. |
 | `delta-sync-perf` | Editing one file must re-parse about one file, not its package (counts files re-parsed). |
-| `bench / bench` | The [benchmark gate](benchmarks/ci/README.md): work counts and test selection against the base commit. It measures only the stages your change reaches, and none for a docs- or CI-only change, so a skipped or partial bench is expected. |
+| `bench / bench` | The [benchmark gate](benchmarks/ci/README.md): work counts and test selection against the base commit. It measures only the stages your change reaches, and none for a docs- or CI-only change, so a skipped or partial bench is expected. A change to `benchmarks/`, `bench.yml`, `uv.lock` or a `pyproject.toml` measures every stage. |
 | `ruff`, `zizmor` | Lint for Python mistakes, and workflow security. |
 
 The project doesn't accept performance regressions: a failing `bench / bench` means fix the
