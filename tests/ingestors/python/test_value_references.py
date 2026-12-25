@@ -52,11 +52,13 @@ _HANDED_ON = [
     "for f in (fn,):\n        f()", "{'k': fn}[o]()", "{'k': fn}.get(o)()", "run(lambda: fn)",
     "run(lambda cb=fn: cb())", "return [fn for _ in o]", "return {k: fn for k in o}", "with o(fn):\n        pass",
     "return [fn]", "for f in [fn, o]:\n        f()", "return not o([fn])", "return f'{o(fn)}'", "return f'{o([fn])}'",
+    "return o and fn", "return o and o or fn",
 ]
 _NOT_HANDED_ON = [
     "if fn:\n        pass", "return fn is o", "return o in (fn, None)", "x = o[fn]", "x = o[fn, 1]", "x: fn = 1",
     "x: o[[fn], fn] = 1", "return fn.__name__", "return f'{fn}'", "del o[fn]", "fn", "return not fn",
     "return o if fn else None", "x = '%s' % fn", "return o - fn", "run(fn * 2)",
+    "return fn and o", "return o and fn and o", "x = fn and [o]",
     "return not [fn]", "return not {'k': fn}", "return not [[fn], o]", "return not (o or [fn])",
     "return f'{[fn]}'", "return f'{(o, {fn})}'", "return f'{o:{[fn]}}'",
 ]
@@ -381,6 +383,13 @@ def test_a_method_replacing_a_property_is_handed_on(tmp_path, engine):
     items = _resolve({"m.py": "class View:\n    @property\n    def close(self): pass\n\n    def close(self): pass\n\n"
                               "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
     assert _refs(items, "m.class.view.method.go(self,run)") == {"m.class.view.method.close(self)": [8]}
+
+
+@pytest.mark.parametrize("engine", ["inline", "precomputed"])
+def test_a_method_the_class_body_then_assigns_is_not_handed_on(tmp_path, engine):
+    items = _resolve({"m.py": "class View:\n    def close(self): pass\n    close = 1\n\n"
+                              "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
+    assert _refs(items, "m.class.view.method.go(self,run)") == {}
 
 
 @pytest.mark.parametrize("engine", ["inline", "precomputed"])

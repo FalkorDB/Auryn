@@ -197,6 +197,11 @@ class _Index:
         qname = f"{scope_dotted}.{cls.name}"
         cls_id = ids.class_id(scope_id, cls.name)
         self.class_by_qname[qname] = cls_id
+        # a name the class body assigns after a def of it (`close = 1`) is no longer that method
+        assigned = {}
+        for attr in cls.class_attrs:
+            if attr.defined_in == "class_body":
+                assigned[attr.name] = max(assigned.get(attr.name, 0), attr.name_line)
         for method in cls.methods:
             mid = ids.method_id(cls_id, method.name, [p.name for p in method.params])
             self.callable_by_qname[f"{qname}.{method.name}"] = (mid, "Method")
@@ -204,8 +209,9 @@ class _Index:
             # descriptor class of this module make properties too
             kinds = [d.split("(", 1)[0].rsplit(".", 1)[-1] for d in method.decorators]
             if any(k.endswith("property") or "cached_property" in k  # `cached_property_with_ttl`
-                   or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds):
-                self.property_ids.add(mid)
+                   or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds) \
+                    or assigned.get(method.name, 0) > method.line_start:
+                self.property_ids.add(mid)  # not handed on as a function either
             else:
                 self.property_ids.discard(mid)  # a plain def replacing a property: the later def wins
                 self.value_names.add(method.name)

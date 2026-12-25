@@ -618,6 +618,9 @@ def _children(node: ast.AST, handed_on: bool | None) -> list[tuple[ast.AST, bool
     is `node`'s own."""
     if isinstance(node, ast.BinOp) and not isinstance(node.op, (ast.Add, ast.BitOr)):
         handed_on = None if handed_on else handed_on  # `'%s' % fn`: only `+` and `|` keep their operands
+    if handed_on and isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        # `fn and x` is x: a function is always true, so only the last operand of `and` is ever the value
+        return [(value, False) for value in node.values[:-1]] + [(node.values[-1], handed_on)]
     uses = _FIELD_USES.get(type(node), _NO_USES)
     children = []
     for name in node._fields:
