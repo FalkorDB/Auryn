@@ -939,6 +939,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
         for ctx, by_file in shared.items():
             fixture, tests = fixtures[ctx]
             if everywhere is not None and users[fixture] >= every_test:
+                for test in tests:  # still tests that ran, if this was all they ran of the repository
+                    out.setdefault(test, defaultdict(set))
                 for rel, lines in by_file.items():
                     everywhere.setdefault(rel, set()).update(lines)
                 continue

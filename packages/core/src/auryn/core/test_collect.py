@@ -632,14 +632,16 @@ def pytest_make_collect_report(collector):
 # package or session scope -- `setup_class`, `setup_module` and unittest's `setUpClass` are such
 # fixtures too) sets up once, inside the first test that needs it, and tears down inside the last.
 # Its setup and teardown run under a context of their own, `<that test>|fixture-<pid>-<n>`, and
-# $AURYN_FIXTURES_OUT.<pid> lists every test that used that instance of the fixture (directly or
-# through another fixture: `item._request._fixture_defs`, else the closure `item.fixturenames`), for
-# test_impact.read_pytest_json to credit its lines to all of them. Without that file the context is
-# read as the first test's own, as before.
+# $AURYN_FIXTURES_OUT.<pid> lists every test that used that instance of the fixture, for
+# test_impact.read_pytest_json to credit its lines to all of them: the fixtures the test resolved
+# (`item._request._fixture_defs`, through other fixtures too; else, its setup having failed, the
+# closure `item.fixturenames`), the one each overriding fixture overrides when it asks for its own
+# name, and the fixtures one asked for at run time (`request.getfixturevalue`) as it set up. Without
+# that file the context is read as the first test's own, as before.
 _FIXTURES_PLUGIN = """\
 import itertools, json, os
 import pytest
-_s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "n": itertools.count()}
+_s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "deps": {}, "n": itertools.count()}
 def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=test`), while started
     ctx = config.pluginmanager.getplugin("_cov_contexts")
     if ctx is None:
@@ -681,10 +683,19 @@ def pytest_runtest_logfinish(nodeid, location):
     _s["item"] = _s["phase"] = None
 def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
     used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
-    seen = list(used.values()) if isinstance(used, dict) else []
     by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}
-    for name in (used if isinstance(used, dict) else getattr(item, "fixturenames", ())):
-        seen.extend(by_name.get(name, ()))  # an overriding fixture may use the one it overrides
+    if isinstance(used, dict):
+        todo = list(used.values())
+    else:
+        todo = [by_name[n][-1] for n in getattr(item, "fixturenames", ()) if by_name.get(n)]
+    seen = []
+    for d in todo:
+        while d is not None:
+            seen.append(d)
+            # one asking for its own name gets the fixture it overrides, one level up
+            defs = list(by_name.get(d.argname, ())) if d.argname in getattr(d, "argnames", ()) else []
+            i = next((k for k, x in enumerate(defs) if x is d), 0)
+            d = defs[i - 1] if i > 0 else None
     return seen
 def _use(item):
     active = _s["active"]
@@ -696,7 +707,8 @@ def _use(item):
             _s["users"][ctx][1].add(item.nodeid)
 @pytest.hookimpl(hookwrapper=True)
 def pytest_fixture_setup(fixturedef, request):
-    if fixturedef.scope == "function" or _s["item"] is None or _cov(request.config) is None:
+    # the request's scope: `parametrize(..., indirect=True, scope="module")` shares a function fixture
+    if getattr(request, "scope", fixturedef.scope) == "function" or _s["item"] is None or _cov(request.config) is None:
         yield
         return
     config = request.config
@@ -709,6 +721,8 @@ def pytest_fixture_setup(fixturedef, request):
             _s["stack"].pop()
             _back(config)
     fixturedef.addfinalizer(end)
+    if _s["stack"]:  # asked for while another fixture sets up: each of its users uses this one too
+        _s["deps"].setdefault(_s["stack"][-1], set()).add(ctx)
     _s["stack"].append(ctx)
     _switch(config, ctx)
     try:
@@ -725,6 +739,14 @@ def pytest_fixture_setup(fixturedef, request):
 def pytest_unconfigure(config):
     if not _s["users"]:
         return
+    users, grew = _s["users"], True
+    while grew:
+        grew = False
+        for parent, children in _s["deps"].items():
+            for child in children:
+                if parent in users and child in users and not users[parent][1] <= users[child][1]:
+                    users[child][1].update(users[parent][1])
+                    grew = True
     with open(os.environ["AURYN_FIXTURES_OUT"] + "." + str(os.getpid()), "a") as fh:
         for ctx, (fixture, tests) in _s["users"].items():
             fh.write(json.dumps({"ctx": ctx, "fixture": fixture, "tests": sorted(tests)}) + "\\n")
