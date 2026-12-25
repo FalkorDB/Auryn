@@ -329,6 +329,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     (diff_extern_edges=False). Go's fast pass omits self-CALLS, so deep does too (no emit_self_calls)."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("go deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -409,6 +410,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
         yield from deep.edges
         yield from deep.impl_edges  # interface-dispatch bridge (concrete method -> interface method)
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("go deep pass: graph moved to %s while analyzing %s; discarding stale result",

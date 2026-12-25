@@ -44,3 +44,16 @@ def should_drop_name_edge(item, deep, loc_by_id) -> bool:
     callee = loc_by_id.get(item.to_key["id"])
     return (frm in deep.covered_ids and callee is not None
             and callee.name in deep.seen_by_caller.get(frm, set()))
+
+
+
+def verify_snapshot(source) -> None:
+    """Call right before a deep pass applies its delta. A deep engine (Jedi workers, a SCIP indexer,
+    Roslyn) reads a local source's live tree, not the hash-checked `read_blob`, so a file saved during
+    the pass raises SnapshotChangedError here -- before anything is written, so neither the delta nor
+    `depth="deep"` lands and the next sync re-runs the pass. Every live read is over by then (the
+    engines run to completion before the apply), so the guarded depth bump after the apply needs no
+    second check. A git source is immutable and has nothing to re-check."""
+    verify = getattr(source, "verify_snapshot", None)
+    if verify is not None:
+        verify()

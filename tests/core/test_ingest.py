@@ -271,3 +271,156 @@ def test_ingest_directory_file_path_raises_valueerror(graph, tmp_path):
 
     with pytest.raises(ValueError, match="not a directory"):
         ingest.ingest_directory(GraphWriter(graph), str(a_file))
+
+
+@pytest.mark.parametrize("as_git_worktree", [False, True])
+def test_a_file_modified_between_walk_and_parse_does_not_poison_the_snapshot(
+    graph, tmp_path, monkeypatch, as_git_worktree
+):
+    """Regression (#1184): `_walk()` hashes the tree into `tree_sha`, then `read_blob` reads the files
+    to parse. If `a.py` changes on disk in between, the transient bytes (`def g`) must not be ingested
+    under the snapshot hash of `def f` -- otherwise restoring `a.py` to `def f` and resyncing hits the
+    `tree_sha` no-op check and keeps `g` in the graph."""
+    from auryn.core.local_source import LocalDirectorySource
+
+    root = tmp_path / "app"
+    initial = {"__init__.py": "", "a.py": "def f():\n    return 1\n"}
+    if as_git_worktree:
+        _make_repo(root, initial)
+    else:
+        _make_dir(root, initial)
+    cache = tmp_path / "cache"
+    ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+
+    # Trigger a full-recompute resync (editing root `__init__.py` forces full recompute in a worktree too).
+    (root / "__init__.py").write_text("# resync\n")
+    real_read_blob = LocalDirectorySource.read_blob
+    mutated = False
+
+    def racing_read_blob(self, content_hash: str) -> bytes:
+        nonlocal mutated
+        if not mutated and self._by_hash.get(content_hash) == (root / "a.py").resolve():
+            mutated = True
+            (root / "a.py").write_text("def g():\n    return 2\n")
+        return real_read_blob(self, content_hash)
+
+    with monkeypatch.context() as m:
+        m.setattr(LocalDirectorySource, "read_blob", racing_read_blob)
+        mid = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert mutated
+    assert any(r.error and "changed" in r.error for r in mid.languages)
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+    # Restore `a.py` to `def f` (matching the `tree_sha` computed before the transient edit) and resync.
+    (root / "a.py").write_text("def f():\n    return 1\n")
+    settled = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+    assert not any(r.error for r in settled.languages)
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+
+def test_a_file_modified_before_deep_upgrade_does_not_poison_the_snapshot(graph, tmp_path, monkeypatch):
+    """Regression (#1184, deep upgrade): when the fast graph is already at `target_sha` (`depth='fast'`)
+    and a `deep='inline'` pass upgrades it, `_jedi_sync_at` must verify file bytes through `read_blob`
+    rather than re-reading `(workdir / rel).read_bytes()` unchecked and stamping `depth='deep'`."""
+    from auryn.ingestors.python import git_sync as py_sync
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.py": "def f():\n    return 1\n"})
+    cache = tmp_path / "cache"
+    ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="off")
+
+    real_jedi = py_sync._jedi_sync_at
+
+    def racing_jedi(*args, **kwargs):
+        (root / "a.py").write_text("def g():\n    return 2\n")
+        return real_jedi(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(py_sync, "_jedi_sync_at", racing_jedi)
+        mid = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="inline")
+    assert any(r.deep_status == "error" and r.deep_error and "changed" in r.deep_error for r in mid.languages)
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+    # Restore `a.py` and run the deep upgrade again: it must complete cleanly with `f` and no `g`.
+    (root / "a.py").write_text("def f():\n    return 1\n")
+    settled = ingest.ingest_directory(GraphWriter(graph), str(root), cache_root=cache, deep="inline")
+    assert [r.deep_status for r in settled.languages if r.language == "python"] == ["inline"]
+    assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
+    assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+
+def test_a_snapshot_change_is_logged_as_one_line_not_a_traceback(caplog):
+    """A file saved mid-sync (the save watcher's everyday case) aborts the phase with a one-line
+    warning in the resync log -- it is expected, not a crash, so no traceback (#1193 review)."""
+    import logging
+    from types import SimpleNamespace
+
+    from auryn.core.local_source import SnapshotChangedError
+
+    def sync(*_args, **_kwargs):
+        raise SnapshotChangedError("a.py changed during ingestion (expected 0123, got 4567)")
+
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        result, error = ingest._run_phase(None, None, "sha", SimpleNamespace(language="python"), sync, "fast",
+                                          "uri", "p", None, None, None)
+    assert result is None and error.startswith("SnapshotChangedError: a.py changed")
+    [record] = [r for r in caplog.records if "a.py changed" in r.getMessage()]
+    assert record.levelno == logging.WARNING and record.exc_info is None
+    assert "the next sync retries it" in record.getMessage()
+
+
+def test_a_header_changed_during_detection_aborts_c_and_cpp_without_stamping(graph, tmp_path, monkeypatch):
+    """C++ header routing reads every `.h` before the language phases. A header saved since the walk
+    leaves its owner unknown: C (and C++) must report the snapshot change and stamp nothing, not raise
+    out of the ingest or run a fileless cleanup (#1193 review)."""
+    from auryn.core.local_source import SnapshotChangedError
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.c": "int f(void) { return 1; }\n", "a.h": "int f(void);\n"})
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(root), project_name="app", deep="off", auto_install=False)
+    stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'c://' RETURN p.commit_sha"
+    before = graph.query(stamp).result_set
+    assert before and before[0][0]
+
+    (root / "a.c").write_text("int f(void) { return 2; }\n")
+
+    def changed(*_args, **_kwargs):
+        raise SnapshotChangedError("a.h changed during ingestion (expected 0123, got 4567)")
+
+    monkeypatch.setattr(ingest, "cpp_header_paths", changed)
+    report = ingest.ingest_directory(w, str(root), project_name="app", deep="off", auto_install=False)
+    [c] = [r for r in report.languages if r.language == "c"]
+    assert c.result is None and c.error.startswith("SnapshotChangedError: a.h changed")
+    assert graph.query(stamp).result_set == before
+
+
+def test_a_file_saved_while_jedi_infers_stops_the_deep_delta_before_it_is_written(graph, tmp_path, monkeypatch):
+    """Jedi's inference workers read the live tree, not the hash-checked `read_blob`. A file saved
+    while they run must stop the deep pass before its delta is applied: no deep edges from the
+    transient bytes and no `depth="deep"` stamp, so the next sync re-runs it (#1193 review)."""
+    from auryn.ingestors.python import jedi_engine
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.py": "def f():\n    return 1\n", "b.py": "from a import f\n\ndef g():\n    return f()\n"})
+    cache = tmp_path / "cache"
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(root), cache_root=cache, deep="off")
+    calls = "MATCH ()-[r:CALLS]->() RETURN count(r)"
+    before = graph.query(calls).result_set
+
+    real_oracle = jedi_engine.build_precomputed_oracle
+
+    def racing_oracle(*args, **kwargs):
+        oracle = real_oracle(*args, **kwargs)
+        (root / "b.py").write_text("def g():\n    return 2\n")  # saved after the workers read it
+        return oracle
+
+    monkeypatch.setattr(jedi_engine, "build_precomputed_oracle", racing_oracle)
+    report = ingest.ingest_directory(w, str(root), cache_root=cache, deep="inline")
+    [py] = [r for r in report.languages if r.language == "python"]
+    assert py.deep_status == "error" and "b.py changed" in py.deep_error
+    assert graph.query("MATCH (p:Project) WHERE p.id STARTS WITH 'python://' RETURN p.depth").result_set == [["fast"]]
+    assert graph.query(calls).result_set == before
