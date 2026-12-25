@@ -668,8 +668,16 @@ def _phase(item, when):  # the context pytest-cov switches to for each phase of 
 def pytest_runtest_setup(item):
     _phase(item, "setup")
     exc = (yield).excinfo
-    # a setup that failed (a fixture raising, or cached as raised) got only part of its fixtures
-    _s["partial"] = exc is not None and not isinstance(exc[1], pytest.skip.Exception)
+    # a setup that failed (a fixture raising, or cached as raised) got only part of its fixtures; so
+    # did one a fixture skipped, unlike one a mark skipped before any fixture set up
+    _s["partial"] = exc is not None and (not isinstance(exc[1], pytest.skip.Exception) or _in_fixture(exc[2]))
+def _in_fixture(tb):
+    while tb is not None:
+        name = tb.tb_frame.f_code.co_filename.replace(os.sep, "/")
+        if name.endswith("/_pytest/fixtures.py"):
+            return True
+        tb = tb.tb_next
+    return False
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item):
     _phase(item, "run")

@@ -451,9 +451,9 @@ _SHARED_FIXTURES = {
     "pkg/__init__.py": "",
     "pkg/lib.py": "".join(f"def {n}():\n    return {i}\n\n\n" for i, n in enumerate(
         ["make", "close", "inner", "klass", "xunit", "auto", "package", "plain", "unit", "broken", "dyn",
-         "over", "sess", "ind", "early"], 1)),
+         "over", "sess", "ind", "early", "skips"], 1)),
     # make: L2, close: L6, inner: L10, klass: L14, xunit: L18, auto: L22, package: L26, plain: L30,
-    # unit: L34, broken: L38, dyn: L42, over: L46, sess: L50, ind: L54, early: L58
+    # unit: L34, broken: L38, dyn: L42, over: L46, sess: L50, ind: L54, early: L58, skips: L62
     "tests/__init__.py": "",
     "tests/test_mod.py": """\
         import unittest
@@ -550,6 +550,20 @@ _SHARED_FIXTURES = {
 
 
         def test_early(early):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def skipping():
+            lib.skips()
+            pytest.skip("not here")
+
+
+        def test_skipping_1(skipping):
+            pass
+
+
+        def test_skipping_2(skipping):  # the skip pytest cached
             pass
 
 
@@ -702,12 +716,13 @@ def _lib_lines(out, test):
     (["tests/test_mod.py::test_broken_1", "tests/test_mod.py::test_broken_2"], 38),     # its setup failing
     (["tests/test_mod.py::test_dyn_1", "tests/test_mod.py::test_dyn_2"], 42),           # asked for at run time
     (["tests/test_mod.py::test_late_1", "tests/test_mod.py::test_late_2"], 58),         # ... set up before
+    (["tests/test_mod.py::test_skipping_1", "tests/test_mod.py::test_skipping_2"], 62), # its setup skipping
     (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 46),         # an overriding fixture
     (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 26),         # ... and the overridden
     (["tests/test_sess.py::test_1", "tests/test_sess.py::test_2"], 50),                 # session scope
     (["tests/test_mod.py::TestIndirect::test_1[1]", "tests/test_mod.py::TestIndirect::test_2[1]"], 54),
 ], ids=["module", "module-teardown", "parametrized", "transitive", "class", "setup_class", "setUpClass",
-        "autouse", "package-conftest", "failing-setup", "getfixturevalue", "getfixturevalue-cached", "override", "overridden", "session",
+        "autouse", "package-conftest", "failing-setup", "getfixturevalue", "getfixturevalue-cached", "skipping-setup", "override", "overridden", "session",
         "indirect-module-scope"])
 def test_pytest_a_shared_fixture_is_every_users_not_only_the_first(shared_fixture_run, tests, line):
     for test in tests:

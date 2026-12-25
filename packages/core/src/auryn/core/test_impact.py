@@ -718,7 +718,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), pairs, len(shared)
-    _stamp_body_hashes(graph, set(ids_of) | covered)
+    _stamp_body_hashes(graph, set(ids_of) | covered | set(shared))
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
     unlost = f"REMOVE n._lost_tests SET n.is_test = {_KEEP_IN_SNAPSHOT}"
     if complete and project is None:
