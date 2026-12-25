@@ -85,7 +85,16 @@ def _isolate_auryn_home(tmp_path_factory, monkeypatch):
     overrides it with its own `setenv`. A fresh directory OUTSIDE the test's `tmp_path`, as a real
     `~/.auryn` is outside the repo: many tests ingest `tmp_path` itself, and runtime state written
     between two ingests (e.g. the post-hook stamp) would otherwise show up as a change to the tree."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path_factory.mktemp("auryn_home")))
+    home = tmp_path_factory.mktemp("auryn_home")
+    monkeypatch.setenv("AURYN_HOME", str(home))
+    yield
+    # A local daemon a test cold-started here (ensure_server) is detached: it would outlive the run.
+    if (home / "run" / "server.json").exists():
+        from auryn.core import server_manager
+
+        with monkeypatch.context() as m:
+            m.setenv("AURYN_HOME", str(home))
+            server_manager.stop_server()
 
 
 @pytest.fixture(autouse=True)
@@ -218,7 +227,7 @@ def _shutdown_embedded(conn, server_pid: int | None = None, server_cmd: str = ""
 def falkordb_connection(tmp_path_factory):
     if _test_backend() == "embedded":
         try:
-            from redislite.falkordb_client import FalkorDB as EmbeddedFalkorDB
+            import redislite.falkordb_client  # noqa: F401 -- embedded is an optional extra
         except ImportError as e:  # embedded is an optional extra
             from auryn.core.platform_support import local_backend_supported
 
@@ -237,8 +246,10 @@ def falkordb_connection(tmp_path_factory):
                 "(`pip install 'auryn-core[embedded]'`, already in the dev group) or run "
                 "against a server with AURYN_TEST_BACKEND=server."
             ) from e
+        from auryn.core.graph_client import open_embedded
+
         db_path = tmp_path_factory.mktemp("falkordb_embedded") / "graph.db"
-        conn = EmbeddedFalkorDB(str(db_path))
+        conn = open_embedded(str(db_path))  # core's seam: its server dies with this run (#1206)
         server_pid = _embedded_server_pid(conn)
         server_cmd = _pid_cmd(server_pid) if server_pid else ""
         try:
