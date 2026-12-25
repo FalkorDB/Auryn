@@ -186,6 +186,7 @@ the tail (honouring install-wide/per-repo disables). `--deep off|inline|backgrou
 (default `off` = the fast freshness path) + connection options. `--if-registered` resyncs only
 what is registered with the `commit` trigger at the path or inside its work tree, and nothing
 otherwise — the form the git hooks run, so a linked worktree nobody ingested gets no graph.
+A sync keeps the `--include-*/--exclude-*` filters and dependency policy the repo's ingest recorded.
 
 ### `git-info sync [<path>]`
 For a repository verified as **public** on GitHub, collect all reachable commits, contributors, local
@@ -456,7 +457,9 @@ whole-line comment, with code beside it or not. Read like `always`.
 are its tests, as patterns from the repository's root. No name marks such a file as a test, so a
 pull request's new one would be unknown until a recording saw it, and only the tests near it would
 run. `tests-for` selects each file the change adds or edits that a pattern matches: a new test file
-runs itself. Nothing is run to find them, and it touches no other runner's tests. Read like `always`.
+runs itself, and not its folder's other tests. A deleted one selects nothing in its place (it is
+reported in `removed_tests`). Nothing is run to find them, and it touches no other runner's tests.
+Read like `always`.
 
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
@@ -468,7 +471,10 @@ its package for a changed Go build directive (`//go:build`, `// +build`), and fo
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
-test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
+test id per line, or `--json` with each test's reasons and `durations`: the seconds the last
+recording measured for each test the run will run (every timed test on a full run), for a CI job to
+split the run across machines by time. A key is the whole test, without a parameter case (`test_x`
+for `test_x[1]`), with the time of all its cases. A test never timed is absent. `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
@@ -491,7 +497,9 @@ tests are recognised by their names and files. An id the runner's list does not 
 
 A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
 (`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
-the functions no test runs any more join `uncovered`, until coverage is next ingested.
+the functions no test runs any more join `uncovered`, until coverage is next ingested. A deleted
+test file selects nothing in its place; a deleted file that is no test (a helper, test data) still
+selects its folder's tests.
 
 ---
 
