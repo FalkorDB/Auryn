@@ -27,5 +27,4 @@ jobs:
       actions: read          # to download the run's artifact
       pull-requests: write   # to post the comment
     steps:
-      # TODO before merge: the v1.10.0 release's commit, the same as test-impact.yml's
-      - uses: FalkorDB/auryn-test-impact/comment@6e57d159506e268f1ab389872a6482c2589183c5  # feat/fork-comments
+      - uses: FalkorDB/auryn-test-impact/comment@633e0ab147922af0d9d6790ba70dddad46fb0271  # v1.10.0
