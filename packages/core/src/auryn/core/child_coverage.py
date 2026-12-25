@@ -259,7 +259,11 @@ def child_main():
     """sitecustomize: in a Python started while a test runs, measure it under that test."""
     if _cfg() is None:
         return
-    if start(os.environ.get(CTX, "")):
+    argv = " ".join(getattr(sys, "orig_argv", ()))
+    # multiprocessing's helpers run none of the project's code, and no one counts them: their
+    # receipts would stand in for a lost child's (a forkserver's children measure themselves)
+    helper = "multiprocessing.resource_tracker" in argv or "multiprocessing.forkserver" in argv
+    if not helper and start(os.environ.get(CTX, "")):
         import atexit
         atexit.register(finish)
         _on_sigterm()
