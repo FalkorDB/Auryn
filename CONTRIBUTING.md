@@ -5,7 +5,7 @@ dives live under [`docs/`](docs/README.md).
 
 ## Project shape
 
-The project is a [uv workspace](https://docs.astral.tv/uv/concepts/workspaces/): a core
+The project is a [uv workspace](https://docs.astral.sh/uv/concepts/workspaces/): a core
 distribution plus one plugin distribution per language.
 
 ```
@@ -26,7 +26,7 @@ uv run pytest --cov=auryn --cov-report=term-missing
 ```
 
 Tests run against an **embedded** FalkorDB by default (no server or Docker needed). See the
-[README's Development section](README.md#development) for the backend matrix.
+[README's Contributing section](README.md#contributing) for testing against a FalkorDB server.
 
 ## How extension works
 
@@ -106,8 +106,27 @@ asserts that parity, and changing the scheme means changing it in both places (P
   isn't covered.
 
 - Keep new code covered — run the coverage command above and confirm your lines are hit.
+- Lint before pushing: `uvx ruff check` (the rules in `pyproject.toml`: mistakes, not style; no
+  formatter).
 - Match the surrounding style (naming, docstrings, comment density). The existing ingestors
   are consistent on purpose; a new one should read like a sibling.
 - Note anything you deliberately left to a future pass (like a deep semantic engine) in the
   module docstring, the way the current ingestors do.
-</content>
+
+## Checks on a pull request
+
+These must pass before a pull request can merge:
+
+| Check | What it does |
+|---|---|
+| `selected-tests` | Runs the tests Auryn selects for the change (its own test impact), not the whole suite. The full suite runs on every push to main. |
+| `full-suite` | The whole suite. It runs on main, not on a pull request, where it shows as skipped. |
+| `delta-sync-perf` | Editing one file must re-parse about one file, not its package (counts files re-parsed). |
+| `bench / bench` | The [benchmark gate](benchmarks/ci/README.md): work counts and test selection against the base commit. It measures only the stages your change reaches, and none for a docs- or CI-only change, so a skipped or partial bench is expected. |
+| `ruff`, `zizmor` | Lint for Python mistakes, and workflow security. |
+
+The project doesn't accept performance regressions: a failing `bench / bench` means fix the
+regression, not label it away. Codecov's coverage statuses are informational.
+
+A first-time contributor's workflow runs wait for a maintainer to approve them. A maintainer merges
+an approved pull request through GitHub's merge queue, which runs the selected tests again.
