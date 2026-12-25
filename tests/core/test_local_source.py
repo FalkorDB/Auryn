@@ -21,7 +21,7 @@ def _build(root, files: dict[str, str]) -> None:
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_bytes(content.encode())
 
 
 def test_list_files_filters_by_suffix(tmp_path):
@@ -54,7 +54,7 @@ def test_cmake_dependencies_are_skipped_unless_opted_in(tmp_path, monkeypatch, c
     assert legacy in caplog.text
     assert "vendored dir" in caplog.text
     before = source.tree_sha()
-    (tmp_path / legacy).write_text("print 'changed dependency'\n")
+    (tmp_path / legacy).write_bytes("print 'changed dependency'\n".encode())
     assert LocalDirectorySource(tmp_path).tree_sha() == before
 
     monkeypatch.setenv("AURYN_INCLUDE_GENERATED", "1")
@@ -86,7 +86,7 @@ def test_auryn_own_folder_is_never_listed_or_hashed(tmp_path):
     written = (tmp_path / "src" / "app.py").read_bytes()
     assert source.list_files(_SHA, "", set()) == [("src/app.py", hashlib.sha256(written).hexdigest())]
 
-    (tmp_path / ".auryn" / "graph.db").write_text("rewritten by the next run")
+    (tmp_path / ".auryn" / "graph.db").write_bytes("rewritten by the next run".encode())
     assert LocalDirectorySource(tmp_path).tree_sha() == before
 
 
@@ -138,7 +138,7 @@ def test_read_blob_rejects_bytes_that_changed_after_walk(tmp_path):
     source = LocalDirectorySource(tmp_path)
     (_, content_hash), = source.list_files(_SHA, ".py", set())
 
-    (tmp_path / "a.py").write_text("def g():\n    return 2\n")
+    (tmp_path / "a.py").write_bytes("def g():\n    return 2\n".encode())
 
     with pytest.raises(RuntimeError, match="a.py.*changed"):
         source.read_blob(content_hash)
@@ -167,7 +167,7 @@ def test_read_blob_or_skip_skips_an_unreadable_file_but_never_a_changed_one(tmp_
 
     assert read_blob_or_skip(source, content_hash, "a.py") == b"x = 1\n"
     assert read_blob_or_skip(source, "0" * 64, "gone.py") is None  # unknown hash: KeyError -> skipped
-    (tmp_path / "a.py").write_text("x = 2\n")
+    (tmp_path / "a.py").write_bytes("x = 2\n".encode())
     with pytest.raises(SnapshotChangedError):
         read_blob_or_skip(source, content_hash, "a.py")
 
@@ -184,7 +184,7 @@ def test_verify_snapshot_rechecks_the_live_tree_a_deep_engine_read(tmp_path):
     source.tree_sha()
     verify_snapshot(source)  # unchanged: passes
 
-    (tmp_path / "README").write_text("edited")
+    (tmp_path / "README").write_bytes("edited".encode())
     with pytest.raises(SnapshotChangedError, match="README changed"):
         verify_snapshot(source)
     (tmp_path / "README").unlink()
@@ -248,7 +248,7 @@ def test_tree_sha_changes_when_file_content_changes(tmp_path):
     _build(tmp_path, {"a.cs": "x"})
     before = LocalDirectorySource(tmp_path).tree_sha()
 
-    (tmp_path / "a.cs").write_text("changed")
+    (tmp_path / "a.cs").write_bytes("changed".encode())
     after = LocalDirectorySource(tmp_path).tree_sha()
 
     assert before != after
@@ -258,7 +258,7 @@ def test_tree_sha_changes_when_a_file_is_added_or_removed(tmp_path):
     _build(tmp_path, {"a.cs": "x"})
     base = LocalDirectorySource(tmp_path).tree_sha()
 
-    (tmp_path / "b.cs").write_text("y")
+    (tmp_path / "b.cs").write_bytes("y".encode())
     with_added = LocalDirectorySource(tmp_path).tree_sha()
     assert with_added != base
 
@@ -293,7 +293,7 @@ def test_changed_since_never_runs_the_base_commit_as_an_option(tmp_path):
     _build(root, {"a.py": "x = 1\n"})
     repo.index.add(["a.py"])
     repo.index.commit("first commit")
-    (root / "a.py").write_text("x = 2\n")
+    (root / "a.py").write_bytes("x = 2\n".encode())
 
     victim = tmp_path / "victim.txt"
     with pytest.raises(git.GitCommandError):
@@ -320,7 +320,7 @@ def test_working_tree_hash_ignores_an_untracked_auryn_folder(tmp_path):
     assert ".auryn/graph.db" in repo.git.ls_files("--others", "--exclude-standard")
     assert WorkingTreeSource(root).tree_sha() == before
 
-    (root / ".auryn" / "graph.db").write_text("rewritten by the next run")
+    (root / ".auryn" / "graph.db").write_bytes("rewritten by the next run".encode())
     assert WorkingTreeSource(root).tree_sha() == before
 
     # A nested `.auryn/` is the user's, not Auryn's: it stays in the working set and the hash.
@@ -346,7 +346,7 @@ def test_changed_since_leaves_out_the_root_auryn_folder(tmp_path):
     repo.index.commit("first commit")
     base = repo.head.commit.hexsha
 
-    (root / ".auryn" / "tracked.py").write_text("t = 2\n")
+    (root / ".auryn" / "tracked.py").write_bytes("t = 2\n".encode())
     (root / ".auryn" / "gone.py").unlink()
     repo.git.mv(".auryn/moved.py", "moved.py")  # a rename out of .auryn/ is an add
     repo.git.mv("out.py", ".auryn/out.py")  # a rename into .auryn/ is a delete
