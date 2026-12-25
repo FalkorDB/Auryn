@@ -368,6 +368,16 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
         r"POST '/api/graphs/x\r\nforged/communities': graph query failed: RuntimeError('Query timed out')"
     ]
 
+    # a ValueError from the database layer is the database's, not a bad argument: it stays in the log too
+    def value_error(*args, **kwargs):
+        raise ValueError(db_error)
+
+    monkeypatch.setattr("auryn.viewer.app.queries.shortest_path", value_error)
+    caplog.clear()
+    resp = public.get(f"{g}/path?from=a&to=a")
+    assert (resp.status_code, resp.get_json()) == (400, {"error": "query failed"})
+    assert [repr(ValueError(db_error)) in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [True]
+
     # a bad argument is the caller's own, and says what to change
     monkeypatch.undo()
     resp = public.get(f"{g}/path?from=a&to=a&max_depth=100000")

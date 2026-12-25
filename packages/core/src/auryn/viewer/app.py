@@ -278,10 +278,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         max_depth = request.args.get("max_depth", type=int) or queries.DEFAULT_PATH_DEPTH
         # any truthy value except an explicit "false"/"0" means directed
         directed = (request.args.get("directed", "true").lower() not in ("false", "0", "no"))
+        if not 1 <= max_depth <= queries.MAX_ALLOWED_DEPTH:  # checked here: no exception's text is answered as is
+            return jsonify({"error": f"max_depth must be between 1 and {queries.MAX_ALLOWED_DEPTH}, "
+                                     f"got {max_depth}"}), 400
         try:
             result = queries.shortest_path(graph, from_id, to_id, max_depth, directed)
-        except ValueError as e:  # max_depth out of range
-            return jsonify({"error": str(e)}), 400
         except Exception as e:  # noqa: BLE001 -- e.g. FalkorDB query timeout: a clear message, not a 500
             msg = _query_error(e)
             if "timed out" in msg.lower():
