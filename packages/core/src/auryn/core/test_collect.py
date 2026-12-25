@@ -475,18 +475,24 @@ _bare_id = auryn_select.bare
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
     a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
-    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) or class
-    (`f.py::TestX`) every test in it, as the selection plugin keeps them."""
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids), class (`f.py::TestX`)
+    or folder every Python test in it, as the selection plugin keeps them."""
     if tests is None:
         return lambda rid: True
     bare = {_bare_id(t) for t in tests}
-    py = {b for b in bare if b.split("::", 1)[0].endswith(".py")}
+    # Python ids (`/` for a Windows `\\`), and folders: matched as the plugin does. Other runners'
+    # ids match exactly or by their case only (a Go package doesn't select its tests).
+    py: set[str] = set()
+    for t in tests:
+        n = auryn_select.normalize(t)
+        path = n.split("::", 1)[0]
+        if path.endswith(".py") or ("::" not in n and "/" in n):
+            py |= {n, _bare_id(n)}
 
     def want(rid: str) -> bool:
         if rid in tests or _bare_id(rid) in bare:
             return True
-        parts = _bare_id(rid).split("::")
-        return bool(py) and parts[0].endswith(".py") and any("::".join(parts[:n]) in py for n in range(1, len(parts)))
+        return bool(py) and rid.split("::", 1)[0].endswith(".py") and auryn_select.keeps(py, rid)
     return want
 
 

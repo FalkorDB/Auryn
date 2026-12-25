@@ -68,8 +68,8 @@ def test_only_the_selected_files_are_collected(tmp_path):
     root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN,
                                      "tests/test_unrelated.py": "import no_such_module_auryn_1216\n",
                                      "other/test_c.py": "import no_such_module_auryn_1216\n",
-                                     "tests/sub/test_d.py": "def test_d(): pass\n"})
-    res = _select(root, ["tests/test_b.py::test_y", "tests/sub"], "-v")   # a folder: every test in it
+                                     "tests/[sub]/test_d.py": "def test_d(): pass\n"})
+    res = _select(root, ["tests/test_b.py::test_y", "tests/[sub]"], "-v")   # a folder: every test in it
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
     assert "2 passed, 1 deselected" in out and "test_d PASSED" in out

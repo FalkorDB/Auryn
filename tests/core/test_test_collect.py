@@ -2277,3 +2277,6 @@ def test_wanted_keeps_a_python_class_or_file_whole():
     assert want("tests/test_a.py::TestX::test_m") and want("tests/test_a.py::TestX::test_n[1]")
     assert want("tests/test_b.py::TestY::test_m")
     assert not want("tests/test_a.py::TestXY::test_m") and not want("tests/test_a.py::test_x")
+    assert test_collect._wanted({"tests/[unit]"})("tests/[unit]/test_a.py::test_x[1]")   # a folder
+    assert test_collect._wanted({"tests\\core\\test_a.py::test_x"})("tests/core/test_a.py::test_x")
+    assert not test_collect._wanted({"a/util"})("a/util::TestA")                      # a Go package: as before

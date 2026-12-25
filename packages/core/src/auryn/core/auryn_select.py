@@ -74,9 +74,9 @@ def selected_files(ids) -> list[str]:
     return sorted(f for f in files if f.endswith(".py"))
 
 
-def _keeps(whole: set[str], key: str) -> bool:
-    """The test, its class, its file or a folder above it is listed (`whole` holds the listed ids
-    without cases)."""
+def keeps(whole: set[str], key: str) -> bool:
+    """The test, its class, its file or a folder above it is listed (`whole`: the listed ids, as
+    they are and without their parameter cases)."""
     parts = bare(key).split("::")
     if any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1)):
         return True
@@ -136,7 +136,7 @@ def pytest_configure(config):
     for p in paths:
         parts = p.split("/")
         folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
-    _state.update(path=path, ids=ids, whole={bare(t) for t in ids}, roots=roots, paths=paths, folders=folders)
+    _state.update(path=path, ids=ids, whole=set(ids) | {bare(t) for t in ids}, roots=roots, paths=paths, folders=folders)
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -172,7 +172,7 @@ def pytest_collection_modifyitems(session, config, items):
     whole, roots = _state["whole"], _state["roots"]
     kept, dropped = [], []
     for item in items:
-        (kept if any(_keeps(whole, k) for k in _keys(item, roots)) else dropped).append(item)
+        (kept if any(keeps(whole, k) for k in _keys(item, roots)) else dropped).append(item)
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
