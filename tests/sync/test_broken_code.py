@@ -6,6 +6,7 @@ has_error) via the working-tree file-save trigger.
 
 from __future__ import annotations
 
+import pytest
 
 from ._helpers import GitRepo, assert_graphs_equal, drop, dump, fresh_graph, ingest_dir
 from auryn.core.graph_client import GraphWriter
@@ -71,10 +72,19 @@ def _roundtrip(conn, repo, rel, broken, fixed, project, lang):
         drop(g)
 
 
-def test_python_broken_save_preserves_last_good(falkordb_connection, tmp_path):
-    repo = GitRepo.init(tmp_path / "py").write(PY_BASE)
+@pytest.mark.parametrize("source", ["tracked", "tracked_with_deps", "ignored_dependency"])
+def test_python_broken_save_preserves_last_good(falkordb_connection, tmp_path, monkeypatch, source):
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "0" if source == "tracked" else "1")
+    base = dict(PY_BASE)
+    rel = "app/util.py"
+    if source == "ignored_dependency":
+        base[".gitignore"] = "vendor/\n"
+        base["main.py"] = "from vendor.util import helper\n\ndef run():\n    return helper(1)\n"
+        base["vendor/util.py"] = base.pop(rel)
+        rel = "vendor/util.py"
+    repo = GitRepo.init(tmp_path / "py").write(base)
     repo.commit("v1")
-    _roundtrip(falkordb_connection, repo, "app/util.py", PY_BROKEN, PY_FIXED, "brk_py", "python")
+    _roundtrip(falkordb_connection, repo, rel, PY_BROKEN, PY_FIXED, "brk_py", "python")
 
 
 def test_typescript_unrecoverable_save_preserves_last_good(falkordb_connection, tmp_path):
@@ -113,3 +123,48 @@ def test_typescript_has_error_but_recoverable_updates_on_resync(falkordb_connect
     finally:
         drop(g)
         drop(f)
+
+
+def test_python_broken_root_initializer_preserves_last_good(falkordb_connection, tmp_path):
+    # The checkout root is itself a package. Any change to its `__init__.py` re-emits every file;
+    # a save that breaks the root initializer itself must still keep its last-good subgraph.
+    repo = GitRepo.init(tmp_path / "pyroot").write({
+        "__init__.py": "def exported():\n    return 1\n",
+        "caller.py": "from . import exported\n\n\ndef call_root():\n    return exported()\n",
+    })
+    repo.commit("v1")
+    _roundtrip(falkordb_connection, repo, "__init__.py", "def exported()\n    return 1\n",
+               "def exported():\n    return 2\n\n\ndef added():\n    return 3\n", "brk_pyroot", "python")
+
+
+def test_python_root_initializer_edit_keeps_a_broken_siblings_last_good(falkordb_connection, tmp_path):
+    # A valid edit to the root `__init__.py` re-emits every file -- but a sibling that is broken at
+    # the time keeps its last-good subgraph, and the save that fixes it equals a full recompute.
+    repo = GitRepo.init(tmp_path / "pysib").write({
+        "__init__.py": "def exported():\n    return 1\n",
+        "util.py": "def helper(x):\n    return x + 1\n",
+        "caller.py": "from . import exported\nfrom .util import helper\n\n\ndef run():\n    return exported() + helper(1)\n",
+    })
+    repo.commit("v1")
+    g = fresh_graph(falkordb_connection, "brk_sib")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        (repo.root / "util.py").write_text(PY_BROKEN)
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        (repo.root / "__init__.py").write_text("def exported():\n    return 2\n")
+        report = ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        assert "util.py" in _lang(report, "python").result.broken_files
+        assert g.ro_query(
+            "MATCH (:Function {name: 'run'})-[:CALLS]->(t:Function) RETURN t.name ORDER BY t.name"
+        ).result_set == [["exported"], ["helper"]]
+
+        (repo.root / "util.py").write_text(PY_FIXED)
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        f = fresh_graph(falkordb_connection, "brk_sib_full")
+        try:
+            ingest_dir(GraphWriter(f), repo.root, project="brk_sib")
+            assert_graphs_equal(dump(f), dump(g), "python broken sibling -> fixed")
+        finally:
+            drop(f)
+    finally:
+        drop(g)

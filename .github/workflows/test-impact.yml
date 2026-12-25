@@ -1,14 +1,20 @@
 name: PR tests (Auryn-selected)
 
-# Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request this is
-# the required `selected-tests` check that runs the PR's tests (every test when Auryn can't decide,
-# except the Docker/.NET/server tests excluded below); the `full suite` workflow (tests.yml) runs
-# the whole suite, those included, on every commit landing on main.
+# Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request (and in
+# the merge queue) `select-tests` selects, `run-tests` runs them -- on one runner, or split across
+# four when there are many (every test when Auryn can't decide, except the Docker/.NET/server tests
+# excluded below) -- and `selected-tests`, the required check, passes when they all did. The
+# `full suite` workflow (tests.yml) runs the whole suite, those included, on every commit landing
+# on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
 #                     tests the push changed (every test's on the first run or a build-file change)
 #   weekly         -> re-records every test's coverage: the backstop for what coverage can't see
-#   pull request   -> selects and runs the tests it affects
+#   pull request   -> selects and runs the tests it affects, and measures the bench stages it
+#                     affects (`bench`: .github/workflows/bench.yml)
 # The graph lives in the Actions cache (embedded FalkorDB): no server, no secrets.
+# The selected tests' coverage goes to Codecov (`coverage-upload`, codecov.yml): under `tests-selected`
+# for a selection, under `tests` when every test ran; Codecov carries main's `tests` (tests.yml) forward
+# for the tests a selection skipped.
 on:
   push:
     branches: [main]
@@ -46,15 +52,19 @@ env:
 
 jobs:
   test-impact:
-    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'selected-tests' || 'update-tia-graph' }}
+    name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'select-tests' || 'update-tia-graph' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60  # a full collection takes ~5 min, the tests ~5: anything near this is a hang
+    timeout-minutes: 60  # a full collection takes ~5 min: anything near this is a hang
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}       # all, some or none
+      shards: ${{ steps.plan.outputs.shards }}   # the new runners: [] (in place, or none), [1] ... [1, 2, 3, 4]
+      bench-stages: ${{ steps.bench.outputs.stages }}   # JSON list: the bench stages to measure
     permissions:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
       pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
@@ -67,7 +77,7 @@ jobs:
 
       - name: Install uv (with cache)
         if: github.event.action != 'closed'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -76,27 +86,300 @@ jobs:
         if: github.event.action != 'closed'
         run: uv sync --frozen
 
+      # Recording coverage (not on a pull request) also runs the bench's stages, the `bench` runner of
+      # .auryn/tests.toml (benchmarks/ci/stage_cov.py): they need the bench's corpus, and their
+      # test-impact stages Go, a JDK and Maven -- as in bench.yml, with the same caches. A recording
+      # of every stage adds ~5 minutes (one native bench run builds the stages' snapshots, then each
+      # stage runs again from the one before's, four at a time).
+      # This setup must not cost main its pytest coverage: a step of it that fails doesn't stop the
+      # job; the recording then runs the pytest runner alone (the bench stages keep the coverage they
+      # had), and the last step fails the job so the miss shows. Not a job of its own: the action
+      # keeps the graph in one cache entry per run, so a second job recording into it would lose
+      # one of the two recordings (and a bench runner that fails inside the recording still fails
+      # all of it: Auryn ingests no coverage from a collect with errors).
+      - name: Install Go (the bench's test-impact stages)
+        id: go
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.25.x'
+          cache: false
+
+      - name: Install a JDK and Maven's cache (the bench's test-impact stages)
+        id: java
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: benchmarks/ci/corpus.py   # the Java project's pom is written there
+
+      - name: Restore the bench's corpus
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true   # a miss is no failure: the next step fetches it
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/bench-corpus
+          key: bench-corpus-${{ hashFiles('benchmarks/ci/corpus.py') }}
+
+      - name: Fetch the bench's corpus (pinned commits; cached after the first run)
+        id: corpus
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        continue-on-error: true
+        run: python3 benchmarks/ci/corpus.py ~/bench-corpus
+
+      # A stage that fails is to the recording a failed test (it reruns on every pull request) and
+      # doesn't fail it: stage_cov.py notes it here, and the last step fails the job for it.
+      - name: Note the bench stages that fail
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        run: echo "BENCH_COV_FAILURES=$RUNNER_TEMP/bench-cov-failures" >> "$GITHUB_ENV"
+
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@85f7371d2f1c1f6058f2e9a6e408dd4d2047fad1  # v1.8.0
+        uses: FalkorDB/auryn-test-impact@462a97ae73e6e697cc7a606d201c4cfdad04e4e0  # v1.9.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.9.2   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.9.5   # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token and only a notice
+          # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
+          runners: ${{ (steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure') && 'pytest' || '' }}
 
-      - name: Run the selected tests
+      # The bench stages the `bench` job measures: those of the selection (the `bench` runner's ids),
+      # each with the stages that start from what it leaves; every stage when the selection can't be
+      # used or a file every stage runs on changed; none for a docs- or CI-only change.
+      - name: Pick the bench stages
+        id: bench
+        if: github.event_name == 'pull_request' && github.event.action != 'closed'
+        env:
+          TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}
+          ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
+          ACTION_OK: ${{ steps.auryn.outcome == 'success' }}
+          # a whole-suite selection only because of files other jobs need (the plugin's pyproject.toml):
+          # the rest of the selection, for the jobs those files don't concern
+          RUN_ALL_FILES: ${{ steps.auryn.outputs.run-all-files }}
+          SCOPED_TESTS_FILE: ${{ steps.auryn.outputs.scoped-tests-file }}
+          SCOPED_RUN_ALL: ${{ steps.auryn.outputs.scoped-run-all }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # the action fetched the base commit (without file contents: enough for a list of names)
+          stages=$(python3 .github/scripts/bench_stages.py --tests-file "$TESTS_FILE" --all "$ALL" \
+            --action-ok "$ACTION_OK" --run-all-files "$RUN_ALL_FILES" --scoped-tests-file "$SCOPED_TESTS_FILE" \
+            --scoped-run-all "${SCOPED_RUN_ALL:-false}" --base "$BASE" --head HEAD)
+          echo "stages=$stages" >> "$GITHUB_OUTPUT"
+          echo "Bench stages: $stages"
+
+      - name: Plan the run
+        id: plan
         if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
         env:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
+          # {test id: seconds}: each test's time as main's coverage recording measured it
+          DURATIONS: ${{ steps.auryn.outputs.durations-file }}
+          # In place or on a runner: a few tests run in place here (no ~40 s runner start-up) only when
+          # the bench measures nothing (or runs no stages: off PRs, the merge queue) -- the tests are then
+          # the critical path. When it measures
+          # something, bench is the slowest gate and starts only once this job ends, so even a few
+          # tests go to one runner of their own and this job ends right after the selection.
+          IN_PLACE: ${{ github.event_name != 'pull_request' || steps.bench.outputs.stages == '[]' }}
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
-          if [ "$ALL" = true ]; then uv run pytest -n 2
-          elif [ -s "$TESTS_FILE" ]; then
-            # one id per line (ids can hold spaces: parameter cases), minus the excluded files
-            grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" > selected.txt || true
-            if [ -s selected.txt ]; then xargs -r -d '\n' -a selected.txt uv run pytest -n 2
-            else echo "No tests affected (outside the excluded files)."; fi
-          else echo "No tests affected."; fi
+          if [ "$ALL" = true ]; then
+            echo "mode=all" >> "$GITHUB_OUTPUT"; sel=-
+          else
+            # one id per line (ids can hold spaces: parameter cases), minus the excluded files and the
+            # bench's stages (the `bench` job measures those)
+            : > selected.txt
+            [ -s "$TESTS_FILE" ] && { grep -v -F -f <(tr ' ' '\n' <<<"$EXCLUDED" | sed '/^$/d') "$TESTS_FILE" \
+                                      | grep -v '^benchmarks/ci/' > selected.txt || true; }
+            if [ -s selected.txt ]; then echo "mode=some" >> "$GITHUB_OUTPUT"; sel=selected.txt
+            else echo "mode=none" >> "$GITHUB_OUTPUT"; echo "No tests affected."; sel=; fi
+          fi
+          shards=$([ -n "$sel" ] && python3 .github/scripts/shard_tests.py plan "$sel" || echo '[]')
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          # every runner's list, made here once, so all runners split the same way
+          mkdir -p shards
+          if [ -n "$sel" ]; then
+            # in place ([]): everything is list 1, run below by this job
+            for n in $( [ "$shards" = "[]" ] && echo 1 || tr -d '[] ' <<<"$shards" | tr ',' ' ' ); do
+              python3 .github/scripts/shard_tests.py pick "$sel" "$n" > "shards/$n.txt"
+              echo "runner $n: $(grep -c . "shards/$n.txt") test ids or files"
+            done
+          fi
 
+      - name: Run the tests here
+        if: steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
+        run: |
+          echo "in place: $(grep -c . shards/1.txt) test ids or files"
+          xargs -r -d '\n' -a shards/1.txt uv run pytest -n 2 --cov=auryn --cov-report=xml --cov-append   # each worker runs its own embedded FalkorDB
+
+      # The tests measure coverage as the full suite does (tests.yml); --cov-append: xargs may split a
+      # long list into batches, each adding to the same data. Failed tests still wrote what ran: kept.
+      - name: Keep the coverage for its upload
+        if: "!cancelled() && steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-1
+          path: coverage.xml
+          retention-days: 1
+
+      - name: Keep each runner's list
+        if: steps.plan.outputs.shards != '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shards
+          path: shards/
+          retention-days: 1
+
+      # After the graph was saved, so the pytest coverage is in either way.
+      - name: Fail when the bench's stages weren't recorded
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+        env:
+          SETUP_FAILED: ${{ steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure' }}
+        run: |
+          if [ "$SETUP_FAILED" = true ]; then
+            echo "::error::The bench's setup failed (Go, the JDK or the corpus: see above), so this run recorded the pytest runner's coverage alone; the bench stages keep their previous coverage."
+            exit 1
+          fi
+          if [ -s "$BENCH_COV_FAILURES" ]; then
+            echo "::error::Bench stages failed to record: $(sort -u "$BENCH_COV_FAILURES" | paste -sd, -). They are marked failed (measured on every pull request until they pass); the action's log has the error."
+            exit 1
+          fi
+
+  # The tests selected, when not run in place: on as many runners as their expected run time
+  # (main's timings) makes fastest, at most four, split by file and balanced by time
+  # (.github/scripts/shard_tests.py).
+  run-tests:
+    needs: test-impact
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none' && needs.test-impact.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false   # every shard's failures are worth seeing
+      matrix:
+        shard: ${{ fromJSON(needs.test-impact.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
+      - name: Fetch the release tag the Claude Code plugin pins
+        run: |
+          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
+          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+
+      - name: Install uv (with cache)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync workspace
+        run: uv sync --frozen
+
+      - name: Fetch this runner's list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: shards
+          path: shards
+
+      - name: Run this runner's tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          echo "runner $SHARD: $(grep -c . "shards/$SHARD.txt") test ids or files"
+          if [ -s "shards/$SHARD.txt" ]; then xargs -r -d '\n' -a "shards/$SHARD.txt" uv run pytest -n 2 --cov=auryn --cov-report=xml --cov-append   # each worker runs its own embedded FalkorDB: more can exhaust memory (tests.yml)
+          else echo "Nothing for this runner."; fi
+
+      # Failed tests still wrote what ran: kept, as the full suite does. Codecov adds up the runners'.
+      - name: Keep the coverage for its upload
+        if: "!cancelled()"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: coverage.xml
+          retention-days: 1
+
+  # The bench gate (.github/workflows/bench.yml; its required check is `bench / bench`): the stages the
+  # selection reaches, measured on the PR and its base. Every stage when the selection didn't say
+  # (an empty output). In the merge queue nothing is measured -- the PR was, against its base -- but
+  # the check still reports, as the queue requires it.
+  bench:
+    needs: test-impact
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    uses: ./.github/workflows/bench.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      stages: ${{ github.event_name == 'merge_group' && '[]' || needs.test-impact.outputs.bench-stages || 'all' }}
+
+  # Sends the tests' coverage to Codecov: every runner's (or the one run in place), as one upload. A
+  # job of its own, the only one that can ask for an OIDC token, so neither the tests nor their
+  # dependencies can. A selection goes under `tests-selected`, and Codecov carries main's `tests`
+  # forward for the tests it skipped; a run of every test (`all`: run-all, or the action failed) goes
+  # under `tests`. No tests selected: nothing to send, and Codecov posts no status on the commit (an
+  # empty upload fails both statuses when code changed; an empty report gets none either). A runner's
+  # report that is missing fails this job and sends nothing: a part of the tests under `tests` would
+  # show as a drop the change didn't cause. In the merge queue too, so Codecov's statuses report on
+  # the queue's commit as on the pull request's.
+  coverage-upload:
+    needs: [test-impact, run-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && (needs.test-impact.outputs.mode == 'all' || needs.test-impact.outputs.mode == 'some') }}
+    runs-on: ubuntu-latest
+    env:
+      MODE: ${{ needs.test-impact.outputs.mode }}   # all or some
+    permissions:
+      contents: read
+      id-token: write   # Codecov authenticates with OIDC: no token secret
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: coverage-*
+          path: ${{ runner.temp }}/coverage
+
+      - name: Check every runner's report is here
+        id: reports
+        env:
+          SHARDS: ${{ needs.test-impact.outputs.shards }}   # [] = run in place: one report
+          DIR: ${{ runner.temp }}/coverage
+        run: |
+          expected=$(python3 -c 'import json, sys; print(len(json.loads(sys.argv[1])) or 1)' "$SHARDS")
+          found=$(find "$DIR" -name coverage.xml | sort)
+          echo "reports: $(grep -c . <<<"$found") of $expected"; echo "$found"
+          if [ "$(grep -c . <<<"$found")" != "$expected" ]; then
+            echo "::error::$expected coverage report(s) expected, $(grep -c . <<<"$found") found: a runner wrote none (it crashed or timed out). Nothing sent to Codecov."
+            exit 1
+          fi
+          echo "files=$(paste -sd, <<<"$found")" >> "$GITHUB_OUTPUT"
+
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: true   # a report Codecov didn't get must show here
+          files: ${{ steps.reports.outputs.files }}
+          disable_search: true   # the tests' own Cobertura fixtures are not coverage
+          flags: ${{ env.MODE == 'all' && 'tests' || 'tests-selected' }}
+
+  # The required check: the selection worked and every runner passed (none ran when nothing was affected).
+  selected-tests:
+    needs: [test-impact, run-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          SELECT: ${{ needs.test-impact.result }}
+          RUN: ${{ needs.run-tests.result }}
+        run: |
+          echo "select-tests: $SELECT, run-tests: $RUN"
+          [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }

@@ -481,11 +481,14 @@ def _bare_id(rid: str) -> str:
 
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
-    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`)."""
+    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) every test in it."""
     if tests is None:
         return lambda rid: True
     bare = {_bare_id(t) for t in tests}
-    return lambda rid: rid in tests or _bare_id(rid) in bare
+    files = {t for t in tests if t.endswith(".py") and "::" not in t}
+    return lambda rid: (rid in tests or _bare_id(rid) in bare
+                        or (bool(files) and rid.split("::", 1)[0] in files))
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
