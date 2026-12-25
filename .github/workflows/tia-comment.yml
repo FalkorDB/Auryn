@@ -1,0 +1,31 @@
+name: tia-comment
+
+# Posts the test-impact comment ("x / N tests selected") on a fork's pull request. The PR tests
+# workflow (test-impact.yml) runs a fork's pull request with a read-only token, so the action can't
+# comment; it uploads the comment as an artifact instead (comment-artifact), and this posts it once
+# that run completes. Same-repository pull requests get their comment from the run itself and leave
+# no artifact: this then finds nothing to do.
+#
+# As label.yml: workflow_run, not pull_request_target (GitHub blocks that on public repositories).
+# Safe here: nothing is checked out or run. The action's comment step reads the artifact as data:
+# the pull request is looked up from the run's branch and commit (as label.yml does) and must still
+# be at that commit, so a stale run posts nothing; an artifact that names another pull request, or
+# isn't the comment, is refused.
+on:
+  workflow_run:  # zizmor: ignore[dangerous-triggers] -- no checkout; the artifact is read as data only
+    workflows: ["PR tests (Auryn-selected)"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read          # to download the run's artifact
+      pull-requests: write   # to post the comment
+    steps:
+      # TODO before merge: the v1.10.0 release's commit, the same as test-impact.yml's
+      - uses: FalkorDB/auryn-test-impact/comment@23be8b06e1123c6aef321879cfb432c66ff93f0d  # feat/fork-comments
