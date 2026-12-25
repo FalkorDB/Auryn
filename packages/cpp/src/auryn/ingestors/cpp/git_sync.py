@@ -167,6 +167,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     it emits self-CALLS -- so deep does NOT gate but DOES author self-edges."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("cpp deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -233,6 +234,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             yield item
         yield from deep.edges
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("cpp deep pass: graph moved to %s while analyzing %s; discarding stale result",

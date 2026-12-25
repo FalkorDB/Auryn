@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 11
+_PARSE_CACHE_VERSION = 12
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -47,7 +47,10 @@ name) and a qualified heritage name (`mod.Base`) is no longer reduced to its qua
 would lack the attribute and keep the wrong base name. v10: namespace bodies are extracted and their
 members carry `namespace` (part of their ids) -- an older pickle would miss every namespace member. (v9
 was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` calls are recorded (receiver
-"super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10."""
+"super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10. v12: RawFunction
+gained `name_line` (a `const f = () =>` value's name line, where SCIP anchors its definition) -- a v11 pickle
+would deserialize it as 0 and miss every declaration Prettier split across lines. v12 also adds
+`declaration` (const / let / var); a pickle from before it reads the class default, `const`."""
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +183,7 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
     so cross-repo reconciliation isn't disturbed."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("typescript deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -202,6 +206,22 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
         if live is not None or is_upgrade:
             return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
+
+    # auryn-core is unversioned here, so a plugin-only upgrade can also leave a core whose CallableLocation
+    # predates fields callable_locations passes (`is_function_value`, `name_line`). Building the locations
+    # would TypeError past the fallback; check first, before running scip-typescript (as the Go pass checks
+    # resolve_calls' keywords), and fall back through `_fall_back` so a moved graph or a same-commit upgrade
+    # is left alone, as when scip-typescript is unavailable.
+    import dataclasses
+
+    from auryn.core import scip_resolve
+    _missing = sorted({"is_function_value", "name_line"}
+                      - {f.name for f in dataclasses.fields(scip_resolve.CallableLocation)})
+    if _missing:
+        reason = f"this auryn-core's CallableLocation lacks {', '.join(_missing)} (upgrade auryn-core)"
+        logger.warning("typescript deep pass: %s; falling back to tree-sitter", reason)
+        _record_deep_unavailable(writer, proj_id, reason, target_sha)
+        return _fall_back()
 
     try:
         # scip-typescript needs an on-disk checkout. A git source yields an immutable checkout at
@@ -250,6 +270,7 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
             yield item
         yield from deep.edges
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("typescript deep pass: graph moved to %s while analyzing %s; discarding stale result",

@@ -197,8 +197,8 @@ def render(rows: list[Row], *, base_ok: bool, accepted: bool, changed: list[str]
     elif regressions and accepted:
         verdict = f"🟡 **{len(regressions)} regression(s), accepted** via the `perf-regression-accepted` label."
     elif regressions:
-        verdict = (f"🔴 **{len(regressions)} regression(s).** If this is an intended "
-                   "trade-off, add the `perf-regression-accepted` label and re-run.")
+        verdict = (f"🔴 **{len(regressions)} regression(s).** The project doesn't accept performance "
+                   "regressions: fix them (see benchmarks/ci/README.md, \"When it fails\").")
     else:
         verdict = f"🟢 **No regression over {THRESHOLD:.0%}.**"
     lines = ["## Benchmarks", "", verdict, ""]

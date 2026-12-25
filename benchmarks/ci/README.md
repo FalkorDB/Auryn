@@ -99,11 +99,10 @@ alone would take minutes under valgrind.
 
 ## When it fails
 
-The job summary lists what moved. A failing test not selected can't be accepted by the label below:
+The job summary lists what moved. A failing test not selected is never acceptable:
 it's a correctness bug in test selection, not a trade-off. Fix it, or, if the scenario itself is
-wrong, fix `TIA_SCENARIOS` in a PR of its own. If the regression is an intended trade-off, add the
-**`perf-regression-accepted`** label and re-run the `bench / bench` job (it reads the labels when it
-runs): it passes, still showing the regressions.
+wrong, fix `TIA_SCENARIOS` in a PR of its own. The project doesn't accept performance regressions,
+so fix the others too: a PR with a regression isn't merged.
 When the PR merges, its numbers become the new baseline.
 
 The summary also notes when the resulting graph differs from the base's: any label, id, edge or

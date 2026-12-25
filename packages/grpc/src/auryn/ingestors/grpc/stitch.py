@@ -27,6 +27,7 @@ import logging
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import EdgeSchema, GraphEdge, GraphNode, NodeSchema
+from auryn.core.local_source import read_blob_or_skip
 from auryn.ingestors.grpc.proto_parser import parse_proto
 
 logger = logging.getLogger("auryn.grpc")
@@ -99,11 +100,10 @@ def _read_protos(source, target_sha: str):
     # A listing failure propagates: an empty contract layer would be recorded as a success.
     entries = list(source.list_files(target_sha, ".proto", set(_EXCLUDED_DIR_NAMES)))
     for path, blob_sha in entries:
-        try:
-            text = source.read_blob(blob_sha).decode("utf-8", "replace")
-        except Exception:
+        raw = read_blob_or_skip(source, blob_sha, path, log=logger, what="proto")
+        if raw is None:
             continue
-        out.append((path, parse_proto(text)))
+        out.append((path, parse_proto(raw.decode("utf-8", "replace"))))
     return out
 
 

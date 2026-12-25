@@ -86,7 +86,9 @@ def read_graph_index(
     def excluded(node_id: str) -> bool:
         return any(node_id == p or node_id.startswith(p + ".") for p in exclude_prefixes)
 
-    lo, hi = _range(proj_id)
+    # The separator keeps out a project whose id starts with this one. Like the other readers of an
+    # id, this takes the project name to end at the first "/", so a name can't hold one itself.
+    lo, hi = _range(proj_id + "/")
     index = resolution.GraphIndex()
 
     for path, fid in writer.ro_query(

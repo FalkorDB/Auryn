@@ -309,10 +309,11 @@ def _jedi_sync_at(writer, config, source, target_sha, ref, proj_id, started, *,
     standalone jedi resync so a dropped unresolved call's stale placeholder is still removed."""
     from auryn.ingestors.python.jedi_engine import build_precomputed_oracle
 
-    entries = source.list_files(target_sha, ".py", _EXCLUDED_DIR_NAMES)
-    relpaths = sorted(path for path, _ in entries)
+    entries = sorted(source.list_files(target_sha, ".py", _EXCLUDED_DIR_NAMES))
+    relpaths = [path for path, _ in entries]
     with source.working_tree(target_sha) as workdir:
         workdir = Path(workdir)
+        live_dir = workdir == getattr(source, "_root", None)
         for rel, blob_sha in entries:
             path = workdir / rel
             if not path.exists():
@@ -321,9 +322,10 @@ def _jedi_sync_at(writer, config, source, target_sha, ref, proj_id, started, *,
         pkg_dirs = ids_pkg_dirs(relpaths)  # import-root context; see _ast_sync_at
         with phase("parse"):
             modules = []
-            for i, rel in enumerate(relpaths, 1):
-                progress.log_file(logger, rel, i, len(relpaths))
-                modules.append(parse_module((workdir / rel).read_bytes(), rel, pkg_dirs))
+            for i, (rel, blob_sha) in enumerate(entries, 1):
+                progress.log_file(logger, rel, i, len(entries))
+                raw = source.read_blob(blob_sha) if live_dir else (workdir / rel).read_bytes()
+                modules.append(parse_module(raw, rel, pkg_dirs))
         # Fan the (dominant) Jedi inference cost across a process pool up front, inside the
         # `with` -- workers read files that only exist while the working tree is materialized.
         # Keep the project node at "fast" in the delta; depth is bumped to "deep" atomically AFTER the
@@ -339,6 +341,8 @@ def _jedi_sync_at(writer, config, source, target_sha, ref, proj_id, started, *,
         broken = sorted(m.path for m in modules if not m.parse_ok)
         # Stay INSIDE the working-tree context: stream_apply re-runs make_target (hence
         # resolve over the oracle) as it writes, and the oracle is anchored to this checkout.
+        from auryn.core.deep_sync import verify_snapshot  # local: the fast pass never imports deep_sync
+        verify_snapshot(source)  # Jedi workers read the live tree: re-check before anything is written
         result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(modules),
                         broken=broken, diff_extern_edges=diff_extern_edges)
         writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
