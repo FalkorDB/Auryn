@@ -549,6 +549,17 @@ def test_a_hash_in_a_backticked_file_name_is_no_type_owner():
     assert {(e.from_key["id"], e.to_key["id"]) for e in deep.edges} == {("caller", "f")}
 
 
+def test_a_backtick_quoted_function_value_name_resolves():
+    # SCIP quotes a name that is no plain identifier (`const café = () => 1` -> `src/`m.ts`/`café`.`): the term's
+    # trailing `.` comes off before the name is unwrapped, so it still matches the fast pass's `café`.
+    target = _fn_value_loc("café", "café", 20, 21)
+    term = _val("`café`", "src/`m.ts`/")
+    occs = [_occ(_sym("caller"), 0, is_def=True), _occ(term, 2, col=4), _occ(term, 19, is_def=True)]
+    deep = resolve_calls(_index(_FILE, occs), [_caller_of("café", 3), target], require_call_site=True)
+    assert {(e.from_key["id"], e.to_key["id"]) for e in deep.edges} == {("caller", "café")}
+    assert deep.seen_by_caller["caller"] == {"café"}
+
+
 def test_a_local_symbol_is_never_a_call_target():
     # scip-typescript names a function-scoped `const f = () => {}` `local N`; the fast pass has no node for
     # it. Even a flagged location of that name on that line must not take it.

@@ -215,6 +215,12 @@ def _is_free_term_symbol(symbol: str) -> bool:
     return _is_term_symbol(symbol) and not _has_type_owner(symbol)
 
 
+def _term_name(symbol: str) -> str:
+    """A term's simple name: its trailing `.` comes off BEFORE a backtick-quoted name is unwrapped
+    (`café`. -> café); after it, the dot would hide the quote."""
+    return _simple_name(symbol[:-1] if symbol.endswith(".") else symbol)
+
+
 _SCIP_NAME_ALIASES = {"<constructor>": "constructor"}  # SCIP name -> the name a fast-pass location carries
 # scip-typescript names a getter `<get>name`; the fast pass names it `name`. Only the getter: a call through a
 # property (`c.send(x)`) reads it, and scip-typescript also references `<set>name` at that position, which
@@ -450,7 +456,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             # An interface method's term descriptor is accepted ONLY for flagged interface-method locations
             # (and a concrete callable only for non-interface ones), so a struct method and a same-named
             # interface method on one line never cross-map, and non-Go languages (no flagged locations) are
-            # unchanged. The term's name carries a trailing `.` that `_simple_name` leaves on -- strip it.
+            # unchanged. The term's name carries a trailing `.` that `_term_name` takes off.
             is_iface_term = (not is_callable) and _is_interface_term_symbol(occ.symbol)
             # A function bound to a variable (`const f = () => {}`) is a free term (no `#` owner), accepted ONLY for a
             # location flagged `is_function_value` -- so a plain `const x = 42` or a Go package variable (no
@@ -459,9 +465,7 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
             is_value_term = (not is_callable) and _is_free_term_symbol(occ.symbol)
             if not (is_callable or is_iface_term or is_value_term):
                 continue
-            nm = _simple_name(occ.symbol)
-            if is_iface_term or is_value_term:
-                nm = nm[:-1] if nm.endswith(".") else nm
+            nm = _term_name(occ.symbol) if is_iface_term or is_value_term else _simple_name(occ.symbol)
             # scip-typescript names a constructor `<constructor>` and a getter `<get>x`; the fast pass names them
             # `constructor` and `x`. Without this, no `new X()` maps to X's constructor and no
             # `c.x(...)` to its getter: the deep pass counts the call as external and the overlay retires the
@@ -552,9 +556,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
                 index = bisect_right(excluded, position, key=_RANGE_START) - 1
                 if index >= 0 and position < excluded[index][1]:
                     continue
-            callee_name = _simple_name(occ.symbol)
-            if (is_iface_term or is_value_term or foreign_iface) and callee_name.endswith("."):
-                callee_name = callee_name[:-1]
+            callee_name = (_term_name(occ.symbol) if is_iface_term or is_value_term or foreign_iface
+                           else _simple_name(occ.symbol))
             ref_line = occ.start_line + 1
             ref_col = occ.start_char
             caller = attribute(locs, ref_line, ref_col, callee_name)
