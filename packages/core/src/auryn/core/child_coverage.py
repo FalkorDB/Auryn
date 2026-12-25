@@ -287,8 +287,12 @@ def _count():
 
 def _first_word(args):
     if isinstance(args, (str, bytes)):
-        words = os.fsdecode(args).split()
-        return words[0].strip("\"'") if words else None
+        text = os.fsdecode(args)
+        if os.name != "nt":  # not through a shell: the whole string is the program
+            return text
+        import shlex
+        words = shlex.split(text, posix=False)  # a quoted path keeps its spaces
+        return words[0].strip('"') if words else None
     try:
         return os.fsdecode(args[0]) if len(args) else None
     except (TypeError, IndexError):

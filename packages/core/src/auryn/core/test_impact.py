@@ -648,7 +648,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     _update_unknown_tests(graph, project, unknown, seen)
     # by case: a case run measured whole says nothing of another, run or not
     if unrecorded is not None:
-        _update_project_tests(graph, project, "_unrecorded_children", unrecorded, set(coverage) - set(unmeasured))
+        skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
+        _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
+                              {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
