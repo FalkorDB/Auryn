@@ -531,6 +531,230 @@ def test_inert_lines_follow_each_languages_syntax():
     assert sorted(inert_lines("a.c", c)) == [2, 3, 4, 5, 7]
     java = '@SuppressWarnings("unchecked")\n@Override\n@SuppressWarnings({"a",\n   "b"})\nvoid f() {}\n'
     assert sorted(inert_lines("A.java", java)) == [1, 3, 4, 6]
+    pyx = (
+        "# cython: boundscheck=False\n"
+        '"""Module\n'
+        'doc."""\n'
+        "# a comment\n"
+        'cdef extern from "x.h":\n'
+        '    """\n'
+        "    #define X 1\n"
+        '    """\n'
+        "cdef class A:\n"
+        '    """doc"""\n'
+        "    cdef double[:] f(self, double[:] x) except *:\n"
+        "        # a comment\n"
+        '        r"""doc\n'
+        "\n"
+        '        more"""\n'
+        '        s = """\n'
+        "        # not a comment\n"
+        '        """\n'
+        '        """not a docstring"""\n'
+        "cpdef g(a,\n"
+        "        b):\n"
+        '    "doc"; h()\n'
+        "def k():\n"
+        '    f"{h()}"\n'
+    )
+    assert sorted(inert_lines("a.pyx", pyx)) == [2, 3, 4, 10, 12, 13, 14, 15, 25]
+    pxd = '# distutils: language = c++\n# comment\n"""doc"""\ncdef inline int f(int x):\n    """doc"""\n    return x\n'
+    assert sorted(inert_lines("a.pxd", pxd)) == [2, 3, 5, 7]
+    tcl = (
+        "# a comment\n"
+        "proc f {a} {\n"
+        "    # a comment\n"
+        "    if {$a} {\n"
+        "        # a comment\n"
+        "    } elseif {\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "    foo a \\\n"
+        "        # an argument\n"
+        "}\n"
+        "set colors {\n"
+        "    #fff white\n"
+        "}\n"
+        "switch $x {\n"
+        "    # a pattern\n"
+        "}\n"
+        'puts "[f "a"]\n'
+        "# text\n"
+        '"\n'
+        "# continued \\\n"
+        "still the comment\n"
+        "# a brace } counts\n"
+        "set y 1 ;# code beside it\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 3, 5, 25]
+    tcl = (
+        "namespace eval n {\n"
+        "    # a comment\n"
+        "    foreach x [list {a} \"b\" \\] ] {\n"
+        "        # a comment\n"
+        "    }\n"
+        "    foreach x {*}{\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "}\n"
+        "proc f {} {\n"
+        "    # never closed\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [2, 4, 12]
+    tcl = (
+        "# a comment\n"
+        "set x [\n"
+        '    # say "hi\n'
+        "    list a]\n"
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 8]
+    tcl = (
+        "foreach a {1} b {\n"
+        "    # a list\n"
+        "} {\n"
+        "    # a comment\n"
+        "}\n"
+        "namespace eval n {list a} {\n"
+        "    # joined to the word before: an argument\n"
+        "}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+    tcl = (
+        'set x [string trim {"a} \\ "]\n'
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+        "# a comment\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [5, 6]
+    tcl = (
+        "foreach a 1 {b\n"
+        "    # a variable\n"
+        "} {1 2} {\n"
+        "    # a comment\n"
+        "} ;# the last word\n"
+        "namespace eval n {\n"
+        "    # joined to the next word\n"
+        "} {list a}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+
+
+def test_a_tcl_variable_name_holding_blanks_leaves_the_rest_as_code():
+    """`${...}` names any text: read as words, one with a `#` line or a space in it would make a
+    comment of a line that is not."""
+    from auryn.core.test_impact import inert_lines
+
+    lines = "set {\n# one\n} 1\nset {\n# two\n} 2\nputs ${\n# one\n}\n"
+    spaced = "set {my list} {1 2}\nforeach p ${my list} color {\n#fff\n} {\nputs $color\n}\n"
+    assert [sorted(inert_lines("a.tcl", tcl)) for tcl in (lines, spaced)] == [[10], [7]]
+
+
+def test_a_cython_docstring_or_tcl_comment_edit_is_documentation_not_code():
+    from auryn.core.test_impact import code_changes
+
+    def changes(path, old, new):
+        docs = set()
+        n = next(k for k, (a, b) in enumerate(zip(old, new)) if a != b)
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n + 1} +{n + 1} @@\n-{old[n]}\n+{new[n]}\n"
+        return code_changes(diff, lambda p: "\n".join(old), lambda p: "\n".join(new), docs), docs
+
+    for path in ("a.pyx", "a.pxd"):
+        head, body = "cdef inline int f(int x):", "    return x"
+        assert changes(path, [head, '    """a"""', body], [head, '    """b"""', body]) == ({}, {path})
+        # a directive is code, also without the file's text
+        old, new = ["# cython: cdivision=True"], ["# cython: cdivision=False"]
+        assert changes(path, old, new) == ({path: [(1, 1)]}, set())
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old[0]}\n+{new[0]}\n"
+        assert code_changes(diff, lambda p: None, lambda p: None) == {path: [(1, 1)]}
+    assert changes("a.tcl", ["proc f {} {", "    # a", "}"], ["proc f {} {", "    # b", "}"]) == ({}, {"a.tcl"})
+    assert changes("a.tcl", ["set l {", "    # a", "}"], ["set l {", "    # b", "}"]) == ({"a.tcl": [(2, 2)]}, set())
+
+
+def test_an_encoding_line_is_code_where_python_reads_one():
+    from auryn.core.test_impact import code_changes, inert_lines
+
+    for line in ("# coding: utf-8", "# -*- coding: latin-1 -*-", "# vim: set fileencoding=utf-8 :"):
+        for path in ("a.py", "a.pyx", "a.pxd"):
+            assert sorted(inert_lines(path, f"{line}\n# a comment\n{line}\n")) == [2, 3, 4], path
+            assert sorted(inert_lines(path, f"# a comment\n{line}\n{line}\n")) == [1, 3, 4], path
+            assert sorted(inert_lines(path, f"{line}\n{line}\n")) == [3], path
+            assert sorted(inert_lines(path, "# a coding style\n")) == [1, 2], path
+    # also without the file's text
+    for path, n, changed in ((p, n, n <= 2) for p in ("a.py", "a.pyx", "a.pxd") for n in (1, 2, 3)):
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n} +{n} @@\n-# coding: utf-8\n+# coding: latin-1\n"
+        docs = set()
+        assert code_changes(diff, lambda p: None, lambda p: None, docs) == ({path: [(n, n)]} if changed else {})
+        assert docs == (set() if changed else {path})
+
+
+def test_a_comment_that_moves_an_encoding_line_is_code():
+    from auryn.core.test_impact import code_changes
+
+    # a comment inserted above a line-2 declaration pushes it to line 3, where Python and Cython no longer read it
+    for path in ("a.py", "a.pyx", "a.pxd"):
+        old = "#!/usr/bin/env python\n# -*- coding: latin-1 -*-\nx = 1\n"
+        new = "# a comment\n" + old
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+# a comment\n"
+        assert code_changes(diff, {path: old}.get, {path: new}.get) == {path: [(1, 1)]}, path
+        # the declaration stays where it is read: still only a comment
+        old2 = "# -*- coding: latin-1 -*-\n#\nx = 1\n"
+        new2 = "# -*- coding: latin-1 -*-\n# a comment\nx = 1\n"
+        diff2 = f"--- a/{path}\n+++ b/{path}\n@@ -2 +2 @@\n-#\n+# a comment\n"
+        assert code_changes(diff2, {path: old2}.get, {path: new2}.get) == {}, path
+
+
+def test_a_tcl_builtin_the_file_redefines_takes_data():
+    from auryn.core.test_impact import inert_lines
+
+    calls = {"catch": "catch {", "try": "try {", "if": "if {$a} {", "while": "while {$a} {",
+             "for": "for {} {$a} {} {", "foreach": "foreach a $b {", "lmap": "lmap a $b {",
+             "namespace": "namespace eval n {"}
+    for name, call in calls.items():
+        use = f"{call}\n    # one\n}}\n"
+        for definition in (name, f"::n::{name}", f"ns::{name}", f"{{{name}}}", f'"::{name}"'):
+            tcl = f"proc {definition} args {{\n    # a comment\n}}\n{use}"
+            assert sorted(inert_lines("a.tcl", tcl)) == [2, 7], definition
+        for other in (f"{name}_all", f"{name}-all", f"{name}::all", f"my{name}"):
+            tcl = f"proc {other} args {{\n    # a comment\n}}\n{use}"
+            assert sorted(inert_lines("a.tcl", tcl)) == [2, 5, 7], other
+
+
+def test_a_tcl_builtin_an_alias_or_rename_redefines_takes_data():
+    from auryn.core.test_impact import inert_lines
+
+    use = "catch {\n    # one\n}\n"
+    for name in ("catch", "::catch", "{catch}", "{::catch}", '"catch"'):
+        for definition in (f"interp alias {{}} {name} {{}} sink", f"interp alias {{}} \\\n    {name} {{}} sink",
+                           f"interp alias {{ }} {name} {{}} sink", f'interp alias " " {name} {{}} sink',
+                           f"rename sink {name}", f"rename ::sink {name}", f"rename {{sink}} {name}",
+                           f"rename sink \\\n    {name}", f"rename sink {name};"):
+            at = definition.count("\n") + 3  # the `#` line
+            assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [at + 2], definition
+    for definition in ("interp alias {} other {} sink", "interp alias {} catch_all {} sink",
+                       "interp alias {} other {} catch", "rename sink other", "rename sink ::other",
+                       "rename sink catch-all"):
+        assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [3, 5], definition
+
+
+def test_a_parenthesized_cython_docstring_is_documentation():
+    from auryn.core.test_impact import inert_lines
+
+    docstrings = ('("doc")', '(("doc"))', '(r"doc" "more")', '(\n    "doc"  # a note\n    "more"\n    )')
+    code = ('f("doc")', '("a")("b")', '"a"("b")', '"a"()', 's = ("doc")', '("doc",)', '("a", "b")', '(f"{h()}")',
+            '(b"doc")', '("a" b"b")', "()", '("doc"); h()', '("doc") + s', '("doc").strip()')
+    for path in ("a.pyx", "a.pxd"):
+        for body in docstrings:
+            end = 2 + body.count("\n")
+            text = f"cdef inline int f(int x):\n    {body}\n    return x\n"
+            assert sorted(inert_lines(path, text)) == [*range(2, end + 1), end + 2], body
+            assert sorted(inert_lines(path, f"{body}\n")) == list(range(1, end + 1)), body
+        for body in code:
+            assert sorted(inert_lines(path, f"def f():\n    {body}\n")) == [3], body
+        assert sorted(inert_lines(path, 'cdef extern from "x.h":\n    ("int x;")\n')) == [3]
 
 
 def test_lint_attribute_change_is_not_code_but_derive_is():
