@@ -22,9 +22,10 @@ handler of its own.
 
 What can't be measured that way -- a child of another Python whose coverage.py differs, one
 started with `-E`/`-I` or an environment without these variables, one killed, one that never
-exits -- is told apart: the test run counts, per context, the Python children it starts (every
-`Process.start`, every `subprocess.Popen` of a Python: the interpreter, `python*`, or a script
-whose `#!` names one), and each child that saved its coverage writes its context to
+exits -- is told apart: per context, the test run counts the Python children it starts with
+`subprocess.Popen` (the interpreter, `python*`, or a script whose `#!` names one), a
+multiprocessing child counts itself as it runs its target (a pool worker terminated while it still
+starts up ran nothing of the test's), and each child that saved its coverage writes its context to
 $AURYN_COV_CHILD's `out` file. A context with fewer saved than started belongs to a test whose
 coverage is incomplete: `coverage collect` marks it to run on every change. A non-Python child
 (git, a compiler) runs none of the project's Python; a Python it starts in turn inherits the
@@ -95,7 +96,16 @@ def finish():
     cov = _st["cov"]
     if cov is None or _st["done"] or _st["pid"] != os.getpid():
         return
-    _st["done"] = True
+    _st["done"] = _st["saving"] = True
+    try:
+        _save(cov)
+    finally:
+        _st["saving"] = False
+        if _st.get("term"):  # a SIGTERM came while saving: its turn now
+            _die()
+
+
+def _save(cov):
     try:
         cov.stop()
         cov.save()
@@ -107,12 +117,19 @@ def finish():
             os.replace(_st["part"], _st["final"])
     except Exception:
         return
-    if _st["ctx"]:
-        try:
-            with open("%s.c%d" % (_st["cfg"]["out"], os.getpid()), "a") as fh:
-                fh.write(json.dumps({"ctx": _st["ctx"]}) + "\n")
-        except OSError:
-            pass
+    _record({"ctx": _st["ctx"]})
+
+
+def _record(rec):
+    """A line of this process's in the run's `out` file: a child began (`started`), or saved."""
+    cfg = _cfg()
+    if not rec["ctx"] or cfg is None:
+        return
+    try:
+        with open("%s.c%d" % (cfg["out"], os.getpid()), "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
 
 
 def _on_sigterm():
@@ -125,10 +142,18 @@ def _on_sigterm():
         return
 
     def handler(signum, frame):
+        if _st.get("saving"):  # exiting already (a pool's worker, terminated as it ends): save first
+            _st["term"] = True
+            return
         finish()
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTERM)
+        _die()
     signal.signal(signal.SIGTERM, handler)
+
+
+def _die():
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _patch_bootstrap():
@@ -170,6 +195,9 @@ def _patch_bootstrap():
             ours = start(ctx)
             if ours:
                 _on_sigterm()
+        # it runs its target now: counted, to be matched by its saved coverage (a worker a pool
+        # terminates while it still starts up ran none of the test's code, and counts for nothing)
+        _record({"ctx": ctx, "started": 1})
         try:
             return inner(self, *args, **kwargs)
         finally:
@@ -252,9 +280,7 @@ def _wrap_starts():
                 self._auryn_ctx = ctx  # pickled to a spawned or forkserver child with the process
             except Exception:
                 pass
-        res = orig_start(self)
-        _count()
-        return res
+        return orig_start(self)  # counted as it runs its target, in the child (_patch_bootstrap)
 
     def __init__(self, args, *a, **kw):
         orig_init(self, args, *a, **kw)

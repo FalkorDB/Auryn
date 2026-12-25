@@ -45,6 +45,10 @@ def plain():
 
 def in_killed():
     return 7
+
+
+def in_pool(x):
+    return x * 2
 """
 
 METHODS = [m for m in ("spawn", "forkserver", "fork") if m in multiprocessing.get_all_start_methods()]
@@ -103,6 +107,11 @@ def test_killed():
 
 def test_plain():
     assert lib.plain() == 6
+
+
+def test_pool():  # leaving `with` terminates the workers, some still starting, some saving
+    with multiprocessing.get_context("spawn").Pool(4) as pool:
+        assert pool.map(lib.in_pool, range(8)) == [x * 2 for x in range(8)]
 
 
 def test_git():  # a child that isn't Python runs none of the project's code
@@ -188,7 +197,7 @@ def collected(project):
 
 
 @pytest.mark.parametrize("test, line", [(f"test_{m}", {"spawn": 2, "forkserver": 6, "fork": 10}[m]) for m in METHODS]
-                         + [("test_subprocess", 14)])
+                         + [("test_subprocess", 14), ("test_pool", 30)])
 def test_code_a_child_process_runs_is_its_tests(collected, test, line):
     assert line in _lib(collected, test)
     for other in ("test_plain", "test_git"):  # nor anyone else's
