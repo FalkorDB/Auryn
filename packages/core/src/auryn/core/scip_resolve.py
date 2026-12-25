@@ -191,12 +191,20 @@ def _is_term_symbol(symbol: str) -> bool:
     return symbol.endswith(".") and not symbol.endswith(").") and not symbol.startswith("local ")
 
 
+_BACKTICKED = re.compile(r"`(?:[^`]|``)*`")  # a SCIP name quoted in backticks (`` doubles a backtick)
+
+
+def _has_type_owner(symbol: str) -> bool:
+    """A `#` (type owner) in the descriptor, outside backtick-quoted names (a file `src/`a#b.ts`/`)."""
+    return "#" in _BACKTICKED.sub("", symbol.split(" ", 4)[-1])
+
+
 def _is_interface_term_symbol(symbol: str) -> bool:
     """A SCIP *term* descriptor that can name an interface method: `<owner>#<name>.`, a term with a `#` owner
     in the descriptor. This shape is shared with a struct FIELD (`Type#field.`), so it is only ACTED ON when a
     flagged interface-method location at the same line/name exists -- the guard lives at the call site in
     resolve_calls, keeping this a cheap pre-filter."""
-    return _is_term_symbol(symbol) and "#" in symbol.split(" ", 4)[-1]
+    return _is_term_symbol(symbol) and _has_type_owner(symbol)
 
 
 def _is_free_term_symbol(symbol: str) -> bool:
@@ -204,7 +212,7 @@ def _is_free_term_symbol(symbol: str) -> bool:
     scip-typescript names a function bound to a variable (`src/`m.ts`/f.`, `src/`m.ts`/Ev/twice.`). The shape
     is shared with any other variable (`const x = 42`, a Go package var), so it is only ACTED ON when a
     location flagged `is_function_value` holds it -- the guard lives in resolve_calls, as for interface terms."""
-    return _is_term_symbol(symbol) and "#" not in symbol.split(" ", 4)[-1]
+    return _is_term_symbol(symbol) and not _has_type_owner(symbol)
 
 
 _SCIP_NAME_ALIASES = {"<constructor>": "constructor"}  # SCIP name -> the name a fast-pass location carries

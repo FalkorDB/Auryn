@@ -539,6 +539,16 @@ def test_an_unmatched_free_term_is_not_exported_as_ambiguous():
     assert deep.pending == []
 
 
+def test_a_hash_in_a_backticked_file_name_is_no_type_owner():
+    # scip-typescript quotes a file name in backticks (`src/`a#b.ts`/f.`): its `#` is part of the name, not a
+    # type owner, so `const f = () => {}` in `a#b.ts` is still a free term and its call still resolves.
+    target = _fn_value_loc("f", "f", 20, 21)
+    term = _val("f", "src/`a#b.ts`/")
+    occs = [_occ(_sym("caller"), 0, is_def=True), _occ(term, 2, col=4), _occ(term, 19, is_def=True)]
+    deep = resolve_calls(_index(_FILE, occs), [_caller_of("f", 3), target], require_call_site=True)
+    assert {(e.from_key["id"], e.to_key["id"]) for e in deep.edges} == {("caller", "f")}
+
+
 def test_a_local_symbol_is_never_a_call_target():
     # scip-typescript names a function-scoped `const f = () => {}` `local N`; the fast pass has no node for
     # it. Even a flagged location of that name on that line must not take it.
