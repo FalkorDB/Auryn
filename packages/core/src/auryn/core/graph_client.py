@@ -594,7 +594,13 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
-    watchdog = embedded_watchdog.watch(db_path)  # before the start: it also covers a long store load
+    throwaway_dir = ""
+    if db_path is None:  # a throwaway store, in a dir made here so the watchdog knows it before the start
+        import tempfile
+
+        throwaway_dir = tempfile.mkdtemp(prefix="auryn-embedded-")
+        db_path = os.path.join(throwaway_dir, "graph.db")
+    watchdog = embedded_watchdog.watch(db_path, throwaway_dir)  # before the start: covers a long load too
     try:
         client = module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
     except BaseException:

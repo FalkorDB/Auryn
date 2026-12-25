@@ -17,6 +17,7 @@ See docs/adr/0001-onboarding-and-server-lifecycle.md.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -341,7 +342,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         # and the next caller cold-starts a fresh one (#1206). Started after the mask, so it
         # inherits it and the SIGTERM it sends reaches only the sigwait below.
         threading.Thread(
-            target=_stop_when_server_dies, args=(server_pid, server_gone), name="auryn-serve-watch", daemon=True
+            target=_stop_when_server_dies, args=(server_pid, port, server_gone), name="auryn-serve-watch", daemon=True
         ).start()
         signal.sigwait(list(stop_signals))
         if server_gone.is_set():
@@ -365,12 +366,23 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
 _SERVER_POLL_S = 1.0
 
 
-def _stop_when_server_dies(server_pid: int | None, gone: threading.Event) -> None:
-    """Wake the daemon's sigwait (a SIGTERM to itself) once its redis-server is gone."""
+def _port_refused(port: int) -> bool:
+    """Nothing listens on `port` any more (a refused connect, not a slow one)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(_CONNECT_TIMEOUT_S)
+        return s.connect_ex((_LOOPBACK, port)) == errno.ECONNREFUSED
+
+
+def _stop_when_server_dies(server_pid: int | None, port: int, gone: threading.Event) -> None:
+    """Wake the daemon's sigwait (a SIGTERM to itself) once its redis-server is gone: its pid has
+    exited, or its port refuses connections on two polls in a row (a server that exited under an
+    init that never reaps it stays a zombie, whose pid still answers)."""
+    refused = 0
+    while server_pid and _pid_alive(server_pid) and refused < 2:
+        time.sleep(_SERVER_POLL_S)
+        refused = refused + 1 if _port_refused(port) else 0
     if not server_pid:
         return
-    while _pid_alive(server_pid):
-        time.sleep(_SERVER_POLL_S)
     gone.set()
     os.kill(os.getpid(), signal.SIGTERM)
 
