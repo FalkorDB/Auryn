@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
-from auryn.core import test_collect
+from auryn.core import auryn_select, test_collect
 
 
 def _write(root, files):
@@ -338,7 +338,7 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
                 assert two() == 2
         """,
     })
-    os.environ.pop("AURYN_KEEP_TESTS", None)
+    os.environ.pop("AURYN_TESTS_FILE", None)
     sel = {"tests/test_lib.py::test_two", "tests/test_lib.py::gone"}
     runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable,
                                  want=test_collect._wanted(sel), subset=True)
@@ -365,11 +365,11 @@ def test_keep_plugin_keeps_only_the_tests_asked_for_in_a_bracketed_directory(tmp
     """
     _write(tmp_path, {
         "pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
-        "auryn_keep.py": test_collect._KEEP_PLUGIN, "keep.txt": "tests/[one]/test_x.py::test_one[1]\n",
+        "auryn_select.py": Path(auryn_select.__file__).read_text(), "keep.txt": "tests/[one]/test_x.py::test_one[1]\n",
         "tests/[one]/test_x.py": test, "tests/[two]/test_x.py": test,
     })
-    res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_keep"], cwd=tmp_path,
-                         env={**os.environ, "PYTHONPATH": str(tmp_path), "AURYN_KEEP_TESTS": str(tmp_path / "keep.txt")},
+    res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_select"], cwd=tmp_path,
+                         env={**os.environ, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt")},
                          capture_output=True, text=True)
     assert [line for line in res.stdout.splitlines() if "::" in line] == [
         "tests/[one]/test_x.py::test_one[1]", "tests/[one]/test_x.py::test_one[a::b]"], res.stdout + res.stderr
@@ -2269,3 +2269,14 @@ def test_classes_compiled_from_test_resources_while_tests_run_are_data():
                "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
     assert test_collect._jvm_unread_project_classes(
         ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
+
+
+def test_wanted_keeps_a_python_class_or_file_whole():
+    """As the selection plugin keeps them: a Python class or file id, every test in it."""
+    want = test_collect._wanted({"tests/test_a.py::TestX", "tests/test_b.py"})
+    assert want("tests/test_a.py::TestX::test_m") and want("tests/test_a.py::TestX::test_n[1]")
+    assert want("tests/test_b.py::TestY::test_m")
+    assert not want("tests/test_a.py::TestXY::test_m") and not want("tests/test_a.py::test_x")
+    assert test_collect._wanted({"tests/[unit]"})("tests/[unit]/test_a.py::test_x[1]")   # a folder
+    assert test_collect._wanted({"tests\\core\\test_a.py::test_x"})("tests/core/test_a.py::test_x")
+    assert not test_collect._wanted({"a/util"})("a/util::TestA")                      # a Go package: as before

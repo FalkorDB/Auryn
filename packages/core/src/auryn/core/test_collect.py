@@ -63,7 +63,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import coverage_reader, junit_tools, test_impact
+from auryn.core import auryn_select, coverage_reader, junit_tools, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -468,27 +468,32 @@ def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list
         return list(pool.map(run, items))
 
 
-def _bare_id(rid: str) -> str:
-    """A runner id without its parameter case. The case starts at the first `[` after the path, which
-    can hold brackets itself (`tests/[one]/test_x.py::test_x[1]`)."""
-    if not rid.endswith("]"):
-        return rid
-    i = rid.find("[", rid.find("::") + 1)
-    if i < 0:  # no path: the only `::` is in the parameters
-        i = rid.find("[")
-    return rid[:i] if i >= 0 else rid
+# A runner id without its parameter case: the selection plugin's rule (`tests/[one]/test_x.py::test_x[1]`)
+_bare_id = auryn_select.bare
 
 
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
     a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
-    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) every test in it."""
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids), class (`f.py::TestX`)
+    or folder every Python test in it, as the selection plugin keeps them."""
     if tests is None:
         return lambda rid: True
     bare = {_bare_id(t) for t in tests}
-    files = {t for t in tests if t.endswith(".py") and "::" not in t}
-    return lambda rid: (rid in tests or _bare_id(rid) in bare
-                        or (bool(files) and rid.split("::", 1)[0] in files))
+    # Python ids (`/` for a Windows `\`), and folders: matched as the plugin does. Other runners'
+    # ids match exactly or by their case only (a Go package doesn't select its tests).
+    py: set[str] = set()
+    for t in tests:
+        n = auryn_select.normalize(t)
+        path = n.split("::", 1)[0]
+        if path.endswith(".py") or ("::" not in n and "/" in n):
+            py |= {n, _bare_id(n)}
+
+    def want(rid: str) -> bool:
+        if rid in tests or _bare_id(rid) in bare:
+            return True
+        return bool(py) and rid.split("::", 1)[0].endswith(".py") and auryn_select.keeps(py, rid)
+    return want
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
@@ -536,30 +541,6 @@ def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
             out.errors.append(f"{r.name}: the runner lists no tests")
     elif failed > max(5, listed // 2):
         out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
-
-
-# Loaded with `-p auryn_keep` for a subset run: keeps the collected tests whose id is in the file
-# $AURYN_KEEP_TESTS (exactly, or the test without its parameters).
-_KEEP_PLUGIN = """\
-import os
-def _bare(nid):  # as test_collect._bare_id
-    if not nid.endswith("]"):
-        return nid
-    i = nid.find("[", nid.find("::") + 1)
-    if i < 0:
-        i = nid.find("[")
-    return nid[:i] if i >= 0 else nid
-def pytest_collection_modifyitems(config, items):
-    with open(os.environ["AURYN_KEEP_TESTS"]) as fh:
-        keep = {l.strip() for l in fh if l.strip()}
-    bare = {_bare(k) for k in keep}
-    kept, dropped = [], []
-    for i in items:
-        (kept if i.nodeid in keep or _bare(i.nodeid) in bare else dropped).append(i)
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
-    items[:] = kept
-"""
 
 
 # Loaded with `-p auryn_progress` into the pytest run, whose output is captured: writes a progress
@@ -884,12 +865,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # A plugin keeps them, read from a file: thousands of ids on the command line would
             # pass the system's limit on arguments.
             keep = os.path.join(tmp, "tests.txt")
-            with open(keep, "w") as fh:
+            with open(keep, "w", encoding="utf-8", errors="surrogateescape") as fh:  # as the plugin reads it
                 fh.write("\n".join(ids))
-            with open(os.path.join(tmp, "auryn_keep.py"), "w") as fh:
-                fh.write(_KEEP_PLUGIN)
-            env["AURYN_KEEP_TESTS"] = keep
-            run = run + ["-p", "auryn_keep"]
+            # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
+            shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
+            env[auryn_select.ENV] = keep
+            run = run + ["-p", "auryn_select"]
         # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
         # test's coverage is still its own; a worker's first test also gets the one-time setup
         # the process runs (more lines, never fewer: a little more selected, never less).
