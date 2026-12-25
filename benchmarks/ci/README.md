@@ -1,9 +1,29 @@
 # CI benchmark gate
 
 Every PR is measured against its base commit, on the same runner image and the same pinned corpus. The
-`bench` check fails if a **work count** got more than **10%** worse, if test-impact analysis **runs or
-selects more tests**, or if it **leaves out a test a change broke**. It runs in parallel with the test
-suite.
+`bench / bench` check fails if a **work count** got more than **10%** worse, if test-impact analysis
+**runs or selects more tests**, or if it **leaves out a test a change broke**. A PR measures only the
+stages its change reaches (below); every push to main measures all of them.
+
+## Which stages a PR measures
+
+Auryn selects them, as it selects the PR's tests. Each measured stage is a test of the `bench` runner
+in `.auryn/tests.toml`: `stage_cov.py` records the lines of Auryn's code the stage's measured window
+runs (in a process of its own, restored from the previous stage's snapshot as under cachegrind,
+natively), and the main branch's coverage recording keeps them up to date with the pytest suite's.
+On a PR, `test-impact.yml` turns the action's selection into stages (`.github/scripts/bench_stages.py`)
+and calls `bench.yml` with them:
+
+- a selected stage brings the stages that start from what it leaves (cold ingest → resyncs →
+  embeddings → queries; TIA ingest → collect → tests-for): their code may not have changed, but their
+  starting graph did. The deep pass's setup step is recorded with it;
+- every stage when the selection can't be used (the action failed, the change needs the whole suite),
+  when the change touches `uv.lock`, a `pyproject.toml`, `benchmarks/` or `bench.yml`, or when it
+  changes Auryn's Python code but selects no stage (a graph that hasn't recorded the stages yet);
+- none for docs or CI files only.
+
+The others are measured on neither side and listed as not measured. In the merge queue nothing is
+measured (the PR was, against its base).
 
 ## What's measured
 
@@ -82,7 +102,8 @@ alone would take minutes under valgrind.
 The job summary lists what moved. A failing test not selected can't be accepted by the label below:
 it's a correctness bug in test selection, not a trade-off. Fix it, or, if the scenario itself is
 wrong, fix `TIA_SCENARIOS` in a PR of its own. If the regression is an intended trade-off, add the
-**`perf-regression-accepted`** label: the check re-runs and passes, still showing the regressions.
+**`perf-regression-accepted`** label and re-run the `bench / bench` job (it reads the labels when it
+runs): it passes, still showing the regressions.
 When the PR merges, its numbers become the new baseline.
 
 The summary also notes when the resulting graph differs from the base's: any label, id, edge or
@@ -122,8 +143,9 @@ run inside `ubuntu:24.04` with `apt install valgrind gcc`.
 ## Changing it
 
 - **Add a stage:** add it to `harness.STAGES`, `run.STAGES` and `run._LONGEST_FIRST` (the
-  cachegrind start order; a stage missing there raises), and give it a title in
-  `compare.STAGE_TITLES`.
+  cachegrind start order; a stage missing there raises), give it a title in
+  `compare.STAGE_TITLES`, a function in `stage_cov.py` (its test id) and a place in
+  `bench_stages.LINES` (what it starts from).
 - **Add a test-impact scenario:** add it to `corpus.TIA_SCENARIOS` (the corpus rebuilds; `old` must
   occur exactly once). A new runner (Jest, Cargo): add a project under `tia/` in `corpus.SPEC`,
   scenarios for it, anything its suite needs to the workflow, and to `tia.py` its detection (`_kind`)
