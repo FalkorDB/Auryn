@@ -625,10 +625,19 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # tests seen to run with no coverage context of their own (none of the project's code ran in
     # them): not ingested, but a skipped mark of theirs may go
     ran_only: dict[str, set[str]] = defaultdict(set)
+    unknown = {_PARAMS.sub("", r) for r in report.unresolved}  # tests the recording saw, with no node
     for rid in ran_ids:
-        node_id = resolver.resolve(rid) if rid not in coverage else None
-        if node_id is not None and node_id not in ids_of:
+        if rid in coverage:
+            continue
+        node_id = resolver.resolve(rid)
+        if node_id is None:
+            unknown.add(rid)
+        elif node_id not in ids_of:
             ran_only[node_id].add(rid)
+    unknown.update(r for r in skipped_ids if resolver.resolve(r) is None)
+    unknown -= {r for rids in ids_of.values() for r in rids} | {r for rids in ran_only.values() for r in rids}
+    seen = {_PARAMS.sub("", r) for r in coverage} | ran_ids | skipped_ids
+    _update_unknown_tests(graph, project, unknown, seen, replace=complete)
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
@@ -796,6 +805,11 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
                       f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
+    # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
+    # longer has, in a language it speaks for, is gone
+    gone = [r for r in unknown_tests(graph, project)
+            if unmark and r not in listed.id_set and listed.covers(r.split("::", 1)[0])]
+    _update_unknown_tests(graph, project, listed.unresolved, [*listed.ids, *gone])
     _stamp_body_hashes(graph, listed.by_node)
     return rep
 
@@ -870,6 +884,36 @@ def set_coverage_commit(graph, sha: str | None, project: str | None = None) -> N
     if ids:
         _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._coverage_sha = $sha",
                {"ids": ids, "sha": sha})
+
+
+def unknown_tests(graph, project: str | None = None) -> list[str]:
+    """The runner ids (without a parameter case) of the tests the recording saw -- listed, ran or
+    skipped -- that have no node in the graph: a definition the parser can't see (made by `exec`, a
+    `globals()` write), or a graph behind the tests. No coverage of theirs is stored, so no change
+    can be traced to them: `tests-for` selects each on every change until a recording finds its node."""
+    out: set[str] = set()
+    for pid, tids in graph.ro_query("MATCH (p:Project) RETURN p.id, p._unknown_tests").result_set:
+        if tids and in_project(pid, project):
+            out.update(tids)
+    return sorted(out)
+
+
+def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], seen: Iterable[str],
+                          replace: bool = False) -> None:
+    """Keep `unknown_tests`: the ids a recording `seen` (resolved or not) leave it, its `unknown` ones
+    join it; `replace` (the whole suite's recording): the ids it didn't see are gone too. A hidden
+    property of the project's Project nodes, as `_coverage_sha` is."""
+    ids = _project_ids(graph, project)
+    if not ids:
+        return
+    unknown = set(unknown)
+    if unknown:  # a node already standing for it (an inherited test's id, under each subclass) knows it
+        unknown -= {r for tids in _marked(graph, project) for r in tids}
+    old = set(unknown_tests(graph, project))
+    new = unknown | (set() if replace else old - set(seen))
+    if new != old:
+        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._unknown_tests = $tests",
+               {"ids": ids, "tests": sorted(new) or None})
 
 
 # -- coverage readers --------------------------------------------------------------------------
@@ -3413,6 +3457,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
+    # nor has one the recording saw but found no node for: no coverage of it is stored
+    sel.add([r for r in unknown_tests(graph, project) if live(r)], "no node in the graph")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()
