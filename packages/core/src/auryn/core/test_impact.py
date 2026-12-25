@@ -599,8 +599,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     for several runner ids (an inherited test, run under each subclass) loses the mark only once
     every one of them was seen to run: a partial run of one subclass's says nothing of the other's.
 
-    `unrecorded` (the same ids): tests seen to start a process whose coverage wasn't recorded
-    (`unrecorded_children`). A test this run saw lose its mark; one it didn't see keeps it."""
+    `unrecorded` (runner ids, a parameter case's own): tests seen to start a process whose coverage
+    wasn't recorded (`unrecorded_children`). A test (case) this coverage has lose its mark; one it
+    hasn't, or ran skipped, keeps it."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -644,7 +645,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # a listed test this coverage has no outcome for is still one
     seen = {_PARAMS.sub("", r) for r in coverage} | ran_ids | skipped_ids
     _update_unknown_tests(graph, project, unknown, seen)
-    _update_project_tests(graph, project, "_unrecorded_children", {_PARAMS.sub("", r) for r in unrecorded}, seen)
+    # by case: a case run measured whole says nothing of another, run or not
+    _update_project_tests(graph, project, "_unrecorded_children", unrecorded, set(coverage) - set(unmeasured))
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
@@ -818,7 +820,8 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
             if unmark and r not in listed.id_set and _speaks_for(listed, r)]
     _update_unknown_tests(graph, project, listed.unresolved, [*listed.ids, *gone])
     _update_project_tests(graph, project, "_unrecorded_children", (), [
-        r for r in unrecorded_children(graph, project) if unmark and r not in listed.id_set and _speaks_for(listed, r)])
+        r for r in unrecorded_children(graph, project)
+        if unmark and _PARAMS.sub("", r) not in listed.id_set and _speaks_for(listed, r)])
     _stamp_body_hashes(graph, listed.by_node)
     return rep
 
@@ -904,7 +907,7 @@ def unknown_tests(graph, project: str | None = None) -> list[str]:
 
 
 def unrecorded_children(graph, project: str | None = None) -> list[str]:
-    """The runner ids (without a parameter case) of the tests whose last recording saw them start a
+    """The runner ids (a parameter case's own) of the tests whose last recording saw them start a
     process whose coverage wasn't recorded (test_collect's `unrecorded`: a child killed, started
     with `-E`, by another Python...). What they run there is unknown, so `tests-for` selects each
     on every change until a recording measures it whole."""
@@ -3494,7 +3497,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                   and _read(source_root, f) is None}
     sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
     # nor has one that started a process whose coverage wasn't recorded: what it ran there is unknown
-    sel.add([r for r in unrecorded_children(graph, project) if live(r)
+    sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
              and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
             "starts processes whose coverage wasn't recorded")
     sel.changed = sorted(changed_spans)

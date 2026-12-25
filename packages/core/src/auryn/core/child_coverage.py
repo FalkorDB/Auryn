@@ -86,9 +86,39 @@ def start(ctx):
             cov.switch_context(ctx)
     except Exception:
         return False
-    _st.update(cov=cov, pid=os.getpid(), ctx=ctx, done=False, cfg=cfg,
+    _started.clear()  # counted by the process this one forked from, not by this one
+    _st.update(cov=cov, pid=os.getpid(), ctx=ctx, key=ctx, ppid=os.getppid(), done=False, cfg=cfg,
                part=part + "." + suffix, final=cfg["data"] + "." + suffix)
     return True
+
+
+def enter(ctx):
+    """In a measured pool worker: the task about to run is `ctx`'s (InContext)."""
+    cov = _st["cov"]
+    if not ctx or ctx == _st["ctx"] or cov is None or _st["pid"] != os.getpid() or _st["done"]:
+        return
+    try:
+        cov.switch_context(ctx)
+    except Exception:
+        return
+    _st["ctx"] = os.environ[CTX] = ctx
+
+
+class InContext:
+    """A task handed to a process pool, with the context of the test that handed it: a worker
+    started by one test runs later tests' tasks too (a pool kept in a module global)."""
+
+    def __init__(self, fn, ctx):
+        self.fn, self.ctx = fn, ctx
+
+    def __call__(self, *args, **kwargs):
+        enter(self.ctx)
+        return self.fn(*args, **kwargs)
+
+
+def _task(fn):
+    ctx = os.environ.get(CTX)
+    return InContext(fn, ctx) if ctx and CFG in os.environ and not isinstance(fn, InContext) else fn
 
 
 def finish():
@@ -99,6 +129,8 @@ def finish():
     _st["done"] = _st["saving"] = True
     try:
         _save(cov)
+        for ctx, n in _started.items():  # the Python children this one started
+            _record({"ctx": ctx, "started": n, "by": os.getpid()})
     finally:
         _st["saving"] = False
         if _st.get("term"):  # a SIGTERM came while saving: its turn now
@@ -117,11 +149,12 @@ def _save(cov):
             os.replace(_st["part"], _st["final"])
     except Exception:
         return
-    _record({"ctx": _st["ctx"]})
+    _record({"ctx": _st["key"], "by": _st["ppid"]})
 
 
 def _record(rec):
-    """A line of this process's in the run's `out` file: a child began (`started`), or saved."""
+    """A line of this process's in the run's `out` file: children started under a context by
+    process `by`, or (no `started`) a child of `by` that saved its coverage."""
     cfg = _cfg()
     if not rec["ctx"] or cfg is None:
         return
@@ -178,6 +211,8 @@ def _patch_bootstrap():
         ctx = getattr(self, "_auryn_ctx", None)
         if ctx is None:
             ctx = os.environ.get(CTX, "")
+        elif ctx:  # a forkserver's environment is the test's that started it: the processes this one starts are this test's
+            os.environ[CTX] = ctx
         cov = _st["cov"]
         if cov is not None and _st["pid"] == os.getpid() and not _st["done"]:  # spawned: measuring already
             try:
@@ -187,7 +222,7 @@ def _patch_bootstrap():
                     cur.stop()
                 if ctx and ctx != _st["ctx"]:
                     cov.switch_context(ctx)
-                    _st["ctx"] = ctx
+                    _st["ctx"] = _st["key"] = ctx
             except Exception:
                 pass
             ours = True
@@ -197,7 +232,7 @@ def _patch_bootstrap():
                 _on_sigterm()
         # it runs its target now: counted, to be matched by its saved coverage (a worker a pool
         # terminates while it still starts up ran none of the test's code, and counts for nothing)
-        _record({"ctx": ctx, "started": 1})
+        _record({"ctx": ctx, "started": 1, "by": os.getppid()})
         try:
             return inner(self, *args, **kwargs)
         finally:
@@ -217,6 +252,7 @@ def child_main():
         _on_sigterm()
     try:
         _patch_bootstrap()
+        _wrap_starts()  # its own Python children count too
     except Exception:
         pass
 
@@ -239,9 +275,10 @@ def _first_word(args):
         return os.fsdecode(args) if isinstance(args, os.PathLike) else None
 
 
-def is_python(args, executable=None) -> bool:
-    """Whether a `subprocess.Popen(args, executable=...)` starts a Python: this interpreter, a
-    `python*` / `pypy*` / `py` program, or (POSIX) a script whose `#!` line names one."""
+def is_python(args, executable=None, cwd=None, env=None) -> bool:
+    """Whether a `subprocess.Popen(args, executable=..., cwd=..., env=...)` starts a Python: this
+    interpreter, a `python*` / `pypy*` / `py` program, or (POSIX) a script whose `#!` line names
+    one, found as Popen finds it (a relative path from `cwd`, a bare name on `env`'s PATH)."""
     try:
         prog = os.fsdecode(executable) if executable is not None else _first_word(args)
     except TypeError:
@@ -251,12 +288,14 @@ def is_python(args, executable=None) -> bool:
     if _PY.match(os.path.basename(prog).lower()):
         return True
     try:
+        if cwd is not None and os.sep in prog:
+            prog = os.path.join(os.fsdecode(cwd), prog)
         if os.path.realpath(prog) == os.path.realpath(sys.executable):
             return True
         if os.name == "nt":
             return False
         import shutil
-        path = prog if os.sep in prog else shutil.which(prog)
+        path = prog if os.sep in prog else shutil.which(prog, path=(os.environ if env is None else env).get("PATH"))
         if not path:
             return False
         with open(path, "rb") as fh:
@@ -264,6 +303,29 @@ def is_python(args, executable=None) -> bool:
         return head.startswith(b"#!") and b"python" in head.split(b"\n", 1)[0]
     except (OSError, ValueError):
         return False
+
+
+def _wrap_pools():
+    """Tasks handed to a process pool carry the handing test's context (InContext)."""
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import pool
+    if getattr(ProcessPoolExecutor.submit, "_auryn", False):
+        return
+    submit, apply_async = ProcessPoolExecutor.submit, pool.Pool.apply_async
+    tasks = getattr(pool.Pool, "_guarded_task_generation", None)  # map, imap, starmap (Python 3.8+)
+
+    def _submit(*args, **kwargs):
+        return submit(args[0], _task(args[1]), *args[2:], **kwargs)
+
+    def _apply_async(self, func, *args, **kwargs):
+        return apply_async(self, _task(func), *args, **kwargs)
+
+    def _guarded_task_generation(self, result_job, func, iterable):
+        return tasks(self, result_job, _task(func), iterable)
+    _submit._auryn = True
+    ProcessPoolExecutor.submit, pool.Pool.apply_async = _submit, _apply_async
+    if tasks is not None:
+        pool.Pool._guarded_task_generation = _guarded_task_generation
 
 
 def _wrap_starts():
@@ -286,7 +348,7 @@ def _wrap_starts():
         orig_init(self, args, *a, **kw)
         if CFG in os.environ and os.environ.get(CTX):
             executable = kw.get("executable", a[1] if len(a) > 1 else None)
-            if is_python(args, executable):
+            if is_python(args, executable, kw.get("cwd"), kw.get("env")):
                 _count()
     start._auryn = __init__._auryn = True
     process.BaseProcess.start = start
@@ -298,6 +360,7 @@ def setup(config):
     _st["invocation"] = str(getattr(getattr(config, "invocation_params", None), "dir", None) or os.getcwd())
     _st["data"] = os.path.abspath(os.environ.get("COVERAGE_FILE", ".coverage"))
     _wrap_starts()
+    _wrap_pools()
     _patch_bootstrap()
 
 
@@ -331,4 +394,4 @@ def write_started():
         return
     with open("%s.p%d" % (out, os.getpid()), "a") as fh:
         for ctx, n in _started.items():
-            fh.write(json.dumps({"ctx": ctx, "started": n}) + "\n")
+            fh.write(json.dumps({"ctx": ctx, "started": n, "by": os.getpid()}) + "\n")

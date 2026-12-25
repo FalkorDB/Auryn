@@ -114,7 +114,7 @@ class Collected:
     # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
     # runners; a case failed, skipped or unmeasured): never a share of a total. See `_family_times`.
     durations: dict[str, float] = field(default_factory=dict)
-    # runner ids (without a parameter case) of tests that started a process whose coverage wasn't
+    # runner ids (a parameter case's own) of tests that started a process whose coverage wasn't
     # recorded (child_coverage): what they run there is unknown, so each runs on every change until
     # a recording measures it whole
     unrecorded: list[str] = field(default_factory=list)
@@ -805,11 +805,13 @@ del _auryn
 
 
 def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]]) -> set[str]:
-    """The children plugin's files -> the tests (pytest node ids, without a parameter case) that
-    started a Python process whose coverage didn't come back: fewer children saved their coverage
-    under a context of the test than it started. A shared fixture's context is each of its users'."""
-    started: dict[str, int] = defaultdict(int)
-    saved: dict[str, int] = defaultdict(int)
+    """The children plugin's files -> the tests (pytest node ids) that started a Python process
+    whose coverage didn't come back: under a context of the test, fewer children of some process
+    saved their coverage than it started -- matched by the process that started them, so a Python
+    started through a shell (counted by no one) can't stand in for a lost one. A shared fixture's
+    context is each of its users'."""
+    started: dict[tuple[str, int], int] = defaultdict(int)
+    saved: dict[tuple[str, int], int] = defaultdict(int)
     folder, base = os.path.split(prefix)
     for f in os.listdir(folder):
         if not f.startswith(base + "."):
@@ -818,16 +820,15 @@ def _unrecorded_children(prefix: str, fixtures: dict[str, tuple[str, set[str]]])
             for line in fh:
                 with contextlib.suppress(ValueError, KeyError, TypeError):
                     rec = json.loads(line)
+                    key = (rec["ctx"], int(rec["by"]))
                     if "started" in rec:
-                        started[rec["ctx"]] += int(rec["started"])
+                        started[key] += int(rec["started"])
                     else:
-                        saved[rec["ctx"]] += 1
+                        saved[key] += 1
     out: set[str] = set()
-    for ctx, n in started.items():
-        if saved.get(ctx, 0) >= n:
-            continue
-        tests = {ctx.rsplit("|", 1)[0]} | (fixtures[ctx][1] if ctx in fixtures else set())
-        out |= {test_impact._PARAMS.sub("", t) for t in tests}
+    for (ctx, by), n in started.items():
+        if saved.get((ctx, by), 0) < n:
+            out |= {ctx.rsplit("|", 1)[0]} | (fixtures[ctx][1] if ctx in fixtures else set())
     return out
 
 

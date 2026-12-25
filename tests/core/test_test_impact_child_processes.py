@@ -49,15 +49,26 @@ def in_killed():
 
 def in_pool(x):
     return x * 2
+
+
+def in_g1():
+    return 8
+
+
+def in_g2():
+    return 9
 """
 
 METHODS = [m for m in ("spawn", "forkserver", "fork") if m in multiprocessing.get_all_start_methods()]
 
 TESTS = """\
+import concurrent.futures
 import multiprocessing
 import subprocess
 import sys
 import time
+
+import pytest
 
 from pkg import lib
 
@@ -112,6 +123,33 @@ def test_plain():
 def test_pool():  # leaving `with` terminates the workers, some still starting, some saving
     with multiprocessing.get_context("spawn").Pool(4) as pool:
         assert pool.map(lib.in_pool, range(8)) == [x * 2 for x in range(8)]
+
+
+POOL = []
+
+
+def _pool():  # one worker, kept for the whole run: started by the first test to need it
+    if not POOL:
+        POOL.append(concurrent.futures.ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")))
+    return POOL[0]
+
+
+def test_global_pool_1():
+    assert _pool().submit(lib.in_g1).result() == 8
+
+
+def test_global_pool_2():
+    assert _pool().submit(lib.in_g2).result() == 9
+
+
+def test_grandchild():  # a measured child starting an unmeasured one
+    subprocess.run([sys.executable, "-c", "import subprocess, sys; "
+                    "subprocess.run([sys.executable, '-E', '-c', 'pass'], check=True)"], check=True)
+
+
+@pytest.mark.parametrize("unmeasured", [False, True])
+def test_case(unmeasured):
+    subprocess.run([sys.executable, *(["-E"] if unmeasured else []), "-c", "pass"], check=True)
 
 
 def test_git():  # a child that isn't Python runs none of the project's code
@@ -183,6 +221,7 @@ def _lib(out, test):
 
 
 UNRECORDED = "starts processes whose coverage wasn't recorded"
+MARKED = [T + "test_case[True]", T + "test_grandchild", T + "test_killed", T + "test_unmeasured"]
 
 
 @pytest.fixture(scope="module")
@@ -197,16 +236,17 @@ def collected(project):
 
 
 @pytest.mark.parametrize("test, line", [(f"test_{m}", {"spawn": 2, "forkserver": 6, "fork": 10}[m]) for m in METHODS]
-                         + [("test_subprocess", 14), ("test_pool", 30)])
+                         + [("test_subprocess", 14), ("test_pool", 30), ("test_global_pool_1", 34),
+                            ("test_global_pool_2", 38)])
 def test_code_a_child_process_runs_is_its_tests(collected, test, line):
     assert line in _lib(collected, test)
-    for other in ("test_plain", "test_git"):  # nor anyone else's
+    for other in ("test_plain", "test_git", "test_global_pool_1" if test == "test_global_pool_2" else "test_global_pool_2"):
         assert line not in _lib(collected, other)
     assert line not in collected.everywhere.get("pkg/lib.py", set())
 
 
 def test_tests_whose_children_went_unmeasured_are_marked_and_only_they(collected):
-    assert sorted(collected.unrecorded) == [T + "test_killed", T + "test_unmeasured"]
+    assert sorted(collected.unrecorded) == MARKED
     assert _lib(collected, "test_plain") == {22}
 
 
@@ -214,7 +254,7 @@ def test_pytest_xdist_workers_measure_their_tests_children(project):
     pytest.importorskip("xdist")
     out = _run(project[0], jobs=2)
     assert 2 in _lib(out, "test_spawn") and 14 in _lib(out, "test_subprocess")
-    assert sorted(out.unrecorded) == [T + "test_killed", T + "test_unmeasured"]
+    assert sorted(out.unrecorded) == MARKED
 
 
 def test_a_change_to_code_run_in_a_child_selects_its_test(monkeypatch, graph, tmp_path):
@@ -223,8 +263,8 @@ def test_a_change_to_code_run_in_a_child_selects_its_test(monkeypatch, graph, tm
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     _record(graph, root)
-    assert test_impact.unrecorded_children(graph) == [T + "test_killed", T + "test_unmeasured"]
-    marked = {T + "test_killed": [UNRECORDED], T + "test_unmeasured": [UNRECORDED]}
+    assert test_impact.unrecorded_children(graph) == MARKED
+    marked = {test_impact._PARAMS.sub("", t): [UNRECORDED] for t in MARKED}
     for old, new, test in [("return 1", "return 11", "test_spawn"), ("return 2", "return 22", "test_forkserver"),
                            ("return 3", "return 33", "test_fork"), ("return 4", "return 44", "test_subprocess")]:
         if test.split("_", 1)[1] not in METHODS + ["subprocess"]:
@@ -246,14 +286,17 @@ def test_the_mark_goes_once_a_recording_measures_the_test_whole(graph, tmp_path)
     _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     _record(graph, root)
-    assert test_impact.unrecorded_children(graph) == [T + "test_killed", T + "test_unmeasured"]
+    assert test_impact.unrecorded_children(graph) == MARKED
+    # by case: another case of the test, run measured, leaves the unmeasured one's mark
+    _record(graph, root, only=[T + "test_case[False]"])
+    assert test_impact.unrecorded_children(graph) == MARKED
     tests = root / "tests" / "test_children.py"
-    tests.write_text(tests.read_text().replace('"-E", ', ""))
+    tests.write_text(tests.read_text().replace('"-E", ', "").replace("'-E', ", "").replace('["-E"]', "[]"))
     # a part of the suite that doesn't run it keeps its mark; one that runs it measured drops it
     _record(graph, root, only=[T + "test_plain"])
-    assert test_impact.unrecorded_children(graph) == [T + "test_killed", T + "test_unmeasured"]
+    assert test_impact.unrecorded_children(graph) == MARKED
     _record(graph, root, only=[T + "test_unmeasured"])
-    assert test_impact.unrecorded_children(graph) == [T + "test_killed"]
+    assert test_impact.unrecorded_children(graph) == MARKED[:3]
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(18, 18)]}, source_root=str(root))
     assert sel.tests[T + "test_unmeasured"] != [UNRECORDED] and sel.tests[T + "test_killed"] == [UNRECORDED]
     # a test the whole suite no longer lists loses its mark with it
