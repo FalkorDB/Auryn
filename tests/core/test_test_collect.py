@@ -349,6 +349,45 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
     assert out.failed == []
 
 
+def test_keep_plugin_keeps_only_the_tests_asked_for_in_a_bracketed_directory(tmp_path):
+    test = """\
+        import pytest
+
+
+        @pytest.mark.parametrize("x", ["1", "a::b"])
+        def test_one(x):
+            pass
+
+
+        @pytest.mark.parametrize("x", ["1", "a::b"])
+        def test_other(x):
+            pass
+    """
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
+        "auryn_keep.py": test_collect._KEEP_PLUGIN, "keep.txt": "tests/[one]/test_x.py::test_one[1]\n",
+        "tests/[one]/test_x.py": test, "tests/[two]/test_x.py": test,
+    })
+    res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_keep"], cwd=tmp_path,
+                         env={**os.environ, "PYTHONPATH": str(tmp_path), "AURYN_KEEP_TESTS": str(tmp_path / "keep.txt")},
+                         capture_output=True, text=True)
+    assert [line for line in res.stdout.splitlines() if "::" in line] == [
+        "tests/[one]/test_x.py::test_one[1]", "tests/[one]/test_x.py::test_one[a::b]"], res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("asked, rid, runs", [
+    ("tests/[one]/t.py::test_a", "tests/[one]/t.py::test_a[1]", True),
+    ("tests/[one]/t.py::test_a[1]", "tests/[one]/t.py::test_a[2]", True),   # the test's other cases too
+    ("tests/[one]/t.py::test_a[1]", "tests/[one]/t.py::test_b[1]", False),
+    ("tests/[one]/t.py::test_a[1]", "tests/[two]/t.py::test_a[1]", False),
+    ("t.py::test_ip", "t.py::test_ip[ff::aa:1::2]", True),                  # a parameter holding `::`
+    ("t.py::T::test_a", "t.py::T::test_a[x[0]]", True),
+    ("adds", "adds[1]", True),                                              # an id with no file
+])
+def test_wanted_matches_a_parameter_case_to_its_test(asked, rid, runs):
+    assert test_collect._wanted({asked})(rid) is runs
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 def test_progress_lines_while_tests_run(tmp_path, monkeypatch):
     """A recording of the whole suite takes minutes: a line every AURYN_PROGRESS_EVERY seconds says

@@ -58,7 +58,7 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
@@ -70,7 +70,7 @@ jobs:
           git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -88,7 +88,44 @@ jobs:
         run: |
           ignores=""
           for t in $HEAVY_TESTS; do ignores="$ignores --ignore=$t"; done
-          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing
+          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing --cov-report=xml
+
+      # Every test's coverage, under `tests`: what a pull request's selection carries forward for the
+      # tests it skipped (codecov.yml, test-impact.yml). Pushes to main only: that is the base a pull
+      # request compares with. The Docker/.NET tests (HEAVY_TESTS) are out of it, as they are out of a
+      # pull request's run, so both sides measure the same tests.
+      - name: Keep the coverage for its upload
+        if: github.event_name == 'push' && !cancelled() && hashFiles('coverage.xml') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 1
+
+  # Sends the coverage the tests wrote to Codecov. A job of its own: the only one that can ask for an
+  # OIDC token, so neither the tests nor their dependencies can.
+  coverage-upload:
+    needs: test
+    if: github.event_name == 'push' && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # Codecov authenticates with OIDC: no token secret
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # main always runs every test: a missing report is a failure, not "nothing to send"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: coverage
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: true   # the base every pull request compares with: a miss must show
+          files: coverage.xml
+          disable_search: true   # the tests' own Cobertura fixtures are not coverage
+          flags: tests
 
   # Install what users install -- the umbrella, and the core with a few plugin extras -- from wheels
   # built from THIS checkout, then run `pip check`, the CLI, and check that the expected plugins load.
@@ -110,16 +147,16 @@ jobs:
     env:
       LOCAL_VERSION: "0.0.0.dev0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Build every package at a local-only version
         run: |
@@ -176,12 +213,12 @@ jobs:
     name: delta-sync-perf
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -201,17 +238,17 @@ jobs:
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up .NET SDK
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -250,7 +287,7 @@ jobs:
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
@@ -262,7 +299,7 @@ jobs:
           git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock

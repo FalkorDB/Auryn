@@ -36,8 +36,6 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import os
 import posixpath
@@ -50,14 +48,36 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from auryn.core import lockfiles
-from auryn.core.graph_client import lift_resultset_cap
+# the coverage data and its snapshot/restore around a resync live there (an ingest imports only that);
+# every name is re-exported here, as before
+from auryn.core.coverage_graph import (  # noqa: F401
+    _COVERED_BY,
+    _COVERS_OF,
+    _WRITE_BATCH,
+    _WRITE_TIMEOUT_MS,
+    COVERS,
+    CoverageSnapshot,
+    Span,
+    _chunks,
+    _file_node_rows,
+    _project_of,
+    _rename_ids,
+    _rows,
+    _secs_entries,
+    _secs_list,
+    _stamp_body_hashes,
+    _write,
+    body_hash,
+    callable_spans,
+    in_project,
+    restore_coverage,
+    snapshot_coverage,
+    test_seconds,
+)
 from auryn.core.impact import symbols_in_ranges
 from auryn.core.source_filter import is_storable_path
-from redis.exceptions import ResponseError
 
-COVERS = "COVERS"
 _FULL = (1, 10**9)
-_WRITE_BATCH = 2000
 _STATIC_DEPTH = 8  # CALLS hops searched back from a changed function no test covers
 
 # Paths whose change cannot change a test's outcome: prose, by its suffix (not `.txt`: a
@@ -87,112 +107,14 @@ _NON_CODE_NAME = re.compile(
     r"|^\.codespellrc$|^\.clang-(format|tidy)$|^\.rubocop\.ya?ml$|^\.swiftlint\.ya?ml$|^\.?rustfmt\.toml$|^clippy\.toml$",
     re.IGNORECASE)
 
-# Every query that writes runs with this timeout (ms), like the ingest writes (#857).
-_WRITE_TIMEOUT_MS = 30_000
-
-# `test_secs`: the seconds each of a test's runner ids took the last time a run measured it, as
-# "<seconds> <runner id>" strings (a property holds no map): each time names the id it measured,
-# whatever writes `test_ids` (another Auryn version, a re-mark), so an id never reads another's
-# time. An id not in `test_ids` is not read, and is dropped when coverage is next ingested. A run
-# that measures no time for an id (an ingested coverage file, a failed run) keeps its last one.
-def _secs_entries(raw) -> dict[str, float]:
-    """`test_secs` -> {runner id: seconds}; anything else in it is not read."""
-    out = {}
-    for e in raw or ():
-        if isinstance(e, str):
-            secs, _, rid = e.partition(" ")
-            with contextlib.suppress(ValueError):
-                if rid and float(secs) >= 0:
-                    out[rid] = float(secs)
-    return out
-
-
-def _secs_list(times: dict[str, float]) -> list[str] | None:
-    return [f"{round(secs, 3)} {rid}" for rid, secs in sorted(times.items())] or None
-
-
-def test_seconds(test_ids, test_secs) -> dict[str, float]:
-    """{runner id: seconds} of a test node's measured ids, from its `test_ids` and `test_secs`."""
-    ids = set(test_ids or ())
-    return {rid: secs for rid, secs in _secs_entries(test_secs).items() if rid in ids}
-
 
 # -- the graph's callables, by file ------------------------------------------------------------
-@dataclass(frozen=True)
-class Span:
-    id: str
-    name: str
-    path: str
-    lo: int
-    hi: int
-    qualified_name: str | None
-    receiver: str | None
-
-
-def in_project(node_id: str | None, project: str | None) -> bool:
-    """Whether a node belongs to `project` (None: any). Ids are `scheme://<project>/...`; in a graph
-    shared by several repositories, two can hold the same repo-relative paths."""
-    if project is None or not node_id or "://" not in node_id:
-        return True
-    return node_id.split("://", 1)[1].split("/", 1)[0] == project
-
-
-def callable_spans(graph, project: str | None = None) -> dict[str, list[Span]]:
-    """Every Function/Method with a source span, grouped by repo-relative file path, through the
-    four ways ingestors attach a symbol to its file (see impact.symbols_in_ranges). `project`: only
-    that project's (a graph shared by several repositories)."""
-    ret = "n.id, n.name, {path}, n.line_start, n.line_end, n.qualified_name, n.receiver_type"
-    queries = (
-        "MATCH (n) WHERE (n:Function OR n:Method) AND n.file_path IS NOT NULL AND n.line_start > 0 "
-        "RETURN " + ret.format(path="n.file_path"),
-        "MATCH (f)-[:DEFINES]->(n) WHERE (n:Function OR n:Method) AND n.line_start > 0 "
-        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
-        "MATCH (n)-[:DEFINED_IN]->(f) WHERE (n:Function OR n:Method) AND n.line_start > 0 "
-        "RETURN " + ret.format(path="coalesce(f.path, f.file_path)"),
-        "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD]->(n) WHERE coalesce(m.file_path, m.path) IS NOT NULL "
-        "AND n.line_start > 0 RETURN " + ret.format(path="coalesce(m.file_path, m.path)"),
-    )
-    seen: set[str] = set()
-    out: dict[str, list[Span]] = defaultdict(list)
-    for q in queries:
-        for nid, name, path, lo, hi, qn, recv in graph.ro_query(q).result_set:
-            if nid in seen or path is None or lo is None or hi is None or not in_project(nid, project):
-                continue
-            seen.add(nid)
-            out[path].append(Span(nid, name, path, int(lo), int(hi), qn, recv))
-    return dict(out)
-
-
 def module_nodes(graph, project: str | None = None) -> dict[str, str]:
     """{repo-relative path: id} of the files the graph has a Module node for. A Module is a test of
     its own for a runner that runs a test file as a whole (Jest, Vitest: `it(...)` callbacks are no
     named functions), and stands for the code outside any function of its file: what runs when the
     file is loaded."""
     return {path: mid for mid, path in _file_node_rows(graph) if in_project(mid, project)}
-
-
-def _file_node_rows(graph) -> list[tuple[str, str]]:
-    """(id, repo-relative path) of every file's own node: a Module (TypeScript's `path`, Python's
-    `file_path`), or the Package an `__init__.py` is; for a file with neither, its File node (Java,
-    C#, C, Go...). That node stands for the code outside any function: a field initializer, a
-    static block, an enum constant's body or an anonymous class Java has no method node for."""
-    rows = [(mid, path) for mid, path in graph.ro_query(
-        "MATCH (m) WHERE m:Module OR m:Package WITH m, coalesce(m.path, m.file_path) AS p "
-        "WHERE p IS NOT NULL RETURN m.id, p").result_set if mid and path]
-    # by project and path: in a graph several repositories share, each has its own `src/State.java`
-    have = {(_project_of(mid), path) for mid, path in rows}
-    for fid, path in graph.ro_query(
-            "MATCH (f:File) WITH f, coalesce(f.path, f.file_path) AS p WHERE p IS NOT NULL "
-            "RETURN f.id, p ORDER BY f.id").result_set:
-        if fid and path and (_project_of(fid), path) not in have:
-            have.add((_project_of(fid), path))
-            rows.append((fid, path))
-    return rows
-
-
-def _project_of(node_id: str) -> str | None:
-    """The project in a node id (`scheme://<project>/...`), as in_project reads it."""
-    return node_id.split("://", 1)[1].split("/", 1)[0] if "://" in node_id else None
 
 
 def _innermost(spans: list[Span], line: int) -> Span | None:
@@ -236,32 +158,6 @@ class _Owners:
             if sid is not None:
                 out.add(sid)
         return out
-
-
-# -- body hash: the same code under another name -----------------------------------------------
-def body_hash(source: str | None, name: str | None) -> int | None:
-    """A signed 64-bit hash of a function's code with its own name masked out and whitespace
-    collapsed: a rename (recursive calls included), a move to another file or a re-indent leaves it
-    unchanged; any change to the code or the signature changes it."""
-    if not source:
-        return None
-    text = re.sub(rf"(?<![\w$]){re.escape(name)}(?![\w$])", "\x00", source) if name else source
-    text = " ".join(text.split())
-    return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest(),
-                          "big", signed=True)
-
-
-def _stamp_body_hashes(graph, ids: Iterable[str]) -> None:
-    """Store `_body_hash` on these nodes, from their current source: what a later resync that
-    removes them is matched by."""
-    ids = list(ids)
-    rows = []
-    for nid, src, name in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.source, n.name", ids):
-        h = body_hash(src, name)
-        if h is not None:
-            rows.append({"id": nid, "h": h})
-    for chunk in _chunks(rows):
-        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) SET n._body_hash = r.h", {"rows": chunk})
 
 
 # -- runner ids <-> test nodes -----------------------------------------------------------------
@@ -903,14 +799,6 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     return rep
 
 
-def _write(graph, cypher: str, params: dict) -> None:
-    """A write on a falkordb Graph (with the write timeout) or a GraphWriter (which sets its own)."""
-    if hasattr(graph, "merge_node") or not hasattr(graph, "ro_query"):
-        graph.query(cypher, params)
-    else:
-        graph.query(cypher, params, timeout=_WRITE_TIMEOUT_MS)
-
-
 # -- surviving a resync ------------------------------------------------------------------------
 def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
                          second: dict[str, dict[str, Iterable[int]]], project: str | None = None) -> dict[str, list[str]]:
@@ -981,214 +869,6 @@ def set_coverage_commit(graph, sha: str | None, project: str | None = None) -> N
     if ids:
         _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._coverage_sha = $sha",
                {"ids": ids, "sha": sha})
-
-
-@dataclass
-class CoverageSnapshot:
-    tests: dict[str, list[str]] = field(default_factory=dict)  # test node id -> runner ids
-    secs: dict[str, dict[str, float]] = field(default_factory=dict)  # test node id -> its times, by runner id
-    edges: set[tuple[str, str]] = field(default_factory=set)
-    failed: set[str] = field(default_factory=set)              # tests whose last run failed
-    skipped: set[str] = field(default_factory=set)             # tests whose last run skipped every case
-    where: dict[str, tuple[str, str]] = field(default_factory=dict)  # node id -> (file, name)
-    order_dependent: set[str] = field(default_factory=set)  # see mark_order_dependent
-    order_check: set[str] = field(default_factory=set)  # the ones two runs in different orders flagged
-    import_time: set[str] = field(default_factory=set)  # the ones a coverage run saw run at import
-    order_scope: dict[str, list[str]] = field(default_factory=dict)
-    lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
-    hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
-    paths: set[str] | None = None  # the files whose coverage it holds; None: all of them
-    scope_tests: list[str] = field(default_factory=list)  # scoped: the tests whose edges it read out...
-    scope_funcs: list[str] = field(default_factory=list)  # ...and the functions whose edges it read in
-
-
-def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
-    """The coverage the graph holds now. A resync rebuilds a changed file's nodes, which drops their
-    COVERS edges and test marks; restore_coverage puts them back on the rebuilt nodes.
-
-    `paths`, the files the resync changes (both sides of a rename), keeps only the COVERS edges
-    into or out of their functions: a node in an unchanged file keeps its id, and its edges. All of
-    them would be every edge in the graph, re-read and re-checked on every sync (FalkorDB: 1.37M,
-    13 of an 18 s sync)."""
-    snap = CoverageSnapshot(paths=paths)
-    if paths is not None and not paths:  # the graph is already at the target commit: nothing is rebuilt
-        return snap
-    # Every read below must be whole: after a server restart the cap is back at its default, and
-    # this runs before the ingest's setup_schema lifts it.
-    lift_resultset_cap(graph)
-    try:
-        # `is_test = false`: a function that still waits for tests a resync removed (`_lost_tests`), or
-        # carries an order flag, when no test is marked -- one index seek finds them all
-        rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
-                              "RETURN t.id, t.test_ids, t.last_failed, t.is_test, t.test_secs, t.last_skipped").result_set
-    except ResponseError as e:
-        if "empty key" in str(e):  # a first ingest: the graph does not exist yet
-            return snap
-        raise
-    snap.tests = {tid: list(ids or []) for tid, ids, _, is_test, _, _ in rows if is_test}
-    snap.secs = {tid: test_seconds(ids, secs) for tid, ids, _, is_test, secs, _ in rows if is_test and secs}
-    snap.failed = {tid for tid, _, failed, is_test, _, _ in rows if failed and is_test}
-    snap.skipped = {tid for tid, _, _, is_test, _, skipped in rows if skipped and is_test}
-    if rows:
-        snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
-        # a file's Module node: a test of its own (a file-level runner's), or its load-time code
-        snap.where.update({mid: (path, None) for mid, path in _file_node_rows(graph)})
-        if paths is None:
-            snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(snap.tests), 100)}
-        else:  # a test without a known file counts as changed: more read, never less
-            snap.scope_tests = [t for t in snap.tests if t not in snap.where or snap.where[t][0] in paths]
-            snap.scope_funcs = [i for i, (p, _) in snap.where.items() if p in paths]
-            snap.edges = {(t, f) for t, f in _rows(graph, _COVERS_OF, snap.scope_tests, 100)}
-            snap.edges |= {(t, f) for t, f in _rows(graph, _COVERED_BY, snap.scope_funcs, 100)}
-        flagged = graph.ro_query("MATCH (n:Entity) WHERE n._order_dependent = true "
-                                 "RETURN n.id, n._order_check, n._import_time").result_set
-        snap.order_dependent = {i for i, _, _ in flagged}
-        snap.order_check = {i for i, checked, _ in flagged if checked}
-        snap.import_time = {i for i, _, imported in flagged if imported}
-        snap.order_scope = dict(graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
-        snap.lost = {i: list(v or []) for i, v in graph.ro_query(
-            "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set}
-        snap.hashes = dict(graph.ro_query(
-            "MATCH (n:Entity) WHERE n._body_hash IS NOT NULL RETURN n.id, n._body_hash").result_set)
-    return snap
-
-
-def restore_coverage(graph, snap: CoverageSnapshot) -> None:
-    """Re-mark tests and re-add COVERS edges lost since `snap`. A node the resync rebuilt under a
-    new id -- a signature is part of some languages' ids, so changing it renames the node -- is
-    the one function of the same name left in the same file; a function the change removed keeps
-    no coverage.
-
-    A test the resync removed (deleted, or renamed: the new name is a new test) leaves its runner ids
-    on the functions it ran, as `_lost_tests`, until coverage is next ingested: `select_tests`
-    reports them, and the functions no test runs any more."""
-    if not snap.tests and not snap.lost and not snap.order_dependent and not snap.order_scope:
-        return
-    ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
-                 | set(snap.lost))
-    alive = set()
-    for chunk in _chunks(ids, 2000):
-        alive |= {r[0] for r in graph.ro_query("UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id",
-                                               {"ids": chunk}).result_set}
-    gone = [i for i in ids if i not in alive and i in snap.where]
-    remap: dict[str, str] = {}
-    renamed: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {}  # old id -> (old, new) (file, name)
-    if gone:
-        now = callable_spans(graph)
-        new = {s.id: s for spans in now.values() for s in spans if s.id not in snap.where}
-        by_place: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for s in new.values():
-            by_place[(s.path, s.name)].append(s.id)
-        # a signature change: the one new function of the same name in the same file
-        for i in gone:
-            cands = by_place.get(snap.where[i], [])
-            if len(cands) == 1:
-                remap[i] = cands[0]
-        # a rename or a move: the one new function with the same code, in the same file, else anywhere
-        left = [i for i in gone if i not in remap and i in snap.hashes]
-        if left:
-            free = [s for s in new.values() if s.id not in set(remap.values())]
-            hashes = {nid: body_hash(src, name) for nid, src, name in _rows(
-                graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.source, n.name", [s.id for s in free])}
-            by_hash: dict[int, list[Span]] = defaultdict(list)
-            for s in free:
-                if hashes.get(s.id) is not None:
-                    by_hash[hashes[s.id]].append(s)
-            wanted = defaultdict(list)
-            for i in left:
-                wanted[snap.hashes[i]].append(i)
-            for h, olds in wanted.items():
-                cands = by_hash.get(h, [])
-                for i in olds:
-                    here = [s for s in cands if s.path == snap.where[i][0]]
-                    pick = here if len(here) == 1 else cands
-                    if len(pick) == 1 and len(olds) == 1:
-                        remap[i] = pick[0].id
-                        renamed[i] = (snap.where[i], (pick[0].path, pick[0].name))
-        if remap:
-            _stamp_body_hashes(graph, remap.values())
-    tests = {remap.get(t, t): (_rename_ids(r, *renamed[t]) if t in renamed else r) for t, r in snap.tests.items()}
-    failed = {remap.get(t, t) for t in snap.failed}
-    skipped = {remap.get(t, t) for t in snap.skipped}
-    lost = [tid for tid, _ in graph.ro_query(
-        "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test IS NULL RETURN t.id, 0",
-        {"ids": list(tests)}).result_set]
-    # a renamed test's times go with its renamed ids
-    secs = {remap.get(t, t): _secs_list({(_rename_ids([rid], *renamed[t])[0] if t in renamed else rid): v
-                                         for rid, v in times.items()}) for t, times in snap.secs.items()}
-    for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed, "skipped": t in skipped,
-                           "secs": secs.get(t)} for t in lost]):
-        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
-                      "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed, "
-                      "t.last_skipped = r.skipped, t.test_secs = r.secs", {"rows": chunk})
-    # edges still there: all of the tests' (a full snapshot), or those of the snapshot's (scoped)
-    if snap.paths is None:
-        now = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(tests), 100)}
-    else:  # the same two reads as the snapshot, on the rebuilt ids: by node, not one read per edge
-        now = {(t, f) for t, f in _rows(graph, _COVERS_OF, sorted({remap.get(t, t) for t in snap.scope_tests}), 100)}
-        now |= {(t, f) for t, f in _rows(graph, _COVERED_BY, sorted({remap.get(f, f) for f in snap.scope_funcs}), 100)}
-    # a flag and where it came from, in one write: a flag without its origin is kept for good
-    flags = [{"id": remap.get(n, n), "check": True if n in snap.order_check else None,
-              "imported": True if n in snap.import_time else None} for n in sorted(snap.order_dependent)]
-    for chunk in _chunks(flags):
-        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_dependent IS NULL "
-                      "SET n._order_dependent = true, n._order_check = r.check, n._import_time = r.imported, "
-                      "n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
-    for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
-        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
-                      "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
-    removed = {t for t in snap.tests if t not in alive and t not in remap}
-    lost: dict[str, set[str]] = defaultdict(set)
-    for f, rids in snap.lost.items():
-        lost[remap.get(f, f)].update(rids)
-    for t, f in snap.edges:
-        if t in removed:
-            lost[remap.get(f, f)].update(snap.tests[t])
-    # `is_test = false` (unless it is a test itself) keeps them in the next snapshot's one indexed read,
-    # also once no test is left
-    for chunk in _chunks([{"id": f, "lost": sorted(r)} for f, r in lost.items()]):
-        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
-                      "SET n._lost_tests = r.lost, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
-    missing = [list(e) for e in {(remap.get(t, t), remap.get(f, f)) for t, f in snap.edges} - now]
-    for chunk in _chunks(missing):
-        _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
-                      f"MERGE (t)-[:{COVERS}]->(f)", {"pairs": chunk})
-
-
-def _rename_ids(runner_ids: list[str], old: tuple[str, str], new: tuple[str, str]) -> list[str]:
-    """A renamed or moved test's runner ids: its name in the last part, its file (or, for Go, its
-    folder) in the first."""
-    (old_path, old_name), (new_path, new_name) = old, new
-    out = []
-    for rid in runner_ids:
-        where, *names = rid.split("::")
-        if where == old_path:
-            where = new_path
-        elif where == (os.path.dirname(old_path) or "."):
-            where = os.path.dirname(new_path) or "."
-        if names and names[-1] == old_name:
-            names[-1] = new_name
-        out.append("::".join([where, *names]))
-    return out
-
-
-def _rows(graph, query: str, ids: list, size: int = 500) -> list:
-    """`query` (over `UNWIND $ids AS id`) for every id, a chunk of ids at a time: one test covers
-    thousands of functions, and a chunk bounds each reply. Complete only because setup_schema
-    lifts FalkorDB's result-size cap (see graph_client._RESULTSET_SIZE)."""
-    out: list = []
-    for chunk in _chunks(ids, size):
-        out.extend(graph.ro_query(query, {"ids": chunk}).result_set)
-    return out
-
-
-_COVERS_OF = f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[:{COVERS}]->(f:Entity) RETURN t.id, f.id"
-_COVERED_BY = f"UNWIND $ids AS id MATCH (t:Entity)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id"
-
-def _chunks(items: list, size: int = _WRITE_BATCH):
-    for i in range(0, len(items), size):
-        yield items[i:i + size]
 
 
 # -- coverage readers --------------------------------------------------------------------------
@@ -2530,7 +2210,6 @@ def _python_use_at_import(text: str, dotted: str, package_init: bool = False) ->
     return use, member_names
 
 
-
 def _imported_from(path: str, names: set[str] | None, files: list[str], root) -> bool:
     """Whether another Python file imports one of `names` from module `path` (`from pkg.solver
     import enet`, `from pkg.solver import *`), or may reach it through the module (`import
@@ -3149,7 +2828,7 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
-                 declared_tests: Iterable[str] = ()) -> Selection:
+                 declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = ()) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -3159,9 +2838,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     workspaces whose dependencies moved (see lockfiles.py); without it, every test.
     `declared_tests`: the changed files a runner declares as its tests and will take
     (`declared_test_files`). Each runs itself (`add_test_files`), so it is not also a change to
-    its folder: the folder's other tests are not selected for it."""
+    its folder: the folder's other tests are not selected for it. `test_patterns`: a runner's
+    `tests` patterns (.auryn/tests.toml): a deleted file they name was a test, which leaves nothing
+    to run -- as does one the resync marked lost (`_lost_tests`)."""
+    import fnmatch
+
     sel = Selection()
     declared = set(declared_tests)
+    test_patterns = list(test_patterns)
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
@@ -3291,20 +2975,33 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     file_tests = {mid: tids for mid, tids in _rows(
         graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.is_test = true RETURN m.id, m.test_ids",
         [modules[p] for p in changed if p in modules])}
+    # tests the change removed (deleted or renamed), as a resync marked them on the functions they
+    # ran -- read first: a deleted file whose tests the resync took is a deleted test file below
+    lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
+        "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
+        if in_project(fid, project)}
+    lost_by_file: dict[str, dict[str, None]] = defaultdict(dict)  # a test file -> its lost runner ids, in order
+    for rids in lost_fns.values():
+        for r in rids or ():
+            lost_by_file[r.split("::", 1)[0]][r] = None
     test_files, gone = set(), set()
     for path in changed:
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
         named = path in (listed.by_file if listed is not None else {})  # a stale list may still name it
+        lost = list(lost_by_file.get(path, ()))  # the resync took its tests (its Module, its functions)
         # named like a test (test_x.py, x_test.go) counts only with code in it: a fixture so named isn't one
-        if deleted and (tids or named or looks_like_test_file(path)
+        if deleted and (tids or named or lost or looks_like_test_file(path)
+                        or any(fnmatch.fnmatchcase(path, p) for p in test_patterns)
                         or (_TEST_FILE_NAME.search(path) and bool(spans.get(path)))):
-            # a deleted test file (the graph not yet resynced, or a list naming it): nothing to run;
-            # the code it ran is reported, as a resync reports a removed test
-            gone.update(tids or [path])
+            # a deleted test file (the graph not yet resynced or since, a list or a runner's `tests`
+            # naming it): nothing to run -- not its folder's other tests; the code it ran is reported,
+            # as a resync reports a removed test
+            # (by its path too: a mark may name only some of its tests, a stale list the others)
+            gone.update(tids or [*lost, path])
             ran = [r[0] for r in graph.ro_query(f"MATCH (:Entity {{id: $id}})-[:{COVERS}]->(f) RETURN f.id",
                                                 {"id": modules[path]}).result_set] if path in modules else []
-            for rid in tids or [path]:
+            for rid in tids or lost or [path]:
                 sel.removed_tests.setdefault(rid, []).extend(ran)
         elif tids:
             select_direct_tests(tids, "changed test file")
@@ -3484,10 +3181,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     if not importing and not _is_doc(path):  # a process -- unless its own tests run
                         unreached.append((None, path, False))
-    # tests the change removed (deleted or renamed), and the functions no test runs any more
-    lost_fns: dict[str, list[str]] = {fid: rids for fid, rids in graph.ro_query(
-        "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set
-        if in_project(fid, project)}
+    # tests the change removed (deleted or renamed, read above), and the functions no test runs any more
     if lost_fns:
         for fid, rids in lost_fns.items():
             for r in rids or ():

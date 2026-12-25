@@ -11,7 +11,7 @@ import textwrap
 import git
 import pytest
 
-from auryn.core import ingest, test_impact
+from auryn.core import coverage_graph, ingest, test_impact
 from auryn.core.graph_client import GraphWriter
 
 LIB = '''\
@@ -1124,8 +1124,8 @@ def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_pa
     (root / "pkg" / "lib.py").write_text(LIB + "\n\ndef extra():\n    return 3\n")
     repo.git.commit("-am", "extra", author="T <t@example.com>")
     seen = []
-    real = test_impact.snapshot_coverage
-    monkeypatch.setattr(test_impact, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    real = coverage_graph.snapshot_coverage
+    monkeypatch.setattr(coverage_graph, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
     ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
     assert seen == [{"pkg/lib.py"}]
     assert _covers(graph) == before
@@ -1246,7 +1246,7 @@ def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypat
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE)
     calls = []
-    monkeypatch.setattr(test_impact, "lift_resultset_cap", lambda g: calls.append(g))
+    monkeypatch.setattr(coverage_graph, "lift_resultset_cap", lambda g: calls.append(g))
     test_impact.snapshot_coverage(graph, set())
     assert calls == []
     assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]
@@ -2588,6 +2588,33 @@ def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path)
         return None if path.endswith("graph.csv") or not f.is_file() else f.read_text()
     sel = test_impact.select_tests(graph, {"pkg/tests/data/graph.csv": [(1, 1)]}, source_root=head)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_test_module_the_resync_took_runs_nothing_for_it(graph, tmp_path):
+    """The pytest analogue of a deleted declared test file: the resync took the module's nodes and
+    marked its tests lost. Its path is no test by name once its code is gone from the graph, but
+    the mark says it was one: nothing runs for it -- not its folder's other tests."""
+    root, repo = _repo(tmp_path)
+    other = root / "pkg" / "tests" / "test_other.py"
+    other.write_text("from pkg.lib import area\n\n\ndef test_other():\n    assert area(1, 1) == 2\n\n\n"
+                     "def test_unmeasured():\n    assert True\n")
+    _commit(repo, "another test module")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_other.py::test_other": {"pkg/lib.py": {2}}})
+    other.unlink()
+    _commit(repo, "delete it")
+    _ingest(graph, root)
+
+    def head(path):  # the change's new side: the module is gone
+        f = root / path
+        return f.read_text() if f.is_file() else None
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head)
+    assert sel.tests == {} and sel.run_all == []
+    assert list(sel.removed_tests) == ["pkg/tests/test_other.py::test_other"]
+    # the mark names only the test coverage saw; a stale list names the other too: neither runs
+    stale = [*COVERAGE, "pkg/tests/test_other.py::test_other", "pkg/tests/test_other.py::test_unmeasured"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head, test_list=stale)
+    assert sel.tests == {} and sel.run_all == []
 
 
 def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):

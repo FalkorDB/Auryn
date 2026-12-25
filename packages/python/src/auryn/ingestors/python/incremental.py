@@ -9,9 +9,14 @@ language-specific functions -- reconstructing the resolution symbol table from t
 
 Correctness (== a full recompute) is enforced by tests/ingestors/
 test_python_incremental_equivalence.py. Fast (`ast`) engine only; the deep (jedi) engine's
-transitive type ripples are out of scope. A *newly-satisfiable* import IS covered by the
-module-level IMPORTS breadcrumb; the residual gaps (importing a not-yet-existing module,
-cross-module MRO ordering) are documented on resolve_incremental.
+transitive type ripples are out of scope. A *newly-satisfiable* import IS covered: by the
+module-level IMPORTS breadcrumb when the module exists, by `_new_module_importers` when the
+module itself is new. The residual gaps are cross-module MRO ordering (documented on
+resolve_incremental); a new module reached only through its package (`import pkg`, then a base
+`pkg.newmod.Cls`); a new module aliased by its importer (`from pkg import newmod as nm`) whose
+class another project's `pkg.newmod` re-exports (the call is moved to the new class, not on to its
+`__init__`); and an existing `mod` that gains a name, or is deleted, while a `from pkg import mod`
+importer calls a name it didn't define (that importer's IMPORTS edge points at `pkg`).
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, ro_rows_chunked
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.python import ids, resolution
@@ -137,7 +142,8 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     ).result_set:
         if dotted not in exclude_keys:
             index.packages.add(dotted)
-            index.module_dotteds.add(dotted)
+            if dotted:  # a root package (dotted "") is no importable module, as in resolution._Index
+                index.module_dotteds.add(dotted)
     for (dotted,) in writer.ro_query(
         "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dotted_path", {"lo": lo, "hi": hi}
     ).result_set:
@@ -181,6 +187,100 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     return index
 
 
+def _root_init_changed(changes: ChangeSet) -> bool:
+    """A root `__init__.py` appearing or disappearing turns every top-level `from . import foo`
+    into an import of the root package (or back into one of a module `foo`) -- importers that no
+    edge ties to the change, so the resync re-emits every file (a broken one keeps its last-good
+    subgraph). The working-tree route reports an added file as modified, so any change to the root
+    initializer counts: a checkout whose root is a package re-emits everything on an edit to it."""
+    root = "__init__.py"
+    return (root in changes.modified or root in changes.added or root in changes.deleted
+            or any(root in pair for pair in changes.renamed))
+
+
+def _may_be_folded(dotted: str, target: str | None) -> bool:
+    """Whether a placeholder for module `dotted` is, or may have been folded into, module `target`:
+    the same path, or one that differs only by leading components (core/linkage.py)."""
+    a, b = f".{dotted}", f".{target}"
+    return a.endswith(b) or b.endswith(a)
+
+
+def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_scope_ids=()) -> set[str]:
+    """Nodes of untouched files that import a module (or package) this resync ADDS. They were
+    resolved while it didn't exist, so no edge leads from it to them; what they left instead is:
+
+    - `from pkg import newmod`: an IMPORTS edge to `pkg` with `newmod` among its `names`;
+    - `import pkg.newmod`, `from pkg.newmod import x`, or a top-level `newmod`: an IMPORTS edge to
+      the module's `extern://` placeholder;
+    - a call through any of these: a CALLS edge to a `<newmod>::<name>` placeholder. It is the only
+      trace of `from pkg import newmod as nm` (`names` holds `nm`) and of an import in `pkg`'s own
+      `__init__.py` (a self-import has no edge).
+
+    A top-level module of a project with a root `__init__.py` can leave less. Unless it is called,
+    `from . import newmod as nm` leaves only an IMPORTS edge to the root Package that says `nm`, and
+    the root's own import of it nothing. So the root initializer and every file importing from it
+    are returned.
+
+    In a shared graph the linkage pass may have folded that placeholder into another project's
+    definition, whose dotted path is the same or differs by leading components. Its key is then that
+    definition's, but the last component is still `newmod`: those edges are found by the name of the
+    module they lead to. Forgetting that other project demotes the edge to a placeholder with the
+    module's name but no dotted path, which matches too. Only this project's importers are read.
+
+    Returns nothing, after one id lookup, when every emitted module is already in the graph."""
+    new = {resolution._scope_id(proj_id, m): m.dotted for m in emit_raws if m.parse_ok and m.dotted}
+    for (nid,) in ro_rows_chunked(
+        writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": list(new)}, "ids"
+    ):
+        new.pop(nid, None)
+    if not new:
+        return set()
+
+    out: set[str] = set()
+    own = f"{proj_id}/"
+    submodules: dict[str, set[str]] = defaultdict(set)  # package id -> the new names under it
+    for dotted in new.values():
+        package, _, name = dotted.rpartition(".")
+        submodules[ids.package_id(proj_id, package)].add(name)
+    root = ids.package_id(proj_id, "")
+    if root in submodules:
+        out.add(root)  # no file owns it unless the project has a root `__init__.py`
+    for xid, pkg_id, names in ro_rows_chunked(
+        writer,
+        "MATCH (x)-[r:IMPORTS]->(p:Package) WHERE p.id IN $ids AND x.id STARTS WITH $own "
+        "RETURN x.id, p.id, r.names",
+        {"ids": list(submodules), "own": own},
+        "ids",
+    ):
+        if pkg_id == root or submodules[pkg_id].intersection(names or ()):
+            out.add(xid)
+
+    by_name: dict[str, list[str]] = defaultdict(list)  # last component -> the new dotted paths
+    for dotted in new.values():
+        by_name[dotted.rpartition(".")[2]].append(dotted)
+    for label in ("Module", "Package"):
+        for edge in ("(x)-[:IMPORTS]->(m:{0})", "(x)-[:CALLS]->()<-[:HAS_FUNCTION|HAS_TYPE]-(m:{0})"):
+            for xid, mid, name, path in ro_rows_chunked(
+                writer,
+                f"MATCH {edge.format(label)} WHERE m.name IN $names AND x.id STARTS WITH $own "
+                "RETURN DISTINCT x.id, m.id, m.name, m.dotted_path",
+                {"names": list(by_name), "own": own},
+                "names",
+            ):
+                # a placeholder demoted by forgetting its project has no dotted path; its name matched
+                if not mid.startswith(own) and (
+                        path is None or any(_may_be_folded(dotted, path) for dotted in by_name[name])):
+                    out.add(xid)
+    out |= {xid for (xid,) in ro_rows_chunked(
+        writer,
+        "MATCH (x)-[:CALLS]->(f:Function) WHERE f.resolved = false AND x.id STARTS WITH $own "
+        "AND any(p IN $prefixes WHERE f.linkage_key STARTS WITH p) RETURN DISTINCT x.id",
+        {"prefixes": [f"{ids.extern_module_key(dotted)}::" for dotted in new.values()], "own": own},
+        "prefixes",
+    )}
+    return out
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -204,6 +304,8 @@ PYTHON_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
+    reemit_all_on_changes=_root_init_changed,
+    displaced_caller_files=_new_module_importers,  # an added module satisfies imports that predate it
 )
 
 

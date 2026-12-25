@@ -1,11 +1,15 @@
 """Measure one Auryn install: every harness stage, natively and under cachegrind, plus CLI startup.
 
-    python benchmarks/ci/run.py --python PATH/TO/venv/bin/python --corpus DIR --out result.json
+    python benchmarks/ci/run.py --python PATH/TO/venv/bin/python --corpus DIR --out result.json \
+        [--stages ingest_cold,resync_noop,...]
 
 `--python` is the interpreter whose installed Auryn is measured (the PR's or the base commit's);
 this script itself can run under any Python 3.10+. Instruction counts need valgrind and a C
 compiler (Linux; CI installs both). Without them -- e.g. on macOS -- the run still produces every
 other metric and marks the instruction metrics as unavailable, so `compare.py` skips them.
+
+`--stages` measures only those stages (a pull request's, from Auryn's test selection: see
+.github/scripts/bench_stages.py); the result lists the others as `skipped`.
 """
 
 from __future__ import annotations
@@ -119,7 +123,15 @@ def _split_children(out_dir: Path, stage: str) -> tuple[int, int]:
     return own, children
 
 
-def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_optional: bool = False) -> dict:
+MEASURED = (*(s for s in STAGES if s not in UNMEASURED), "startup")
+
+
+def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_optional: bool = False,
+            only: tuple[str, ...] | None = None) -> dict:
+    """`only`: the stages to measure (None: all of them). Each is still measured from the snapshot of
+    the stage before it, so the native pass runs every stage up to the last one measured; the
+    others are reported as `skipped` -- measured on neither side, so compare.py doesn't gate them."""
+    only = MEASURED if only is None else tuple(s for s in MEASURED if s in only)
     scratch.mkdir(parents=True, exist_ok=True)
     # The test-impact stages run the projects' tests with `python` from PATH, as CI would: the
     # measured install's own (its pytest, coverage.py and Auryn's plugins). Not resolved: a venv's
@@ -131,15 +143,22 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
         out = scratch / "native.json"
         env = _env(scratch / "home-native", scratch / "work-native")
         env["BENCH_SNAPSHOTS"] = str(scratch / "snapshots")
+        harness_stages = [s for s in only if s != "startup"]
+        if harness_stages:
+            env["BENCH_LAST_STAGE"] = harness_stages[-1]
         if tia_optional:
             env["BENCH_TIA_OPTIONAL"] = "1"
         else:  # the PR's side: the real corpus's TIA stages must run, not silently drop out
             env["BENCH_REQUIRE_TIA"] = "1"
-        # stderr passes through: a failing stage's traceback belongs in the CI log.
-        subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
-                       env=env, check=True, stdout=subprocess.DEVNULL)
-        timings["native"] = round(time.perf_counter() - t0, 1)
-        stages = json.loads(out.read_text())["stages"]
+        stages = {}
+        if harness_stages:
+            # stderr passes through: a failing stage's traceback belongs in the CI log.
+            subprocess.run([python, str(HERE / "harness.py"), "native", str(corpus), str(out)],
+                           env=env, check=True, stdout=subprocess.DEVNULL)
+            timings["native"] = round(time.perf_counter() - t0, 1)
+            stages = {s: m for s, m in json.loads(out.read_text())["stages"].items() if s in only}
+        if "startup" not in only:
+            return stages
         started = time.perf_counter()
         # check=True: the hook always exits 0; a crash must not pass as a fast startup.
         subprocess.run([python, "-c", _HOOK_CODE], input=_HOOK_EVENT, text=True, env=env,
@@ -187,8 +206,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
     t0 = time.perf_counter()
     stages = native()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        order = sorted((*(s for s in STAGES if s not in UNMEASURED and s in stages), "startup"),
-                       key=_LONGEST_FIRST.index)
+        order = sorted((s for s in only if s in stages or s == "startup"), key=_LONGEST_FIRST.index)
         f_instr = [(st, pool.submit(stage_instructions, st)) for st in order] if vgmark else []
         instr = {}
         for st, f in f_instr:
@@ -216,6 +234,7 @@ def measure(python: str, corpus: Path, scratch: Path, *, valgrind: bool, tia_opt
                                            text=True).stdout.strip() if vgmark else None,
                 "seconds": timings},
         "stages": stages,
+        "skipped": [s for s in MEASURED if s not in only],
     }
 
 
@@ -226,12 +245,20 @@ def main() -> None:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--scratch", type=Path, default=None)
     ap.add_argument("--no-valgrind", action="store_true")
+    ap.add_argument("--stages", default="all",
+                    help="comma-separated stages to measure (the rest are reported as skipped), or 'all'")
     ap.add_argument("--tia-optional", action="store_true",
                     help="the base side: a failing test-impact stage drops those stages, not the whole baseline")
     args = ap.parse_args()
+    only = None
+    if args.stages != "all":
+        only = tuple(s for s in args.stages.split(",") if s)
+        unknown = sorted(set(only) - set(MEASURED))
+        if unknown:
+            ap.error(f"unknown stage(s) {', '.join(unknown)}: of {', '.join(MEASURED)}")
     scratch = args.scratch or Path(tempfile.mkdtemp(prefix="auryn-bench-run-"))
     result = measure(args.python, args.corpus.resolve(), scratch.resolve(), valgrind=not args.no_valgrind,
-                     tia_optional=args.tia_optional)
+                     tia_optional=args.tia_optional, only=only)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True))
     print(json.dumps(result, indent=2, sort_keys=True))
 

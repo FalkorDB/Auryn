@@ -468,15 +468,26 @@ def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list
         return list(pool.map(run, items))
 
 
+def _bare_id(rid: str) -> str:
+    """A runner id without its parameter case. The case starts at the first `[` after the path, which
+    can hold brackets itself (`tests/[one]/test_x.py::test_x[1]`)."""
+    if not rid.endswith("]"):
+        return rid
+    i = rid.find("[", rid.find("::") + 1)
+    if i < 0:  # no path: the only `::` is in the parameters
+        i = rid.find("[")
+    return rid[:i] if i >= 0 else rid
+
+
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
     a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
     file (`f.py`, which `tests-for` names when it can't tell its tests' ids) every test in it."""
     if tests is None:
         return lambda rid: True
-    bare = {test_impact._PARAMS.sub("", t) for t in tests}
+    bare = {_bare_id(t) for t in tests}
     files = {t for t in tests if t.endswith(".py") and "::" not in t}
-    return lambda rid: (rid in tests or test_impact._PARAMS.sub("", rid) in bare
+    return lambda rid: (rid in tests or _bare_id(rid) in bare
                         or (bool(files) and rid.split("::", 1)[0] in files))
 
 
@@ -530,15 +541,21 @@ def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
 # Loaded with `-p auryn_keep` for a subset run: keeps the collected tests whose id is in the file
 # $AURYN_KEEP_TESTS (exactly, or the test without its parameters).
 _KEEP_PLUGIN = """\
-import os, re
-_P = re.compile(r"\\[.*\\]$")
+import os
+def _bare(nid):  # as test_collect._bare_id
+    if not nid.endswith("]"):
+        return nid
+    i = nid.find("[", nid.find("::") + 1)
+    if i < 0:
+        i = nid.find("[")
+    return nid[:i] if i >= 0 else nid
 def pytest_collection_modifyitems(config, items):
     with open(os.environ["AURYN_KEEP_TESTS"]) as fh:
         keep = {l.strip() for l in fh if l.strip()}
-    bare = {_P.sub("", k) for k in keep}
+    bare = {_bare(k) for k in keep}
     kept, dropped = [], []
     for i in items:
-        (kept if i.nodeid in keep or _P.sub("", i.nodeid) in bare else dropped).append(i)
+        (kept if i.nodeid in keep or _bare(i.nodeid) in bare else dropped).append(i)
     if dropped:
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept
