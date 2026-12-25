@@ -85,7 +85,16 @@ def _isolate_auryn_home(tmp_path_factory, monkeypatch):
     overrides it with its own `setenv`. A fresh directory OUTSIDE the test's `tmp_path`, as a real
     `~/.auryn` is outside the repo: many tests ingest `tmp_path` itself, and runtime state written
     between two ingests (e.g. the post-hook stamp) would otherwise show up as a change to the tree."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path_factory.mktemp("auryn_home")))
+    home = tmp_path_factory.mktemp("auryn_home")
+    monkeypatch.setenv("AURYN_HOME", str(home))
+    yield
+    # A local daemon a test cold-started here (ensure_server) is detached: it would outlive the run.
+    if (home / "run" / "server.json").exists():
+        from auryn.core import server_manager
+
+        with monkeypatch.context() as m:
+            m.setenv("AURYN_HOME", str(home))
+            server_manager.stop_server()
 
 
 @pytest.fixture(autouse=True)
