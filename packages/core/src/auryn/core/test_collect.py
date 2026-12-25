@@ -721,6 +721,18 @@ def pytest_fixture_setup(fixturedef, request):
             _s["stack"].pop()
             _back(config)
     fixturedef.addfinalizer(end)
+    get = getattr(request, "getfixturevalue", None)
+    if get is not None:
+        def getfixturevalue(argname):  # asked for at run time, set up now or before: a dependency too
+            value = get(argname)
+            try:
+                dep = _s["active"].get(id(request._get_active_fixturedef(argname)))
+            except Exception:
+                dep = None
+            if dep is not None and dep != ctx:
+                _s["deps"].setdefault(ctx, set()).add(dep)
+            return value
+        request.getfixturevalue = getfixturevalue
     if _s["stack"]:  # asked for while another fixture sets up: each of its users uses this one too
         _s["deps"].setdefault(_s["stack"][-1], set()).add(ctx)
     _s["stack"].append(ctx)
@@ -854,6 +866,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
+        listed = list(ids)  # the whole suite, whichever of it runs
         out.listed += [_prefix(r.root, i) for i in ids]
         if r.subset:  # the asked-for tests that pytest lists
             ids = [i for i in ids if r.want(_prefix(r.root, i))]
@@ -928,7 +941,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every,
-                                                   _fixture_users(fixtures_out)), r.root)
+                                                   _fixture_users(fixtures_out), listed), r.root)
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
