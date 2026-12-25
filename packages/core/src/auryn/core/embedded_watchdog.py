@@ -56,6 +56,18 @@ _ARMED: list[tuple[int, str, object]] = []
 _ARMED_LOCK = threading.Lock()
 
 
+def _reset_after_fork() -> None:
+    """A forked child gets a fresh lock (one a thread held at the fork would never be released) and
+    no pipes: they are its parent's, and stay open in the parent whatever the child does."""
+    global _ARMED_LOCK
+    _ARMED_LOCK = threading.Lock()
+    _ARMED.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 # ── owner side ───────────────────────────────────────────────────────────────
 def _identity(path: str) -> str:
     """What tells one version of a file from another: inode, mtime and size ("" if absent)."""
@@ -93,7 +105,8 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     if proc is None:
         return
     started = bool(getattr(connection, "redis_dir", None))  # redislite sets it only when it starts one
-    line = f"{connection.socket_file}\t{connection.pidfile}\t{connection.pid or 0}\n" if started else "\n"
+    pid, pidfile = (connection.pid or 0, connection.pidfile or "") if started else (0, "")  # pid: read once
+    line = f"{connection.socket_file}\t{pidfile}\t{pid}\n" if started else "\n"
     try:
         proc.stdin.write(line.encode())
         proc.stdin.flush()
@@ -104,7 +117,7 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     if started:
         connection._auryn_watchdog = proc.stdin
         with _ARMED_LOCK:
-            _ARMED.append((connection.pid or 0, connection.pidfile or "", proc.stdin))
+            _ARMED.append((pid, pidfile, proc.stdin))
     else:
         release(proc)
 
@@ -112,13 +125,13 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
 def _prune() -> None:
     """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
     Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
-    pipe is closed only once its server's pid is known and that process no longer exists; one whose
-    pid cannot be told is kept."""
+    pipe is closed only once its server's pid is known and that process has exited (gone, or a zombie
+    nobody reaped, as under an init that does not reap); one whose pid cannot be told is kept."""
     with _ARMED_LOCK:
         kept = []
         for pid, pidfile, pipe in _ARMED:
             pid = pid or _read_pid(pidfile)
-            if pid and not _alive(pid):
+            if pid and _exited(pid):
                 try:
                     pipe.close()
                 except OSError:
@@ -208,6 +221,23 @@ def _alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _exited(pid: int) -> bool:
+    """True once `pid` has exited: no such process, or a zombie (which still answers kill 0)."""
+    if not _alive(pid):
+        return True
+    try:
+        with open(f"/proc/{pid}/stat") as fh:  # Linux: "pid (comm) STATE ..."
+            return fh.read().rpartition(")")[2].split()[:1] == ["Z"]
+    except OSError:
+        pass
+    try:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                               timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return state.startswith("Z")
 
 
 def _command(pid: int) -> str:

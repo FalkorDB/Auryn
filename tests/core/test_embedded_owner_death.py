@@ -173,6 +173,33 @@ def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
         _kill(live_pid)
 
 
+def test_pruning_closes_the_pipes_of_exited_servers_only(monkeypatch):
+    """An exited server's pipe is closed even while it is a zombie nobody reaped (kill 0 still
+    finds it, as under an init that does not reap); a running server's never is."""
+    from auryn.core import embedded_watchdog as w
+
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+    deadline = time.monotonic() + 10
+    while not w._exited(zombie.pid) and time.monotonic() < deadline:  # exits, but is not reaped yet
+        time.sleep(0.05)
+    pipes = {name: os.fdopen(os.pipe()[1], "wb") for name in ("live", "zombie", "unknown")}
+    try:
+        assert _alive(zombie.pid), "the exited child is still a zombie: kill 0 finds it"
+        monkeypatch.setattr(w, "_ARMED", [(live.pid, "", pipes["live"]), (zombie.pid, "", pipes["zombie"]),
+                                          (0, "", pipes["unknown"])])
+        w._prune()
+        assert pipes["zombie"].closed
+        assert not pipes["live"].closed and not pipes["unknown"].closed
+        assert [entry[2] for entry in w._ARMED] == [pipes["live"], pipes["unknown"]]
+    finally:
+        live.kill()
+        live.wait()
+        zombie.wait()
+        for pipe in pipes.values():
+            pipe.close()
+
+
 def _daemon(tmp_path, monkeypatch, request) -> dict:
     home = str(tmp_path / "home")
     monkeypatch.setenv("AURYN_HOME", home)
