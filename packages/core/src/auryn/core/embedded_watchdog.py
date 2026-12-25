@@ -11,7 +11,7 @@ answers, the owner writes one line naming it (``SOCKET<TAB>PIDFILE<TAB>PID``) an
 open for as long as it uses the server. The pipe reaches EOF when the owner exits for any reason,
 SIGKILL included. The watchdog then stops the server the way redislite's own clean shutdown does:
 ``SHUTDOWN SAVE NOW FORCE`` (the RDB is saved), with SIGTERM, then SIGKILL, as fallbacks sent only to
-a process that is still a ``redis-server``. It also acts once the owner's pid is gone though a forked
+a process whose command line is still the server's. It also acts once the owner's pid is gone though a forked
 child of the owner still holds the pipe, and exits quietly once the server is gone (stopped by its
 owner, or killed), so a long-lived owner that starts many servers does not collect idle watchdogs.
 It detaches from the owner (a double fork) so it never lingers as the owner's zombie.
@@ -131,22 +131,24 @@ def _parse(line: bytes) -> tuple[str, str, int] | None:
         return sock, pidfile, 0
 
 
-def _await_owner(owner: int) -> bytes | None:
-    """Block until the owner is gone and return what it wrote, or None once the server it named is
-    gone first (nothing left to do)."""
+def _await_owner(owner: int) -> tuple[bytes, str] | None:
+    """Block until the owner is gone and return what it wrote, with the named server's command line
+    as read when it was named; or None once that server is gone first (nothing left to do)."""
     fd = sys.stdin.fileno()
-    data = b""
+    data, command = b"", ""
     while True:
         ready, _, _ = select.select([fd], [], [], 1.0)
         if ready:
             chunk = os.read(fd, 4096)
             if not chunk:
-                return data
+                return data, command
             data += chunk
         if not _alive(owner):
-            return data
+            return data, command
         if b"\n" in data:
             named = _parse(data.split(b"\n", 1)[0])
+            if named and named[2] and not command:
+                command = _command(named[2])
             # a killed server leaves its socket file behind, but not its process
             if not named or not os.path.exists(named[0]) or (named[2] and not _alive(named[2])):
                 return None
@@ -179,14 +181,16 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
-def _is_redis(pid: int) -> bool:
-    """Whether `pid` is still a redis-server: a recycled pid is never signalled."""
+def _command(pid: int) -> str:
+    """`pid`'s command line ("" if gone or unreadable): stable for a process's lifetime, so it tells
+    the server from a later process given the same pid."""
+    if not pid:
+        return ""
     try:
-        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=5).stdout
+        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return False
-    return "redis-server" in cmd
+        return ""
 
 
 def _await_exit(pid: int | None, timeout: float) -> bool:
@@ -206,11 +210,16 @@ def _read_pid(pidfile: str) -> int:
         return 0
 
 
-def _stop(sock: str, pidfile: str, pid: int) -> int:
-    """Stop the server; return its pid (0 if unknown)."""
+def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
+    """Stop the server; return its pid (0 if unknown). `command` is its command line as read when it
+    was named: a fallback signal goes only to a process that still has it."""
     if not os.path.exists(sock):
         return 0  # stopped cleanly already: a server removes its socket on shutdown
-    pid = pid or _read_pid(pidfile)
+    if not pid:  # named by the settings file only: its pidfile, read now, while the server is up
+        pid = _read_pid(pidfile)
+        command = _command(pid)
+        if "redis-server" not in command:
+            command = ""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(_SHUTDOWN_WAIT_S)
@@ -221,7 +230,7 @@ def _stop(sock: str, pidfile: str, pid: int) -> int:
         pass
     if pid and not _await_exit(pid, _SHUTDOWN_WAIT_S):
         for sig, wait in ((signal.SIGTERM, _TERM_WAIT_S), (signal.SIGKILL, 2.0)):
-            if not _is_redis(pid):
+            if not command or _command(pid) != command:
                 break
             try:
                 os.kill(pid, sig)
@@ -250,11 +259,11 @@ def main(argv: list[str]) -> int:
         os._exit(0)
     for sig in (signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
-    data = _await_owner(owner)
-    target = None if data is None else _target(data, registry, before)
+    owned = _await_owner(owner)
+    target = None if owned is None else _target(owned[0], registry, before)
     if target:
         sock, pidfile, pid = target
-        _tidy(pidfile, _stop(sock, pidfile, pid), throwaway_dir)
+        _tidy(pidfile, _stop(sock, pidfile, pid, owned[1]), throwaway_dir)
     elif throwaway_dir:  # the server is gone, or never started: only its store's dir may be left
         shutil.rmtree(throwaway_dir, ignore_errors=True)
     return 0

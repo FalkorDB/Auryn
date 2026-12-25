@@ -378,11 +378,9 @@ def _stop_when_server_dies(server_pid: int | None, port: int, gone: threading.Ev
     exited, or its port refuses connections on two polls in a row (a server that exited under an
     init that never reaps it stays a zombie, whose pid still answers)."""
     refused = 0
-    while server_pid and _pid_alive(server_pid) and refused < 2:
+    while (not server_pid or _pid_alive(server_pid)) and refused < 2:  # pid unknown: the port alone
         time.sleep(_SERVER_POLL_S)
         refused = refused + 1 if _port_refused(port) else 0
-    if not server_pid:
-        return
     gone.set()
     os.kill(os.getpid(), signal.SIGTERM)
 
