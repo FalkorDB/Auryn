@@ -28,4 +28,4 @@ jobs:
       pull-requests: write   # to post the comment
     steps:
       # TODO before merge: the v1.10.0 release's commit, the same as test-impact.yml's
-      - uses: FalkorDB/auryn-test-impact/comment@e5fd5d2d5f98b6c0ce9a4fc97a0f1762db00a517  # feat/fork-comments
+      - uses: FalkorDB/auryn-test-impact/comment@a3fd11dad1e9b735e0c82b64d87a4e5357ae8afd  # feat/fork-comments
