@@ -450,8 +450,9 @@ _SHARED_FIXTURES = {
     "pytest.ini": "[pytest]\n",
     "pkg/__init__.py": "",
     "pkg/lib.py": "".join(f"def {n}():\n    return {i}\n\n\n" for i, n in enumerate(
-        ["make", "close", "inner", "klass", "xunit", "auto", "package", "plain", "unit"], 1)),
-    # make: L2, close: L6, inner: L10, klass: L14, xunit: L18, auto: L22, package: L26, plain: L30, unit: L34
+        ["make", "close", "inner", "klass", "xunit", "auto", "package", "plain", "unit", "broken"], 1)),
+    # make: L2, close: L6, inner: L10, klass: L14, xunit: L18, auto: L22, package: L26, plain: L30,
+    # unit: L34, broken: L38
     "tests/__init__.py": "",
     "tests/test_mod.py": """\
         import unittest
@@ -498,6 +499,25 @@ _SHARED_FIXTURES = {
 
         def test_plain():
             lib.plain()
+
+
+        @pytest.mark.skip
+        def test_skipped(mod):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def broken():
+            lib.broken()
+            raise RuntimeError("setup fails")
+
+
+        def test_broken_1(broken):
+            pass
+
+
+        def test_broken_2(broken):  # gets the error pytest cached: no setup of its own
+            pass
 
 
         class TestClassFixture:
@@ -591,8 +611,9 @@ def _lib_lines(out, test):
     (["tests/test_mod.py::TestUnit::test_1", "tests/test_mod.py::TestUnit::test_2"], 34),  # unittest setUpClass
     (["tests/test_auto.py::test_1", "tests/test_auto.py::test_2"], 22),                 # autouse module fixture
     (["tests/sub/test_pkg.py::test_1", "tests/sub/test_pkg.py::test_2"], 26),           # conftest, package scope
+    (["tests/test_mod.py::test_broken_1", "tests/test_mod.py::test_broken_2"], 38),     # its setup failing
 ], ids=["module", "module-teardown", "parametrized", "transitive", "class", "setup_class", "setUpClass",
-        "autouse", "package-conftest"])
+        "autouse", "package-conftest", "failing-setup"])
 def test_pytest_a_shared_fixture_is_every_users_not_only_the_first(shared_fixture_run, tests, line):
     for test in tests:
         assert line in _lib_lines(shared_fixture_run, test), test
@@ -601,6 +622,7 @@ def test_pytest_a_shared_fixture_is_every_users_not_only_the_first(shared_fixtur
 def test_pytest_a_shared_fixture_is_not_credited_to_tests_not_using_it(shared_fixture_run):
     out = shared_fixture_run
     assert _lib_lines(out, "tests/test_mod.py::test_plain") == {30}
+    assert _lib_lines(out, "tests/test_mod.py::test_skipped") == set()   # skipped: needs none of it
     assert {2, 6, 10} & _lib_lines(out, "tests/test_mod.py::TestClassFixture::test_1") == set()
     assert 22 not in _lib_lines(out, "tests/test_mod.py::test_first")
     assert 26 not in _lib_lines(out, "tests/test_auto.py::test_1")

@@ -662,9 +662,12 @@ def _back(config):
     _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
 def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
     _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
-@pytest.hookimpl(tryfirst=True)
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_setup(item):
     _phase(item, "setup")
+    exc = (yield).excinfo
+    # a setup that failed (a fixture raising, or cached as raised) got only part of its fixtures
+    _s["partial"] = exc is not None and not isinstance(exc[1], pytest.skip.Exception)
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_call(item):
     _phase(item, "run")
@@ -676,14 +679,12 @@ def pytest_runtest_teardown(item):  # before any fixture tears down: those of th
 def pytest_runtest_logfinish(nodeid, location):
     yield
     _s["item"] = _s["phase"] = None
-def _defs(item):
-    seen = []
-    req = getattr(item, "_request", None)
-    seen.extend((getattr(req, "_fixture_defs", None) or {}).values())
-    info = getattr(item, "_fixtureinfo", None)
-    by_name = getattr(info, "name2fixturedefs", None) or {}
-    for name in getattr(item, "fixturenames", ()):
-        seen.extend(by_name.get(name, ()))
+def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
+    used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
+    seen = list(used.values()) if isinstance(used, dict) else []
+    by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}
+    for name in (used if isinstance(used, dict) else getattr(item, "fixturenames", ())):
+        seen.extend(by_name.get(name, ()))  # an overriding fixture may use the one it overrides
     return seen
 def _use(item):
     active = _s["active"]
