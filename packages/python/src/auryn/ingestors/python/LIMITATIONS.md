@@ -79,6 +79,26 @@ ingested in a separate pass from its consumer isn't compared. Lives in `core/lin
 
 ---
 
+## Functions handed on as values
+
+A function named as a value is called by the scope naming it (`resolution: "reference"`, see
+[`GRAPH_MODEL.md`](GRAPH_MODEL.md)). Left out for now (tracking test:
+`tests/ingestors/python/test_value_references.py::test_a_function_named_as_a_value_is_missed_here_for_now`):
+
+- **In a class body, a decorator's arguments or a parameter's default** (`class A: actions = [fn]`,
+  `@retry(on_error=fn)`, `def f(db=Depends(fn))`): not collected. These run in the enclosing scope, and
+  calls in them have no edge either.
+- **A name the module's top-level code also binds to something else**: which one is live isn't known.
+  A top-level comprehension's own target (`[fn for fn in fns]`) counts too, though it ends with it.
+  This holds in the other modules that import the function as well. Wrapping it again
+  (`fn = deco(fn)`) doesn't count.
+- **A method under another descriptor** that reads as a value (its class in another module or only
+  inheriting `__get__`, and named neither `*property`, `*cached_property*` nor `reify`): reading `self.x`
+  counts as handing the method on.
+- **A function of another repo**: no edge, as an unresolved name leaves no placeholder to heal.
+
+---
+
 ## Recently addressed (for context; no longer limitations)
 
 - **Package-root pollution of the linkage key** — a `src/` layout, a hyphenated distribution dir, or

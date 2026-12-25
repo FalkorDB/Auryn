@@ -11,8 +11,9 @@ Correctness (== a full recompute) is enforced by tests/ingestors/
 test_python_incremental_equivalence.py. Fast (`ast`) engine only; the deep (jedi) engine's
 transitive type ripples are out of scope. A *newly-satisfiable* import IS covered: by the
 module-level IMPORTS breadcrumb when the module exists, by `_new_module_importers` when the
-module itself is new. The residual gaps are cross-module MRO ordering (documented on
-resolve_incremental); a new module reached only through its package (`import pkg`, then a base
+module itself is new. A function handed on as a value before it exists IS covered by the resolution
+refs of the scope naming it (`_value_ref_callers`). The residual gaps are cross-module MRO ordering
+(documented on resolve_incremental); a new module reached only through its package (`import pkg`, then a base
 `pkg.newmod.Cls`); a new module aliased by its importer (`from pkg import newmod as nm`) whose
 class another project's `pkg.newmod` re-exports (the call is moved to the new class, not on to its
 `__init__`); and an existing `mod` that gains a name, or is deleted, while a `from pkg import mod`
@@ -26,7 +27,7 @@ from collections import defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
+from auryn.core.incremental_scoped import RESOLUTION_REFS, ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.python import ids, resolution
 from auryn.ingestors.python.file_parser import parse_module
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, SyncStats
@@ -165,15 +166,17 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
             # fire on an incremental resync for a class that DOES define __init__ -- diverging from a
             # full recompute (which targets the __init__ Method). See _constructor_call.
             q_names = name_list + ["__init__"] if label == "Method" else name_list
-            for qname, nid in ro_rows_chunked(
+            for qname, nid, rebound in ro_rows_chunked(
                 writer,
                 f"MATCH (f:{label}) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names "
-                "RETURN f.qualified_name, f.id",
+                f"RETURN f.qualified_name, f.id, f.{resolution.VALUE_REBOUND}",
                 {"lo": lo, "hi": hi, "names": q_names},
                 "names",
             ):
                 if _module_dotted_from_id(nid) not in exclude_keys:
                     index.callable_by_qname[qname] = (nid, label)
+                    if rebound:
+                        index.rebound_ids.add(nid)
 
     parents: dict[str, list[str]] = defaultdict(list)
     for cid, cq, bq in writer.ro_query(
@@ -196,6 +199,26 @@ def _root_init_changed(changes: ChangeSet) -> bool:
     root = "__init__.py"
     return (root in changes.modified or root in changes.added or root in changes.deleted
             or any(root in pair for pair in changes.renamed))
+
+
+def _value_ref_callers(writer: GraphWriter, proj_id: str, raws, _removed_scope_ids) -> set[str]:
+    """The nodes handing on, as a value, a function the emit set adds, or one its module stops rebinding.
+    Until then such a name leaves no edge and no placeholder to follow (resolution._resolve_reference),
+    only its dotted path in the RESOLUTION_REFS of the scope naming it."""
+    defined = [(m, fn) for m in raws for fn in m.functions if fn.name not in m.value_rebound]
+    fids = [ids.function_id(resolution._scope_id(proj_id, m), fn.name, [p.name for p in fn.params]) for m, fn in defined]
+    known = {resolution.value_ref_key(qname) for (qname,) in ro_rows_chunked(
+        writer, f"MATCH (f:Function) WHERE f.id IN $ids AND f.{resolution.VALUE_REBOUND} IS NULL "
+        "RETURN f.qualified_name", {"ids": fids}, "ids")}
+    # compared by name: an id doesn't tell `Work` from `work`
+    added = {resolution.value_ref_key(f"{m.dotted}.{fn.name}") for m, fn in defined} - known
+    if not added:
+        return set()
+    lo, hi = _range(proj_id + "/")
+    return {str(xid) for label in ("Function", "Method", "Module", "Package") for (xid,) in ro_rows_chunked(
+        writer, f"MATCH (x:{label}) WHERE x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
+        f"AND any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys) RETURN x.id",
+        {"lo": lo, "hi": hi, "keys": sorted(added)}, "keys")}
 
 
 def _may_be_folded(dotted: str, target: str | None) -> bool:
@@ -281,6 +304,13 @@ def _new_module_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_
     return out
 
 
+def _displaced_callers(writer: GraphWriter, proj_id: str, emit_raws, removed_scope_ids) -> set[str]:
+    """Untouched nodes the emit set changes something for that no edge into it shows: an added module
+    satisfies imports that predate it, an added function binds the scopes already handing it on."""
+    return (_new_module_importers(writer, proj_id, emit_raws, removed_scope_ids)
+            | _value_ref_callers(writer, proj_id, emit_raws, removed_scope_ids))
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -305,7 +335,7 @@ PYTHON_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
     reemit_all_on_changes=_root_init_changed,
-    displaced_caller_files=_new_module_importers,  # an added module satisfies imports that predate it
+    displaced_caller_files=_displaced_callers,
 )
 
 

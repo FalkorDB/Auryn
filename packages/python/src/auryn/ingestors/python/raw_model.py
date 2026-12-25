@@ -53,6 +53,7 @@ class RawAttribute:
     is_classvar: bool
     name_line: int = 0
     name_col: int = 0
+    bound: bool = True  # False for an annotation alone (`close: Callable`): it declares, it assigns nothing
 
 
 @dataclass
@@ -76,6 +77,11 @@ class RawCall:
     # so a Python service's outbound call links to the handler's route-keyed APIEndpoint; None otherwise.
     http_url: str | None = None
     http_method: str | None = None
+    # Not a call but a name used as a value (a callback argument, a table entry, `x = fn`, `return fn`):
+    # a project function named there is handed on, to run wherever the value goes. `local`: a function body
+    # binds that name (or its receiver) itself, so it isn't the module's, and only inference can follow it.
+    reference: bool = False
+    local: bool = False
 
 
 @dataclass
@@ -120,6 +126,7 @@ class RawModule:
     functions: list[RawFunction] = field(default_factory=list)
     calls: list[RawCall] = field(default_factory=list)  # module-scope (top-level) call sites
     local_names: list[str] = field(default_factory=list)  # names the top-level code rebinds (file_parser._local_names)
+    value_rebound: list[str] = field(default_factory=list)  # the same for a name used as a value (see there)
     # Package re-exports (`__init__.py` only): every `from .x import Y [as Z]` the package exposes as
     # `pkg.Z`, incl. those inside `if TYPE_CHECKING:` and a lazy `_dynamic_imports` table. Kept apart
     # from `imports` (which drives call resolution) -- used only to publish linkage aliases so a

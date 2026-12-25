@@ -27,9 +27,14 @@ from typing import Protocol
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.core.linkage import _MAX_ALIAS_HOPS
 from auryn.ingestors.python import ids
 from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawImport, RawModule
+
+# On a Function node: its module binds its name to something else too, so handing that name on may not
+# hand on the function (see _resolve_reference). Kept for a resync that doesn't parse the module.
+VALUE_REBOUND = "_value_rebound"
 
 _PROTOCOL_BASES = {"Protocol", "typing.Protocol"}
 _ABC_BASES = {"ABC", "abc.ABC"}
@@ -85,6 +90,7 @@ class _ModCtx:
     import_map: dict
     local_funcs: set
     rebound: frozenset  # names the module's top-level code rebinds (RawModule.local_names)
+    value_rebound: frozenset  # the same for a name used as a value (RawModule.value_rebound)
     module_path: str
     module_dotted: str
     oracle: SemanticOracle | None
@@ -101,6 +107,11 @@ class _Index:
         self.module_dotteds: set[str] = set()
         self.class_by_qname: dict[str, str] = {}
         self.callable_by_qname: dict[str, tuple[str, str]] = {}  # qname -> (id, "Function"|"Method")
+        # What an attribute used as a value can hand on (see _resolve_reference): the names callables go
+        # by, bar properties, which reading runs; and the properties' ids.
+        self.value_names: set[str] = set()
+        self.property_ids: set[str] = set()
+        self.rebound_ids: set[str] = set()  # top-level functions whose module rebinds their name
         self.parents: dict[str, list[str]] = {}
         self.emitted_externs: set[str] = set()  # placeholder ids already emitted this pass (dedup)
         # Package re-exports, per package dotted path: exposed name `Z` -> the linkage key it points
@@ -109,6 +120,7 @@ class _Index:
         # that re-emits that __init__ refreshes them exactly as a full recompute would.
         self.reexports: dict[str, dict[str, str]] = {}
         self.package_paths: dict[str, str] = {}  # package dotted -> its __init__.py path
+        self.package_value_refs: dict[str, list[str] | None] = {}  # package dotted -> its __init__.py's _value_refs
         for m in modules:
             self.add_module(m)
 
@@ -121,12 +133,18 @@ class _Index:
             # A root initializer has a local package id even when its import name is unknown.
             self.packages.add(m.dotted)
             self.package_paths[m.dotted] = m.path
+            self.package_value_refs[m.dotted] = _value_refs(m.calls, {imp.local: imp for imp in m.imports})
             self.add_reexports(m.dotted, getattr(m, "reexports", ()) or ())
+        # another module may name a function by what this one calls it: `from .lib import fn as run`, `run = fn`
+        self.value_names.update(m.local_names, (imp.local for imp in m.imports))
         scope_id = _scope_id(self.proj_id, m)
         for fn in m.functions:
             self._index_function(fn, m.dotted, scope_id)
+            if fn.name in m.value_rebound:
+                self.rebound_ids.add(ids.function_id(scope_id, fn.name, [p.name for p in fn.params]))
+        descriptors = {c.name for c in m.classes if any(f.name == "__get__" for f in c.methods)}
         for cls in m.classes:
-            self._index_class(cls, m.dotted, scope_id)
+            self._index_class(cls, m.dotted, scope_id, descriptors)
 
     def _index_function(self, fn: RawFunction, parent_dotted: str, parent_scope_id: str):
         """Index a function and (recursively) the functions nested in its body. A nested def is
@@ -134,6 +152,7 @@ class _Index:
         qname = f"{parent_dotted}.{fn.name}"
         fid = ids.function_id(parent_scope_id, fn.name, [p.name for p in fn.params])
         self.callable_by_qname[qname] = (fid, "Function")
+        self.value_names.add(fn.name)
         for nested in fn.nested:
             self._index_function(nested, qname, fid)
 
@@ -174,17 +193,32 @@ class _Index:
             cur = nxt
         return cur
 
-    def _index_class(self, cls: RawClass, scope_dotted: str, scope_id: str):
+    def _index_class(self, cls: RawClass, scope_dotted: str, scope_id: str, descriptors: set[str]):
         qname = f"{scope_dotted}.{cls.name}"
         cls_id = ids.class_id(scope_id, cls.name)
         self.class_by_qname[qname] = cls_id
+        # a name the class body assigns after a def of it (`close = 1`) is no longer that method
+        assigned = {}
+        for attr in cls.class_attrs:
+            if attr.defined_in == "class_body" and attr.bound:
+                assigned[attr.name] = max(assigned.get(attr.name, 0), attr.name_line)
         for method in cls.methods:
             mid = ids.method_id(cls_id, method.name, [p.name for p in method.params])
             self.callable_by_qname[f"{qname}.{method.name}"] = (mid, "Method")
+            # a decorator's own name, without its arguments; `cached_property` and the like, `reify` and a
+            # descriptor class of this module make properties too
+            kinds = [d.split("(", 1)[0].rsplit(".", 1)[-1] for d in method.decorators]
+            if any(k.endswith("property") or "cached_property" in k  # `cached_property_with_ttl`
+                   or k in ("setter", "getter", "deleter", "reify") or k in descriptors for k in kinds) \
+                    or assigned.get(method.name, 0) > method.line_start:
+                self.property_ids.add(mid)  # not handed on as a function either
+            else:
+                self.property_ids.discard(mid)  # a plain def replacing a property: the later def wins
+                self.value_names.add(method.name)
             for nested in method.nested:  # a def inside a method is a nested Function scoped under it
                 self._index_function(nested, f"{qname}.{method.name}", mid)
         for nested in cls.nested:
-            self._index_class(nested, qname, cls_id)
+            self._index_class(nested, qname, cls_id, descriptors)
 
     def container_package(self, dotted: str) -> str | None:
         parts = dotted.split(".")
@@ -243,6 +277,7 @@ class GraphIndex:
     class_by_qname: dict[str, str] = field(default_factory=dict)
     callable_by_qname: dict[str, tuple[str, str]] = field(default_factory=dict)
     parents: dict[str, list[str]] = field(default_factory=dict)
+    rebound_ids: set[str] = field(default_factory=set)
 
 
 def resolve_incremental(
@@ -262,6 +297,7 @@ def resolve_incremental(
     idx = _Index(proj_id, emit_modules)
     idx.packages |= seed.packages
     idx.module_dotteds |= seed.module_dotteds
+    idx.rebound_ids |= seed.rebound_ids
     for qname, cid in seed.class_by_qname.items():
         idx.class_by_qname.setdefault(qname, cid)
     for qname, target in seed.callable_by_qname.items():
@@ -350,6 +386,7 @@ def _emit_one_package(idx: _Index, dotted: str) -> Iterator[GraphNode | GraphEdg
     # The package's __init__.py, so its top-level calls (the Package is their caller) and the
     # old-graph file fallback can cite a file; None for a namespace package with no __init__.
     props["file_path"] = idx.package_paths.get(dotted)
+    props[RESOLUTION_REFS] = idx.package_value_refs.get(dotted)  # None clears one its __init__ dropped
     yield GraphNode("Package", {"id": pkg_id}, props)
     parent = idx.container_package(dotted)
     if parent:
@@ -373,7 +410,8 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
             "Module",
             {"id": scope_id},
             {"name": m.dotted.rsplit(".", 1)[-1], "dotted_path": m.dotted, "file_path": m.path,
-             "linkage_key": ids.extern_module_key(m.dotted)},
+             "linkage_key": ids.extern_module_key(m.dotted),
+             RESOLUTION_REFS: _value_refs(m.calls, {imp.local: imp for imp in m.imports})},
         )
         parent = idx.container_package(m.dotted)
         if parent:
@@ -386,6 +424,7 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
         import_map={imp.local: _root_member_import(imp, idx) for imp in m.imports},
         local_funcs={fn.name for fn in m.functions},
         rebound=frozenset(m.local_names),
+        value_rebound=frozenset(m.value_rebound),
         module_path=m.path,
         module_dotted=m.dotted,
         oracle=oracle,
@@ -543,12 +582,12 @@ def _resolve_scope_calls(
     codes: dict[tuple[str, str], dict[int, str]] = {}  # module-scope callers: line -> code
     external_nodes: list[GraphNode] = []
     unresolved_calls: list[str] = []
-    for call in calls:
+    for call in sorted(calls, key=lambda c: c.reference):  # calls first: a reference never overrides one
         if call.http_url:
             continue  # an HTTP call -> a CALLS_API edge below, not a plain CALLS to requests/httpx (mirror C#)
-        res = _resolve_call(call, ctx, scope_locals)
+        res = (_resolve_reference if call.reference else _resolve_call)(call, ctx, scope_locals)
         if res is None:
-            if ctx.oracle is not None and call.is_simple_name:
+            if ctx.oracle is not None and call.is_simple_name and not call.reference:
                 unresolved_calls.append(_call_text(call))
             continue
         if isinstance(res, _External):
@@ -562,7 +601,9 @@ def _resolve_scope_calls(
             target = (res.label, res.id)
             props = {"resolution": res.resolution, "receiver_type": res.receiver_type,
                      "argument_types": [], "type_arguments": []}
-        _, lines = by_target.get(target, (None, set()))
+        prior, lines = by_target.get(target, (None, set()))
+        if call.reference and prior and prior["resolution"] != "reference":
+            continue  # also called here: the edge is that call's, and so are its lines
         if isinstance(call.line, int):
             lines.add(call.line)
             if call.code:
@@ -646,9 +687,12 @@ def _emit_function(fn: RawFunction, scope_id: str, qual_prefix: str, scope_dotte
         "line_start": fn.line_start,
         "line_end": fn.line_end,
         "file_path": ctx.module_path,
+        RESOLUTION_REFS: _value_refs(fn.calls, ctx.import_map),
     }
     if is_method:
         props.update(kind=_method_kind(fn), is_abstract=_method_is_abstract(fn), overrides=None)
+    else:
+        props[VALUE_REBOUND] = True if fn_id in ctx.idx.rebound_ids else None  # None clears a stale one
     if container_rel == "HAS_NESTED_FUNCTION":
         # A nested def is TWO containment hops from its Module (Module -> outer -> nested), but impact's
         # symbols_in_ranges does only a SINGLE hop for Python -- so carry file_path on the node itself,
@@ -788,7 +832,7 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
             # imported through a package re-export binds to its definition, as inference does when
             # it can follow the import (it can't follow the root package's relative imports).
             name = call.name if call.is_simple_name else call.receiver
-            if name in scope_locals or name in ctx.rebound:
+            if name in scope_locals or name in (ctx.value_rebound if call.reference else ctx.rebound):
                 return None
             return _resolve_call_ast(call, ctx, scope_locals, follow_reexports=True)
         target = ctx.idx.callable_by_qname.get(full_name)
@@ -798,6 +842,8 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
             if _project_defines(full_name, ctx):
                 return None  # a project module/class w/o a ctor the call model doesn't edge -> drop
             qualifier, name = _split_qualifier(full_name)
+            if qualifier in ctx.idx.callable_by_qname:
+                return None  # a variable of that project function (`for fn in fns: fn()`): dynamic
             return _external_or_none(qualifier, name, ctx)
         tid, tlabel = target
         via_member = not call.is_simple_name
@@ -806,6 +852,56 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
         receiver_type = full_name.rsplit(".", 2)[-2] if via_member and tlabel == "Method" else None
         return _Call(tid, tlabel, "inferred" if via_member else "resolved", receiver_type)
     return _resolve_call_ast(call, ctx, scope_locals)
+
+
+def _binds_package(imp: RawImport) -> bool:
+    """A dotted `import pkg.core` binds `pkg`, the package, so `pkg.helper()` is the package's own
+    `helper`, not `pkg.core.helper` (`import pkg.core as pkg` does bind it)."""
+    return imp.is_module and not imp.aliased and imp.target.startswith(f"{imp.local}.")
+
+
+def value_ref_key(dotted: str) -> str:
+    """A function's dotted path as _value_refs spells it: a root package's member (`.foo`), which an
+    import may name either way (see _root_member_import), without the leading dot."""
+    return dotted.lstrip(".")
+
+
+def _value_refs(calls: list[RawCall], import_map: dict[str, RawImport]) -> list[str] | None:
+    """The dotted path of every imported name a scope uses as a value: its RESOLUTION_REFS, the resync
+    handle (core/incremental_scoped) for one that becomes a project function only later."""
+    keys = set()
+    for ref in calls:
+        imp = import_map.get(ref.name if ref.is_simple_name else ref.receiver)
+        if imp is None or ref.local or not ref.reference:
+            continue
+        dotted = imp.target if ref.is_simple_name else f"{imp.local if _binds_package(imp) else imp.target}.{ref.name}"
+        keys.add(value_ref_key(dotted))
+    return resolution_refs_value(keys)
+
+
+def may_hand_on(ref: RawCall, rebound, value_names) -> bool:
+    """Whether a name used as a value can be a project function: not one the module's top-level code
+    rebinds (unless a function binds it again), nor an attribute no callable goes by. Most values are
+    neither, and the deep pass's cost is its Jedi queries: jedi_engine asks only about what this passes."""
+    return ref.local or ref.name not in rebound if ref.is_simple_name else ref.name in value_names
+
+
+def _resolve_reference(ref: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset()) -> _Call | None:
+    """The project function or method a name used as a value hands on: resolved as a call of that name
+    is, but only a function counts. A class, a property, a variable, a function its own module rebinds or
+    an external symbol is no edge, and never a placeholder. The ast rules bind a call whatever shadows
+    its name; a reference has to be sure."""
+    if ctx.oracle is not None:
+        if not may_hand_on(ref, ctx.value_rebound, ctx.idx.value_names):
+            return None
+    elif ref.local or (ref.name if ref.is_simple_name else ref.receiver) in ctx.value_rebound:
+        return None
+    res = _resolve_call(ref, ctx, scope_locals)
+    if not isinstance(res, _Call) or res.resolution == "constructor":
+        return None
+    if res.id in ctx.idx.property_ids or res.id in ctx.idx.rebound_ids:
+        return None
+    return replace(res, resolution="reference")
 
 
 def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset(),
@@ -871,12 +967,11 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # `is_module` (which is False for every `from X import Y`, the common `from pkg import
         # submodule; submodule.fn()` idiom that otherwise goes undetected -> no cross-repo edge).
         imp = ctx.import_map[call.receiver]
-        # ...except a dotted `import pkg.core`: it binds `pkg`, the package, so `pkg.helper()` is
-        # the package's own `helper`, not `pkg.core.helper` (`import pkg.core as pkg` does bind it).
-        unaliased_dotted = imp.is_module and not imp.aliased and imp.target.startswith(f"{imp.local}.")
-        target_dotted = imp.local if unaliased_dotted else bound(imp)
+        target_dotted = imp.local if _binds_package(imp) else bound(imp)
         full = f"{target_dotted}.{call.name}"
         hit = ctx.idx.callable_by_qname.get(full)
+        if call.reference and target_dotted in ctx.idx.callable_by_qname:
+            return None  # `fn.attr`: no def nested in `fn` is an attribute of it
         if hit and hit[1] == "Function":
             return _Call(hit[0], "Function", "resolved", None)
         if full in ctx.idx.class_by_qname:

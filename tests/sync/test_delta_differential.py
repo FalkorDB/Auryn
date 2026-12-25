@@ -46,7 +46,8 @@ from ._helpers import GitRepo, lang_report, walk_and_assert
 
 # ── corpora ──────────────────────────────────────────────────────────────────────────
 def _build_python(repo: GitRepo) -> list[str]:
-    """7 valid commits exercising cross-file calls, retarget, add/delete file, rename, class."""
+    """12 valid commits exercising cross-file calls, retarget, add/delete file, rename, class, and
+    functions handed on as values."""
     shas = []
 
     repo.write({
@@ -93,9 +94,25 @@ def _build_python(repo: GitRepo) -> list[str]:
     })
     shas.append(repo.commit("c6 add Widget.render()->helper2"))
 
+    # functions handed on as values before their modules exist (no edge, no placeholder), then defined:
+    # the untouched pool.py now binds to them, as a full resolve does
+    repo.write({"pool.py": "from pkg import jobs as j\nfrom pkg.cron import tick\n\nTABLE = [tick]\n\n\n"
+                           "def start(run):\n    return run(j.work)\n"})
+    shas.append(repo.commit("c7 pool hands on pkg.jobs.work and pkg.cron.tick, defined nowhere yet"))
+    repo.write({"pkg/jobs.py": "def other():\n    return 0\n", "pkg/cron.py": "def tick():\n    return 0\n"})
+    shas.append(repo.commit("c8 cron.tick defined (TABLE binds); jobs exists without work"))
+    repo.write({"pkg/jobs.py": "def other():\n    return 0\n\n\ndef work():\n    return 1\n"})
+    shas.append(repo.commit("c9 jobs gains work: start's reference binds"))
+    # a direct call joins the reference on the same edge, and a parameter shadows the other name
+    repo.write({"pool.py": "from pkg import jobs as j\nfrom pkg.cron import tick\n\n\n"
+                           "def start(run):\n    return run(j.work) or j.work()\n\n\ndef beat(run, tick):\n    run(tick)\n"})
+    shas.append(repo.commit("c10 start also calls work; tick shadowed by a parameter"))
+    repo.rm("pkg/jobs.py")
+    shas.append(repo.commit("c11 delete jobs.py: only the call keeps a placeholder"))
+
     # docs-only: no code change at all -> python delta must be empty
     repo.write({"README.md": "# demo\n"})
-    shas.append(repo.commit("c7 docs-only (no python change)"))
+    shas.append(repo.commit("c12 docs-only (no python change)"))
 
     return shas
 
