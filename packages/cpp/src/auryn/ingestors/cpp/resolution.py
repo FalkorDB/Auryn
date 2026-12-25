@@ -392,7 +392,6 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     for rf in emit_raws:
         for rt in rf.types:
             _flatten(rt, file_ids[rf.path], project_id, None, entries)
-    emit_type_ids = {e.type_id for e in entries}
 
     # Merged type index: seed stubs (non-emit) + the emit set's own entries. Both expose
     # .type_id/.kind/.name/.namespace, which is all `_resolve_type` reads.

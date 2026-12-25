@@ -79,6 +79,8 @@ class RawFunction:
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
     line_end: int = 0
+    test_role: str | None = None  # "test": the test runner calls it (`#[test]`, `#[tokio::test]`); "support":
+    # compiled only for tests (`#[cfg(test)]` on it or around it); None: neither, as far as its file shows
     nested_function_ranges: tuple[SourceRange, ...] = ()  # half-open, 0-based rows and UTF-8 byte columns
     source_range: SourceRange | None = None  # half-open declaration span in the same coordinates
 
@@ -157,7 +159,8 @@ class RawModule:
     name: str
     is_declaration: bool = False  # `mod x;` (True, external-file) vs inline `mod x { ... }` (False)
     path_attr: str | None = None  # `#[path = "actual.rs"] mod x;` -> "actual.rs": the file holding the
-    # module, relative to the declaring file's directory; None without the attribute (#860)
+    # module, relative to the declaring file's directory; None without the attribute (#860).
+    # On an inline module it names the directory the files declared inside it are read from.
     visibility: str = "private"
     uses: list[str] = field(default_factory=list)  # module-local `use` paths (own lexical scope);
     # a nested `impl Trait for foreign::Type` is qualified against ITS module's uses, not the file's (#861)

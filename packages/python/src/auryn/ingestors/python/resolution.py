@@ -22,13 +22,14 @@ from __future__ import annotations
 import builtins
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.linkage import _MAX_ALIAS_HOPS
 from auryn.ingestors.python import ids
-from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawModule
+from auryn.ingestors.python.raw_model import RawAttribute, RawCall, RawClass, RawFunction, RawImport, RawModule
 
 _PROTOCOL_BASES = {"Protocol", "typing.Protocol"}
 _ABC_BASES = {"ABC", "abc.ABC"}
@@ -116,10 +117,11 @@ class _Index:
         (streaming) can feed modules one at a time as it loads them, dropping each after."""
         if m.dotted:
             self.module_dotteds.add(m.dotted)
-            if m.is_package:
-                self.packages.add(m.dotted)
-                self.add_reexports(m.dotted, getattr(m, "reexports", ()) or ())
-                self.package_paths[m.dotted] = m.path
+        if m.is_package:
+            # A root initializer has a local package id even when its import name is unknown.
+            self.packages.add(m.dotted)
+            self.package_paths[m.dotted] = m.path
+            self.add_reexports(m.dotted, getattr(m, "reexports", ()) or ())
         scope_id = _scope_id(self.proj_id, m)
         for fn in m.functions:
             self._index_function(fn, m.dotted, scope_id)
@@ -150,6 +152,28 @@ class _Index:
         else:
             self.reexports.pop(package, None)
 
+    def through_reexports(self, qname: str) -> str:
+        """What `qname` names once package re-exports are followed: `pkg.foo`, with
+        `pkg/__init__.py` doing `from .mod import foo`, is `pkg.mod.foo` (the root package's members
+        are `.foo`). The same tables and hop rule cross-repo linkage uses (core/linkage.py): an
+        exact definition wins at every hop, else the package's re-export entry, so the chain may end
+        at a module (`from .sub import tools`) or outside the project (`from json import dumps`)."""
+        cur, seen = qname, {qname}
+        for _ in range(_MAX_ALIAS_HOPS):
+            if cur in self.callable_by_qname or cur in self.class_by_qname or "." not in cur:
+                break  # defined, or a bare module name (a root member is spelled `.foo`)
+            package, _, name = cur.rpartition(".")
+            key = self.reexports.get(package, {}).get(name)
+            if not key:
+                break
+            target_mod, _, target_name = key.removeprefix(ids.extern_module_key("")).partition("::")
+            nxt = f"{target_mod}.{target_name}"
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        return cur
+
     def _index_class(self, cls: RawClass, scope_dotted: str, scope_id: str):
         qname = f"{scope_dotted}.{cls.name}"
         cls_id = ids.class_id(scope_id, cls.name)
@@ -169,6 +193,27 @@ class _Index:
             if prefix in self.packages:
                 return prefix
         return None
+
+
+def _is_root_member(imp: RawImport, idx: "_Index") -> bool:
+    """`from . import foo` naming a member of a root `__init__.py` (dotted path "")."""
+    return not imp.is_module and "." not in imp.target and "" in idx.packages
+
+
+def _root_member_import(imp: RawImport, idx: "_Index") -> RawImport:
+    """`from . import foo` against a root `__init__.py` parses to target `foo`, but the root
+    package's dotted path is empty, so its members are `.foo`. Point the import there unless the
+    root does not define `foo` and `foo` is a project module (`from . import helper` names module
+    `helper`), as Python looks up the package attribute before the submodule. A call through a
+    missing member is dropped like any intra-project dangling reference (the empty qualifier is a
+    project package, so no placeholder is made)."""
+    if not _is_root_member(imp, idx):
+        return imp
+    rooted = f".{imp.target}"
+    if (rooted not in idx.callable_by_qname and rooted not in idx.class_by_qname
+            and (imp.target in idx.module_dotteds or imp.target in idx.packages)):
+        return imp
+    return replace(imp, target=rooted)
 
 
 def _scope_id(proj_id: str, m: RawModule) -> str:
@@ -224,7 +269,7 @@ def resolve_incremental(
     for qname, bases in seed.parents.items():
         idx.parents.setdefault(qname, bases)
 
-    for dotted in sorted({m.dotted for m in emit_modules if m.is_package and m.dotted}):
+    for dotted in sorted({m.dotted for m in emit_modules if m.is_package}):
         yield from _emit_one_package(idx, dotted)
     for m in emit_modules:
         yield from _emit_module(m, idx, oracle)
@@ -292,9 +337,10 @@ def _emit_packages(idx: _Index) -> Iterator[GraphNode | GraphEdge]:
 
 def _emit_one_package(idx: _Index, dotted: str) -> Iterator[GraphNode | GraphEdge]:
     pkg_id = ids.package_id(idx.proj_id, dotted)
-    props: dict[str, object] = {"name": dotted.rsplit(".", 1)[-1], "dotted_path": dotted,
-                                "linkage_key": ids.extern_module_key(dotted)}
-    table = idx.reexports.get(dotted)
+    props: dict[str, object] = {"name": dotted.rsplit(".", 1)[-1] if dotted else "__init__", "dotted_path": dotted}
+    if dotted:  # a root package has no import name, so nothing to link it by
+        props["linkage_key"] = ids.extern_module_key(dotted)
+    table = idx.reexports.get(dotted) if dotted else None
     # `Name=<target linkage key>` per re-exported name; reconcile resolves a consumer's
     # `extern://python/<pkg>::Name` placeholder through it (core/linkage.py). Always emitted -- None
     # when there are none -- because node writes MERGE properties (`n += props`): a key that simply
@@ -337,7 +383,7 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
 
     ctx = _ModCtx(
         idx=idx,
-        import_map={imp.local: imp for imp in m.imports},
+        import_map={imp.local: _root_member_import(imp, idx) for imp in m.imports},
         local_funcs={fn.name for fn in m.functions},
         rebound=frozenset(m.local_names),
         module_path=m.path,
@@ -369,10 +415,18 @@ def _emit_imports(m: RawModule, scope_id: str, scope_label: str, idx: _Index) ->
     project: dict[str, set[str]] = {}
     external: dict[str, set[str]] = {}
     for imp in m.imports:
+        root_member = _is_root_member(imp, idx)
+        imp = _root_member_import(imp, idx)
+        rooted = imp.target.startswith(".")  # a member of the root package, whose dotted path is ""
         target_module = imp.target if imp.is_module else imp.target.rsplit(".", 1)[0]
-        if not target_module or target_module == m.dotted:
+        if root_member and m.dotted:
+            # `from . import foo` always depends on the root package -- as `from . import foo` in
+            # package `pkg` edges to Package `pkg` -- even when `foo` is a submodule or not defined
+            # yet, so an incremental resync that adds or drops `foo` in the root re-emits this importer.
+            project.setdefault("", set()).add(imp.local)
+        if (not target_module and not rooted) or target_module == m.dotted:
             continue
-        bucket = project if target_module in idx.module_dotteds else external
+        bucket = project if rooted or target_module in idx.module_dotteds else external
         bucket.setdefault(target_module, set()).add(imp.local)
     for target_module in sorted(project):
         if target_module in idx.packages:
@@ -730,11 +784,13 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
             # module-wide, though: a parameter or local of the calling scope that shadows the name
             # IS the dynamic case (`def run(client): client.get()`, `db = make(); db.get()`), and
             # so is a name the module's top-level code rebinds (`from pkg import db`, then
-            # `db = make()`) for every scope of that module -- those stay unresolved.
+            # `db = make()`) for every scope of that module -- those stay unresolved. A name
+            # imported through a package re-export binds to its definition, as inference does when
+            # it can follow the import (it can't follow the root package's relative imports).
             name = call.name if call.is_simple_name else call.receiver
             if name in scope_locals or name in ctx.rebound:
                 return None
-            return _resolve_call_ast(call, ctx, scope_locals)
+            return _resolve_call_ast(call, ctx, scope_locals, follow_reexports=True)
         target = ctx.idx.callable_by_qname.get(full_name)
         if target is None:
             if full_name in ctx.idx.class_by_qname:
@@ -752,9 +808,25 @@ def _resolve_call(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozens
     return _resolve_call_ast(call, ctx, scope_locals)
 
 
-def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset()) -> _Call | _External | None:
+def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = frozenset(),
+                      follow_reexports: bool = False) -> _Call | _External | None:
     """The ast rules for a call: the whole of the ast engine's resolution, and the jedi engine's
-    fallback for a call its oracle couldn't bind (see _resolve_call)."""
+    fallback for a call its oracle couldn't bind (see _resolve_call). `follow_reexports` binds an
+    import of a package re-export to its definition (_Index.through_reexports). Only the jedi
+    fallback does: the ast engine's incremental resync records no dependency from such a caller on
+    the module that defines the name, so it could not re-bind it when that module changes."""
+    def bound(imp: RawImport) -> str:
+        if not follow_reexports:
+            return imp.target
+        if "." not in imp.target:
+            # `from . import helper` naming a module: the root's re-export of `helper`, if it has
+            # one, is what Python binds (the package attribute wins over the submodule).
+            if imp.is_module or "" not in ctx.idx.packages:
+                return imp.target
+            rooted = ctx.idx.through_reexports(f".{imp.target}")
+            return imp.target if rooted == f".{imp.target}" else rooted
+        return ctx.idx.through_reexports(imp.target)
+
     # ast path: import-bound or same-module direct name calls -> project functions first.
     if call.is_simple_name:
         # A name bound locally in this or an enclosing scope -- a parameter, or a nested def (so a call
@@ -764,8 +836,9 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # edge. The default jedi engine resolves the real nested target by inference.
         if call.name in scope_locals:
             return None
-        if call.name in ctx.import_map:
-            hit = ctx.idx.callable_by_qname.get(ctx.import_map[call.name].target)
+        imported = bound(ctx.import_map[call.name]) if call.name in ctx.import_map else None
+        if imported is not None:
+            hit = ctx.idx.callable_by_qname.get(imported)
             if hit and hit[1] == "Function":
                 return _Call(hit[0], "Function", "resolved", None)
         hit = ctx.idx.callable_by_qname.get(f"{ctx.module_dotted}.{call.name}")
@@ -774,14 +847,14 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # Instantiation of a statically-nameable project class -> its constructor (same redirect
         # as the jedi path): an import-bound class (`from pkg import Cls; Cls()`) or a same-module
         # one (`class Cls: ...; Cls()`). A class with no local __init__ yields None (no edge).
-        if call.name in ctx.import_map and ctx.import_map[call.name].target in ctx.idx.class_by_qname:
-            return _constructor_call(ctx.import_map[call.name].target, ctx)
+        if imported is not None and imported in ctx.idx.class_by_qname:
+            return _constructor_call(imported, ctx)
         same_module_cls = f"{ctx.module_dotted}.{call.name}"
         if same_module_cls in ctx.idx.class_by_qname:
             return _constructor_call(same_module_cls, ctx)
         # not a project function -> external when we can name it (import-bound, or a builtin).
-        if call.name in ctx.import_map:
-            target = ctx.import_map[call.name].target
+        if imported is not None:
+            target = imported
             if _project_defines(target, ctx):
                 return None
             qualifier, name = _split_qualifier(target)
@@ -801,7 +874,7 @@ def _resolve_call_ast(call: RawCall, ctx: _ModCtx, scope_locals: frozenset = fro
         # ...except a dotted `import pkg.core`: it binds `pkg`, the package, so `pkg.helper()` is
         # the package's own `helper`, not `pkg.core.helper` (`import pkg.core as pkg` does bind it).
         unaliased_dotted = imp.is_module and not imp.aliased and imp.target.startswith(f"{imp.local}.")
-        target_dotted = imp.local if unaliased_dotted else imp.target
+        target_dotted = imp.local if unaliased_dotted else bound(imp)
         full = f"{target_dotted}.{call.name}"
         hit = ctx.idx.callable_by_qname.get(full)
         if hit and hit[1] == "Function":

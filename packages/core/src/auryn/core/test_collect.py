@@ -144,17 +144,19 @@ def _tail(text: str, lines: int = 25) -> str:
 # -- detection ---------------------------------------------------------------------------------
 
 def _globs(value, i: int, key: str = "always") -> list[str]:
-    """A runner's `always` or `docs`: test-id patterns (fnmatch) as a list, or one as a string."""
+    """A runner's `always`, `docs` or `tests`: patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of test-id patterns")
+        what = "test-file patterns" if key == "tests" else "test-id patterns"
+        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of {what}")
     return value
 
 
 def runner_patterns(text: str, key: str) -> list[str]:
-    """Every runner's test-id patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
-    (tests every selection adds) or `docs` (tests that check the documentation written in the
-    code: added when a change touches a docstring or a comment). A malformed file or pattern raises
+    """Every runner's patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
+    (tests every selection adds), `docs` (tests that check the documentation written in the
+    code: added when a change touches a docstring or a comment) or `tests` (the files that are a
+    runner's tests, for one whose test ids are files: a new or changed one runs itself). A malformed file or pattern raises
     ValueError: a safety rule is never dropped silently."""
     try:
         data = tomllib.loads(text)
@@ -468,11 +470,14 @@ def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list
 
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
-    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`)."""
+    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) every test in it."""
     if tests is None:
         return lambda rid: True
     bare = {test_impact._PARAMS.sub("", t) for t in tests}
-    return lambda rid: rid in tests or test_impact._PARAMS.sub("", rid) in bare
+    files = {t for t in tests if t.endswith(".py") and "::" not in t}
+    return lambda rid: (rid in tests or test_impact._PARAMS.sub("", rid) in bare
+                        or (bool(files) and rid.split("::", 1)[0] in files))
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,

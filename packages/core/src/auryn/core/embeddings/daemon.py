@@ -53,7 +53,6 @@ from auryn.core.home import (
     embed_pid_path,
     embed_requests_dir,
     holds_lock_file,
-    run_dir,
 )
 
 logger = logging.getLogger(__name__)

@@ -3,23 +3,25 @@ name: bench
 # Performance regression gate. Measures the PR and its base commit side by side, on the same image
 # and the same pinned corpus, and fails if a work count got >10% worse, if test-impact analysis runs or
 # selects more tests, or if it leaves out a test a change broke (see benchmarks/ci/README.md).
-# Its own workflow (not a job in tests.yml) so it runs in parallel with the test suite, and so adding
-# or removing the `perf-regression-accepted` label re-runs only this.
+# A reusable workflow: a pull request's run measures only the stages its change reaches, as Auryn's
+# own test-impact analysis selects them (test-impact.yml); the others are reported as not measured.
+# After adding or removing the `perf-regression-accepted` label, re-run the `bench / bench` job: it
+# reads the pull request's labels when it runs.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
-  workflow_dispatch:
+  # Called by test-impact.yml on a pull request, with the stages Auryn's test selection says the change
+  # reaches (.github/scripts/bench_stages.py), and by bench-main.yml on every push to main (all stages).
+  workflow_call:
+    inputs:
+      stages:
+        description: >-
+          The stages to measure, a JSON list (benchmarks/ci/run.py's names); [] measures nothing (the
+          gate passes), "all" or empty measures every stage.
+        type: string
+        default: all
 
 permissions:
   contents: read
-
-concurrency:
-  group: bench-${{ github.ref }}
-  # A newer push supersedes a PR's run; on main every merge's numbers belong in the history, so queue.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The PR and its base are measured on two runners at once: each side is ~7 single-threaded
@@ -29,6 +31,7 @@ jobs:
     # Pinned image: valgrind's version is part of the measurement, and ubuntu-24.04's archive carries
     # 3.22 (a point update could still move it -- both sides always share one, so only the history
     # charts would see a step).
+    if: inputs.stages != '[]' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -40,22 +43,68 @@ jobs:
         id: active
         run: echo "run=${{ matrix.side == 'head' || github.event_name == 'pull_request' }}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         if: steps.active.outputs.run == 'true'
         with:
+          persist-credentials: false
           path: head
           fetch-depth: 2   # HEAD^1 is the base: main's tip for a PR's merge commit
 
+      # valgrind's packages are cached, so the install needs no mirror: a slow Ubuntu mirror once held
+      # apt for the whole 15-minute job. The key names the image (whose archive pins the version,
+      # 3.22): a new image fetches them once.
+      # ImageOS/ImageVersion are the runner's process environment, not the `env` context: read them
+      - name: Name the runner image
+        if: steps.active.outputs.run == 'true'
+        id: image
+        run: echo "id=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore valgrind's packages
+        if: steps.active.outputs.run == 'true'
+        id: vg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/valgrind-debs
+          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.id }}
+
       - name: Install valgrind
         if: steps.active.outputs.run == 'true'
-        # The image's package lists are usually fresh enough; refresh them only if the install fails.
+        # From the cached packages; on a miss, from the mirror with a time limit and one retry (with
+        # fresh package lists). man-db's trigger re-indexes every man page after an install: skipped.
         run: |
-          sudo apt-get install -y -qq valgrind >/dev/null \
-            || { sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null; }
+          sudo rm -f /var/lib/man-db/auto-update
+          if ls ~/valgrind-debs/*.deb >/dev/null 2>&1 && sudo dpkg -i ~/valgrind-debs/*.deb >/dev/null; then
+            :
+          else
+            # none cached, or a set that won't install here (dpkg may have left it half-configured:
+            # `apt-get -f install` finishes or undoes that first): fetch afresh from the mirror
+            rm -rf ~/valgrind-debs
+            # one deadline for all of it (6 min), so the measurement still has the job's other 9
+            deadline=$((SECONDS + 360))
+            # t [CAP] CMD: CMD within the time left, and within CAP seconds when given
+            t() { local cap=999999; case "$1" in [0-9]*) cap=$1; shift;; esac
+                  local left=$((deadline - SECONDS)); [ "$left" -gt "$cap" ] && left=$cap
+                  [ "$left" -gt 0 ] && sudo timeout "$left" "$@"; }
+            t 60 apt-get -f install -y -qq >/dev/null || true
+            fetch() { t "$1" apt-get install -y -qq --download-only valgrind >/dev/null; }
+            # a stalled mirror can't eat the retry's time: the first try gets 3 minutes at most
+            fetch 180 || { t 60 apt-get update -qq && { t 60 apt-get -f install -y -qq >/dev/null || true; } && fetch 120; }
+            mkdir -p ~/valgrind-debs && cp /var/cache/apt/archives/*.deb ~/valgrind-debs/ 2>/dev/null || true
+            dpkg -s valgrind >/dev/null 2>&1 && dpkg -s valgrind | grep -q '^Status: install ok installed' \
+              || t dpkg -i ~/valgrind-debs/*.deb >/dev/null
+          fi
+          valgrind --version
+
+      - name: Save valgrind's packages
+        if: steps.active.outputs.run == 'true' && steps.vg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/valgrind-debs
+          key: valgrind-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.id }}
 
       - name: Install uv (with cache)
         if: steps.active.outputs.run == 'true'
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: head/uv.lock
@@ -69,7 +118,7 @@ jobs:
 
       - name: Install a JDK and Maven's cache (the test-impact stages run a JUnit build's tests)
         if: steps.active.outputs.run == 'true'
-        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00  # v4.7.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
@@ -101,7 +150,7 @@ jobs:
 
       - name: Restore the corpus
         if: steps.install.outputs.python
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/bench-corpus
           key: bench-corpus-${{ hashFiles('head/benchmarks/ci/corpus.py') }}
@@ -112,48 +161,86 @@ jobs:
 
       - name: Measure
         if: steps.install.outputs.python
+        env:
+          PY: ${{ steps.install.outputs.python }}
+          SIDE: ${{ matrix.side }}
+          STAGES: ${{ inputs.stages }}
         run: |
-          python3 head/benchmarks/ci/run.py --python "${{ steps.install.outputs.python }}" \
-            --corpus ~/bench-corpus --out ${{ matrix.side }}.json --scratch "$RUNNER_TEMP/m" \
+          # ["a", "b"] -> a,b; all (or empty) -> every stage
+          stages="all"
+          if [ -n "$STAGES" ] && [ "$STAGES" != all ]; then
+            stages=$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1])))' "$STAGES")
+          fi
+          echo "Stages: $stages"
+          python3 head/benchmarks/ci/run.py --python "$PY" --stages "$stages" \
+            --corpus ~/bench-corpus --out "$SIDE.json" --scratch "$RUNNER_TEMP/m" \
             ${{ matrix.side == 'base' && '--tia-optional' || '' }} > /dev/null \
-            || { [ "${{ matrix.side }}" = base ] && rm -f base.json \
+            || { [ "$SIDE" = base ] && rm -f base.json \
                  && echo "::warning::base measurement failed -- no baseline this run"; }
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.install.outputs.python
         with:
           name: bench-${{ matrix.side }}
           path: ${{ matrix.side }}.json
           if-no-files-found: ignore
 
-  # The gate (the required check): compare the two sides.
+  # The gate (the required check, `bench / bench` from test-impact.yml): compare the two sides.
   bench:
     needs: measure
     if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read   # the PR's labels as they are now (a re-run sees a label added since)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
         with:
+          persist-credentials: false
           sparse-checkout: benchmarks/ci
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
         with:
           pattern: bench-*
           merge-multiple: true
 
-      - name: Compare
+      - name: Nothing to measure
+        if: inputs.stages == '[]' || github.event_name == 'merge_group'
         env:
-          ACCEPT: ${{ contains(github.event.pull_request.labels.*.name, 'perf-regression-accepted') && '--accept' || '' }}
+          QUEUE: ${{ github.event_name == 'merge_group' }}
+        run: |
+          if [ "$QUEUE" = true ]; then
+            echo '::notice title=bench::Measured on the pull request, against its base.'
+          else
+            echo '::notice title=bench::No change reaches a bench stage (docs or CI files, or code no stage runs): not measured.'
+          fi
+
+      - name: Compare
+        if: inputs.stages != '[]' && github.event_name != 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           [ -f head.json ] || { echo "::error::the PR couldn't be measured (see the measure (head) job)"; exit 1; }
           base_arg=""
           [ -f base.json ] && base_arg="--base base.json"
+          accept=""
+          if [ -n "$PR" ]; then
+            # the labels as they are now, one per line (a re-run after labelling sees the label)
+            if labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name'); then
+              if grep -qxF perf-regression-accepted <<<"$labels"; then accept=--accept; fi
+            else
+              echo "::warning::couldn't read the pull request's labels: a perf-regression-accepted label is not applied"
+            fi
+          fi
           python3 benchmarks/ci/compare.py $base_arg --head head.json \
-            --summary "$GITHUB_STEP_SUMMARY" --history history.json $ACCEPT
+            --summary "$GITHUB_STEP_SUMMARY" --history history.json $accept
 
       - name: Keep the raw results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: always() && inputs.stages != '[]' && github.event_name != 'merge_group'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bench-results
           path: |
@@ -161,42 +248,3 @@ jobs:
             base.json
             history.json
           if-no-files-found: ignore
-
-  # Every merge to main appends its numbers to the `gh-pages` branch (bench/), which
-  # github-action-benchmark renders as trend charts once GitHub Pages serves that branch.
-  history:
-    needs: bench
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
-
-      - name: Create the gh-pages branch on first use
-        run: |
-          if ! git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git switch --orphan gh-pages
-            git commit --allow-empty -m "Benchmark history"
-            git push origin gh-pages
-            git checkout -q --detach "$GITHUB_SHA"   # back to the commit (a detached checkout has no `-`)
-          fi
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          name: bench-results
-
-      - uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc  # v1
-        with:
-          name: Auryn benchmarks
-          tool: customSmallerIsBetter
-          output-file-path: history.json
-          gh-pages-branch: gh-pages
-          benchmark-data-dir-path: bench
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
-          fail-on-alert: false      # the gate is the PR comparison above, not this
-          comment-on-alert: false
-          max-items-in-chart: 300

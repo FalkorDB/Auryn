@@ -20,6 +20,7 @@ Your agent traverses it over MCP and answers from real structure, with file and 
 [![MCP](https://img.shields.io/badge/MCP-ready-5980a6?style=flat-square)](https://modelcontextprotocol.io/)
 [![FalkorDB](https://img.shields.io/badge/graph-FalkorDB-5980a6?style=flat-square)](https://www.falkordb.com/)
 [![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
+[![Coverage](https://img.shields.io/codecov/c/github/FalkorDB/Auryn/main?style=flat-square)](https://app.codecov.io/gh/FalkorDB/Auryn)
 [![Forum](https://img.shields.io/badge/Forum-falkordb-blue)](https://github.com/orgs/FalkorDB/discussions)
 
 <sub>WORKS WITH</sub><br>

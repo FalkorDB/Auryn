@@ -1,0 +1,13 @@
+# Security updates for dependencies are on in the repository's settings. This keeps the actions the
+# workflows pin by SHA current: one grouped pull request a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7   # a release a week old, not one an hour old
+    groups:
+      actions:
+        patterns: ["*"]

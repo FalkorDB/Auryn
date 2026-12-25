@@ -362,6 +362,9 @@ def main() -> None:
     results: dict[str, dict] = {}
     ids: list[str] = []
     to_run = [measured] if (measured and restore) else list(STAGES)
+    last = os.environ.get("BENCH_LAST_STAGE")  # run.py --stages: nothing after the last stage it measures
+    if last in to_run:
+        to_run = to_run[:to_run.index(last) + 1]
     if not tia.present:  # a corpus without test-impact projects (an older one; a test's)
         if os.environ.get("BENCH_REQUIRE_TIA"):  # run.py, on the PR's side: they must run
             raise SystemExit(f"{corpus_src}: no test-impact projects (tia/): the TIA stages can't be skipped here")
