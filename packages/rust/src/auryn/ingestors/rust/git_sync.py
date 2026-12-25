@@ -88,6 +88,9 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
     current_depth = writer.get_property("Project", {"id": proj_id}, "depth")
     if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
+    # Read the manifests BEFORE anything is written: a checked read that fails after the apply stamped
+    # commit_sha would leave the manifest facts unreconciled under a stamp a retry short-circuits on.
+    cargo_model = _read_cargo_model(source, target_sha)
 
     # Incremental resync (ADR 0005, authored-shared engine) -- fast engine only; the deep pass always
     # fully re-analyzes (rust-analyzer is whole-crate), like C#'s Roslyn. When a prior graph exists at a
@@ -101,7 +104,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
             # unchanged ones keep their deep edges), so stamp depth="fast" -- else a later deep phase
             # would see commit==target & depth=="deep" and short-circuit, leaving the changes shallow.
             writer.query("MATCH (p:Project {id: $id}) SET p.depth = 'fast'", {"id": proj_id})
-            _reconcile_cargo(writer, proj_id, source, target_sha)
+            _reconcile_cargo(writer, proj_id, cargo_model)
             return _finish(writer, proj_id, source, incr)
 
     entries = [
@@ -117,7 +120,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
     if engine == "rust_analyzer":
         is_upgrade = current_sha == target_sha and current_depth == "fast"
         deep = _deep_sync_at(writer, source, target_sha, files, proj_id, project_name, repo_uri, ref,
-                             started, is_upgrade=is_upgrade, entry_sha=current_sha)
+                             started, is_upgrade=is_upgrade, entry_sha=current_sha, cargo_model=cargo_model)
         if deep is not None:
             return deep
         # rust-analyzer unavailable / crate not analyzable -> fall through to the tree-sitter fast pass.
@@ -128,12 +131,13 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
         return itertools.chain([project_node], resolution.resolve(files, proj_id))
 
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files))
-    _reconcile_cargo(writer, proj_id, source, target_sha)
+    _reconcile_cargo(writer, proj_id, cargo_model)
     return _finish(writer, proj_id, source, result)
 
 
 def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_name: str, repo_uri: str,
-                  ref: str | None, started: float, *, is_upgrade: bool, entry_sha) -> "SyncStats | None":
+                  ref: str | None, started: float, *, is_upgrade: bool, entry_sha,
+                  cargo_model=None) -> "SyncStats | None":
     """Deep pass: resolve CALLS precisely via rust-analyzer's SCIP index, layered over the fast pass's
     structural subgraph (same node ids). Returns None (caller falls back to tree-sitter) if rust-analyzer
     can't run. The overlay is SURGICAL -- it only touches the callables SCIP actually analyzed
@@ -220,6 +224,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
+    if cargo_model is None:
+        cargo_model = _read_cargo_model(source, target_sha)
     verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
@@ -229,7 +235,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
     logger.info("rust deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
-    _reconcile_cargo(writer, proj_id, source, target_sha)
+    _reconcile_cargo(writer, proj_id, cargo_model)
     return _finish(writer, proj_id, source, result)
 
 
@@ -323,7 +329,16 @@ def _apply(writer, proj_id: str, make_target, target_sha: str, started: float, f
 _CARGO_MANIFEST = "Cargo.toml"
 
 
-def _reconcile_cargo(writer, proj_id: str, source, target_sha: str) -> None:
+def _read_cargo_model(source, target_sha: str):
+    """The Cargo model of every `Cargo.toml` at `target_sha` -- read up front, before any write."""
+    manifests = []
+    for rel, blob in source.list_files(target_sha, _CARGO_MANIFEST, set(_EXCLUDED_DIR_NAMES)):
+        manifest_dir = rel[: -len(_CARGO_MANIFEST)].rstrip("/")
+        manifests.append(cargo.parse_manifest(manifest_dir, source.read_blob(blob)))
+    return cargo.build_cargo_model(manifests)
+
+
+def _reconcile_cargo(writer, proj_id: str, model) -> None:
     """Layer the manifest-only facts onto the path-derived Cargo tier (issue #5): per-Package
     edition / version / canonical name, and crate-to-crate DEPENDS_ON from `[dependencies]`.
 
@@ -334,12 +349,6 @@ def _reconcile_cargo(writer, proj_id: str, source, target_sha: str) -> None:
     authored by resolution (path-derived) and GC'd by the aggregation refcount -- this step only
     enriches existing ones (a per-property SET, never a replace, so resolution's own props survive)
     and reconciles the dependency edges."""
-    manifests = []
-    for rel, blob in source.list_files(target_sha, _CARGO_MANIFEST, set(_EXCLUDED_DIR_NAMES)):
-        manifest_dir = rel[: -len(_CARGO_MANIFEST)].rstrip("/")
-        manifests.append(cargo.parse_manifest(manifest_dir, source.read_blob(blob)))
-    model = cargo.build_cargo_model(manifests)
-
     for p in model.packages:
         writer.query(
             "MATCH (pkg:Package {id: $id}) SET pkg.name = $name, pkg.version = $version, "
