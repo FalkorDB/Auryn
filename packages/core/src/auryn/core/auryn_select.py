@@ -98,7 +98,7 @@ def _repo_root(start: str) -> str | None:
 
 def _keys(item, roots: list[str]) -> set[str]:
     """The ids `item` may be listed under: its node id (rootdir-relative), and its file's path
-    relative to the repository and to where pytest was started, with the rest of the node id."""
+    relative to the repository (or where pytest was started), with the rest of the node id."""
     nodeid = normalize(item.nodeid)
     path = getattr(item, "path", None)
     if path is None:
@@ -126,11 +126,11 @@ def pytest_configure(config):
         import pytest
 
         raise pytest.UsageError(f"auryn_select: can't read the selection {path}: {e}") from e
-    roots: list[str] = []  # the repository's root, pytest's rootdir, where pytest was started
-    for start in (str(config.rootpath), str(config.invocation_params.dir)):
-        for root in (_repo_root(start), os.path.abspath(start)):
-            if root and root not in roots:
-                roots.append(root)
+    # the repository's root, and pytest's rootdir (node ids); outside a git checkout, where
+    # pytest was started stands in for the root
+    repo = _repo_root(str(config.rootpath)) or _repo_root(str(config.invocation_params.dir))
+    roots = [r for r in dict.fromkeys([repo or os.path.abspath(str(config.invocation_params.dir)),
+                                       os.path.abspath(str(config.rootpath))])]
     paths = {t.split("::", 1)[0] for t in ids}  # the selected files (or folders)
     folders = {"."}
     for p in paths:

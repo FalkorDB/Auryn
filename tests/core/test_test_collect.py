@@ -2269,3 +2269,11 @@ def test_classes_compiled_from_test_resources_while_tests_run_are_data():
                "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
     assert test_collect._jvm_unread_project_classes(
         ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
+
+
+def test_wanted_keeps_a_python_class_or_file_whole():
+    """As the selection plugin keeps them: a Python class or file id, every test in it."""
+    want = test_collect._wanted({"tests/test_a.py::TestX", "tests/test_b.py"})
+    assert want("tests/test_a.py::TestX::test_m") and want("tests/test_a.py::TestX::test_n[1]")
+    assert want("tests/test_b.py::TestY::test_m")
+    assert not want("tests/test_a.py::TestXY::test_m") and not want("tests/test_a.py::test_x")

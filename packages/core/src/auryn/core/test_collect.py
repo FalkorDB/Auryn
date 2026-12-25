@@ -475,13 +475,19 @@ _bare_id = auryn_select.bare
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
     a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
-    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) every test in it."""
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids) or class
+    (`f.py::TestX`) every test in it, as the selection plugin keeps them."""
     if tests is None:
         return lambda rid: True
     bare = {_bare_id(t) for t in tests}
-    files = {t for t in tests if t.endswith(".py") and "::" not in t}
-    return lambda rid: (rid in tests or _bare_id(rid) in bare
-                        or (bool(files) and rid.split("::", 1)[0] in files))
+    py = {b for b in bare if b.split("::", 1)[0].endswith(".py")}
+
+    def want(rid: str) -> bool:
+        if rid in tests or _bare_id(rid) in bare:
+            return True
+        parts = _bare_id(rid).split("::")
+        return bool(py) and parts[0].endswith(".py") and any("::".join(parts[:n]) in py for n in range(1, len(parts)))
+    return want
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
@@ -853,7 +859,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # A plugin keeps them, read from a file: thousands of ids on the command line would
             # pass the system's limit on arguments.
             keep = os.path.join(tmp, "tests.txt")
-            with open(keep, "w") as fh:
+            with open(keep, "w", encoding="utf-8", errors="surrogateescape") as fh:  # as the plugin reads it
                 fh.write("\n".join(ids))
             # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
             shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
