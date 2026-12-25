@@ -137,6 +137,80 @@ def test_a_clean_exit_still_saves(tmp_path):
         _kill(server)
 
 
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+
+def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
+    """redislite's atexit keeps every connection until exit, so a pipe tied only to it stayed open
+    for each server ever started (#1212). Pipes of stopped servers are now closed on the next start,
+    and a live server's pipe never is: closing it would make its watchdog stop it."""
+    from auryn.core.graph_client import open_embedded
+
+    def start_and_stop(name: str) -> None:
+        client = open_embedded(str(tmp_path / name))
+        pid = client.connection.pid
+        client.connection.shutdown(nosave=True)
+        client.connection.connection_pool.disconnect()
+        assert _await_gone(pid)
+
+    live = open_embedded(str(tmp_path / "live.db"))
+    live_pid = live.connection.pid
+    try:
+        live_pipe = live.connection._auryn_watchdog
+        start_and_stop("warm.db")  # first start: imports, lazily opened files
+        before = _open_fds()
+        for i in range(4):
+            start_and_stop(f"s{i}.db")
+        assert _open_fds() - before <= 1, "the owner kept a pipe per stopped server"
+        assert not live_pipe.closed
+        time.sleep(1.5)  # a watchdog that saw EOF would be stopping the server by now
+        assert _alive(live_pid)
+        assert live.select_graph("g").query("RETURN 1").result_set == [[1]]
+    finally:
+        with contextlib.suppress(Exception):
+            live.connection.shutdown(nosave=True)
+        _kill(live_pid)
+
+
+def test_pruning_closes_only_the_pipes_of_servers_that_are_gone(monkeypatch):
+    """A pipe is closed only once its server's pid no longer exists; a running server's never is."""
+    from auryn.core import embedded_watchdog as w
+
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    names = ("live", "gone")
+    ends = {name: os.pipe() for name in names}
+    pipes = {name: os.fdopen(ends[name][1], "wb") for name in names}
+    try:
+        monkeypatch.setattr(w, "_ARMED", [(live.pid, pipes["live"]), (gone.pid, pipes["gone"])])
+        w._prune()
+        assert pipes["gone"].closed and not pipes["live"].closed
+        assert w._ARMED == [(live.pid, pipes["live"])]
+    finally:
+        live.kill()
+        live.wait()
+        for name in names:
+            pipes[name].close()
+            os.close(ends[name][0])
+
+
+def test_a_watchdog_whose_server_is_gone_does_nothing_on_eof(tmp_path):
+    """The owner closes a pipe once its server's pid is gone; the watchdog then has nothing to stop,
+    even if a socket file is (again) at the named path."""
+    from auryn.core import embedded_watchdog as w
+
+    sock = tmp_path / "redis.socket"
+    sock.write_text("")
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    assert w._named_gone(f"{sock}\t\t{gone.pid}\n".encode())
+    assert not w._named_gone(f"{sock}\t\t{os.getpid()}\n".encode())
+    assert w._named_gone(f"{tmp_path / 'none.socket'}\t\t{os.getpid()}\n".encode())
+    assert w._named_gone(b"\n")
+
+
 def _daemon(tmp_path, monkeypatch, request) -> dict:
     home = str(tmp_path / "home")
     monkeypatch.setenv("AURYN_HOME", home)

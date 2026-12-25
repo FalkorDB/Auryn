@@ -8,7 +8,8 @@ parent pid 1, and such servers piled up.
 :func:`watch` starts this file as a tiny watchdog process beside the server, before the server
 starts. Its stdin is the read end of a pipe whose write end only the owner holds. Once the server
 answers, the owner writes one line naming it (``SOCKET<TAB>PIDFILE<TAB>PID``) and keeps the pipe
-open for as long as it uses the server. The pipe reaches EOF when the owner exits for any reason,
+open for as long as it uses the server (closed on a later arm once the server is gone, #1212). The
+pipe reaches EOF when the owner exits for any reason,
 SIGKILL included. The watchdog then stops the server the way redislite's own clean shutdown does:
 ``SHUTDOWN SAVE NOW FORCE`` (the RDB is saved), with SIGTERM, then SIGKILL, as fallbacks sent only to
 a process whose command line is still the server's. It also acts once the owner's pid is gone though a forked
@@ -39,6 +40,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 # How long the server may take to save and exit after SHUTDOWN (or a SIGTERM its owner sent just
@@ -47,6 +49,24 @@ import time
 _SHUTDOWN_WAIT_S = 120.0
 _TERM_WAIT_S = 10.0
 _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n"
+
+# The owner's open pipe ends, one per server armed (with a known pid) and not yet seen gone: (pid, pipe).
+# redislite's atexit callback keeps every connection (and so a pipe tied to it) until exit, so the
+# pipes are closed here instead, on the next arm, once their server is gone (#1212).
+_ARMED: list[tuple[int, object]] = []
+_ARMED_LOCK = threading.Lock()
+
+
+def _reset_after_fork() -> None:
+    """A forked child gets a fresh lock (one a thread held at the fork would never be released) and
+    no pipes: they are its parent's, and stay open in the parent whatever the child does."""
+    global _ARMED_LOCK
+    _ARMED_LOCK = threading.Lock()
+    _ARMED.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 # ── owner side ───────────────────────────────────────────────────────────────
@@ -86,17 +106,39 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
     if proc is None:
         return
     started = bool(getattr(connection, "redis_dir", None))  # redislite sets it only when it starts one
-    line = f"{connection.socket_file}\t{connection.pidfile}\t{connection.pid or 0}\n" if started else "\n"
+    pid, pidfile = (connection.pid or 0, connection.pidfile or "") if started else (0, "")  # pid: read once
+    line = f"{connection.socket_file}\t{pidfile}\t{pid}\n" if started else "\n"
     try:
         proc.stdin.write(line.encode())
         proc.stdin.flush()
     except (OSError, ValueError):
         started = False
     _reap(proc)
+    _prune()
     if started:
         connection._auryn_watchdog = proc.stdin
+        if pid:  # its watchdog knows the server's pid and command line: closing after it is gone is safe
+            with _ARMED_LOCK:
+                _ARMED.append((pid, proc.stdin))
     else:
         release(proc)
+
+
+def _prune() -> None:
+    """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
+    Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
+    pipe is closed only once no process has its server's pid. One whose pid still answers (a zombie,
+    or a later process given that pid) is kept: at worst a pipe stays open longer."""
+    with _ARMED_LOCK:
+        kept, gone = [], []
+        for entry in _ARMED:
+            (kept if _alive(entry[0]) else gone).append(entry)
+        _ARMED[:] = kept
+    for *_, pipe in gone:
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
 
 def release(proc: subprocess.Popen | None) -> None:
@@ -140,8 +182,8 @@ def _await_owner(owner: int) -> tuple[bytes, str] | None:
         ready, _, _ = select.select([fd], [], [], 1.0)
         if ready:
             chunk = os.read(fd, 4096)
-            if not chunk:
-                return data, command
+            if not chunk:  # the owner is gone, or closed the pipe of a server it saw gone (#1212)
+                return None if b"\n" in data and _named_gone(data) else (data, command)
             data += chunk
         if not _alive(owner):
             return data, command
@@ -149,9 +191,15 @@ def _await_owner(owner: int) -> tuple[bytes, str] | None:
             named = _parse(data.split(b"\n", 1)[0])
             if named and named[2] and not command:
                 command = _command(named[2])
-            # a killed server leaves its socket file behind, but not its process
-            if not named or not os.path.exists(named[0]) or (named[2] and not _alive(named[2])):
+            if _named_gone(data):
                 return None
+
+
+def _named_gone(data: bytes) -> bool:
+    """Whether the server the owner named is gone (or none was named). A killed server leaves its
+    socket file behind, but not its process."""
+    named = _parse(data.split(b"\n", 1)[0])
+    return not named or not os.path.exists(named[0]) or bool(named[2] and not _alive(named[2]))
 
 
 def _target(data: bytes, registry: str, before: str) -> tuple[str, str, int] | None:
