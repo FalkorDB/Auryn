@@ -320,7 +320,7 @@ def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = froz
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             cls.class_attrs.append(
                 RawAttribute(stmt.target.id, ast.unparse(stmt.annotation), "class_body", True,
-                             name_line=stmt.target.lineno, name_col=stmt.target.col_offset)
+                             name_line=stmt.target.lineno, name_col=stmt.target.col_offset, bound=stmt.value is not None)
             )
         elif isinstance(stmt, ast.Assign):
             for tgt in stmt.targets:
@@ -600,7 +600,10 @@ _FIELD_USES: dict[type[ast.AST], dict[str, bool | str]] = {
     ast.List: {"elts": _ELEMENT}, ast.Tuple: {"elts": _ELEMENT}, ast.Set: {"elts": _ELEMENT},
     ast.Dict: {"keys": _ELEMENT, "values": _ELEMENT}, ast.DictComp: {"key": _ELEMENT, "value": _ELEMENT},
     ast.ListComp: {"elt": _ELEMENT}, ast.SetComp: {"elt": _ELEMENT}, ast.GeneratorExp: {"elt": _ELEMENT},
-    ast.IfExp: {"body": _OPERAND, "orelse": _OPERAND}, ast.BoolOp: {"values": _OPERAND},
+    ast.IfExp: {"test": False, "body": _OPERAND, "orelse": _OPERAND}, ast.BoolOp: {"values": _OPERAND},
+    # a value tested or thrown away: `if [fn]:`, `assert [fn]`, a bare `[fn]`
+    ast.If: {"test": False}, ast.While: {"test": False}, ast.Assert: {"test": False, "msg": False},
+    ast.Expr: {"value": False},
     ast.BinOp: {"left": _OPERAND, "right": _OPERAND},
     ast.Compare: {"left": False, "comparators": False}, ast.Subscript: {"slice": False},
     ast.UnaryOp: {"operand": False}, ast.FormattedValue: {"value": False},  # `not x`, f"{x}": never x itself

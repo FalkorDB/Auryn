@@ -59,6 +59,8 @@ _NOT_HANDED_ON = [
     "x: o[[fn], fn] = 1", "return fn.__name__", "return f'{fn}'", "del o[fn]", "fn", "return not fn",
     "return o if fn else None", "x = '%s' % fn", "return o - fn", "run(fn * 2)",
     "return fn and o", "return o and fn and o", "x = fn and [o]",
+    "if [fn]:\n        pass", "while [fn]:\n        break", "assert [fn]", "assert o, [fn]", "[fn]", "(fn, o)",
+    "return o if [fn] else None",
     "return not [fn]", "return not {'k': fn}", "return not [[fn], o]", "return not (o or [fn])",
     "return f'{[fn]}'", "return f'{(o, {fn})}'", "return f'{o:{[fn]}}'",
 ]
@@ -386,10 +388,14 @@ def test_a_method_replacing_a_property_is_handed_on(tmp_path, engine):
 
 
 @pytest.mark.parametrize("engine", ["inline", "precomputed"])
-def test_a_method_the_class_body_then_assigns_is_not_handed_on(tmp_path, engine):
-    items = _resolve({"m.py": "class View:\n    def close(self): pass\n    close = 1\n\n"
+@pytest.mark.parametrize("after,handed_on", [
+    ("close = 1", False), ("close: int = 1", False), ("close: object", True),  # an annotation alone assigns nothing
+])
+def test_a_method_the_class_body_then_assigns_is_not_handed_on(tmp_path, engine, after, handed_on):
+    items = _resolve({"m.py": f"class View:\n    def close(self): pass\n    {after}\n\n"
                               "    def go(self, run):\n        run(self.close)\n"}, tmp_path, engine)
-    assert _refs(items, "m.class.view.method.go(self,run)") == {}
+    expected = {"m.class.view.method.close(self)": [6]} if handed_on else {}
+    assert _refs(items, "m.class.view.method.go(self,run)") == expected
 
 
 @pytest.mark.parametrize("engine", ["inline", "precomputed"])

@@ -200,7 +200,7 @@ class _Index:
         # a name the class body assigns after a def of it (`close = 1`) is no longer that method
         assigned = {}
         for attr in cls.class_attrs:
-            if attr.defined_in == "class_body":
+            if attr.defined_in == "class_body" and attr.bound:
                 assigned[attr.name] = max(assigned.get(attr.name, 0), attr.name_line)
         for method in cls.methods:
             mid = ids.method_id(cls_id, method.name, [p.name for p in method.params])

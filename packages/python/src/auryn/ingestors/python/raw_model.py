@@ -53,6 +53,7 @@ class RawAttribute:
     is_classvar: bool
     name_line: int = 0
     name_col: int = 0
+    bound: bool = True  # False for an annotation alone (`close: Callable`): it declares, it assigns nothing
 
 
 @dataclass
