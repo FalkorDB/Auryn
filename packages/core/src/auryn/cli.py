@@ -1306,10 +1306,16 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "each runner; languages no list covers are still guessed from names.")
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
+@click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
+              help="Also write, into DIR, a pytest plugin (auryn_select.py, standard library only) with the "
+                   "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
+                   "the tests where Auryn isn't installed: `PYTHONPATH=DIR pytest -p auryn_select <the files>`. "
+                   "pytest collects the files and the plugin keeps only the selected tests, so a module "
+                   "skipped at import is reported as skipped. Empty lists when every test must run.")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, project, host, port, username, password, ssl) -> None:
+              test_list_format, pytest_plugin, project, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
@@ -1487,6 +1493,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if listed is not None and sel.unlisted_tests:
         click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
+    if pytest_plugin:
+        _write_pytest_plugin(pytest_plugin, [] if sel.run_all else sorted(sel.tests))
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
         rows = [(ids, secs) for tid, ids, secs in graph.ro_query(
@@ -1513,6 +1521,23 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _write_pytest_plugin(dest: str, ids: list[str]) -> None:
+    """`tests-for --pytest-plugin DIR`: the selection plugin, the ids and their Python test files, in
+    DIR. A name that isn't UTF-8 is written as its own bytes, as the ids are printed."""
+    import shutil
+
+    from auryn.core import auryn_select
+
+    try:
+        os.makedirs(dest, exist_ok=True)
+        shutil.copyfile(auryn_select.__file__, os.path.join(dest, "auryn_select.py"))
+        for name, lines in ((auryn_select.TESTS_FILE, ids), (auryn_select.TEST_FILES_FILE, auryn_select.selected_files(ids))):
+            with open(os.path.join(dest, name), "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+                fh.writelines(f"{line}\n" for line in lines)
+    except OSError as e:
+        raise click.ClickException(f"--pytest-plugin: can't write to {dest}: {e}") from e
 
 
 def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str, float]:

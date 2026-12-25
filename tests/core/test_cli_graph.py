@@ -159,6 +159,45 @@ def test_tests_for_from_the_merge_base(monkeypatch, graph, tmp_path):
     assert sorted(plain.stdout.split()) == ["tests/test_lib.py::test_a", "tests/test_lib.py::test_b"]  # main's own change undone shows up too
 
 
+def test_tests_for_writes_the_pytest_selection_plugin(monkeypatch, graph, tmp_path):
+    """--pytest-plugin DIR: the plugin, the selection and its test files, for a job without Auryn
+    (#1216); empty lists when every test must run."""
+    root = tmp_path / "r"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    lib = "def a():\n    return 1\n\n\ndef b():\n    return 2\n"
+    (root / "pkg" / "lib.py").write_text(lib)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import a, b\n\n\ndef test_a():\n    a()\n\n\ndef test_b():\n    b()\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    base = repo.head.commit.hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"pkg/lib.py": {2}},
+                                         "tests/test_lib.py::test_b": {"pkg/lib.py": {6}}})
+    (root / "pkg" / "lib.py").write_text(lib.replace("return 1", "return 10"))
+    repo.git.commit("-am", "edit a", author="T <t@example.com>")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    sel = tmp_path / "sel"
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD",
+                                       "--pytest-plugin", str(sel)])
+    assert res.exit_code == 0, res.output
+    assert res.stdout.split() == ["tests/test_lib.py::test_a"]
+    assert (sel / "auryn_tests.txt").read_text() == "tests/test_lib.py::test_a\n"
+    assert (sel / "auryn_test_files.txt").read_text() == "tests/test_lib.py\n"
+    assert "def pytest_collection_modifyitems" in (sel / "auryn_select.py").read_text()
+    (root / "pyproject.toml").write_text("[project]\nname = 'r'\n")  # a build file: every test runs
+    repo.git.add(A=True)
+    repo.git.commit("-m", "build", author="T <t@example.com>")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD",
+                                       "--pytest-plugin", str(sel)])
+    assert res.exit_code == 3, res.output
+    assert (sel / "auryn_tests.txt").read_text() == "" and (sel / "auryn_test_files.txt").read_text() == ""
+
+
 def test_tests_for_reads_the_head_commit_not_the_checkout(monkeypatch, graph, tmp_path):
     """--base/--head: the new side is read from --head through git, whatever is checked out. An
     import added for a changed function selects only that function's tests, even with the old commit
