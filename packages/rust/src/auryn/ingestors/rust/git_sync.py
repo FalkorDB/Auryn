@@ -215,6 +215,9 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
                 yield item  # structure, external CALLS, uncovered callables pass through
         yield from deep.edges
 
+    if cargo_model is None:
+        cargo_model = _read_cargo_model(source, target_sha)
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     # Freshness guard before the write (see `moved`): discard a stale revision rather than clobber a
     # newer one. Narrows but doesn't fully close the write-time TOCTOU -- a transactional conditional
     # write is a shared two-phase concern for a follow-up.
@@ -224,9 +227,6 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
-    if cargo_model is None:
-        cargo_model = _read_cargo_model(source, target_sha)
-    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
     # Atomically stamp depth="deep" only if the graph is STILL at this commit -- a single guarded write

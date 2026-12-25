@@ -270,13 +270,13 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
             yield item
         yield from deep.edges
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("typescript deep pass: graph moved to %s while analyzing %s; discarding stale result",
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
-    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=files_parsed,
                     files_cached=files_cached, broken=plan.broken, diff_extern_edges=not is_upgrade)
     # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if), so the

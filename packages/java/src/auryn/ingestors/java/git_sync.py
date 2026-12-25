@@ -195,13 +195,13 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             yield item
         yield from deep.edges
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     live = moved()  # freshness guard before the write: discard a stale revision rather than clobber a newer one
     if live is not None:
         logger.warning("java deep pass: graph moved to %s while analyzing %s; discarding stale result",
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
-    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
     writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic guarded bump
