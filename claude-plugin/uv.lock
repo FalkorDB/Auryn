@@ -48,43 +48,43 @@ wheels = [
 
 [[package]]
 name = "auryn-bash"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6b/1e/390a5a155c554d703e6ef45235faed6dddc1100feb04ccc2f6d83849d822/auryn_bash-1.9.2.tar.gz", hash = "sha256:3a80ebe39b556a19ee4c287e1d0b82f0e55302b22fc5a6c00a6c289c0510e5e3", size = 17004, upload-time = "2026-12-24T09:53:38.482Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/7b/2d174d5bffad2d21a94bccc38eca9ea68abf406f06e33fdc1aacb6263603/auryn_bash-1.9.5.tar.gz", hash = "sha256:080c4394b19b1405997ab9474860ca331b5b57e8ea4eff16e84e9cd2ab4fed42", size = 17005, upload-time = "2026-12-24T17:13:41.703Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/89/32fea1c0d7b5614d289517ea3492fe4ebb7134a5cdeccf6f7367201c582d/auryn_bash-1.9.2-py3-none-any.whl", hash = "sha256:6cacb10abcc824d547f64b63935f7158c922f17a7d4ef4bc0b3306e29f37e089", size = 21715, upload-time = "2026-12-24T09:53:11.329Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/f7/4ed39e25736de973f5f99b3934552048899a0c1cee2bf3318960e1633b15/auryn_bash-1.9.5-py3-none-any.whl", hash = "sha256:6e6f6c4b7c51c1dfb56c1532fd84ea3db7ebccb10567ac8d55131c9242c63fdd", size = 21713, upload-time = "2026-12-24T17:13:13.378Z" },
 ]
 
 [[package]]
 name = "auryn-c"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-c" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c8/47/e6954936b7cdf9fdca72ef0b60de84379547f514f4a542bdbc6d19469d79/auryn_c-1.9.2.tar.gz", hash = "sha256:db7e53b50524efdeea72a1e1f24f8577af4c390a0b5745f3f1b1a08955643aff", size = 25928, upload-time = "2026-12-24T09:53:38.985Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7c/c1/3be0b317bd3a68c063fed1e675d9ee8e489058139ade51574c8930153c48/auryn_c-1.9.5.tar.gz", hash = "sha256:8e89909c3766d42049156e13d653cc62c53af378b6dc7e5829b5d63cf86411d9", size = 25929, upload-time = "2026-12-24T17:13:42.261Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/1c/c2a2d681977c0056de7f1547f1318ec63176fd55795d4426d2d9aa7c100e/auryn_c-1.9.2-py3-none-any.whl", hash = "sha256:5d70b90c87eb5cfcbe9505d9f4474a9620da01157bf4f430165b294444c25871", size = 30735, upload-time = "2026-12-24T09:53:12.321Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/f0/1441f9f79e19ddacb5a286610119b434c3d79015c85456ca924fcfcb8c90/auryn_c-1.9.5-py3-none-any.whl", hash = "sha256:88c349bc13df957ccf98d00a3876f8f0d2c1485e06ce14cedbabb12504d43fdd", size = 30733, upload-time = "2026-12-24T17:13:14.391Z" },
 ]
 
 [[package]]
 name = "auryn-ci"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/fb/50c1ffd29f6960df2bbed5ffce9289b2c61766b653824f7d27793c5e34a5/auryn_ci-1.9.2.tar.gz", hash = "sha256:d039499079dac0cf9f290e59b1c97aa48c7eb8ca7fc2155cba037ed79d959a1b", size = 10289, upload-time = "2026-12-24T09:53:39.622Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/7d/c6b41bf266dca2873e8ec6c8513af646196c1a308d849bd966403262c22c/auryn_ci-1.9.5.tar.gz", hash = "sha256:ef197ca7cc792677522c2cf541ed45ec83799356fad10e5278907320def5c5c9", size = 10289, upload-time = "2026-12-24T17:13:42.835Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/8f/c854f9c0894138c269f6825fbeabeabf6df8885563f4e495b2e6f5488b03/auryn_ci-1.9.2-py3-none-any.whl", hash = "sha256:07ba043d929aa46cfd84e10808a34131e2bbbc0cd3f281d0bcb9626a517c883a", size = 13947, upload-time = "2026-12-24T09:53:13.211Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/15/ade80f37fb2fb3a1e6f35ea0677d6e98c34120a253a447c2a1c9c2bb2d97/auryn_ci-1.9.5-py3-none-any.whl", hash = "sha256:8cd0363380d0c4454c13e826f188ee2e2a268ab79e9f1ed4c0e7c8f828050231", size = 13947, upload-time = "2026-12-24T17:13:15.352Z" },
 ]
 
 [[package]]
@@ -101,7 +101,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "falkordb-auryn", extras = ["embedded"], specifier = "==1.9.2" },
+    { name = "falkordb-auryn", extras = ["embedded"], specifier = "==1.9.5" },
     { name = "fastembed", specifier = ">=0.4" },
     { name = "onnxruntime", marker = "sys_platform != 'darwin'", specifier = ">=1.32" },
     { name = "onnxruntime", marker = "sys_platform == 'darwin'", specifier = "<1.20" },
@@ -110,20 +110,20 @@ requires-dist = [
 
 [[package]]
 name = "auryn-compose"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4d/22/58a8c692786c45b2ca08357096b532f9ab0d7e8fb9410dd95c1b87c9b6a2/auryn_compose-1.9.2.tar.gz", hash = "sha256:4361725dc0ab5c5aa6366d1d6953cd432c77fd4cbae93e88e513662e2992b817", size = 9967, upload-time = "2026-12-24T09:53:40.136Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/f5/986aabc5d2cf2036e13e8985017e21eb0c414880d35f76da5eee4bc5fcda/auryn_compose-1.9.5.tar.gz", hash = "sha256:704a01eef91dec39f0991e83424181dca775b344232781b70b58f90294d4cb85", size = 9965, upload-time = "2026-12-24T17:13:43.307Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/09/2e/8410ee6135dc022116328c212f8d9575f13d10380833e0e908050d38c4b9/auryn_compose-1.9.2-py3-none-any.whl", hash = "sha256:2a29057eac3455a172ceee91b466aa6a4d495397d5409ec2cc1b343b186a959e", size = 13529, upload-time = "2026-12-24T09:53:14.127Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/93/d09de046c1d06a2d3d2abf1e8622f011886ec83829d75d6e788eacc40200/auryn_compose-1.9.5-py3-none-any.whl", hash = "sha256:019c35b32d7ca93f1469de7be2f2d89023775c44ca6dac42b1b33ca8f7d2698b", size = 13529, upload-time = "2026-12-24T17:13:16.187Z" },
 ]
 
 [[package]]
 name = "auryn-core"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -133,9 +133,9 @@ dependencies = [
     { name = "mcp" },
     { name = "tomli-w" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0a/fd/9ce74022a8edd16f8c389291fbdf44a414584f12591860fed92d466fb8d5/auryn_core-1.9.2.tar.gz", hash = "sha256:db20461f8c9be9ecb897498824a2e79843bf2bdd72ba1284b7d6a01cd829da7c", size = 848104, upload-time = "2026-12-24T09:53:40.678Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a6/a3/46becf16394f0f69e294de22723543077592ae26b30676c61faafa961d8b/auryn_core-1.9.5.tar.gz", hash = "sha256:2838360424269f3487e65444a054e298cdedd8a2fc280b3a487e8d1db6b208fa", size = 852284, upload-time = "2026-12-24T17:13:43.941Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/cf/d6e8c1bb34a6e99d55ad0510fbd4bc8af357c0532840ec71ce2b61c5f8b5/auryn_core-1.9.2-py3-none-any.whl", hash = "sha256:f22fbaf302ca14d680e92f017a588009a19609387849bcab0c61255edfb0cae9", size = 909302, upload-time = "2026-12-24T09:53:14.979Z" },
+    { url = "https://files.pythonhosted.org/packages/77/fd/79f83d30b084251315456d1f159d25b929e9a1edef39d2213d3b53cf3dbf/auryn_core-1.9.5-py3-none-any.whl", hash = "sha256:bcc46dc8c93c3321ffa3789b597786e21201d0d4c59cba1f7391294eab1a459d", size = 913508, upload-time = "2026-12-24T17:13:17.078Z" },
 ]
 
 [package.optional-dependencies]
@@ -145,21 +145,21 @@ embedded = [
 
 [[package]]
 name = "auryn-cpp"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-cpp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/be/92/fe133e2f91bb0a739a125950622b93b1548cf561248e9fa27b0d0008bed3/auryn_cpp-1.9.2.tar.gz", hash = "sha256:d6cf36aebe99e4a9927d663f580f77430c9eb515308963c1093522a29c20ae59", size = 61307, upload-time = "2026-12-24T09:53:41.463Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/d0/c96ed40766f6b1c177de7f69335b4ab09d3643ab69530834d8b0f0c2e8f0/auryn_cpp-1.9.5.tar.gz", hash = "sha256:8a1a7a7708e34a736c408508e5e80d02bd4b8e3c83e98c9a7698d48b35d8dc54", size = 61299, upload-time = "2026-12-24T17:13:44.711Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6b/f2/e7e927db5b4917c3b7b276e6f6d0cc9f0b4764d576a71500ae8a99c4ae1a/auryn_cpp-1.9.2-py3-none-any.whl", hash = "sha256:bd1e80172349d2054a2f54c17534cd2859e8db6f6b953622d15ec05bc646e2a2", size = 66995, upload-time = "2026-12-24T09:53:16.063Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/f5/2bcb490c8866e3b663f1863c7fcc5cd7a8abbc2aa598fe28fd2bfb16d33e/auryn_cpp-1.9.5-py3-none-any.whl", hash = "sha256:0378ff207a9bba15e5f14f202626e1ea96dfc30c0a898fb2ad23d159c97e1c0c", size = 66983, upload-time = "2026-12-24T17:13:18.184Z" },
 ]
 
 [[package]]
 name = "auryn-csharp"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
@@ -167,14 +167,14 @@ dependencies = [
     { name = "tree-sitter" },
     { name = "tree-sitter-c-sharp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bf/62/c8b7a1723b84875de00a6cf5be93e4af9729499042c4dfe7809901805db5/auryn_csharp-1.9.2.tar.gz", hash = "sha256:64bc8628e16aff36e1b01947cd26ce774a0b03cfcaa06a52082995bf25904f8f", size = 71800, upload-time = "2026-12-24T09:53:42.036Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/12/c463fabe7059d7b9f3773093f19dcf11b0eb44a7b7ce04c69bb287a2f61d/auryn_csharp-1.9.5.tar.gz", hash = "sha256:d18c598ec2f7f6c340c4ebf3c8caf99bf2efe425c009951728635862df626350", size = 71799, upload-time = "2026-12-24T17:13:45.5Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/8e/f69fa125dafdd2ba07b5cc94c9425bb964d17223cb444e76b76e3f5b34dc/auryn_csharp-1.9.2-py3-none-any.whl", hash = "sha256:db6be47d84df7efbc40c939c1d703c2d99f0cee0f7debab4fdbf5f800439f690", size = 81137, upload-time = "2026-12-24T09:53:16.919Z" },
+    { url = "https://files.pythonhosted.org/packages/df/80/3312b5270501b0178ed4e13109bbbf569b7a6f5534bbd0138b0e55d71eea/auryn_csharp-1.9.5-py3-none-any.whl", hash = "sha256:2a217092abc36d58cb0d286e981c4c5cca825026b41432ac040f82a145447027", size = 81130, upload-time = "2026-12-24T17:13:19.042Z" },
 ]
 
 [[package]]
 name = "auryn-cuda"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
@@ -182,181 +182,181 @@ dependencies = [
     { name = "tree-sitter" },
     { name = "tree-sitter-cuda" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/5c/01cfe79124bd67dce7c920a673fe9ffed82a5f1f37ee69054320eb07f321/auryn_cuda-1.9.2.tar.gz", hash = "sha256:0767ede4627bf0e60eff538ba20714747d17d41835b615078a660415c9fa5607", size = 11230, upload-time = "2026-12-24T09:53:42.635Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/bc/dd51ded6fa3c8045a6f5894573414a8b635db6108c0f6534d2307f54ad45/auryn_cuda-1.9.5.tar.gz", hash = "sha256:103d89079fe1f227da4bf593f0c0402d2b57224e4a145f9a70a89fdf30162e3d", size = 11231, upload-time = "2026-12-24T17:13:46.034Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/10/9ce9d682533a92fccd9a41ae62bfd8b20baebe115ea9fb50082a84e08d59/auryn_cuda-1.9.2-py3-none-any.whl", hash = "sha256:f9c817f5a3e46006d42a7b57654028e20ca983ca557c088c6d4c84eea7ecdc2e", size = 14823, upload-time = "2026-12-24T09:53:17.697Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/fb/77338977ce3a2454fd8db3442fd8108631ab6c6bf3d9243dded50aa263c2/auryn_cuda-1.9.5-py3-none-any.whl", hash = "sha256:b63b7c1fbb674f8ff2e95fafff8898f615ef00a1de4d4c77b6a1bc3c80c80b5f", size = 14826, upload-time = "2026-12-24T17:13:19.98Z" },
 ]
 
 [[package]]
 name = "auryn-docker"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d1/69/e34c808366b030205c3c4477bea11945f4813718b6d5c39223bc26f38658/auryn_docker-1.9.2.tar.gz", hash = "sha256:bc26193a0ddfd8aa80bd9fb83062daf0b3f34d83b62a35fa220ca5d978ec5dd8", size = 14884, upload-time = "2026-12-24T09:53:43.294Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d4/da/16d24820bea3f37fadfb6aeb7b64dbd749b5ad08a7d0b2b86a335cd33057/auryn_docker-1.9.5.tar.gz", hash = "sha256:99eaa7ea3248b3216770fb1c7817c0bdfe15678e54144a869f54796d19bdc68f", size = 14886, upload-time = "2026-12-24T17:13:46.538Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/bb/8c06fe7a4382b3464df4275258ac95a5d51522d0d6be6e9f0a7f07a1d50d/auryn_docker-1.9.2-py3-none-any.whl", hash = "sha256:0c1aab9e1f7eb1d053b5e6e72b7c1117ba545f67fecf9af42a7fc2bfbdd6476f", size = 19105, upload-time = "2026-12-24T09:53:18.47Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/44/7c1ebbf8f11b6410f980aeb4837dde75bab0ff970f628c13d5ea13dd2566/auryn_docker-1.9.5-py3-none-any.whl", hash = "sha256:326997824de663c321440560740932b84ea395db7c5deceaa33136b5e408b066", size = 19105, upload-time = "2026-12-24T17:13:20.918Z" },
 ]
 
 [[package]]
 name = "auryn-events"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cf/da/2d5f0bdd503165170300f70cdd6602b40cc40ce8468a973a755ab261bcf1/auryn_events-1.9.2.tar.gz", hash = "sha256:4d28a641803765fe90de72ec094cc0a46ef13a24e93471d7616ca21c2dbbd904", size = 9749, upload-time = "2026-12-24T09:53:43.87Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/85/03/f0926924d7b1057bd8a29a206230ff52a995cbe1d8d40ab80a35db0ec2d5/auryn_events-1.9.5.tar.gz", hash = "sha256:362b2d980fee05e873beb1503e6d707f9b3c4a5ef586b7281fa70c009cdd5d31", size = 9747, upload-time = "2026-12-24T17:13:47.232Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/56/2d/82c06753d2f490a0aa5012061a3c2b819f02eda34f6a89219777fea72da4/auryn_events-1.9.2-py3-none-any.whl", hash = "sha256:22a37966a14a22932cb1f3cc432b37c1969ec5e8e3f04864482ac6a0f36b331a", size = 10398, upload-time = "2026-12-24T09:53:19.262Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/25/26ad7cd93c09001369bdb0fefe93290f3a78247d2362fc1f9f27614e28f8/auryn_events-1.9.5-py3-none-any.whl", hash = "sha256:3444b196c9cd6b010ca2e4a3c835a1cba5d233b84f4e4b7bf8541a97ccafd749", size = 10397, upload-time = "2026-12-24T17:13:21.714Z" },
 ]
 
 [[package]]
 name = "auryn-go"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-go" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/9d/1c71fde601593f71aa5962daa49c9ee5eecba877a6bdd5ea2179c373ba04/auryn_go-1.9.2.tar.gz", hash = "sha256:2387bcf5b8c64137b761716cff0a8013686004a68381815a6790ef3c814a9a64", size = 63753, upload-time = "2026-12-24T09:53:44.621Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b1/b6/e4098d1ba4ab355f54e95bc1763661fef5f88b3cd260cd37031623b8a724/auryn_go-1.9.5.tar.gz", hash = "sha256:123c0f71ebd787d9e703ab494566083f5897c280b7a4a62b8ec36e078809ff76", size = 63757, upload-time = "2026-12-24T17:13:47.746Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0f/5b/b9ea5007607e41adf9c3d067ef44388ca7188a539c6bc98868cb7fa396b2/auryn_go-1.9.2-py3-none-any.whl", hash = "sha256:04fdf3f7f47bde3ac8cb9057fb6195a036327fc1c9542612763409c751725f71", size = 70648, upload-time = "2026-12-24T09:53:20.207Z" },
+    { url = "https://files.pythonhosted.org/packages/61/5a/dcf29c04647b3310075a9290cc0695a83aa82ab1c695bec1479577065b93/auryn_go-1.9.5-py3-none-any.whl", hash = "sha256:58a4d8255f5e632ab65405f4f49381097066358fb3c02cadd662c5cc5cd4f2ea", size = 70647, upload-time = "2026-12-24T17:13:22.492Z" },
 ]
 
 [[package]]
 name = "auryn-graphql"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/3a/869676330c2346015a497a3cda85cff9b92287a56eaa92ccc8e099f58408/auryn_graphql-1.9.2.tar.gz", hash = "sha256:23c0ab0066c41c06ce6caa4ccd43e1313af96cb9749d348a68f8dec03fa8ea18", size = 17442, upload-time = "2026-12-24T09:53:45.33Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a6/77/d0d197390d49da6455c42bf46ea5510571f6079ba13603d34ab6db8ad757/auryn_graphql-1.9.5.tar.gz", hash = "sha256:aac7965ffb64e36ff0fd4957f289dd25140dfa2f35e0ba0e24d9a690d40415f5", size = 17441, upload-time = "2026-12-24T17:13:48.564Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/05/d0/77633b95730f1534d54277bbb78f73349a74c5a552a55a9c28d207f15fb0/auryn_graphql-1.9.2-py3-none-any.whl", hash = "sha256:d5e00ae459ffd187e7b930e5bb574a77ec5eb6faa5a6c1f59f39cb2e579156d3", size = 18185, upload-time = "2026-12-24T09:53:21.024Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/9f/1336e74afb1a6f19d6679f3aeef1e18da76a7addb756a60599fad9bf7828/auryn_graphql-1.9.5-py3-none-any.whl", hash = "sha256:6c5a578524667081a1dedcfafa03ee74e20f51546dbdc68383d6d37732a80348", size = 18183, upload-time = "2026-12-24T17:13:23.305Z" },
 ]
 
 [[package]]
 name = "auryn-grpc"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/00/c9/8e1e82d2ab3301b848b68aa8d93fce86262b8f04e109d14504e7abc6c50e/auryn_grpc-1.9.2.tar.gz", hash = "sha256:ec1cb428162f73255bb8093a7001d620dd43e88b7ea973b7681e7c39fb1c6b75", size = 12455, upload-time = "2026-12-24T09:53:45.856Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e4/f7/7da51fb6295aa485173b831e17afa4af36823cb3d765aec53e872d33309d/auryn_grpc-1.9.5.tar.gz", hash = "sha256:db818da8495441e312c9612d63911d1643367d6f8a661068a7cd4294aeb017e8", size = 12455, upload-time = "2026-12-24T17:13:49.112Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2f/e2/1bd1906336a93f3bbfd9c8c78a72558c3d5f267449a6de0d7e5a6c7c01f5/auryn_grpc-1.9.2-py3-none-any.whl", hash = "sha256:736cd8e12debbadc48229f2f68775d4870ca4627a4e182a220cbf97aef543a19", size = 13409, upload-time = "2026-12-24T09:53:21.908Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/2a/2b6d644b898aecfd5d0654555f90f88406742ad7353517992bfef3f1e22c/auryn_grpc-1.9.5-py3-none-any.whl", hash = "sha256:8fe28fc816feb95c5a6a77b2a415c74ddfd07abeb82db917b8dcf82881c3ea41", size = 13406, upload-time = "2026-12-24T17:13:24.141Z" },
 ]
 
 [[package]]
 name = "auryn-helm"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f9/f1/a2be0482665c79b184e043984d838db86d2a2e1103f3d168b013c81223d3/auryn_helm-1.9.2.tar.gz", hash = "sha256:cb6877a040029d6723d6b4e03c3e505d0ea54206ea1f4f0ae25cfee30b740b11", size = 13546, upload-time = "2026-12-24T09:53:46.308Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/80/ea/3451b5875fba3786cd7d513f771106faf829bac9725aa90cccddb13ae4c6/auryn_helm-1.9.5.tar.gz", hash = "sha256:7ac10d1a06ef72931ae033a36fc16934cd295693e3251b46f331d9a8a46b51f8", size = 13549, upload-time = "2026-12-24T17:13:49.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d4/c5/758e0162596e09245c98775797c17d588e98b3216e954bfbbd96278ab054/auryn_helm-1.9.2-py3-none-any.whl", hash = "sha256:7f47f200a2e75680e96a116c45d534989b2f9366aaead5b59b1af00856d71bea", size = 18179, upload-time = "2026-12-24T09:53:22.576Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/25/74851688b05bfda0fa8cee4969bc1a6557b6408a0a7c52468468251c287c/auryn_helm-1.9.5-py3-none-any.whl", hash = "sha256:27568825956b867780423edb58686a73e7ef0552841d9dc9ad43fd02c9a3377e", size = 18176, upload-time = "2026-12-24T17:13:24.953Z" },
 ]
 
 [[package]]
 name = "auryn-http"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/47/ff7ff582d03d3fb6e31a27ae768343b1bce7bc6edf751841979e80bd4e7d/auryn_http-1.9.2.tar.gz", hash = "sha256:36925562da9c362b2ecdf0de07d524d18cbbe80bcf56fea9d533b2f71085349d", size = 8481, upload-time = "2026-12-24T09:53:46.828Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/96/172dc46b72f08df53564c39163285e2c6150708e4acc5aab6e3116a80e7d/auryn_http-1.9.5.tar.gz", hash = "sha256:9ad36a3133c7394d6be86d688be1d0ba18f1940aa79b43022d363df0632a6018", size = 8483, upload-time = "2026-12-24T17:13:50.122Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bc/11/91c7eded882e660daa36f2a526799844c9ee9e1c54c70a516ddad822ba5c/auryn_http-1.9.2-py3-none-any.whl", hash = "sha256:5fc1af63db705bc3c2eddd1afa96754512344921fa009f0253e41e1af2c2c0b5", size = 9406, upload-time = "2026-12-24T09:53:23.305Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/83/1d3290452ac88386149726020d460f2a385dada9321e1ec044f89f3a0b6d/auryn_http-1.9.5-py3-none-any.whl", hash = "sha256:506181af733706e525f9c91f75cd78babc8851bd84e62e2145affc202e87e95e", size = 9405, upload-time = "2026-12-24T17:13:25.765Z" },
 ]
 
 [[package]]
 name = "auryn-java"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-java" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/19/dc/40c06bed018b9d72c1ce63ff39be3f0d3e6d811ade66032314f0c019ff29/auryn_java-1.9.2.tar.gz", hash = "sha256:55d6f78123df800a007fadd9d7a910a6921ca2f3af9d21d021e0d0f478f6e7f9", size = 52597, upload-time = "2026-12-24T09:53:47.318Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/46/78/489ab27d88a0460566f0733154919a9f1922401b038192242790d94d0faa/auryn_java-1.9.5.tar.gz", hash = "sha256:ce87cbee94219a881d5e3cd784ebaeea18d492bc40194a229f24c883585ce769", size = 52593, upload-time = "2026-12-24T17:13:50.679Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bc/4f/f0ca921b072dcab365802006aa2603f412b735ac7f976c70bb98062eddc5/auryn_java-1.9.2-py3-none-any.whl", hash = "sha256:036cce2551e68552d6bf649621e3fb91444d739cd7b9ffcf9e45c72f1def71e5", size = 59770, upload-time = "2026-12-24T09:53:24.025Z" },
+    { url = "https://files.pythonhosted.org/packages/13/eb/3a7e897835237483bdbd3cd67ce649b7adb591cf73ffd6ea08665cdac5f3/auryn_java-1.9.5-py3-none-any.whl", hash = "sha256:199e0af7613320a439c4a7a3345b14a7c2babb56dcfa93a803c206ef70fc8df1", size = 59770, upload-time = "2026-12-24T17:13:26.52Z" },
 ]
 
 [[package]]
 name = "auryn-julia"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-julia" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/a4/ad6cd00a08e662dbad62be60e2d7bc21e47ac46de0833a6a6ff30e7534aa/auryn_julia-1.9.2.tar.gz", hash = "sha256:eabf481b983fd92dc3ef0a40ab34e89de9ab6a63369a08b3f7b6aa9e5aa09e9e", size = 18412, upload-time = "2026-12-24T09:53:47.895Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/02/4f814670418f0b0beb36fd015415c72a3aa5f1320e7dbe6a66bad851b7fc/auryn_julia-1.9.5.tar.gz", hash = "sha256:0f97acc8469ba35ad67896c5ccaeba0e9625fdf5892869a76a3f9e7507f417b7", size = 18413, upload-time = "2026-12-24T17:13:51.404Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c0/5b/625d6f1d864aa6d608356f31db716c6666c16efda2f3b9bfcb5300438920/auryn_julia-1.9.2-py3-none-any.whl", hash = "sha256:0db84b65ca2708612cd0a23eb7c3b03832da7f6f127d2ec97d69b32bfc702d42", size = 22372, upload-time = "2026-12-24T09:53:24.901Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/15/c588aefbee96f6861632ea780f1a653dc7b17b65d429cf75156ba90a1a98/auryn_julia-1.9.5-py3-none-any.whl", hash = "sha256:ad5a0871932be6cb7ae63c61b0d24a4caf180fa03e4ca674d521fcb5d89609ea", size = 22370, upload-time = "2026-12-24T17:13:27.393Z" },
 ]
 
 [[package]]
 name = "auryn-k8s"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cd/65/bdd6bc32ae184b716cf31af7f1a06ce3b6cfe38079d4a83ee84e73c101dd/auryn_k8s-1.9.2.tar.gz", hash = "sha256:5151bba1f838e13a81904658373a6962e854a38f0605e0103989936947d5b932", size = 11160, upload-time = "2026-12-24T09:53:48.403Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7e/4f/dbb4bcba186e2a056431cfdc6a65253a89adf3c2490d4d4e7997e14c0ae8/auryn_k8s-1.9.5.tar.gz", hash = "sha256:f19aec91b22fe91ead39e1e98c8350a10b6bb6fe89e2b636d77ff237ec7eda84", size = 11161, upload-time = "2026-12-24T17:13:52.066Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/93/c3/def41bc671b7d99c6360fdf03279d8931e771825575e475c898a1ca12836/auryn_k8s-1.9.2-py3-none-any.whl", hash = "sha256:ce4a5d8ab2d16820e3ae976cff4a2ebcb6121cffb41447b7c77f5b6c441f06f2", size = 14860, upload-time = "2026-12-24T09:53:25.649Z" },
+    { url = "https://files.pythonhosted.org/packages/82/ed/152dff4497187c67436878f86dcf15b08bd17c3a915b80fa67371b324abc/auryn_k8s-1.9.5-py3-none-any.whl", hash = "sha256:236f403c89f027ebdfee8c5219f33466a4c17c7df939f819938f9dc9414b6110", size = 14858, upload-time = "2026-12-24T17:13:28.143Z" },
 ]
 
 [[package]]
 name = "auryn-kotlin"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-kotlin" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/29/93676578d2598234de7ffb8a05e1a4582239b3784de2c7abfda67a851402/auryn_kotlin-1.9.2.tar.gz", hash = "sha256:04212000ac324078e431412211a86c0d948e72b92764e16198fea8bdbde7115e", size = 23893, upload-time = "2026-12-24T09:53:49.123Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/b6/f8ad4daa86cbd855ab9d0d2357fb36ec407d629fbdf99364b922ecb3f03c/auryn_kotlin-1.9.5.tar.gz", hash = "sha256:e2d03c29dee198d53e20c6b3dc2a1a6d1d41269485470026d7143b0b2a853f8e", size = 23893, upload-time = "2026-12-24T17:13:52.76Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/fc/03a3c5798571a3e9335d57ca6f49970efd51b9fdad9a6de162e6b5b3dc48/auryn_kotlin-1.9.2-py3-none-any.whl", hash = "sha256:5175608b1b0b5aa71f171872c433847b04c861694bd425f7b85617048f89b1ac", size = 28449, upload-time = "2026-12-24T09:53:26.403Z" },
+    { url = "https://files.pythonhosted.org/packages/73/73/25df0a72f03893c6c3490a826dc603ec464a880f9cfaf725838365413c50/auryn_kotlin-1.9.5-py3-none-any.whl", hash = "sha256:58f0b66c9a401da982e38fe3670e92f7689c96371ae3f26a3b42c79456ceca2b", size = 28444, upload-time = "2026-12-24T17:13:28.894Z" },
 ]
 
 [[package]]
 name = "auryn-kustomize"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e0/f1/548824ff10371ed078f9473666b2bf7b4803da8bf9aaff5332f2bc0ab10f/auryn_kustomize-1.9.2.tar.gz", hash = "sha256:f6d5b42c909836fc6083f59035cf97cd0181767377fa2950661f98bbd4e1e4e8", size = 10114, upload-time = "2026-12-24T09:53:49.669Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/59/fb/041b13491c9f2169a6ff9cd2af7b0c77cddebe6600d0294131133f609807/auryn_kustomize-1.9.5.tar.gz", hash = "sha256:b1a2143039867013cc509eadf2b0f2d566841913e319830163237a8350906737", size = 10117, upload-time = "2026-12-24T17:13:53.31Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/d7/4420de8a66240e41c7f57def831b0067ce653f189c47301a4ca8a4e8b489/auryn_kustomize-1.9.2-py3-none-any.whl", hash = "sha256:7032b0246fa2d2d52cb1e918651a3aeadc717c9742b0fc7b33e2f13d1b093761", size = 14096, upload-time = "2026-12-24T09:53:27.168Z" },
+    { url = "https://files.pythonhosted.org/packages/34/c4/ebff65e490a1c0017cdc64dbab8379fb3d319691a58ad604a7f1c841df6a/auryn_kustomize-1.9.5-py3-none-any.whl", hash = "sha256:ce0cd1d59f11f3b0f7c62df30af6c1e24d741296930b4bec2aaded3d91da3d5a", size = 14093, upload-time = "2026-12-24T17:13:29.728Z" },
 ]
 
 [[package]]
 name = "auryn-lean"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2e/00/20d02369b7603835c1a98a529d8194ccc124241e4ba64b496923bc8cd2e3/auryn_lean-1.9.2.tar.gz", hash = "sha256:e0c5084fac1d6f0c9789c7a21039f22a94124d5ad8cf0fe7f0b6bfbdbf101c3f", size = 35224, upload-time = "2026-12-24T09:53:50.141Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/31/1c/b40985bce219453e55792c4e4773eeb94c9df8b722d75f6ce5eb79934594/auryn_lean-1.9.5.tar.gz", hash = "sha256:c88404f2f4a909b321d4711a60699abfcb4adf04625fa947d44920a8bdd21f6a", size = 35227, upload-time = "2026-12-24T17:13:53.874Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e8/15/9a051a1fb4c38462e4dd79782c1b37c716fc5747c48aa2eba11181652877/auryn_lean-1.9.2-py3-none-any.whl", hash = "sha256:d48f22b1c250db3b3012587f220c83ce050fa0e58c4b221b117c93c27fec6c4a", size = 41493, upload-time = "2026-12-24T09:53:27.902Z" },
+    { url = "https://files.pythonhosted.org/packages/85/2a/df9ca7207cfbfdcf1b047c9bc4fbd351b3eed6df1de1b3eb25bf7bd9fb4e/auryn_lean-1.9.5-py3-none-any.whl", hash = "sha256:6745adc47fbda9e1cd0f18eca8072783aa497e02052f01f47337f18d172c1770", size = 41492, upload-time = "2026-12-24T17:13:30.483Z" },
 ]
 
 [[package]]
 name = "auryn-oracle"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "antlr4-python3-runtime" },
@@ -365,143 +365,143 @@ dependencies = [
     { name = "click" },
     { name = "sqlglot" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b7/1d/747f51e3eb8ce76944b48056050ae7134e55a3b8e3f0b0f8c930b4114769/auryn_oracle-1.9.2.tar.gz", hash = "sha256:a2007f02a3fdfdc2a05574e18a4d05a24cc596b81791a1bea4a20aad5bc73561", size = 1251980, upload-time = "2026-12-24T09:53:50.838Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/74/51ca7698fe4a67578eb4fc63f77edc111343d433a288882aab6707ff1713/auryn_oracle-1.9.5.tar.gz", hash = "sha256:9393f6d988c8c1a64d83da58a93c8eeab530e91369ede0dd4900b0f16f024992", size = 1251981, upload-time = "2026-12-24T17:13:54.596Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/0b/633b8ee4b1e6433479b4b47b6778fbf9804a67ac494b886e761faaf4bf5a/auryn_oracle-1.9.2-py3-none-any.whl", hash = "sha256:81045705047094ebe8a90c468a8bbcaab0515fa888a56f817ae4050d4dc01b75", size = 1288500, upload-time = "2026-12-24T09:53:28.801Z" },
+    { url = "https://files.pythonhosted.org/packages/76/e4/da1adf3f39160a43e8abe36fa4fa48f736bcea97cb6d5af7a78f6a9c4935/auryn_oracle-1.9.5-py3-none-any.whl", hash = "sha256:b60806291e7e9d0a5b25c1e4d041313d5235ed8bba64346f3a6b756d0795bda2", size = 1288496, upload-time = "2026-12-24T17:13:31.377Z" },
 ]
 
 [[package]]
 name = "auryn-orm"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/41/62/9d52b544c2f11604903ddca4f02c7fe69863b7874d4c108473523d975634/auryn_orm-1.9.2.tar.gz", hash = "sha256:74b385f2c08734c7adedad8f241941caffd574639745941fa4b3bfaabec31a14", size = 7277, upload-time = "2026-12-24T09:53:51.72Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/87/ff/1b1ba980fb7dc39fa6e2760a85d289ac6de6ea45c85f1b883421097a796d/auryn_orm-1.9.5.tar.gz", hash = "sha256:c0c3d580e42e6ec32cf334b242407a3c954b712ea01435545e74b1e767a5aaea", size = 7278, upload-time = "2026-12-24T17:13:55.976Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/9e/846e9dc376e5bc22f4d3bb88d4b6529ccd0c645b24cff008f4baf9de8544/auryn_orm-1.9.2-py3-none-any.whl", hash = "sha256:97c72f9d0efe332f9a7a5abb31f1b6d56f4406455f6d57c1a7a6616bbca462d9", size = 7816, upload-time = "2026-12-24T09:53:29.911Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/3d/58e67370c56d72f537a9dab2d05195e8ff7816fd73d5e8c2645b5fd2e4d5/auryn_orm-1.9.5-py3-none-any.whl", hash = "sha256:10841897368d3ea4d6ea50274e4d0587c1dcf1791f171c509760013008d7835a", size = 7814, upload-time = "2026-12-24T17:13:32.482Z" },
 ]
 
 [[package]]
 name = "auryn-php"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-php" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8b/27/75ea268686be546f0ab6141fe03096f595c5ecc2d1c6a5a5e2e64213804d/auryn_php-1.9.2.tar.gz", hash = "sha256:0eaa5917a534b29401343411973253f17c6177845c8b01645141b79d3c651465", size = 19489, upload-time = "2026-12-24T09:53:52.201Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/4d/0938326019835eaaedfe43d37e83f0d3d533b2f4146fd5e1ff9af6a93011/auryn_php-1.9.5.tar.gz", hash = "sha256:a6e06f27f1eda02467029776336019e806f6c512b0d9b1956c06a407f214ccc0", size = 19489, upload-time = "2026-12-24T17:13:56.511Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/6a/44467af865731e527d8e2c427d02e7f9e1c8a65535864f8262587eebe9ba/auryn_php-1.9.2-py3-none-any.whl", hash = "sha256:d5bc13961b924218cbc4f057c7fe52dc2b20c7e8b4e5034b8cc70d45b6992076", size = 23462, upload-time = "2026-12-24T09:53:30.606Z" },
+    { url = "https://files.pythonhosted.org/packages/84/a9/63a7add7a802daec7e2649eb47134dd17646c8390cb9ebc909b6d23502a0/auryn_php-1.9.5-py3-none-any.whl", hash = "sha256:784d540b974920544ba9cc505ddb33965df9eeffd31b32e9cb67d2a4721690fa", size = 23461, upload-time = "2026-12-24T17:13:33.22Z" },
 ]
 
 [[package]]
 name = "auryn-python"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "jedi" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/22/6eb8fdd87df1a581e1109e2d85fa9abc4ee1c0bff21cb8bb82e8e274106d/auryn_python-1.9.2.tar.gz", hash = "sha256:616499475121738523967ac8360e777248bcf5f492b1cafd9493421d297765b6", size = 63340, upload-time = "2026-12-24T09:53:52.712Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/dc/63c7d139d569b3a82dfa6d6a03bed63d16b07347774c76c984d89f18a36b/auryn_python-1.9.5.tar.gz", hash = "sha256:2c530c271ffd4fecfc8140368fef21f8e6855e64b724d8fd4d781cc4f080be28", size = 65029, upload-time = "2026-12-24T17:13:57.042Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/bb/36b738ff11be2dc3aedef65d4340f3e93807cd0bdb1ea7b189110684a447/auryn_python-1.9.2-py3-none-any.whl", hash = "sha256:bc7253277cd75685c9a3b0149470b0f736db7cb12087f2459ab67583adc9d2f8", size = 71824, upload-time = "2026-12-24T09:53:31.533Z" },
+    { url = "https://files.pythonhosted.org/packages/48/f2/92b04d76e79a0bab2c098f37e886e09ee3b87878b2f9c7e3bb58d289b9e3/auryn_python-1.9.5-py3-none-any.whl", hash = "sha256:3812f3d140f23a5df663c4dbf6348be942d0c230baeee8005f8299f7e508f6b2", size = 73482, upload-time = "2026-12-24T17:13:34.066Z" },
 ]
 
 [[package]]
 name = "auryn-ruby"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-ruby" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ba/5c/e5dda90862d3a9dc1baea595bcc540d83e614d66740fe5d4c612aac85142/auryn_ruby-1.9.2.tar.gz", hash = "sha256:7dbc81c61d8f4c1c7e2dc50f920865d6e4562ad427b313ef77d8ec250935ece8", size = 20313, upload-time = "2026-12-24T09:53:53.279Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a6/72/d611a04471c47bc291160cd1b04d8233db2c5edfce0e4e30292d49922c8e/auryn_ruby-1.9.5.tar.gz", hash = "sha256:a9f84b23749a9e73e76bdf7f0be322fc02653dba305bbec50d6d04c5bb523ed0", size = 20313, upload-time = "2026-12-24T17:13:57.689Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/89/f9/6ed1f4d1a4d9c624efff5a4a10c34aab5db5c964bec8dc99f5f815810ee3/auryn_ruby-1.9.2-py3-none-any.whl", hash = "sha256:bbf51fa52b33e1679ba064a67a621e2c04b15efdd307831e6d900d61d25120f8", size = 24361, upload-time = "2026-12-24T09:53:32.329Z" },
+    { url = "https://files.pythonhosted.org/packages/35/68/032f79c259d927de931e8fad3f7f584d3b19e6117b75fdb1f1c0e064445f/auryn_ruby-1.9.5-py3-none-any.whl", hash = "sha256:ba1cfa222cdd802775ccb44a7eacbda56e133b980c34f0fb22218b8a2084a0b4", size = 24359, upload-time = "2026-12-24T17:13:34.902Z" },
 ]
 
 [[package]]
 name = "auryn-rust"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-rust" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/06/ef03c4e154d32dc3c2fda17a4b871d6a26f5f9bf06f82f2bdf420c59e824/auryn_rust-1.9.2.tar.gz", hash = "sha256:e9de176b551b4dfc3b876e862d0a663a2be43eb979622f7df9ec9039a59c6407", size = 85551, upload-time = "2026-12-24T09:53:53.851Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/17/dc/b1c241a2de5570dbb2515e6e0db13fdd07f1c19d66562464ba7cad57486b/auryn_rust-1.9.5.tar.gz", hash = "sha256:7b3107deb1f20f4d5f3e7295692ae57adcdab9c3dfca29f17b646c58ac79380e", size = 87892, upload-time = "2026-12-24T17:13:58.272Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/11/18/21d7037b15345d57685e0d07db02ec88ee2d6443a2af3327c9a3b532508d/auryn_rust-1.9.2-py3-none-any.whl", hash = "sha256:065866e8e5177bf7f3c5b645419033679956e3791beed1927362cc850da0db7c", size = 92420, upload-time = "2026-12-24T09:53:33.239Z" },
+    { url = "https://files.pythonhosted.org/packages/df/97/19718f7c2e40cf6e69b499e97519ad9e9c11fe4fa402c9d35422657201ec/auryn_rust-1.9.5-py3-none-any.whl", hash = "sha256:3459734390216f0f17788faee1beca96707980104859c875e69e9cca480e15bf", size = 94729, upload-time = "2026-12-24T17:13:35.702Z" },
 ]
 
 [[package]]
 name = "auryn-sql"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "click" },
     { name = "sqlalchemy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/75/74/1f21b9f186b6dcef8f3535e1b97354a85b06f3135f9e00127f83b03b2427/auryn_sql-1.9.2.tar.gz", hash = "sha256:0ee6a0d99e12cadd24875920c6aaa5facc7843594bb2d8c32ca294e67f44b376", size = 7831, upload-time = "2026-12-24T09:53:54.439Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b4/1e/5251de1a4b90a9c124eb134dac70a14612744329950a4b148ad8deb3772f/auryn_sql-1.9.5.tar.gz", hash = "sha256:ea1744774bf32f84038d0015fee7cac920cc2f7b18224171043dbb44ceab3906", size = 7829, upload-time = "2026-12-24T17:13:58.855Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/64/378de4c68da260e0a20b878ba8df06c3ad33b6486b9d4b2678b113eb13b1/auryn_sql-1.9.2-py3-none-any.whl", hash = "sha256:c58ed48186f8cde39d863c09de2366d17df9b5a981b0000d11ccbf7200bd32a2", size = 8698, upload-time = "2026-12-24T09:53:34.023Z" },
+    { url = "https://files.pythonhosted.org/packages/24/37/ac6da918fecf64622fd2e61a49ae6310f45d9acb253090cf8a8123b2d7a4/auryn_sql-1.9.5-py3-none-any.whl", hash = "sha256:3e920b9b7edcf4e237d3fb08b1f81b11496868c9ac7ca911a10a06eeb6ce469f", size = 8692, upload-time = "2026-12-24T17:13:36.715Z" },
 ]
 
 [[package]]
 name = "auryn-swift"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-swift" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ed/bf/dffe9cf701e0206a5e90ed4f67e5403f68518be87a79efcd25c234dc06aa/auryn_swift-1.9.2.tar.gz", hash = "sha256:81024e45a6c717c89e63cbef051052464bcf8eea51894bb208d68ea2e825838b", size = 23414, upload-time = "2026-12-24T09:53:54.926Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/23/8e5edc91dd37de1ed668302e373fb8d45f8e3df36cb0d54a97fcf9f86a59/auryn_swift-1.9.5.tar.gz", hash = "sha256:305ea194116eb6075ff9cf834cd2279e7d7acec3a32ee172e098fa6fecae0cd4", size = 23417, upload-time = "2026-12-24T17:13:59.402Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/4a/02f82fbef23386d50ce2426883b92eb5c62ecdc0f0b7af8c1a463e80d4f8/auryn_swift-1.9.2-py3-none-any.whl", hash = "sha256:512b63bbe007a36da924084736eac3cf822b6bf551c7c1e2578704e47b03d497", size = 28276, upload-time = "2026-12-24T09:53:34.741Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/94/52c58fca43dbdbb8fb846caed0c16b2fe604bbcf5c7b28ee9d490243e926/auryn_swift-1.9.5-py3-none-any.whl", hash = "sha256:5bbe36711bc6b601933932776cf12d24079ffe51aae87a17d4ec9e41950be51c", size = 28272, upload-time = "2026-12-24T17:13:37.547Z" },
 ]
 
 [[package]]
 name = "auryn-tcl"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/46/6b6675f899990a0973a3d4204ec36c92772c8e1a0900d30f9f064bf42173/auryn_tcl-1.9.2.tar.gz", hash = "sha256:af307492bc3b5e053939660c36039682aa2053275c0819e849675cecfaaed33c", size = 23370, upload-time = "2026-12-24T09:53:55.475Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/71/292daae62b9f548a2a055546805da5af4af943704c6c11193fd03aedbcc6/auryn_tcl-1.9.5.tar.gz", hash = "sha256:daf7a5bfbacebeea7000d6ca5f82604feeef9e8ec5fee6f5980b520a049d27e2", size = 23372, upload-time = "2026-12-24T17:13:59.913Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/59/20/092bce5f2358a375c95fd3a0b297eebe9317b73b2d7780c067d4772d925a/auryn_tcl-1.9.2-py3-none-any.whl", hash = "sha256:006193c89d7cc2604b305560d6da7cf138b6660fbf9b84180bf8c841dcee4c3c", size = 27770, upload-time = "2026-12-24T09:53:35.423Z" },
+    { url = "https://files.pythonhosted.org/packages/98/bc/0e0535b3ee87af11b47e51bbea635075a45e0218f863af2bd9750c409f83/auryn_tcl-1.9.5-py3-none-any.whl", hash = "sha256:e666221922a090c39e252c266bf8558126feda49f22a002fbac0e3f13ede5a44", size = 27767, upload-time = "2026-12-24T17:13:38.318Z" },
 ]
 
 [[package]]
 name = "auryn-terraform"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "python-hcl2" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cb/3a/d6b5b0ea1770c1c6829e3c40eaa6f85224574a23e04a9a5ce89d9d7e18f4/auryn_terraform-1.9.2.tar.gz", hash = "sha256:15b8ee04b0f13137d7af95ed77978789e967a164133d87bde769bf4b83979fc7", size = 11807, upload-time = "2026-12-24T09:53:56.019Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f7/0a/46b62fa56447d6482f402d1e8ee13aa6ea3ec222e5d23f95a315cf64896b/auryn_terraform-1.9.5.tar.gz", hash = "sha256:6512656124816b09ab9b54098075ddd2ff6daf42134a06d3b0320b34ac19c97c", size = 11804, upload-time = "2026-12-24T17:14:00.481Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/6c/02724c9631b940617346f141b0608285ac26596bcf9c6ce5c481b1ee7e1c/auryn_terraform-1.9.2-py3-none-any.whl", hash = "sha256:c83c3d2041ded802b696add639676a0fd34990c631d934aaaf03bde257cbbb36", size = 15459, upload-time = "2026-12-24T09:53:36.13Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/3a/f3598262506ac77808cb7a8d73c01dfe400fc0e86747397de884a9444ab9/auryn_terraform-1.9.5-py3-none-any.whl", hash = "sha256:8eb6d824a85dcf00fefdba320ad6e635c15918bad5e45853d72edecae745b889", size = 15457, upload-time = "2026-12-24T17:13:39.082Z" },
 ]
 
 [[package]]
 name = "auryn-typescript"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-core" },
     { name = "tree-sitter" },
     { name = "tree-sitter-typescript" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/20/56/24288eb2120307b69b09bf486e2a0bf5c51ee1a0f3397b3b3470b05cbcf3/auryn_typescript-1.9.2.tar.gz", hash = "sha256:e6a565c18d385618892527150e035c42a40bbe08cd5db69be069684c9f5f2469", size = 51940, upload-time = "2026-12-24T09:53:56.548Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/3d/4d3f0ff70c661a7f85b7eb201086cb58c1d73134284a9d7e4b7837c44e77/auryn_typescript-1.9.5.tar.gz", hash = "sha256:1b228170b529c69bae8839106a64aa939bb0848cf55c7382c4991108b4ab0238", size = 51939, upload-time = "2026-12-24T17:14:01.03Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/0d/045489c8e1618cade85e0c912d5711fbcaff6a6bb21a3588073da43128f0/auryn_typescript-1.9.2-py3-none-any.whl", hash = "sha256:c3fd4bf851c9fec02ec894762e8c700130e0a9c275aee693d183e524b763f011", size = 58173, upload-time = "2026-12-24T09:53:37.04Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/19/22daa0b5bae00989a267328259f63a1d756550f4ecbbaa4a6868e7a8998f/auryn_typescript-1.9.5-py3-none-any.whl", hash = "sha256:24784f2cadd029dfedc57466be65fe0c600816641bb27757623d5d81347d20a2", size = 58174, upload-time = "2026-12-24T17:13:40.111Z" },
 ]
 
 [[package]]
@@ -694,7 +694,7 @@ hiredis = [
 
 [[package]]
 name = "falkordb-auryn"
-version = "1.9.2"
+version = "1.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "auryn-bash" },
@@ -730,9 +730,9 @@ dependencies = [
     { name = "auryn-terraform" },
     { name = "auryn-typescript" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/38/03/e38bc00ed894182453d256b85375f4efc44272938521558d0c12ab01fb89/falkordb_auryn-1.9.2.tar.gz", hash = "sha256:16fec8655d9bdd9ce4d47e4582f0d9d0f203625d360e3c6b18c87e22cccfd5da", size = 6054712, upload-time = "2026-12-24T09:53:57.372Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/35/4ee7b0bfc8f69ddbeb3e53f9de210a4c045fd817742957ae81bdd5f32b6b/falkordb_auryn-1.9.5.tar.gz", hash = "sha256:75fa59be1cb715a64123b53a621c4225dc10eeded998c5fc9390c371899998c2", size = 6091567, upload-time = "2026-12-24T17:14:01.985Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/e8/4ca0a0922dff9097afd4cb83da84c9040028f1215caa0ee966aeed07f66a/falkordb_auryn-1.9.2-py3-none-any.whl", hash = "sha256:f850e3b74d01006b279520dfed787d5abfa1596c1e7c5cdd4e94eba3de4cb87d", size = 10307, upload-time = "2026-12-24T09:53:37.785Z" },
+    { url = "https://files.pythonhosted.org/packages/34/0a/9c89477f3a727ee3b8cd3398826ecd172fa96970b7a930215e97c123f60b/falkordb_auryn-1.9.5-py3-none-any.whl", hash = "sha256:0e0aeddf30fcd6b7ff955ad3cf3e1e2eecc3622d8a2a5e29843156069ffb159b", size = 10305, upload-time = "2026-12-24T17:13:40.971Z" },
 ]
 
 [package.optional-dependencies]

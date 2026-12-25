@@ -1463,7 +1463,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
-                                   declared_tests=declared)
+                                   declared_tests=declared, test_patterns=test_files)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:

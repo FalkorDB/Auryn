@@ -215,6 +215,12 @@ class ScopedSpec:
     # unchanged file; editing only one side would under-prefix). Checked in route_incremental AFTER the
     # ChangeSet is built, before the engine runs. None (the default) never forces a fallback.
     force_full_on_changes: Callable[["ChangeSet", object, str], bool] | None = None
+    # Optional: given the change set, return True to re-emit EVERY present file through this scoped
+    # engine instead of only the blast radius. For a change whose importers no edge ties to it (Python:
+    # a root `__init__.py` appearing turns `from . import foo` into an import of the root package), where
+    # `force_full_on_changes` would also work but its full recompute drops a broken file's last-good
+    # subgraph; here a broken file is still dropped from the emit set and keeps it. None never widens.
+    reemit_all_on_changes: Callable[["ChangeSet"], bool] | None = None
 
 
 def _range(prefix: str) -> tuple[str, str]:
@@ -362,6 +368,9 @@ def incremental_sync(
     removed_paths = changes.removed_paths() + disowned
     removed_scope_ids = [scope_id_for(proj_id, p) for p in removed_paths]
     changed_present = [p for p in changes.present_paths() if p in path_to_hash]
+    reemit_all = bool(spec.reemit_all_on_changes and spec.reemit_all_on_changes(changes))
+    if reemit_all:
+        changed_present = list(path_to_hash)
     changed_scope_ids = [scope_id_for(proj_id, p) for p in changed_present]
     changed_keys = {scope_key_for(p) for p in changed_present}
     removed_keys = {scope_key_for(p) for p in removed_paths}
@@ -370,9 +379,11 @@ def incremental_sync(
     #    importers of the changed/removed files (catches a reference that only now resolves).
     #    Every query here is a per-label id lookup so it hits a range index (verified by EXPLAIN).
     with phase("closure"):
-        symbols_by_label = _symbols_under(writer, spec, changed_scope_ids + removed_scope_ids)
-        affected_keys = _affected_by_symbol_ref(writer, spec, symbols_by_label, scope_id_to_key)
-        affected_keys |= _affected_by_import(writer, spec, changed_scope_ids + removed_scope_ids, scope_id_to_key)
+        affected_keys: set[str] = set()
+        if not reemit_all:  # every present file is already in the emit set: nothing to add
+            symbols_by_label = _symbols_under(writer, spec, changed_scope_ids + removed_scope_ids)
+            affected_keys = _affected_by_symbol_ref(writer, spec, symbols_by_label, scope_id_to_key)
+            affected_keys |= _affected_by_import(writer, spec, changed_scope_ids + removed_scope_ids, scope_id_to_key)
     affected_paths = [
         key_to_path[k] for k in affected_keys
         if k in key_to_path and k not in changed_keys and k not in removed_keys
