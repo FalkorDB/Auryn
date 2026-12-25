@@ -260,7 +260,8 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
                     files_cached=files_cached, broken=plan.broken, diff_extern_edges=not is_upgrade)
     # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if), so the
     # depth marker never makes a stale deep claim if a concurrent ingest moved the commit while we deepened.
-    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+    from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
+    mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
     logger.info("typescript deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     return _finish(writer, proj_id, source, result)

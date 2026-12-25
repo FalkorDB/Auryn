@@ -349,3 +349,23 @@ def test_a_file_modified_before_deep_upgrade_does_not_poison_the_snapshot(graph,
     assert [r.deep_status for r in settled.languages if r.language == "python"] == ["inline"]
     assert graph.query("MATCH (n:Function {name: 'f'}) RETURN count(n)").result_set == [[1]]
     assert graph.query("MATCH (n:Function {name: 'g'}) RETURN count(n)").result_set == [[0]]
+
+
+def test_a_snapshot_change_is_logged_as_one_line_not_a_traceback(caplog):
+    """A file saved mid-sync (the save watcher's everyday case) aborts the phase with a one-line
+    warning in the resync log -- it is expected, not a crash, so no traceback (#1193 review)."""
+    import logging
+    from types import SimpleNamespace
+
+    from auryn.core.local_source import SnapshotChangedError
+
+    def sync(*_args, **_kwargs):
+        raise SnapshotChangedError("a.py changed during ingestion (expected 0123, got 4567)")
+
+    with caplog.at_level(logging.WARNING, logger="auryn.ingest"):
+        result, error = ingest._run_phase(None, None, "sha", SimpleNamespace(language="python"), sync, "fast",
+                                          "uri", "p", None, None, None)
+    assert result is None and error.startswith("SnapshotChangedError: a.py changed")
+    [record] = [r for r in caplog.records if "a.py changed" in r.getMessage()]
+    assert record.levelno == logging.WARNING and record.exc_info is None
+    assert "the next sync retries it" in record.getMessage()

@@ -343,7 +343,8 @@ def _jedi_sync_at(writer, config, source, target_sha, ref, proj_id, started, *,
         # resolve over the oracle) as it writes, and the oracle is anchored to this checkout.
         result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(modules),
                         broken=broken, diff_extern_edges=diff_extern_edges)
-        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
+        from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
+        mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
         return result
 
 

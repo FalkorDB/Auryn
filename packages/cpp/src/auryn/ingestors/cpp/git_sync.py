@@ -241,7 +241,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
 
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
-    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic guarded bump
+    from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
+    mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
     logger.info("cpp deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     return _finish(writer, proj_id, source, result)

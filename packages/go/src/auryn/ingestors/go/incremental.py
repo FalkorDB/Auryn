@@ -18,6 +18,7 @@ declarative spec. Correctness (incremental == full) is enforced by tests/sync/te
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import defaultdict
 
@@ -28,12 +29,15 @@ from auryn.core.incremental_scoped import (
     ScopedSpec,
     incremental_sync_authored,
 )
+from auryn.core.local_source import read_blob_or_skip
 from auryn.ingestors.go import ids, resolution
 from auryn.ingestors.go.file_parser import parse_source
 from auryn.ingestors.go.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.go.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.go.raw_model import RawField
 from auryn.ingestors.go.schema import NODE_SCHEMAS
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["ChangeSet", "GO_SPEC", "read_go_index", "incremental_go_sync"]
 
@@ -256,10 +260,13 @@ def _routing_change_forces_full(changes: ChangeSet, source, target_sha: str) -> 
     blob_of = {path: blob for suf in _FILE_SUFFIXES
                for path, blob in source.list_files(target_sha, suf, set(_EXCLUDED_DIR_NAMES)) if path in present_set}
     for path, blob in blob_of.items():
-        try:
-            rf = parse_source(source.read_blob(blob), path)
-        except Exception:
+        raw = read_blob_or_skip(source, blob, path, log=logger, note="recomputing fully")
+        if raw is None:
             return True  # can't analyze the change -> be safe and recompute fully
+        try:
+            rf = parse_source(raw, path)
+        except Exception:
+            return True
         for fn in rf.functions:
             params = {prm.name for prm in fn.parameters if prm.name}
             param_type = {prm.name: prm.type for prm in fn.parameters if prm.name}

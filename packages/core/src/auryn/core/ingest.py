@@ -41,7 +41,7 @@ from auryn.core.app_config import effective_disabled_hooks
 from auryn.core.cpp_headers import cpp_header_paths
 from auryn.core.git_source import GitRepoCache, repos_cache_dir
 from auryn.core.graph_client import GraphWriter
-from auryn.core.local_source import LocalDirectorySource, WorkingTreeSource
+from auryn.core.local_source import LocalDirectorySource, SnapshotChangedError, WorkingTreeSource
 from auryn.core.registry import (
     GitLanguage,
     GraphEnrichment,
@@ -408,6 +408,10 @@ def run_post_hooks(
             skip_pure = False
         try:
             report = enrichment.run(writer, source, target_sha)
+        except SnapshotChangedError as e:  # a file was saved mid-run: the next sync retries it
+            logger.warning("Enrichment %s aborted: %s (the next sync retries it)", enrichment.name, e)
+            reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
+            continue
         except Exception as e:  # one hook failing must not abort ingestion/resync
             logger.exception("Enrichment %s failed", enrichment.name)
             reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
@@ -881,6 +885,10 @@ def _run_phase(
             ref=ref,
             cache_root=cache_root,
         )
+    except SnapshotChangedError as e:  # a file was saved mid-run (an editor, the save watcher):
+        # expected, not a bug -- one line, no traceback; nothing was stamped, so the next sync retries
+        logger.warning("%s-phase ingestion of %s aborted: %s (the next sync retries it)", phase, lang.language, e)
+        return None, f"{type(e).__name__}: {e}"
     except Exception as e:  # one language/phase failing must not abort the others
         logger.exception("%s-phase ingestion of %s failed", phase, lang.language)
         return None, f"{type(e).__name__}: {e}"

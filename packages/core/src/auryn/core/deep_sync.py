@@ -43,3 +43,16 @@ def should_drop_name_edge(item, deep, loc_by_id) -> bool:
     callee = loc_by_id.get(item.to_key["id"])
     return (frm in deep.covered_ids and callee is not None
             and callee.name in deep.seen_by_caller.get(frm, set()))
+
+
+def mark_deep(writer, source, proj_id: str, target_sha: str) -> None:
+    """Stamp `depth="deep"` on a project after its deep pass -- only if the graph is STILL at
+    `target_sha` (one guarded write, `GraphWriter.set_if`, so a concurrent ingest that moved the commit
+    never gets a stale deep claim) and the files the pass read still match the snapshot. A deep engine
+    (Jedi workers, a SCIP indexer, Roslyn) reads a local source's live tree, not the hash-checked
+    `read_blob`, so a file saved mid-pass raises SnapshotChangedError here: depth stays "fast", and the
+    next sync re-runs the deep pass. A git source is immutable and has nothing to re-check."""
+    verify = getattr(source, "verify_snapshot", None)
+    if verify is not None:
+        verify()
+    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)

@@ -425,7 +425,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     # later deep trigger re-runs and restores the skipped module once it indexes (Copilot #915).
     skipped = deep.metrics.get("skipped_modules", 0)
     if not skipped:
-        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
+        from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
+        mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
     else:
         logger.warning("go deep: %d module(s) failed to index -- leaving depth=fast (partial deep); a later "
                        "deep run will complete it", skipped)

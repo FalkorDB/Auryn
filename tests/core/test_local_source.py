@@ -144,6 +144,97 @@ def test_read_blob_rejects_bytes_that_changed_after_walk(tmp_path):
         source.read_blob(content_hash)
 
 
+def test_read_blob_of_a_file_deleted_after_walk_is_a_snapshot_change(tmp_path):
+    from auryn.core.local_source import SnapshotChangedError
+
+    _build(tmp_path, {"a.py": "x = 1\n"})
+    source = LocalDirectorySource(tmp_path)
+    (_, content_hash), = source.list_files(_SHA, ".py", set())
+    (tmp_path / "a.py").unlink()
+
+    with pytest.raises(SnapshotChangedError, match="a.py was removed"):
+        source.read_blob(content_hash)
+
+
+def test_read_blob_or_skip_skips_an_unreadable_file_but_never_a_changed_one(tmp_path):
+    """The shared tolerant read: an unreadable file is left out (None), but a file that changed under
+    the run propagates, so the caller's phase aborts before it stamps the snapshot."""
+    from auryn.core.local_source import SnapshotChangedError, read_blob_or_skip
+
+    _build(tmp_path, {"a.py": "x = 1\n"})
+    source = LocalDirectorySource(tmp_path)
+    (_, content_hash), = source.list_files(_SHA, ".py", set())
+
+    assert read_blob_or_skip(source, content_hash, "a.py") == b"x = 1\n"
+    assert read_blob_or_skip(source, "0" * 64, "gone.py") is None  # unknown hash: KeyError -> skipped
+    (tmp_path / "a.py").write_text("x = 2\n")
+    with pytest.raises(SnapshotChangedError):
+        read_blob_or_skip(source, content_hash, "a.py")
+
+
+def test_mark_deep_rechecks_the_live_tree_before_stamping(tmp_path):
+    """A deep engine reads the live tree, not `read_blob`: a file saved during the pass must keep the
+    depth stamp off (the next sync re-runs deep), and an unchanged tree gets the guarded stamp."""
+    from auryn.core.deep_sync import mark_deep
+    from auryn.core.local_source import SnapshotChangedError
+
+    class _Writer:
+        def __init__(self):
+            self.calls = []
+
+        def set_if(self, *args):
+            self.calls.append(args)
+
+    _build(tmp_path, {"a.py": "x = 1\n", "README": "r"})
+    source = LocalDirectorySource(tmp_path)
+    source.tree_sha()
+    w = _Writer()
+    mark_deep(w, source, "python://p", "sha")
+    assert w.calls == [("Project", "python://p", "depth", "deep", "commit_sha", "sha")]
+
+    (tmp_path / "README").write_text("edited")  # any snapshot file, not only the language's own
+    w = _Writer()
+    with pytest.raises(SnapshotChangedError, match="README changed"):
+        mark_deep(w, source, "python://p", "sha")
+    assert w.calls == []
+
+    mark_deep(w, object(), "python://p", "sha")  # a git source (no verify_snapshot): stamped as before
+    assert len(w.calls) == 1
+
+
+def test_no_catch_all_swallows_a_source_read():
+    """Guard: a `read_blob(...)` inside a `try` whose handlers catch `Exception` (or everything) would
+    swallow a SnapshotChangedError and let the run stamp a snapshot missing that file. Tolerant reads
+    go through `read_blob_or_skip`, which lets it propagate (#1193)."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "packages"
+    offenders = []
+    for path in root.glob("*/src/**/*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            broad = False
+            for h in node.handlers:
+                names = [h.type] if not isinstance(h.type, ast.Tuple) else list(h.type.elts)
+                if any(isinstance(n, ast.Name) and n.id == "SnapshotChangedError" for n in names if n):
+                    break  # re-raised (or handled) before any broad handler
+                if h.type is None or any(isinstance(n, ast.Name) and n.id in ("Exception", "BaseException")
+                                         for n in names):
+                    broad = True
+                    break
+            if not broad:
+                continue
+            for stmt in node.body:
+                for sub in ast.walk(stmt):
+                    if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "read_blob"):
+                        offenders.append(f"{path.relative_to(root)}:{sub.lineno}")
+    assert offenders == [], f"read_blob inside a catch-all (use read_blob_or_skip): {offenders}"
+
+
 def test_working_tree_yields_the_directory_itself(tmp_path):
     _build(tmp_path, {"src/A.cs": "x"})
     source = LocalDirectorySource(tmp_path)

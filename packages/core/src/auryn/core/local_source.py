@@ -61,7 +61,26 @@ def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
 
 
 class SnapshotChangedError(RuntimeError):
-    """A file in a local directory changed on disk after `_walk()` hashed the snapshot."""
+    """A file in a local directory changed on disk after `_walk()` hashed the snapshot.
+
+    Never a per-file problem to skip: the run's snapshot (`tree_sha`) no longer describes the bytes,
+    so the phase must abort before it stamps anything. Read a file you would otherwise skip on error
+    through `read_blob_or_skip`, which lets this propagate."""
+
+
+def read_blob_or_skip(source, blob_sha: str, path: str, *, log: logging.Logger | None = None,
+                      what: str = "file", note: str = "skipped") -> bytes | None:
+    """`source.read_blob(blob_sha)`, or None (logged) when the read fails -- for the callers that
+    tolerate one unreadable file by leaving it out. A `SnapshotChangedError` always propagates: the
+    file is readable, it just changed under the run, and skipping it would stamp a snapshot whose
+    file was silently dropped (a later sync of the restored tree then matches the stamp and skips)."""
+    try:
+        return source.read_blob(blob_sha)
+    except SnapshotChangedError:
+        raise
+    except Exception:
+        (log or logger).warning("failed to read %s %s (%s)", what, path, note, exc_info=True)
+        return None
 
 
 class LocalDirectorySource:
@@ -182,7 +201,11 @@ class LocalDirectorySource:
         path = self._by_hash.get(content_hash)
         if path is None:
             raise KeyError(f"no file with content hash {content_hash!r} under {self._root}")
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as e:  # deleted after the walk: also a changed snapshot
+            rel = path.relative_to(self._root).as_posix()
+            raise SnapshotChangedError(f"{rel} was removed during ingestion") from e
         actual = hashlib.sha256(data).hexdigest()
         if actual != content_hash:
             rel = path.relative_to(self._root).as_posix()
@@ -190,6 +213,21 @@ class LocalDirectorySource:
                 f"{rel} changed during ingestion (expected {content_hash[:12]}, got {actual[:12]})"
             )
         return data
+
+    def verify_snapshot(self) -> None:
+        """Re-hash every file of the snapshot and raise SnapshotChangedError if one changed or
+        vanished since `_walk()`. For passes that read the live tree directly (Jedi inference
+        workers, SCIP indexers) rather than through `read_blob`: checked before they stamp."""
+        self._walk()
+        for rel, content_hash in self._entries:
+            try:
+                actual = hashlib.sha256((self._root / rel).read_bytes()).hexdigest()
+            except FileNotFoundError as e:
+                raise SnapshotChangedError(f"{rel} was removed during ingestion") from e
+            if actual != content_hash:
+                raise SnapshotChangedError(
+                    f"{rel} changed during ingestion (expected {content_hash[:12]}, got {actual[:12]})"
+                )
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:
