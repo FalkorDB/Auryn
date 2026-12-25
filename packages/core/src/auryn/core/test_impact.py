@@ -636,8 +636,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             ran_only[node_id].add(rid)
     unknown.update(r for r in skipped_ids if resolver.resolve(r) is None)
     unknown -= {r for rids in ids_of.values() for r in rids} | {r for rids in ran_only.values() for r in rids}
+    # a test seen to leave the suite is dropped by the runner's whole list (mark_tests), not here:
+    # a listed test this coverage has no outcome for is still one
     seen = {_PARAMS.sub("", r) for r in coverage} | ran_ids | skipped_ids
-    _update_unknown_tests(graph, project, unknown, seen, replace=complete)
+    _update_unknown_tests(graph, project, unknown, seen)
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
@@ -898,11 +900,9 @@ def unknown_tests(graph, project: str | None = None) -> list[str]:
     return sorted(out)
 
 
-def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], seen: Iterable[str],
-                          replace: bool = False) -> None:
+def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], seen: Iterable[str]) -> None:
     """Keep `unknown_tests`: the ids a recording `seen` (resolved or not) leave it, its `unknown` ones
-    join it; `replace` (the whole suite's recording): the ids it didn't see are gone too. A hidden
-    property of the project's Project nodes, as `_coverage_sha` is."""
+    join it. A hidden property of the project's Project nodes, as `_coverage_sha` is."""
     ids = _project_ids(graph, project)
     if not ids:
         return
@@ -910,7 +910,7 @@ def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], se
     if unknown:  # a node already standing for it (an inherited test's id, under each subclass) knows it
         unknown -= {r for tids in _marked(graph, project) for r in tids}
     old = set(unknown_tests(graph, project))
-    new = unknown | (set() if replace else old - set(seen))
+    new = unknown | (old - set(seen))
     if new != old:
         _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._unknown_tests = $tests",
                {"ids": ids, "tests": sorted(new) or None})
@@ -3461,8 +3461,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # change deletes (its file gone from the new side), nor one the runner's list no longer has.
     unknown = [r for r in unknown_tests(graph, project) if live(r)
                and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))]
+    # a file-based id only, by a suffix the graph knows files by: a Go id names its package's folder
+    file_suffixes = {os.path.splitext(p)[1] for p in spans} - {""}
     files_gone = {f for f in {r.split("::", 1)[0] for r in unknown}
-                  if os.path.splitext(f)[1] and source_root is not None and _read(source_root, f) is None}
+                  if os.path.splitext(f)[1] in file_suffixes and source_root is not None
+                  and _read(source_root, f) is None}
     sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
     sel.changed = sorted(changed_spans)
     if not changed_spans:

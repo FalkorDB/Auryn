@@ -192,3 +192,17 @@ def test_an_unknown_test_the_change_or_the_runners_list_removes_is_not_selected(
                                                 test_list=[T + "test_renamed"]).tests
     test_impact.mark_tests(graph, [T + "test_renamed"], str(root))
     assert test_impact.unknown_tests(graph) == [T + "test_renamed"]
+
+
+def test_a_listed_unknown_test_stays_without_an_outcome_and_a_go_package_id_is_no_file(graph, recorded):
+    root, _, _, out, _ = recorded
+    # listed with no node, and the whole suite's coverage has no outcome for it: still a test
+    test_impact.mark_tests(graph, [*out.listed, T + "test_listed_only"], str(root))
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True,
+                                unmeasured=out.unmeasured, measured=out.measured)
+    assert test_impact.unknown_tests(graph) == [T + "test_listed_only", T + "test_made"]
+    # a Go id names its package's folder, which may have a dot: a folder, not a deleted file
+    (root / "api.v2").mkdir()
+    test_impact._update_unknown_tests(graph, None, ["api.v2::TestGenerated"], [])
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(9, 9)]}, source_root=str(root))
+    assert sel.tests["api.v2::TestGenerated"] == ["no node in the graph"]
