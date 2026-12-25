@@ -43,11 +43,12 @@ Because the ingestor is generic (0%→100% annotated in the same repo), every ty
   `"inferred"` (an engine deduced it — Jedi only), `"unresolved"` (unknown).
 - **`resolution`** on semantic edges — `"resolved"` (statically bound), `"inferred"` (bound
   via receiver-type inference — Jedi only), `"constructor"` (a CALLS edge standing for `Cls()`
-  instantiation, redirected to the class's `__init__`), `"external"` (a nameable stdlib/
+  instantiation, redirected to the class's `__init__`), `"reference"` (a CALLS edge from the
+  scope that hands a function on as a value, not a direct call), `"external"` (a nameable stdlib/
   third-party/sibling-repo symbol → a placeholder node, ADR 0004), `"unresolved"`.
 
-The `ast` engine never emits `inferred`; that value is the Jedi engine's signal. (`constructor`
-and `external` are emitted by both engines.)
+The `ast` engine never emits `inferred`; that value is the Jedi engine's signal. (`constructor`,
+`reference` and `external` are emitted by both engines.)
 
 ## Nodes
 
@@ -96,6 +97,15 @@ Refinements:
   (reached via `HAS_NESTED_FUNCTION`), so its calls originate there and `who_calls` finds callers
   inside closures / factory-registered handlers. Calls inside a nested `class`/method belong to
   that node.
+
+- **Functions handed on as values.** A function named in a list, tuple, set or dict, passed as an
+  argument, assigned, returned or yielded (`HANDLERS = {"put": put}`, `run_later(self.close)`,
+  `return wrapper`) runs on behalf of the scope naming it: a `CALLS` edge with
+  `resolution="reference"`, whose `lines` are where it is named. A scope that also calls the function
+  directly keeps that call's edge and lines. Only a project function or method counts: a parameter, a
+  variable, a class, a property or an external symbol adds no edge and no placeholder. Neither does a
+  name that is only looked at (`fn is None`, `fn in (a, b)`, `cache[fn]`, an annotation). The `ast`
+  engine binds module-level functions; methods need the Jedi engine, as for calls.
 
 (`argument_types`/`type_arguments` stay `[]` as for any call.)
 

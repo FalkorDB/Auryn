@@ -10,8 +10,9 @@ language-specific functions -- reconstructing the resolution symbol table from t
 Correctness (== a full recompute) is enforced by tests/ingestors/
 test_python_incremental_equivalence.py. Fast (`ast`) engine only; the deep (jedi) engine's
 transitive type ripples are out of scope. A *newly-satisfiable* import IS covered by the
-module-level IMPORTS breadcrumb; the residual gaps (importing a not-yet-existing module,
-cross-module MRO ordering) are documented on resolve_incremental.
+module-level IMPORTS breadcrumb, and a function handed on as a value before it exists by the
+resolution refs of the scope naming it (`_value_ref_callers`); the residual gaps (importing a
+not-yet-existing module, cross-module MRO ordering) are documented on resolve_incremental.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from collections import defaultdict
 
 from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
-from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
+from auryn.core.incremental_scoped import RESOLUTION_REFS, ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.python import ids, resolution
 from auryn.ingestors.python.file_parser import parse_module
 from auryn.ingestors.python.git_sync import GitPythonProjectConfig, SyncStats
@@ -191,6 +192,25 @@ def _root_init_changed(changes: ChangeSet) -> bool:
             or any(root in pair for pair in changes.renamed))
 
 
+def _value_ref_callers(writer: GraphWriter, proj_id: str, raws, _removed_scope_ids) -> set[str]:
+    """The nodes handing on, as a value, a function the emit set adds. While nothing defines it, such
+    a name leaves no edge and no placeholder to follow (resolution._resolve_reference), only its dotted
+    path in the RESOLUTION_REFS of the scope naming it."""
+    defined = [(m, fn) for m in raws for fn in m.functions]
+    fids = [ids.function_id(resolution._scope_id(proj_id, m), fn.name, [p.name for p in fn.params]) for m, fn in defined]
+    known = {resolution.value_ref_key(qname) for (qname,) in ro_rows_chunked(
+        writer, "MATCH (f:Function) WHERE f.id IN $ids RETURN f.qualified_name", {"ids": fids}, "ids")}
+    # compared by name: an id doesn't tell `Work` from `work`
+    added = {resolution.value_ref_key(f"{m.dotted}.{fn.name}") for m, fn in defined} - known
+    if not added:
+        return set()
+    lo, hi = _range(proj_id + "/")
+    return {str(xid) for label in ("Function", "Method", "Module", "Package") for (xid,) in ro_rows_chunked(
+        writer, f"MATCH (x:{label}) WHERE x.id >= $lo AND x.id < $hi AND x.{RESOLUTION_REFS} IS NOT NULL "
+        f"AND any(r IN x.{RESOLUTION_REFS} WHERE r IN $keys) RETURN x.id",
+        {"lo": lo, "hi": hi, "keys": sorted(added)}, "keys")}
+
+
 PYTHON_SPEC = ScopedSpec(
     language="python",
     node_schemas=tuple(NODE_SCHEMAS),
@@ -215,6 +235,7 @@ PYTHON_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_python_project_node,
     reemit_all_on_changes=_root_init_changed,
+    displaced_caller_files=_value_ref_callers,  # a function handed on before it exists binds its users
 )
 
 

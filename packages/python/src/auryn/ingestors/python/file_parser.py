@@ -15,6 +15,8 @@ import os
 import re
 import signal
 import threading
+from collections.abc import Iterator
+from typing import NamedTuple
 
 from auryn.core.docstrings import leading_comment_from_source
 from auryn.ingestors.python import ids
@@ -142,6 +144,7 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                     module.functions.append(_function(node, src, http_imports=http_imports))
             module.calls = _module_calls(tree, http_imports)
             module.local_names = _local_names(tree.body, module_scope=True)
+            module.value_rebound = _local_names(tree.body, module_scope=True, repeated_defs=False)
             for call in module.calls:  # module-scope callers store no source: keep each call's line
                 if 0 < call.line <= len(src._lines):
                     call.code = src._lines[call.line - 1].strip()[:_MAX_SITE_CODE]
@@ -329,8 +332,16 @@ def _class(node: ast.ClassDef, src: _Source, http_imports: frozenset[str] = froz
     return cls
 
 
+class _Names(NamedTuple):
+    """What the function bodies around a name bind themselves: there it isn't the module's."""
+
+    variables: frozenset[str] = frozenset()  # to a value: a parameter, an assignment, a loop target
+    defs: frozenset[str] = frozenset()  # by a def, a class or an import
+
+
 def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_class: bool = False,
-              http_imports: frozenset[str] = frozenset()) -> RawFunction:
+              http_imports: frozenset[str] = frozenset(), outer: _Names = _Names()) -> RawFunction:
+    calls, names = _calls(node, http_imports, outer)
     fn = RawFunction(
         name=node.name,
         params=_params(node.args),
@@ -340,19 +351,19 @@ def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_
         is_generator=_is_generator(node),
         line_start=node.lineno,
         line_end=node.end_lineno or node.lineno,
-        calls=_calls(node, http_imports),
+        calls=calls,
         local_names=_local_names(node.body),
         source=src.segment(node),
         doc=src.leading_comment(_decl_top_line(node)),
-        nested=_nested_functions(node.body, src, http_imports),
+        nested=_nested_functions(node.body, src, http_imports, names),
     )
     if in_class and fn.params:
         fn.self_attrs = _self_attrs(node, self_name=fn.params[0].name)
     return fn
 
 
-def _nested_functions(body: list[ast.stmt], src: _Source,
-                      http_imports: frozenset[str] = frozenset()) -> list[RawFunction]:
+def _nested_functions(body: list[ast.stmt], src: _Source, http_imports: frozenset[str] = frozenset(),
+                      outer: _Names = _Names()) -> list[RawFunction]:
     """The functions declared inside a scope's OWN body -- so a nested `def` (a tool/handler
     registered inside a `register(app)` factory, a closure) becomes its own node and its calls
     aren't lost. Mirrors `_calls_in_body`'s scope rules: it finds defs at any statement depth in
@@ -363,7 +374,7 @@ def _nested_functions(body: list[ast.stmt], src: _Source,
     def walk(node: ast.AST) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out.append(_function(child, src, http_imports=http_imports))  # nested defs recurse there
+                out.append(_function(child, src, http_imports=http_imports, outer=outer))  # nested defs recurse there
                 continue  # don't descend -- that scope owns its inner defs
             if isinstance(child, ast.ClassDef):
                 continue  # a nested class's methods aren't this scope's nested functions
@@ -371,7 +382,7 @@ def _nested_functions(body: list[ast.stmt], src: _Source,
 
     for stmt in body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.append(_function(stmt, src, http_imports=http_imports))
+            out.append(_function(stmt, src, http_imports=http_imports, outer=outer))
             continue
         if isinstance(stmt, ast.ClassDef):
             continue
@@ -551,29 +562,88 @@ def _stamp_http(rc: RawCall, call: ast.Call, url_consts: dict[str, str]) -> None
         rc.http_url, rc.http_method = route, method
 
 
-def _raw_call(call: ast.Call, url_consts: dict[str, str], http_clients: set[str]) -> RawCall | None:
-    """Build a RawCall from a call -- a bare `name()` or a `receiver.name()` attribute access; anything
-    else (a call on a subscript/call result) yields None. Shared by the function-body and module-scope
-    collectors so both name a call site identically. When the RECEIVER is a live HTTP client
-    (`http_clients`, maintained position-aware by the caller), the route + verb are stamped (CALLS_API)."""
-    func = call.func
-    if isinstance(func, ast.Name):
-        return RawCall(name=func.id, receiver=None, is_simple_name=True, line=func.lineno, col=func.col_offset)
-    if isinstance(func, ast.Attribute):
-        receiver = func.value.id if isinstance(func.value, ast.Name) else None
-        end_col = func.end_col_offset or 0
-        rc = RawCall(
-            name=func.attr, receiver=receiver, is_simple_name=False,
-            line=func.end_lineno or func.lineno, col=max(end_col - len(func.attr), 0),
+def _named(expr: ast.expr) -> RawCall | None:
+    """`expr` as a RawCall -- a bare `name` or a `receiver.name` attribute access; anything else (a
+    subscript, a call result) yields None. Shared by calls and references, and by the function-body
+    and module-scope collectors, so all of them name a function identically."""
+    if isinstance(expr, ast.Name):
+        return RawCall(name=expr.id, receiver=None, is_simple_name=True, line=expr.lineno, col=expr.col_offset)
+    if isinstance(expr, ast.Attribute):
+        receiver = expr.value.id if isinstance(expr.value, ast.Name) else None
+        end_col = expr.end_col_offset or 0
+        return RawCall(
+            name=expr.attr, receiver=receiver, is_simple_name=False,
+            line=expr.end_lineno or expr.lineno, col=max(end_col - len(expr.attr), 0),
         )
-        if receiver in http_clients:
-            _stamp_http(rc, call, url_consts)
-        return rc
     return None
 
 
+def _raw_call(call: ast.Call, url_consts: dict[str, str], http_clients: set[str]) -> RawCall | None:
+    """Build a RawCall from a call (see _named). When the RECEIVER is a live HTTP client
+    (`http_clients`, maintained position-aware by the caller), the route + verb are stamped (CALLS_API)."""
+    rc = _named(call.func)
+    if rc is not None and not rc.is_simple_name and rc.receiver in http_clients:
+        _stamp_http(rc, call, url_consts)
+    return rc
+
+
+# Which fields of a node hand on a function named there, to run wherever the value goes: a callback
+# argument, a table entry, `x = fn`, `return fn` (True). A literal's elements do too, wherever it stands
+# (`for fn in [a, b]:`, `{"put": put}[op]()`), and an operand's value is its expression's (`a if c else b`,
+# `handlers + [fn]`).
+# False is a place where even those are only looked at: `fn in (a, b)`, `cache[a, b]`, an annotation.
+_ELEMENT, _OPERAND = "element", "operand"
+_FIELD_USES: dict[type[ast.AST], dict[str, bool | str]] = {
+    ast.Call: {"args": True, "keywords": True}, ast.keyword: {"value": True},
+    ast.Assign: {"value": True}, ast.AugAssign: {"value": True}, ast.NamedExpr: {"value": True},
+    ast.AnnAssign: {"value": True, "annotation": False},
+    ast.Return: {"value": True}, ast.Yield: {"value": True},
+    ast.List: {"elts": _ELEMENT}, ast.Tuple: {"elts": _ELEMENT}, ast.Set: {"elts": _ELEMENT},
+    ast.Dict: {"keys": _ELEMENT, "values": _ELEMENT}, ast.DictComp: {"key": _ELEMENT, "value": _ELEMENT},
+    ast.ListComp: {"elt": _ELEMENT}, ast.SetComp: {"elt": _ELEMENT}, ast.GeneratorExp: {"elt": _ELEMENT},
+    ast.IfExp: {"body": _OPERAND, "orelse": _OPERAND}, ast.BoolOp: {"values": _OPERAND},
+    ast.BinOp: {"left": _OPERAND, "right": _OPERAND},
+    ast.Compare: {"left": False, "comparators": False}, ast.Subscript: {"slice": False},
+}
+
+
+def _children(node: ast.AST, handed_on: bool | None) -> Iterator[tuple[ast.AST, bool | None]]:
+    """`node`'s children, each with whether a function named there is handed on: True, False (see
+    _FIELD_USES), or None anywhere else, where only a literal's elements are. `handed_on` is `node`'s own."""
+    if isinstance(node, ast.BinOp) and not isinstance(node.op, (ast.Add, ast.BitOr)):
+        handed_on = None if handed_on else handed_on  # `'%s' % fn`: only `+` and `|` keep their operands
+    uses = _FIELD_USES.get(type(node))
+    if uses is None:
+        for child in ast.iter_child_nodes(node):
+            yield child, None
+        return
+    for name, field in ast.iter_fields(node):
+        use = uses.get(name)
+        if use is _ELEMENT:
+            use = handed_on is not False
+        elif use is _OPERAND:
+            use = handed_on
+        for child in field if isinstance(field, list) else (field,):
+            if isinstance(child, ast.AST):
+                yield child, use
+
+
+def _shadow(calls: list[RawCall], names: _Names) -> list[RawCall]:
+    """`calls` without the references to one of `names`' variables, whose value no name says. A reference
+    to one of its defs, or through any of its names (`store.close`), is `local`: only inference can follow it."""
+    kept = []
+    for call in calls:
+        if call.reference:
+            if call.is_simple_name and call.name in names.variables:
+                continue
+            name = call.name if call.is_simple_name else call.receiver
+            call.local = call.local or name in names.variables or name in names.defs
+        kept.append(call)
+    return kept
+
+
 def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = frozenset(),
-                   scope_params: frozenset[str] = frozenset()) -> list[RawCall]:
+                   scope_params: frozenset[str] = frozenset()) -> tuple[list[RawCall], _Names]:
     """Calls executed when a scope's OWN code runs: every call in these statements and the
     control-flow nested in them (if/for/while/with/try), but NOT inside a nested def/class/lambda
     body -- each of those is its own scope and owns its own calls.
@@ -591,6 +661,9 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
     A nested `def`/`class` IS skipped here -- it gets its own node and its calls are collected there
     (see `_function`'s nested recursion).
 
+    A name used as a value (see _FIELD_USES) is collected as well, as a `reference`: a function named
+    there runs on this scope's behalf. The second result is what the scope binds itself, for _shadow.
+
     HTTP-caller state (`http_clients`, `url_consts`) is updated INLINE during this single walk, in
     source order, before each statement's calls -- so a `requests.get(url)` sees the url/client bindings
     AS OF its position (no retro-change from a later reassignment), and a reassignment to an unresolvable
@@ -599,6 +672,8 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
     scope is not seen inside a function (`scope_params` carries only the enclosing function's params, for
     shadowing) -- a documented limitation."""
     out: list[RawCall] = []
+    variables, defs = set(scope_params), set()
+    rewrapped: set[ast.expr] = set()  # targets of `wrapper = wraps(fn)(wrapper)`: the name stays the def's
     detect_http = bool(http_import_names)
     http_clients: set[str] = (set(http_import_names) - scope_params) if detect_http else set()
     url_consts: dict[str, str] = {}
@@ -617,15 +692,38 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
                 url_consts.pop(t.id, None)
             http_clients.add(t.id) if is_client else http_clients.discard(t.id)
 
-    def visit(node: ast.AST, bound: frozenset[str]) -> None:
+    def visit(node: ast.AST, bound: frozenset[str], handed_on: bool | None = None) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs.add(node.name)
             return  # a nested def/class -- its own node owns its calls
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            args = {a.id for a in node.value.args if isinstance(a, ast.Name)}
+            rewrapped.update(t for t in node.targets if isinstance(t, ast.Name) and t.id in args & defs)
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # its targets are variables too, but in here only
+            targets = {n.id for g in node.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
+            first = node.generators[0]
+            visit(first.iter, bound)  # evaluated in the enclosing scope, before the targets exist
+            only_here, start = targets - variables, len(out)
+            for child, use in _children(node, handed_on):
+                if child is first:
+                    for part in (first.target, *first.ifs):
+                        visit(part, bound)
+                else:
+                    visit(child, bound, use)
+            variables.difference_update(only_here)
+            out[start:] = _shadow(out[start:], _Names(frozenset(targets)))
+            return
         if isinstance(node, ast.Lambda):
             # defaults run in THIS scope (at definition time); the body runs with the lambda's params
             # bound, so a call to one of those params is a local, not a project function.
             for default in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
-                visit(default, bound)
-            visit(node.body, bound | _lambda_param_names(node.args))
+                visit(default, bound, True)
+            before, start = set(variables), len(out)
+            visit(node.body, bound | _lambda_param_names(node.args), True)
+            walrus = variables - before  # `lambda: (x := f())`: the lambda's own variable
+            variables.difference_update(walrus)
+            out[start:] = _shadow(out[start:], _Names(frozenset(walrus)))
             return
         if detect_http and isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:  # `with httpx.Client() as c:` binds c BEFORE the block's calls
@@ -633,12 +731,14 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
                 if isinstance(item.optional_vars, ast.Name):
                     (http_clients.add if _is_http_client_ctor(item.context_expr)
                      else http_clients.discard)(item.optional_vars.id)
+                if item.optional_vars is not None:
+                    visit(item.optional_vars, bound)
             for stmt in node.body:
                 visit(stmt, bound)
             return
         if detect_http and isinstance(node, (ast.Assign, ast.AnnAssign)):
             if node.value is not None:
-                visit(node.value, bound)  # RHS calls resolve against the bindings in effect BEFORE this one
+                visit(node.value, bound, True)  # RHS calls resolve against the bindings in effect BEFORE this one
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             register(targets, node.value)
             for t in targets:
@@ -651,12 +751,23 @@ def _calls_in_body(body: list[ast.stmt], http_import_names: frozenset[str] = fro
             # not a same-named import). An unbound receiver still resolves normally.
             if rc is not None and not (rc.is_simple_name and rc.name in bound) and not (rc.receiver and rc.receiver in bound):
                 out.append(rc)
-        for child in ast.iter_child_nodes(node):
-            visit(child, bound)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node not in rewrapped:
+            variables.add(node.id)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            variables.add(node.rest if isinstance(node, ast.MatchMapping) else node.name)  # None: binds nothing
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            defs.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif handed_on and isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+            ref = _named(node)
+            if (ref.name if ref.is_simple_name else ref.receiver) not in bound:
+                ref.reference = True
+                out.append(ref)
+        for child, use in _children(node, handed_on):
+            visit(child, bound, use)
 
     for stmt in body:
         visit(stmt, frozenset())
-    return out
+    return out, _Names(frozenset(variables), frozenset(defs))
 
 
 def _lambda_param_names(args: ast.arguments) -> frozenset[str]:
@@ -669,16 +780,20 @@ def _lambda_param_names(args: ast.arguments) -> frozenset[str]:
     return frozenset(names)
 
 
-def _calls(node: ast.FunctionDef | ast.AsyncFunctionDef,
-           http_imports: frozenset[str] = frozenset()) -> list[RawCall]:
+def _calls(node: ast.FunctionDef | ast.AsyncFunctionDef, http_imports: frozenset[str] = frozenset(),
+           outer: _Names = _Names()) -> tuple[list[RawCall], _Names]:
     """The calls a function/method body makes -- scope-respecting (see _calls_in_body): excludes
     the decorators/defaults on the `def` (they run in the enclosing scope) and any nested def's
     body (its own scope). The function's params are passed as `scope_params` so a param named like an
-    HTTP-client import (`def f(requests): requests.get(...)`) shadows it and is not an HTTP call."""
-    return _calls_in_body(node.body, http_imports, _lambda_param_names(node.args))
+    HTTP-client import (`def f(requests): requests.get(...)`) shadows it and is not an HTTP call.
+    Returned with the names bound here or in the `outer` functions, for the defs nested in this one."""
+    params = _lambda_param_names(node.args).union(t.name for t in node.type_params)  # `def f[T](x: T)`
+    calls, own = _calls_in_body(node.body, http_imports, params)
+    names = _Names(own.variables | (outer.variables - own.defs), own.defs | outer.defs)
+    return _shadow(calls, names), names
 
 
-def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[str]:
+def _local_names(body: list[ast.stmt], *, module_scope: bool = False, repeated_defs: bool = True) -> list[str]:
     """The names a scope's own code binds, parameters aside: an assignment / `for` / `with` /
     walrus target, `except ... as e`, a `case` capture -- and, in a function body, a nested def or
     class, an `import` and a `del` target. There such a name is that local, whatever the module
@@ -692,7 +807,8 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
     def or class body is its own scope, as in _calls_in_body, but its decorators, defaults and a
     class's bases run here, and so does a lambda's body, whose calls _calls_in_body counts as this
     scope's. A comprehension's targets are counted although they end with it -- a call through
-    one, inside it, is just as dynamic."""
+    one, inside it, is just as dynamic. Without `repeated_defs`, a def of a name only defs have bound
+    (`@overload` stubs, a def on each branch) doesn't count: every one of them is a function."""
     names: set[str] = set()
     bound: dict[str, object] = {}  # module scope: what a def / class / import first bound a name to
 
@@ -708,7 +824,10 @@ def _local_names(body: list[ast.stmt], *, module_scope: bool = False) -> list[st
         elif isinstance(n, ast.MatchMapping) and n.rest:
             names.add(n.rest)
         elif nested_scope:
-            if not module_scope or bound.setdefault(n.name, n) is not n:
+            prior = bound.setdefault(n.name, n) if module_scope else None
+            functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+            redefined = isinstance(n, functions) and isinstance(prior, functions)
+            if prior is not n and (repeated_defs or not redefined):
                 names.add(n.name)
         elif isinstance(n, (ast.Import, ast.ImportFrom)):
             for alias in n.names:
@@ -742,7 +861,7 @@ def _module_calls(tree: ast.Module, http_imports: frozenset[str] = frozenset()) 
     """Call sites in module-scope (top-level) code -- what makes the Module node a CALLS source for
     a script's driver code (e.g. `main()` under `if __name__ == '__main__':`). Same scope rules as
     a function body."""
-    return _calls_in_body(tree.body, http_imports)
+    return _calls_in_body(tree.body, http_imports)[0]
 
 
 def _self_attrs(node: ast.FunctionDef | ast.AsyncFunctionDef, self_name: str) -> list[RawAttribute]:

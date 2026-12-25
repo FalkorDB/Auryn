@@ -805,7 +805,8 @@ def _call_targets(tmp_path, files, caller_id, oracle_kind):
     else:
         oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
     items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
-    return {str(e.to_key["id"]) for e in _edges_of(items, "CALLS") if e.from_key["id"] == caller_id}
+    return {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+            if e.from_key["id"] == caller_id and e.properties["resolution"] != "reference"}
 
 
 _LOCAL_ALIASES = {

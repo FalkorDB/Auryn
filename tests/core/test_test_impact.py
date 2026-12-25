@@ -196,6 +196,25 @@ def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(
     assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
 
 
+def test_a_python_callback_selects_the_tests_of_the_function_handing_it_on(graph, tmp_path):
+    """`area` passes new `twice` to `apply`: the Python ingestor's own reference edge selects
+    test_area, and `twice` stays flagged."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = (LIB.replace("return helper(w) * h", "return apply(twice, helper(w)) * h")
+           + "\n\ndef twice(x):\n    return 2 * x\n\n\ndef apply(fn, x):\n    return fn(x)\n")
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("hand twice on", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # twice only
+    assert {t: set(why) for t, why in sel.tests.items()} == {
+        "pkg/tests/test_lib.py::test_area": {"may reach twice (handed on as a value)"}}
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
 def test_a_reference_alone_keeps_the_folder_fallback(graph, tmp_path):
     """An unmeasured function whose only caller hands it on as a value: the handing function's
     tests are selected, but they may never run it -- the folder fallback still runs (the tests

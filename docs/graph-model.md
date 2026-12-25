@@ -133,6 +133,8 @@ this:
   - `"name"` — a syntactic/name-based match from the fast pass.
   - `"resolved"` — resolved by a real semantic engine (Roslyn DI resolution, Jedi, …).
   - `"inferred"` — derived from inferred (not annotated) types.
+  - `"reference"` — the caller names the function as a value (a callback argument, a table entry,
+    `return fn`) without calling it: the function may run on its behalf (C, Python).
   - `"external"` — a [cross-repo placeholder](#cross-repo-linkage-adr-0004) not yet resolved
     to a real definition.
 - **`resolved: false` + `origin`** on placeholder nodes — an unresolved external symbol,

@@ -25,7 +25,8 @@ import jedi
 import parso.cache
 
 from auryn.core.parallel import make_process_pool, resolve_workers
-from auryn.ingestors.python.raw_model import RawFunction, RawModule
+from auryn.ingestors.python.raw_model import RawCall, RawFunction, RawModule
+from auryn.ingestors.python.resolution import _Index, may_hand_on
 
 logger = logging.getLogger(__name__)
 
@@ -190,20 +191,24 @@ class PrecomputedOracle:
         return self._calls.get((module_path, line, col))
 
 
-def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+def _collect_queries(module: RawModule, names: frozenset[str] | set[str] = frozenset()) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """The exact positions resolution.py will query the oracle at for this module -- must
     mirror resolution's oracle calls: infer_type at each *unannotated* attribute/param name,
-    resolve_call at each call. (Querying a superset of attributes is harmless -- dedup on the
-    resolution side just reads back the ones it needs.)"""
+    resolve_call at each call and at each name used as a value that may be a function (`names`: the
+    `value_names` of the project's index). (Querying a superset of attributes is harmless -- dedup on
+    the resolution side just reads back the ones it needs.)"""
     type_positions: list[tuple[int, int]] = []
     call_positions: list[tuple[int, int]] = []
+
+    def do_calls(calls: list[RawCall]) -> None:
+        call_positions.extend((c.line, c.col) for c in calls
+                              if not c.reference or may_hand_on(c, module.value_rebound, names))
 
     def do_func(fn: RawFunction) -> None:
         for p in fn.params:
             if p.annotation is None:
                 type_positions.append((p.name_line, p.name_col))
-        for c in fn.calls:
-            call_positions.append((c.line, c.col))
+        do_calls(fn.calls)
         for nested in fn.nested:  # nested defs are their own nodes -- query Jedi at their positions too
             do_func(nested)
 
@@ -223,8 +228,7 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
         do_func(fn)
     for cls in module.classes:
         do_class(cls)
-    for c in module.calls:  # module-scope (top-level) calls -- resolved like a function body (#785)
-        call_positions.append((c.line, c.col))
+    do_calls(module.calls)  # module-scope (top-level) calls -- resolved like a function body (#785)
     return type_positions, call_positions
 
 
@@ -528,7 +532,8 @@ def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
     workers = resolve_workers(workers)
-    per_file = [(m.path, *_collect_queries(m)) for m in modules]
+    names = _Index("", modules).value_names
+    per_file = [(m.path, *_collect_queries(m, names)) for m in modules]
 
     results: list = []
     if workers <= 1 or len(per_file) <= 1:

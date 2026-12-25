@@ -260,6 +260,59 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
                 pass
 
 
+# A function handed on as a value before it exists leaves no edge and no placeholder: only the hidden
+# resolution refs of the scope naming it lead a resync that defines it back there.
+_WORK = "def work():\n    return 1\n"
+
+
+@pytest.mark.parametrize("importer,source,defines", [
+    ("user.py", "from pkg.jobs import work\n\nTABLE = [work]\n", "pkg/jobs.py"),
+    ("user.py", "from pkg import jobs as j\n\n\ndef go(run):\n    run(j.work)\n", "pkg/jobs.py"),
+    ("user.py", "import pkg.jobs as j\n\n\nclass C:\n    def go(self, run):\n        run(j.work)\n", "pkg/jobs.py"),
+    ("pkg/user.py", "from . import jobs\n\n\ndef go(run):\n    run(jobs.work)\n", "pkg/jobs.py"),
+    ("pkg/__init__.py", "from . import jobs\n\nTABLE = [jobs.work]\n", "pkg/jobs.py"),
+    ("user.py", "from pkg.jobs import work\n\nTABLE = [work]\n", "pkg/jobs/__init__.py"),
+    # against a root __init__.py
+    ("user.py", "from . import jobs\n\nTABLE = [jobs.work]\n", "jobs.py"),
+    ("__init__.py", "from . import jobs\n\nTABLE = [jobs.work]\n", "jobs.py"),
+], ids=["from_module", "aliased", "import_as", "relative", "package_init", "subpackage", "root", "root_init"])
+@pytest.mark.parametrize("before,after", [
+    (None, _WORK), ("def other():\n    return 0\n", "def other():\n    return 0\n\n\n" + _WORK),
+    ("def Work():\n    return 1\n", _WORK),  # its id stays: ids are lowercase
+], ids=["new_module", "module_gains_it", "renamed_in_case"])
+def test_defining_a_function_binds_the_scopes_already_handing_it_on(
+        importer, source, defines, before, after, falkordb_connection, tmp_path):
+    root = tmp_path / "refs"
+    _write(root, {**_BASELINE, **({"__init__.py": ""} if defines == "jobs.py" else {}), importer: source,
+                  **({defines: before} if before else {}),
+                  # hands on another function of the package: not affected
+                  "bystander.py": "from pkg import sentinel\n\nTABLE = [sentinel.alpha]\n"})
+    g_inc = falkordb_connection.select_graph(f"equiv_refs_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_refs_full_{uuid4().hex}")
+    bound = "MATCH (x)-[r:CALLS {resolution: 'reference'}]->({name: 'work'}) RETURN count(x)"
+    try:
+        _full(g_inc, root)
+        assert g_inc.ro_query(bound).result_set == [[0]]
+        _write(root, {defines: after})
+        src = LocalDirectorySource(root)
+        changes = ChangeSet(modified=[defines]) if before else ChangeSet(added=[defines])
+        stats = incremental_ast_sync(GraphWriter(g_inc), _config(), src, src.tree_sha(), changes)
+        _full(g_full, root)
+
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full (function defined after it is handed on):\n" + "\n".join(problems)
+        assert g_inc.ro_query(bound).result_set == [[1]]
+        assert stats.files_parsed == 2, "only the definer and the file handing its function on are re-emitted"
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
 # The ingested directory is itself a package (a root `__init__.py`, dotted path ""). A caller's
 # `from . import exported` must depend on the root Package whether or not the root defines
 # `exported` yet, so an edit that only adds (or drops) it in `__init__.py` re-emits the caller.

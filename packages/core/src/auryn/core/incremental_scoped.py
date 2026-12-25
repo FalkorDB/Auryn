@@ -428,7 +428,8 @@ def incremental_sync(
     if spec.displaced_caller_files is not None:
         emit_keys_so_far = {scope_key_for(p) for p in all_emit_paths}
         disp = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_scope_ids)
-        extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp) if k}
+        extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp)
+                      if k is not None}  # a root package's key is ""
         extra_paths = [
             key_to_path[k] for k in sorted(extra_keys)
             if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
