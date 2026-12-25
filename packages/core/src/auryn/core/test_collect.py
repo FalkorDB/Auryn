@@ -628,6 +628,166 @@ def pytest_make_collect_report(collector):
 """
 
 
+# Loaded with `-p auryn_fixtures` into the test run: a fixture wider than a test (class, module,
+# package or session scope -- `setup_class`, `setup_module` and unittest's `setUpClass` are such
+# fixtures too) sets up once, inside the first test that needs it, and tears down inside the last.
+# Its setup and teardown run under a context of their own, `<that test>|fixture-<pid>-<n>`, and
+# $AURYN_FIXTURES_OUT.<pid> lists every test that used that instance of the fixture, for
+# test_impact.read_pytest_json to credit its lines to all of them: the fixtures the test resolved
+# (`item._request._fixture_defs`, through other fixtures too; else, its setup having failed, the
+# closure `item.fixturenames`), the one each overriding fixture overrides when it asks for its own
+# name, and the fixtures one asked for at run time (`request.getfixturevalue`) as it set up. Without
+# that file the context is read as the first test's own, as before.
+_FIXTURES_PLUGIN = """\
+import itertools, json, os
+import pytest
+_s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "deps": {}, "n": itertools.count()}
+def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=test`), while started
+    ctx = config.pluginmanager.getplugin("_cov_contexts")
+    if ctx is None:
+        return None
+    ctl = getattr(ctx, "cov_controller", None)  # pytest-cov 7; before, the plugin held the Coverage
+    if ctl is None:
+        ctl = getattr(config.pluginmanager.getplugin("_cov"), "cov_controller", None)
+        cov = getattr(ctx, "cov", None)
+    else:
+        cov = getattr(ctl, "cov", None)
+    return cov if ctl is None or getattr(ctl, "started", True) else None
+def _switch(config, context):
+    cov = _cov(config)
+    if cov is not None and context:
+        try:
+            cov.switch_context(context)
+        except Exception:  # coverage stopped already (session teardown): nothing to record
+            pass
+def _back(config):
+    _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
+def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
+    _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_setup(item):
+    _phase(item, "setup")
+    exc = (yield).excinfo
+    # a setup that failed (a fixture raising, or cached as raised) got only part of its fixtures; so
+    # did one a fixture skipped, unlike one a mark skipped before any fixture set up
+    _s["partial"] = exc is not None and (not isinstance(exc[1], pytest.skip.Exception) or _in_fixture(exc[2]))
+def _in_fixture(tb):
+    while tb is not None:
+        name = tb.tb_frame.f_code.co_filename.replace(os.sep, "/")
+        if name.endswith("/_pytest/fixtures.py"):
+            return True
+        tb = tb.tb_next
+    return False
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item):
+    _phase(item, "run")
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item):  # before any fixture tears down: those of the test are all up
+    _phase(item, "teardown")
+    _use(item)
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtest_logfinish(nodeid, location):
+    yield
+    _s["item"] = _s["phase"] = None
+def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
+    used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
+    by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}
+    if isinstance(used, dict):
+        todo = list(used.values())
+    else:
+        todo = [by_name[n][-1] for n in getattr(item, "fixturenames", ()) if by_name.get(n)]
+    seen = []
+    for d in todo:
+        while d is not None:
+            seen.append(d)
+            # one asking for its own name gets the fixture it overrides, one level up
+            defs = list(by_name.get(d.argname, ())) if d.argname in getattr(d, "argnames", ()) else []
+            i = next((k for k, x in enumerate(defs) if x is d), 0)
+            d = defs[i - 1] if i > 0 else None
+    return seen
+def _use(item):
+    active = _s["active"]
+    if not active:
+        return
+    for d in _defs(item):
+        ctx = active.get(id(d))
+        if ctx is not None:
+            _s["users"][ctx][1].add(item.nodeid)
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    # the request's scope: `parametrize(..., indirect=True, scope="module")` shares a function fixture
+    if getattr(request, "scope", fixturedef.scope) == "function" or _s["item"] is None or _cov(request.config) is None:
+        yield
+        return
+    config = request.config
+    ctx = "%s|fixture-%d-%d" % (_s["item"], os.getpid(), next(_s["n"]))
+    key = id(fixturedef)
+    def end():  # runs last of the fixture's finalizers: after its own teardown
+        if _s["active"].get(key) == ctx:
+            del _s["active"][key]
+        if _s["stack"] and _s["stack"][-1] == ctx:
+            _s["stack"].pop()
+            _back(config)
+    fixturedef.addfinalizer(end)
+    get = getattr(request, "getfixturevalue", None)
+    if get is not None:
+        def getfixturevalue(argname):  # asked for at run time, set up now or before: a dependency too
+            value = get(argname)
+            try:
+                dep = _s["active"].get(id(request._get_active_fixturedef(argname)))
+            except Exception:
+                dep = None
+            if dep is not None and dep != ctx:
+                _s["deps"].setdefault(ctx, set()).add(dep)
+            return value
+        request.getfixturevalue = getfixturevalue
+    if _s["stack"]:  # asked for while another fixture sets up: each of its users uses this one too
+        _s["deps"].setdefault(_s["stack"][-1], set()).add(ctx)
+    _s["stack"].append(ctx)
+    _switch(config, ctx)
+    try:
+        yield
+    finally:
+        _s["stack"].pop()
+        _back(config)
+    _s["active"][key] = ctx
+    _s["users"][ctx] = ("%s::%s" % (fixturedef.baseid, fixturedef.argname), {_s["item"]})
+    def begin():  # runs first: the teardown the fixture's own code does comes under its context
+        _s["stack"].append(ctx)
+        _switch(config, ctx)
+    fixturedef.addfinalizer(begin)
+def pytest_unconfigure(config):
+    if not _s["users"]:
+        return
+    users, grew = _s["users"], True
+    while grew:
+        grew = False
+        for parent, children in _s["deps"].items():
+            for child in children:
+                if parent in users and child in users and not users[parent][1] <= users[child][1]:
+                    users[child][1].update(users[parent][1])
+                    grew = True
+    with open(os.environ["AURYN_FIXTURES_OUT"] + "." + str(os.getpid()), "a") as fh:
+        for ctx, (fixture, tests) in _s["users"].items():
+            fh.write(json.dumps({"ctx": ctx, "fixture": fixture, "tests": sorted(tests)}) + "\\n")
+"""
+
+
+def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
+    """The fixture plugin's files -> {fixture context: (the fixture, the tests that used it)}."""
+    out: dict[str, tuple[str, set[str]]] = {}
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    out[rec["ctx"]] = (rec["fixture"], set(rec["tests"]))
+    return out
+
+
 def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
     """A `--collect-only` run (seconds: it only imports the test modules) recording what each test
     module's import ran: (its coverage report, the modules first imported by each). (None, {}) if
@@ -714,6 +874,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
+        listed = list(ids)  # the whole suite, whichever of it runs
         out.listed += [_prefix(r.root, i) for i in ids]
         if r.subset:  # the asked-for tests that pytest lists
             ids = [i for i in ids if r.want(_prefix(r.root, i))]
@@ -755,6 +916,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             env.setdefault("AURYN_PROGRESS_EVERY", str(_every()))  # _env leaves ours out; a runner's own stays
             run = run + ["-p", "auryn_progress"]
         shutil.copyfile(coverage_reader.__file__, os.path.join(tmp, _READER))
+        # which tests used each fixture wider than a test: its setup is credited to all of them
+        with open(os.path.join(tmp, "auryn_fixtures.py"), "w") as fh:
+            fh.write(_FIXTURES_PLUGIN)
+        fixtures_out = os.path.join(tmp, "fixtures")
+        env["AURYN_FIXTURES_OUT"] = fixtures_out
+        run = run + ["-p", "auryn_fixtures"]
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
         try:
@@ -766,7 +933,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith(".coverage"):
+                    if f.startswith((".coverage", "fixtures.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -781,7 +948,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every), r.root)
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every,
+                                                   _fixture_users(fixtures_out), listed), r.root)
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
