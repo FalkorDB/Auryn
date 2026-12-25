@@ -3712,7 +3712,10 @@ def _speaks_for(listed: TestList, rid: str) -> bool:
     """Whether the runner's list speaks for `rid`'s language, counting the languages of the ids
     it lists that have no node too (a list of only tests the parser can't see still speaks for
     them): then an id it lacks is no test of the runner's."""
-    langs = {_lang(os.path.splitext(i.split("::", 1)[0])[1]) for i in listed.ids} - {""}
+    langs = getattr(listed, "_id_langs", None)
+    if langs is None:  # once per list; a Go id names a package folder, whatever its name
+        wheres = {i.split("::", 1)[0] for i in listed.ids} - listed.go_dirs
+        langs = listed._id_langs = {_lang(os.path.splitext(w)[1]) for w in wheres} - {""}
     return listed.covers(rid.split("::", 1)[0]) or _lang(os.path.splitext(rid.split("::", 1)[0])[1]) in langs
 
 
