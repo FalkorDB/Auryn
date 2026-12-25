@@ -8,7 +8,8 @@ parent pid 1, and such servers piled up.
 :func:`watch` starts this file as a tiny watchdog process beside the server, before the server
 starts. Its stdin is the read end of a pipe whose write end only the owner holds. Once the server
 answers, the owner writes one line naming it (``SOCKET<TAB>PIDFILE<TAB>PID``) and keeps the pipe
-open for as long as it uses the server (closing it on a later arm once the server is gone, #1212). The pipe reaches EOF when the owner exits for any reason,
+open for as long as it uses the server (closed on a later arm once the server is gone, #1212). The
+pipe reaches EOF when the owner exits for any reason,
 SIGKILL included. The watchdog then stops the server the way redislite's own clean shutdown does:
 ``SHUTDOWN SAVE NOW FORCE`` (the RDB is saved), with SIGTERM, then SIGKILL, as fallbacks sent only to
 a process whose command line is still the server's. It also acts once the owner's pid is gone though a forked
@@ -54,8 +55,6 @@ _SHUTDOWN = b"*4\r\n$8\r\nSHUTDOWN\r\n$4\r\nSAVE\r\n$3\r\nNOW\r\n$5\r\nFORCE\r\n
 # pipes are closed here instead, on the next arm, once their server is gone (#1212).
 _ARMED: list[tuple[int, str, object]] = []
 _ARMED_LOCK = threading.Lock()
-# Most time one arm spends checking earlier servers; those not checked in time are kept until the next.
-_PRUNE_BUDGET_S = 2.0
 
 
 def _reset_after_fork() -> None:
@@ -127,29 +126,14 @@ def arm(proc: subprocess.Popen | None, connection) -> None:
 def _prune() -> None:
     """Close the pipes of servers that are gone, so a long-lived owner holds one per live server.
     Closing the pipe of a live server would stop it (EOF tells its watchdog the owner died), so a
-    pipe is closed only once its server's pid is known and that process has exited: no such process,
-    or a zombie nobody reaped (as under an init that does not reap). One whose state cannot be told
-    is kept, and so is one whose pid a later process already took, until that process exits too. The
-    checks run outside the lock, within _PRUNE_BUDGET_S; entries checked go to the back, so the next
-    arm starts with those this one did not reach."""
+    pipe is closed only once its server's pid is known and no such process exists. One whose pid
+    cannot be told, or that still answers (a zombie, or a later process given its pid), is kept."""
     with _ARMED_LOCK:
-        entries = list(_ARMED)
-    deadline = time.monotonic() + _PRUNE_BUDGET_S
-    checked, gone = [], []
-    for entry in entries:
-        left = deadline - time.monotonic()
-        if left < 0.1:
-            break
-        pid, pidfile, _pipe = entry
-        checked.append(entry)
-        if _exited(pid or _read_pid(pidfile), left):
-            gone.append(entry)
-    with _ARMED_LOCK:
-        current = {id(entry) for entry in _ARMED}
-        done = {id(entry) for entry in checked}
-        dropped = {id(entry) for entry in gone}
-        _ARMED[:] = ([entry for entry in _ARMED if id(entry) not in done]  # not reached: first next time
-                     + [entry for entry in checked if id(entry) in current and id(entry) not in dropped])
+        kept, gone = [], []
+        for entry in _ARMED:
+            pid = entry[0] or _read_pid(entry[1])
+            (gone if pid and not _alive(pid) else kept).append(entry)
+        _ARMED[:] = kept
     for *_, pipe in gone:
         try:
             pipe.close()
@@ -239,31 +223,6 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
-def _state(pid: int, timeout: float = 2.0) -> str | None:
-    """`pid`'s process state (``Z...`` for a zombie, which still answers kill 0); None if there is no
-    such process, "" if it cannot be read."""
-    if not _alive(pid):
-        return None
-    try:  # Linux: "pid (comm) STATE ..."
-        with open(f"/proc/{pid}/stat") as fh:
-            return fh.read().rpartition(")")[2].split()[0]
-    except (OSError, IndexError):
-        pass
-    try:
-        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
-                              timeout=timeout).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def _exited(pid: int, timeout: float = 2.0) -> bool:
-    """True once `pid` is known to have exited: no such process, or a zombie."""
-    if not pid:
-        return False
-    state = _state(pid, timeout)
-    return state is None or state.startswith("Z")
-
-
 def _command(pid: int) -> str:
     """`pid`'s command line ("" if gone or unreadable): stable for a process's lifetime, so it tells
     the server from a later process given the same pid."""
@@ -327,8 +286,8 @@ def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
 def _tidy(pidfile: str, pid: int, throwaway_dir: str) -> None:
     """Remove what redislite's own cleanup would have: its temp dir (socket, pidfile, config), and the
     throwaway store's dir, once the server is gone."""
-    if pid and not _exited(pid):
-        return  # still running, or cannot be told (a zombie nobody reaps has exited)
+    if pid and _alive(pid):
+        return
     rundir = os.path.dirname(pidfile)
     if os.path.basename(pidfile) == "redis.pid" and os.path.isfile(os.path.join(rundir, "redis.config")):
         shutil.rmtree(rundir, ignore_errors=True)

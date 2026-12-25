@@ -173,56 +173,30 @@ def test_a_long_lived_owner_holds_one_pipe_per_live_server(tmp_path):
         _kill(live_pid)
 
 
-def test_pruning_closes_the_pipes_of_exited_servers_only(monkeypatch):
-    """An exited server's pipe is closed even while it is a zombie nobody reaped (kill 0 still
-    finds it, as under an init that does not reap); a running server's never is, nor one whose pid
-    is unknown."""
+def test_pruning_closes_only_the_pipes_of_servers_that_are_gone(monkeypatch):
+    """A pipe is closed only once its server's pid no longer exists; a running server's never is,
+    nor one whose pid is unknown."""
     from auryn.core import embedded_watchdog as w
 
     live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    zombie = subprocess.Popen([sys.executable, "-c", "pass"])
-    deadline = time.monotonic() + 10
-    while not w._exited(zombie.pid) and time.monotonic() < deadline:
-        time.sleep(0.05)  # it exits, but is not reaped yet
-    names = ("live", "zombie", "unknown")
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    names = ("live", "gone", "unknown")
     ends = {name: os.pipe() for name in names}
     pipes = {name: os.fdopen(ends[name][1], "wb") for name in names}
     try:
-        assert _alive(zombie.pid), "the exited child is still a zombie: kill 0 finds it"
-        armed = [(live.pid, "", pipes["live"]), (zombie.pid, "", pipes["zombie"]), (0, "", pipes["unknown"])]
-        monkeypatch.setattr(w, "_ARMED", list(armed))
+        monkeypatch.setattr(w, "_ARMED", [(live.pid, "", pipes["live"]), (gone.pid, "", pipes["gone"]),
+                                          (0, "", pipes["unknown"])])
         w._prune()
-        assert pipes["zombie"].closed
+        assert pipes["gone"].closed
         assert not pipes["live"].closed and not pipes["unknown"].closed
         assert [entry[2] for entry in w._ARMED] == [pipes["live"], pipes["unknown"]]
     finally:
         live.kill()
         live.wait()
-        zombie.wait()
         for name in names:
             pipes[name].close()
             os.close(ends[name][0])
-
-
-def test_pruning_resumes_where_the_last_budget_ran_out(monkeypatch):
-    """An arm checks earlier servers within a budget; the next starts with those it did not reach,
-    so a slow first entry cannot keep the later ones from ever being checked."""
-    from auryn.core import embedded_watchdog as w
-
-    checked, clock = [], [0.0]
-
-    def slow(pid, timeout=2.0):  # each check uses up the whole budget
-        checked.append(pid)
-        clock[0] += 10.0
-        return False
-
-    monkeypatch.setattr(w, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
-    monkeypatch.setattr(w, "_exited", slow)
-    monkeypatch.setattr(w, "_ARMED", [(1, "", None), (2, "", None)])
-    w._prune()
-    w._prune()
-    assert checked == [1, 2]
-    assert [entry[0] for entry in w._ARMED] == [1, 2]
 
 
 def _daemon(tmp_path, monkeypatch, request) -> dict:
