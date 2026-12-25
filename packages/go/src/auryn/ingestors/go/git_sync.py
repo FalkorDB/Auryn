@@ -329,6 +329,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     (diff_extern_edges=False). Go's fast pass omits self-CALLS, so deep does too (no emit_self_calls)."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("go deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -415,6 +416,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
     # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if) AND the
@@ -425,8 +427,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, module_map, modules, p
     # later deep trigger re-runs and restores the skipped module once it indexes (Copilot #915).
     skipped = deep.metrics.get("skipped_modules", 0)
     if not skipped:
-        from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
-        mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
+        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
     else:
         logger.warning("go deep: %d module(s) failed to index -- leaving depth=fast (partial deep); a later "
                        "deep run will complete it", skipped)

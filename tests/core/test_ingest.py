@@ -369,3 +369,58 @@ def test_a_snapshot_change_is_logged_as_one_line_not_a_traceback(caplog):
     [record] = [r for r in caplog.records if "a.py changed" in r.getMessage()]
     assert record.levelno == logging.WARNING and record.exc_info is None
     assert "the next sync retries it" in record.getMessage()
+
+
+def test_a_header_changed_during_detection_aborts_c_and_cpp_without_stamping(graph, tmp_path, monkeypatch):
+    """C++ header routing reads every `.h` before the language phases. A header saved since the walk
+    leaves its owner unknown: C (and C++) must report the snapshot change and stamp nothing, not raise
+    out of the ingest or run a fileless cleanup (#1193 review)."""
+    from auryn.core.local_source import SnapshotChangedError
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.c": "int f(void) { return 1; }\n", "a.h": "int f(void);\n"})
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(root), project_name="app", deep="off", auto_install=False)
+    stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'c://' RETURN p.commit_sha"
+    before = graph.query(stamp).result_set
+    assert before and before[0][0]
+
+    (root / "a.c").write_text("int f(void) { return 2; }\n")
+
+    def changed(*_args, **_kwargs):
+        raise SnapshotChangedError("a.h changed during ingestion (expected 0123, got 4567)")
+
+    monkeypatch.setattr(ingest, "cpp_header_paths", changed)
+    report = ingest.ingest_directory(w, str(root), project_name="app", deep="off", auto_install=False)
+    [c] = [r for r in report.languages if r.language == "c"]
+    assert c.result is None and c.error.startswith("SnapshotChangedError: a.h changed")
+    assert graph.query(stamp).result_set == before
+
+
+def test_a_file_saved_while_jedi_infers_stops_the_deep_delta_before_it_is_written(graph, tmp_path, monkeypatch):
+    """Jedi's inference workers read the live tree, not the hash-checked `read_blob`. A file saved
+    while they run must stop the deep pass before its delta is applied: no deep edges from the
+    transient bytes and no `depth="deep"` stamp, so the next sync re-runs it (#1193 review)."""
+    from auryn.ingestors.python import jedi_engine
+
+    root = tmp_path / "app"
+    _make_dir(root, {"a.py": "def f():\n    return 1\n", "b.py": "from a import f\n\ndef g():\n    return f()\n"})
+    cache = tmp_path / "cache"
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(root), cache_root=cache, deep="off")
+    calls = "MATCH ()-[r:CALLS]->() RETURN count(r)"
+    before = graph.query(calls).result_set
+
+    real_oracle = jedi_engine.build_precomputed_oracle
+
+    def racing_oracle(*args, **kwargs):
+        oracle = real_oracle(*args, **kwargs)
+        (root / "b.py").write_text("def g():\n    return 2\n")  # saved after the workers read it
+        return oracle
+
+    monkeypatch.setattr(jedi_engine, "build_precomputed_oracle", racing_oracle)
+    report = ingest.ingest_directory(w, str(root), cache_root=cache, deep="inline")
+    [py] = [r for r in report.languages if r.language == "python"]
+    assert py.deep_status == "error" and "b.py changed" in py.deep_error
+    assert graph.query("MATCH (p:Project) WHERE p.id STARTS WITH 'python://' RETURN p.depth").result_set == [["fast"]]
+    assert graph.query(calls).result_set == before

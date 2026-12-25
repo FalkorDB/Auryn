@@ -140,6 +140,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
     and emits self-CALLS, so deep gates on syntactic calls AND authors self-edges (like TS)."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("java deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -200,10 +201,10 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files),
                     diff_extern_edges=not is_upgrade)
-    from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
-    mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
+    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic guarded bump
     logger.info("java deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     return _finish(writer, proj_id, source, result)

@@ -172,34 +172,26 @@ def test_read_blob_or_skip_skips_an_unreadable_file_but_never_a_changed_one(tmp_
         read_blob_or_skip(source, content_hash, "a.py")
 
 
-def test_mark_deep_rechecks_the_live_tree_before_stamping(tmp_path):
-    """A deep engine reads the live tree, not `read_blob`: a file saved during the pass must keep the
-    depth stamp off (the next sync re-runs deep), and an unchanged tree gets the guarded stamp."""
-    from auryn.core.deep_sync import mark_deep
+def test_verify_snapshot_rechecks_the_live_tree_a_deep_engine_read(tmp_path):
+    """A deep engine reads the live tree, not `read_blob`: a file saved during the pass (any snapshot
+    file, not only the language's own) must stop it before its delta is written; a git source has
+    nothing to re-check."""
+    from auryn.core.deep_sync import verify_snapshot
     from auryn.core.local_source import SnapshotChangedError
-
-    class _Writer:
-        def __init__(self):
-            self.calls = []
-
-        def set_if(self, *args):
-            self.calls.append(args)
 
     _build(tmp_path, {"a.py": "x = 1\n", "README": "r"})
     source = LocalDirectorySource(tmp_path)
     source.tree_sha()
-    w = _Writer()
-    mark_deep(w, source, "python://p", "sha")
-    assert w.calls == [("Project", "python://p", "depth", "deep", "commit_sha", "sha")]
+    verify_snapshot(source)  # unchanged: passes
 
-    (tmp_path / "README").write_text("edited")  # any snapshot file, not only the language's own
-    w = _Writer()
+    (tmp_path / "README").write_text("edited")
     with pytest.raises(SnapshotChangedError, match="README changed"):
-        mark_deep(w, source, "python://p", "sha")
-    assert w.calls == []
+        verify_snapshot(source)
+    (tmp_path / "README").unlink()
+    with pytest.raises(SnapshotChangedError, match="README was removed"):
+        verify_snapshot(source)
 
-    mark_deep(w, object(), "python://p", "sha")  # a git source (no verify_snapshot): stamped as before
-    assert len(w.calls) == 1
+    verify_snapshot(object())  # a git source (no verify_snapshot): nothing to check
 
 
 def test_no_catch_all_swallows_a_source_read():

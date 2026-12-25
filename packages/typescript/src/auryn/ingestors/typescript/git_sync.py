@@ -180,6 +180,7 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
     so cross-repo reconciliation isn't disturbed."""
     try:
         from auryn.core.deep_sync import is_name_calls_edge as _is_name_calls_edge, should_drop_name_edge
+        from auryn.core.deep_sync import verify_snapshot
         from auryn.core.scip_resolve import resolve_calls
     except ImportError:  # a plugin-only upgrade left an older auryn-core without the resolver
         logger.warning("typescript deep pass: this auryn-core lacks core.scip_resolve (upgrade auryn-core); "
@@ -256,12 +257,12 @@ def _deep_sync_at(writer, source, target_sha: str, file_refs, load_fn, plan, pro
                        live, target_sha)
         return SyncStats(commit_sha=live, elapsed_seconds=time.monotonic() - started)
 
+    verify_snapshot(source)  # the engine read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=files_parsed,
                     files_cached=files_cached, broken=plan.broken, diff_extern_edges=not is_upgrade)
     # Atomically stamp depth="deep" only if the graph is STILL at this commit (GraphWriter.set_if), so the
     # depth marker never makes a stale deep claim if a concurrent ingest moved the commit while we deepened.
-    from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
-    mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
+    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)
     logger.info("typescript deep: %d resolved / %d external CALLS over %d/%d callables covered",
                 deep.metrics["resolved"], deep.metrics["external"], len(deep.covered_ids), len(locations))
     return _finish(writer, proj_id, source, result)

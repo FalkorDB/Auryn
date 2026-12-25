@@ -341,10 +341,11 @@ def _jedi_sync_at(writer, config, source, target_sha, ref, proj_id, started, *,
         broken = sorted(m.path for m in modules if not m.parse_ok)
         # Stay INSIDE the working-tree context: stream_apply re-runs make_target (hence
         # resolve over the oracle) as it writes, and the oracle is anchored to this checkout.
+        from auryn.core.deep_sync import verify_snapshot  # local: the fast pass never imports deep_sync
+        verify_snapshot(source)  # Jedi workers read the live tree: re-check before anything is written
         result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(modules),
                         broken=broken, diff_extern_edges=diff_extern_edges)
-        from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
-        mark_deep(writer, source, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
+        writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
         return result
 
 

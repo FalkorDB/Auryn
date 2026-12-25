@@ -370,10 +370,11 @@ def _roslyn_sync_at(
     # with a stale deep claim.
     target_items = _project_items(config, proj_id, target_sha, ref, "fast") + body
     target_items.extend(kendo.extract_ui(repo, target_sha, proj_id, target_items))
+    from auryn.core.deep_sync import verify_snapshot  # local: the fast pass never imports deep_sync
+    verify_snapshot(repo)  # Roslyn read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, target_items, target_sha, started, metrics.get("filesParsed", 0), 0,
                     diff_extern_edges=diff_extern_edges)
-    from auryn.core.deep_sync import mark_deep  # local: the fast pass never imports deep_sync
-    mark_deep(writer, repo, proj_id, target_sha)  # guarded depth bump, after a snapshot re-check
+    writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
     return result
 
 
