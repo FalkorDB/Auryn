@@ -691,6 +691,22 @@ def test_an_encoding_line_is_code_where_python_reads_one():
         assert docs == (set() if changed else {path})
 
 
+def test_a_comment_that_moves_an_encoding_line_is_code():
+    from auryn.core.test_impact import code_changes
+
+    # a comment inserted above a line-2 declaration pushes it to line 3, where Python and Cython no longer read it
+    for path in ("a.py", "a.pyx", "a.pxd"):
+        old = "#!/usr/bin/env python\n# -*- coding: latin-1 -*-\nx = 1\n"
+        new = "# a comment\n" + old
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+# a comment\n"
+        assert code_changes(diff, {path: old}.get, {path: new}.get) == {path: [(1, 1)]}, path
+        # the declaration stays where it is read: still only a comment
+        old2 = "# -*- coding: latin-1 -*-\n#\nx = 1\n"
+        new2 = "# -*- coding: latin-1 -*-\n# a comment\nx = 1\n"
+        diff2 = f"--- a/{path}\n+++ b/{path}\n@@ -2 +2 @@\n-#\n+# a comment\n"
+        assert code_changes(diff2, {path: old2}.get, {path: new2}.get) == {}, path
+
+
 def test_a_tcl_builtin_the_file_redefines_takes_data():
     from auryn.core.test_impact import inert_lines
 

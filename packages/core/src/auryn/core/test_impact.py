@@ -1727,7 +1727,7 @@ def _attr_end(lines: list[str], k: int, col: int, opener: str, closer: str, opti
 _GO_DIRECTIVE = re.compile(r"\s*//(go:|\s*\+build\b)")
 # Cython's, read by its compiler and build: `# cython: boundscheck=False`, `# distutils: language = c++`
 _CYTHON_DIRECTIVE = re.compile(r"\s*#\s*(cython|distutils)\s*:")
-_ENCODING = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]")  # PEP 263: read on lines 1 and 2 only
+_ENCODING = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")  # PEP 263: read on lines 1 and 2 only
 # The range `code_changes` adds for a Go file whose directives changed: the file may now be compiled
 # where it was not, or the other way round, so every test of its package is selected.
 BUILD_CONSTRAINTS = (0, 0)
@@ -1748,6 +1748,11 @@ def inert_lines(path: str, text: str | None) -> set[int] | None:
         code |= {k + 1 for k, ln in enumerate(lines[:2]) if _ENCODING.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
     return out | _docstring_lines(path, text) | _lint_lines(path, lines)
+
+
+def _encoding(text: str) -> str | None:
+    """The encoding a Python or Cython file declares where it is read (line 1 or 2), or None."""
+    return next((m.group(1) for ln in text.split("\n")[:2] if (m := _ENCODING.match(ln))), None)
 
 
 def _inert_line(path: str, line: str, at: int) -> bool:
@@ -2620,7 +2625,11 @@ def code_changes(diff_text: str, read_old, read_new,
             docs.add(new_path or old_path)  # a deleted file's documentation went too
         if new_path is None or new_path in deleted:
             return
-        if is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
+        if (min(a, c) <= 2 and old_path and new_path.endswith((".py", ".pyx", ".pxd"))
+                and (old := read_old(old_path)) is not None and (new := read_new(new_path)) is not None
+                and _encoding(old) != _encoding(new)):  # a comment moved the encoding line in or out of lines 1-2
+            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+        elif is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
             keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
         elif d and is_code("new", new_path, c, added):
             # only added code: its own lines, not the doc comment or blank line written beside it --
