@@ -381,6 +381,11 @@ edit is a removed test and a new one. A test whose run failed keeps
 the coverage it had (a failed run stops early) and is selected again until it passes. A test the
 recording saw (listed, ran or skipped) but found no function for in the graph is selected on every
 change (`no node in the graph`) until a recording finds its function.
+With `coverage collect` (pytest), code a test runs in a child process (a `multiprocessing` child, whatever its start
+method, or a Python started by `subprocess`) is recorded as the test's: each such process measures
+itself under the test that started it. A test that started a Python process whose coverage didn't
+come back (killed, started with `-E`, another Python's coverage.py) is selected on every change
+(`starts processes whose coverage wasn't recorded`) until a recording measures it whole.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a

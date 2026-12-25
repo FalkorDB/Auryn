@@ -572,7 +572,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     source_root: str | None = None, failed: Iterable[str] = (),
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
                     project: str | None = None, durations: dict[str, float] | None = None,
-                    unmeasured: Iterable[str] = (), measured: Iterable[str] = ()) -> IngestReport:
+                    unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
+                    unrecorded: Iterable[str] | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -596,7 +597,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     (`last_skipped`) to run on every selection until a run sees it run -- as a failed test is.
     `measured` (the same ids): tests a case of which ran, coverage context or not. A node standing
     for several runner ids (an inherited test, run under each subclass) loses the mark only once
-    every one of them was seen to run: a partial run of one subclass's says nothing of the other's."""
+    every one of them was seen to run: a partial run of one subclass's says nothing of the other's.
+
+    `unrecorded` (runner ids, a parameter case's own): tests seen to start a process whose coverage
+    wasn't recorded (`unrecorded_children`). A test (case) this coverage has lose its mark; one it
+    hasn't, or ran skipped, keeps it. None: the coverage doesn't tell (a report read, not recorded
+    by `coverage collect`): the marks stay as they are."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -640,6 +646,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # a listed test this coverage has no outcome for is still one
     seen = {_PARAMS.sub("", r) for r in coverage} | ran_ids | skipped_ids
     _update_unknown_tests(graph, project, unknown, seen)
+    # by case: a case run measured whole says nothing of another, run or not
+    if unrecorded is not None:
+        skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
+        _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
+                              {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
     known, known_secs, was_skipped = {}, {}, set()
     for n, tids, secs, skip in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
@@ -788,6 +799,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     the list is only some of the runners' (another runner's tests, in the same language, are
     missing from it, not gone)."""
     spans = callable_spans(graph, project)
+    runner_ids = list(runner_ids)
     listed = TestList(runner_ids, _TestResolver(graph, spans, source_root, project), spans)
     rep = MarkReport(marked=len(listed.by_node), unresolved=listed.unresolved)
     rows = [{"id": n, "test_ids": sorted(r)} for n, r in listed.by_node.items()]
@@ -812,6 +824,10 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     gone = [r for r in unknown_tests(graph, project)
             if unmark and r not in listed.id_set and _speaks_for(listed, r)]
     _update_unknown_tests(graph, project, listed.unresolved, [*listed.ids, *gone])
+    # a marked case the whole list no longer has (a parameter case dropped) goes, its test listed or not
+    every = set(runner_ids)
+    _update_project_tests(graph, project, "_unrecorded_children", (), [
+        r for r in unrecorded_children(graph, project) if unmark and r not in every and _speaks_for(listed, r)])
     _stamp_body_hashes(graph, listed.by_node)
     return rep
 
@@ -893,27 +909,46 @@ def unknown_tests(graph, project: str | None = None) -> list[str]:
     skipped -- that have no node in the graph: a definition the parser can't see (made by `exec`, a
     `globals()` write), or a graph behind the tests. No coverage of theirs is stored, so no change
     can be traced to them: `tests-for` selects each on every change until a recording finds its node."""
+    return _project_tests(graph, project, "_unknown_tests")
+
+
+def unrecorded_children(graph, project: str | None = None) -> list[str]:
+    """The runner ids (a parameter case's own) of the tests whose last recording saw them start a
+    process whose coverage wasn't recorded (test_collect's `unrecorded`: a child killed, started
+    with `-E`, by another Python...). What they run there is unknown, so `tests-for` selects each
+    on every change until a recording measures it whole."""
+    return _project_tests(graph, project, "_unrecorded_children")
+
+
+def _project_tests(graph, project: str | None, prop: str) -> list[str]:
+    """The runner ids a hidden list property of the project's Project nodes holds."""
     out: set[str] = set()
-    for pid, tids in graph.ro_query("MATCH (p:Project) RETURN p.id, p._unknown_tests").result_set:
+    for pid, tids in graph.ro_query(f"MATCH (p:Project) RETURN p.id, p.{prop}").result_set:
         if tids and in_project(pid, project):
             out.update(tids)
     return sorted(out)
 
 
-def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], seen: Iterable[str]) -> None:
-    """Keep `unknown_tests`: the ids a recording `seen` (resolved or not) leave it, its `unknown` ones
-    join it. A hidden property of the project's Project nodes, as `_coverage_sha` is."""
+def _update_project_tests(graph, project: str | None, prop: str, marked: Iterable[str], seen: Iterable[str]) -> None:
+    """Keep a hidden list of runner ids on the project's Project nodes (as `_coverage_sha` is kept
+    there): the ids a recording `seen` leave it, its `marked` ones join it."""
     ids = _project_ids(graph, project)
     if not ids:
         return
+    old = set(_project_tests(graph, project, prop))
+    new = set(marked) | (old - set(seen))
+    if new != old:
+        _write(graph, f"UNWIND $ids AS id MATCH (p:Project {{id: id}}) SET p.{prop} = $tests",
+               {"ids": ids, "tests": sorted(new) or None})
+
+
+def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], seen: Iterable[str]) -> None:
+    """Keep `unknown_tests`: the ids a recording `seen` (resolved or not) leave it, its `unknown` ones
+    join it."""
     unknown = set(unknown)
     if unknown:  # a node already standing for it (an inherited test's id, under each subclass) knows it
         unknown -= {r for tids in _marked(graph, project) for r in tids}
-    old = set(unknown_tests(graph, project))
-    new = unknown | (old - set(seen))
-    if new != old:
-        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._unknown_tests = $tests",
-               {"ids": ids, "tests": sorted(new) or None})
+    _update_project_tests(graph, project, "_unknown_tests", unknown, seen)
 
 
 # -- coverage readers --------------------------------------------------------------------------
@@ -3467,6 +3502,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                   if os.path.splitext(f)[1] in file_suffixes and source_root is not None
                   and _read(source_root, f) is None}
     sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
+    # nor has one that started a process whose coverage wasn't recorded: what it ran there is unknown
+    sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
+             and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
+            "starts processes whose coverage wasn't recorded")
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()

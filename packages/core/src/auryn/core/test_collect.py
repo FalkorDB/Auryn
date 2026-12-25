@@ -63,7 +63,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import auryn_select, coverage_reader, junit_tools, test_impact
+from auryn.core import auryn_select, child_coverage, coverage_reader, junit_tools, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -114,6 +114,10 @@ class Collected:
     # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
     # runners; a case failed, skipped or unmeasured): never a share of a total. See `_family_times`.
     durations: dict[str, float] = field(default_factory=dict)
+    # runner ids (a parameter case's own) of tests that started a process whose coverage wasn't
+    # recorded (child_coverage): what they run there is unknown, so each runs on every change until
+    # a recording measures it whole
+    unrecorded: list[str] = field(default_factory=list)
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -637,6 +641,7 @@ def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=t
 def _switch(config, context):
     cov = _cov(config)
     if cov is not None and context:
+        os.environ["AURYN_COV_CONTEXT"] = context  # a child process started now records under it
         try:
             cov.switch_context(context)
         except Exception:  # coverage stopped already (session teardown): nothing to record
@@ -645,6 +650,7 @@ def _back(config):
     _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
 def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
     _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
+    os.environ["AURYN_COV_CONTEXT"] = _s["phase"]
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_setup(item):
     _phase(item, "setup")
@@ -752,6 +758,102 @@ def pytest_unconfigure(config):
         for ctx, (fixture, tests) in _s["users"].items():
             fh.write(json.dumps({"ctx": ctx, "fixture": fixture, "tests": sorted(tests)}) + "\\n")
 """
+
+
+# Loaded with `-p auryn_children` into the test run, beside `auryn_childcov.py` (child_coverage) and a
+# `sitecustomize.py` that measures every Python the tests start under the test that started it.
+_CHILDREN_PLUGIN = """\
+import pytest
+import auryn_childcov
+def pytest_configure(config):
+    auryn_childcov.setup(config)
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    auryn_childcov.arm()
+def pytest_unconfigure(config):
+    auryn_childcov.write_started()
+"""
+
+# On $PYTHONPATH for the test run and every process it starts: runs the sitecustomize it hides (an
+# environment's own), then, in a process a test started, measures it (child_coverage.child_main).
+_SITECUSTOMIZE = """\
+import os, sys
+def _auryn():
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    ours = sys.modules.pop("sitecustomize", None)
+    hidden = [(i, p) for i, p in enumerate(sys.path) if os.path.realpath(os.path.abspath(p or os.curdir)) == here]
+    for i, _ in reversed(hidden):
+        del sys.path[i]
+    try:
+        import sitecustomize  # noqa: F401
+    except ImportError as e:
+        if getattr(e, "name", None) != "sitecustomize":
+            raise
+        sys.modules["sitecustomize"] = ours
+    finally:
+        for i, p in hidden:
+            sys.path.insert(i, p)
+    if os.environ.get("AURYN_COV_CHILD"):
+        try:
+            import auryn_childcov
+            auryn_childcov.child_main()
+        except Exception:
+            pass
+_auryn()
+del _auryn
+"""
+
+
+def _child_records(prefix: str) -> tuple[dict[tuple[str, int], int], dict[tuple[str, int], int]]:
+    """The children plugin's files -> ({(context, pid): children that pid started under it},
+    {(context, pid): children of that pid that saved their coverage under it})."""
+    started: dict[tuple[str, int], int] = defaultdict(int)
+    saved: dict[tuple[str, int], int] = defaultdict(int)
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    key = (rec["ctx"], int(rec["by"]))
+                    if "started" in rec:
+                        started[key] += int(rec["started"])
+                    else:
+                        saved[key] += 1
+    return started, saved
+
+
+def _unrecorded_children(started: dict[tuple[str, int], int], saved: dict[tuple[str, int], int],
+                         fixtures: dict[str, tuple[str, set[str]]], combined: bool = True) -> set[str]:
+    """The tests (pytest node ids) that started a Python process whose coverage didn't come back:
+    under a context of the test, fewer children of some process saved their coverage than it
+    started -- matched by the process that started them, so a Python started through a shell
+    (counted by no one) can't stand in for a lost one. A shared fixture's context is each of its
+    users'. Not `combined` (the children's data couldn't be folded into the run's): every test that
+    started one. `saved` is read before the children's data is combined (a child saves its data,
+    then says so): a child saving later, past the run, has its data left out, and counts as lost."""
+    out: set[str] = set()
+    for (ctx, by), n in started.items():
+        if not combined or saved.get((ctx, by), 0) < n:
+            out |= {ctx.rsplit("|", 1)[0]} | (fixtures[ctx][1] if ctx in fixtures else set())
+    return out
+
+
+def _combine_children(py: list[str], cwd: str, env: dict, data: str, timeout: int | None, log) -> bool:
+    """Fold into the run's data file the child processes' parallel data files pytest-cov left
+    (it combines those written before it ends; a child may outlive it). False if that failed."""
+    folder, base = os.path.split(data)
+    left = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(base + "."))
+    if not left:
+        return True
+    res = _sh(py + ["-m", "coverage", "combine", "--append", "-q", *left], cwd, env, timeout)
+    ok = res.returncode == 0 and not any(os.path.exists(f) for f in left)  # it skips a file it can't read
+    if not ok:
+        log(f"  couldn't combine the coverage of {len(left)} child processes ({_tail(res.stderr or res.stdout, 3)}): "
+            "the tests that started processes run on every change")
+    return ok
 
 
 def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
@@ -903,6 +1005,14 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         fixtures_out = os.path.join(tmp, "fixtures")
         env["AURYN_FIXTURES_OUT"] = fixtures_out
         run = run + ["-p", "auryn_fixtures"]
+        # what a test runs in a child process: measured there, under the test
+        shutil.copyfile(child_coverage.__file__, os.path.join(tmp, "auryn_childcov.py"))
+        for name, text in (("auryn_children.py", _CHILDREN_PLUGIN), ("sitecustomize.py", _SITECUSTOMIZE)):
+            with open(os.path.join(tmp, name), "w") as fh:
+                fh.write(text)
+        children_out = os.path.join(tmp, "children")
+        env["AURYN_COV_CHILD_OUT"] = children_out
+        run = run + ["-p", "auryn_children"]
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
         try:
@@ -914,7 +1024,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith((".coverage", "fixtures.")):
+                    if f.startswith((".coverage", "fixtures.", "children.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -924,13 +1034,16 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
+        saved = _child_records(children_out)[1]  # before combining: see _unrecorded_children
+        combined = _combine_children(py, cwd, env, data, r.timeout, log)
         rep = _coverage_report(py, cwd, env, data, js, tmp, r.timeout, r.jobs or os.cpu_count() or 1)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every,
-                                                   _fixture_users(fixtures_out), listed), r.root)
+        users = _fixture_users(fixtures_out)
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed), r.root)
+        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
