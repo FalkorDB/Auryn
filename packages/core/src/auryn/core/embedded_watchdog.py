@@ -215,8 +215,8 @@ def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
     was named: a fallback signal goes only to a process that still has it."""
     if not os.path.exists(sock):
         return 0  # stopped cleanly already: a server removes its socket on shutdown
-    if not pid:  # named by the settings file only: its pidfile, read now, while the server is up
-        pid = _read_pid(pidfile)
+    if not command:  # not read while watching (named by the settings file only, or the owner died
+        pid = pid or _read_pid(pidfile)  # at once): read now, while the server is up
         command = _command(pid)
         if "redis-server" not in command:
             command = ""
