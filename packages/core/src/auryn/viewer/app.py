@@ -7,6 +7,7 @@ fetch, to list current branches/tags) but still never touches FalkorDB."""
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import socket
 
@@ -107,6 +108,11 @@ PUBLIC_MAX_BODY_BYTES = 1024 * 1024
 PUBLIC_MAX_QUERY_BYTES = 4 * 1024 * 1024  # a query's answer: the same node repeated in its rows counts each time
 PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs read-only."
 
+PUBLIC_QUERY_FAILED = "query failed"
+PUBLIC_QUERY_TIMED_OUT = "query timed out"
+
+logger = logging.getLogger(__name__)
+
 
 def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False,
                default_graph: str | None = None) -> Flask:
@@ -118,7 +124,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     no full-text index), and no request returns more
     than PUBLIC_MAX_RESULTS results (a query page: rows, and the nodes and edges in them), nor takes a
     body over PUBLIC_MAX_BODY_BYTES. A query's run time is the database's to bound (FalkorDB's
-    `TIMEOUT_MAX`)."""
+    `TIMEOUT_MAX`), and a query that fails there answers a fixed message: the database's goes to the
+    server log."""
     app = Flask(__name__, static_folder="static", static_url_path="")
 
     if public:  # every request body this viewer takes is small: a query, or the canvas's node ids
@@ -135,6 +142,15 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         # a git card says why instead of offering a Sync that can only fail
         if public:
             abort(make_response(jsonify({"error": PUBLIC_UNAVAILABLE, "sync_unavailable": PUBLIC_UNAVAILABLE}), 404))
+
+    def _query_error(e: Exception) -> str:
+        """What a failed graph query answers: the database's own message, except in public mode,
+        where that goes to the server log and the visitor gets a fixed one."""
+        if not public:
+            return str(e)
+        # %r: the path is the visitor's, and a decoded line break in it would forge a log line
+        logger.warning("%s %r: graph query failed: %r", request.method, request.path, e)
+        return PUBLIC_QUERY_TIMED_OUT if "timed out" in str(e).lower() else PUBLIC_QUERY_FAILED
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
@@ -259,15 +275,18 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         to_id = request.args.get("to")
         if not from_id or not to_id:
             return jsonify({"error": "missing 'from' or 'to' query parameter"}), 400
-        max_depth = request.args.get("max_depth", type=int) or queries.DEFAULT_PATH_DEPTH
+        max_depth = request.args.get("max_depth", type=int)
+        if max_depth is None:  # absent (or not a number); an explicit 0 is out of range, not the default
+            max_depth = queries.DEFAULT_PATH_DEPTH
         # any truthy value except an explicit "false"/"0" means directed
         directed = (request.args.get("directed", "true").lower() not in ("false", "0", "no"))
+        if not 1 <= max_depth <= queries.MAX_ALLOWED_DEPTH:  # checked here: no exception's text is answered as is
+            return jsonify({"error": f"max_depth must be between 1 and {queries.MAX_ALLOWED_DEPTH}, "
+                                     f"got {max_depth}"}), 400
         try:
             result = queries.shortest_path(graph, from_id, to_id, max_depth, directed)
-        except ValueError as e:  # max_depth out of range
-            return jsonify({"error": str(e)}), 400
         except Exception as e:  # noqa: BLE001 -- e.g. FalkorDB query timeout: a clear message, not a 500
-            msg = str(e)
+            msg = _query_error(e)
             if "timed out" in msg.lower():
                 msg = ("path search timed out — try enabling 'Follow edge direction', "
                        "fewer max hops, or a graph with fewer dense hubs")
@@ -306,7 +325,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         try:
             return jsonify(queries.detect_communities(graph, ids))
         except Exception as e:  # noqa: BLE001 -- algo unsupported / query error -> 400, not 500
-            return jsonify({"error": str(e)}), 400
+            return jsonify({"error": _query_error(e)}), 400
 
     @app.post("/api/graphs/<graph_name>/community-names")
     def graph_community_names(graph_name: str):
@@ -331,8 +350,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     def graph_query(graph_name: str):
         # Read-only: run_read_query goes through GRAPH.RO_QUERY, so a write clause
         # is refused by FalkorDB itself. Any query error (write attempt, bad
-        # syntax, timeout) is the caller's problem -> 400 with the DB's message,
-        # never an unhandled 500.
+        # syntax, timeout) is the caller's problem -> 400 with the DB's message
+        # (a fixed one in public mode), never an unhandled 500.
         if graph_name not in client.list_graphs():
             return jsonify({"error": "graph not found"}), 404
         body = request.get_json(silent=True) or {}
@@ -356,7 +375,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
                                          "this public viewer returns: narrow the query"}), 400
             return response
         except Exception as e:  # noqa: BLE001 -- surface any query error as 400
-            return jsonify({"error": str(e)}), 400
+            return jsonify({"error": _query_error(e)}), 400
 
     @app.get("/api/graphs/<graph_name>/git-projects")
     def graph_git_projects(graph_name: str):
