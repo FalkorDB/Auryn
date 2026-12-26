@@ -433,6 +433,22 @@ four failures are still ingested) -- or pytest stops before every listed test ra
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
+**In shards.** A suite CI already splits across a matrix (a pytest marker, a set of files, a
+runner per job) is recorded the same way: each shard job runs `coverage collect --save DIR` (its own
+part, e.g. `PYTEST_ADDOPTS="-m slow"`), which writes what the run recorded to
+`DIR/auryn-recording.json.gz` and touches no graph -- each test's coverage (fixture users' and child
+processes' included), the import-time code, the tests listed, failed, skipped and measured, their
+times. Then one job, on the same commit, runs `coverage collect --merge DIR [--merge DIR...]` (a DIR
+may also hold one folder per shard, as downloaded artifacts are): the graph it writes is the one a
+single run of every shard's tests writes. The suite is the union of the shards' lists, so a test no
+shard lists is no longer listed; a test two shards ran keeps the coverage of both runs, is measured if
+either ran it, and failed if either failed; a test whose parameter cases the shards split took their
+times added up, one both shards ran the longer. A shard whose run failed is saved with its errors
+and the merge refuses it, as it refuses a folder without a finished recording and shards of
+different commits: no half graph. Shards run with `--tests` (and `--since`) re-record only those
+tests, as one `--tests` run does; the merge job needs every shard to have run (`needs:` in GitHub
+Actions), since a missing shard's tests would read as gone.
+
 `.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
 
 ```toml
