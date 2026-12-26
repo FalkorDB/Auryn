@@ -308,3 +308,163 @@ def test_the_mark_goes_once_a_recording_measures_the_test_whole(graph, tmp_path)
     assert T + "test_case[gone]" in test_impact.unrecorded_children(graph)
     _record(graph, root)
     assert test_impact.unrecorded_children(graph) == []
+
+
+# -- a child's import-time code (issue #1223) -----------------------------------------------------
+# What a child runs as it imports a module -- `def` lines, decorators, a signature's default values,
+# constants -- is no function's code: it runs in every process importing the module. A test that
+# starts a child covers the functions the child calls, not every function of the modules it imports.
+WIDE = """\
+import functools
+
+LIMIT = 10
+
+
+def register(f):
+    @functools.wraps(f)
+    def wrapper(*args):
+        return f(*args)
+    return wrapper
+
+
+def used(
+    x,
+    scale=2,
+):
+    return helper(x) * scale
+
+
+def helper(x):
+    return x + 1
+
+
+def unused(
+    x,
+    scale=3,
+):
+    return x * scale
+
+
+@register
+def decorated(
+    x,
+    flag=True,
+):
+    return x if flag else -x
+
+
+class Model:
+    def encode(
+        self,
+        batch_size=32,
+    ):
+        return batch_size
+
+
+def unused_2(
+    a=1,
+):
+    return a
+"""
+
+SCRIPT = """\
+from pkg import wide
+
+TOTAL = wide.used(1)
+
+
+def unused_in_script(
+    x=1,
+):
+    return x
+
+
+print(TOTAL)
+"""
+
+WIDE_TESTS = """\
+import multiprocessing
+import subprocess
+import sys
+
+
+def _child(q):
+    from pkg import wide
+    q.put(wide.used(1))
+
+
+def test_spawn_wide():
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    p = ctx.Process(target=_child, args=(q,))
+    p.start()
+    got = q.get(timeout=60)
+    p.join()
+    assert got == 4 and p.exitcode == 0
+
+
+def test_script():
+    out = subprocess.run([sys.executable, "-m", "tools.script"], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "4", out.stderr
+"""
+
+W = "tests/test_wide.py::"
+
+
+def _wide_project(tmp_path):
+    root = tmp_path / "proj"
+    for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/wide.py": WIDE,
+                      "tools/__init__.py": "", "tools/script.py": SCRIPT, "tests/__init__.py": "", "tests/test_wide.py": WIDE_TESTS}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return root, repo
+
+
+def _line(text, snippet):
+    return next(i for i, ln in enumerate(text.splitlines(), 1) if snippet in ln)
+
+
+def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, repo = _wide_project(tmp_path)
+    _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _record(graph, root)
+    spawned = out.coverage[W + "test_spawn_wide"]["pkg/wide.py"]
+    # the lines the child ran in the functions it called; none of the other functions' headers
+    assert {_line(WIDE, "return helper(x) * scale"), _line(WIDE, "return x + 1")} <= spawned
+    for snippet in ("scale=3,", "flag=True,", "batch_size=32,", "a=1,", "scale=2,"):
+        assert _line(WIDE, snippet) not in spawned, snippet
+    # a module only the child imports: its own load-time code is still the test's (its Module node)
+    assert _line(WIDE, "LIMIT = 10") in spawned
+    script = out.coverage[W + "test_script"]
+    # a script's body runs because the test runs it: its Module node is the test's, its unused function isn't
+    assert {_line(SCRIPT, "TOTAL = wide.used(1)"), _line(SCRIPT, "print(TOTAL)")} <= script["tools/script.py"]
+    assert _line(SCRIPT, "x=1,") not in script["tools/script.py"]
+    assert _line(WIDE, "return helper(x) * scale") in script["pkg/wide.py"]
+    covers = {f for (f,) in graph.ro_query(
+        "MATCH (t {id: $t})-[:COVERS]->(f) RETURN f.name",
+        {"t": "python://proj/module/tests.test_wide.func.test_spawn_wide()"}).result_set}
+    assert {"used", "helper"} <= covers
+    assert not covers & {"unused", "decorated", "encode", "unused_2", "unused_in_script"}, covers
+
+
+def test_a_change_to_a_function_a_child_only_imports_selects_no_test(monkeypatch, graph, tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, repo = _wide_project(tmp_path)
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    _record(graph, root)
+    wide = root / "pkg" / "wide.py"
+    for old, new, want in [("return x * scale", "return x * scale * 2", set()),
+                           ("return batch_size", "return batch_size + 1", set()),
+                           ("return x if flag else -x", "return -x if flag else x", set()),
+                           ("return x + 1", "return x + 2", {W + "test_spawn_wide", W + "test_script"})]:
+        wide.write_text(wide.read_text().replace(old, new))
+        head = _commit(repo, old)
+        sel = _tests_for(monkeypatch, graph, root, base, head)
+        assert set(sel["tests"]) == want and not sel["run_all"], (old, sel)
+        repo.git.reset("--hard", base)

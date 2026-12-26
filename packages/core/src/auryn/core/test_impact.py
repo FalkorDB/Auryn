@@ -952,6 +952,7 @@ def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], se
 
 
 # -- coverage readers --------------------------------------------------------------------------
+_CHILD_IMPORT = "|child-import"  # child_coverage.IMPORT: a child process's import-time code
 def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      first_imports: dict[str, set[str]] | None = None,
                      everywhere: dict[str, set[int]] | None = None,
@@ -979,7 +980,14 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     lines belong to every test that used it. A line every test of the suite (`listed`: the ids pytest
     collected, every one of them, not just those run) ran through some fixture instance -- an
     autouse session fixture, set up once per xdist process -- goes into `everywhere` instead, when
-    both are given. A context not in `fixtures` is its test's own, as before."""
+    both are given. A context not in `fixtures` is its test's own, as before.
+
+    A child process a test starts records the code it runs as it imports modules under
+    `<context>|child-import` (`child_coverage`): code every process importing them runs, as the test
+    run did at collection. Like the test run's own import-time lines, the headers of its functions
+    (decorators, a signature's default values) are no function's code, and what the test run also
+    ran outside any test is kept there, once. The rest -- a module only the child imports -- is the
+    context's, as code a test imports while it runs is (issue #1223)."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
@@ -1003,9 +1011,13 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     test_of: dict[str, str] = {}
     fixtures = fixtures or {}
     shared: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))  # fixture context's lines
+    child_imports: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     for rel, groups in files(path):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if ctx.endswith(_CHILD_IMPORT):
+                    child_imports[ctx[:-len(_CHILD_IMPORT)]][rel].update(lines)
+                    continue
                 if ctx in fixtures:
                     shared[ctx][rel].update(lines)
                     continue
@@ -1013,6 +1025,23 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 if test is None:
                     test = test_of[ctx] = ctx.rsplit("|", 1)[0]
                 (out[test][rel] if test else outside[rel]).update(lines)
+    headers: dict[str, set[int]] = {}
+
+    def header_lines(rel: str) -> set[int]:
+        if rel not in headers:
+            headers[rel] = _python_header_lines(_read(repo_root, rel)) if rel.endswith(".py") else set()
+        return headers[rel]
+    for ctx, by_file in child_imports.items():
+        for rel, lines in by_file.items():
+            mine = lines - header_lines(rel) - outside.get(rel, set())
+            if not mine:
+                continue
+            if ctx in fixtures:
+                shared[ctx][rel].update(mine)
+            elif ctx.rsplit("|", 1)[0]:
+                out[ctx.rsplit("|", 1)[0]][rel].update(mine)
+            else:
+                outside[rel].update(mine)
     if shared:
         # each line, by the fixture instances that ran it: it is the tests' that used one of them
         ran_by: dict[tuple[str, int], set[str]] = defaultdict(set)
@@ -1039,7 +1068,7 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     # where the function is defined: at import, its module's code, not the function's. Credited to
     # the function, every function with a multi-line signature would look like code every test runs.
     for rel in [r for r in outside if r.endswith(".py")]:
-        outside[rel] -= _python_header_lines(_read(repo_root, rel))
+        outside[rel] -= header_lines(rel)
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}
@@ -1073,6 +1102,12 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
             if add:
                 for test in tests:
                     out[test][rel] |= add
+    # Wherever a function's header runs -- a module a test (or its child) imports or runs as it runs,
+    # a script's body -- it defines the function; calling it runs none of it (issue #1223)
+    for files_ in out.values():
+        for rel, lines in files_.items():
+            if rel.endswith(".py") and lines & header_lines(rel):
+                lines -= header_lines(rel)
     return out
 
 
