@@ -2670,10 +2670,10 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
                 body = node.body[0]  # a nested function's decorators are the body's, not the header's
                 end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
                 lines = set(range(first, end))
-                if keep_lambdas:  # a lambda's body runs when it is called (`callback=lambda: ...`)
+                if keep_lambdas:  # a lambda's (or generator's) body runs when called (`callback=lambda: ...`)
                     for sub in (*node.decorator_list, node.args, *([node.returns] if node.returns else [])):
                         for lam in ast.walk(sub):
-                            if isinstance(lam, ast.Lambda):
+                            if isinstance(lam, (ast.Lambda, ast.GeneratorExp)):
                                 lines -= set(range(lam.lineno, (lam.end_lineno or lam.lineno) + 1))
                 out.update(lines)
             continue

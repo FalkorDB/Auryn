@@ -379,6 +379,14 @@ def annotated(
     return x
 
 
+def generated(
+    x,
+) -> (
+    v + 1 for v in range(2)
+):
+    return x
+
+
 def unused_lambda(
     callback=lambda: 8,
 ):
@@ -425,6 +433,7 @@ def _child(q):
     from pkg import wide
     assert wide.configure()() == 7  # a default lambda, called
     assert wide.annotated.__annotations__["return"]() == 9  # a return annotation's lambda, called
+    assert tuple(wide.generated.__annotations__["return"]) == (1, 2)  # ... a generator's, run
     q.put(wide.used(1))
 
 
@@ -493,6 +502,7 @@ def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
     assert _line(WIDE, "LIMIT = 10") in spawned
     assert _line(WIDE, "callback=lambda: 7,") in spawned  # a lambda in a header runs as it's called
     assert _line(WIDE, ") -> (lambda: 9):") in spawned
+    assert _line(WIDE, "    v + 1 for v in range(2)") in spawned
     assert _line(WIDE, "@functools.wraps(f)") in spawned  # a nested function's decorator: register's body
     assert _line(WIDE, "callback=lambda: 8,") not in spawned  # ... and is only made as the module loads
     # what one test module's import ran at collection is its tests'; a child importing that module

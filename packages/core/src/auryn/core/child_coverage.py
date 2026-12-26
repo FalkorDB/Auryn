@@ -112,6 +112,11 @@ def _apply():
         _st["cur"] = want
 
 
+def _main_thread():
+    threading = sys.modules.get("threading")
+    return threading is None or threading.current_thread() is threading.main_thread()
+
+
 def _patch_imports():
     """Tell the code a module runs as it is first imported (`importlib`'s `_load_unlocked`, behind
     every `import` statement and `importlib.import_module`) from the code run after."""
@@ -124,8 +129,8 @@ def _patch_imports():
         return
 
     def _load_unlocked(spec):
-        if _st["cov"] is None or _st["pid"] != os.getpid() or _st["done"]:
-            return orig(spec)
+        if _st["cov"] is None or _st["pid"] != os.getpid() or _st["done"] or not _main_thread():
+            return orig(spec)  # another thread's import: the context is the process's, its run goes on
         _st["depth"] += 1
         if _st["depth"] == 1:
             _apply()
