@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import threading
+from bisect import bisect
 from collections.abc import Iterator
 from typing import NamedTuple
 
@@ -76,15 +77,15 @@ def _parse_deadline(max_seconds: int):
         signal.signal(signal.SIGALRM, previous)
 
 
+_LINE_END = re.compile(rb"\r\n?|\n")
+_TRAILING_BYTE = re.compile(rb"[\x80-\xbf]")  # a UTF-8 character's bytes after its first
+
+
 def _line_starts(data: bytes) -> list[int]:
     """Byte offset of the start of each line in `data` (0-based line index -> byte position).
-    Computed once per file so source extraction is O(1) per declaration instead of re-scanning."""
-    starts = [0]
-    i = data.find(b"\n")
-    while i != -1:
-        starts.append(i + 1)
-        i = data.find(b"\n", i + 1)
-    return starts
+    Computed once per file so source extraction is O(1) per declaration instead of re-scanning.
+    A lone "\r" ends a line too, as it does for `ast`, whose line numbers index this."""
+    return [0, *(m.end() for m in _LINE_END.finditer(data))]
 
 
 _MAX_SITE_CODE = 200  # chars of a module-scope call's source line kept for its CALLS edge
@@ -99,13 +100,15 @@ class _Source:
     turning both into O(1)-setup lookups. `segment` mirrors ast.get_source_segment's byte-offset
     semantics (CPython col_offset is a UTF-8 byte offset)."""
 
-    __slots__ = ("text", "_data", "_starts", "_lines")
+    __slots__ = ("text", "_data", "_starts", "_lines", "_trailing")
 
     def __init__(self, text: str) -> None:
         self.text = text
         self._data = text.encode("utf-8")
         self._starts = _line_starts(self._data)
         self._lines = text.splitlines()  # reused by leading_comment (no keepends, matches docstrings)
+        # line -> where its characters' second and later bytes are; kept, as one line can hold many names
+        self._trailing: dict[int, list[int]] = {}
 
     def segment(self, node: ast.AST) -> str:
         end_lineno = getattr(node, "end_lineno", None)
@@ -118,6 +121,15 @@ class _Source:
 
     def leading_comment(self, top_line: int) -> str:
         return leading_comment_from_source(self.text, top_line, lines=self._lines)
+
+    def character_column(self, line: int, col: int) -> int:
+        """The column of the character that `col`, counted in UTF-8 bytes as `ast` does, falls in."""
+        trailing = self._trailing.get(line)
+        if trailing is None:
+            end = self._starts[line] if line < len(self._starts) else len(self._data)
+            trailing = [m.start() for m in _TRAILING_BYTE.finditer(self._data[self._starts[line - 1]:end])]
+            self._trailing[line] = trailing
+        return col - bisect(trailing, col)
 
 
 def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | None = None) -> RawModule:
@@ -151,6 +163,8 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                     call.code = src._lines[call.line - 1].strip()[:_MAX_SITE_CODE]
             if module.is_package:
                 module.reexports = _reexports(tree, dotted)
+            if not text.isascii():
+                _count_columns_in_characters(module, src)
         return module
     except SyntaxError as e:
         # Broken (mid-edit) code: flag it so the resync can preserve the file's last-good
@@ -296,6 +310,38 @@ def _resolve_from_base(node: ast.ImportFrom, current_dotted: str, is_package: bo
 
 
 # -- classes & functions -----------------------------------------------------------
+
+
+def _count_columns_in_characters(module: RawModule, src: _Source) -> None:
+    """Make every name's column the one Jedi counts, characters, instead of `ast`'s UTF-8 bytes: past an
+    `é` earlier on the line the two differ, and Jedi would be asked about another name or none (#1201).
+    Done here, on the parsed file, so that the queries the deep pass precomputes and the lookups
+    resolution makes of their answers are keyed by the same position. That is a character of the name,
+    not always its first: an attribute's column is its end less its length, and `é` is two bytes."""
+    def names(found: list[RawParameter] | list[RawAttribute]) -> None:
+        for name in found:
+            name.name_col = src.character_column(name.name_line, name.name_col)
+
+    def calls(found: list[RawCall]) -> None:
+        for call in found:
+            call.col = src.character_column(call.line, call.col)
+
+    def functions(found: list[RawFunction]) -> None:
+        for fn in found:
+            names(fn.params)
+            names(fn.self_attrs)
+            calls(fn.calls)
+            functions(fn.nested)
+
+    def classes(found: list[RawClass]) -> None:
+        for cls in found:
+            names(cls.class_attrs)
+            functions(cls.methods)
+            classes(cls.nested)
+
+    calls(module.calls)
+    functions(module.functions)
+    classes(module.classes)
 
 
 def _decl_top_line(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> int:
