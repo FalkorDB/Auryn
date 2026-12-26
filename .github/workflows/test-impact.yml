@@ -139,12 +139,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@0a55c5f23d9e5af503e5360ae4dd20754b146902  # v1.12.0
+        uses: FalkorDB/auryn-test-impact@bdf59e428336008b896a4e304d3229770fef0ed2  # v1.13.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.9.11  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.9.12  # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
