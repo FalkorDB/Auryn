@@ -648,7 +648,7 @@ def test_a_test_deleted_or_renamed_in_the_change_is_not_selected(graph, tmp_path
     _edit(root, repo, "tests/test_models.py", "def test_plain():", "def test_plain_renamed():")
     sel = _tests_for(monkeypatch, graph, root, base)
     assert T + "test_plain" not in sel["tests"] and T + "test_plain" in sel["removed_tests"], sel
-    assert sel["tests"].get(T + "test_plain_renamed") == ["new test"], sel
+    assert sel["tests"].get("tests/test_models.py") == ["new test"], sel  # (its file: the graph knows no new name)
     _run_ids(root, sorted(sel["tests"]))
     # the graph synced to the new side (as the GitHub Action does): the new name, not the old
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
@@ -730,6 +730,7 @@ def test_the_deleted_test_reader_keeps_what_it_cannot_rule_out():
 
     src = textwrap.dedent('''
         import os
+        import unittest
         from helpers import test_imported
         class TestA:
             def test_one(self): pass
@@ -740,21 +741,45 @@ def test_the_deleted_test_reader_keeps_what_it_cannot_rule_out():
         @decorate
         class TestC:
             pass
+        class TestU(unittest.TestCase):
+            def test_u(self): pass
+        class TestCase(unittest.TestCase):
+            def test_shared(self): pass
+        class TestChild(TestCase):
+            pass
         if os.name:
+            class TestP:
+                def test_linux(self): pass
             def test_cond(): pass
+        else:
+            class TestP:
+                def test_windows(self): pass
+        class TestD:
+            pass
+        TestD.test_attached = staticmethod(lambda: None)
         test_made = make()
+        match os.name:
+            case test_matched:
+                pass
         def test_plain(): pass
     ''')
-    scope = test_impact._python_scope(ast.parse(src).body)
+    tree = ast.parse(src)
+    scope = test_impact._python_scope(tree.body, test_impact._plain_bases(tree))
     keep = [["TestA", "test_one"], ["TestA", "TestInner", "test_deep"], ["TestB", "test_inherited"],
-            ["TestC", "test_added"], ["test_cond"], ["test_made"], ["test_imported"], ["test_plain"], ["TestA"]]
-    drop = [["TestA", "test_gone"], ["TestA", "TestInner", "test_gone"], ["test_gone"], ["TestGone", "test_x"]]
-    assert all(test_impact._python_test_exists(scope, p) for p in keep)
-    assert not any(test_impact._python_test_exists(scope, p) for p in drop)
-    assert test_impact._python_scope(ast.parse("from helpers import *\n").body) is None
+            ["TestC", "test_added"], ["TestChild", "test_shared"], ["TestP", "test_linux"], ["TestP", "test_windows"],
+            ["TestD", "test_attached"], ["test_cond"], ["test_made"], ["test_matched"], ["test_imported"],
+            ["test_plain"], ["TestA"], ["TestU", "test_u"]]
+    drop = [["TestA", "test_gone"], ["TestA", "TestInner", "test_gone"], ["TestU", "test_gone"], ["test_gone"],
+            ["TestGone", "test_x"]]
+    assert [p for p in keep if not test_impact._python_test_exists(scope, p)] == []
+    assert [p for p in drop if test_impact._python_test_exists(scope, p)] == []
+    assert test_impact._python_scope(ast.parse("from helpers import *\n").body, set()) is None
     sel = test_impact.Selection()
-    sel.add(["t.py::test_gone", "t.py::mod.func", "u.py::test_x", "t.py::test_plain[1]"], "x")
-    texts = {"t.py": "def test_plain(): pass\n", "u.py": "globals()['test_x'] = 1\n"}
-    test_impact.drop_deleted_tests(sel, ["t.py", "u.py"], texts.get, known=lambda: ["t.py::test_gone"])
-    assert sorted(sel.tests) == ["t.py::mod.func", "t.py::test_plain", "t.py::test_plain[1]", "u.py::test_x"]
-    assert list(sel.removed_tests) == ["t.py::test_gone"] and sel.tests["t.py::test_plain"] == ["new test"]
+    sel.add(["t.py::test_gone", "t.py::mod.func", "u.py::test_x", "t.py::test_plain[1]", "d[x]/t.py::test_gone[1]"], "x")
+    texts = {"t.py": "def test_plain(): pass\n\ndef test_new(): pass\n", "u.py": "globals()['test_x'] = 1\n",
+             "d[x]/t.py": "def test_other(): pass\n"}
+    test_impact.drop_deleted_tests(sel, list(texts), texts.get, known=lambda: ["t.py::test_gone", "t.py::test_plain",
+                                                                                "d[x]/t.py::test_other"])
+    # (a renamed test, on a graph that doesn't know it yet: its file, which pytest collects whatever it holds)
+    assert sorted(sel.tests) == ["t.py", "t.py::mod.func", "t.py::test_plain[1]", "u.py::test_x"], sel.tests
+    assert sorted(sel.removed_tests) == ["d[x]/t.py::test_gone[1]", "t.py::test_gone"] and sel.tests["t.py"] == ["new test"]
