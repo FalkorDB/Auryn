@@ -191,6 +191,8 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
 #     kept. A non-parametrized suite, and code every case runs, carry neither.
 #   * `_failed_cases` on the test node: the cases whose last run failed, when `last_failed` is set
 #     by cases only.
+#   * `_skipped_cases` on the test node: the cases of `_cases` the recording saw skip after running
+#     code. Each is credited with what it ran, and runs on every selection until a run sees it run.
 #
 # `_only` is one short string (see `_encode_cases`): a range list, its complement, or a bitmap,
 # whichever is shortest -- never more than about a quarter of a character per case.
@@ -685,10 +687,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     hasn't, or ran skipped, keeps it. None: the coverage doesn't tell (a report read, not recorded
     by `coverage collect`): the marks stay as they are.
 
-    `skipped_cases` (runner ids, a parameter case's own): cases skipped at run time. A test with one
-    that ran code before it skipped (it has coverage) is kept whole, not by case (`_case_of`): that
-    coverage is no account of what the case tests. One skipped before running any is unmeasured:
-    the plugin runs it whenever its test is selected by case.
+    `skipped_cases` (runner ids, a parameter case's own): cases skipped at run time. One that ran code
+    before it skipped (it has coverage) is a case like the others, credited with the lines it ran
+    (`_only`), and also listed in `_skipped_cases`: what it tests never ran, and its skip may hang on
+    the environment (a platform, a device, a limit) rather than on code, so it runs on every
+    selection until a run sees it run -- `last_skipped` for one case, as a test skipped after
+    running code is marked whole. The test's other cases keep their own selection. One skipped
+    before running any is unmeasured: the plugin runs it whenever its test is selected by case.
 
     `keep_cases`: keep parameter cases (`coverage collect`, which has every case's outcome). False for a
     report imported without outcomes: a case skipped in a fixture would look measured there."""
@@ -740,15 +745,17 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
-    known, known_secs, was_skipped, old_cases, old_failed = {}, {}, set(), {}, {}
-    for n, tids, secs, skip, kept, was_failed, fcases in graph.ro_query(
+    known, known_secs, was_skipped, old_cases, old_failed, old_late = {}, {}, set(), {}, {}, {}
+    for n, tids, secs, skip, kept, was_failed, fcases, late in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases, "
-            "t.last_failed, t._failed_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
+            "t.last_failed, t._failed_cases, t._skipped_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
         if kept:
             old_cases[n] = list(kept)
+        if late:
+            old_late[n] = set(late)
         if was_failed:  # the cases that failed (all of them when the test failed whole)
             old_failed[n] = set(fcases or kept or ())
 
@@ -778,13 +785,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # without `_only` was every case of its time; one recorded before cases were kept, every case.
     case_list: dict[str, list[str]] = {}
     skipped_cases = list(skipped_cases)
-    skipped_in = {_PARAMS.sub("", r) for r in skipped_cases if r in coverage}  # (with no context: unmeasured)
     by_cases = {n for n, node_runs in runs.items()  # run by its cases: their outcomes are kept by case
                 if len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c, _ in node_runs)}
     for n in by_cases if keep_cases else ():
-        if not ids_of[n] & skipped_in:
-            this = {c for c, _ in runs[n]}
-            case_list[n] = sorted(this | (set() if n in replaced else set(old_cases.get(n) or ())))
+        this = {c for c, _ in runs[n]}
+        case_list[n] = sorted(this | (set() if n in replaced else set(old_cases.get(n) or ())))
     rebuilt = sorted(n for n in case_list if n not in replaced)
     before: dict[str, dict[str, set[str] | None]] = defaultdict(dict)  # node -> function -> its cases (None: all)
     for n, f, only in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->(f:Entity) "
@@ -805,12 +810,25 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # a case that failed before and didn't run now (a part of the cases rerun, or it was skipped)
     # still failed: it runs again until a run of it passes -- a case since removed then names no
     # test the runner has, which the plugin and the runner's list leave out
-    # -- and a case skipped now passed nothing; so too for a test whose cases aren't kept now (a
-    # case ran code, then skipped): its failed cases are, the test then selected whole
+    # -- and a case skipped now passed nothing; so too for a test whose cases aren't kept now: its
+    # failed cases are, the test then selected whole
     skipped_now: dict[str, set[str]] = defaultdict(set)
+    late_now: dict[str, set[str]] = defaultdict(set)  # ... of them, those that ran code first (a context)
     for r in skipped_cases:
         if (n := node_of.get(_PARAMS.sub("", r))) is not None and (c := _case_of(r)) is not None:
             skipped_now[n].add(c)
+            if r in coverage:
+                late_now[n].add(c)
+    # a case skipped after running code runs on every selection (`_skipped_cases`) until a run sees it
+    # run; one from before that this run didn't run stays so. A test whose cases aren't kept is
+    # marked whole instead (`last_skipped`).
+    late_cases: dict[str, list[str]] = {}
+    for n, names in case_list.items():
+        ran_now = {c for c, _ in runs[n]} - skipped_now[n]
+        late = late_now[n] | (set() if n in replaced else old_late.get(n, set()) - ran_now)
+        if late & set(names):
+            late_cases[n] = sorted(late & set(names))
+    late_whole = {n for n in late_now if n not in case_list and n not in disabled}
     for n in old_failed:
         if n not in ids_of:
             continue
@@ -821,8 +839,9 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
-             "skipped": still_skipped(n, ids_of[n]), "cases": case_list.get(n),
-             "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None}
+             "skipped": still_skipped(n, ids_of[n]) or n in late_whole, "cases": case_list.get(n),
+             "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
+             "late": late_cases.get(n)}
             for n in ids_of]
     for row in rows:  # each id's new time, else its last one
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
@@ -855,7 +874,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             # (`_cases` / `_failed_cases` null on a test without cases: no property)
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
-                       "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases", {"rows": chunk})
+                       "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases, "
+                       "t._skipped_cases = r.late", {"rows": chunk})
         for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         for chunk in _chunks(uncased):
@@ -983,7 +1003,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
                                                    "RETURN t.id, t.test_ids, t._cases", list(listed.by_node))
                if set(tids or ()) != set(listed.by_node[n])]
     for chunk in _chunks(renamed):
-        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) REMOVE t._cases", {"ids": chunk})
+        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) REMOVE t._cases, t._skipped_cases", {"ids": chunk})
     for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
@@ -995,7 +1015,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
                       f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped, n._cases, "
-                      f"n._failed_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"n._failed_cases, n._skipped_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
@@ -3902,6 +3922,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
+    # nor has a case that ran code, then skipped: it alone, with `cases`
+    for tid, tids, kept, late in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true AND t._skipped_cases IS NOT NULL "
+            "RETURN t.id, t.test_ids, t._cases, t._skipped_cases").result_set:
+        if in_project(tid, project):
+            if cases and kept and len(tids or ()) == 1:
+                case_lists[tids[0]] = list(kept)
+                sel.add([f"{tids[0]}[{c}]" for c in late], "skipped when recorded")
+            else:
+                sel.add(tids, "skipped when recorded")
     # nor has one the recording saw but found no node for: no coverage of it is stored. Not one the
     # change deletes (its file gone from the new side), nor one the runner's list no longer has.
     unknown = [r for r in unknown_tests(graph, project) if live(r)

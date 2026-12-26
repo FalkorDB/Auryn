@@ -106,6 +106,14 @@ TEST_FAST = """\
     @pytest.mark.parametrize("n", [1, pytest.param(2, marks=pytest.mark.slow)])
     def test_case(n):
         assert lib.case(n)
+
+
+    @pytest.mark.parametrize("n", [1, pytest.param(3, marks=pytest.mark.slow)])
+    def test_late(n):  # its slow case runs code, then skips
+        assert lib.case(n)
+        if n > 2:
+            pytest.skip("too big")
+        assert lib.fast(n)
 """
 
 TEST_SLOW = """\
@@ -222,6 +230,9 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     assert set(tests) >= {"test_fast", "test_child", "test_skipped", "test_fails", "test_case", "test_slow",
                           "test_slow_alone"}
     assert tests["test_skipped"].get("last_skipped"), tests["test_skipped"]
+    # a case skipped after running code, in the other shard: credited by case, and marked (#1238)
+    assert (tests["test_late"].get("_cases"), tests["test_late"].get("_skipped_cases")) == (["1", "3"], ["3"])
+    assert not tests["test_late"].get("last_skipped") and ("test_late", "big") in only
     assert tests["test_fast"]["test_secs"]
     # the parametrized test's cases ran in both shards: its time is theirs added up
     saved = [recording.load(d).collected for d in dirs]

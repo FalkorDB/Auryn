@@ -174,6 +174,7 @@ class CoverageSnapshot:
     scope_funcs: list[str] = field(default_factory=list)  # ...and the functions whose edges it read in
     cases: dict[str, list[str]] = field(default_factory=dict)  # test node id -> its measured parameter cases
     failed_cases: dict[str, list[str]] = field(default_factory=dict)  # test node id -> the cases that failed
+    late_cases: dict[str, list[str]] = field(default_factory=dict)  # ... -> the cases that skipped after running code
     only: dict[tuple[str, str], str] = field(default_factory=dict)  # edge -> the cases that ran it, when not all
 
 
@@ -196,7 +197,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
         # carries an order flag, when no test is marked -- one index seek finds them all
         rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
                               "RETURN t.id, t.test_ids, t.last_failed, t.is_test, t.test_secs, t.last_skipped, "
-                              "t._cases, t._failed_cases").result_set
+                              "t._cases, t._failed_cases, t._skipped_cases").result_set
     except ResponseError as e:
         if "empty key" in str(e):  # a first ingest: the graph does not exist yet
             return snap
@@ -207,6 +208,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     snap.skipped = {tid for tid, _, _, is_test, _, skipped, *_ in rows if skipped and is_test}
     snap.cases = {r[0]: list(r[6]) for r in rows if r[3] and r[6]}
     snap.failed_cases = {r[0]: list(r[7]) for r in rows if r[3] and r[7]}
+    snap.late_cases = {r[0]: list(r[8]) for r in rows if r[3] and r[8]}
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
         # a file's Module node: a test of its own (a file-level runner's), or its load-time code
@@ -299,13 +301,15 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
                                          for rid, v in times.items()}) for t, times in snap.secs.items()}
     cases = {remap.get(t, t): c for t, c in snap.cases.items()}
     failed_cases = {remap.get(t, t): c for t, c in snap.failed_cases.items()}
+    late_cases = {remap.get(t, t): c for t, c in snap.late_cases.items()}
     for chunk in _chunks([{"id": t, "test_ids": tests[t], "failed": t in failed, "skipped": t in skipped,
-                           "secs": secs.get(t), "cases": cases.get(t), "failed_cases": failed_cases.get(t)}
+                           "secs": secs.get(t), "cases": cases.get(t), "failed_cases": failed_cases.get(t),
+                           "late": late_cases.get(t)}
                           for t in lost]):
         _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) "
                       "SET t.is_test = true, t.test_ids = r.test_ids, t.last_failed = r.failed, "
                       "t.last_skipped = r.skipped, t.test_secs = r.secs, t._cases = r.cases, "
-                      "t._failed_cases = r.failed_cases", {"rows": chunk})
+                      "t._failed_cases = r.failed_cases, t._skipped_cases = r.late", {"rows": chunk})
     # edges still there: all of the tests' (a full snapshot), or those of the snapshot's (scoped)
     if snap.paths is None:
         now = {(t, f) for t, f in _rows(graph, _COVERS_OF, list(tests), 100)}

@@ -400,22 +400,126 @@ def test_a_failed_case_skipped_by_a_full_recording_stays_failed(graph, tmp_path,
     assert sel["tests"][T + "test_forward[b]"] == ["failed last run"]
 
 
-def test_a_case_skipped_after_running_code_keeps_its_test_whole(graph, tmp_path, monkeypatch):
-    """A case that ran code, then skipped (an environment check inside the test): its coverage says
-    nothing of what it tests, so its test is selected whole."""
+LATE = """\
+SIZES = {"a": 1, "b": 2, "c": 9}
+LIMIT = 5
+
+
+def too_big(name):
+    return SIZES[name] > LIMIT
+
+
+def check(name):
+    return name
+"""
+
+
+def _late_setup(graph, tmp_path, monkeypatch):
+    """`test_forward[c]` runs its model, then skips (its size is over a limit); the code after the
+    skip (`check`) only `[a]` and `[b]` reach."""
     root, repo = _project(tmp_path)
+    (root / "pkg" / "limits.py").write_text(LATE)
     test = root / "tests" / "test_models.py"
-    test.write_text(test.read_text().replace("    assert run(name, 3) > 3\n",
-                                             "    assert run(name, 3) > 3\n    if name == 'c':\n        pytest.skip('late')\n"))
+    test.write_text(test.read_text().replace(
+        "    assert run(name, 3) > 3\n",
+        "    assert run(name, 3) > 3\n    from pkg.limits import check, too_big\n    if too_big(name):\n"
+        "        pytest.skip('too big')\n    assert check(name)\n"))
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     out = _record(graph, root, monkeypatch)
     assert out.skipped_cases == [T + "test_forward[c]"]
     test_impact.set_coverage_commit(graph, base)
-    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]
+    return root, repo, base
+
+
+def _forward(sel):
+    return {t: why for t, why in sel["tests"].items() if t.startswith(T + "test_forward")}
+
+
+def test_a_case_skipped_after_running_code_keeps_its_cases(graph, tmp_path, monkeypatch):
+    """The skipped case is credited with what it ran, like any case, and runs on every selection
+    (its skip may hang on the environment: what it tests never ran); the test's other cases keep
+    their own selection (#1238)."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases, t._skipped_cases, t.last_skipped"
+                       ).result_set == [[["a", "b", "c"], ["c"], False]]
+    only = dict(graph.query("MATCH ({name: 'test_forward'})-[c:COVERS]->(f) WHERE c._only IS NOT NULL "
+                            "RETURN f.file_path + ':' + f.name, c._only").result_set)
+    assert test_impact._decode_cases(only["pkg/models/m_c.py:forward"], 3) == {2}, only
+    assert test_impact._decode_cases(only["pkg/limits.py:check"], 3) == {0, 1}, only
+    late = [T + "test_forward[c]"]
+    # another case's model: that case, and the skipped one -- not the third
     _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert _forward(sel) == {T + "test_forward[b]": sel["tests"][T + "test_forward[b]"],
+                             late[0]: ["skipped when recorded"]}, sel
+    assert T + "test_forward[b]" in ran and T + "test_forward[a]" not in ran, ran
+    # the skipped case's own model (on the path it ran): it
+    repo.git.reset("--hard", base)
+    _edit(root, repo, "pkg/models/m_c.py", "act(x) + 3", "act(x) + 30")
+    assert list(_forward(_tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select")))) == late
+    # code past its skip, which it never reached: the cases that ran it, and the skipped one still
+    repo.git.reset("--hard", base)
+    _edit(root, repo, "pkg/limits.py", "    return name\n", "    return name or 'x'\n")
+    assert sorted(_forward(_tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select")))
+                  ) == [T + "test_forward[a]", T + "test_forward[b]", T + "test_forward[c]"]
+    # a change none of the test's cases ran: the skipped case alone
+    repo.git.reset("--hard", base)
+    _edit(root, repo, "tests/test_models.py", 'assert run("a", 0) == 1', 'assert run("a", 0) == 1 + 0')
     sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
-    assert T + "test_forward" in sel["tests"] and T + "test_generated[b]" in sel["tests"], sel
+    assert T + "test_plain" in sel["tests"] and _forward(sel) == {late[0]: ["skipped when recorded"]}, sel
+    # without the plugin or the runner's list, its test whole
+    assert _tests_for(monkeypatch, graph, root, base)["tests"][T + "test_forward"] == ["skipped when recorded"]
+
+
+def test_the_skip_condition_changing_selects_the_skipped_case(graph, tmp_path, monkeypatch):
+    """The limit the skip check reads, raised: the case would now run past its skip."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "pkg/limits.py", "    return SIZES[name] > LIMIT\n", "    return SIZES[name] > LIMIT * 2\n")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert T + "test_forward[c]" in ran, (sel, ran)
+
+
+def test_a_rerecording_that_runs_the_skipped_case_clears_it(graph, tmp_path, monkeypatch):
+    """A partial rerun of other cases keeps the mark; a run in which the case ran past its skip
+    clears it, and it is then selected by what it ran."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    late = "MATCH (t {name: 'test_forward'}) RETURN t._skipped_cases"
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}})
+    assert graph.query(late).result_set == [[["c"]]]
+    _edit(root, repo, "pkg/limits.py", "LIMIT = 5\n", "LIMIT = 50\n")
+    _record(graph, root, monkeypatch)
+    assert graph.query(late).result_set == [[None]]
+    test_impact.set_coverage_commit(graph, repo.head.commit.hexsha)
+    head = repo.head.commit.hexsha
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    assert list(_forward(_tests_for(monkeypatch, graph, root, head, "--pytest-plugin", str(tmp_path / "select")))
+                ) == [T + "test_forward[b]"]
+
+
+def test_a_skipped_case_survives_a_resync(graph, tmp_path, monkeypatch):
+    """Incremental == full: the skipped case's mark comes back with the test's cases and edges."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+
+    def state():
+        return (sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t._cases, t._skipped_cases"
+                                   ).result_set),
+                sorted(graph.query("MATCH (t)-[c:COVERS]->(f) RETURN t.name, f.name, f.file_path, c._only").result_set))
+    before = state()
+    assert ["test_forward", ["a", "b", "c"], ["c"]] in before[0]
+    test = root / "tests" / "test_models.py"
+    test.write_text("\n" + test.read_text())
+    (root / "pkg" / "models" / "m_c.py").write_text("import os\n\n" + MODEL.format(n=3))
+    _commit(repo, "move")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    assert state() == before
+    cache = tmp_path / "cache"
+    ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    test.write_text("\n" + test.read_text())
+    (root / "pkg" / "limits.py").write_text("\n" + LATE)
+    _commit(repo, "move again")
+    ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert state() == before
 
 
 def test_a_failed_case_stays_failed_when_another_case_skips_after_running_code(graph, tmp_path, monkeypatch):
