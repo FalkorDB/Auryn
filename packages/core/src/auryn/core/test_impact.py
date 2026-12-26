@@ -1143,7 +1143,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      first_imports: dict[str, set[str]] | None = None,
                      everywhere: dict[str, set[int]] | None = None,
                      fixtures: dict[str, tuple[str, set[str]]] | None = None,
-                     listed: Iterable[str] | None = None) -> dict[str, dict[str, set[int]]]:
+                     listed: Iterable[str] | None = None,
+                     promoted: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1281,6 +1282,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                     out.setdefault(test, defaultdict(set))
                 for rel, ln in keys:
                     everywhere.setdefault(rel, set()).add(ln)
+                    if promoted is not None:  # which of `everywhere` came from fixtures every test used
+                        promoted.setdefault(rel, set()).add(ln)
                 continue
             for test in tests:
                 for rel, ln in keys:

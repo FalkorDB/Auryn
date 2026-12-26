@@ -123,11 +123,14 @@ class Collected:
     skipped_cases: list[str] = field(default_factory=list)
     # ... and of the cases that passed: one another runner passed is not skipped (`skipped_cases`)
     passed_cases: set[str] = field(default_factory=set)
-    # what `durations` is computed from (`_record_times`): the ids each runner ran, by its listing
+    # what `durations` is computed from (`_record_times`), by runner: the ids it ran, by its listing
     # (one per run: an id run in two binaries twice), and each passing run's time, by the id the run
     # recorded. Kept so that shards' recordings merge into the times one run would give (#1232)
-    ran: list[str] = field(default_factory=list)
-    times: list[tuple[str, float]] = field(default_factory=list)
+    timing: dict[str, tuple[list[str], list[tuple[str, float]]]] = field(default_factory=dict)
+    # the part of `everywhere` that is fixture code every listed test used (an autouse session
+    # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
+    # every shard's tests used it too (#1232)
+    fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -146,12 +149,13 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
-def _record_times(out: Collected, ran: list[str], measured) -> None:
+def _record_times(out: Collected, runner: str, ran: list[str], measured) -> None:
     """A runner's times into `out`: `durations` by `_family_times`, and what it was computed from."""
     pairs = list(measured.items() if isinstance(measured, dict) else measured)
     out.durations.update(_family_times(ran, pairs))
-    out.ran += list(ran)
-    out.times += pairs
+    runs, times = out.timing.setdefault(runner, ([], []))
+    runs += ran
+    times += pairs
 
 
 def _tail(text: str, lines: int = 25) -> str:
@@ -1064,7 +1068,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed), r.root)
+        promoted: dict[str, set[int]] = {}
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted), r.root)
+        for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
+            out.fixture_everywhere.setdefault(p, set()).update(ls)
         out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
@@ -1092,7 +1099,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         times, base = _junit_times(junit), (r.root + "/" if r.root else "")
         measured = {rid: times[_junit_key(rid[len(base):])] for rid in cov
                     if rid.startswith(base) and _junit_key(rid[len(base):]) in times}
-        _record_times(out, [_prefix(r.root, i) for i in ids], measured)
+        _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
         ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
@@ -1337,7 +1344,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
-        _record_times(out, [_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured)
+        _record_times(out, r.name, [_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured)
         _check_runs(r, len(ids), failed, out)
 
 
@@ -1518,7 +1525,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(rid)
                 failed += 1
-        _record_times(out, [j[0] for j in jobs], measured)
+        _record_times(out, r.name, [j[0] for j in jobs], measured)
     _check_runs(r, len(jobs), failed, out)
 
 
@@ -1636,7 +1643,7 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
         # each passing file's own run time, as Jest reports it
-        _record_times(out, ids, {rid: got[rid]["secs"] for rid in ids
+        _record_times(out, r.name, ids, {rid: got[rid]["secs"] for rid in ids
                                                  if not got[rid]["failed"] and got[rid]["secs"] is not None})
         if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
             raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
@@ -1729,7 +1736,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
                 why = why or text
-    _record_times(out, ids, measured)
+    _record_times(out, r.name, ids, measured)
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
     m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
@@ -1782,7 +1789,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(full)
                 failed += 1
-    _record_times(out, [_prefix(r.root, i) for i in ids], measured)
+    _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)

@@ -440,9 +440,10 @@ graph. DIR holds standard files where a standard exists:
 
 - `coverage.db`: a coverage.py data file. It has one dynamic context per test id, holding the lines
   the recording credits to that test: its own run, its fixtures' setup, its child processes, and the
-  import of its modules. Code run outside every test is under the empty context. Paths are
-  repository-relative. `coverage combine` and `coverage report --contexts` read it.
-- `junit.xml`: JUnit XML with a test case per test run. It gives the run's time when the test passed,
+  import of its modules. Code run outside every test is under the empty context. Fixture code that
+  every test of the shard used is also under `|suite-fixture`; it counts as the whole suite's only
+  if every shard's tests used it. Paths are repository-relative. `coverage combine` and `coverage report --contexts` read it.
+- `junit.xml`: JUnit XML with a test suite per runner and a test case per test run. It gives the run's time when the test passed,
   `<failure>` when it failed, and `<skipped>` when it was skipped.
 - `auryn-recording.json`: what no standard file holds. That is the tests the runners listed, the
   commit, whether the checkout was clean, the runners, `--tests`/`--since`, the format version,

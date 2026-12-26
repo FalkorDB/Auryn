@@ -1191,6 +1191,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
 
     from auryn.core import test_collect
 
+    if save_dir is not None and not save_dir.strip():  # `--save "$DIR"` with DIR unset: never ingest instead
+        raise click.UsageError("--save needs a folder")
     if merge_dirs:
         if dry_run or only or jobs or tests_from is not None or since or save_dir:
             raise click.UsageError("--merge runs nothing: --dry-run, --runner, --jobs, --tests, --since and --save "

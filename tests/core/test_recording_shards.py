@@ -47,6 +47,10 @@ LIB = """\
 
     def big():  # only one parameter case runs it
         return "big"
+
+
+    def slow_setup():  # a session fixture's: only the slow tests use it
+        return "slow"
 """
 
 CONFTEST = """\
@@ -58,6 +62,17 @@ CONFTEST = """\
     @pytest.fixture
     def shared():
         return lib.shared()
+
+
+    @pytest.fixture(scope="session")
+    def slow_env():
+        return lib.slow_setup()
+
+
+    @pytest.fixture(autouse=True)
+    def _slow(request):  # every test of the slow shard uses it, no other test
+        if request.node.get_closest_marker("slow"):
+            request.getfixturevalue("slow_env")
 """
 
 TEST_FAST = """\
@@ -202,7 +217,7 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     covers = {(_name(s), _name(d)) for s, d, _ in b["edges"]}
     # fixture users, the child process, and both shards' halves of the parametrized test survive
     assert {("test_fast", "shared"), ("test_slow", "shared"), ("test_child", "child"),
-            ("test_case", "case"), ("test_case", "big"), ("test_slow", "slow")} <= covers, covers
+            ("test_case", "case"), ("test_case", "big"), ("test_slow", "slow"), ("test_slow", "slow_setup")} <= covers, covers
     tests = {_name(nid): p for nid, p in b["nodes"].items() if p.get("is_test")}
     assert set(tests) >= {"test_fast", "test_child", "test_skipped", "test_fails", "test_case", "test_slow",
                           "test_slow_alone"}
@@ -210,6 +225,9 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     assert tests["test_fast"]["test_secs"]
     # the parametrized test's cases ran in both shards: its time is theirs added up
     saved = [recording.load(d).collected for d in dirs]
+    # the session fixture every test of the slow shard used is that shard's suite-wide code, yet
+    # (asserted above) the merged graph credits it to its users, as the full collect does
+    assert saved[0].fixture_everywhere and not saved[1].fixture_everywhere
     assert "tests/test_fast.py::test_case" in recording.merge([recording.load(d) for d in dirs]).durations
     assert all("tests/test_fast.py::test_case" in c.durations for c in saved)
 
@@ -301,20 +319,20 @@ def test_merge_refuses_shards_of_different_commits_or_selections(monkeypatch, gr
 def test_the_saved_files_are_standard_and_read_back_whole(tmp_path):
     """coverage.py's data file (a context per test, the empty one for import-time code) and JUnit XML
     (each run's time and outcome), read by coverage.py itself; the sidecar keeps the rest. Paths
-    saved on Windows (a `\\` separator) read back with `/`; the same recording saves the same
+    with this system's separator (`\\` on Windows) are saved with `/`; the same recording saves the same
     JUnit report and sidecar."""
     from coverage import CoverageData
 
     c = test_collect.Collected(
         listed=["tests/t.py::test_b", "tests/t.py::test_a", "tests/t.py::test_p[1]", "tests/t.py::test_p[2]"],
         measured=["tests/t.py::test_a", "tests/t.py::test_p"], unmeasured=["tests/t.py::test_b"],
-        coverage={"tests/t.py::test_a": {"pkg\\lib.py": {1, 2, 3, 7}, "pkg/x.py": set()},
+        coverage={"tests/t.py::test_a": {os.path.join("pkg", "lib.py"): {1, 2, 3, 7}, "pkg/x.py": set()},
                   "tests/t.py::test_p[1]": {"pkg/lib.py": {9}}, "tests/t.py::test_b": {}},
-        everywhere={"pkg\\lib.py": {10, 11}}, failed=["tests/t.py::test_p[2]"],
-        ran=["tests/t.py::test_a", "tests/t.py::test_b", "tests/t.py::test_p[1]", "tests/t.py::test_p[2]"],
-        times=[("tests/t.py::test_a", 0.25), ("tests/t.py::test_p[1]", 0.5)],
+        everywhere={os.path.join("pkg", "lib.py"): {10, 11}}, failed=["tests/t.py::test_p[2]"],
+        timing={"pytest": (["tests/t.py::test_a", "tests/t.py::test_b", "tests/t.py::test_p[1]", "tests/t.py::test_p[2]"],
+                           [("tests/t.py::test_a", 0.25), ("tests/t.py::test_p[1]", 0.5)])},
         unrecorded=["tests/t.py::test_a"])
-    c.durations = test_collect._family_times(c.ran, c.times)
+    c.durations = test_collect._family_times(*c.timing["pytest"])
     one = recording.save(str(tmp_path / "one"), recording.Saved(collected=c, commit="c" * 40, clean=True))
     two = recording.save(str(tmp_path / "two"), recording.Saved(collected=c, commit="c" * 40, clean=True))
     for name in (recording.JUNIT, recording.SIDECAR):
@@ -333,8 +351,10 @@ def test_the_saved_files_are_standard_and_read_back_whole(tmp_path):
     assert back.coverage == {"tests/t.py::test_a": {"pkg/lib.py": {1, 2, 3, 7}},
                              "tests/t.py::test_p[1]": {"pkg/lib.py": {9}}, "tests/t.py::test_b": {}}
     assert back.everywhere == {"pkg/lib.py": {10, 11}} and back.durations == c.durations == {"tests/t.py::test_a": 0.25}
-    for name in ("listed", "measured", "unmeasured", "failed", "unrecorded", "ran", "times"):
+    for name in ("listed", "measured", "unmeasured", "failed", "unrecorded"):
         assert sorted(getattr(back, name)) == sorted(getattr(c, name)), name
+    assert {k: (sorted(r), sorted(t)) for k, (r, t) in back.timing.items()} == {
+        k: (sorted(r), sorted(t)) for k, (r, t) in c.timing.items()}
 
 
 def _shard(tmp_path, name, **kw):
@@ -345,13 +365,13 @@ def _shard(tmp_path, name, **kw):
 def test_merge_rules(tmp_path):
     a = _shard(tmp_path, "a", listed=["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"], measured=["t.py::test_x"],
                unmeasured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {1}}}, everywhere={"a.py": {1}},
-               failed=["t.py::test_f"], ran=["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"],
-               times=[("t.py::test_p[1]", 1.0), ("t.py::test_x", 2.0), ("t.py::test_dup", 3.0)])
+               failed=["t.py::test_f"], timing={"pytest": (["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"],
+               [("t.py::test_p[1]", 1.0), ("t.py::test_x", 2.0), ("t.py::test_dup", 3.0)])})
     b = _shard(tmp_path, "b", listed=["t.py::test_p[2]", "t.py::test_y", "t.py::test_dup", "t.py::test_h[2]"],
                measured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {2}, "b.py": {5}}},
                everywhere={"a.py": {3}}, failed=["t.py::test_f"],
-               ran=["t.py::test_p[2]", "t.py::test_dup", "t.py::test_h[1]", "t.py::test_h[2]"],
-               times=[("t.py::test_p[2]", 0.5), ("t.py::test_dup", 4.0), ("t.py::test_h[1]", 1.0)])
+               timing={"pytest": (["t.py::test_p[2]", "t.py::test_dup", "t.py::test_h[1]", "t.py::test_h[2]"],
+                                  [("t.py::test_p[2]", 0.5), ("t.py::test_dup", 4.0), ("t.py::test_h[1]", 1.0)])})
     dirs = [a.where, b.where]
     m = recording.merge([a, b], dirs=dirs)
     assert m.listed == sorted({*a.collected.listed, *b.collected.listed})
@@ -364,6 +384,41 @@ def test_merge_rules(tmp_path):
     assert m.coverage == recording.merge([a, b]).coverage  # coverage.py's combine == the in-memory union
     with pytest.raises(ValueError, match="its run failed"):
         recording.merge([a, _shard(tmp_path, "c", errors=["pytest: boom"])])
+    # two runners timing one id: each its own time, the last runner's kept, as in one run
+    two = _shard(tmp_path, "two", listed=["t.py::test_z"], timing={"one": (["t.py::test_z"], [("t.py::test_z", 1.0)]),
+                                                                    "two": (["t.py::test_z"], [("t.py::test_z", 2.0)])})
+    assert two.collected.durations == {"t.py::test_z": 2.0}
+    # a test one shard skipped whole (its bare id) and another ran a case of: recorded by its case
+    s1 = _shard(tmp_path, "s1", listed=["t.py::test_q[1]"], unmeasured=["t.py::test_q"], coverage={"t.py::test_q": {}})
+    s2 = _shard(tmp_path, "s2", listed=["t.py::test_q[2]"], measured=["t.py::test_q"],
+                coverage={"t.py::test_q[2]": {"a.py": {1}}})
+    assert set(recording.merge([s1, s2], dirs=[s1.where, s2.where]).coverage) == {"t.py::test_q[2]"}
+    # fixture code every test of one shard used: theirs; of every shard: the suite's
+    f1 = _shard(tmp_path, "f1", listed=["t.py::test_1"], coverage={"t.py::test_1": {"a.py": {1}}},
+                everywhere={"f.py": {5, 6}, "imp.py": {1}}, fixture_everywhere={"f.py": {5, 6}})
+    f2 = _shard(tmp_path, "f2", listed=["u.py::test_2"], coverage={"u.py::test_2": {"a.py": {2}}},
+                everywhere={"f.py": {6}}, fixture_everywhere={"f.py": {6}})
+    m = recording.merge([f1, f2], dirs=[f1.where, f2.where])
+    assert m.everywhere == {"f.py": {6}, "imp.py": {1}} and m.fixture_everywhere == {"f.py": {6}}
+    assert m.coverage["t.py::test_1"] == {"a.py": {1}, "f.py": {5}} and m.coverage["u.py::test_2"] == {"a.py": {2}}
+
+
+def test_junit_marks_skipped_tests_of_runners_that_time_none(tmp_path):
+    """A JVM runner times no test: its skipped tests are still <skipped> in the JUnit report."""
+    one = recording.save(str(tmp_path / "j"), recording.Saved(collected=test_collect.Collected(
+        listed=["A.java::A::t"], unmeasured=["A.java::A::t"], coverage={"A.java::A::t": {}})))
+    (tc,) = ET.parse(os.path.join(one, recording.JUNIT)).iter("testcase")
+    assert tc.find("skipped") is not None
+    # a coverage file cut to nothing is refused, not read as no coverage
+    open(os.path.join(one, recording.COVERAGE), "w").close()
+    with pytest.raises(ValueError, match="empty"):
+        recording.load(one)
+
+
+def test_save_refuses_an_empty_folder_name(monkeypatch, graph, tmp_path):
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (tmp_path, graph, None))
+    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(tmp_path), "--save", ""])
+    assert res.exit_code != 0 and "--save needs a folder" in res.output
 
 
 def test_find_takes_a_folder_of_shard_folders(tmp_path):
