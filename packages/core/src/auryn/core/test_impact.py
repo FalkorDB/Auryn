@@ -2667,7 +2667,9 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.body:
                 first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                lines = set(range(first, node.body[0].lineno))
+                body = node.body[0]  # a nested function's decorators are the body's, not the header's
+                end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
+                lines = set(range(first, end))
                 if keep_lambdas:  # a lambda's body runs when it is called (`callback=lambda: ...`)
                     for sub in (*node.decorator_list, node.args, *([node.returns] if node.returns else [])):
                         for lam in ast.walk(sub):
