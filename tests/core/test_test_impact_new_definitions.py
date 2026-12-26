@@ -348,3 +348,20 @@ def test_a_new_method_reads_its_class_state_and_is_its_subclasses_too(tmp_path):
         found = test_impact._new_test_definitions("tests/test_m.py", str(d / "new"), str(d / "old"))
         assert bool(found.own) == own
         assert sorted(found.tests) == ["TestBase.test_new", "TestChild.test_new", "TestGrandChild.test_new"]
+
+
+@pytest.mark.parametrize("old, added", [
+    ("match [1, 2]:\n    case [*STATE]:\n        pass\n", "@pytest.mark.parametrize('n', [STATE.pop()])\ndef test_b(n):\n    pass\n"),
+    ("match {'k': 1}:\n    case {**STATE}:\n        pass\n", "@pytest.mark.parametrize('n', [STATE.pop('k')])\ndef test_b(n):\n    pass\n"),
+    ("class TestK:\n    match [1]:\n        case STATE:\n            pass\n\n    def test_a(self):\n        pass\n",
+     "    def test_b(self, n=STATE.pop()):\n        pass\n"),
+], ids=["module-star", "module-mapping-rest", "class-capture"])
+def test_a_name_a_match_pattern_binds_is_the_modules_state(tmp_path, old, added):
+    """`case [*STATE]` binds STATE as an assignment does: a new test's header changing it is no longer its own."""
+    old = "import pytest\n\n\n" + old
+    new = old + "\n" + added if added.startswith("    ") else old + "\n\n" + added
+    for side, text in (("old", old), ("new", new)):
+        (tmp_path / side / "tests").mkdir(parents=True)
+        (tmp_path / side / "tests" / "test_m.py").write_text(text)
+    found = test_impact._new_test_definitions("tests/test_m.py", str(tmp_path / "new"), str(tmp_path / "old"))
+    assert found.tests and not found.own, found

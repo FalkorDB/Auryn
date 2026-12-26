@@ -86,6 +86,10 @@ FILES = {
     "lazy.py": "def unused():\n    return 1\n",
     "tests/test_lazy.py": ("def test_lazy():\n    if False:\n        import lazy  # noqa: F401\n"
                            "    assert open('lazy.py').read()\n"),
+    "schema_data.py": "FIELDS = ['a', 'b']\n",
+    "pkg/reader.py": ("import pathlib\n\n\ndef read():\n"
+                      "    return pathlib.Path('schema_data.py').read_text()\n"),
+    "tests/test_reader.py": "from pkg import reader\n\n\ndef test_reader():\n    assert 'FIELDS' in reader.read()\n",
     "tests/test_data.py": ("import pathlib\n\n\ndef test_data():\n"
                            "    assert 'def' in pathlib.Path('read_as_data.py').read_text()\n"),
 }
@@ -178,6 +182,15 @@ def test_a_script_a_test_reads_as_data_selects_that_test(monkeypatch, graph, pro
     assert not sel["run_all"] and set(sel["tests"]) == {"tests/test_data.py::test_data"}, sel
     assert sel["uncovered"], sel
 
+
+
+def test_a_script_a_helper_reads_as_data_selects_the_tests_running_the_helper(monkeypatch, graph, project):
+    """The file naming it is code a test runs (`reader.read()` opens it), not the test's own file."""
+    root, repo, base = project
+    head = _change(root, repo, "schema_data.py", "'b'", "'c'")
+    sel = _tests_for(monkeypatch, graph, root, base, head)
+    assert not sel["run_all"] and set(sel["tests"]) == {"tests/test_reader.py::test_reader"}, sel
+    assert sel["uncovered"], sel
 
 def test_an_untested_file_with_an_importer_is_still_flagged(monkeypatch, graph, project):
     """An import that never runs: its importer runs, and the file is flagged."""

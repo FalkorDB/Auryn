@@ -3195,6 +3195,12 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
                and any(a.name == "annotations" for a in n.names) for n in new_tree.body)
     # the names the module binds at its top level (not in a function's or class's body), by import
     # or otherwise: what it assigns or defines is state its other tests read
+    def captures(node) -> set[str]:
+        """The names a match pattern binds (`case x`, `case [*rest]`, `case {**rest}`)."""
+        return {n for e in ast.walk(node) for n in (getattr(e, "name", None) if isinstance(e, (ast.MatchAs, ast.MatchStar))
+                                                     else getattr(e, "rest", None) if isinstance(e, ast.MatchMapping)
+                                                     else None,) if n}
+
     pytest_names: dict[str, str] = {}  # a name the module binds to pytest or to a part of it
     imported: set[str] = set()
     own_names: set[str] = set()
@@ -3220,6 +3226,8 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
             elif isinstance(child, (ast.excepthandler, ast.match_case)):
                 todo += child.body
                 own_names |= {child.name} if getattr(child, "name", None) else set()
+                if isinstance(child, ast.match_case):  # `case [first, *rest]`: names it captures
+                    own_names |= captures(child.pattern)
             else:  # the statement's own expressions (not a lambda's or a comprehension's scope)
                 stack = [child]
                 while stack:
@@ -3283,6 +3291,7 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
             body = new_classes[owner].body
             state = own_names | {t.id for st in body if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
                                  for t in ast.walk(st) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+            state |= {n for st in body if isinstance(st, ast.Match) for c in st.cases for n in captures(c.pattern)}
             state |= {st.name for st in body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
         for e in header:
             ok &= not _touches_module_state(e, state, builtin_names, dotted)
@@ -3906,12 +3915,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 and not _RUNNER_CONFIG.search(base))
 
     named_in: dict[str, str] | None = None
+    source_texts: dict[str, str] | None = None  # the other Python files, for flag_untested
 
     def flag_untested(path: str, fid: str | None = None) -> None:
         """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
         naming it, the tests below the conftest."""
-        nonlocal named_in
+        nonlocal named_in, source_texts
         node = fid or modules[path]
         if node not in sel.uncovered:
             sel.uncovered.append(node)
@@ -3927,6 +3937,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                              if any(not d or p.startswith(d + "/") for d in below)}
         sel.add([r for r in _tests_in_files(graph, spans, files, listed, project) if live(r) and _runnable(r, listed)],
                 f"names {path}, which no test runs")
+        # ...and the tests running code of a file that names it: a helper may read it for them
+        # (`reader.read()` opening `schema.py`), and their own files never name it
+        if source_texts is None:
+            source_texts = {f: _read(source_root, f) or "" for f in sorted(set(spans) | set(modules))
+                            if f.endswith(".py") and f not in named_in}
+        readers = [f for f, text in source_texts.items() if f != path and base in text and measured(f)]
+        for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())], 500):
+            for tids in graph.ro_query(
+                    f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
+                    {"ids": rows}).result_set:
+                sel.add([r for r in tids[0] or () if live(r)], f"run code naming {path}, which no test runs")
 
     def live(rid: str) -> bool:
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
