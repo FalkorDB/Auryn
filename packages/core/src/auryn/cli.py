@@ -1202,6 +1202,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
     # the checkout the run starts from: its files a run may write don't count, nor a commit made
     # while it runs (the coverage is of the commit it started at)
+    if save_dir and not dry_run:  # an earlier run's recording there: gone, so a run that fails leaves none
+        from auryn.core import recording
+
+        recording.discard(save_dir)
     clean, started_at = _clean(root), _commit(root, "HEAD")
 
     try:
@@ -1211,10 +1215,6 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     if not found:
         raise click.ClickException(f"no test runner found in {root}: add {test_collect.CONFIG} (see `auryn coverage collect --help`)")
     log = lambda m: click.echo(m, err=True)  # noqa: E731
-    if save_dir and not dry_run:  # an earlier run's recording there: gone, so a run that dies leaves none
-        from auryn.core import recording
-
-        recording.discard(save_dir)
     tests = None
     if tests_from is not None:
         with click.open_file(tests_from) as fh:
