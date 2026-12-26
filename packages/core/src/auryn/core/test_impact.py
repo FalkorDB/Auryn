@@ -820,20 +820,21 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             if r in coverage:
                 late_now[n].add(c)
     # a case skipped after running code runs on every selection (`_skipped_cases`) until a run sees it
-    # run; one from before that this run didn't run stays so, and one this run skipped at setup (no
-    # longer among the measured cases, it is still selected by its id). A test whose cases aren't
-    # kept is marked whole instead (`last_skipped`).
+    # run; one from before that this run didn't run stays so -- through a full recording, one it
+    # skipped at setup (no longer among the measured cases, it is still selected by its id). A test
+    # whose cases aren't kept is also marked whole (`last_skipped`), its cases still listed.
     late_cases: dict[str, list[str]] = {}
     late_whole: set[str] = set()
     for n in ids_of:
         ran_now = {c for c, _ in runs[n]} - skipped_now[n]
         still = old_late.get(n, set()) & skipped_now[n] if n in replaced else old_late.get(n, set()) - ran_now
         late = late_now[n] | still
-        if n in case_list:
-            if keep := late & (set(case_list[n]) | skipped_now[n]):
-                late_cases[n] = sorted(keep)
-        elif late and n not in disabled:
-            late_whole.add(n)
+        if n in case_list and n in replaced:
+            late &= set(case_list[n]) | skipped_now[n]  # (one the full run doesn't have is gone)
+        if late:
+            late_cases[n] = sorted(late)
+            if n not in case_list and n not in disabled:
+                late_whole.add(n)
 
     def whole_skipped(n: str) -> bool:
         """`n`'s `last_skipped`: as `still_skipped`, but not for a run whose skipped cases are each
@@ -1017,10 +1018,9 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
                                                    "RETURN t.id, t.test_ids, t._cases", list(listed.by_node))
                if set(tids or ()) != set(listed.by_node[n])]
     for chunk in _chunks(renamed):
-        # (a case marked skipped after running code then marks its test whole)
+        # (a case marked skipped after running code then marks its test whole, and stays listed)
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = "
-                      "(t.last_skipped = true OR t._skipped_cases IS NOT NULL) REMOVE t._cases, t._skipped_cases",
-               {"ids": chunk})
+                      "(t.last_skipped = true OR t._skipped_cases IS NOT NULL) REMOVE t._cases", {"ids": chunk})
     for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
