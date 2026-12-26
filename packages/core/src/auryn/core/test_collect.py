@@ -952,6 +952,8 @@ def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
             continue
         with open(os.path.join(folder, f)) as fh:
             for line in fh:
+                if not line.strip():
+                    continue
                 with contextlib.suppress(ValueError, KeyError, TypeError):
                     rec = json.loads(line)
                     first, last = (int(n) for n in rec["lines"])

@@ -30,22 +30,19 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 
 OUT = "AURYN_COMPILED_OUT"     # where each process writes the lines it compiled: <OUT>.<pid>
 CTX = "AURYN_COV_CONTEXT"      # the context coverage records under now (child_coverage.CTX)
 
 _seen: set = set()             # (pid, context, file, first, last) written already
-_local = None                  # threading.local(): each thread's `script` calls in progress
+_local = threading.local()     # each thread's compilations in progress
 _closure: dict = {}            # what was compiled -> the spans read while compiling it
 _done: set = set()             # packages hooked
 
 
 def _stack():
     """This thread's compilations in progress, one set of spans each (outermost first)."""
-    global _local
-    if _local is None:
-        import threading
-        _local = threading.local()
     stack = getattr(_local, "stack", None)
     if stack is None:
         stack = _local.stack = []
@@ -72,7 +69,8 @@ def _write(span):
         return
     try:
         with open("%s.%d" % (out, os.getpid()), "a") as fh:
-            fh.write(json.dumps({"ctx": ctx, "file": span[0], "lines": [span[1], span[2]]}) + "\n")
+            # on a line of its own, even after a write that failed halfway
+            fh.write("\n" + json.dumps({"ctx": ctx, "file": span[0], "lines": [span[1], span[2]]}) + "\n")
     except OSError:
         return  # not marked written: the next read of it tries again
     _seen.add(key)
@@ -109,23 +107,42 @@ def _credit(spans):
 
 
 def _named_classes(fn):
-    """The classes compiled before that `fn` names (globals, closure): a compiler finds a class it
-    compiled already in its own cache, reading none of it again (TorchScript's C++ resolver)."""
+    """The classes compiled before that `fn` names: a compiler finds a class it compiled already in
+    its own cache, reading none of it again (TorchScript's C++ resolver, its annotation lookup). By
+    name (a global, a closure variable), as an attribute of a module it names (`models.Box`), or in
+    an annotation. A name that only looks like one (an attribute of something else) credits more,
+    never less."""
     fn = getattr(fn, "__func__", fn)
     code = getattr(fn, "__code__", None)
-    if code is None:
+    if code is None or not _closure:
         return []
-    found = []
-    env = getattr(fn, "__globals__", {})
+    import types
+    env = getattr(fn, "__globals__", None) or {}
     cells = dict(zip(code.co_freevars, getattr(fn, "__closure__", None) or ()))
-    for name in set(code.co_names) | set(code.co_freevars):
+    names = set(code.co_names) | set(code.co_freevars)
+    values = []
+    for name in names:
         try:
-            value = cells[name].cell_contents if name in cells else env.get(name)
+            values.append(cells[name].cell_contents if name in cells else env.get(name))
         except ValueError:  # an empty cell
-            continue
-        if isinstance(value, type) and value in _closure:
+            pass
+    for ann in (getattr(fn, "__annotations__", None) or {}).values():
+        values.append(env.get(ann) if isinstance(ann, str) else ann)
+        values.extend(getattr(ann, "__args__", None) or ())  # Optional[Box], List[Box]
+    found = []
+    for value in values:
+        if isinstance(value, types.ModuleType):
+            found.extend(getattr(value, n, None) for n in code.co_names)
+        else:
             found.append(value)
-    return found
+    out = []
+    for value in found:
+        try:
+            if isinstance(value, type) and value in _closure and value not in out:
+                out.append(value)
+        except TypeError:
+            pass
+    return out
 
 
 def _key(obj):

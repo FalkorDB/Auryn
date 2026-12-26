@@ -73,10 +73,38 @@ def box_a(x):
 
 def box_b(x):
     return Box(x).get() * 2
+
+
+from pkg import shapes  # noqa: E402
+
+
+def shape_a(x):
+    return shapes.Shape(x).get()
+
+
+def shape_b(x):
+    return shapes.Shape(x).get() * 2
+
+
+def box_c(b: Box) -> torch.Tensor:
+    return b.get()
+"""
+
+SHAPES = """\
+import torch
+
+
+class Shape:
+    def __init__(self, x: torch.Tensor):
+        self.x = x
+
+    def get(self) -> torch.Tensor:
+        return self.x - 1
 """
 HELPER, STEM, NET, SCRIPTED, EAGER = {5}, {10}, {19}, {23}, {27}  # the body lines of each
 BOX, BOX_A, BOX_B = {32, 35}, {39}, {43}
-COMPILED = NET | STEM | HELPER | SCRIPTED | BOX | BOX_A | BOX_B
+SHAPE_A, SHAPE_B, BOX_C, SHAPE = {50}, {54}, {58}, {6, 9}  # SHAPE: in pkg/shapes.py
+COMPILED = NET | STEM | HELPER | SCRIPTED | BOX | BOX_A | BOX_B | SHAPE_A | SHAPE_B | BOX_C
 
 TESTS = """\
 import pytest
@@ -123,6 +151,18 @@ def test_box_a():
 
 def test_box_b():  # Box is in TorchScript's class cache: nothing of it is read again
     assert int(torch.jit.script(model.box_b)(_t(1))) == 4
+
+
+def test_shape_a():
+    assert int(torch.jit.script(model.shape_a)(_t(3))) == 2
+
+
+def test_shape_b():  # a cached class named through its module
+    assert int(torch.jit.script(model.shape_b)(_t(3))) == 4
+
+
+def test_box_c():  # a cached class named only in an annotation
+    torch.jit.script(model.box_c)
 """
 
 # Real torch only: TorchScript resolves a class's names off the frame that called `script`
@@ -210,14 +250,25 @@ FAKE = {
 
         def _compile(src, fn):
             env = dict(fn.__globals__)
+            def cls(value):  # a class compiled before comes from the cache, with no Python call (C++ resolver)
+                return torch.jit._recursive._classes.get(value) or \
+                    torch.jit._recursive._compile_and_register_class(value)
+
+            def is_cls(value):
+                return isinstance(value, type) and not issubclass(value, torch.nn.Module)
+
             for name in fn.__code__.co_names:  # what it calls, compiled (recursive scripting)
                 value = env.get(name)
                 if isinstance(value, types.FunctionType):
                     env[name] = script(value)
-                elif isinstance(value, type) and not issubclass(value, torch.nn.Module):
-                    # a class compiled before comes from the cache, with no Python call (C++ resolver)
-                    env[name] = torch.jit._recursive._classes.get(value) or \
-                        torch.jit._recursive._compile_and_register_class(value)
+                elif is_cls(value):
+                    env[name] = cls(value)
+                elif isinstance(value, types.ModuleType):  # `module.Class`
+                    over = {n: cls(getattr(value, n)) for n in fn.__code__.co_names if is_cls(getattr(value, n, None))}
+                    env[name] = types.SimpleNamespace(**{**vars(value), **over})
+            for value in fn.__annotations__.values():
+                if is_cls(value):
+                    cls(value)
             ns = {}
             exec(compile(textwrap.dedent(src), "<torchscript>", "exec"), env, ns)
             return next(iter(ns.values()))
@@ -250,7 +301,7 @@ def _torch_python():
 def _project(tmp_path, fake=True, ini=""):
     root = tmp_path / "proj"
     files = {"pytest.ini": "[pytest]\n" + ("pythonpath = vendor\n" if fake else "") + ini,
-             "pkg/__init__.py": "", "pkg/model.py": MODEL, "tests/__init__.py": "", "tests/test_model.py": TESTS}
+             "pkg/__init__.py": "", "pkg/model.py": MODEL, "pkg/shapes.py": SHAPES, "tests/__init__.py": "", "tests/test_model.py": TESTS}
     if fake:
         files.update(FAKE)
     else:
@@ -278,8 +329,8 @@ def _run(root, jobs=1, python=None):
     return out
 
 
-def _model(out, test):
-    return out.coverage.get(T + test, {}).get("pkg/model.py", set())
+def _model(out, test, path="pkg/model.py"):
+    return out.coverage.get(T + test, {}).get(path, set())
 
 
 def _check(out):
@@ -296,6 +347,9 @@ def _check(out):
     # a class compiled for one test, then found in the compiler's cache for another
     assert BOX | BOX_A <= _model(out, "test_box_a") and not _model(out, "test_box_a") & BOX_B
     assert BOX | BOX_B <= _model(out, "test_box_b") and not _model(out, "test_box_b") & BOX_A
+    for test, own in (("test_shape_a", SHAPE_A), ("test_shape_b", SHAPE_B)):  # through its module
+        assert own <= _model(out, test) and SHAPE <= _model(out, test, "pkg/shapes.py"), test
+    assert BOX | BOX_C <= _model(out, "test_box_c")  # through an annotation
     assert not out.everywhere.get("pkg/model.py", set()) & COMPILED
 
 
@@ -368,7 +422,7 @@ def test_without_the_hook_nothing_compiled_is_credited(project, tmp_path, monkey
     monkeypatch.setattr(test_collect.source_compile, "__file__", str(stub))
     out = _run(project[0])
     for test in ("test_net", "test_net_again", "test_fn", "test_fn_again", "test_case[True]", "test_box_a",
-                 "test_box_b"):
+                 "test_box_b", "test_shape_a", "test_shape_b", "test_box_c"):
         assert not _model(out, test) & COMPILED, test
 
 
