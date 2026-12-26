@@ -18,7 +18,8 @@ with coverage, keeps the map fresh.
   * changed tests themselves, and new ones (a test-shaped function no coverage has seen yet);
   * a changed function no test covers yet (new, renamed, or never run): the tests known to run its
     nearest callers in the graph -- a new call path (`f` now calls new `g`) is found the same way;
-  * a change outside any function (module-level code, a Go `var` initializer): the tests that
+  * a change outside any function (module-level code, a Go `var` initializer), or to what a
+    Python function's header evaluates at import (a non-literal default, an annotation): the tests that
     cover any function of that file;
   * a change to setup shared by a class's or module's tests (see `mark_order_dependent`): every
     test of the files it is credited to, the ones no coverage run saw (skipped, or whose body ran
@@ -2659,31 +2660,130 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
     except (SyntaxError, ValueError):
         return set()
     out: set[int] = set()
-    # Functions of a module or a class body only: those run at import. A function defined inside
-    # another runs its header when that one is called -- at import, if it is called then.
-    todo = list(tree.body)
+    for node in _import_time_functions(tree):
+        if node.body:
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            body = node.body[0]  # a nested function's decorators are the body's, not the header's
+            end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
+            lines = set(range(first, end))
+            if keep_lambdas:  # a lambda's (or generator's) body runs when called (`callback=lambda: ...`)
+                for sub in (*node.decorator_list, node.args, *([node.returns] if node.returns else [])):
+                    for lam in ast.walk(sub):
+                        if isinstance(lam, (ast.Lambda, ast.GeneratorExp)):
+                            lines -= set(range(lam.lineno, (lam.end_lineno or lam.lineno) + 1))
+            out.update(lines)
+    return out
+
+
+def _import_time_functions(tree, qualified: bool = False):
+    """The functions of a module or a class body (at any depth of blocks: `if TYPE_CHECKING:`,
+    try, match, ...): those whose headers run at import. A function defined inside another runs
+    its header when that one is called -- at import, if it is called then. `qualified`: (its
+    qualified name, `Class.method`, the function) instead."""
+    import ast
+
+    todo = [("", n) for n in tree.body]
     while todo:
-        node = todo.pop()
+        prefix, node = todo.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.body:
-                first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                body = node.body[0]  # a nested function's decorators are the body's, not the header's
-                end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
-                lines = set(range(first, end))
-                if keep_lambdas:  # a lambda's (or generator's) body runs when called (`callback=lambda: ...`)
-                    for sub in (*node.decorator_list, node.args, *([node.returns] if node.returns else [])):
-                        for lam in ast.walk(sub):
-                            if isinstance(lam, (ast.Lambda, ast.GeneratorExp)):
-                                lines -= set(range(lam.lineno, (lam.end_lineno or lam.lineno) + 1))
-                out.update(lines)
+            yield (prefix + node.name, node) if qualified else node
             continue
-        # a class body, and a block at module or class level (`if TYPE_CHECKING:`, try, match, ...)
+        # a class body, and a block at module or class level
+        inner = prefix + node.name + "." if isinstance(node, ast.ClassDef) else prefix
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.stmt):
-                todo.append(child)
+                todo.append((inner, child))
             elif isinstance(child, (ast.excepthandler, ast.match_case)):
-                todo += child.body
+                todo += [(inner, c) for c in child.body]
+
+
+def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[int]]]] | None:
+    """{a module- or class-level function's qualified name: [(what its header evaluates at import,
+    the lines of its header)]} -- a list, as two branches of an `if` may define one name. What a
+    header evaluates: its decorators, and the default values and annotations that can do anything
+    at import -- not a literal (`2`, `None`, `"Foo"`, `(1, 2)`), which can neither fail nor reach
+    other code, unless a decorator may read the signature (pydantic, typer, FastAPI): a decorated
+    function's whole signature counts, each parameter with its default and annotation. Under `from __future__ import
+    annotations` an undecorated function's annotations are strings nothing evaluates. Compared as
+    source with comments dropped (`ast.unparse`). The header's lines: its decorators to the line
+    of its body's first statement, that one included. None if the text doesn't parse."""
+    if text is None:
+        return None
+    import ast
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+               and any(a.name == "annotations" for a in n.names) for n in tree.body)
+
+    def counts(e) -> bool:
+        if any(isinstance(n, ast.Call) for n in ast.walk(e)):  # literal_eval takes `set()` unresolved
+            return True
+        try:
+            ast.literal_eval(e)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return True
+        return False
+
+    out: dict[str, list[tuple[tuple, list[int]]]] = defaultdict(list)
+    for qualname, fn in _import_time_functions(tree, qualified=True):
+        a = fn.args
+        if fn.decorator_list:  # what the decorators get: the whole signature, parameters bound
+            what = (*(("decorator", ast.unparse(d)) for d in fn.decorator_list), ("signature", ast.unparse(a)),
+                    *([("returns", ast.unparse(fn.returns))] if fn.returns is not None else []))
+        else:
+            evaluated = [("default", d) for d in (*a.defaults, *a.kw_defaults) if d is not None]
+            if not lazy:
+                params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+                evaluated += [("annotation", p.annotation) for p in params if p is not None and p.annotation is not None]
+                evaluated += [("returns", fn.returns)] if fn.returns is not None else []
+            what = tuple((role, ast.unparse(e)) for role, e in evaluated if counts(e))
+        first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+        body = fn.body[0]
+        end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
+        # (through the body's first line: a signature may end on it, `x=1): return x`; the
+        # fingerprint, not the line, tells a body edit there)
+        out[qualname].append((what, list(range(first, end + 1))))
+    for defs in out.values():
+        defs.sort(key=lambda d: d[1][0])  # in source order: the k-th definition of a name is matched to the k-th
     return out
+
+
+def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root) -> int | None:
+    """The first changed line (new side) of a Python function header whose code evaluated at import
+    (_python_definitions) differs from before: a decorator, a default value or an annotation edited,
+    added or removed, or a new function's. A header the ranges touch whose evaluated code is the
+    same (a renamed parameter, a literal default, a comment, the line before a deletion) is the
+    function's own change. Without the old side, any touched header that evaluates code counts.
+    None if there is no such change, or no text to tell."""
+    if not path.endswith(".py") or source_root is None:
+        return None
+    new = _python_definitions(_read(source_root, path))
+    if new is None:
+        return None
+    old = _python_definitions(_read(old_root, path)) if old_root is not None else None
+    found: list[int] = []
+    for qualname, defs in new.items():
+        before = (old or {}).get(qualname)
+        for k, (what, lines) in enumerate(defs):
+            touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges)]
+            if not touched:
+                continue
+            if before is None:
+                changed = bool(what)  # nothing to compare with: all it evaluates is new
+            elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
+                changed = bool(what) or any(w for w, _ in before)
+            else:
+                changed = what != before[k][0]
+            if changed:
+                found.append(touched[0])
+    # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
+    # import is gone too. Its range is where it was (code_changes: the line before a deletion).
+    if ranges and old and any(any(w for w, _ in defs) for qn, defs in old.items() if qn not in new):
+        found.append(min(lo for lo, _ in ranges))
+    return min(found) if found else None
 
 
 def _docstring_lines(path: str, text: str | None) -> set[int]:
@@ -3395,6 +3495,22 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.uncovered.append(fid)
         return _drop_unlisted(_drop_gone(sel, gone), listed)
 
+    def at_load(path: str, file_spans: list[Span], why: str) -> None:
+        """A change to a file's code that runs as it loads: the tests that run any of its
+        functions, the tests it defines, and with no test seen to load it, the tests importing it."""
+        for rows in _chunks([s.id for s in file_spans], 500):
+            for tids in graph.ro_query(
+                    f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
+                    {"ids": rows}).result_set:
+                sel.add(tids[0], why)
+        # tests defined in (or inherited into) a test file whose module-level code changed
+        select_direct_tests(_tests_in_files(graph, spans, [path], listed, project), why)
+        if not measured(path):  # no test was seen to load it: the tests importing it
+            importing = live_importers(path)
+            sel.add(importing, f"imports {path}, which no coverage run measured")
+            if not importing and not _is_doc(path):  # a process -- unless its own tests run
+                unreached.append((None, path, False))
+
     for path, ranges in changed.items():
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
@@ -3420,6 +3536,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                           source_root, project, decl_spans, old_root, modules, spans)
             if not ranges:
                 continue
+        # a function header's decorators, defaults, annotations run as the file loads, as code
+        # outside any function does: a change to them is one to that code (and to the function)
+        # (a decorator is above the `def` line a function's span starts on: outside it already)
+        header_at = _definition_change(path, ranges, source_root, old_root) if any(
+            s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ()) else None
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
             # (the hunks code_changes kept hold code on one side or the other: commenting a
             # constant out is a change; and a hunk's lines outside its functions count)
@@ -3428,6 +3549,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # (a range of only comments now held code before -- code_changes kept it -- so it stays)
             outside = [(lo, hi) for lo, hi in outside if not (
                 touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
+            if header_at is not None:
+                outside = sorted(outside + [(header_at, header_at)])
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT t.test_ids), m._order_check, m._order_scope",
@@ -3520,20 +3643,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not hit and file_changed and _only_imports(source_root, path, lo, hi):
                 continue
             if not hit:  # module-level code, a Go var initializer, an import
-                ids = [s.id for s in file_spans]
-                for rows in _chunks(ids, 500):
-                    for tids in graph.ro_query(
-                            f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
-                            {"ids": rows}).result_set:
-                        sel.add(tids[0], f"{path}:{lo} outside any function")
-                # tests defined in (or inherited into) a test file whose module-level code changed
-                select_direct_tests(_tests_in_files(graph, spans, [path], listed, project),
-                                    f"{path}:{lo} outside any function")
-                if not measured(path):  # no test was seen to load it: the tests importing it
-                    importing = live_importers(path)
-                    sel.add(importing, f"imports {path}, which no coverage run measured")
-                    if not importing and not _is_doc(path):  # a process -- unless its own tests run
-                        unreached.append((None, path, False))
+                at_load(path, file_spans, f"{path}:{lo} outside any function")
+                header_at = None  # the file's load-time code is selected for, once
+        if header_at is not None:  # the same, for the code a function's header runs at import
+            at_load(path, file_spans, f"{path}:{header_at} in a function's header, run at import")
     # tests the change removed (deleted or renamed, read above), and the functions no test runs any more
     if lost_fns:
         for fid, rids in lost_fns.items():
