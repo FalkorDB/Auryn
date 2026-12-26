@@ -308,3 +308,234 @@ def test_the_mark_goes_once_a_recording_measures_the_test_whole(graph, tmp_path)
     assert T + "test_case[gone]" in test_impact.unrecorded_children(graph)
     _record(graph, root)
     assert test_impact.unrecorded_children(graph) == []
+
+
+# -- a child's import-time code (issue #1223) -----------------------------------------------------
+# What a child runs as it imports a module -- `def` lines, decorators, a signature's default values,
+# constants -- is no function's code: it runs in every process importing the module. A test that
+# starts a child covers the functions the child calls, not every function of the modules it imports.
+WIDE = """\
+import functools
+
+LIMIT = 10
+
+
+def register(f):
+    @functools.wraps(f)
+    def wrapper(*args):
+        return f(*args)
+    return wrapper
+
+
+def used(
+    x,
+    scale=2,
+):
+    return helper(x) * scale
+
+
+def helper(x):
+    return x + 1
+
+
+def unused(
+    x,
+    scale=3,
+):
+    return x * scale
+
+
+@register
+def decorated(
+    x,
+    flag=True,
+):
+    return x if flag else -x
+
+
+class Model:
+    def encode(
+        self,
+        batch_size=32,
+    ):
+        return batch_size
+
+
+def unused_2(
+    a=1,
+):
+    return a
+
+
+def configure(
+    callback=lambda: 7,
+):
+    return callback
+
+
+def annotated(
+    x,
+) -> (lambda: 9):
+    return x
+
+
+def generated(
+    x,
+) -> (
+    v + 1 for v in range(2)
+):
+    return x
+
+
+def unused_lambda(
+    callback=lambda: 8,
+):
+    return callback
+"""
+
+SEEDING = """\
+def seed():
+    return 5
+"""
+
+INIT_TESTS = """\
+from pkg import seeding
+
+SEED = seeding.seed()  # at collection: this module's tests' (a child importing it runs it too)
+
+
+def test_init():
+    assert SEED == 5
+"""
+
+SCRIPT = """\
+from pkg import wide
+
+TOTAL = wide.used(1)
+
+
+def unused_in_script(
+    x=1,
+):
+    return x
+
+
+print(TOTAL)
+"""
+
+WIDE_TESTS = """\
+import multiprocessing
+import subprocess
+import sys
+
+
+def _child(q):
+    from pkg import wide
+    assert wide.configure()() == 7  # a default lambda, called
+    assert wide.annotated.__annotations__["return"]() == 9  # a return annotation's lambda, called
+    assert tuple(wide.generated.__annotations__["return"]) == (1, 2)  # ... a generator's, run
+    q.put(wide.used(1))
+
+
+def _init_child(q):
+    from tests import test_init
+    q.put(test_init.SEED)
+
+
+def _spawn(target):
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    p = ctx.Process(target=target, args=(q,))
+    p.start()
+    got = q.get(timeout=60)
+    p.join()
+    assert p.exitcode == 0
+    return got
+
+
+def test_spawn_wide():
+    assert _spawn(_child) == 4
+
+
+def test_spawn_init():
+    assert _spawn(_init_child) == 5
+
+
+def test_script():
+    out = subprocess.run([sys.executable, "-m", "tools.script"], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "4", out.stderr
+"""
+
+W = "tests/test_wide.py::"
+
+
+def _wide_project(tmp_path):
+    root = tmp_path / "proj"
+    for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/wide.py": WIDE,
+                      "tools/__init__.py": "", "tools/script.py": SCRIPT, "tests/__init__.py": "", "tests/test_wide.py": WIDE_TESTS,
+                      "pkg/seeding.py": SEEDING, "conftest.py": "import pkg.seeding\n",
+                      "tests/test_init.py": INIT_TESTS}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return root, repo
+
+
+def _line(text, snippet):
+    return next(i for i, ln in enumerate(text.splitlines(), 1) if snippet in ln)
+
+
+def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, repo = _wide_project(tmp_path)
+    _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _record(graph, root)
+    spawned = out.coverage[W + "test_spawn_wide"]["pkg/wide.py"]
+    # the lines the child ran in the functions it called; none of the other functions' headers
+    assert {_line(WIDE, "return helper(x) * scale"), _line(WIDE, "return x + 1")} <= spawned
+    for snippet in ("scale=3,", "flag=True,", "batch_size=32,", "a=1,", "scale=2,"):
+        assert _line(WIDE, snippet) not in spawned, snippet
+    # a module only the child imports: its own load-time code is still the test's (its Module node)
+    assert _line(WIDE, "LIMIT = 10") in spawned
+    assert _line(WIDE, "callback=lambda: 7,") in spawned  # a lambda in a header runs as it's called
+    assert _line(WIDE, ") -> (lambda: 9):") in spawned
+    assert _line(WIDE, "    v + 1 for v in range(2)") in spawned
+    assert _line(WIDE, "@functools.wraps(f)") in spawned  # a nested function's decorator: register's body
+    assert _line(WIDE, "callback=lambda: 8,") not in spawned  # ... and is only made as the module loads
+    # what one test module's import ran at collection is its tests'; a child importing that module
+    # runs it as well, for the test that started the child
+    assert 2 in out.coverage[W.replace("test_wide", "test_init") + "test_init"]["pkg/seeding.py"]
+    assert 2 in out.coverage[W + "test_spawn_init"]["pkg/seeding.py"]
+    script = out.coverage[W + "test_script"]
+    # a script's body runs because the test runs it: its Module node is the test's, its unused function isn't
+    assert {_line(SCRIPT, "TOTAL = wide.used(1)"), _line(SCRIPT, "print(TOTAL)")} <= script["tools/script.py"]
+    assert _line(SCRIPT, "x=1,") not in script["tools/script.py"]
+    assert _line(WIDE, "return helper(x) * scale") in script["pkg/wide.py"]
+    covers = {f for (f,) in graph.ro_query(
+        "MATCH (t {id: $t})-[:COVERS]->(f) RETURN f.name",
+        {"t": "python://proj/module/tests.test_wide.func.test_spawn_wide()"}).result_set}
+    assert {"used", "helper"} <= covers
+    assert not covers & {"unused", "decorated", "encode", "unused_2", "unused_in_script", "unused_lambda"}, covers
+
+
+def test_a_change_to_a_function_a_child_only_imports_selects_no_test(monkeypatch, graph, tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, repo = _wide_project(tmp_path)
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    _record(graph, root)
+    both = {W + "test_spawn_wide", W + "test_script"}
+    for rel, old, new, want in [("wide", "return x * scale", "return x * scale * 2", set()),
+                                ("wide", "return batch_size", "return batch_size + 1", set()),
+                                ("wide", "return x if flag else -x", "return -x if flag else x", set()),
+                                ("wide", "return x + 1", "return x + 2", both),
+                                ("seeding", "return 5", "return 6", {W + "test_spawn_init", "tests/test_init.py::test_init"})]:
+        f = root / "pkg" / f"{rel}.py"
+        f.write_text(f.read_text().replace(old, new))
+        head = _commit(repo, old)
+        sel = _tests_for(monkeypatch, graph, root, base, head)
+        assert set(sel["tests"]) == want and not sel["run_all"], (old, sel)
+        repo.git.reset("--hard", base)

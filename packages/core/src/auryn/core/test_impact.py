@@ -952,6 +952,8 @@ def _update_unknown_tests(graph, project: str | None, unknown: Iterable[str], se
 
 
 # -- coverage readers --------------------------------------------------------------------------
+_CHILD_IMPORT = "|child-import"  # child_coverage.IMPORT: a child process's import-time code
+_CHILD_RUN = "|child"  # child_coverage.RUN: the rest of what a child process runs
 def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      first_imports: dict[str, set[str]] | None = None,
                      everywhere: dict[str, set[int]] | None = None,
@@ -979,7 +981,16 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     lines belong to every test that used it. A line every test of the suite (`listed`: the ids pytest
     collected, every one of them, not just those run) ran through some fixture instance -- an
     autouse session fixture, set up once per xdist process -- goes into `everywhere` instead, when
-    both are given. A context not in `fixtures` is its test's own, as before."""
+    both are given. A context not in `fixtures` is its test's own, as before.
+
+    A child process a test starts records what it runs under `<context>|child` (`child_coverage`),
+    and the code it runs as it imports modules under `<context>|child-import`: code every process
+    importing them runs, as the test run did at collection. Like the test run's own import-time
+    lines, the headers of its functions (decorators, a signature's default values) are no function's
+    code, and what the test run also ran outside any test is kept there, once. The rest -- a module
+    only the child imports -- is the context's, as code a test imports while it runs is. Of what it
+    runs after, headers are left out too (a script's body defines functions as it runs), but for the
+    lambdas in them, which run as they are called (issue #1223)."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
@@ -1003,9 +1014,17 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     test_of: dict[str, str] = {}
     fixtures = fixtures or {}
     shared: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))  # fixture context's lines
+    child_imports: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    child_runs: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     for rel, groups in files(path):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if ctx.endswith(_CHILD_IMPORT):
+                    child_imports[ctx[:-len(_CHILD_IMPORT)]][rel].update(lines)
+                    continue
+                if ctx.endswith(_CHILD_RUN):
+                    child_runs[ctx[:-len(_CHILD_RUN)]][rel].update(lines)
+                    continue
                 if ctx in fixtures:
                     shared[ctx][rel].update(lines)
                     continue
@@ -1013,6 +1032,52 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 if test is None:
                     test = test_of[ctx] = ctx.rsplit("|", 1)[0]
                 (out[test][rel] if test else outside[rel]).update(lines)
+    headers: dict[tuple[str, bool], set[int]] = {}
+
+    def header_lines(rel: str, keep_lambdas: bool = False) -> set[int]:
+        """`_python_header_lines`; `keep_lambdas`: not the lines a lambda of a header spans (a
+        default `callback=lambda: ...` runs its body when called)."""
+        key = (rel, keep_lambdas)
+        if key not in headers:
+            headers[key] = (_python_header_lines(_read(repo_root, rel), keep_lambdas)
+                            if rel.endswith(".py") else set())
+        return headers[key]
+    owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
+    if imports:
+        first_imports = first_imports or {}
+        for rel, groups in files(imports):
+            by_line: dict[int, list[str]] = defaultdict(list)
+            for lines, ctxs in groups:
+                for line in lines:
+                    by_line[line].extend(ctxs)
+            for line, ctxs in by_line.items():
+                mods: set[str] | None = set()
+                for ctx in ctxs:
+                    mod, _, phase = ctx.rpartition("|")
+                    if phase != "import" or (rel != mod and rel in first_imports.get(mod, ())):
+                        mods = None
+                        break
+                    mods.add(mod)
+                owners[(rel, line)] = mods
+    # A child's lines (`child_runs`, `child_imports`): no function's header, but for the lambdas in
+    # one, which run as they are called. Of its import-time lines, not those the test run also ran
+    # outside any test either, as code every test runs: kept there, once. Those only a test module's
+    # own import ran (its tests' alone) stay: the child ran them too.
+    for importing, child in ((False, child_runs), (True, child_imports)):
+        for ctx, by_file in child.items():
+            test = ctx.rsplit("|", 1)[0]
+            for rel, lines in by_file.items():
+                if importing:
+                    mine = lines - header_lines(rel) - {
+                        ln for ln in outside.get(rel, ()) if owners.get((rel, ln)) is None}
+                else:
+                    mine = lines - header_lines(rel, keep_lambdas=True)
+                if not mine:
+                    continue
+                if ctx in fixtures:
+                    shared[ctx][rel].update(mine)
+                else:
+                    (out[test][rel] if test else outside[rel]).update(mine)
     if shared:
         # each line, by the fixture instances that ran it: it is the tests' that used one of them
         ran_by: dict[tuple[str, int], set[str]] = defaultdict(set)
@@ -1039,24 +1104,7 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     # where the function is defined: at import, its module's code, not the function's. Credited to
     # the function, every function with a multi-line signature would look like code every test runs.
     for rel in [r for r in outside if r.endswith(".py")]:
-        outside[rel] -= _python_header_lines(_read(repo_root, rel))
-    owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
-    if imports:
-        first_imports = first_imports or {}
-        for rel, groups in files(imports):
-            by_line: dict[int, list[str]] = defaultdict(list)
-            for lines, ctxs in groups:
-                for line in lines:
-                    by_line[line].extend(ctxs)
-            for line, ctxs in by_line.items():
-                mods: set[str] | None = set()
-                for ctx in ctxs:
-                    mod, _, phase = ctx.rpartition("|")
-                    if phase != "import" or (rel != mod and rel in first_imports.get(mod, ())):
-                        mods = None
-                        break
-                    mods.add(mod)
-                owners[(rel, line)] = mods
+        outside[rel] -= header_lines(rel)
     by_module: dict[str, list[str]] = defaultdict(list)  # the tests of each test module
     for test in out:
         by_module[test.split("::", 1)[0]].append(test)
@@ -2597,7 +2645,7 @@ def _non_code_scope(path: str) -> str:
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def _python_header_lines(text: str | None) -> set[int]:
+def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[int]:
     """Lines of the headers of a Python file's module- and class-level functions: decorators, the `def` line and the rest of a
     signature spread over several lines, up to the line its body starts on. Python runs them where
     the function is defined (the default values, the annotations, the decorators), not when it is
@@ -2619,7 +2667,15 @@ def _python_header_lines(text: str | None) -> set[int]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.body:
                 first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                out.update(range(first, node.body[0].lineno))
+                body = node.body[0]  # a nested function's decorators are the body's, not the header's
+                end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
+                lines = set(range(first, end))
+                if keep_lambdas:  # a lambda's (or generator's) body runs when called (`callback=lambda: ...`)
+                    for sub in (*node.decorator_list, node.args, *([node.returns] if node.returns else [])):
+                        for lam in ast.walk(sub):
+                            if isinstance(lam, (ast.Lambda, ast.GeneratorExp)):
+                                lines -= set(range(lam.lineno, (lam.end_lineno or lam.lineno) + 1))
+                out.update(lines)
             continue
         # a class body, and a block at module or class level (`if TYPE_CHECKING:`, try, match, ...)
         for child in ast.iter_child_nodes(node):

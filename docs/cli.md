@@ -385,7 +385,9 @@ With `coverage collect` (pytest), code a test runs in a child process (a `multip
 method, or a Python started by `subprocess`) is recorded as the test's: each such process measures
 itself under the test that started it. A test that started a Python process whose coverage didn't
 come back (killed, started with `-E`, another Python's coverage.py) is selected on every change
-(`starts processes whose coverage wasn't recorded`) until a recording measures it whole.
+(`starts processes whose coverage wasn't recorded`) until a recording measures it whole. What a
+child runs while it imports modules is treated like the test run's own import-time code: a test
+covers the functions its child calls, not every function of the modules the child imports.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a
