@@ -57,8 +57,26 @@ def scripted(x):
 
 def eager(x):
     return x * 10
+
+
+class Box:
+    def __init__(self, x: torch.Tensor):
+        self.x = x
+
+    def get(self) -> torch.Tensor:
+        return self.x + 1
+
+
+def box_a(x):
+    return Box(x).get()
+
+
+def box_b(x):
+    return Box(x).get() * 2
 """
 HELPER, STEM, NET, SCRIPTED, EAGER = {5}, {10}, {19}, {23}, {27}  # the body lines of each
+BOX, BOX_A, BOX_B = {32, 35}, {39}, {43}
+COMPILED = NET | STEM | HELPER | SCRIPTED | BOX | BOX_A | BOX_B
 
 TESTS = """\
 import pytest
@@ -97,11 +115,35 @@ def test_case(stem):
 
 def test_eager():
     assert model.eager(1) == 10
+
+
+def test_box_a():
+    assert int(torch.jit.script(model.box_a)(_t(1))) == 2
+
+
+def test_box_b():  # Box is in TorchScript's class cache: nothing of it is read again
+    assert int(torch.jit.script(model.box_b)(_t(1))) == 4
+"""
+
+# Real torch only: TorchScript resolves a class's names off the frame that called `script`
+FRAMES = """\
+import torch
+
+
+def test_local_alias():
+    Alias = torch.Tensor
+
+    @torch.jit.script
+    class Local:
+        def __init__(self, x: Alias):
+            self.x = x
+
+    assert int(Local(torch.tensor(3)).x) == 3
 """
 
 # TorchScript's seams, as torch 2 has them
 FAKE = {
-    "vendor/torch/__init__.py": "from torch import jit, nn\n",
+    "vendor/torch/__init__.py": "Tensor = int\nfrom torch import jit, nn\n",
     "vendor/torch/nn.py": """\
         class Module:
             def __init__(self):
@@ -112,10 +154,22 @@ FAKE = {
         """,
     "vendor/torch/jit/__init__.py": "from torch.jit import _recursive\nfrom torch.jit._script import script\n",
     "vendor/torch/jit/_recursive.py": """\
+        import types
+
         from torch.jit.frontend import get_jit_def
         from torch.nn import Module
 
         _methods = {}
+        _classes = {}
+
+
+        def _compile_and_register_class(obj, rcb=None, qualified_name=None):
+            from torch.jit._script import _compile
+            if obj not in _classes:
+                methods = {k: _compile(get_jit_def(v, k), v) for k, v in vars(obj).items()
+                           if isinstance(v, types.FunctionType)}
+                _classes[obj] = type(obj.__name__, (), methods)
+            return _classes[obj]
 
 
         class ScriptModule:
@@ -156,15 +210,20 @@ FAKE = {
 
         def _compile(src, fn):
             env = dict(fn.__globals__)
-            for name in fn.__code__.co_names:  # the functions it calls, compiled (recursive scripting)
-                if isinstance(env.get(name), types.FunctionType):
-                    env[name] = script(env[name])
+            for name in fn.__code__.co_names:  # what it calls, compiled (recursive scripting)
+                value = env.get(name)
+                if isinstance(value, types.FunctionType):
+                    env[name] = script(value)
+                elif isinstance(value, type) and not issubclass(value, torch.nn.Module):
+                    # a class compiled before comes from the cache, with no Python call (C++ resolver)
+                    env[name] = torch.jit._recursive._classes.get(value) or \
+                        torch.jit._recursive._compile_and_register_class(value)
             ns = {}
             exec(compile(textwrap.dedent(src), "<torchscript>", "exec"), env, ns)
             return next(iter(ns.values()))
 
 
-        def _script_impl(obj):
+        def _script_impl(obj, optimize=None, _frames_up=0, _rcb=None):
             if isinstance(obj, Module):
                 return torch.jit._recursive.create_script_module_impl(obj)
             if obj not in _functions:
@@ -194,6 +253,8 @@ def _project(tmp_path, fake=True, ini=""):
              "pkg/__init__.py": "", "pkg/model.py": MODEL, "tests/__init__.py": "", "tests/test_model.py": TESTS}
     if fake:
         files.update(FAKE)
+    else:
+        files["tests/test_frames.py"] = FRAMES
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
@@ -230,9 +291,12 @@ def _check(out):
         assert SCRIPTED | HELPER <= got and not (got & (NET | STEM)), test
     assert STEM | HELPER <= _model(out, "test_case[True]")
     assert not _model(out, "test_case[True]") & (NET | SCRIPTED)
-    assert not _model(out, "test_case[False]") & (NET | STEM | HELPER | SCRIPTED)
-    assert not _model(out, "test_eager") & (NET | STEM | HELPER | SCRIPTED)
-    assert not out.everywhere.get("pkg/model.py", set()) & (NET | STEM | HELPER | SCRIPTED)
+    assert not _model(out, "test_case[False]") & COMPILED
+    assert not _model(out, "test_eager") & COMPILED
+    # a class compiled for one test, then found in the compiler's cache for another
+    assert BOX | BOX_A <= _model(out, "test_box_a") and not _model(out, "test_box_a") & BOX_B
+    assert BOX | BOX_B <= _model(out, "test_box_b") and not _model(out, "test_box_b") & BOX_A
+    assert not out.everywhere.get("pkg/model.py", set()) & COMPILED
 
 
 @pytest.fixture(scope="module")
@@ -303,8 +367,9 @@ def test_without_the_hook_nothing_compiled_is_credited(project, tmp_path, monkey
     stub.write_text(f"OUT = {source_compile.OUT!r}\n\ndef setup():\n    pass\n")
     monkeypatch.setattr(test_collect.source_compile, "__file__", str(stub))
     out = _run(project[0])
-    for test in ("test_net", "test_net_again", "test_fn", "test_fn_again", "test_case[True]"):
-        assert not _model(out, test) & (NET | STEM | HELPER | SCRIPTED), test
+    for test in ("test_net", "test_net_again", "test_fn", "test_fn_again", "test_case[True]", "test_box_a",
+                 "test_box_b"):
+        assert not _model(out, test) & COMPILED, test
 
 
 def test_without_torch_nothing_is_hooked(tmp_path):

@@ -35,9 +35,21 @@ OUT = "AURYN_COMPILED_OUT"     # where each process writes the lines it compiled
 CTX = "AURYN_COV_CONTEXT"      # the context coverage records under now (child_coverage.CTX)
 
 _seen: set = set()             # (pid, context, file, first, last) written already
-_stack: list = []              # one set of spans per `script` call in progress
-_closure: dict = {}            # what was scripted -> the spans read while scripting it
+_local = None                  # threading.local(): each thread's `script` calls in progress
+_closure: dict = {}            # what was compiled -> the spans read while compiling it
 _done: set = set()             # packages hooked
+
+
+def _stack():
+    """This thread's compilations in progress, one set of spans each (outermost first)."""
+    global _local
+    if _local is None:
+        import threading
+        _local = threading.local()
+    stack = getattr(_local, "stack", None)
+    if stack is None:
+        stack = _local.stack = []
+    return stack
 
 
 def _context():
@@ -58,12 +70,12 @@ def _write(span):
     key = (os.getpid(), ctx) + span
     if key in _seen:
         return
-    _seen.add(key)
     try:
         with open("%s.%d" % (out, os.getpid()), "a") as fh:
             fh.write(json.dumps({"ctx": ctx, "file": span[0], "lines": [span[1], span[2]]}) + "\n")
     except OSError:
-        pass
+        return  # not marked written: the next read of it tries again
+    _seen.add(key)
 
 
 def body_span(fn):
@@ -88,13 +100,32 @@ def body_span(fn):
         return None
 
 
-def _read(span):
-    """A compiler read a function's source: the current context ran it."""
-    if span is None:
-        return
-    for frame in _stack:
-        frame.add(span)
-    _write(span)
+def _credit(spans):
+    """The current context ran `spans`, and so does every compilation in progress in this thread."""
+    for frame in _stack():
+        frame.update(spans)
+    for span in spans:
+        _write(span)
+
+
+def _named_classes(fn):
+    """The classes compiled before that `fn` names (globals, closure): a compiler finds a class it
+    compiled already in its own cache, reading none of it again (TorchScript's C++ resolver)."""
+    fn = getattr(fn, "__func__", fn)
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return []
+    found = []
+    env = getattr(fn, "__globals__", {})
+    cells = dict(zip(code.co_freevars, getattr(fn, "__closure__", None) or ()))
+    for name in set(code.co_names) | set(code.co_freevars):
+        try:
+            value = cells[name].cell_contents if name in cells else env.get(name)
+        except ValueError:  # an empty cell
+            continue
+        if isinstance(value, type) and value in _closure:
+            found.append(value)
+    return found
 
 
 def _key(obj):
@@ -107,30 +138,41 @@ def _key(obj):
     return obj if isinstance(obj, (types.FunctionType, types.MethodType, type)) else type(obj)
 
 
-def _scripting(orig, key_of=_key):
-    def script(obj, *args, **kwargs):
+def _compiling(orig, key_of=_key, frames_up=None):
+    """Wrap a compilation entry point taking what it compiles first. `frames_up`: the position of
+    its `_frames_up` argument, counting `obj`; raised by one for this wrapper's frame, so a scope
+    TorchScript reads off its caller's frame is still the caller's."""
+    def compile_(*args, **kwargs):
+        obj = args[0] if args else kwargs.get("obj")
+        if frames_up is not None:
+            if len(args) > frames_up:
+                args = args[:frames_up] + (args[frames_up] + 1,) + args[frames_up + 1:]
+            else:
+                kwargs["_frames_up"] = kwargs.get("_frames_up", 0) + 1
         key = key_of(obj)
         frame = set(_closure.get(key, ()))
-        for span in frame:  # compiled before (cached, or methods re-read): credited all the same
-            for outer in _stack:
-                outer.add(span)
-            _write(span)
-        _stack.append(frame)
+        _credit(frame)  # compiled before (cached, or methods re-read): credited all the same
+        stack = _stack()
+        stack.append(frame)
         try:
-            return orig(obj, *args, **kwargs)
+            return orig(*args, **kwargs)
         finally:
-            _stack.pop()
+            stack.pop()
             if frame:
                 _closure.setdefault(key, set()).update(frame)
-                for outer in _stack:
+                for outer in stack:
                     outer.update(frame)
-    script._auryn = True
-    return script
+    compile_._auryn = True
+    return compile_
 
 
 def _reading(orig):
     def get_jit_def(fn, *args, **kwargs):
-        _read(body_span(fn))
+        span = body_span(fn)
+        if span is not None:
+            _credit([span])
+        for cls in _named_classes(fn):
+            _credit(_closure.get(cls, ()))
         return orig(fn, *args, **kwargs)
     get_jit_def._auryn = True
     return get_jit_def
@@ -148,7 +190,12 @@ def _torch():
     .get_jit_def` (a function, a module's methods, a class's); every compilation of a function or a
     module, at the top or reached from another, through `torch.jit._script._script_impl` (torch 2.x;
     `script` itself before); every module's and submodule's, through `torch.jit._recursive
-    .create_script_module_impl`, where its methods are compiled the first time its class is."""
+    .create_script_module_impl`, where its methods are compiled the first time its class is; every
+    TorchScript class's, through `_compile_and_register_class`. A class compiled before is found in
+    TorchScript's own cache, reading nothing: a function naming it is credited with it.
+
+    Not covered: an `@torch.jit._overload` function compiled before, for another caller (its cache,
+    `_get_overloads`, reads nothing again)."""
     frontend = sys.modules.get("torch.jit.frontend")
     scripted = sys.modules.get("torch.jit._script")
     recursive = sys.modules.get("torch.jit._recursive")
@@ -162,10 +209,12 @@ def _torch():
     name = "_script_impl" if hasattr(scripted, "_script_impl") else "script"
     entry = getattr(scripted, name, None)
     if entry is not None and not getattr(entry, "_auryn", False):
-        _replace("torch", name, entry, _scripting(entry))  # `torch.jit.script` too, before torch 2
-    module = getattr(recursive, "create_script_module_impl", None)
-    if module is not None and not getattr(module, "_auryn", False):
-        _replace("torch.jit", "create_script_module_impl", module, _scripting(module, type))
+        # (obj, optimize, _frames_up, ...); `torch.jit.script` too, before torch 2
+        _replace("torch", name, entry, _compiling(entry, frames_up=2))
+    for name, key_of in (("create_script_module_impl", type), ("_compile_and_register_class", None)):
+        impl = getattr(recursive, name, None)
+        if impl is not None and not getattr(impl, "_auryn", False):
+            _replace("torch.jit", name, impl, _compiling(impl, key_of or _key))
     return True
 
 
