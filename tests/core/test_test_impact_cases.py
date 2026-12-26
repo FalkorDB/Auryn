@@ -468,7 +468,13 @@ def test_a_case_skipped_after_running_code_keeps_its_cases(graph, tmp_path, monk
     _edit(root, repo, "tests/test_models.py", 'assert run("a", 0) == 1', 'assert run("a", 0) == 1 + 0')
     sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
     assert T + "test_plain" in sel["tests"] and _forward(sel) == {late[0]: ["skipped when recorded"]}, sel
-    # without the plugin or the runner's list, its test whole
+
+
+def test_a_case_skipped_after_running_code_keeps_its_test_whole(graph, tmp_path, monkeypatch):
+    """Without the selection plugin or the runner's list, nothing could run the skipped case alone:
+    its test is selected whole, on every change, for it."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "tests/test_models.py", 'assert run("a", 0) == 1', 'assert run("a", 0) == 1 + 0')
     assert _tests_for(monkeypatch, graph, root, base)["tests"][T + "test_forward"] == ["skipped when recorded"]
 
 
