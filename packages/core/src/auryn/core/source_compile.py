@@ -126,13 +126,20 @@ def _named_classes(fn):
             values.append(cells[name].cell_contents if name in cells else env.get(name))
         except ValueError:  # an empty cell
             pass
-    for ann in (getattr(fn, "__annotations__", None) or {}).values():
+    anns = list((getattr(fn, "__annotations__", None) or {}).values())
+    while anns:  # Box, "Box", Optional[Box], List[List[Box]]
+        ann = anns.pop()
         values.append(env.get(ann) if isinstance(ann, str) else ann)
-        values.extend(getattr(ann, "__args__", None) or ())  # Optional[Box], List[Box]
-    found = []
-    for value in values:
-        if isinstance(value, types.ModuleType):
-            found.extend(getattr(value, n, None) for n in code.co_names)
+        anns.extend(a for a in getattr(ann, "__args__", None) or () if a is not ann)
+    found, modules = [], set()
+    while values:
+        value = values.pop()
+        if isinstance(value, types.ModuleType):  # `models.Box`, `pkg.models.Box`
+            if id(value) in modules:
+                continue
+            modules.add(id(value))
+            attrs = getattr(value, "__dict__", {})  # no lookup through a module's own __getattr__
+            values.extend(attrs[n] for n in code.co_names if n in attrs)
         else:
             found.append(value)
     out = []
@@ -188,7 +195,11 @@ def _reading(orig):
         span = body_span(fn)
         if span is not None:
             _credit([span])
-        for cls in _named_classes(fn):
+        try:
+            classes = _named_classes(fn)
+        except Exception:  # never in the way of the compile itself
+            classes = []
+        for cls in classes:
             _credit(_closure.get(cls, ()))
         return orig(fn, *args, **kwargs)
     get_jit_def._auryn = True

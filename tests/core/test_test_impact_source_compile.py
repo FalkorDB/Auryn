@@ -88,6 +88,13 @@ def shape_b(x):
 
 def box_c(b: Box) -> torch.Tensor:
     return b.get()
+
+
+import pkg.shapes  # noqa: E402
+
+
+def shape_c(x):
+    return pkg.shapes.Shape(x).get() * 3
 """
 
 SHAPES = """\
@@ -103,8 +110,8 @@ class Shape:
 """
 HELPER, STEM, NET, SCRIPTED, EAGER = {5}, {10}, {19}, {23}, {27}  # the body lines of each
 BOX, BOX_A, BOX_B = {32, 35}, {39}, {43}
-SHAPE_A, SHAPE_B, BOX_C, SHAPE = {50}, {54}, {58}, {6, 9}  # SHAPE: in pkg/shapes.py
-COMPILED = NET | STEM | HELPER | SCRIPTED | BOX | BOX_A | BOX_B | SHAPE_A | SHAPE_B | BOX_C
+SHAPE_A, SHAPE_B, BOX_C, SHAPE_C, SHAPE = {50}, {54}, {58}, {65}, {6, 9}  # SHAPE: in pkg/shapes.py
+COMPILED = NET | STEM | HELPER | SCRIPTED | BOX | BOX_A | BOX_B | SHAPE_A | SHAPE_B | BOX_C | SHAPE_C
 
 TESTS = """\
 import pytest
@@ -163,6 +170,10 @@ def test_shape_b():  # a cached class named through its module
 
 def test_box_c():  # a cached class named only in an annotation
     torch.jit.script(model.box_c)
+
+
+def test_shape_c():  # through a package and its module
+    assert int(torch.jit.script(model.shape_c)(_t(3))) == 6
 """
 
 # Real torch only: TorchScript resolves a class's names off the frame that called `script`
@@ -257,15 +268,24 @@ FAKE = {
             def is_cls(value):
                 return isinstance(value, type) and not issubclass(value, torch.nn.Module)
 
+            def wrap(mod, names, seen=()):
+                over = {}
+                for n in names:
+                    v = vars(mod).get(n)
+                    if is_cls(v):
+                        over[n] = cls(v)
+                    elif isinstance(v, types.ModuleType) and v not in seen:
+                        over[n] = wrap(v, names, seen + (mod,))
+                return types.SimpleNamespace(**{**vars(mod), **over})
+
             for name in fn.__code__.co_names:  # what it calls, compiled (recursive scripting)
                 value = env.get(name)
                 if isinstance(value, types.FunctionType):
                     env[name] = script(value)
                 elif is_cls(value):
                     env[name] = cls(value)
-                elif isinstance(value, types.ModuleType):  # `module.Class`
-                    over = {n: cls(getattr(value, n)) for n in fn.__code__.co_names if is_cls(getattr(value, n, None))}
-                    env[name] = types.SimpleNamespace(**{**vars(value), **over})
+                elif isinstance(value, types.ModuleType):  # `module.Class`, `pkg.module.Class`
+                    env[name] = wrap(value, fn.__code__.co_names)
             for value in fn.__annotations__.values():
                 if is_cls(value):
                     cls(value)
@@ -347,7 +367,7 @@ def _check(out):
     # a class compiled for one test, then found in the compiler's cache for another
     assert BOX | BOX_A <= _model(out, "test_box_a") and not _model(out, "test_box_a") & BOX_B
     assert BOX | BOX_B <= _model(out, "test_box_b") and not _model(out, "test_box_b") & BOX_A
-    for test, own in (("test_shape_a", SHAPE_A), ("test_shape_b", SHAPE_B)):  # through its module
+    for test, own in (("test_shape_a", SHAPE_A), ("test_shape_b", SHAPE_B), ("test_shape_c", SHAPE_C)):
         assert own <= _model(out, test) and SHAPE <= _model(out, test, "pkg/shapes.py"), test
     assert BOX | BOX_C <= _model(out, "test_box_c")  # through an annotation
     assert not out.everywhere.get("pkg/model.py", set()) & COMPILED
@@ -422,7 +442,7 @@ def test_without_the_hook_nothing_compiled_is_credited(project, tmp_path, monkey
     monkeypatch.setattr(test_collect.source_compile, "__file__", str(stub))
     out = _run(project[0])
     for test in ("test_net", "test_net_again", "test_fn", "test_fn_again", "test_case[True]", "test_box_a",
-                 "test_box_b", "test_shape_a", "test_shape_b", "test_box_c"):
+                 "test_box_b", "test_shape_a", "test_shape_b", "test_box_c", "test_shape_c"):
         assert not _model(out, test) & COMPILED, test
 
 
