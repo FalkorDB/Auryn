@@ -48,6 +48,15 @@ def decorated(
 def body(x):
     \"\"\"Doc.\"\"\"
     return x
+
+
+def listed(
+    items=(
+        # the usual
+        1,
+    ),
+):
+    return items
 """
 
 TYPED = """\
@@ -135,7 +144,8 @@ def _change(root, repo, rel, old, new):
     ("    flag=True,\n", "    flag=False,\n"),                         # a signature over several lines
     ("def other(x: int):", "def other(x: float):"),                    # an annotation Python evaluates
     ("@register\n", ""),                                               # a decorator removed
-], ids=["default", "decorator", "multi-line-signature", "annotation", "decorator-removed"])
+    ("def called(x, scale=2):", "def called(x, scale):"),              # a default removed
+], ids=["default", "decorator", "multi-line-signature", "annotation", "decorator-removed", "default-removed"])
 def test_a_header_edit_selects_every_test_running_the_modules_code(monkeypatch, graph, project, old, new):
     """(A decorator is above the `def` line a function's span starts on: outside any function
     already, so selected this way before #1225 too.)"""
@@ -153,6 +163,12 @@ def test_a_body_or_docstring_edit_stays_narrow(monkeypatch, graph, project):
     repo.git.reset("--hard", base)
     head = _change(root, repo, "pkg/lib.py", '"""Doc."""', '"""Documented."""')
     assert _tests_for(monkeypatch, graph, root, base, head) == set()
+    # a comment inside a default changed beside a body edit: the body edit's tests alone
+    repo.git.reset("--hard", base)
+    (root / "pkg/lib.py").write_text(LIB.replace("# the usual", "# the default").replace(
+        "    return x * scale\n", "    return x * scale + 0\n"))
+    head = _commit(repo, "comment in a default, and a body")
+    assert _tests_for(monkeypatch, graph, root, base, head) == {"tests/test_called.py::test_called"}
 
 
 def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, graph, project):

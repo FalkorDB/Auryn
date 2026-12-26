@@ -2728,27 +2728,35 @@ def _python_definition_lines(text: str | None) -> set[int]:
 def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root) -> int | None:
     """The first line (new side) of a change to code a Python function's header evaluates at
     import (_python_definition_lines), on either side of the change: a decorator, a default, an
-    annotation edited, added or removed. None if there is no such change, or no text to tell."""
+    annotation edited, added or removed. Only within `ranges` (the code changes code_changes kept;
+    a deletion's range is the line before it), and never a comment or blank line inside such an
+    expression. None if there is no such change, or no text to tell."""
     if not path.endswith(".py") or source_root is None:
         return None
     new = _read(source_root, path)
     if new is None:
         return None
-    hits = [ln for ln in _python_definition_lines(new) if any(lo <= ln <= hi for lo, hi in ranges)]
+
+    def in_ranges(lines: Iterable[int]) -> bool:
+        return any(lo <= ln <= hi for ln in lines for lo, hi in ranges)
+
+    hits = [ln for ln in _python_definition_lines(new) - (inert_lines(path, new) or set()) if in_ranges((ln,))]
     if hits:
         return min(hits)
     old = _read(old_root, path) if old_root is not None else None
     if old is None or old == new:
         return None
-    gone = _python_definition_lines(old)
+    gone = _python_definition_lines(old) - (inert_lines(path, old) or set())
     if not gone:
         return None
     import difflib
 
     a, b = old.split("\n"), new.split("\n")
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag != "equal" and any(i + 1 in gone for i in range(i1, i2)):
-            return min(j1 + 1, len(b))  # where the old lines were: the header they were part of
+        # the new lines in their place, or for a deletion the lines around it
+        where = range(j1 + 1, j2 + 1) if j2 > j1 else (j1, j1 + 1)
+        if tag != "equal" and any(i + 1 in gone for i in range(i1, i2)) and in_ranges(where):
+            return min(max(j1, 1) if j2 == j1 else j1 + 1, len(b))  # the header the old lines were part of
     return None
 
 
