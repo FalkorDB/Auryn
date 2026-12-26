@@ -1316,6 +1316,8 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     whole_runners = {n for s in saved for n in s.all_runners} <= ran
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
     click.echo(f"merging {len(saved)} recordings", err=True)
+    for n in {n for s in saved for n in s.all_runners}:  # a runner only shards with no test to run ran
+        res.untested_files.setdefault(n, set())  # no file known untested there (test_collect.untested_everywhere)
     # a shard that listed nothing (no test to run) leaves the suite's list unknown: no test unmarked
     _ingest_collected(graph, root, project, res, unmark=whole_runners and len(listing) == len(saved),
                       whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
@@ -1323,7 +1325,7 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
 
 def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:
     """Write a run's recording (`coverage collect`, or `--merge`'s of several) to the graph."""
-    from auryn.core import test_impact
+    from auryn.core import test_collect, test_impact
 
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
@@ -1332,7 +1334,9 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
-                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases)
+                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
+                                      untested_files=test_collect.untested_everywhere(res) if complete else None,
+                                      ran_files=res.ran_files)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:

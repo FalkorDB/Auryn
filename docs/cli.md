@@ -514,8 +514,14 @@ Read like `always`.
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
-decorators and its non-literal default values and annotations count: they run at import), and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository), and every
+decorators and its non-literal default values and annotations count: they run at import -- but not
+those of a test, or a plain module-level function, that a change only inserts into a test module under
+a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
+nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
+can't fail. The new test is selected), and the tests under the
+folder of a changed config/data file (every test for one at the top of the repository; a Python file
+the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
+listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a

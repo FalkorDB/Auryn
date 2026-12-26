@@ -131,6 +131,20 @@ class Collected:
     # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
     # every shard's tests used it too (#1232)
     fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
+    # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
+    # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
+    # whose coverage tells no such file (any but pytest) has an empty set.
+    untested_files: dict[str, set[str]] = field(default_factory=dict)
+    # the repository files a line of which ran (raw: a child's function header too), any runner's
+    ran_files: set[str] = field(default_factory=set)
+
+
+def untested_everywhere(c: Collected) -> set[str]:
+    """The files every runner run measured and ran no line of (`Collected.untested_files`): a file
+    one of them didn't measure may run there unseen (a runner rooted elsewhere importing it, another
+    language's test starting it as a script)."""
+    sets = list(c.untested_files.values())
+    return set.intersection(*map(set, sets)) if sets else set()
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -544,6 +558,7 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
             r.jobs = jobs
         log(f"{r.describe()}")
         start = len(out.commands)
+        out.untested_files.setdefault(r.name, set())  # what it tells untested, if anything (its runner adds)
         try:
             {"pytest": _pytest, "go": _go, "cargo": _cargo, "jest": _jest, "vitest": _vitest,
              "maven": _jvm, "gradle": _jvm, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
@@ -1097,8 +1112,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
         promoted: dict[str, set[int]] = {}
+        untested, ran = set(), set()
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
-                                                   _compiled(compiled_out)), r.root)
+                                                   _compiled(compiled_out), untested, ran), r.root)
+        out.ran_files.update(_prefix(r.root, p) for p in ran)
+        out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
         out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))

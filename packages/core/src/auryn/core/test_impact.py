@@ -656,7 +656,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     project: str | None = None, durations: dict[str, float] | None = None,
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
                     unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = (),
-                    keep_cases: bool = True) -> IngestReport:
+                    keep_cases: bool = True, untested_files: Iterable[str] | None = None,
+                    ran_files: Iterable[str] = ()) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -696,7 +697,16 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     before running any is unmeasured: the plugin runs it whenever its test is selected by case.
 
     `keep_cases`: keep parameter cases (`coverage collect`, which has every case's outcome). False for a
-    report imported without outcomes: a case skipped in a fixture would look measured there."""
+    report imported without outcomes: a case skipped in a fixture would look measured there.
+
+    `untested_files`: the files every runner of the repository measured and ran no line of in the
+    whole suite (`test_collect.untested_everywhere`), kept on the project's Project nodes in place of
+    those before: a change to one is code no test runs, not a file outside what the coverage saw
+    (`untested_files`, #1240). None: the recording doesn't tell (a part of the suite or of its runners
+    ran): kept as is.
+
+    `ran_files`: files the recording saw a line of run, raw (a child's function header too): taken off
+    the untested ones, as is every file this coverage has a line of."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -960,6 +970,16 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         for chunk in _chunks(sorted(covered)):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
+    # last, once the marks that keep tests running (`_unrecorded_children`, ...) are written: the
+    # files no test runs. Any other coverage only takes from them the files it saw run.
+    ran_files = set(ran_files) | {p for files in coverage.values() for p, lines in files.items() if lines}
+    ran_files |= {p for p, lines in (everywhere or {}).items() if lines}
+    old_untested = set(_project_tests(graph, project, "_untested_files"))
+    new_untested = set(untested_files if untested_files is not None else old_untested)
+    new_untested -= ran_files
+    if new_untested != old_untested and (ids := _project_ids(graph, project)):
+        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._untested_files = $files",
+               {"ids": ids, "files": sorted(new_untested) or None})
     return report
 
 
@@ -1143,6 +1163,12 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
     return _project_tests(graph, project, "_unrecorded_children")
 
 
+def untested_files(graph, project: str | None = None) -> set[str]:
+    """The files the last whole recording's runners all measured and ran no line of
+    (`ingest_coverage`'s `untested_files`): code no test runs."""
+    return set(_project_tests(graph, project, "_untested_files"))
+
+
 def _project_tests(graph, project: str | None, prop: str) -> list[str]:
     """The runner ids a hidden list property of the project's Project nodes holds."""
     out: set[str] = set()
@@ -1183,7 +1209,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      fixtures: dict[str, tuple[str, set[str]]] | None = None,
                      listed: Iterable[str] | None = None,
                      promoted: dict[str, set[int]] | None = None,
-                     compiled: dict[str, dict[str, set[int]]] | None = None) -> dict[str, dict[str, set[int]]]:
+                     compiled: dict[str, dict[str, set[int]]] | None = None,
+                     untested: set[str] | None = None, ran: set[str] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1219,13 +1246,22 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
 
     `compiled` ({context: {file: lines}}, from `source_compile`): the bodies of the functions a
     context compiled from their source (`torch.jit.script`), which run compiled, no Python line of
-    them under the tracer. They count as lines the context ran (issue #1234)."""
+    them under the tracer. They count as lines the context ran (issue #1234).
+
+    `untested`, when given, gets the repository files the report has with no line run, in any context,
+    the test run's or a child's (coverage.py reports a file of its `source` no test ran, #1240), and
+    none a test compiled from source. Only from Auryn's reader reading every context: `coverage json`,
+    or a `[report] contexts` setting, may leave out a context that ran the file. `ran`, when given,
+    gets the repository files with a line run in the report, before any is left out as a function's
+    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`)."""
     root = os.path.realpath(repo_root) + os.sep
 
-    def files(report):
+    def files(report, seen: set[str] | None = None, hit: set[str] | None = None):
         """(repo-relative path, [(lines, contexts that ran them)]) for each file of the report."""
         with open(report) as fh:
             data = json.load(fh)
+        if not data.get("auryn_contexts") or data.get("filtered"):
+            seen = None  # (`coverage json`, or contexts filtered: a file with none may have run)
         if data.get("auryn_contexts"):
             names = data["contexts"]
             items = ((f, [(lines, [names[c] for c in ctxs]) for lines, ctxs in groups]) for f, groups in data["files"])
@@ -1236,6 +1272,10 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
             real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
             # repository-relative, with `/` as the graph's paths are (Windows reports `\`)
             rel = real[len(root):] if real.startswith(root) else fname
+            if seen is not None and real.startswith(root) and not groups:
+                seen.add(rel.replace(os.sep, "/"))
+            if hit is not None and real.startswith(root) and groups:
+                hit.add(rel.replace(os.sep, "/"))
             yield rel.replace(os.sep, "/"), groups
 
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
@@ -1251,7 +1291,7 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
                 if real.startswith(root):  # a dependency's (torch's own): not the repository's
                     yield real[len(root):].replace(os.sep, "/"), [(lines, [ctx])]
-    for rel, groups in itertools.chain(files(path), compiled_groups()):
+    for rel, groups in itertools.chain(files(path, untested, ran), compiled_groups()):
         for lines, ctxs in groups:
             for ctx in ctxs:
                 if ctx.endswith(_CHILD_IMPORT):
@@ -1267,6 +1307,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                 if test is None:
                     test = test_of[ctx] = ctx.rsplit("|", 1)[0]
                 (out[test][rel] if test else outside[rel]).update(lines)
+    if untested is not None:  # a file a test compiled a function of ran
+        untested.difference_update(rel for rel, _ in compiled_groups())
     headers: dict[tuple[str, bool], set[int]] = {}
 
     def header_lines(rel: str, keep_lambdas: bool = False) -> set[int]:
@@ -3001,13 +3043,15 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     return out
 
 
-def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root) -> int | None:
+def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root,
+                       skip: set[int] = frozenset()) -> int | None:
     """The first changed line (new side) of a Python function header whose code evaluated at import
     (_python_definitions) differs from before: a decorator, a default value or an annotation edited,
     added or removed, or a new function's. A header the ranges touch whose evaluated code is the
     same (a renamed parameter, a literal default, a comment, the line before a deletion) is the
     function's own change. Without the old side, any touched header that evaluates code counts.
-    None if there is no such change, or no text to tell."""
+    `skip`: lines of new definitions that are their own (`_new_test_definitions`). None if there is
+    no such change, or no text to tell."""
     if not path.endswith(".py") or source_root is None:
         return None
     new = _python_definitions(_read(source_root, path))
@@ -3018,7 +3062,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
     for qualname, defs in new.items():
         before = (old or {}).get(qualname)
         for k, (what, lines) in enumerate(defs):
-            touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges)]
+            touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges) and ln not in skip]
             if not touched:
                 continue
             if before is None:
@@ -3034,6 +3078,246 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
     if ranges and old and any(any(w for w, _ in defs) for qn, defs in old.items() if qn not in new):
         found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None
+
+
+# A name pytest (or unittest, which it runs) calls on its own for the tests beside it: a module's
+# hook (`pytest_generate_tests`), xunit-style setup and teardown (unittest's async ones too), a
+# dunder (`__init__` stops a class being collected)
+_IMPLICIT_NAME = re.compile(r"^(pytest_|setup|teardown|asyncsetup|asyncteardown|load_tests$|__)", re.IGNORECASE)
+
+
+@dataclass
+class _NewDefinitions:
+    """`_new_test_definitions`: what a change adds to a test module."""
+    tests: list[str] = field(default_factory=list)  # new tests, by qualified name (`Class.test_x`)
+    own: set[int] = field(default_factory=set)  # the lines of the new definitions no existing test sees
+    implicit: list[tuple[str, int]] = field(default_factory=list)  # new ones they may: (name, first line)
+
+
+def _touches_module_state(expr, own: set[str], builtin_names: set[str], pytest_name) -> bool:
+    """Whether a header expression of a new definition may change the module's own state, which its
+    other tests read: a call of one of the module's names (`NAMES.pop()`, a module helper), a builtin
+    handed one (`next(NAMES)`, `list(ITER)` -- consuming an iterator), a comprehension over one, or a
+    `:=`. A module name handed to pytest's own call (`parametrize("n", NAMES)`), to imported code
+    under test (`list_models(exclude=FILTERS)`: the new test's code, as its body is), or in an
+    operator (`A + B`) is read, not changed."""
+    import ast
+
+    def root(e):
+        while isinstance(e, (ast.Attribute, ast.Subscript, ast.Call)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    def names_in(e) -> bool:
+        return any(isinstance(n, ast.Name) and n.id in own for n in ast.walk(e))
+
+    for n in ast.walk(expr):
+        if isinstance(n, ast.NamedExpr):
+            return True
+        if isinstance(n, ast.comprehension) and root(n.iter) in own:  # (`STATE["it"]` too)
+            return True
+        if isinstance(n, ast.Call):
+            callee = root(n.func)
+            if callee in own:
+                return True
+            if (callee in builtin_names or callee is None) and not (pytest_name(n.func) or "").startswith("pytest."):
+                if any(names_in(a) for a in (*n.args, *(k.value for k in n.keywords))):
+                    return True
+    return False
+
+
+def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions | None:
+    """The module- and class-level functions new in a Python test module (a name the old side doesn't
+    define), and which of them no existing test can see (#1239). Their decorators, defaults and
+    annotations run at import, but belong to them: what they compute is code the new definition runs,
+    as its body is, and when it breaks the module's import it fails the new test (selected: unknown
+    code is). So a new definition is its own when it is
+
+      * a test (`test*`: a module's function, a method of a class the old side has), or a plain
+        function at module level -- not a fixture (a fixture may stand in for one an existing test
+        reaches through other fixtures, in a conftest or a plugin, which this module doesn't show),
+        not a new method of an existing class (it may override what the class's tests run, from a
+        base class elsewhere), not a hook or xunit setup (`_IMPLICIT_NAME`);
+      * named nowhere in the old side: no existing test calls it, or gets it in place of what the name
+        was bound to;
+      * decorated by pytest's marks only (`pytest.mark.*`): another decorator gets the function, and
+        may hand it to what the other tests read (a registry);
+      * computing nothing at import with the module's own names (`NAMES.pop()`, `_cases()`, a `:=`):
+        what changes the module's own state changes what its other tests read. A call into the code
+        under test (`list_models(...)`) is the new test's code, as its body is;
+      * a test, or beside a new one (whose failure shows a broken import), or its header evaluates
+        nothing that can fail (literal defaults, no evaluated annotation).
+
+    A definition in a new class is left out (the class statement is the module's code), as is the
+    file when either side doesn't parse. None without both sides."""
+    if not path.endswith(".py") or posixpath.basename(path) == "conftest.py" or source_root is None or old_root is None:
+        return None
+    new_text, old_text = _read(source_root, path), _read(old_root, path)
+    if new_text is None or old_text is None:
+        return None
+    import ast
+
+    try:
+        new_tree, old_tree = ast.parse(new_text), ast.parse(old_text)
+    except (SyntaxError, ValueError):
+        return None
+
+    def classes(tree) -> dict[str, ast.ClassDef]:
+        out, todo = {}, [("", n) for n in tree.body]
+        while todo:
+            prefix, node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            inner = prefix
+            if isinstance(node, ast.ClassDef):
+                out[prefix + node.name] = node
+                inner = prefix + node.name + "."
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    todo.append((inner, child))
+                elif isinstance(child, (ast.excepthandler, ast.match_case)):
+                    todo += [(inner, c) for c in child.body]
+        return out
+
+    import difflib
+
+    # the new side's lines the change only inserted: a definition that replaces old lines (a renamed
+    # helper, a statement turned into a test) is a change to what was there, whose tests must run
+    old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
+    inserted = {k + 1 for k, line in enumerate(new_lines) if not line.strip()}
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if op == "insert" or (op == "replace" and not any(x.strip() for x in old_lines[i1:i2])):
+            inserted.update(range(j1 + 1, j2 + 1))
+    old_defs = {q for q, _ in _import_time_functions(old_tree, qualified=True)}
+    old_classes, new_classes = set(classes(old_tree)), classes(new_tree)
+    old_words = set(re.findall(r"\w+", old_text))
+    lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+               and any(a.name == "annotations" for a in n.names) for n in new_tree.body)
+    # the names the module binds at its top level (not in a function's or class's body), by import
+    # or otherwise: what it assigns or defines is state its other tests read
+    pytest_names: dict[str, str] = {}  # a name the module binds to pytest or to a part of it
+    imported: set[str] = set()
+    own_names: set[str] = set()
+    todo = list(new_tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                imported.add(a.asname or a.name.split(".")[0])
+                if a.name == "pytest":
+                    pytest_names[a.asname or "pytest"] = "pytest"
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                imported.add(a.asname or a.name)
+                if node.module == "pytest" and not node.level:
+                    pytest_names[a.asname or a.name] = "pytest." + a.name
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            own_names.add(node.name)
+            continue
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):  # a block's statements (`if`, `try`, `with`...): in turn
+                todo.append(child)
+            elif isinstance(child, (ast.excepthandler, ast.match_case)):
+                todo += child.body
+                own_names |= {child.name} if getattr(child, "name", None) else set()
+            else:  # the statement's own expressions (not a lambda's or a comprehension's scope)
+                stack = [child]
+                while stack:
+                    e = stack.pop()
+                    if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store):
+                        own_names.add(e.id)
+                    elif not isinstance(e, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                        stack.extend(ast.iter_child_nodes(e))
+    for n in own_names & set(pytest_names):  # bound again to something else (`pytest = Registry()`)
+        del pytest_names[n]
+    import builtins
+    builtin_names = set(dir(builtins)) - own_names - imported
+
+    def dotted(e) -> str | None:
+        parts = []
+        while isinstance(e, ast.Attribute):
+            parts.append(e.attr)
+            e = e.value
+        if not isinstance(e, ast.Name) or e.id not in pytest_names:
+            return None
+        return ".".join([pytest_names[e.id], *reversed(parts)])
+
+    def root_name(e) -> str | None:
+        while isinstance(e, (ast.Attribute, ast.Subscript, ast.Call)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    def literal(e) -> bool:
+        if any(isinstance(n, ast.Call) for n in ast.walk(e)):
+            return False
+        try:
+            ast.literal_eval(e)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return False
+        return True
+
+    out = _NewDefinitions()
+    helpers: list[tuple[bool, set[int]]] = []  # (header evaluates only literals, its lines)
+    for qualname, fn in _import_time_functions(new_tree, qualified=True):
+        owner, _, name = qualname.rpartition(".")
+        if qualname in old_defs or (owner and owner not in old_classes):
+            continue
+        first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+        lines = set(range(first, (fn.end_lineno or fn.lineno) + 1))
+        test = bool(_PY_TEST_NAME.match(name))
+        a = fn.args
+        header = [*fn.decorator_list, *(e for e in (*a.defaults, *a.kw_defaults) if e is not None)]
+        if not lazy:
+            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+            header += [p.annotation for p in params if p is not None and p.annotation is not None]
+            header += [fn.returns] if fn.returns is not None else []
+        ok = ((test or not owner) and not _IMPLICIT_NAME.match(name) and name not in old_words
+              and lines <= inserted)
+        safe = True
+        for d in fn.decorator_list:
+            ok &= (dotted(d.func if isinstance(d, ast.Call) else d) or "").startswith("pytest.mark.")
+            if isinstance(d, ast.Call):
+                safe &= all(literal(x) for x in (*d.args, *(k.value for k in d.keywords)))
+        state = own_names
+        if owner:  # a method's header runs in its class's body: the class's names are state too
+            body = new_classes[owner].body
+            state = own_names | {t.id for st in body if not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                 for t in ast.walk(st) if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)}
+            state |= {st.name for st in body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        for e in header:
+            ok &= not _touches_module_state(e, state, builtin_names, dotted)
+        safe &= all(literal(e) for e in (*a.defaults, *a.kw_defaults) if e is not None)
+        if not lazy:
+            safe &= fn.returns is None and all(p is None or p.annotation is None for p in params)
+        if test:  # (a test-named method of a class pytest doesn't collect: an id that selects nothing)
+            out.tests.append(qualname)
+        if not ok:
+            out.implicit.append((name, first))
+        elif test:
+            out.own |= lines
+        else:
+            helpers.append((safe, lines))
+    # a new test method is also its subclasses' in this file (an inherited test, by each class's id)
+    for qualname in list(out.tests):
+        owner, _, name = qualname.rpartition(".")
+        if not owner:
+            continue
+        heirs, grew = {owner.rpartition(".")[2]}, True
+        while grew:
+            grew = False
+            for cq, cls in new_classes.items():
+                if cls.name not in heirs and any(isinstance(b, ast.Name) and b.id in heirs for b in cls.bases):
+                    heirs.add(cls.name)
+                    grew = True
+                    if not any(isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name == name
+                               for st in cls.body) and f"{cq}.{name}" not in out.tests:
+                        out.tests.append(f"{cq}.{name}")
+    for safe, lines in helpers:
+        if safe or out.tests:
+            out.own |= lines
+        else:  # nothing selected would show its header breaking the module's import
+            out.implicit.append(("", min(lines)))
+    return out
 
 
 def _docstring_lines(path: str, text: str | None) -> set[int]:
@@ -3604,6 +3888,46 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 f"OR ()-[:{COVERS}]->(n) RETURN n.id LIMIT 1", {"ids": ids}).result_set)
         return measured_files[path]
 
+    tree: set[str] | None = None
+
+    def untested(path: str) -> bool:
+        """A module every runner's coverage measured, no line of which a test ran (`untested_files`):
+        no test runs it -- a script nothing imports (#1240). A change to it is code no test runs,
+        flagged (`uncovered`), not a file outside what the coverage saw (the folder's tests, or every
+        test at the top). Not a file run where coverage doesn't measure it (`_LOADED_UNMEASURED`), nor
+        a dependency manifest or a runner's config."""
+        nonlocal tree
+        if path not in modules or measured(path):
+            return False
+        if tree is None:
+            tree = untested_files(graph, project)
+        base = posixpath.basename(path)
+        return (path in tree and base not in _LOADED_UNMEASURED and not _DEPENDENCY_NAME.search(base)
+                and not _RUNNER_CONFIG.search(base))
+
+    named_in: dict[str, str] | None = None
+
+    def flag_untested(path: str, fid: str | None = None) -> None:
+        """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
+        may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
+        naming it, the tests below the conftest."""
+        nonlocal named_in
+        node = fid or modules[path]
+        if node not in sel.uncovered:
+            sel.uncovered.append(node)
+        if named_in is None:
+            files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+            files |= set(listed.by_file) if listed is not None else set()
+            files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
+            named_in = {f: _read(source_root, f) or "" for f in sorted(files) if f.endswith(".py")}
+        base = posixpath.basename(path)
+        hits = [f for f, text in named_in.items() if base in text]
+        below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
+        files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
+                             if any(not d or p.startswith(d + "/") for d in below)}
+        sel.add([r for r in _tests_in_files(graph, spans, files, listed, project) if live(r) and _runnable(r, listed)],
+                f"names {path}, which no test runs")
+
     def live(rid: str) -> bool:
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
         return rid not in gone and rid.split("::", 1)[0] not in gone
@@ -3624,6 +3948,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The tests importing `path`, less those this change deletes: a deleted importer must
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
+
+    def recorded_tests_in(path: str) -> bool:
+        """A test of `path` the recording knows: a test module, not one that only looks like it."""
+        return bool(_rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
+                                 "RETURN t.id LIMIT 1", [s.id for s in spans.get(path, ())]))
 
     is_test_module: dict[str, bool] = {}
 
@@ -3755,6 +4084,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         directly_runs = {path for path in already_runs if runs_tests_in(path, own_test_ids.get(path, ()))}
         folded: set[str] = set()  # the folder fallback, once per file
         for fid, path, imported in unreached:
+            if untested(path):  # no test runs it: flagged, its importers (if any) selected already
+                flag_untested(path, fid)
+                continue
             if not already_runs[path] and not imported and path not in folded:
                 folded.add(path)
                 by_folder(path, _non_code_scope(path))
@@ -3776,8 +4108,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not measured(path):  # no test was seen to load it: the tests importing it
             importing = live_importers(path)
             sel.add(importing, f"imports {path}, which no coverage run measured")
-            if not importing and not _is_doc(path):  # a process -- unless its own tests run
-                unreached.append((None, path, False))
+            if not _is_doc(path) and (not importing or untested(path)):  # a process -- unless its own tests run
+                unreached.append((None, path, bool(importing)))
 
     for path, ranges in changed.items():
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
@@ -3804,10 +4136,47 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                           source_root, project, decl_spans, old_root, modules, spans)
             if not ranges:
                 continue
+        # a function new in a test module, a test or what only new tests use: its header (and,
+        # before the graph has it, its body) is its own, not the module's load-time code (#1239)
+        new_defs = (_new_test_definitions(path, source_root, old_root)
+                    if path.endswith(".py") and ranges and recorded_tests_in(path) else None)
+        own: set[int] = new_defs.own if new_defs is not None else set()
+        if new_defs is not None:
+            guessed = {"::".join([path, *q.split(".")]) for q in new_defs.tests}
+            if guessed and listed is not None and listed.covers(path):  # the ids it runs them under
+                select_direct_tests([r for r in listed.by_file.get(path, ()) if _PARAMS.sub("", r) in guessed],
+                                    "new test")
+            elif guessed:
+                select_direct_tests(sorted(guessed), "new test")
+            if own:  # a test module importing this one may inherit a new test method
+                sel.add(live_importers(path), f"imports {path}, which has new tests")
+            for name, first in new_defs.implicit:  # one the module's tests may run (a hook, a fixture)
+                at_load(path, file_spans or [], f"{path}:{first} new {name or 'definition'}, which its tests may run")
+
+        def not_own(parts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            """`parts` less the lines of new definitions that are their own; a part those split keeps
+            only its pieces that hold code."""
+            if not own:
+                return parts
+            out = []
+            for lo, hi in parts:
+                if not any(ln in own for ln in range(lo, hi + 1)):
+                    out.append((lo, hi))
+                    continue
+                pieces: list[list[int]] = []
+                for ln in range(lo, hi + 1):
+                    if ln in own:
+                        continue
+                    if pieces and pieces[-1][1] == ln - 1:
+                        pieces[-1][1] = ln
+                    else:
+                        pieces.append([ln, ln])
+                out += [(a, b) for a, b in pieces if not _only_comments(source_root, path, a, b)]
+            return out
         # a function header's decorators, defaults, annotations run as the file loads, as code
         # outside any function does: a change to them is one to that code (and to the function)
         # (a decorator is above the `def` line a function's span starts on: outside it already)
-        header_at = _definition_change(path, ranges, source_root, old_root) if any(
+        header_at = _definition_change(path, ranges, source_root, old_root, own) if any(
             s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ()) else None
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
             # (the hunks code_changes kept hold code on one side or the other: commenting a
@@ -3815,7 +4184,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             outside = [part for lo, hi in ranges for part in _outside_spans(lo, hi, file_spans or ())]
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
             # (a range of only comments now held code before -- code_changes kept it -- so it stays)
-            outside = [(lo, hi) for lo, hi in outside if not (
+            outside = [(lo, hi) for lo, hi in not_own(outside) if not (
                 touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
@@ -3861,9 +4230,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
                 importing = live_importers(path)
+                if untested(path):  # measured, and no test ran it: code no test runs
+                    flag_untested(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
-                elif not _is_doc(path):  # no importer: its folder's tests, or all at the top
+                elif not untested(path) and not _is_doc(path):  # no importer: its folder's tests, or all at the top
                     scope = _non_code_scope(path)
                     if scope:
                         by_folder(path, scope)
@@ -3874,6 +4245,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # code in a function, the tests whose files import it -- and with none (a runner's
                 # or a framework's config, loaded by a tool), the folder rules below
                 importing = live_importers(path)
+                if untested(path):  # measured, and no test ran it (a script): code no test runs
+                    flag_untested(path)
+                    sel.add(importing, f"imports {path}, which no coverage run measured")
+                    continue
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     if not _RUNNER_CONFIG.search(posixpath.basename(path)):
@@ -3899,7 +4274,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
             sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
-        hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo] for lo, hi in ranges}
+        # (a range wholly within new definitions of their own touches no existing function: in the
+        # base commit's graph, a function below it has its old lines, which the new code now holds)
+        hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
+                if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
@@ -3908,14 +4286,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
-            if not hit and _only_comments(source_root, path, lo, hi):
-                continue
-            # imports a change to this file's functions needs: those functions' tests are selected
-            if not hit and file_changed and _only_imports(source_root, path, lo, hi):
-                continue
-            if not hit:  # module-level code, a Go var initializer, an import
+            for lo, hi in ([] if hit else not_own([(lo, hi)])):
+                if _only_comments(source_root, path, lo, hi):
+                    continue
+                # imports a change to this file's functions needs: those functions' tests are selected
+                if file_changed and _only_imports(source_root, path, lo, hi):
+                    continue
+                # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")
                 header_at = None  # the file's load-time code is selected for, once
+                break
         if header_at is not None:  # the same, for the code a function's header runs at import
             at_load(path, file_spans, f"{path}:{header_at} in a function's header, run at import")
     # tests the change removed (deleted or renamed, read above), and the functions no test runs any more
@@ -4151,6 +4531,10 @@ def _drop_gone(sel: Selection, gone: set[str]) -> Selection:
 
 # a test runner's or a build tool's configuration file: loaded for every test of its folder
 _RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
+# Python files run where a recording's coverage doesn't see them: before it starts (a site hook), by
+# the runner as it starts (a conftest, though its import is measured), or by the build and the tools
+# that set the tests up -- never "no test runs it" (#1240)
+_LOADED_UNMEASURED = {"conftest.py", "sitecustomize.py", "usercustomize.py", "setup.py", "noxfile.py"}
 
 
 def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
