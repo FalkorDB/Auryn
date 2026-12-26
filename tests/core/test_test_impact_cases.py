@@ -503,6 +503,34 @@ def test_a_rerecording_that_runs_the_skipped_case_clears_it(graph, tmp_path, mon
                 ) == [T + "test_forward[b]"]
 
 
+def test_a_skipped_case_still_skipping_keeps_its_mark(graph, tmp_path, monkeypatch):
+    """No run saw it run past its skip: a full rerecording that skips it at setup, a rerun of it
+    alone, a report imported without cases, and the test listed under another id keep it selected."""
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t._cases, t._skipped_cases, t.last_skipped"
+    _record(graph, root, monkeypatch, skip_c=True)  # skipped at setup now: no longer measured, still marked
+    assert graph.query(marks).result_set == [[["a", "b"], ["c"], False]]
+    _edit(root, repo, "tests/test_models.py", 'assert run("a", 0) == 1', 'assert run("a", 0) == 1 + 0')
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert _forward(sel) == {T + "test_forward[c]": ["skipped when recorded"]}, sel
+    # a rerun of the skipped case alone (every case it ran skipped): marked by case, not whole
+    test_impact.ingest_coverage(graph, {T + "test_forward[c]": {"pkg/models/m_c.py": {5}}},
+                                unmeasured=[T + "test_forward"], skipped_cases=[T + "test_forward[c]"])
+    assert graph.query(marks).result_set == [[["a", "b", "c"], ["c"], False]]
+    # a report without cases: the test whole
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}}, keep_cases=False)
+    assert graph.query(marks).result_set == [[None, None, True]]
+
+
+def test_a_test_listed_under_another_id_keeps_its_skipped_case_whole(graph, tmp_path, monkeypatch):
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    out = _record(graph, root, monkeypatch)
+    graph.query("MATCH (t {name: 'test_forward'}) SET t.test_ids = ['tests/test_models.py::Old::test_forward']")
+    test_impact.mark_tests(graph, out.listed, str(root))
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases, t._skipped_cases, t.last_skipped"
+                       ).result_set == [[None, None, True]]
+
+
 def test_a_skipped_case_survives_a_resync(graph, tmp_path, monkeypatch):
     """Incremental == full: the skipped case's mark comes back with the test's cases and edges."""
     root, repo, base = _late_setup(graph, tmp_path, monkeypatch)

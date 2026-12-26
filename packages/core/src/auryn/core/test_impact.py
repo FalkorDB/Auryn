@@ -820,15 +820,29 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             if r in coverage:
                 late_now[n].add(c)
     # a case skipped after running code runs on every selection (`_skipped_cases`) until a run sees it
-    # run; one from before that this run didn't run stays so. A test whose cases aren't kept is
-    # marked whole instead (`last_skipped`).
+    # run; one from before that this run didn't run stays so, and one this run skipped at setup (no
+    # longer among the measured cases, it is still selected by its id). A test whose cases aren't
+    # kept is marked whole instead (`last_skipped`).
     late_cases: dict[str, list[str]] = {}
-    for n, names in case_list.items():
+    late_whole: set[str] = set()
+    for n in ids_of:
         ran_now = {c for c, _ in runs[n]} - skipped_now[n]
-        late = late_now[n] | (set() if n in replaced else old_late.get(n, set()) - ran_now)
-        if late & set(names):
-            late_cases[n] = sorted(late & set(names))
-    late_whole = {n for n in late_now if n not in case_list and n not in disabled}
+        still = old_late.get(n, set()) & skipped_now[n] if n in replaced else old_late.get(n, set()) - ran_now
+        late = late_now[n] | still
+        if n in case_list:
+            if keep := late & (set(case_list[n]) | skipped_now[n]):
+                late_cases[n] = sorted(keep)
+        elif late and n not in disabled:
+            late_whole.add(n)
+
+    def whole_skipped(n: str) -> bool:
+        """`n`'s `last_skipped`: as `still_skipped`, but not for a run whose skipped cases are each
+        marked by case (a part of the cases rerun, all of them skipping after running code)."""
+        if n in late_whole:
+            return True
+        if n in late_cases and n not in was_skipped and skipped_now[n] and skipped_now[n] <= set(late_cases[n]):
+            return False
+        return still_skipped(n, ids_of[n])
     for n in old_failed:
         if n not in ids_of:
             continue
@@ -839,7 +853,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
-             "skipped": still_skipped(n, ids_of[n]) or n in late_whole, "cases": case_list.get(n),
+             "skipped": whole_skipped(n), "cases": case_list.get(n),
              "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
              "late": late_cases.get(n)}
             for n in ids_of]
@@ -1003,7 +1017,10 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
                                                    "RETURN t.id, t.test_ids, t._cases", list(listed.by_node))
                if set(tids or ()) != set(listed.by_node[n])]
     for chunk in _chunks(renamed):
-        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) REMOVE t._cases, t._skipped_cases", {"ids": chunk})
+        # (a case marked skipped after running code then marks its test whole)
+        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = "
+                      "(t.last_skipped = true OR t._skipped_cases IS NOT NULL) REMOVE t._cases, t._skipped_cases",
+               {"ids": chunk})
     for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
