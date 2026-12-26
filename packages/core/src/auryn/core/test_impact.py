@@ -6,7 +6,8 @@ to the graph's functions and methods (by the line spans the ingestors store) and
   * on the test's own Function/Method node: `is_test = true` and `test_ids`, the ids the test
     runner knows it by (`path::Class::test_x` for pytest, `dir::TestX` for Go), and `test_secs`,
     the time each took when last measured (see `_secs_entries`);
-  * one `COVERS` edge from the test to every function or method its run executed.
+  * one `COVERS` edge from the test to every function or method its run executed -- for a pytest
+    test run under parameter cases, with which cases ran it when not all of them (`_case_of`).
 
 `COVERS` is not `CALLS`: it says "ran while this test ran", observed, not "calls". A test's edges
 are replaced whenever its coverage is ingested again, so re-running the tests a change selects,
@@ -49,7 +50,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from auryn.core import lockfiles
+from auryn.core import auryn_select, lockfiles
 # the coverage data and its snapshot/restore around a resync live there (an ingest imports only that);
 # every name is re-exported here, as before
 from auryn.core.coverage_graph import (  # noqa: F401
@@ -175,6 +176,79 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
             runner_id = runner_id[:i]
     where, *names = runner_id.split("::")
     return where, [_PARAMS.sub("", n) for n in names]
+
+
+# -- parameter cases ---------------------------------------------------------------------------
+# A pytest test parametrized over many values runs once per case, and the recording measures each
+# case apart (`path::test_x[resnet50]`). The test keeps one node; which of its cases ran a function
+# is kept only where it isn't all of them:
+#
+#   * `_cases` on the test node: the cases the recording measured, sorted -- only on a node standing
+#     for a single pytest test id (an inherited test run under several subclasses has no case list);
+#   * `_only` on a COVERS edge from it: the cases (indices into `_cases`) that ran that function,
+#     only when that's not every one of them. An edge without it: every case, as before cases were
+#     kept. A non-parametrized suite, and code every case runs, carry neither.
+#   * `_failed_cases` on the test node: the cases whose last run failed, when `last_failed` is set
+#     by cases only.
+#
+# `_only` is one short string (see `_encode_cases`): a range list, its complement, or a bitmap,
+# whichever is shortest -- never more than about a quarter of a character per case.
+
+def _case_of(runner_id: str) -> str | None:
+    """The parameter case of a pytest test id (`t.py::test_x[a-1]` -> "a-1"); None for an id without
+    one, of another runner, or whose case `_PARAMS` and the selection plugin would split apart
+    differently (a bracket in the path), which is kept whole."""
+    if not runner_id.endswith("]") or "::" not in runner_id or not runner_id.split("::", 1)[0].endswith(".py"):
+        return None
+    bare = auryn_select.bare(runner_id)
+    if bare == runner_id or _PARAMS.sub("", runner_id) != bare:
+        return None
+    return runner_id[len(bare) + 1:-1]
+
+
+def _ranges(idx: list[int]) -> str:
+    out, i = [], 0
+    while i < len(idx):
+        j = i
+        while j + 1 < len(idx) and idx[j + 1] == idx[j] + 1:
+            j += 1
+        out.append(str(idx[i]) if i == j else f"{idx[i]}-{idx[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def _encode_cases(idx: Iterable[int], n: int) -> str | None:
+    """Which of a test's `n` cases (indices) ran a function, as one string: None for all of them;
+    else the shortest of "0-3,7" (those), "!4-6" (all but those) and "x8f" (a bitmap in hex, bit i
+    for case i). A model zoo's cases sort by name, so a family of models is one range."""
+    idx = sorted({i for i in idx if 0 <= i < n})
+    if len(idx) == n:
+        return None
+    gaps, prev = [], -1  # the complement's ranges, from the gaps between the indices
+    for i in [*idx, n]:
+        if i > prev + 1:
+            gaps.append(str(prev + 1) if i == prev + 2 else f"{prev + 1}-{i - 1}")
+        prev = i
+    mask = 0
+    for i in idx:
+        mask |= 1 << i
+    return min((_ranges(idx), "!" + ",".join(gaps), "x" + format(mask, "x")), key=len)
+
+
+def _decode_cases(text: str | None, n: int) -> set[int]:
+    """`_encode_cases`'s indices back (an absent `_only`: all `n`); out-of-range ones are dropped."""
+    if text is None:
+        return set(range(n))
+    if text.startswith("x"):
+        mask = int(text[1:] or "0", 16)
+        return {i for i in range(n) if mask >> i & 1}
+    neg = text.startswith("!")
+    out: set[int] = set()
+    for part in filter(None, text.lstrip("!").split(",")):
+        lo, _, hi = part.partition("-")
+        out.update(range(int(lo), int(hi or lo) + 1))
+    out &= set(range(n))
+    return set(range(n)) - out if neg else out
 
 
 def _python_module_of(span: Span) -> str | None:
@@ -533,6 +607,10 @@ _ADD_COVERS = {  # True: the test's edges were just deleted -- no edge to find f
     True: f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) CREATE (t)-[:{COVERS}]->(f)",
     False: f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) MERGE (t)-[:{COVERS}]->(f)",
 }
+# an edge only some of a test's parameter cases ran (`_only`, see `_case_of`): its test's edges are
+# always rebuilt whole, so CREATE
+_ADD_CASE_COVERS = (f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
+                    f"CREATE (t)-[:{COVERS} {{_only: p[2]}}]->(f)")
 
 
 class _Writer:
@@ -613,7 +691,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     shared = sorted({i for path, lines in (everywhere or {}).items() for i in owners.ids(path, lines)})
     resolver = _TestResolver(graph, spans, source_root, project, modules)
     report = IngestReport(tests=len(coverage))
-    runs: dict[str, list[dict[str, Iterable[int]]]] = defaultdict(list)  # test node -> its runs' files
+    runs: dict[str, list[tuple[str | None, dict[str, Iterable[int]]]]] = defaultdict(list)  # test node -> (case, files)
     ids_of: dict[str, set[str]] = defaultdict(set)
     cases: set[str] = set()  # nodes run under parameter cases: which of them were recorded before is not kept
     failed = set(failed)
@@ -625,7 +703,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         ids_of[node_id].add(_PARAMS.sub("", runner_id))
         if _PARAMS.sub("", runner_id) != runner_id:
             cases.add(node_id)
-        runs[node_id].append(files)
+        runs[node_id].append((_case_of(runner_id), files))
     # an id one runner skipped and another ran (two environments) ran: its run is the measured one
     ran_ids = {_PARAMS.sub("", r) for r in measured}
     skipped_ids = {_PARAMS.sub("", r) for r in unmeasured} - ran_ids
@@ -652,13 +730,15 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
-    known, known_secs, was_skipped = {}, {}, set()
-    for n, tids, secs, skip in graph.ro_query(
-            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped",
+    known, known_secs, was_skipped, old_cases = {}, {}, set(), {}
+    for n, tids, secs, skip, kept in graph.ro_query(
+            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases",
             {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
+        if kept:
+            old_cases[n] = list(kept)
 
     disabled = _disabled_tests(graph, [n for n, rids in ids_of.items() if rids & skipped_ids])
 
@@ -679,8 +759,37 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # coverage an earlier run, or another environment, recorded of it stays, and this run's adds
     replace = [n for n in ids_of if set(known.get(n) or ()) <= ids_of[n] and n not in failing
                and (complete or n not in cases) and not ids_of[n] & skipped_ids]
+    replaced = set(replace)
+    # Parameter cases (see `_case_of`): a node standing for one pytest test id, every run of it a
+    # case's, keeps its cases. A test whose edges stay (a part of its cases ran, or it failed) has
+    # them rebuilt whole: what each case ran before, and what this run adds -- an edge from before
+    # without `_only` was every case of its time; one recorded before cases were kept, every case.
+    case_list: dict[str, list[str]] = {}
+    for n, node_runs in runs.items():
+        this = [c for c, _ in node_runs]
+        if len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c in this):
+            case_list[n] = sorted(set(this) | (set() if n in replaced else set(old_cases.get(n) or ())))
+    rebuilt = sorted(n for n in case_list if n not in replaced)
+    before: dict[str, dict[str, set[str] | None]] = defaultdict(dict)  # node -> function -> its cases (None: all)
+    for n, f, only in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->(f:Entity) "
+                                   "RETURN t.id, f.id, c._only", rebuilt, 100):
+        kept = old_cases.get(n)
+        before[n][f] = None if kept is None else {kept[i] for i in _decode_cases(only, len(kept))}
+    # a node that had cases and now has none (no longer parametrized, or now run whole): every
+    # edge it keeps is every case's
+    uncased = sorted(n for n in old_cases if n in ids_of and n not in case_list and n not in replaced)
+    failed_cases: dict[str, set[str] | None] = {}  # node -> the cases that failed (None: the test whole)
+    node_of = {b: n for n, bs in ids_of.items() for b in bs}
+    for r in failed:
+        n = node_of.get(_PARAMS.sub("", r))
+        if n in case_list:
+            c = _case_of(r)
+            failed_cases[n] = None if c is None or (n in failed_cases and failed_cases[n] is None) \
+                else (failed_cases.get(n) or set()) | {c}
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
-             "skipped": still_skipped(n, ids_of[n])} for n in ids_of]
+             "skipped": still_skipped(n, ids_of[n]), "cases": case_list.get(n),
+             "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None}
+            for n in ids_of]
     for row in rows:  # each id's new time, else its last one
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
         times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
@@ -709,34 +818,61 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true, "
                        "n._import_time = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
         for chunk in _chunks(rows):
+            # (`_cases` / `_failed_cases` null on a test without cases: no property)
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
-                       "t.test_secs = r.secs", {"rows": chunk})
-        for chunk in _chunks(replace):
+                       "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases", {"rows": chunk})
+        for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
+        for chunk in _chunks(uncased):
+            writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() REMOVE c._only", {"ids": chunk})
         # A replaced test's edges were all deleted just above (the writes run in order), and a test's
         # functions are a set: CREATE adds each edge once, without MERGE's check for one already
-        # there. A test whose edges stay (failed, part of its cases) adds to them: MERGE.
-        replaced = set(replace)
+        # there. A test whose edges stay (failed, part of its cases) adds to them: MERGE -- unless
+        # it has cases, whose edges were deleted to be rebuilt.
+        fresh_ids = replaced | set(rebuilt)
         owners = _Owners(spans, modules)
-        batch = {True: [], False: []}
+        batch: dict = {True: [], False: [], "cases": []}
+
+        def flush(key, query, every=False):
+            while len(batch[key]) >= _COVERS_BATCH or (every and batch[key]):
+                writer.put(query, {"pairs": batch[key][:_COVERS_BATCH]})
+                del batch[key][:_COVERS_BATCH]
         for node_id, node_runs in runs.items():
-            ran: set[str] = set()
-            for files in node_runs:
-                for path, lines in files.items():
-                    ran |= owners.ids(path, lines)
-            ran.discard(node_id)
+            if node_id in case_list:
+                names = case_list[node_id]
+                index = {c: i for i, c in enumerate(names)}
+                by_fn: dict[str, set[int]] = defaultdict(set)
+                for case, files in node_runs:
+                    i = index[case]
+                    for path, lines in files.items():
+                        for f in owners.ids(path, lines):
+                            by_fn[f].add(i)
+                for f, had in before.get(node_id, {}).items():
+                    by_fn[f].update(range(len(names)) if had is None else (index[c] for c in had if c in index))
+                by_fn.pop(node_id, None)
+                ran = set(by_fn)
+                for f in sorted(by_fn):
+                    only = _encode_cases(by_fn[f], len(names))
+                    if only is None:
+                        batch[True].append([node_id, f])
+                    else:
+                        batch["cases"].append([node_id, f, only])
+            else:
+                ran = set()
+                for _, files in node_runs:
+                    for path, lines in files.items():
+                        ran |= owners.ids(path, lines)
+                ran.discard(node_id)
+                batch[node_id in fresh_ids].extend([node_id, f] for f in sorted(ran))
             covered |= ran
             pairs += len(ran)
-            buf = batch[node_id in replaced]
-            buf.extend([node_id, f] for f in sorted(ran))
-            for fresh in (True, False):
-                while len(batch[fresh]) >= _COVERS_BATCH:
-                    writer.put(_ADD_COVERS[fresh], {"pairs": batch[fresh][:_COVERS_BATCH]})
-                    del batch[fresh][:_COVERS_BATCH]
-        for fresh in (True, False):
-            for chunk in _chunks(batch[fresh], _COVERS_BATCH):
-                writer.put(_ADD_COVERS[fresh], {"pairs": chunk})
+            flush(True, _ADD_COVERS[True])
+            flush(False, _ADD_COVERS[False])
+            flush("cases", _ADD_CASE_COVERS)
+        flush(True, _ADD_COVERS[True], True)
+        flush(False, _ADD_COVERS[False], True)
+        flush("cases", _ADD_CASE_COVERS, True)
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -817,7 +953,8 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
         if nid not in listed.by_node and nid in path_of and listed.covers(path_of[nid])]
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
-                      f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped, n._cases, "
+                      f"n._failed_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
@@ -845,13 +982,20 @@ def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
     credit it to different files, and a change to it runs every test (`_order_dependent`). Returns
     {"process": ids, "scope": ids}; a flag, once set, stays."""
     spans = callable_spans(graph, project)
-    common = {_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second}
+    # by parameter case: a test's cases are selected apart (`_case_of`), so code run once for all
+    # of them, credited to whichever ran first, is setup they share -- a case id that differs from
+    # run to run (built from a set, a repr) is in neither, and compared by its test only
+    full = set(first) & set(second)
+    common = full | ({_PARAMS.sub("", r) for r in first} & {_PARAMS.sub("", r) for r in second})
+
+    def key(runner_id: str) -> str:
+        return runner_id if runner_id in full else _PARAMS.sub("", runner_id)
     owners = _Owners(spans, module_nodes(graph, project))  # a file's own load-time code too
 
     def covering(coverage) -> dict[str, set[str]]:
         out: dict[str, set[str]] = defaultdict(set)
         for runner_id, files in coverage.items():
-            rid = _PARAMS.sub("", runner_id)
+            rid = key(runner_id)
             if rid not in common:
                 continue
             for path, lines in files.items():
@@ -1541,8 +1685,13 @@ class TestList:
     file (by the file the runner names them under, or the file their node is in)."""
 
     def __init__(self, ids: Iterable[str], resolver: "_TestResolver", spans: dict[str, list[Span]]):
+        ids = list(ids)
         self.ids = sorted({_PARAMS.sub("", r) for r in ids})
         self.id_set = set(self.ids)
+        self.cases: dict[str, set[str]] = defaultdict(set)  # a pytest test -> the ids of its listed cases
+        for r in ids:
+            if _case_of(r) is not None:
+                self.cases[_PARAMS.sub("", r)].add(r)
         self.by_node: dict[str, set[str]] = defaultdict(set)
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
@@ -1593,6 +1742,9 @@ class Selection:
     unlisted_tests: list[str] = field(default_factory=list)  # runner-listed tests with no graph function
     removed_tests: dict[str, list[str]] = field(default_factory=dict)  # runner id -> functions it ran
     not_listed: list[str] = field(default_factory=list)  # selected ids the runner's list does not have
+    # a test some parameter cases of which are selected (by their ids) -> the ids of every case of it
+    # the recording measured: the others (new, skipped then, an id that changes) run too
+    measured_cases: dict[str, list[str]] = field(default_factory=dict)
 
     def add(self, runner_ids: Iterable[str] | None, why: str) -> None:
         for rid in runner_ids or ():
@@ -3281,7 +3433,8 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
-                 declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = ()) -> Selection:
+                 declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
+                 cases: bool = False) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -3293,10 +3446,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     (`declared_test_files`). Each runs itself (`add_test_files`), so it is not also a change to
     its folder: the folder's other tests are not selected for it. `test_patterns`: a runner's
     `tests` patterns (.auryn/tests.toml): a deleted file they name was a test, which leaves nothing
-    to run -- as does one the resync marked lost (`_lost_tests`)."""
+    to run -- as does one the resync marked lost (`_lost_tests`).
+
+    `cases`: a pytest test only some parameter cases of which ran a changed function is selected by
+    those cases' ids (`path::test_x[a]`), not whole -- for a runner that will also run the cases the
+    recording never measured: with the runner's list (`test_list`) they are added by id; else the
+    caller hands `Selection.measured_cases` on (the selection plugin's `auryn_cases.txt`). Off, every
+    test is selected whole, as before."""
     import fnmatch
 
     sel = Selection()
+    case_lists: dict[str, list[str]] = {}  # a test selected by some of its cases -> its measured cases
+
+    def by_case(tids, kept, only) -> list[str]:
+        """A covering test's ids: with `cases`, those of the cases that ran the code (`_only`), when
+        that's not every one of them."""
+        tids = list(tids or ())
+        if not (cases and kept and only is not None and len(tids) == 1):
+            return tids
+        kept = list(kept)
+        case_lists[tids[0]] = kept
+        return [f"{tids[0]}[{kept[i]}]" for i in sorted(_decode_cases(only, len(kept)))]
     declared = set(declared_tests)
     test_patterns = list(test_patterns)
     spans = callable_spans(graph, project)
@@ -3493,7 +3663,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # Imports and folder fallbacks select candidates without showing the helper runs.
             if fid is not None and path not in directly_runs:
                 sel.uncovered.append(fid)
-        return _drop_unlisted(_drop_gone(sel, gone), listed)
+        return _drop_unlisted(_settle_cases(_drop_gone(sel, gone), case_lists, listed), listed)
 
     def at_load(path: str, file_spans: list[Span], why: str) -> None:
         """A change to a file's code that runs as it loads: the tests that run any of its
@@ -3552,8 +3722,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
             loaded_by = graph.ro_query(
-                f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[:{COVERS}]->(m) "
-                "RETURN m._order_dependent, collect(DISTINCT t.test_ids), m._order_check, m._order_scope",
+                f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->(m) "
+                "RETURN m._order_dependent, collect(DISTINCT CASE WHEN t IS NULL THEN NULL "
+                "ELSE [t.test_ids, t._cases, c._only] END), m._order_check, m._order_scope",
                 {"id": modules[path]}).result_set
             at_import, covering, once, shared = loaded_by[0] if loaded_by else (None, [], None, None)
             if outside and once and path not in sel.run_all:
@@ -3575,8 +3746,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not users:
                     sel.run_all.append(path)
             if outside:
-                for tids in covering:
-                    sel.add(tids, f"{path}:{outside[0][0]} outside any function")
+                for tids, kept, only in covering:
+                    sel.add(by_case(tids, kept, only), f"{path}:{outside[0][0]} outside any function")
                 if test_module(path):  # its own import ran it, once: another test module may read it too
                     sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
@@ -3655,9 +3826,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         still = {r[0] for r in _rows(graph, f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
                                             "RETURN DISTINCT f.id", list(lost_fns))}
         sel.uncovered += sorted(f for f in lost_fns if f not in still)
-    # a test whose last run failed runs again until it passes
-    for tids in _marked(graph, project, "last_failed"):
-        sel.add(tids, "failed last run")
+    # a test whose last run failed runs again until it passes (with `cases`, the cases that failed)
+    for tid, tids, kept, failed_cases in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
+            "RETURN t.id, t.test_ids, t._cases, t._failed_cases").result_set:
+        if in_project(tid, project):
+            ix = {c: i for i, c in enumerate(kept or ())}
+            only = (_encode_cases([ix[c] for c in failed_cases], len(ix))
+                    if failed_cases and all(c in ix for c in failed_cases) else None)
+            sel.add(by_case(tids, kept, only), "failed last run")
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
@@ -3696,10 +3873,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
-    for fid, tids in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
-                                  "RETURN f.id, t.test_ids", ids):
+    for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                                              "RETURN f.id, t.test_ids, t._cases, c._only", ids):
         covered.add(fid)
-        sel.add(tids, f"covers {changed_spans[fid].name}")
+        sel.add(by_case(tids, kept, only), f"covers {changed_spans[fid].name}")
     # a test whose coverage is taken per class (one server or fixture per class): an edit to any
     # of its methods changes that test
     in_test_class = dict(graph.ro_query(
@@ -3812,6 +3989,45 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
     for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                 "RETURN DISTINCT t.test_ids", ids):
         sel.add(tids, why)
+
+
+def fold_cases(sel: Selection) -> Selection:
+    """A test selected whole and by some of its cases too: whole (its cases' reasons join its own)."""
+    for rid in [r for r in sel.tests if _case_of(r) is not None and _PARAMS.sub("", r) in sel.tests]:
+        whole = sel.tests[_PARAMS.sub("", rid)]
+        whole.extend(w for w in sel.tests.pop(rid) if w not in whole)
+    sel.measured_cases = {b: ids for b, ids in sel.measured_cases.items() if b not in sel.tests}
+    return sel
+
+
+def _settle_cases(sel: Selection, case_lists: dict[str, list[str]], listed: TestList | None) -> Selection:
+    """The tests selected by some of their parameter cases (`select_tests`' `cases`): whole when
+    selected whole too; with the runner's list, by the cases it lists -- those it no longer has
+    left out (reported), those no recording measured added (a new case, one skipped then, an id that
+    changes from run to run), and the test whole when the list names it without cases. What's left
+    keeps its measured cases in `measured_cases`, for the selection plugin."""
+    if not case_lists:
+        return sel
+    picked: dict[str, list[str]] = defaultdict(list)
+    for rid in sel.tests:
+        b = _PARAMS.sub("", rid)
+        if rid != b and b in case_lists:
+            picked[b].append(rid)
+    for b, rids in picked.items():
+        if b not in sel.tests and listed is not None and listed.covers(b.split("::", 1)[0]):
+            have = listed.cases.get(b)
+            if not have:  # listed without cases (or not at all): the test, which the list decides on
+                sel.tests[b] = []
+            else:
+                for rid in rids:
+                    if rid not in have:
+                        sel.not_listed.append(rid)
+                        del sel.tests[rid]
+                recorded = {f"{b}[{c}]" for c in case_lists[b]}
+                sel.add(sorted(have - recorded), "a case no recording measured (new, or skipped then)")
+        if b not in sel.tests:
+            sel.measured_cases[b] = [f"{b}[{c}]" for c in case_lists[b]]
+    return fold_cases(sel)
 
 
 def _drop_gone(sel: Selection, gone: set[str]) -> Selection:

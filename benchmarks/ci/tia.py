@@ -14,7 +14,10 @@ action's: `ingest repo --ref`, `coverage collect`, `graph copy --replace`, `test
 
 Besides the usual counts, these stages report:
   * test_runs        tests the collect ran (a suite run twice, or a test run per process, shows here)
-  * tests_selected   tests selected over all scenarios (any growth is gated: over-selection is cost)
+  * tests_selected   tests selected over all scenarios (any growth is gated: over-selection is cost);
+                     a pytest test by its parameter cases, as the selection plugin runs them
+                     (`tests-for --pytest-plugin`, the action's way): a test selected whole counts
+                     every case pytest lists of it, one selected by case only those it keeps
   * tests_missed     tests that FAIL at a scenario's commit but weren't selected: must be 0, always
   * runner_instructions (run.py, under cachegrind) CPU instructions of the Python processes the
                      collect starts -- pytest with coverage, Auryn's plugins, the coverage reader.
@@ -208,16 +211,23 @@ class Tia:
             graph = f"tia_{s['project']}_pr"
             self.cli("graph", "copy", f"tia_{s['project']}", graph, "--replace", *self._conn(), graph=graph)
             _git(repo, "checkout", "-q", f"s/{name}")
+            # pytest's selection as the action hands it on: with the plugin, which also runs the cases
+            # of a test selected by case that no recording measured (auryn_cases.txt)
+            plugin = self.root.parent / f"tia-plugin-{name}"
+            shutil.rmtree(plugin, ignore_errors=True)
+            extra = ["--pytest-plugin", str(plugin)] if _kind(repo) == "pytest" else []
             try:
                 self._ingest(s["project"], head, graph)
                 sel = json.loads(self.cli("tests-for", "--path", str(repo), *self._conn(), "--base", base,
-                                          "--head", head, "--json", graph=graph))
+                                          "--head", head, "--json", *extra, graph=graph))
             finally:
                 _git(repo, "checkout", "-q", "main")
             self.cli("graph", "delete", graph, *self._conn(), graph=graph)
             n = int(sel.get("known_tests") or 0) if sel["run_all"] else len(sel["tests"])
             selected += n
-            self._chosen[name] = (set(sel["tests"]), bool(sel["run_all"]))
+            cases = plugin / "auryn_cases.txt"
+            measured = set(cases.read_text(encoding="utf-8").splitlines()) if cases.exists() else set()
+            self._chosen[name] = (set(sel["tests"]), bool(sel["run_all"]), measured)
             detail[name] = {"selected": n, "run_all": bool(sel["run_all"])}
         return {"tests_selected": selected, "scenarios": detail}
 
@@ -225,19 +235,61 @@ class Tia:
         """After select (outside the measured window): run each scenario's suite, and count the tests
         that fail there and weren't selected."""
         missed = 0
+        listed = {p: _pytest_ids(self.root / p) for p in self.projects() if _kind(self.root / p) == "pytest"}
         for s in self.scenarios():
             repo, name = self.root / s["project"], s["name"]
-            chosen, run_all = self._chosen[name]
+            chosen, run_all, measured = self._chosen[name]
             _git(repo, "checkout", "-q", f"s/{name}")
             try:
                 failing = _failing(repo)
             finally:
                 _git(repo, "checkout", "-q", "main")
-            lost = [] if run_all else [t for t in failing if t not in chosen and t.split("[")[0] not in chosen]
+            lost = [] if run_all else [t for t in failing if not _keeps(chosen, measured, t)]
             missed += len(lost)
             result["scenarios"][name].update(failing=len(failing), missed=lost)
+            if s["project"] in listed:  # pytest's: counted by the cases the plugin runs
+                ids = listed[s["project"]]
+                n = len(ids) if run_all else sum(1 for t in ids if _keeps(chosen, measured, t))
+                result["tests_selected"] += n - result["scenarios"][name]["selected"]
+                result["scenarios"][name]["selected"] = n
         result["tests_missed"] = missed
         return result
+
+
+def _bare(tid: str) -> str:
+    """A pytest id without its parameter case (as the selection plugin splits it)."""
+    if not tid.endswith("]") or "::" not in tid:
+        return tid
+    i = tid.find("[", tid.find("::") + 2)
+    return tid[:i] if i > 0 else tid
+
+
+def _keeps(chosen: set[str], measured: set[str], tid: str) -> bool:
+    """Whether a selection runs test `tid`, as the selection plugin decides (auryn_select.py): listed
+    as it is, or its test, class, file or folder listed without a case; or a case of a test some
+    cases of which are listed that the recording never measured (`measured`: auryn_cases.txt)."""
+    bare = _bare(tid)
+    parts = bare.split("::")
+    whole = {t for t in chosen if _bare(t) == t}
+    if tid in chosen or any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1)):
+        return True
+    folders = parts[0].split("/")
+    if any("/".join(folders[:n]) in whole for n in range(1, len(folders))):
+        return True
+    some = {_bare(t) for t in chosen if _bare(t) != t}
+    return bare != tid and bare in some and bare in {_bare(m) for m in measured} and tid not in measured
+
+
+def _pytest_ids(repo: pathlib.Path) -> list[str]:
+    """The tests pytest collects in the project, at its checked-out commit: what a count of cases
+    is out of."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env.pop("PYTEST_ADDOPTS", None)
+    res = subprocess.run([shutil.which("python") or sys.executable, "-m", "pytest", "--collect-only", "-q",
+                          "-p", "no:cacheprovider"], cwd=repo, env=env, capture_output=True, text=True, check=False)
+    if res.returncode not in (0, 5):
+        raise RuntimeError(f"pytest --collect-only exited {res.returncode}:\n{res.stdout[-2000:]}")
+    return [line.strip() for line in res.stdout.splitlines() if "::" in line]
 
 
 def _failing(repo: pathlib.Path) -> list[str]:

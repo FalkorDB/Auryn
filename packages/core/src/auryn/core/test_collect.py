@@ -972,6 +972,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
             shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
             env[auryn_select.ENV] = keep
+            # a listed case keeps every case of its test: the ids are the listing's, and a case's id
+            # may differ in the run (built from a set, a repr) -- its test is recorded whole
+            env[auryn_select.WHOLE_ENV] = "1"
+            env.pop(auryn_select.CASES_ENV, None)
             run = run + ["-p", "auryn_select"]
         # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
         # test's coverage is still its own; a worker's first test also gets the one-time setup

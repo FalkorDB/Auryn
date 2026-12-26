@@ -120,7 +120,7 @@ def test_parameter_cases_classes_and_bracketed_folders(tmp_path):
     """
     root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
                                      "tests/[one]/test_p.py": test, "tests/[two]/test_p.py": test})
-    ids = ["tests/[one]/test_p.py::test_a[1]",       # a case: the test, with all its cases
+    ids = ["tests/[one]/test_p.py::test_a[c[d]]",    # a case: that case only (#1229)
            "tests/[one]/test_p.py::TestK",           # a class: its every test
            "tests/[two]/test_p.py::test_b",          # no case: all its cases
            "tests/[two]/test_p.py::TestL::test_m"]
@@ -129,10 +129,62 @@ def test_parameter_cases_classes_and_bracketed_folders(tmp_path):
     assert res.returncode == 0, out
     ran = sorted(line.split(" PASSED")[0] for line in res.stdout.splitlines() if " PASSED" in line)
     assert ran == ["tests/[one]/test_p.py::TestK::test_m", "tests/[one]/test_p.py::TestK::test_n",
-                   "tests/[one]/test_p.py::test_a[1]", "tests/[one]/test_p.py::test_a[a::b]",
                    "tests/[one]/test_p.py::test_a[c[d]]", "tests/[two]/test_p.py::TestL::test_m",
                    "tests/[two]/test_p.py::test_b[1]"], out
-    assert "7 passed, 7 deselected" in out
+    assert "5 passed, 9 deselected" in out
+    # `coverage collect --tests` (AURYN_SELECT_WHOLE_TESTS=1): a listed case keeps its test's every case
+    plugin = root.parent / f"{root.name}-select"
+    res = _run(root, ["-p", "auryn_select", "-v"], {"PYTHONPATH": str(plugin), auryn_select.WHOLE_ENV: "1"})
+    ran = sorted(line.split(" PASSED")[0] for line in res.stdout.splitlines() if " PASSED" in line)
+    assert [r for r in ran if "test_a" in r] == ["tests/[one]/test_p.py::test_a[1]", "tests/[one]/test_p.py::test_a[a::b]",
+                                                 "tests/[one]/test_p.py::test_a[c[d]]"], res.stdout + res.stderr
+
+
+UGLY = """\
+    import pytest
+
+    MODELS = ["resnet50", "vit/base", "c[d]", "x::y", "caf\u00e9", "a b", "back\\\\slash", "new_model"]
+
+
+    @pytest.mark.parametrize("name", MODELS)
+    def test_forward(name):
+        pass
+
+
+    @pytest.mark.parametrize("name", MODELS[:2])
+    class TestK:
+        def test_m(self, name):
+            pass
+"""
+
+
+def _ran(res) -> list[str]:
+    return sorted(line.split(" PASSED")[0] for line in res.stdout.splitlines() if " PASSED" in line)
+
+
+def test_a_case_selects_exactly_itself_and_the_cases_no_recording_measured(tmp_path):
+    """#1229: an id naming a parameter case keeps that case only -- ugly ids included (brackets,
+    `::`, `/`, unicode, a backslash, a space) -- plus, of its test, every case the recording never
+    measured (auryn_cases.txt lists the measured ones): a new model, a case skipped then."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_m.py": UGLY})
+    listed = _run(root, ["--collect-only", "-q"]).stdout.splitlines()
+    fw = [i for i in listed if "::test_forward[" in i]
+    assert len(fw) == 8, listed
+    measured = fw[:-1]   # all but the last: new since the recording
+    for want in measured[:-1]:
+        cli._write_pytest_plugin(str(tmp_path / "sel"), [want], measured)
+        res = _run(root, ["-p", "auryn_select", "-v"], {"PYTHONPATH": str(tmp_path / "sel")})
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert _ran(res) == sorted([want, fw[-1]]), (want, res.stdout)
+    # a class's case, from a Windows list, and without the measured cases: exactly the case
+    k = [i for i in listed if "::TestK::" in i]
+    cli._write_pytest_plugin(str(tmp_path / "sel"), [k[1].replace("/", "\\", 1)])
+    res = _run(root, ["-p", "auryn_select", "-v"], {"PYTHONPATH": str(tmp_path / "sel")})
+    assert res.returncode == 0 and _ran(res) == [k[1]], res.stdout + res.stderr
+    # a case the run no longer has: nothing of the test runs, and that's a pass
+    cli._write_pytest_plugin(str(tmp_path / "sel"), ["tests/test_m.py::test_forward[gone]"], measured)
+    res = _run(root, ["-p", "auryn_select", "-v"], {"PYTHONPATH": str(tmp_path / "sel")})
+    assert res.returncode == 0 and _ran(res) == [fw[-1]], res.stdout + res.stderr
 
 
 def test_a_broken_import_still_fails(tmp_path):
