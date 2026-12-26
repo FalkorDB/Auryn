@@ -388,6 +388,9 @@ come back (killed, started with `-E`, another Python's coverage.py) is selected 
 (`starts processes whose coverage wasn't recorded`) until a recording measures it whole. What a
 child runs while it imports modules is treated like the test run's own import-time code: a test
 covers the functions its child calls, not every function of the modules the child imports.
+A function a test compiles with `torch.jit.script` (a module's `forward`, its submodules', the
+functions they call) runs compiled, no Python line of it measured: the recording credits its body
+to the test (or case) that compiled it, also when TorchScript had compiled it before, for another test.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a

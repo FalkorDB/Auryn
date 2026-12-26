@@ -39,6 +39,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 from __future__ import annotations
 
 import bisect
+import itertools
 import json
 import os
 import posixpath
@@ -1144,7 +1145,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      everywhere: dict[str, set[int]] | None = None,
                      fixtures: dict[str, tuple[str, set[str]]] | None = None,
                      listed: Iterable[str] | None = None,
-                     promoted: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
+                     promoted: dict[str, set[int]] | None = None,
+                     compiled: dict[str, dict[str, set[int]]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1176,7 +1178,11 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     code, and what the test run also ran outside any test is kept there, once. The rest -- a module
     only the child imports -- is the context's, as code a test imports while it runs is. Of what it
     runs after, headers are left out too (a script's body defines functions as it runs), but for the
-    lambdas in them, which run as they are called (issue #1223)."""
+    lambdas in them, which run as they are called (issue #1223).
+
+    `compiled` ({context: {file: lines}}, from `source_compile`): the bodies of the functions a
+    context compiled from their source (`torch.jit.script`), which run compiled, no Python line of
+    them under the tracer. They count as lines the context ran (issue #1234)."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report):
@@ -1202,7 +1208,13 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     shared: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))  # fixture context's lines
     child_imports: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
     child_runs: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    for rel, groups in files(path):
+    def compiled_groups():
+        for ctx, by_file in (compiled or {}).items():
+            for fname, lines in by_file.items():
+                real = os.path.realpath(fname if os.path.isabs(fname) else os.path.join(repo_root, fname))
+                if real.startswith(root):  # a dependency's (torch's own): not the repository's
+                    yield real[len(root):].replace(os.sep, "/"), [(lines, [ctx])]
+    for rel, groups in itertools.chain(files(path), compiled_groups()):
         for lines, ctxs in groups:
             for ctx in ctxs:
                 if ctx.endswith(_CHILD_IMPORT):

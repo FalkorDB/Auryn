@@ -63,7 +63,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import auryn_select, child_coverage, coverage_reader, junit_tools, test_impact
+from auryn.core import auryn_select, child_coverage, coverage_reader, junit_tools, source_compile, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -815,6 +815,12 @@ def _auryn():
     finally:
         for i, p in hidden:
             sys.path.insert(i, p)
+    if os.environ.get("AURYN_COMPILED_OUT"):  # what a test compiles from source (source_compile)
+        try:
+            import auryn_srccompile
+            auryn_srccompile.setup()
+        except Exception:
+            pass
     if os.environ.get("AURYN_COV_CHILD"):
         try:
             import auryn_childcov
@@ -937,6 +943,22 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
 
 
+def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
+    """source_compile's files -> {context: {file: lines of the functions compiled under it}}."""
+    out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    first, last = (int(n) for n in rec["lines"])
+                    out[str(rec["ctx"])][str(rec["file"])].update(range(first, last + 1))
+    return out
+
+
 def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
     """The plugin's files -> {test module: repo-relative files first imported while importing it}."""
     root = os.path.realpath(cwd) + os.sep
@@ -1039,6 +1061,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         children_out = os.path.join(tmp, "children")
         env["AURYN_COV_CHILD_OUT"] = children_out
         run = run + ["-p", "auryn_children"]
+        # what a test compiles from source (torch.jit.script) runs no Python line: credited as run
+        shutil.copyfile(source_compile.__file__, os.path.join(tmp, "auryn_srccompile.py"))
+        compiled_out = os.path.join(tmp, "compiled")
+        env[source_compile.OUT] = compiled_out
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
         try:
@@ -1050,7 +1076,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith((".coverage", "fixtures.", "children.")):
+                    if f.startswith((".coverage", "fixtures.", "children.", "compiled.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -1069,7 +1095,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
         promoted: dict[str, set[int]] = {}
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted), r.root)
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
+                                                   _compiled(compiled_out)), r.root)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
         out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
