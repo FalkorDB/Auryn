@@ -432,3 +432,32 @@ def test_a_failed_case_stays_failed_when_another_case_skips_after_running_code(g
     assert graph.query(marks).result_set == [[True]]
     test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}})
     assert graph.query(marks).result_set == [[False]]
+
+
+def test_a_case_failing_in_a_run_that_keeps_its_test_whole_stays_failed(graph, tmp_path, monkeypatch):
+    _setup(graph, tmp_path, monkeypatch)
+    run = {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "abc"}
+    test_impact.ingest_coverage(graph, run, failed=[T + "test_forward[b]"], skipped_cases=[T + "test_forward[c]"])
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases"
+    assert graph.query(marks).result_set == [[True, ["b"]]]
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}})  # [b] not rerun
+    assert graph.query(marks).result_set == [[True, ["b"]]]
+
+
+def test_a_report_imported_without_outcomes_keeps_no_cases(graph, tmp_path, monkeypatch):
+    """`coverage ingest` reads coverage alone: a case skipped in a fixture would look measured."""
+    _setup(graph, tmp_path, monkeypatch)
+    run = {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "abc"}
+    test_impact.ingest_coverage(graph, run, complete=True, keep_cases=False)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]
+    assert graph.query("MATCH ({name: 'test_forward'})-[c:COVERS]->() WHERE c._only IS NOT NULL RETURN count(c)").result_set == [[0]]
+
+
+def test_a_test_listed_under_another_id_drops_its_cases(graph, tmp_path, monkeypatch):
+    """The cases were measured under the runner id: another id (an inherited method listed under
+    another class) is selected whole until a recording measures it."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    out = _record(graph, root, monkeypatch)
+    graph.query("MATCH (t {name: 'test_forward'}) SET t.test_ids = ['tests/test_models.py::Old::test_forward']")
+    test_impact.mark_tests(graph, out.listed, str(root))
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]

@@ -121,6 +121,8 @@ class Collected:
     # runner ids (a parameter case's own) of cases skipped at run time, a test some cases of which
     # ran: a case that ran code before it skipped has coverage, yet what it tests never ran
     skipped_cases: list[str] = field(default_factory=list)
+    # ... and of the cases that passed: one another runner passed is not skipped (`skipped_cases`)
+    passed_cases: set[str] = field(default_factory=set)
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -1086,7 +1088,9 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok
-        out.skipped_cases += [_prefix(r.root, i) for i in _junit_skipped_cases(junit, cwd)]
+        out.passed_cases |= set(measured)  # a case one runner skipped and another passed ran
+        out.skipped_cases = [i for i in out.skipped_cases + [_prefix(r.root, i) for i in _junit_skipped_cases(junit, cwd)]
+                             if i not in out.passed_cases]
         _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)

@@ -652,7 +652,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
                     project: str | None = None, durations: dict[str, float] | None = None,
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
-                    unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = ()) -> IngestReport:
+                    unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = (),
+                    keep_cases: bool = True) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -686,7 +687,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     `skipped_cases` (runner ids, a parameter case's own): cases skipped at run time. A test with one
     that ran code before it skipped (it has coverage) is kept whole, not by case (`_case_of`): that
     coverage is no account of what the case tests. One skipped before running any is unmeasured:
-    the plugin runs it whenever its test is selected by case."""
+    the plugin runs it whenever its test is selected by case.
+
+    `keep_cases`: keep parameter cases (`coverage collect`, which has every case's outcome). False for a
+    report imported without outcomes: a case skipped in a fixture would look measured there."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -774,11 +778,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     case_list: dict[str, list[str]] = {}
     skipped_cases = list(skipped_cases)
     skipped_in = {_PARAMS.sub("", r) for r in skipped_cases if r in coverage}  # (with no context: unmeasured)
-    for n, node_runs in runs.items():
-        this = [c for c, _ in node_runs]
-        if (len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c in this)
-                and not ids_of[n] & skipped_in):
-            case_list[n] = sorted(set(this) | (set() if n in replaced else set(old_cases.get(n) or ())))
+    by_cases = {n for n, node_runs in runs.items()  # run by its cases: their outcomes are kept by case
+                if len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c, _ in node_runs)}
+    for n in by_cases if keep_cases else ():
+        if not ids_of[n] & skipped_in:
+            this = {c for c, _ in runs[n]}
+            case_list[n] = sorted(this | (set() if n in replaced else set(old_cases.get(n) or ())))
     rebuilt = sorted(n for n in case_list if n not in replaced)
     before: dict[str, dict[str, set[str] | None]] = defaultdict(dict)  # node -> function -> its cases (None: all)
     for n, f, only in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->(f:Entity) "
@@ -792,7 +797,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     node_of = {b: n for n, bs in ids_of.items() for b in bs}
     for r in failed:
         n = node_of.get(_PARAMS.sub("", r))
-        if n in case_list:
+        if n in by_cases:
             c = _case_of(r)
             failed_cases[n] = None if c is None or (n in failed_cases and failed_cases[n] is None) \
                 else (failed_cases.get(n) or set()) | {c}
@@ -800,7 +805,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # still failed: it runs again until a run of it passes -- a case since removed then names no
     # test the runner has, which the plugin and the runner's list leave out
     # -- and a case skipped now passed nothing; so too for a test whose cases aren't kept now (a
-    # case ran code, then skipped)
+    # case ran code, then skipped): its failed cases are, the test then selected whole
     skipped_now: dict[str, set[str]] = defaultdict(set)
     for r in skipped_cases:
         if (n := node_of.get(_PARAMS.sub("", r))) is not None and (c := _case_of(r)) is not None:
@@ -811,11 +816,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         left = old_failed[n] - ({c for c, _ in runs.get(n, ())} - skipped_now[n])
         if not left:
             continue
-        if n not in case_list:
-            if n not in failing:  # (failing now, its test failed whole: kept so)
-                failed_cases[n] = left
-                failing.add(n)
-        elif failed_cases.get(n, set()) is not None:
+        if failed_cases.get(n, set()) is not None:
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
@@ -975,6 +976,13 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     # Some of the runners only (`unmark` False): a test's ids from the runners not run stay, added to.
     ids = "r.test_ids" if unmark else \
         "[x IN coalesce(t.test_ids, []) WHERE NOT x IN r.test_ids] + r.test_ids"
+    # a test's cases are its runner id's: another id now (an inherited method listed under another
+    # class) has none measured, so it is selected whole until a recording measures its cases
+    renamed = [n for n, tids, kept in _rows(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t._cases IS NOT NULL "
+                                                   "RETURN t.id, t.test_ids, t._cases", list(listed.by_node))
+               if set(tids or ()) != set(listed.by_node[n])]
+    for chunk in _chunks(renamed):
+        _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) REMOVE t._cases", {"ids": chunk})
     for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})

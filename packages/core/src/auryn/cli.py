@@ -1139,7 +1139,7 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
                                          f"on every change (e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
     if cov is None:
         return
-    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project)
+    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project, keep_cases=False)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
     if second is not None:
