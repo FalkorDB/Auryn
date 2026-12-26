@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "falkordb-auryn[embedded]==1.9.9",
+        "falkordb-auryn[embedded]==1.9.10",
         "auryn",
         "mcp"
       ]
