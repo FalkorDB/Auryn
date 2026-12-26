@@ -41,9 +41,12 @@ import sys
 
 CFG = "AURYN_COV_CHILD"       # json: how the test run measures, while it records per-test contexts
 CTX = "AURYN_COV_CONTEXT"     # the context coverage records under now, in the test run
+IMPORT = "|child-import"      # a child's import-time code, under `<its context>|child-import` (issue #1223)
+RUN = "|child"                # the rest of what it runs, under `<its context>|child`
 _POPEN_CORE = ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COV_CORE_BRANCH", "COV_CORE_CONTEXT")
 
-_st = {"cov": None, "pid": None, "ctx": None, "done": True, "cfg": None, "part": None, "final": None}
+_st = {"cov": None, "pid": None, "ctx": None, "done": True, "cfg": None, "part": None, "final": None,
+       "cur": None, "depth": 0, "preparing": False}
 _started: dict = {}           # test run: context -> Python children started under it
 _PY = re.compile(r"(python|pypy|py)[0-9.]*w?(\.exe)?$")
 
@@ -82,14 +85,63 @@ def start(ctx):
                                 branch=cfg["branch"], omit=cfg["omit"] or None)
         cov._warn = lambda *a, **k: None  # no "no data collected" in the child's own stderr
         cov.start()
-        if ctx:
-            cov.switch_context(ctx)
     except Exception:
         return False
     _started.clear()  # counted by the process this one forked from, not by this one
+    # forked mid-import, the import never returns here: this process's own imports count from none
     _st.update(cov=cov, pid=os.getpid(), ctx=ctx, ctxs=[ctx], ppid=os.getppid(), done=False, cfg=cfg,
-               part=part + "." + suffix, final=cfg["data"] + "." + suffix)
+               part=part + "." + suffix, final=cfg["data"] + "." + suffix, cur="", depth=0)
+    _apply()
     return True
+
+
+def _apply():
+    """Record under the context code runs under now: the test's `|child` one, or while a module is
+    being imported (or a spawned child prepares: its `__main__` run again, its target unpickled) its
+    `|child-import` one. Code a child runs as it imports is code every process importing it runs,
+    not the test's: in the test run it ran at collection, outside any test (issue #1223)."""
+    cov, ctx = _st["cov"], _st["ctx"]
+    if cov is None or _st["pid"] != os.getpid() or _st["done"]:
+        return
+    want = (ctx + (IMPORT if _st["depth"] or _st["preparing"] else RUN)) if ctx else ctx
+    if want != _st["cur"]:
+        try:
+            cov.switch_context(want)
+        except Exception:
+            return
+        _st["cur"] = want
+
+
+def _main_thread():
+    threading = sys.modules.get("threading")
+    return threading is None or threading.current_thread() is threading.main_thread()
+
+
+def _patch_imports():
+    """Tell the code a module runs as it is first imported (`importlib`'s `_load_unlocked`, behind
+    every `import` statement and `importlib.import_module`) from the code run after."""
+    try:
+        import importlib._bootstrap as boot
+        orig = boot._load_unlocked
+    except (ImportError, AttributeError):
+        return
+    if getattr(orig, "_auryn", False):
+        return
+
+    def _load_unlocked(spec):
+        if _st["cov"] is None or _st["pid"] != os.getpid() or _st["done"] or not _main_thread():
+            return orig(spec)  # another thread's import: the context is the process's, its run goes on
+        _st["depth"] += 1
+        if _st["depth"] == 1:
+            _apply()
+        try:
+            return orig(spec)
+        finally:
+            _st["depth"] = max(_st["depth"] - 1, 0)
+            if not _st["depth"]:
+                _apply()
+    _load_unlocked._auryn = True
+    boot._load_unlocked = _load_unlocked
 
 
 def enter(ctx):
@@ -106,11 +158,8 @@ def enter(ctx):
             seen.add(ctx)
             _record({"ctx": ctx, "started": 1, "by": os.getppid()})
         return
-    try:
-        cov.switch_context(ctx)
-    except Exception:
-        return
     _st["ctx"] = os.environ[CTX] = ctx
+    _apply()
     if ctx not in _st["ctxs"]:  # a later test's task: it counts on this worker's save too
         _st["ctxs"].append(ctx)
         _record({"ctx": ctx, "started": 1, "by": _st["ppid"]})
@@ -234,10 +283,11 @@ def _patch_bootstrap():
                 if cur is not None and cur is not cov:  # coverage's multiprocessing child, on top of ours
                     cur.stop()
                 if ctx and ctx != _st["ctx"]:
-                    cov.switch_context(ctx)
                     _st["ctx"], _st["ctxs"] = ctx, [ctx]
             except Exception:
                 pass
+            _st["preparing"] = False  # its target runs now
+            _apply()
             ours = True
         else:  # forked (from the test run, or a forkserver): the tracer it inherited isn't its own
             ours = start(ctx)
@@ -266,11 +316,14 @@ def child_main():
     # measure themselves)
     helper = code.startswith(("from multiprocessing.resource_tracker import main",
                               "from multiprocessing.forkserver import main"))
+    # a spawned child prepares (runs `__main__` again, unpickles its target) before it runs it
+    _st["preparing"] = code.startswith("from multiprocessing.spawn import spawn_main")
     if not helper and start(os.environ.get(CTX, "")):
         import atexit
         atexit.register(finish)
         _on_sigterm()
     try:
+        _patch_imports()
         _patch_bootstrap()
         _wrap_starts()  # its own Python children count too
     except Exception:
@@ -388,6 +441,7 @@ def setup(config):
     _st["data"] = os.path.abspath(os.environ.get("COVERAGE_FILE", ".coverage"))
     _wrap_starts()
     _wrap_pools()
+    _patch_imports()  # for the children it forks
     _patch_bootstrap()
 
 
