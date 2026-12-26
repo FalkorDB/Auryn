@@ -1300,6 +1300,10 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
         common = {ln for ln in lines if owners.get((rel, ln)) is None}
         if everywhere is not None:
             everywhere.setdefault(rel, set()).update(common)
+        if promoted and rel in promoted:  # import-time code too: every test's whatever the fixture
+            promoted[rel] -= common
+            if not promoted[rel]:
+                del promoted[rel]
         mine: dict[str, set[int]] = defaultdict(set)  # test module -> the lines only its import ran
         for ln in lines - common:
             for module in owners[(rel, ln)]:

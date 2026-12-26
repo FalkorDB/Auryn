@@ -431,3 +431,21 @@ def test_find_takes_a_folder_of_shard_folders(tmp_path):
     recording.discard(str(tmp_path / "s" / "one"))
     with pytest.raises(ValueError, match="no saved recording"):
         recording.load(str(tmp_path / "s" / "one"))
+
+
+def test_import_time_code_a_fixture_also_runs_stays_every_tests(tmp_path):
+    """A line run at import and by a fixture every test used: import-time code, every test's in any
+    merge -- only lines nothing but the fixture ran are marked as fixture code (`promoted`)."""
+    from auryn.core import test_impact
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "lib.py").write_text("X = 1\ninit = 2\nonly_fixture = 3\n")
+    ctx, test = "t.py::test_a|setup", "t.py::test_a"
+    cov = tmp_path / "cov.json"
+    cov.write_text(json.dumps({"files": {str(tmp_path / "pkg" / "lib.py"): {"contexts": {
+        "1": [""], "2": ["", ctx], "3": [ctx]}}}}))
+    everywhere: dict[str, set[int]] = {}
+    promoted: dict[str, set[int]] = {}
+    test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere, fixtures={ctx: ("f", {test})},
+                                 listed=[test], promoted=promoted)
+    assert {2, 3} <= everywhere["pkg/lib.py"] and promoted == {"pkg/lib.py": {3}}

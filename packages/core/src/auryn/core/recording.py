@@ -141,7 +141,8 @@ def _write_junit(path: str, c: test_collect.Collected) -> None:
         for rid in sorted(r for r, ts in times.items() if ts):  # timed under an id not listed, or more often
             for secs in times[rid]:
                 _case(suite, rid, secs, False, failed, skipped)
-    rest = sorted((failed | set(c.coverage) | skipped) - _runs_of(c))
+    timed = {rid for _, pairs in c.timing.values() for rid, _ in pairs}  # each written above
+    rest = sorted((failed | set(c.coverage) | skipped) - _runs_of(c) - timed)
     if rest:
         suite = ET.SubElement(root, "testsuite", name="")
         for rid in rest:
