@@ -82,6 +82,38 @@ def test_spawned_child():
     p.join()
     assert p.exitcode == 0
 """,
+    # A test parametrized by module (#1229), as a model zoo's tests are by model: each case runs one
+    # module's function. The py-bug-by-module scenario breaks recipes' `countby`: of this test, only the
+    # `recipes` case runs it -- the other cases are not selected.
+    "tia/py/toolz/tests/test_by_module.py": """\
+import pytest
+
+from toolz import dicttoolz, functoolz, itertoolz, recipes
+
+
+def _dicttoolz():
+    return dicttoolz.valmap(lambda v: v + 1, {"a": 1}) == {"a": 2}
+
+
+def _functoolz():
+    return functoolz.juxt(len, sum)([1, 2]) == (2, 3)
+
+
+def _itertoolz():
+    return list(itertoolz.interpose(0, [1, 2])) == [1, 0, 2]
+
+
+def _recipes():
+    return recipes.countby(len, ["a", "bb", "cc"]) == {1: 1, 2: 2}
+
+
+CASES = {"dicttoolz": _dicttoolz, "functoolz": _functoolz, "itertoolz": _itertoolz, "recipes": _recipes}
+
+
+@pytest.mark.parametrize("module", sorted(CASES))
+def test_module(module):
+    assert CASES[module]()
+""",
     # commons-cli's own pom inherits commons-parent and binds release checks to the build: this one
     # only compiles and runs the tests (Auryn adds its agents to the test JVMs itself).
     "tia/java/pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
@@ -128,6 +160,9 @@ TIA_SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...], str], ...
     ("py-comment", "py", (("toolz/functoolz.py", "            return self._partial(*args, **kwargs)\n",
                            "            # a comment only\n            return self._partial(*args, **kwargs)\n"),),
      "no code changed (in curry.__call__, which nearly every test runs)"),
+    ("py-bug-by-module", "py", (("toolz/recipes.py", "    return frequencies(map(key, seq))\n",
+                                 "    return frequencies(map(key, list(seq)[1:]))\n"),),
+     "a function one case of a parametrized test runs: that case is selected, not the test's other cases"),
     ("py-new-function", "py", (("toolz/utils.py", "def raises(err, lamda):",
                                 "def unused_helper(x):\n    return x\n\n\ndef raises(err, lamda):"),),
      "a function nothing calls"),

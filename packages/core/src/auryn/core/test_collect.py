@@ -118,6 +118,9 @@ class Collected:
     # recorded (child_coverage): what they run there is unknown, so each runs on every change until
     # a recording measures it whole
     unrecorded: list[str] = field(default_factory=list)
+    # runner ids (a parameter case's own) of cases skipped at run time, a test some cases of which
+    # ran: a case that ran code before it skipped has coverage, yet what it tests never ran
+    skipped_cases: list[str] = field(default_factory=list)
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -972,6 +975,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
             shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
             env[auryn_select.ENV] = keep
+            # a listed case keeps every case of its test: the ids are the listing's, and a case's id
+            # may differ in the run (built from a set, a repr) -- its test is recorded whole
+            env[auryn_select.WHOLE_ENV] = "1"
+            env.pop(auryn_select.CASES_ENV, None)
             run = run + ["-p", "auryn_select"]
         # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
         # test's coverage is still its own; a worker's first test also gets the one-time setup
@@ -1079,6 +1086,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok
+        out.skipped_cases += [_prefix(r.root, i) for i in _junit_skipped_cases(junit, cwd)]
         _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
@@ -1162,6 +1170,23 @@ def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
         outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
     return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
             sorted(rid for rid, skips in outcome.items() if False in skips))
+
+
+def _junit_skipped_cases(path: str, cwd: str) -> list[str]:
+    """pytest's junit report -> the ids of the parameter cases that didn't run (skipped, or
+    `xfail(run=False)`), as `_junit_skipped` reads an outcome."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    for case in ET.parse(path).iter("testcase"):
+        rid = _junit_module_id(case, cwd)
+        skip = case.find("skipped")
+        if rid is None or rid == test_impact._PARAMS.sub("", rid) or skip is None:
+            continue
+        if case.find("failure") is None and case.find("error") is None and (
+                skip.get("type") != "pytest.xfail" or (skip.get("message") or "").startswith("[NOTRUN]")):
+            out.append(rid)
+    return sorted(out)
 
 
 def _junit_failures(path: str, cwd: str) -> list[str]:

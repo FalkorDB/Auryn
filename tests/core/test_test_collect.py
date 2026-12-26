@@ -368,11 +368,16 @@ def test_keep_plugin_keeps_only_the_tests_asked_for_in_a_bracketed_directory(tmp
         "auryn_select.py": Path(auryn_select.__file__).read_text(), "keep.txt": "tests/[one]/test_x.py::test_one[1]\n",
         "tests/[one]/test_x.py": test, "tests/[two]/test_x.py": test,
     })
-    res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_select"], cwd=tmp_path,
-                         env={**os.environ, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt")},
-                         capture_output=True, text=True)
-    assert [line for line in res.stdout.splitlines() if "::" in line] == [
-        "tests/[one]/test_x.py::test_one[1]", "tests/[one]/test_x.py::test_one[a::b]"], res.stdout + res.stderr
+    def collected(**env):
+        base = {k: v for k, v in os.environ.items() if k not in (auryn_select.WHOLE_ENV, auryn_select.CASES_ENV)}
+        res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_select"], cwd=tmp_path,
+                             env={**base, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt"),
+                                  **env}, capture_output=True, text=True)
+        return [line for line in res.stdout.splitlines() if "::" in line] or res.stdout + res.stderr
+    # as `coverage collect --tests` runs it: a listed case keeps every case of its test
+    assert collected(**{auryn_select.WHOLE_ENV: "1"}) == ["tests/[one]/test_x.py::test_one[1]",
+                                                          "tests/[one]/test_x.py::test_one[a::b]"]
+    assert collected() == ["tests/[one]/test_x.py::test_one[1]"]  # as `tests-for` hands it on: that case
 
 
 @pytest.mark.parametrize("asked, rid, runs", [

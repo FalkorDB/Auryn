@@ -512,11 +512,23 @@ Passing the ids themselves (`pytest <ids>`, `pytest @file`) stops pytest with "f
 (exit 4) when two ids come from a module skipped at import in that job (`pytest.importorskip` of an
 optional dependency the recording environment had), and the rest of the list never runs. The plugin
 collects only the selected test files (others aren't imported) and deselects every collected test
-the selection doesn't list (reported as deselected), so such a module is reported as skipped. It
-matches with the rules of `coverage collect --tests`, which uses the same plugin: an id keeps its
-test with all its parameter cases (`f.py::test_x[1]` keeps `f.py::test_x[2]`), a class, file or
-folder id every test in it; brackets in folder names are fine, and an id matches with `/` or `\`
-and from the repository's root or pytest's rootdir. When the selection names tests but none runs
+the selection doesn't list (reported as deselected), so such a module is reported as skipped. An
+id naming a parameter case keeps that case only (`f.py::test_x[1]`), an id without one every case
+of its test, a class, file or folder id every test in it; brackets in folder names and in cases
+are fine, and an id matches with `/` or `\` and from the repository's root or pytest's rootdir.
+
+With the plugin (or `--test-list`), a parametrized pytest test only some cases of which ran the
+changed code is selected by those cases: a change to one model of a model zoo runs that model's
+cases of each test, not every model's. The recording measures each case apart; the graph keeps,
+on each `COVERS` edge that not every case ran, which cases ran it. `auryn_cases.txt` lists the
+cases the recording measured of each test selected by case, and the plugin also runs any other case
+of such a test it collects: a case added since (a new model), one skipped when recorded, one whose
+id changes from run to run. With `--test-list` those are named instead. Without either, a test is
+selected whole, as nothing would run them. A change to the test itself, its parameter list, a
+fixture, code every case runs or code outside any function (a module runs once, under the first case importing it) selects every case; a case that failed last runs again alone, until a run of it passes. A `--test-list` turns this on only when it lists Python tests.
+`known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
+its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
+case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
 here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
 error or a failing test still fails. The ids never reach a command line, so thousands of them are
 fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:

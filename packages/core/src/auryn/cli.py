@@ -1222,7 +1222,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
-                                      unrecorded=res.unrecorded)
+                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -1314,7 +1314,10 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
                    "the tests where Auryn isn't installed: `PYTHONPATH=DIR pytest -p auryn_select`. It "
                    "collects only the selected files and keeps only the selected tests, so a module "
-                   "skipped at import is reported as skipped. Empty lists when every test must run.")
+                   "skipped at import is reported as skipped. Empty lists when every test must run. "
+                   "With it (or --test-list), a parametrized pytest test only some cases of which ran "
+                   "the changed code is selected by those cases (auryn_cases.txt lists the cases the "
+                   "recording measured: the plugin runs the others too).")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
@@ -1470,9 +1473,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         except subprocess.CalledProcessError as e:
             raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
     declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
+    # by parameter case only where the cases no recording measured will run too: named by the
+    # runner's list, or kept by the selection plugin (auryn_cases.txt); else whole, as before
+    by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
-                                   declared_tests=declared, test_patterns=test_files)
+                                   declared_tests=declared, test_patterns=test_files, cases=by_case)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:
@@ -1485,6 +1491,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
+    test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
@@ -1497,15 +1504,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
     if pytest_plugin:
-        _write_pytest_plugin(pytest_plugin, [] if sel.run_all else sorted(sel.tests))
+        _write_pytest_plugin(pytest_plugin, [] if sel.run_all else sorted(sel.tests),
+                             [] if sel.run_all else sorted(c for ids in sel.measured_cases.values() for c in ids))
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        rows = [(ids, secs) for tid, ids, secs in graph.ro_query(
-            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs").result_set
-            if test_impact.in_project(tid, project)]
-        known = sum(len(ids or []) for ids, _ in rows)
+        rows, units = [], {}
+        for tid, ids, secs, kept in graph.ro_query(
+                "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs, t._cases").result_set:
+            if test_impact.in_project(tid, project):
+                rows.append((ids, secs))
+                for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
+                    units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
+        known = sum(len(u) for u in units.values())
+        selected = known if sel.run_all else len(_selected_units(sel.tests, units))
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "time": _selection_time(rows, sel, listed),
+                                "known_tests": known, "selected_tests": selected,
+                                "time": _selection_time(rows, sel, listed),
                                 "durations": _selection_durations(rows, sel, listed),
                                 "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
@@ -1526,9 +1540,28 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise SystemExit(2)
 
 
-def _write_pytest_plugin(dest: str, ids: list[str]) -> None:
-    """`tests-for --pytest-plugin DIR`: the selection plugin, the ids and their Python test files, in
-    DIR. A name that isn't UTF-8 is written as its own bytes, as the ids are printed."""
+def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
+    """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
+    -- a test by its cases when selected by case, a file, class or folder by the known tests in
+    it -- each once. An id the graph doesn't know (a case, a new test) counts as itself."""
+    from auryn.core import test_impact
+
+    out: set[str] = set()
+    for rid in selected:
+        if rid in units:
+            out.update(units[rid])
+        elif test_impact._PARAMS.sub("", rid) in units:  # a case
+            out.add(rid)
+        else:
+            inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
+            out.update(inside or [rid])
+    return out
+
+
+def _write_pytest_plugin(dest: str, ids: list[str], cases: list[str] = ()) -> None:
+    """`tests-for --pytest-plugin DIR`: the selection plugin, the ids, their Python test files and the
+    measured cases of the tests selected by case (`Selection.measured_cases`), in DIR. A name that
+    isn't UTF-8 is written as its own bytes, as the ids are printed."""
     import shutil
 
     from auryn.core import auryn_select
@@ -1536,7 +1569,8 @@ def _write_pytest_plugin(dest: str, ids: list[str]) -> None:
     try:
         os.makedirs(dest, exist_ok=True)
         shutil.copyfile(auryn_select.__file__, os.path.join(dest, "auryn_select.py"))
-        for name, lines in ((auryn_select.TESTS_FILE, ids), (auryn_select.TEST_FILES_FILE, auryn_select.selected_files(ids))):
+        for name, lines in ((auryn_select.TESTS_FILE, ids), (auryn_select.TEST_FILES_FILE, auryn_select.selected_files(ids)),
+                            (auryn_select.CASES_FILE, list(cases))):
             with open(os.path.join(dest, name), "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
                 fh.writelines(f"{line}\n" for line in lines)
     except OSError as e:

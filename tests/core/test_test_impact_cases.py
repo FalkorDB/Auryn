@@ -1,0 +1,434 @@
+"""Test selection by parameter case (#1229): a pytest test parametrized over many models is
+selected by the cases that ran the changed code, not whole. Real pytest runs in a temp project:
+recorded with `coverage collect`'s pytest runner, selected with `tests-for --json --pytest-plugin`,
+and run with the selection plugin, as the GitHub Action does."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import auryn_select, ingest, test_collect, test_impact
+from auryn.core.graph_client import GraphWriter
+
+pytest.importorskip("pytest_cov")
+
+MODEL = '''\
+from pkg.layers import act
+
+
+def forward(x):
+    return act(x) + {n}
+'''
+
+FILES = {
+    "pytest.ini": "[pytest]\n",
+    "pkg/__init__.py": "",
+    "pkg/layers.py": "def act(x):\n    return max(x, 0)\n",
+    "pkg/setup.py": "def make_device():\n    return 'cpu'\n",
+    "pkg/models/__init__.py": "",
+    **{f"pkg/models/m_{m}.py": MODEL.format(n=i + 1) for i, m in enumerate("abc")},
+    "pkg/registry.py": '''\
+from pkg.models import m_a, m_b, m_c
+
+REGISTRY = {"a": m_a.forward, "b": m_b.forward, "c": m_c.forward}
+
+
+def run(name, x):
+    return REGISTRY.get(name, m_a.forward)(x)
+''',
+    "tests/__init__.py": "",
+    "tests/conftest.py": '''\
+import pytest
+
+from pkg.registry import REGISTRY
+
+
+def pytest_generate_tests(metafunc):
+    if "gen_name" in metafunc.fixturenames:
+        metafunc.parametrize("gen_name", ["a", "b", "c"])
+
+
+@pytest.fixture
+def model(request):
+    return REGISTRY[request.param]
+''',
+    "tests/test_models.py": '''\
+import os
+
+import pytest
+
+from pkg.registry import run
+
+MODELS = ["a", "b", pytest.param("c", marks=pytest.mark.skipif(os.environ.get("SKIP_C") == "1", reason="c"))]
+
+
+@pytest.fixture(scope="module")
+def device():
+    from pkg.setup import make_device
+    return make_device()
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_forward(name, device):
+    assert run(name, 3) > 3
+
+
+def test_generated(gen_name):
+    assert run(gen_name, 1) > 1
+
+
+@pytest.mark.parametrize("model", ["a", "b", "c"], indirect=True)
+def test_indirect(model):
+    assert model(2) > 2
+
+
+def test_plain():
+    assert run("a", 0) == 1
+''',
+}
+T = "tests/test_models.py::"
+
+
+def _project(tmp_path):
+    root = tmp_path / "proj"
+    for rel, text in FILES.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return root, repo
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+def _record(graph, root, monkeypatch, skip_c=False):
+    """`auryn coverage collect`'s pytest run of the whole suite, ingested as it does."""
+    monkeypatch.setenv("SKIP_C", "1" if skip_c else "0")
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    assert not out.errors and not out.failed, (out.errors, out.failed)
+    test_impact.mark_tests(graph, out.listed, str(root))
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True, failed=out.failed,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded,
+                                durations=out.durations, skipped_cases=out.skipped_cases)
+    monkeypatch.setenv("SKIP_C", "0")
+    return out
+
+
+def _setup(graph, tmp_path, monkeypatch, skip_c=False):
+    root, repo = _project(tmp_path)
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    _record(graph, root, monkeypatch, skip_c)
+    test_impact.set_coverage_commit(graph, base)
+    return root, repo, base
+
+
+def _tests_for(monkeypatch, graph, root, base, *extra):
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json",
+                                       *extra])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    out = res.stdout
+    return json.loads(out[out.index("{"):])  # (an older click mixes stderr's notes in)
+
+
+def _select(monkeypatch, graph, root, base, tmp_path):
+    """tests-for with the plugin, then the job's pytest with it: (the selection, the tests that ran)."""
+    plugin = tmp_path / "select"
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(plugin))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_", "COV_"))}
+    res = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "auryn_select", "-v"],
+                         cwd=root, env={**env, "PYTHONPATH": str(plugin), "SKIP_C": "0"}, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    ran = sorted(line.split(" PASSED")[0] for line in res.stdout.splitlines() if " PASSED" in line)
+    return sel, ran
+
+
+def _edit(root, repo, rel, old, new):
+    p = root / rel
+    assert old in p.read_text(), (rel, old)
+    p.write_text(p.read_text().replace(old, new))
+    return _commit(repo, f"{rel}: {old} -> {new}")
+
+
+ALL_CASES = sorted([T + f"test_forward[{m}]" for m in "abc"] + [T + f"test_generated[{m}]" for m in "abc"]
+                   + [T + f"test_indirect[{m}]" for m in "abc"] + [T + "test_plain"])
+
+
+def test_one_model_selects_its_cases_and_shared_code_every_case(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    # each test keeps its measured cases; an edge into one model's code says which case ran it
+    cases = dict(graph.query("MATCH (t) WHERE t._cases IS NOT NULL RETURN t.name, t._cases").result_set)
+    assert cases == {"test_forward": ["a", "b", "c"], "test_generated": ["a", "b", "c"], "test_indirect": ["a", "b", "c"]}
+    only = sorted(graph.query("MATCH (t)-[c:COVERS]->(f) WHERE c._only IS NOT NULL "
+                              "RETURN t.name, f.file_path, c._only").result_set)
+    assert ["test_forward", "pkg/models/m_b.py", "1"] in only
+    assert not [r for r in only if r[1] in ("pkg/layers.py", "pkg/registry.py", "pkg/setup.py")], only
+
+    # one model's code: exactly its cases, and the plugin runs exactly those
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    want = [T + "test_forward[b]", T + "test_generated[b]", T + "test_indirect[b]"]
+    assert sorted(sel["tests"]) == want and ran == want, (sel, ran)
+    # the run-all threshold's counts are of cases: 3 of 10, not 3 of 4 tests
+    assert (sel["selected_tests"], sel["known_tests"]) == (3, 10)
+    assert (tmp_path / "select" / auryn_select.CASES_FILE).read_text().splitlines() == sorted(
+        f"{T}{t}[{m}]" for t in ("test_forward", "test_generated", "test_indirect") for m in "abc")
+    # without the plugin or the runner's list, nothing would run the cases no recording measured: whole
+    plain = _tests_for(monkeypatch, graph, root, base)
+    assert sorted(plain["tests"]) == [T + "test_forward", T + "test_generated", T + "test_indirect"]
+    assert (plain["selected_tests"], plain["known_tests"]) == (3, 4)
+    # with the runner's list: the cases by id
+    listing = tmp_path / "list.txt"
+    listing.write_text("\n".join(ALL_CASES) + "\n")
+    assert sorted(_tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+                  ["tests"]) == want
+
+    # shared code every case runs: every case, by the tests' own ids
+    repo.git.reset("--hard", base)
+    _edit(root, repo, "pkg/layers.py", "max(x, 0)", "max(x, 0) + 0")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert sorted(sel["tests"]) == [T + "test_forward", T + "test_generated", T + "test_indirect", T + "test_plain"]
+    assert ran == ALL_CASES
+
+
+def test_a_module_fixture_every_case_uses_selects_every_case(graph, tmp_path, monkeypatch):
+    """A module-scoped fixture sets up once, under the first case's context: its code is credited to
+    every case that used it (#1210), so a change to it runs them all."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "pkg/setup.py", "return 'cpu'", "return 'cpu' + ''")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert sorted(sel["tests"]) == [T + "test_forward"], sel
+    assert ran == [T + f"test_forward[{m}]" for m in "abc"]
+    assert (sel["selected_tests"], sel["known_tests"]) == (3, 10)  # counted on cases
+
+
+@pytest.mark.parametrize("old, new", [
+    ("    assert run(name, 3) > 3\n", "    assert run(name, 3) >= 3\n"),                # the test's body
+    ('MODELS = ["a", "b", ', 'MODELS = ["b", "a", '),                                 # its parameter list
+])
+def test_an_edit_to_the_test_or_its_parameters_selects_every_case(graph, tmp_path, monkeypatch, old, new):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "tests/test_models.py", old, new)
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert T + "test_forward" in sel["tests"] and not [t for t in sel["tests"] if "test_forward[" in t], sel
+    assert {T + f"test_forward[{m}]" for m in "abc"} <= set(ran)
+    assert "test_forward" not in (tmp_path / "select" / auryn_select.CASES_FILE).read_text()
+
+
+def test_a_new_case_added_in_the_change_runs(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "tests/test_models.py", 'MODELS = ["a", ', 'MODELS = ["d", "a", ')
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert not sel["run_all"] and T + "test_forward[d]" in ran, (sel, ran)
+    assert sel["selected_tests"] >= 3 and "test_forward" not in (tmp_path / "select" / auryn_select.CASES_FILE).read_text()
+
+
+def test_a_case_skipped_when_recorded_runs_with_the_cases_selected(graph, tmp_path, monkeypatch):
+    """`test_forward[c]` was skipped by the recording: nothing tells what it runs, so whenever its
+    test is selected by case, it runs too -- kept by the plugin (it isn't in auryn_cases.txt), or
+    named from the runner's list."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, skip_c=True)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[["a", "b"]]]
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    sel, ran = _select(monkeypatch, graph, root, base, tmp_path)
+    assert T + "test_forward[b]" in sel["tests"] and T + "test_forward[c]" not in sel["tests"]
+    assert T + "test_forward[c]" in ran and T + "test_forward[a]" not in ran, ran
+    listing = tmp_path / "list.txt"
+    listing.write_text("\n".join(ALL_CASES) + "\n")
+    listed = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+    assert {T + "test_forward[b]", T + "test_forward[c]"} <= set(listed["tests"]), listed
+    assert T + "test_forward[a]" not in listed["tests"]
+
+
+def test_a_failed_case_runs_again_alone(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases, t._cases"
+                       ).result_set == [[True, ["b"], ["a", "b", "c"]]]
+    _edit(root, repo, "pkg/models/m_a.py", "act(x) + 1", "act(x) + 10")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert sorted(t for t in sel["tests"] if "test_forward" in t) == [T + "test_forward[a]", T + "test_forward[b]"], sel
+    assert sel["tests"][T + "test_forward[b]"] == ["failed last run"]
+
+
+def test_a_partial_rerun_keeps_what_each_case_ran(graph, tmp_path, monkeypatch):
+    """`coverage collect --tests` of some cases: the edges of the cases it didn't run stay theirs."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+
+    def edges():
+        return sorted(graph.query("MATCH (t {name: 'test_forward'})-[c:COVERS]->(f) RETURN f.file_path, f.name, c._only"
+                                  ).result_set)
+    before = edges()
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}, "pkg/layers.py": {2}}})
+    assert edges() == before
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[["a", "b", "c"]]]
+
+
+def test_a_suite_without_parameters_carries_no_case_properties(graph, tmp_path, monkeypatch):
+    root = tmp_path / "plain"
+    files = {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": "def f(x):\n    return x + 1\n",
+             "tests/__init__.py": "", "tests/test_lib.py": "from pkg.lib import f\n\n\ndef test_f():\n    assert f(1) == 2\n"}
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="plain", deep="off", embed="off")
+    _record(graph, root, monkeypatch)
+    assert graph.query("MATCH (t)-[:COVERS]->() RETURN count(t)").result_set[0][0] > 0
+    assert graph.query("MATCH (n) WHERE n._cases IS NOT NULL OR n._failed_cases IS NOT NULL RETURN count(n)"
+                       ).result_set == [[0]]
+    assert graph.query("MATCH ()-[c:COVERS]->() WHERE c._only IS NOT NULL RETURN count(c)").result_set == [[0]]
+
+
+def test_the_case_annotations_survive_a_resync(graph, tmp_path, monkeypatch):
+    """Incremental == full: a resync that rebuilds the test module and a model's module puts the
+    tests' cases and each edge's `_only` back as they were."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+
+    def state():
+        return (sorted(graph.query("MATCH (t) WHERE t.is_test = true RETURN t.name, t._cases").result_set),
+                sorted(graph.query("MATCH (t)-[c:COVERS]->(f) RETURN t.name, f.name, f.file_path, c._only").result_set))
+    before = state()
+    assert [e for e in before[1] if e[3] is not None] and [t for t in before[0] if t[1]]
+    (root / "pkg" / "models" / "m_b.py").write_text("import os\n\n" + MODEL.format(n=2))
+    (root / "tests" / "test_models.py").write_text("\n" + FILES["tests/test_models.py"])
+    _commit(repo, "move")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    assert state() == before
+    # commit to commit (a snapshot of the changed files' coverage only), a test's file and a model's
+    cache = tmp_path / "cache"
+    ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert state() == before
+    (root / "pkg" / "models" / "m_c.py").write_text("\n\n" + MODEL.format(n=3))
+    (root / "tests" / "test_models.py").write_text("\n\n" + FILES["tests/test_models.py"])
+    _commit(repo, "move again")
+    ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert state() == before
+
+
+def test_the_order_check_compares_cases(graph, tmp_path, monkeypatch):
+    """Code run once for every case, credited to whichever case ran first (a cache filled lazily):
+    two runs in different orders credit it to different cases of the same test. It is setup they
+    share, so a change to it runs every test of the file -- not the one case a run credited."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    first = {T + "test_forward[a]": {"pkg/layers.py": {2}}, T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}
+    second = {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}, T + "test_forward[b]": {"pkg/layers.py": {2}}}
+    flagged = test_impact.mark_order_dependent(graph, first, second)
+    assert [f.rsplit(".", 1)[-1] for f in flagged["scope"]] == ["act(x)"], flagged
+    _edit(root, repo, "pkg/layers.py", "max(x, 0)", "max(x, 0) + 0")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert {T + "test_forward", T + "test_generated", T + "test_indirect", T + "test_plain"} <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("idx, n, form", [
+    ({0, 1, 2, 3, 300}, 400, "0-3,300"),        # a range list
+    (set(range(40)) - {5, 30, 31}, 40, "!5,30-31"),  # all but a few
+    ({1, 3, 5, 7, 9, 11, 13, 15}, 16, "xaaaa"),  # scattered: a bitmap
+    (set(), 3, ""),
+])
+def test_the_case_encoding_round_trips(idx, n, form):
+    assert test_impact._encode_cases(idx, n) == form
+    assert test_impact._decode_cases(form, n) == idx
+    assert test_impact._encode_cases(range(n), n) is None and test_impact._decode_cases(None, n) == set(range(n))
+
+
+def test_the_case_encoding_round_trips_any_set():
+    import random
+
+    rnd = random.Random(1229)
+    for n in (1, 2, 9, 10, 11, 64, 1200):
+        for _ in range(200):
+            idx = set(rnd.sample(range(n), rnd.randint(0, n)))
+            text = test_impact._encode_cases(idx, n)
+            assert test_impact._decode_cases(text, n) == idx, (n, idx, text)
+            assert text is None or len(text) <= n // 4 + 2
+
+
+def test_a_failed_case_stays_failed_until_a_run_of_it_passes(graph, tmp_path, monkeypatch):
+    _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases"
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}})  # [b] not rerun
+    assert graph.query(marks).result_set == [[True, ["b"]]]
+    test_impact.ingest_coverage(graph, {T + "test_forward[c]": {"pkg/models/m_c.py": {5}}}, failed=[T + "test_forward[c]"])
+    assert graph.query(marks).result_set == [[True, ["b", "c"]]]
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {"pkg/models/m_a.py": {5}} for m in "bc"})
+    assert graph.query(marks).result_set == [[False, None]]
+
+
+def test_a_list_of_another_runners_tests_selects_python_tests_whole(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    listing = tmp_path / "go.txt"
+    listing.write_text("pkg::TestX\n")
+    sel = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+    assert T + "test_forward" in sel["tests"] and not [t for t in sel["tests"] if "[" in t], sel
+
+
+def test_selected_tests_counts_what_runs_once():
+    units = {"t/a.py::test_p": ["t/a.py::test_p[1]", "t/a.py::test_p[2]", "t/a.py::test_p[3]"],
+             "t/a.py::test_q": ["t/a.py::test_q"], "t/b.py::test_r": ["t/b.py::test_r"]}
+    assert len(cli._selected_units(["t/a.py", "t/a.py::test_p"], units)) == 4          # a file, and a test in it
+    assert len(cli._selected_units(["t/a.py::test_p[2]", "t/b.py::test_r"], units)) == 2
+    assert len(cli._selected_units(["t/c.py::test_new", "t"], units)) == 6
+
+
+def test_a_failed_case_skipped_by_a_full_recording_stays_failed(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {"pkg/models/m_a.py": {5}} for m in "ac"},
+                                complete=True)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases").result_set == [[True, ["b"]]]
+    # it runs again by its id, not its test whole (not in `_cases` now; one removed names nothing)
+    _edit(root, repo, "pkg/layers.py", "max(x, 0)", "max(x, 0) + 0")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert sel["tests"][T + "test_forward[b]"] == ["failed last run"]
+
+
+def test_a_case_skipped_after_running_code_keeps_its_test_whole(graph, tmp_path, monkeypatch):
+    """A case that ran code, then skipped (an environment check inside the test): its coverage says
+    nothing of what it tests, so its test is selected whole."""
+    root, repo = _project(tmp_path)
+    test = root / "tests" / "test_models.py"
+    test.write_text(test.read_text().replace("    assert run(name, 3) > 3\n",
+                                             "    assert run(name, 3) > 3\n    if name == 'c':\n        pytest.skip('late')\n"))
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _record(graph, root, monkeypatch)
+    assert out.skipped_cases == [T + "test_forward[c]"]
+    test_impact.set_coverage_commit(graph, base)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert T + "test_forward" in sel["tests"] and T + "test_generated[b]" in sel["tests"], sel
+
+
+def test_a_failed_case_stays_failed_when_another_case_skips_after_running_code(graph, tmp_path, monkeypatch):
+    """A rerun whose test is kept whole (a case ran code, then skipped) clears no failure of a
+    case it did not run, nor of the case it skipped."""
+    _setup(graph, tmp_path, monkeypatch)
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t.last_failed"
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    run = {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "ac"}
+    test_impact.ingest_coverage(graph, run, skipped_cases=[T + "test_forward[c]"])  # [b] not rerun
+    assert graph.query(marks).result_set == [[True]]
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "ab"},
+                                skipped_cases=[T + "test_forward[b]"])  # [b] skipped: it passed nothing
+    assert graph.query(marks).result_set == [[True]]
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}})
+    assert graph.query(marks).result_set == [[False]]
