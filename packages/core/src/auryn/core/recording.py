@@ -117,6 +117,16 @@ def save(dest: str, saved: Saved) -> str:
     return path
 
 
+def discard(dest: str) -> None:
+    """Remove a recording `save` wrote in `dest`, if any: a rerun into the same folder that stops
+    before saving must not leave the earlier run's to be merged."""
+    for name in (FILE, FILE + ".part"):
+        try:
+            os.remove(os.path.join(dest, name))
+        except FileNotFoundError:
+            pass
+
+
 def load(src: str) -> Saved:
     """Read the recording `save` wrote in folder `src` (or the file itself)."""
     path = src if os.path.isfile(src) else os.path.join(src, FILE)
@@ -151,9 +161,9 @@ def find(paths: list[str]) -> list[str]:
             raise ValueError(f"{p}: no saved recording ({FILE}) in it or in its subfolders")
         # a subfolder without one is a shard whose run never finished: refused by `load`
         out += [s for s in subs if os.path.isdir(s)]
-    unique: dict[str, str] = {}
+    unique: dict[str, str] = {}  # by the file itself: a folder and its file are one recording
     for p in out:
-        unique.setdefault(os.path.abspath(p), p)
+        unique.setdefault(os.path.realpath(p if os.path.isfile(p) else os.path.join(p, FILE)), p)
     return sorted(unique.values())
 
 
@@ -161,7 +171,7 @@ def _durations(shards: list[test_collect.Collected]) -> dict[str, float]:
     """Each test's time across shards. A test whose cases the shards split (each listed others) took
     their sum -- when every shard listing a case of it timed it, as one run times a test only when
     every listed case of it was (`test_collect._family_times`). A test two shards both listed (run
-    twice) took the longer of their times."""
+    twice) took the longer of the times of the shards that listed and timed every case of it."""
     seen: dict[str, list[tuple[set[str], float | None]]] = {}  # test -> (cases listed, time) per shard
     for c in shards:
         per: dict[str, set[str]] = {}
@@ -173,8 +183,11 @@ def _durations(shards: list[test_collect.Collected]) -> dict[str, float]:
     for bare in sorted({t for c in shards for t in c.durations}):
         sets = [s for s, _ in seen[bare]]
         timed = [t for _, t in seen[bare] if t is not None]
-        if sum(map(len, sets)) != len(set().union(*sets)):  # a case listed twice: run twice
-            out[bare] = max(timed)
+        every = set().union(*sets)
+        if sum(map(len, sets)) != len(every):  # a case listed twice: run twice
+            whole = [t for s, t in seen[bare] if t is not None and s == every]
+            if whole:  # the longer of the runs that timed every case
+                out[bare] = max(whole)
         elif len(timed) == len(sets):
             out[bare] = sum(timed)
         # else a shard listing some of its cases didn't time them: unknown, as in one run

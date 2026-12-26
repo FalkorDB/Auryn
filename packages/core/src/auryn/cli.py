@@ -1211,6 +1211,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     if not found:
         raise click.ClickException(f"no test runner found in {root}: add {test_collect.CONFIG} (see `auryn coverage collect --help`)")
     log = lambda m: click.echo(m, err=True)  # noqa: E731
+    if save_dir and not dry_run:  # an earlier run's recording there: gone, so a run that dies leaves none
+        from auryn.core import recording
+
+        recording.discard(save_dir)
     tests = None
     if tests_from is not None:
         with click.open_file(tests_from) as fh:
@@ -1258,7 +1262,8 @@ def _save_recording(dest, res, root, found, only, clean, started_at, subset, sin
     names = [r.name for r in found]
     try:
         where = recording.save(dest, recording.Saved(
-            collected=res, commit=started_at, clean=clean, subset=subset, since=since,
+            collected=res, commit=started_at, clean=clean, subset=subset,
+            since=since and (_commit(root, since) or since),  # a commit, not a ref the merge may not have
             runners=[n for n in names if not only or n in only], all_runners=names, listed_any=listed_any))
     except OSError as e:
         raise click.ClickException(f"couldn't save the recording to {dest}: {e}") from e
@@ -1281,6 +1286,9 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
         if len(commits) > 1:
             raise ValueError("the shards ran on different commits (" + ", ".join(sorted(str(c) for c in commits))
                              + "): merge shards of one commit")
+        head, (ran_at,) = _commit(root, "HEAD"), commits
+        if head and ran_at and head != ran_at:  # their lines are that commit's, not this graph's code
+            raise ValueError(f"the shards ran on {ran_at}, this checkout is at {head}: merge on the shards' commit")
         since = {s.since for s in saved}
         if len(since) > 1 or len({s.subset for s in saved}) > 1:
             raise ValueError("the shards ran different selections (some with --tests or --since, some not)")

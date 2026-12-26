@@ -41,8 +41,12 @@ LIB = """\
 
     def case(n):
         if n > 1:
-            return "big"
+            return big()
         return "small"
+
+
+    def big():  # only one parameter case runs it
+        return "big"
 """
 
 CONFTEST = """\
@@ -193,7 +197,7 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     covers = {(_name(s), _name(d)) for s, d, _ in b["edges"]}
     # fixture users, the child process, and both shards' halves of the parametrized test survive
     assert {("test_fast", "shared"), ("test_slow", "shared"), ("test_child", "child"),
-            ("test_case", "case"), ("test_slow", "slow")} <= covers, covers
+            ("test_case", "case"), ("test_case", "big"), ("test_slow", "slow")} <= covers, covers
     tests = {_name(nid): p for nid, p in b["nodes"].items() if p.get("is_test")}
     assert set(tests) >= {"test_fast", "test_child", "test_skipped", "test_fails", "test_case", "test_slow",
                           "test_slow_alone"}
@@ -279,6 +283,12 @@ def test_merge_refuses_shards_of_different_commits_or_selections(monkeypatch, gr
         assert res.exit_code != 0 and why in res.output, res.output
     res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--merge", str(tmp_path / "a"), "--tests", "-"])
     assert res.exit_code != 0 and "--merge runs nothing" in res.output
+    # shards of another commit than the checkout's: their lines are not this code's
+    repo = git.Repo.init(str(tmp_path / "repo"), initial_branch="main")
+    repo.index.commit("x", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(tmp_path / "repo"), "--merge",
+                                       str(tmp_path / "a")])
+    assert res.exit_code != 0 and "this checkout is at" in res.output, res.output
 
 
 def test_the_saved_file_is_compact_deterministic_and_has_forward_slashes(tmp_path):
@@ -321,6 +331,12 @@ def test_merge_rules():
     # split cases add up; a test both shards ran takes the longer; a case listed but not timed: unknown
     assert m.durations == {"t.py::test_p": 1.5, "t.py::test_x": 2.0, "t.py::test_dup": 4.0}
     assert recording.merge([a, b]) == recording.merge([b, a])  # order-free
+    # a case both list: only a shard that listed and timed every case of the test times it
+    c = shard(listed=["t.py::test_o[1]"], durations={"t.py::test_o": 1.0})
+    d = shard(listed=["t.py::test_o[1]", "t.py::test_o[2]"])
+    assert "t.py::test_o" not in recording.merge([c, d]).durations
+    d.collected.durations = {"t.py::test_o": 0.5}
+    assert recording.merge([c, d]).durations["t.py::test_o"] == 0.5
     with pytest.raises(ValueError, match="its run failed"):
         recording.merge([a, shard(errors=["pytest: boom"])])
 
@@ -328,3 +344,10 @@ def test_merge_rules():
 def test_find_takes_a_folder_of_shard_folders(tmp_path):
     recording.save(str(tmp_path / "s" / "one"), recording.Saved(collected=test_collect.Collected()))
     assert recording.find([str(tmp_path / "s")]) == [str(tmp_path / "s" / "one")]
+    # a folder and its file, or a parent and the shard: one recording, read once
+    file = os.path.join(str(tmp_path / "s" / "one"), recording.FILE)
+    assert len(recording.find([str(tmp_path / "s"), file, str(tmp_path / "s" / "one")])) == 1
+    # a rerun into the same folder first drops the earlier recording: one that dies leaves none
+    recording.discard(str(tmp_path / "s" / "one"))
+    with pytest.raises(ValueError, match="no saved recording"):
+        recording.load(str(tmp_path / "s" / "one"))
