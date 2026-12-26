@@ -15,8 +15,8 @@ import os
 import re
 import signal
 import threading
-from bisect import bisect
 from collections.abc import Iterator
+from itertools import accumulate
 from typing import NamedTuple
 
 from auryn.core.docstrings import leading_comment_from_source
@@ -78,7 +78,8 @@ def _parse_deadline(max_seconds: int):
 
 
 _LINE_END = re.compile(rb"\r\n?|\n")
-_TRAILING_BYTE = re.compile(rb"[\x80-\xbf]")  # a UTF-8 character's bytes after its first
+_TRAILING_BYTES = bytes(range(0x80, 0xC0))  # the bytes of a UTF-8 character after its first
+_BLOCK = 1024  # bytes of a file whose trailing bytes are counted together
 
 
 def _line_starts(data: bytes) -> list[int]:
@@ -89,6 +90,10 @@ def _line_starts(data: bytes) -> list[int]:
 
 
 _MAX_SITE_CODE = 200  # chars of a module-scope call's source line kept for its CALLS edge
+
+
+def _count_trailing(data: bytes) -> int:
+    return len(data) - len(data.translate(None, _TRAILING_BYTES))
 
 
 class _Source:
@@ -107,8 +112,7 @@ class _Source:
         self._data = text.encode("utf-8")
         self._starts = _line_starts(self._data)
         self._lines = text.splitlines()  # reused by leading_comment (no keepends, matches docstrings)
-        # line -> where its characters' second and later bytes are; kept, as one line can hold many names
-        self._trailing: dict[int, list[int]] = {}
+        self._trailing: list[int] | None = None  # see _trailing_before
 
     def segment(self, node: ast.AST) -> str:
         end_lineno = getattr(node, "end_lineno", None)
@@ -124,12 +128,17 @@ class _Source:
 
     def character_column(self, line: int, col: int) -> int:
         """The column of the character that `col`, counted in UTF-8 bytes as `ast` does, falls in."""
-        trailing = self._trailing.get(line)
-        if trailing is None:
-            end = self._starts[line] if line < len(self._starts) else len(self._data)
-            trailing = [m.start() for m in _TRAILING_BYTE.finditer(self._data[self._starts[line - 1]:end])]
-            self._trailing[line] = trailing
-        return col - bisect(trailing, col)
+        start = self._starts[line - 1]
+        return col - (self._trailing_before(start + col + 1) - self._trailing_before(start))
+
+    def _trailing_before(self, offset: int) -> int:
+        """How many of the file's first `offset` bytes are trailing ones. The counts are kept per block,
+        as one line can hold many names (don't count it for each) or megabytes (don't keep every byte)."""
+        if self._trailing is None:
+            blocks = (self._data[i:i + _BLOCK] for i in range(0, len(self._data), _BLOCK))
+            self._trailing = [0, *accumulate(map(_count_trailing, blocks))]
+        block, rest = divmod(offset, _BLOCK)
+        return self._trailing[block] + _count_trailing(self._data[offset - rest:offset])
 
 
 def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | None = None) -> RawModule:

@@ -10,6 +10,7 @@ out-of-process type checker.
 from __future__ import annotations
 
 import signal
+import tracemalloc
 import unicodedata
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import pytest
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.python import ids, resolution
-from auryn.ingestors.python.file_parser import parse_module
+from auryn.ingestors.python.file_parser import _Source, parse_module
 from auryn.ingestors.python.jedi_engine import JediOracle, _callee_name, build_precomputed_oracle
 
 _SAMPLE = Path(__file__).resolve().parents[3] / "demo" / "python-ingestor" / "sample"
@@ -1346,3 +1347,15 @@ def test_name_columns_count_characters(newline):
     assert [name for name, _, _ in names] == ["run", "fn", "été", "b", "é", "c", "é", "b"]
     for name, line, col in names:
         assert any(lines[line - 1].startswith(name, start) for start in range(col - len(name) + 1, col + 1))
+
+
+def test_a_column_far_into_a_long_line_is_counted_without_keeping_every_byte():
+    line = "x = '" + "é中😀a" * 50_000 + "', fn"
+    source = _Source("# é\n" + line)
+    columns = {len(line[:column].encode()): column for column in (0, 5, 1_000, 123_456, len(line) - 1)}
+    tracemalloc.start()
+    try:
+        assert {col: source.character_column(2, col) for col in columns} == columns
+        assert tracemalloc.get_traced_memory()[1] < len(line)  # it is 4 bytes to a character at most
+    finally:
+        tracemalloc.stop()
