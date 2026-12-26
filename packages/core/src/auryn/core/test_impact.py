@@ -652,7 +652,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     everywhere: dict[str, Iterable[int]] | None = None, complete: bool = False,
                     project: str | None = None, durations: dict[str, float] | None = None,
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
-                    unrecorded: Iterable[str] | None = None) -> IngestReport:
+                    unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = ()) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -681,7 +681,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     `unrecorded` (runner ids, a parameter case's own): tests seen to start a process whose coverage
     wasn't recorded (`unrecorded_children`). A test (case) this coverage has lose its mark; one it
     hasn't, or ran skipped, keeps it. None: the coverage doesn't tell (a report read, not recorded
-    by `coverage collect`): the marks stay as they are."""
+    by `coverage collect`): the marks stay as they are.
+
+    `skipped_cases` (runner ids, a parameter case's own): cases skipped at run time. A test with one
+    that ran code before it skipped (it has coverage) is kept whole, not by case (`_case_of`): that
+    coverage is no account of what the case tests. One skipped before running any is unmeasured:
+    the plugin runs it whenever its test is selected by case."""
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
@@ -767,9 +772,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # them rebuilt whole: what each case ran before, and what this run adds -- an edge from before
     # without `_only` was every case of its time; one recorded before cases were kept, every case.
     case_list: dict[str, list[str]] = {}
+    skipped_in = {_PARAMS.sub("", r) for r in skipped_cases if r in coverage}  # (with no context: unmeasured)
     for n, node_runs in runs.items():
         this = [c for c, _ in node_runs]
-        if len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c in this):
+        if (len(ids_of[n] | set(known.get(n) or ())) == 1 and all(c is not None for c in this)
+                and not ids_of[n] & skipped_in):
             case_list[n] = sorted(set(this) | (set() if n in replaced else set(old_cases.get(n) or ())))
     rebuilt = sorted(n for n in case_list if n not in replaced)
     before: dict[str, dict[str, set[str] | None]] = defaultdict(dict)  # node -> function -> its cases (None: all)
@@ -3844,10 +3851,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
             "RETURN t.id, t.test_ids, t._cases, t._failed_cases").result_set:
         if in_project(tid, project):
-            ix = {c: i for i, c in enumerate(kept or ())}
-            only = (_encode_cases([ix[c] for c in failed_cases], len(ix))
-                    if failed_cases and all(c in ix for c in failed_cases) else None)
-            sel.add(by_case(tids, kept, only), "failed last run")
+            if cases and kept and failed_cases and len(tids or ()) == 1:  # the failed cases, by id
+                case_lists[tids[0]] = list(kept)  # (one since removed names nothing the runner has)
+                sel.add([f"{tids[0]}[{c}]" for c in failed_cases], "failed last run")
+            else:
+                sel.add(tids, "failed last run")
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")

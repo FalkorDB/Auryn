@@ -1222,7 +1222,7 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
-                                      unrecorded=res.unrecorded)
+                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:

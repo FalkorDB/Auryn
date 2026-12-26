@@ -124,7 +124,7 @@ def _record(graph, root, monkeypatch, skip_c=False):
     test_impact.mark_tests(graph, out.listed, str(root))
     test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True, failed=out.failed,
                                 unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded,
-                                durations=out.durations)
+                                durations=out.durations, skipped_cases=out.skipped_cases)
     monkeypatch.setenv("SKIP_C", "0")
     return out
 
@@ -389,8 +389,30 @@ def test_selected_tests_counts_what_runs_once():
 
 
 def test_a_failed_case_skipped_by_a_full_recording_stays_failed(graph, tmp_path, monkeypatch):
-    _setup(graph, tmp_path, monkeypatch)
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
     test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
     test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {"pkg/models/m_a.py": {5}} for m in "ac"},
                                 complete=True)
     assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases").result_set == [[True, ["b"]]]
+    # it runs again by its id, not its test whole (not in `_cases` now; one removed names nothing)
+    _edit(root, repo, "pkg/layers.py", "max(x, 0)", "max(x, 0) + 0")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert sel["tests"][T + "test_forward[b]"] == ["failed last run"]
+
+
+def test_a_case_skipped_after_running_code_keeps_its_test_whole(graph, tmp_path, monkeypatch):
+    """A case that ran code, then skipped (an environment check inside the test): its coverage says
+    nothing of what it tests, so its test is selected whole."""
+    root, repo = _project(tmp_path)
+    test = root / "tests" / "test_models.py"
+    test.write_text(test.read_text().replace("    assert run(name, 3) > 3\n",
+                                             "    assert run(name, 3) > 3\n    if name == 'c':\n        pytest.skip('late')\n"))
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _record(graph, root, monkeypatch)
+    assert out.skipped_cases == [T + "test_forward[c]"]
+    test_impact.set_coverage_commit(graph, base)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
+    assert T + "test_forward" in sel["tests"] and T + "test_generated[b]" in sel["tests"], sel
