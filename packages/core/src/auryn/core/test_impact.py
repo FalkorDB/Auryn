@@ -3126,6 +3126,37 @@ def _touches_module_state(expr, own: set[str], builtin_names: set[str], pytest_n
     return False
 
 
+def _replacing_definitions(old_text: str, new_text: str, spans: list[tuple[str, int, int]]) -> set[str]:
+    """Of the new side's new definitions (`spans`: qualified name, first line -- its first decorator's
+    --, last line), those beside old lines the change removed: a definition that replaces old lines (a
+    renamed helper, a statement turned into a test) is a change to what was there, whose tests must
+    run. Decided without the definitions: the new side with their lines taken out is compared with
+    the old side, blank lines aside, so how a diff aligns the lines they add (a new test above one
+    with the same decorator: the diff may match its decorator to the old test's, #1239) doesn't count."""
+    import bisect
+    import difflib
+
+    taken = sorted((first, last) for _, first, last in spans)
+    starts = [first for first, _ in taken]
+
+    def inside(ln: int) -> bool:
+        k = bisect.bisect_right(starts, ln) - 1
+        return k >= 0 and ln <= taken[k][1]
+
+    old_lines = [line for line in old_text.splitlines() if line.strip()]
+    rest = [(k + 1, line) for k, line in enumerate(new_text.splitlines()) if line.strip() and not inside(k + 1)]
+    # gap g: between rest[g - 1] and rest[g]; a definition sits in the gap its first line falls in
+    gaps = [bisect.bisect_left([ln for ln, _ in rest], first) for _, first, _ in spans]
+    out: set[str] = set()
+    matcher = difflib.SequenceMatcher(None, old_lines, [line for _, line in rest], autojunk=False)
+    for op, i1, i2, j1, j2 in matcher.get_opcodes():
+        # old lines removed between gaps j1 and j2 (a line edited in place is a change to its new
+        # text, reported on its own; more lines than replace them is a removal too)
+        if op == "delete" or (op == "replace" and i2 - i1 > j2 - j1):
+            out |= {qualname for (qualname, _, _), g in zip(spans, gaps) if j1 <= g <= j2}
+    return out
+
+
 def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions | None:
     """The module- and class-level functions new in a Python test module (a name the old side doesn't
     define), and which of them no existing test can see (#1239). Their decorators, defaults and
@@ -3179,17 +3210,12 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
                     todo += [(inner, c) for c in child.body]
         return out
 
-    import difflib
-
-    # the new side's lines the change only inserted: a definition that replaces old lines (a renamed
-    # helper, a statement turned into a test) is a change to what was there, whose tests must run
-    old_lines, new_lines = old_text.splitlines(), new_text.splitlines()
-    inserted = {k + 1 for k, line in enumerate(new_lines) if not line.strip()}
-    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
-        if op == "insert" or (op == "replace" and not any(x.strip() for x in old_lines[i1:i2])):
-            inserted.update(range(j1 + 1, j2 + 1))
     old_defs = {q for q, _ in _import_time_functions(old_tree, qualified=True)}
     old_classes, new_classes = set(classes(old_tree)), classes(new_tree)
+    replacing = _replacing_definitions(old_text, new_text, [
+        (qualname, min([fn.lineno] + [d.lineno for d in fn.decorator_list]), fn.end_lineno or fn.lineno)
+        for qualname, fn in _import_time_functions(new_tree, qualified=True)
+        if qualname not in old_defs and (not qualname.rpartition(".")[0] or qualname.rpartition(".")[0] in old_classes)])
     old_words = set(re.findall(r"\w+", old_text))
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                and any(a.name == "annotations" for a in n.names) for n in new_tree.body)
@@ -3280,7 +3306,7 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
             header += [p.annotation for p in params if p is not None and p.annotation is not None]
             header += [fn.returns] if fn.returns is not None else []
         ok = ((test or not owner) and not _IMPLICIT_NAME.match(name) and name not in old_words
-              and lines <= inserted)
+              and qualname not in replacing)
         safe = True
         for d in fn.decorator_list:
             ok &= (dotted(d.func if isinstance(d, ast.Call) else d) or "").startswith("pytest.mark.")
