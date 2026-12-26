@@ -757,20 +757,38 @@ def test_the_deleted_test_reader_keeps_what_it_cannot_rule_out():
         class TestD:
             pass
         TestD.test_attached = staticmethod(lambda: None)
+        class TestE:
+            class Inner:
+                pass
+        class TestF:
+            pass
+        def install():
+            TestF.test_installed = staticmethod(lambda: None)
+            TestE.Inner.test_deep = staticmethod(lambda: None)
+        from .unittest import TestCase as LocalCase
+        class TestL(LocalCase):
+            pass
         test_made = make()
         match os.name:
             case test_matched:
                 pass
         def test_plain(): pass
     ''')
-    tree = ast.parse(src)
-    scope = test_impact._python_scope(tree.body, test_impact._plain_bases(tree))
+    scope = test_impact._python_module_scope(ast.parse(src))
+    # a class named `object` of the module's own is a base like any other
+    rebound = ast.parse("class object:\n    def test_x(self): pass\nclass TestO(object):\n    pass\n")
+    assert test_impact._python_test_exists(test_impact._python_module_scope(rebound), ["TestO", "test_x"])
     keep = [["TestA", "test_one"], ["TestA", "TestInner", "test_deep"], ["TestB", "test_inherited"],
             ["TestC", "test_added"], ["TestChild", "test_shared"], ["TestP", "test_linux"], ["TestP", "test_windows"],
-            ["TestD", "test_attached"], ["test_cond"], ["test_made"], ["test_matched"], ["test_imported"],
+            ["TestD", "test_attached"], ["TestF", "test_installed"], ["TestE", "Inner", "test_deep"],
+            ["TestL", "test_inherited"], ["test_cond"], ["test_made"], ["test_matched"], ["test_imported"],
             ["test_plain"], ["TestA"], ["TestU", "test_u"]]
     drop = [["TestA", "test_gone"], ["TestA", "TestInner", "test_gone"], ["TestU", "test_gone"], ["test_gone"],
             ["TestGone", "test_x"]]
+    sel = test_impact.Selection()
+    sel.add([f"t.py::{'::'.join(p)}" for p in keep + drop], "x")
+    test_impact.drop_deleted_tests(sel, ["t.py"], {"t.py": src}.get)
+    assert sorted(sel.removed_tests) == sorted(f"t.py::{'::'.join(p)}" for p in drop), sel.removed_tests
     assert [p for p in keep if not test_impact._python_test_exists(scope, p)] == []
     assert [p for p in drop if test_impact._python_test_exists(scope, p)] == []
     assert test_impact._python_scope(ast.parse("from helpers import *\n").body, set()) is None
@@ -783,3 +801,9 @@ def test_the_deleted_test_reader_keeps_what_it_cannot_rule_out():
     # (a renamed test, on a graph that doesn't know it yet: its file, which pytest collects whatever it holds)
     assert sorted(sel.tests) == ["t.py", "t.py::mod.func", "t.py::test_plain[1]", "u.py::test_x"], sel.tests
     assert sorted(sel.removed_tests) == ["d[x]/t.py::test_gone[1]", "t.py::test_gone"] and sel.tests["t.py"] == ["new test"]
+    # a class renamed, its method kept: a new id, by its class too
+    sel = test_impact.Selection()
+    sel.add(["v.py::TestOld::test_live"], "x")
+    test_impact.drop_deleted_tests(sel, ["v.py"], {"v.py": "class TestNew:\n    def test_live(self): pass\n"}.get,
+                                   known=lambda: ["v.py::TestOld::test_live", "w.py::TestNew::test_live"])
+    assert sel.tests == {"v.py": ["new test"]}, sel.tests

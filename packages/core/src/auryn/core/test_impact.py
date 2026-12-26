@@ -4301,12 +4301,12 @@ def _plain_bases(tree) -> set[str]:
                 imports[a.asname or a.name.split(".")[0]].add(a.name if a.asname or "." not in a.name else a.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
             for a in node.names:
-                imports[a.asname or a.name].add(f"{node.module or ''}.{a.name}")
+                imports[a.asname or a.name].add(f"{'.' * (node.level or 0)}{node.module or ''}.{a.name}")
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             imports[node.name].add("")
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             imports[node.id].add("")
-    out = {"object"}
+    out = set() if "object" in imports else {"object"}
     if imports.get("unittest") == {"unittest"}:
         out.update(f"unittest.{b}" for b in _UNITTEST_BASES)
     out.update(n for n, how in imports.items() if len(how) == 1 and next(iter(how)) in
@@ -4346,8 +4346,6 @@ def _python_scope(body, plain: set[str], depth: int = 0):
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                     out[sub.id] = _OPEN
-                elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Store) and isinstance(sub.value, ast.Name):
-                    out[sub.value.id] = _OPEN  # `TestA.test_x = f`: TestA may have any test
                 elif isinstance(sub, ast.ExceptHandler) and sub.name:
                     out[sub.name] = _OPEN
                 for name in (getattr(sub, "name", None), getattr(sub, "rest", None)):
@@ -4362,6 +4360,23 @@ def _python_scope(body, plain: set[str], depth: int = 0):
             for case in node.cases:
                 stack.extend(case.body)
     return out
+
+
+def _python_module_scope(tree):
+    """`_python_scope` of a parsed module -- and a name an attribute is set on anywhere in it
+    (`TestA.test_x = f`, `TestA.Inner.test_x = f`, in a function it calls) may have any test."""
+    import ast
+
+    scope = _python_scope(tree.body, _plain_bases(tree))
+    if scope is not None:
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.Attribute) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+                root = sub
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in scope:
+                    scope[root.id] = _OPEN
+    return scope
 
 
 def _python_test_exists(scope, parts: list[str]) -> bool:
@@ -4388,7 +4403,8 @@ def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root
     ways this can't follow (a star import, `globals()`, a module `__getattr__`), keeps its ids.
 
     `known` (a function giving the runner ids the graph has, read only when needed): a file that
-    lost a selected test and is still there, defining a test function the graph doesn't know, is
+    lost a selected test and is still there, defining a test function (by its full id) the graph
+    doesn't know, is
     selected whole -- the test renamed, when the graph isn't synced to the new side yet (synced, it
     knows the new name). Its file, not a guessed id: pytest collects a file whatever it holds."""
     paths = {p for p in changed_paths if p.endswith(".py")}
@@ -4397,7 +4413,6 @@ def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root
     import ast
 
     scopes: dict[str, object] = {}
-    texts: dict[str, str] = {}
     lost: set[str] = set()  # files that lost a selected test and are still there
     for rid in list(sel.tests):
         path, _, rest = rid.partition("::")
@@ -4410,10 +4425,8 @@ def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root
             elif _DYNAMIC.search(text):
                 scopes[path] = None
             else:
-                texts[path] = text
                 try:
-                    tree = ast.parse(text)
-                    scopes[path] = _python_scope(tree.body, _plain_bases(tree))
+                    scopes[path] = _python_module_scope(ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError):
                     scopes[path] = None
         scope = scopes[path]
@@ -4428,9 +4441,20 @@ def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root
             if scope:
                 lost.add(path)
     if known is not None and lost:
-        have = {_PARAMS.sub("", r).rsplit("::", 1)[-1] for r in known() if r.split("::", 1)[0] in lost}
+        have = {_PARAMS.sub("", r) for r in known() if r.split("::", 1)[0] in lost}
         for path in sorted(lost):
-            names = set(re.findall(r"^\s*(?:async\s+)?def\s+(test\w*)", texts[path], re.M))
-            if names - have:
+            if any(r not in have for r in _python_test_ids(scopes[path], path)):
                 sel.add([path], "new test")
     return sel
+
+
+def _python_test_ids(scope, prefix: str) -> list[str]:
+    """Every `test*` function a module's (or class's) names define, by its full id (`prefix::Class::
+    test_x`), whether pytest would collect it or not: what the graph doesn't know is new."""
+    out = []
+    for name, value in scope.items():
+        if value is None and name.startswith("test"):
+            out.append(f"{prefix}::{name}")
+        elif isinstance(value, tuple):
+            out += _python_test_ids(value[0], f"{prefix}::{name}")
+    return out
