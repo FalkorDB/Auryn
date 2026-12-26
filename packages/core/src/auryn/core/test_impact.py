@@ -2706,7 +2706,7 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     function's whole signature counts, each parameter with its default and annotation. Under `from __future__ import
     annotations` an undecorated function's annotations are strings nothing evaluates. Compared as
     source with comments dropped (`ast.unparse`). The header's lines: its decorators to the line
-    before its body (its `def` line for a one-line function). None if the text doesn't parse."""
+    of its body's first statement, that one included. None if the text doesn't parse."""
     if text is None:
         return None
     import ast
@@ -2743,7 +2743,9 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
         first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
         body = fn.body[0]
         end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
-        out[qualname].append((what, list(range(first, max(end, fn.lineno + 1)))))
+        # (through the body's first line: a signature may end on it, `x=1): return x`; the
+        # fingerprint, not the line, tells a body edit there)
+        out[qualname].append((what, list(range(first, end + 1))))
     for defs in out.values():
         defs.sort(key=lambda d: d[1][0])  # in source order: the k-th definition of a name is matched to the k-th
     return out
@@ -2769,8 +2771,10 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
             touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges)]
             if not touched:
                 continue
-            if before is None or len(before) != len(defs):
-                changed = bool(what)  # nothing (sure) to compare with: all it evaluates is new
+            if before is None:
+                changed = bool(what)  # nothing to compare with: all it evaluates is new
+            elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
+                changed = bool(what) or any(w for w, _ in before)
             else:
                 changed = what != before[k][0]
             if changed:

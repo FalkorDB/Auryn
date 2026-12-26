@@ -200,9 +200,9 @@ def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, 
     # (the module's own import-time code changed too: every test running it)
     assert _tests_for(monkeypatch, graph, root, base, head) == {"tests/test_typed.py::test_typed",
                                                                "tests/test_typed.py::test_peer"}
-    assert test_impact._python_definitions(TYPED)["typed"] == [((), [4])]  # strings nothing reads
+    assert test_impact._python_definitions(TYPED)["typed"] == [((), [4, 5])]  # strings nothing reads
     assert test_impact._python_definitions(TYPED.replace("from __future__ import annotations\n", ""))["typed"] == [
-        ((("annotation", "int"), ("returns", "int")), [3])]
+        ((("annotation", "int"), ("returns", "int")), [3, 4])]
 
 
 @pytest.mark.parametrize("old, new, changed", [
@@ -226,9 +226,12 @@ def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, 
     ("@d\ndef f(x: int, y):\n    return x\n", "@d\ndef f(x, y: int):\n    return x\n", 1),
     ("if C:\n    def f(x=1 / 0):\n        return x\nelse:\n    def f(y=abs(2)):\n        return y\n",
      "if C:\n    def f(x=1 / 0):\n        return x\nelse:\n    def f(y=1 / 0):\n        return y\n", 5),
+    # a signature ending on its body's line; a definition added beside one that lost its evaluated default
+    ("def f(\n    x): return x\n", "def f(\n    x=1 / 0): return x\n", 1),
+    ("def f(x=abs):\n    return x\n", "def f(x=None):\n    return x\n\n\ndef f(x=None):\n    return x\n", 1),
 ], ids=["annotation-made-default", "comment-in-default", "decorated-literal", "new-function-evaluating",
         "new-function-literal", "method", "one-line-body", "set-call", "decorated-annotation-moved",
-        "same-name-in-order"])
+        "same-name-in-order", "inline-body-signature", "definition-added"])
 def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, new, changed):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side).mkdir()
