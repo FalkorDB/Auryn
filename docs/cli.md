@@ -474,7 +474,7 @@ Read like `always`.
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
 no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
-decorators, default values and evaluated annotations count: they run at import), and the tests under the
+decorators and its non-literal default values and annotations count: they run at import), and the tests under the
 folder of a changed config/data file (every test for one at the top of the repository), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,

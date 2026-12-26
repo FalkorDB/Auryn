@@ -29,7 +29,8 @@ def register(f):
     return wrapper
 
 
-def called(x, scale=2):
+def called(x, scale=abs(2)):
+    x += 0
     return x * scale
 
 
@@ -139,12 +140,12 @@ def _change(root, repo, rel, old, new):
 
 
 @pytest.mark.parametrize("old, new", [
-    ("def called(x, scale=2):", "def called(x, scale=1/0):"),        # a default no test reads
+    ("def called(x, scale=abs(2)):", "def called(x, scale=1/0):"),   # a default no test reads
     ("@register\ndef decorated(", "@functools.lru_cache(maxsize=1)\ndef decorated("),  # a decorator
     ("    flag=True,\n", "    flag=False,\n"),                         # a signature over several lines
     ("def other(x: int):", "def other(x: float):"),                    # an annotation Python evaluates
     ("@register\n", ""),                                               # a decorator removed
-    ("def called(x, scale=2):", "def called(x, scale):"),              # a default removed
+    ("def called(x, scale=abs(2)):", "def called(x, scale):"),         # a default removed
 ], ids=["default", "decorator", "multi-line-signature", "annotation", "decorator-removed", "default-removed"])
 def test_a_header_edit_selects_every_test_running_the_modules_code(monkeypatch, graph, project, old, new):
     """(A decorator is above the `def` line a function's span starts on: outside any function
@@ -154,6 +155,23 @@ def test_a_header_edit_selects_every_test_running_the_modules_code(monkeypatch, 
     # the tests that never call the edited function too (test_other, test_body) -- not those of
     # modules that don't import it
     assert _tests_for(monkeypatch, graph, root, base, head) == LIB_TESTS
+
+
+@pytest.mark.parametrize("old, new, test", [
+    ("    return x * scale\n", "    return x * scale + 0\n", "called"),  # the body
+    ("    x += 0\n", "", "called"),                    # a body line deleted (its range: the line before)
+    ("def body(x):", "def body(x=1):", "body"),        # a literal default: nothing to run at import
+    ("def body(x):", "def body(y):", "body"),          # a renamed parameter
+], ids=["body", "body-line-deleted", "literal-default", "renamed-parameter"])
+def test_a_change_the_header_does_not_evaluate_selects_the_callers(monkeypatch, graph, project, old, new, test):
+    root, repo, base, _ = project
+    head = _change(root, repo, "pkg/lib.py", old, new)
+    want = {f"tests/test_{test}.py::test_{test}"}
+    if new == "def body(y):":
+        repo.git.reset("--hard", base)
+        head = _change(root, repo, "pkg/lib.py", "def body(x):\n    \"\"\"Doc.\"\"\"\n    return x",
+                       "def body(y):\n    \"\"\"Doc.\"\"\"\n    return y")
+    assert _tests_for(monkeypatch, graph, root, base, head) == want
 
 
 def test_a_body_or_docstring_edit_stays_narrow(monkeypatch, graph, project):
@@ -182,15 +200,41 @@ def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, 
     # (the module's own import-time code changed too: every test running it)
     assert _tests_for(monkeypatch, graph, root, base, head) == {"tests/test_typed.py::test_typed",
                                                                "tests/test_typed.py::test_peer"}
-    assert test_impact._python_definition_lines(TYPED.replace("from __future__ import annotations\n", "")) == {3}
-    assert test_impact._python_definition_lines(TYPED) == set()
+    assert test_impact._python_definitions(TYPED)["typed"] == [((), [4])]  # strings nothing reads
+    assert test_impact._python_definitions(TYPED.replace("from __future__ import annotations\n", ""))["typed"] == [
+        ((("annotation", "int"), ("returns", "int")), [3])]
+
+
+@pytest.mark.parametrize("old, new, changed", [
+    # a deferred annotation made a default: evaluated now (the change is on the line above the expression)
+    ("from __future__ import annotations\n\n\ndef f(\n    x: (\n        1 / 0\n    ),\n):\n    return x\n",
+     "from __future__ import annotations\n\n\ndef f(\n    x=(\n        1 / 0\n    ),\n):\n    return x\n", 4),
+    # a comment inside a default: the same code
+    ("def f(\n    x=(\n        # a\n        len,\n    ),\n):\n    return x\n",
+     "def f(\n    x=(\n        # b\n        len,\n    ),\n):\n    return x\n", None),
+    # a decorated function: a decorator may read the signature, so a literal default counts
+    ("@d\ndef f(x=1):\n    return x\n", "@d\ndef f(x=2):\n    return x\n", 1),
+    # a new function's decorator or evaluated default counts; a bare `def` doesn't
+    ("X = 1\n", "X = 1\n\n\ndef g(x=print()):\n    return x\n", 4),
+    ("X = 1\n", "X = 1\n\n\ndef g(x=None):\n    return x\n", None),
+    # a method, by its qualified name; a one-line function's body edit isn't its header's
+    ("class C:\n    def m(self, x=len):\n        return x\n", "class C:\n    def m(self, x=abs):\n        return x\n", 2),
+    ("def f(x=len): return 1\n", "def f(x=len): return 2\n", None),
+], ids=["annotation-made-default", "comment-in-default", "decorated-literal", "new-function-evaluating",
+        "new-function-literal", "method", "one-line-body"])
+def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, new, changed):
+    for side, text in (("old", old), ("new", new)):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(text)
+    ranges = [(1, len(new.split("\n")))]  # every line: the code tells what changed, not the diff (the first header line)
+    assert test_impact._definition_change("m.py", ranges, str(tmp_path / "new"), str(tmp_path / "old")) == changed
 
 
 def test_a_header_edit_selects_the_same_once_the_graph_is_resynced(monkeypatch, graph, project):
     """The pull-request job ingests the change into the graph before asking (incremental): the same
     tests as from the base commit's graph."""
     root, repo, base, cache = project
-    head = _change(root, repo, "pkg/lib.py", "def called(x, scale=2):", "def called(x, scale=1/0):")
+    head = _change(root, repo, "pkg/lib.py", "def called(x, scale=abs(2)):", "def called(x, scale=1/0):")
     before = _tests_for(monkeypatch, graph, root, base, head)
     ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off",
                              cache_root=cache)

@@ -19,7 +19,7 @@ with coverage, keeps the map fresh.
   * a changed function no test covers yet (new, renamed, or never run): the tests known to run its
     nearest callers in the graph -- a new call path (`f` now calls new `g`) is found the same way;
   * a change outside any function (module-level code, a Go `var` initializer), or to what a
-    Python function's header evaluates at import (a default value, an annotation): the tests that
+    Python function's header evaluates at import (a non-literal default, an annotation): the tests that
     cover any function of that file;
   * a change to setup shared by a class's or module's tests (see `mark_order_dependent`): every
     test of the files it is credited to, the ones no coverage run saw (skipped, or whose body ran
@@ -2675,89 +2675,101 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
     return out
 
 
-def _import_time_functions(tree):
+def _import_time_functions(tree, qualified: bool = False):
     """The functions of a module or a class body (at any depth of blocks: `if TYPE_CHECKING:`,
     try, match, ...): those whose headers run at import. A function defined inside another runs
-    its header when that one is called -- at import, if it is called then."""
+    its header when that one is called -- at import, if it is called then. `qualified`: (its
+    qualified name, `Class.method`, the function) instead."""
     import ast
 
-    todo = list(tree.body)
+    todo = [("", n) for n in tree.body]
     while todo:
-        node = todo.pop()
+        prefix, node = todo.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield node
+            yield (prefix + node.name, node) if qualified else node
             continue
         # a class body, and a block at module or class level
+        inner = prefix + node.name + "." if isinstance(node, ast.ClassDef) else prefix
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.stmt):
-                todo.append(child)
+                todo.append((inner, child))
             elif isinstance(child, (ast.excepthandler, ast.match_case)):
-                todo += child.body
+                todo += [(inner, c) for c in child.body]
 
 
-def _python_definition_lines(text: str | None) -> set[int]:
-    """The lines of a Python file's function headers (see _python_header_lines) holding code
-    Python evaluates where the function is defined, at import: its decorators, its default values
-    and its annotations -- not a bare `def name(a, b):`, which only binds the name. Under
-    `from __future__ import annotations` an annotation is a string nothing evaluates, unless a
-    decorator reads it (singledispatch, pydantic, typer): there, only a decorated function's count.
-    A lambda in a header counts too (more, never less: module-level code may call it at import)."""
-    if not text:
-        return set()
+def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[int]]]] | None:
+    """{a module- or class-level function's qualified name: [(what its header evaluates at import,
+    the lines of its header)]} -- a list, as two branches of an `if` may define one name. What a
+    header evaluates: its decorators, and the default values and annotations that can do anything
+    at import -- not a literal (`2`, `None`, `"Foo"`, `(1, 2)`), which can neither fail nor reach
+    other code, unless a decorator may read the signature (pydantic, typer, FastAPI): on a
+    decorated function every default and annotation counts. Under `from __future__ import
+    annotations` an undecorated function's annotations are strings nothing evaluates. Compared as
+    source with comments dropped (`ast.unparse`). The header's lines: its decorators to the line
+    before its body (its `def` line for a one-line function). None if the text doesn't parse."""
+    if text is None:
+        return None
     import ast
 
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
-        return set()
+        return None
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                and any(a.name == "annotations" for a in n.names) for n in tree.body)
-    out: set[int] = set()
-    for fn in _import_time_functions(tree):
-        a = fn.args
-        exprs = [*fn.decorator_list, *a.defaults, *(d for d in a.kw_defaults if d is not None)]
-        if not lazy or fn.decorator_list:
+
+    def counts(e, decorated: bool) -> bool:
+        if decorated:
+            return True
+        try:
+            ast.literal_eval(e)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return True
+        return False
+
+    out: dict[str, list[tuple[tuple, list[int]]]] = defaultdict(list)
+    for qualname, fn in _import_time_functions(tree, qualified=True):
+        a, decorated = fn.args, bool(fn.decorator_list)
+        evaluated = [("decorator", d) for d in fn.decorator_list]
+        evaluated += [("default", d) for d in (*a.defaults, *a.kw_defaults) if d is not None]
+        if not lazy or decorated:
             params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
-            exprs += [p.annotation for p in params if p is not None and p.annotation is not None]
-            exprs += [fn.returns] if fn.returns is not None else []
-        for e in exprs:
-            out.update(range(e.lineno, (e.end_lineno or e.lineno) + 1))
+            evaluated += [("annotation", p.annotation) for p in params if p is not None and p.annotation is not None]
+            evaluated += [("returns", fn.returns)] if fn.returns is not None else []
+        what = tuple((role, ast.unparse(e)) for role, e in evaluated if counts(e, decorated))
+        first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
+        body = fn.body[0]
+        end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
+        out[qualname].append((what, list(range(first, max(end, fn.lineno + 1)))))
     return out
 
 
 def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root) -> int | None:
-    """The first line (new side) of a change to code a Python function's header evaluates at
-    import (_python_definition_lines), on either side of the change: a decorator, a default, an
-    annotation edited, added or removed. Only within `ranges` (the code changes code_changes kept;
-    a deletion's range is the line before it), and never a comment or blank line inside such an
-    expression. None if there is no such change, or no text to tell."""
+    """The first changed line (new side) of a Python function header whose code evaluated at import
+    (_python_definitions) differs from before: a decorator, a default value or an annotation edited,
+    added or removed, or a new function's. A header the ranges touch whose evaluated code is the
+    same (a renamed parameter, a literal default, a comment, the line before a deletion) is the
+    function's own change. Without the old side, any touched header that evaluates code counts.
+    None if there is no such change, or no text to tell."""
     if not path.endswith(".py") or source_root is None:
         return None
-    new = _read(source_root, path)
+    new = _python_definitions(_read(source_root, path))
     if new is None:
         return None
-
-    def in_ranges(lines: Iterable[int]) -> bool:
-        return any(lo <= ln <= hi for ln in lines for lo, hi in ranges)
-
-    hits = [ln for ln in _python_definition_lines(new) - (inert_lines(path, new) or set()) if in_ranges((ln,))]
-    if hits:
-        return min(hits)
-    old = _read(old_root, path) if old_root is not None else None
-    if old is None or old == new:
-        return None
-    gone = _python_definition_lines(old) - (inert_lines(path, old) or set())
-    if not gone:
-        return None
-    import difflib
-
-    a, b = old.split("\n"), new.split("\n")
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        # the new lines in their place, or for a deletion the lines around it
-        where = range(j1 + 1, j2 + 1) if j2 > j1 else (j1, j1 + 1)
-        if tag != "equal" and any(i + 1 in gone for i in range(i1, i2)) and in_ranges(where):
-            return min(max(j1, 1) if j2 == j1 else j1 + 1, len(b))  # the header the old lines were part of
-    return None
+    old = _python_definitions(_read(old_root, path)) if old_root is not None else None
+    found: list[int] = []
+    for qualname, defs in new.items():
+        for what, lines in defs:
+            touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges)]
+            if not touched:
+                continue
+            if old is None or qualname not in old:  # nothing to compare with: all it evaluates is new
+                changed = bool(what)
+            else:
+                changed = what not in [w for w, _ in old[qualname]]
+            if changed:
+                found.append(touched[0])
+    return min(found) if found else None
 
 
 def _docstring_lines(path: str, text: str | None) -> set[int]:
