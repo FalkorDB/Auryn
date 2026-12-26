@@ -365,6 +365,27 @@ def unused_2(
     a=1,
 ):
     return a
+
+
+def configure(
+    callback=lambda: 7,
+):
+    return callback
+"""
+
+SEEDING = """\
+def seed():
+    return 5
+"""
+
+INIT_TESTS = """\
+from pkg import seeding
+
+SEED = seeding.seed()  # at collection: this module's tests' (a child importing it runs it too)
+
+
+def test_init():
+    assert SEED == 5
 """
 
 SCRIPT = """\
@@ -390,17 +411,32 @@ import sys
 
 def _child(q):
     from pkg import wide
+    assert wide.configure()() == 7  # a default lambda, called
     q.put(wide.used(1))
 
 
-def test_spawn_wide():
+def _init_child(q):
+    from tests import test_init
+    q.put(test_init.SEED)
+
+
+def _spawn(target):
     ctx = multiprocessing.get_context("spawn")
     q = ctx.Queue()
-    p = ctx.Process(target=_child, args=(q,))
+    p = ctx.Process(target=target, args=(q,))
     p.start()
     got = q.get(timeout=60)
     p.join()
-    assert got == 4 and p.exitcode == 0
+    assert p.exitcode == 0
+    return got
+
+
+def test_spawn_wide():
+    assert _spawn(_child) == 4
+
+
+def test_spawn_init():
+    assert _spawn(_init_child) == 5
 
 
 def test_script():
@@ -414,7 +450,9 @@ W = "tests/test_wide.py::"
 def _wide_project(tmp_path):
     root = tmp_path / "proj"
     for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/wide.py": WIDE,
-                      "tools/__init__.py": "", "tools/script.py": SCRIPT, "tests/__init__.py": "", "tests/test_wide.py": WIDE_TESTS}.items():
+                      "tools/__init__.py": "", "tools/script.py": SCRIPT, "tests/__init__.py": "", "tests/test_wide.py": WIDE_TESTS,
+                      "pkg/seeding.py": SEEDING, "conftest.py": "import pkg.seeding\n",
+                      "tests/test_init.py": INIT_TESTS}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -440,6 +478,11 @@ def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
         assert _line(WIDE, snippet) not in spawned, snippet
     # a module only the child imports: its own load-time code is still the test's (its Module node)
     assert _line(WIDE, "LIMIT = 10") in spawned
+    assert _line(WIDE, "callback=lambda: 7,") in spawned  # a lambda in a header runs as it's called
+    # what one test module's import ran at collection is its tests'; a child importing that module
+    # runs it as well, for the test that started the child
+    assert 2 in out.coverage[W.replace("test_wide", "test_init") + "test_init"]["pkg/seeding.py"]
+    assert 2 in out.coverage[W + "test_spawn_init"]["pkg/seeding.py"]
     script = out.coverage[W + "test_script"]
     # a script's body runs because the test runs it: its Module node is the test's, its unused function isn't
     assert {_line(SCRIPT, "TOTAL = wide.used(1)"), _line(SCRIPT, "print(TOTAL)")} <= script["tools/script.py"]
@@ -458,12 +501,14 @@ def test_a_change_to_a_function_a_child_only_imports_selects_no_test(monkeypatch
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     _record(graph, root)
-    wide = root / "pkg" / "wide.py"
-    for old, new, want in [("return x * scale", "return x * scale * 2", set()),
-                           ("return batch_size", "return batch_size + 1", set()),
-                           ("return x if flag else -x", "return -x if flag else x", set()),
-                           ("return x + 1", "return x + 2", {W + "test_spawn_wide", W + "test_script"})]:
-        wide.write_text(wide.read_text().replace(old, new))
+    both = {W + "test_spawn_wide", W + "test_script"}
+    for rel, old, new, want in [("wide", "return x * scale", "return x * scale * 2", set()),
+                                ("wide", "return batch_size", "return batch_size + 1", set()),
+                                ("wide", "return x if flag else -x", "return -x if flag else x", set()),
+                                ("wide", "return x + 1", "return x + 2", both),
+                                ("seeding", "return 5", "return 6", {W + "test_spawn_init", "tests/test_init.py::test_init"})]:
+        f = root / "pkg" / f"{rel}.py"
+        f.write_text(f.read_text().replace(old, new))
         head = _commit(repo, old)
         sel = _tests_for(monkeypatch, graph, root, base, head)
         assert set(sel["tests"]) == want and not sel["run_all"], (old, sel)
