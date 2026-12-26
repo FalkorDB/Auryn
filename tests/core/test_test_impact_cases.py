@@ -416,3 +416,19 @@ def test_a_case_skipped_after_running_code_keeps_its_test_whole(graph, tmp_path,
     _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
     sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
     assert T + "test_forward" in sel["tests"] and T + "test_generated[b]" in sel["tests"], sel
+
+
+def test_a_failed_case_stays_failed_when_another_case_skips_after_running_code(graph, tmp_path, monkeypatch):
+    """A rerun whose test is kept whole (a case ran code, then skipped) clears no failure of a
+    case it did not run, nor of the case it skipped."""
+    _setup(graph, tmp_path, monkeypatch)
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t.last_failed"
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    run = {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "ac"}
+    test_impact.ingest_coverage(graph, run, skipped_cases=[T + "test_forward[c]"])  # [b] not rerun
+    assert graph.query(marks).result_set == [[True]]
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {f"pkg/models/m_{m}.py": {5}} for m in "ab"},
+                                skipped_cases=[T + "test_forward[b]"])  # [b] skipped: it passed nothing
+    assert graph.query(marks).result_set == [[True]]
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}})
+    assert graph.query(marks).result_set == [[False]]

@@ -772,6 +772,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # them rebuilt whole: what each case ran before, and what this run adds -- an edge from before
     # without `_only` was every case of its time; one recorded before cases were kept, every case.
     case_list: dict[str, list[str]] = {}
+    skipped_cases = list(skipped_cases)
     skipped_in = {_PARAMS.sub("", r) for r in skipped_cases if r in coverage}  # (with no context: unmeasured)
     for n, node_runs in runs.items():
         this = [c for c, _ in node_runs]
@@ -798,10 +799,23 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # a case that failed before and didn't run now (a part of the cases rerun, or it was skipped)
     # still failed: it runs again until a run of it passes -- a case since removed then names no
     # test the runner has, which the plugin and the runner's list leave out
-    for n in case_list:
-        rerun = {c for c, _ in runs[n]}
-        left = old_failed.get(n, set()) - rerun
-        if left and failed_cases.get(n, set()) is not None:
+    # -- and a case skipped now passed nothing; so too for a test whose cases aren't kept now (a
+    # case ran code, then skipped)
+    skipped_now: dict[str, set[str]] = defaultdict(set)
+    for r in skipped_cases:
+        if (n := node_of.get(_PARAMS.sub("", r))) is not None and (c := _case_of(r)) is not None:
+            skipped_now[n].add(c)
+    for n in old_failed:
+        if n not in ids_of:
+            continue
+        left = old_failed[n] - ({c for c, _ in runs.get(n, ())} - skipped_now[n])
+        if not left:
+            continue
+        if n not in case_list:
+            if n not in failing:  # (failing now, its test failed whole: kept so)
+                failed_cases[n] = left
+                failing.add(n)
+        elif failed_cases.get(n, set()) is not None:
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
