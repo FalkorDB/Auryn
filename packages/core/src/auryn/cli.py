@@ -1601,6 +1601,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
+    if not sel.run_all:  # a test the change deleted: the runner would refuse its id
+        test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
+                                       known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:

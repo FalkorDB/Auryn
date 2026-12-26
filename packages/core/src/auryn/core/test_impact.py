@@ -4280,3 +4280,130 @@ def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
             sel.not_listed.append(rid)
             del sel.tests[rid]
     return sel
+
+
+# Python test ids (`path::Class::test_x[case]`) the change deleted: the runner would refuse them
+# (`pytest <ids>` stops with "not found", running nothing). Read from the new side of the change.
+_OPEN = object()  # a name bound some way that may hold tests (an import, an assignment): never dropped
+_DYNAMIC = re.compile(r"\b(globals|setattr|exec|locals)\s*\(|__getattr__")
+_PLAIN_BASES = {"object", "TestCase", "unittest.TestCase", "IsolatedAsyncioTestCase",
+                "unittest.IsolatedAsyncioTestCase"}
+
+
+def _python_scope(body, depth: int = 0):
+    """The names a module or class body binds, as `drop_deleted_tests` reads them: a function -> None,
+    a class -> (its own scope, whether it may have tests it doesn't define: a base of its own, a
+    metaclass, a decorator outside pytest), anything else -> `_OPEN`. None when a star import
+    may bind any name."""
+    import ast
+
+    blocks = (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
+              *[getattr(ast, n) for n in ("TryStar",) if hasattr(ast, n)])
+    out: dict = {}
+    stack = list(body)
+    while stack:
+        node = stack.pop(0)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.setdefault(node.name, None)
+        elif isinstance(node, ast.ClassDef):
+            inner = _python_scope(node.body, depth + 1) if depth < 8 else None
+            bases = {ast.unparse(b) for b in node.bases}
+            open_ = (inner is None or not bases <= _PLAIN_BASES or bool(node.keywords)
+                     or any(not ast.unparse(d).startswith("pytest.") for d in node.decorator_list))
+            out[node.name] = (inner or {}, open_)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                if a.name == "*":
+                    return None
+                out[a.asname or a.name.split(".")[0]] = _OPEN
+        else:  # any other statement: each name it stores (an assignment, a loop, `with`, `:=`, `except`)
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    out[sub.id] = _OPEN
+        if isinstance(node, blocks):
+            for part in ("body", "orelse", "finalbody"):
+                stack.extend(getattr(node, part, None) or ())
+            for h in getattr(node, "handlers", None) or ():
+                stack.extend(h.body)
+        elif hasattr(ast, "Match") and isinstance(node, getattr(ast, "Match")):
+            for case in node.cases:
+                stack.extend(case.body)
+    return out
+
+
+def _python_test_exists(scope, parts: list[str]) -> bool:
+    """Whether `parts` (an id's names after its path, its case dropped) may name a test of a
+    module whose names are `scope` (`_python_scope`): False only when the module, or a class of it
+    that can have no tests it doesn't define, plainly lacks it."""
+    for i, name in enumerate(parts):
+        if scope is None or name not in scope:
+            return scope is None
+        value = scope[name]
+        if value is _OPEN or value is None:  # bound some other way, or a function: what pytest runs
+            return True
+        scope, open_ = value
+        if open_ and i + 1 < len(parts) and parts[i + 1] not in scope:
+            return True  # inherited, or added: not this file's to tell
+    return True
+
+
+def _python_tests_in(scope, path: str) -> list[str]:
+    """The ids pytest collects by default (`test*` functions, `Test*` classes' `test*` methods) a
+    module whose names are `scope` defines."""
+    out = []
+    for name, value in (scope or {}).items():
+        if value is None and name.startswith("test"):
+            out.append(f"{path}::{name}")
+        elif isinstance(value, tuple) and name.startswith("Test"):
+            out += [f"{path}::{name}::{m}" for m, v in value[0].items() if v is None and m.startswith("test")]
+    return out
+
+
+def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root,
+                       known=None) -> Selection:
+    """Python test ids of the selection whose file, or test, the change deleted: read from the new
+    side (`source_root`, as `select_tests` reads it), only for the files the change touched. Such an
+    id is reported (`removed_tests`), not passed on. A file that doesn't parse, or binds names in
+    ways this can't follow (a star import, `globals()`, a module `__getattr__`), keeps its ids.
+
+    `known` (a function giving the runner ids the graph has, read only when needed): a file that lost a selected test and is still there
+    has its tests the graph doesn't know selected as new -- the test renamed, when the graph isn't
+    synced to the new side yet (synced, it knows the new name)."""
+    paths = {p for p in changed_paths if p.endswith(".py")}
+    if not paths or source_root is None:
+        return sel
+    import ast
+
+    scopes: dict[str, object] = {}
+    lost: set[str] = set()  # files that lost a selected test and are still there
+    for rid in list(sel.tests):
+        path, _, rest = _PARAMS.sub("", rid).partition("::")
+        if path not in paths:
+            continue
+        if path not in scopes:
+            text = _read(source_root, path)
+            if text is None:
+                scopes[path] = False  # the file is gone
+            elif _DYNAMIC.search(text):
+                scopes[path] = None
+            else:
+                try:
+                    scopes[path] = _python_scope(ast.parse(text).body)
+                except (SyntaxError, ValueError, RecursionError):
+                    scopes[path] = None
+        scope = scopes[path]
+        parts = rest.split("::") if rest else []
+        if any(not p.isidentifier() for p in parts):  # a doctest's (`path::mod.func`), or another plugin's
+            continue
+        if scope is False or (parts and not _python_test_exists(scope, parts)):
+            del sel.tests[rid]
+            sel.removed_tests.setdefault(rid, [])
+            if rid == _PARAMS.sub("", rid):
+                sel.measured_cases.pop(rid, None)
+            if scope:
+                lost.add(path)
+    if known is not None and lost:
+        have = {_PARAMS.sub("", r) for r in known()}
+        for path in sorted(lost):
+            sel.add([r for r in _python_tests_in(scopes[path], path) if r not in have], "new test")
+    return sel

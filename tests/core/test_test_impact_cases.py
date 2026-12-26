@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 
 import git
 import pytest
@@ -628,3 +629,132 @@ def test_a_list_naming_a_test_and_one_of_its_cases_keeps_every_case(graph, tmp_p
                                 + [T + "test_forward", T + "test_forward[a]"]) + "\n")
     sel = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
     assert T + "test_forward" in sel["tests"] or T + "test_forward[b]" in sel["tests"], sel
+
+
+def _run_ids(root, ids):
+    """The job's `pytest <ids>`, as a runner without the plugin runs a selection: it stops with
+    "not found" (exit 4), running nothing, on an id the change deleted."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_", "COV_"))}
+    res = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *ids], cwd=root,
+                         env={**env, "SKIP_C": "0"}, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_a_test_deleted_or_renamed_in_the_change_is_not_selected(graph, tmp_path, monkeypatch):
+    """#1242: an id the change deleted is reported as removed, not passed on -- even one selected
+    for another reason (it failed last run); the renamed test is selected as new."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_plain": {"pkg/models/m_a.py": {5}}}, failed=[T + "test_plain"])
+    _edit(root, repo, "tests/test_models.py", "def test_plain():", "def test_plain_renamed():")
+    sel = _tests_for(monkeypatch, graph, root, base)
+    assert T + "test_plain" not in sel["tests"] and T + "test_plain" in sel["removed_tests"], sel
+    assert sel["tests"].get(T + "test_plain_renamed") == ["new test"], sel
+    _run_ids(root, sorted(sel["tests"]))
+    # the graph synced to the new side (as the GitHub Action does): the new name, not the old
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    synced = _tests_for(monkeypatch, graph, root, base)
+    assert T + "test_plain_renamed" in synced["tests"] and T + "test_plain" not in synced["tests"], synced
+    _run_ids(root, sorted(synced["tests"]))
+    # deleted outright, and a test class's method too
+    repo.git.reset("--hard", base)
+    test = root / "tests" / "test_models.py"
+    test.write_text(test.read_text() + "\n\nclass TestK:\n    def test_m(self):\n        assert run('a', 0) == 1\n")
+    base = _commit(repo, "class")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    _record(graph, root, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "TestK::test_m": {"pkg/models/m_a.py": {5}}}, failed=[T + "TestK::test_m"])
+    test_impact.set_coverage_commit(graph, base)
+    text = test.read_text()
+    test.write_text(text[:text.index("def test_plain():")] + text[text.index("class TestK:"):].replace(
+        "    def test_m(self):\n        assert run('a', 0) == 1\n", "    def test_n(self):\n        assert run('a', 0) == 1\n"))
+    _commit(repo, "delete")
+    plain = _tests_for(monkeypatch, graph, root, base)
+    assert not {T + "test_plain", T + "TestK::test_m"} & set(plain["tests"]), plain
+    assert {T + "test_plain", T + "TestK::test_m"} <= set(plain["removed_tests"])
+    _run_ids(root, sorted(plain["tests"]))
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    synced = _tests_for(monkeypatch, graph, root, base)
+    assert not {T + "test_plain", T + "TestK::test_m"} & set(synced["tests"]), synced
+    _run_ids(root, sorted(synced["tests"]))
+
+
+def test_a_deleted_parameter_case_is_not_selected(graph, tmp_path, monkeypatch):
+    """A case selected by its id (it failed last run) that the runner no longer has (removing a
+    case from its parameter list edits what every case runs, which selects the test whole; a
+    case list read from data needn't): the runner's list, naming the test by its other cases,
+    leaves it out."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_generated[c]": {"pkg/models/m_c.py": {5}}},
+                                failed=[T + "test_generated[c]"])
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    listing = tmp_path / "list.txt"
+    listing.write_text("\n".join(c for c in ALL_CASES if c != T + "test_generated[c]") + "\n")
+    listed = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+    assert T + "test_generated[b]" in listed["tests"] and T + "test_generated[c]" not in listed["tests"], listed
+    assert T + "test_generated[c]" in listed["not_listed"]
+
+
+def test_the_selection_plugin_runs_a_selection_naming_tests_that_are_gone(tmp_path):
+    """The plugin deselects by id: an id no test has (deleted, renamed, a case no longer generated)
+    is never handed to pytest, which runs the rest."""
+    root, _ = _project(tmp_path)
+    plugin = tmp_path / "select"
+    cli._write_pytest_plugin(str(plugin), [T + "test_plain", T + "test_gone", T + "test_forward[z]", T + "test_forward[a]"],
+                             [T + f"test_forward[{m}]" for m in "abz"])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_", "COV_"))}
+    res = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "auryn_select", "-v"],
+                         cwd=root, env={**env, "PYTHONPATH": str(plugin), "SKIP_C": "0"}, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    ran = sorted(line.split(" PASSED")[0] for line in res.stdout.splitlines() if " PASSED" in line)
+    assert ran == [T + "test_forward[a]", T + "test_forward[c]", T + "test_plain"], res.stdout
+
+
+def test_a_deleted_test_file_selects_none_of_its_tests(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_plain": {"pkg/models/m_a.py": {5}}}, failed=[T + "test_plain"])
+    (root / "tests" / "test_models.py").unlink()
+    (root / "pkg" / "models" / "m_a.py").write_text(MODEL.format(n=10))
+    _commit(repo, "drop the tests")
+    sel = _tests_for(monkeypatch, graph, root, base)
+    assert not [t for t in sel["tests"] if t.startswith("tests/test_models.py")], sel  # (it failed last run)
+    assert "tests/test_models.py" in sel["removed_tests"], sel
+    # synced to the new side too
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    sel = _tests_for(monkeypatch, graph, root, base)
+    assert not [t for t in sel["tests"] if t.startswith("tests/test_models.py")], sel
+
+
+def test_the_deleted_test_reader_keeps_what_it_cannot_rule_out():
+    """Only a module, or a class with no base of its own, that plainly lacks the name drops it."""
+    import ast
+
+    src = textwrap.dedent('''
+        import os
+        from helpers import test_imported
+        class TestA:
+            def test_one(self): pass
+            class TestInner:
+                def test_deep(self): pass
+        class TestB(Base):
+            pass
+        @decorate
+        class TestC:
+            pass
+        if os.name:
+            def test_cond(): pass
+        test_made = make()
+        def test_plain(): pass
+    ''')
+    scope = test_impact._python_scope(ast.parse(src).body)
+    keep = [["TestA", "test_one"], ["TestA", "TestInner", "test_deep"], ["TestB", "test_inherited"],
+            ["TestC", "test_added"], ["test_cond"], ["test_made"], ["test_imported"], ["test_plain"], ["TestA"]]
+    drop = [["TestA", "test_gone"], ["TestA", "TestInner", "test_gone"], ["test_gone"], ["TestGone", "test_x"]]
+    assert all(test_impact._python_test_exists(scope, p) for p in keep)
+    assert not any(test_impact._python_test_exists(scope, p) for p in drop)
+    assert test_impact._python_scope(ast.parse("from helpers import *\n").body) is None
+    sel = test_impact.Selection()
+    sel.add(["t.py::test_gone", "t.py::mod.func", "u.py::test_x", "t.py::test_plain[1]"], "x")
+    texts = {"t.py": "def test_plain(): pass\n", "u.py": "globals()['test_x'] = 1\n"}
+    test_impact.drop_deleted_tests(sel, ["t.py", "u.py"], texts.get, known=lambda: ["t.py::test_gone"])
+    assert sorted(sel.tests) == ["t.py::mod.func", "t.py::test_plain", "t.py::test_plain[1]", "u.py::test_x"]
+    assert list(sel.removed_tests) == ["t.py::test_gone"] and sel.tests["t.py::test_plain"] == ["new test"]
