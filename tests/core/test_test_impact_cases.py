@@ -461,3 +461,13 @@ def test_a_test_listed_under_another_id_drops_its_cases(graph, tmp_path, monkeyp
     graph.query("MATCH (t {name: 'test_forward'}) SET t.test_ids = ['tests/test_models.py::Old::test_forward']")
     test_impact.mark_tests(graph, out.listed, str(root))
     assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._cases").result_set == [[None]]
+
+
+def test_a_list_naming_a_test_and_one_of_its_cases_keeps_every_case(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    listing = tmp_path / "ids.txt"
+    listing.write_text("\n".join([c for c in ALL_CASES if "test_forward[" not in c]
+                                + [T + "test_forward", T + "test_forward[a]"]) + "\n")
+    sel = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+    assert T + "test_forward" in sel["tests"] or T + "test_forward[b]" in sel["tests"], sel

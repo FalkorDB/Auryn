@@ -1732,6 +1732,8 @@ class TestList:
         for r in ids:
             if _case_of(r) is not None:
                 self.cases[_PARAMS.sub("", r)].add(r)
+        for r in ids:  # a test the list names whole too: its cases aren't the list's to narrow
+            self.cases.pop(r, None)
         self.by_node: dict[str, set[str]] = defaultdict(set)
         self.by_file: dict[str, set[str]] = defaultdict(set)
         self.unresolved: list[str] = []
