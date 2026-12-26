@@ -1293,7 +1293,7 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
         if len(since) > 1 or len({s.subset for s in saved}) > 1:
             raise ValueError("the shards ran different selections (some with --tests or --since, some not)")
         listing = [s for s in saved if s.listed_any]
-        res = recording.merge(listing) if listing else None
+        res = recording.merge(listing, dirs=[s.where for s in listing]) if listing else None
     except (OSError, ValueError) as e:
         raise click.ClickException(f"recordings not merged: {e}") from e
     since, subset = since.pop(), saved[0].subset

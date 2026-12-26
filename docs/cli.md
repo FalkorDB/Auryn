@@ -435,19 +435,39 @@ coverage is worse than none.
 
 **In shards.** A suite CI already splits across a matrix (a pytest marker, a set of files, a
 runner per job) is recorded the same way: each shard job runs `coverage collect --save DIR` (its own
-part, e.g. `PYTEST_ADDOPTS="-m slow"`), which writes what the run recorded to
-`DIR/auryn-recording.json.gz` and touches no graph -- each test's coverage (fixture users' and child
-processes' included), the import-time code, the tests listed, failed, skipped and measured, their
-times. Then one job, on the same commit, runs `coverage collect --merge DIR [--merge DIR...]` (a DIR
-may also hold one folder per shard, as downloaded artifacts are): the graph it writes is the one a
-single run of every shard's tests writes. The suite is the union of the shards' lists, so a test no
-shard lists is no longer listed; a test two shards ran keeps the coverage of both runs, is measured if
-either ran it, and failed if either failed; a test whose parameter cases the shards split took their
-times added up, one both shards ran the longer. A shard whose run failed is saved with its errors
-and the merge refuses it, as it refuses a folder without a finished recording and shards of
-different commits: no half graph. Shards run with `--tests` (and `--since`) re-record only those
-tests, as one `--tests` run does; the merge job needs every shard to have run (`needs:` in GitHub
-Actions), since a missing shard's tests would read as gone.
+part, e.g. `PYTEST_ADDOPTS="-m slow"`), which writes what the run recorded to DIR and touches no
+graph. DIR holds standard files where a standard exists:
+
+- `coverage.db`: a coverage.py data file. It has one dynamic context per test id, holding the lines
+  the recording credits to that test: its own run, its fixtures' setup, its child processes, and the
+  import of its modules. Code run outside every test is under the empty context. Paths are
+  repository-relative. `coverage combine` and `coverage report --contexts` read it.
+- `junit.xml`: JUnit XML with a test case per test run. It gives the run's time when the test passed,
+  `<failure>` when it failed, and `<skipped>` when it was skipped.
+- `auryn-recording.json`: what no standard file holds. That is the tests the runners listed, the
+  commit, whether the checkout was clean, the runners, `--tests`/`--since`, the format version,
+  Auryn's per-test marks (`measured`, `unmeasured`, `unrecorded`, `skipped`), the tests recorded with
+  no line, and the run's errors. It is written last.
+
+Then one job, on the same commit, runs `coverage collect --merge DIR [--merge DIR...]` (a DIR may also
+hold one folder per shard, as downloaded artifacts are). It combines the coverage with coverage.py's
+own API, and writes the graph a single run of every shard's tests writes:
+
+- The suite is the union of the shards' lists, so a test no shard lists is no longer listed.
+- A test two shards ran keeps the coverage of both runs, is measured if either ran it, and failed if
+  either failed.
+- A parametrized test whose cases the shards split took the sum of its cases' times, as one run times
+  it. A case both shards ran counts once, with the longer run.
+
+The merge refuses, writing nothing to the graph:
+
+- a shard whose run failed (it is saved with its errors);
+- a folder without a finished recording (one a rerun left half-written included);
+- shards of different commits, or of another commit than the checkout.
+
+Shards run with `--tests` (and `--since`) re-record only those tests, as one `--tests` run does. The
+merge job needs every shard to have run (`needs:` in GitHub Actions), since a missing shard's tests
+would read as gone.
 
 `.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
 

@@ -1,34 +1,52 @@
 """A recording saved to files instead of a graph, and several merged into one (issue #1232).
 
 A suite CI splits across a matrix (pytest markers, files, runners) is recorded in shards: each shard
-job runs `coverage collect --save DIR`, which writes what the run collected (`test_collect.Collected`:
-each test's coverage, the import-time pass, fixture users' and child processes' coverage, the tests
-listed, skipped, failed and measured, their times) to `DIR/` and touches no graph. One job then runs
-`coverage collect --merge DIR...`, which ingests the shards as one run that listed and ran every
-shard's tests (`merge`).
+job runs `coverage collect --save DIR`, which writes what the run collected (`test_collect.Collected`)
+to DIR and touches no graph. One job then runs `coverage collect --merge DIR...`, which ingests the
+shards as one run that listed and ran every shard's tests (`merge`).
 
-The file (`FILE`) is gzipped JSON, compact and deterministic: keys sorted, lists sorted, line sets
-as range strings (`"1-4,9"`), paths repository-relative with `/`, the gzip header without a time.
+DIR holds standard files wherever a standard holds the data, and a small sidecar for the rest:
+
+  * `coverage.db` -- a coverage.py data file (SQLite; `coverage.CoverageData`), one dynamic context
+    per test id, as `coverage collect` credits the lines: what the test ran itself, in its fixtures'
+    setup (a shared fixture's lines in every user's context), in the child processes it started,
+    and the import of its own modules. Code run outside every test (at import, collected first) is
+    under the empty context, as coverage.py records code no context covers. Paths are
+    repository-relative with `/`. Shards combine with coverage.py's own `CoverageData.update` (what
+    `coverage combine` does), and coverage.py's tools read the file (`coverage report --contexts`).
+    Not `.coverage`: upload-artifact leaves hidden files out by default.
+  * `junit.xml` -- JUnit XML: a <testcase> per test (a parameter case's own id) each runner ran,
+    with its `time` when it passed and the runner timed it, `<failure>` when it failed, `<skipped>`
+    when a parameter case was skipped. A case the run recorded under an id its listing didn't have
+    (built from a repr), or that the runner didn't time tests by, has the property
+    `auryn.counted=false`: not counted towards its test's time.
+  * `auryn-recording.json` (`SIDECAR`) -- what no standard file holds: `format`/`version`; the run's
+    `commit`, `clean` checkout, `runners` run and `all_runners`, `subset` (`--tests`), `since`,
+    `listed_any` (False: `--tests` named none, nothing listed); the tests the runners `listed` (a test
+    no shard lists is no longer listed); the per-test marks Auryn derives per runner -- `measured`
+    and `unmeasured` (a case of it ran / every case skipped, by its id without a case), `unrecorded`
+    (started a process whose coverage wasn't recorded), `skipped` (listed, gone before it ran);
+    `no_lines` (tests recorded with no line: coverage.py keeps no context without one); `errors`.
+    Written last: a folder without it holds no finished recording.
 """
 
 from __future__ import annotations
 
-import dataclasses
-import gzip
 import json
 import os
+import xml.etree.ElementTree as ET
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auryn.core import test_collect, test_impact
 
-FILE = "auryn-recording.json.gz"
+COVERAGE = "coverage.db"
+JUNIT = "junit.xml"
+SIDECAR = "auryn-recording.json"
+FILES = (COVERAGE, JUNIT, SIDECAR)
 FORMAT = "auryn-recording"
 VERSION = 1
-
-# how each `Collected` field merges across shards; a field missing here is refused by `merge` (a new
-# field must say how it merges, not be dropped)
-_UNION = {"failed", "listed", "skipped", "unmeasured", "measured", "unrecorded", "skipped_cases"}
-_HANDLED = _UNION | {"coverage", "everywhere", "durations", "errors", "commands"}
+_UNCOUNTED = "auryn.counted"
 
 
 @dataclass
@@ -45,106 +63,192 @@ class Saved:
     where: str = ""                 # the folder it was read from, for messages
 
 
-def _ranges(lines) -> str:
-    out, run = [], None
-    for n in sorted(set(lines)):
-        if run and n == run[1] + 1:
-            run[1] = n
-        else:
-            run = [n, n]
-            out.append(run)
-    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
-
-
-def _lines(text: str) -> set[int]:
-    out: set[int] = set()
-    for part in filter(None, text.split(",")):
-        a, _, b = part.partition("-")
-        out.update(range(int(a), int(b or a) + 1))
-    return out
+def _coverage_data(path: str):
+    try:
+        from coverage import CoverageData
+    except ImportError as e:  # a dependency of auryn-core; an install without it is broken
+        raise ValueError("coverage.py is needed to save or merge recordings: pip install coverage") from e
+    return CoverageData(path) if path else CoverageData(no_disk=True)
 
 
 def _path(p: str) -> str:
     return p.replace("\\", "/")
 
 
-def _files(files: dict) -> dict[str, str]:
-    return {_path(p): _ranges(ls) for p, ls in files.items()}
+def _write_coverage(path: str, c: test_collect.Collected) -> None:
+    data = _coverage_data(path)
+    data.set_context("")
+    data.add_lines({_path(p): sorted(ls) for p, ls in c.everywhere.items()})
+    for rid in sorted(c.coverage):
+        files = {_path(p): sorted(ls) for p, ls in c.coverage[rid].items() if ls}
+        if files:
+            data.set_context(rid)
+            data.add_lines(files)
+    data.write()
 
 
-def _encode(c: test_collect.Collected) -> dict:
-    out = {}
-    for f in dataclasses.fields(c):
-        v = getattr(c, f.name)
-        if f.name == "coverage":
-            v = {t: _files(files) for t, files in v.items()}
-        elif f.name == "everywhere":
-            v = _files(v)
-        elif f.name in ("commands", "errors"):
-            v = list(v)  # in the order they ran
-        elif isinstance(v, list):
-            v = sorted(set(v))
-        out[f.name] = v
-    return out
+def _read_coverage(data) -> tuple[dict[str, dict[str, set[int]]], dict[str, set[int]]]:
+    """A CoverageData (read) -> ({test id: {path: lines}}, the empty context's {path: lines})."""
+    cov: dict[str, dict[str, set[int]]] = defaultdict(dict)
+    for path in sorted(data.measured_files()):
+        for line, contexts in data.contexts_by_lineno(path).items():
+            for ctx in contexts:
+                cov[ctx].setdefault(_path(path), set()).add(line)
+    every = cov.pop("", {})
+    return dict(cov), every
 
 
-def _decode(d: dict) -> test_collect.Collected:
-    known = {f.name for f in dataclasses.fields(test_collect.Collected)}
-    unknown = set(d) - known
-    if unknown:
-        raise ValueError(f"fields this Auryn doesn't know: {', '.join(sorted(unknown))} (saved by a newer Auryn?)")
-    kw = dict(d)
-    kw["coverage"] = {t: {_path(p): _lines(r) for p, r in files.items()} for t, files in d.get("coverage", {}).items()}
-    kw["everywhere"] = {_path(p): _lines(r) for p, r in d.get("everywhere", {}).items()}
-    kw["durations"] = {t: float(s) for t, s in d.get("durations", {}).items()}
-    return test_collect.Collected(**kw)
+def _skipped_ids(c: test_collect.Collected) -> set[str]:
+    """The run ids that were skipped: the skipped parameter cases, and every run of a test every case
+    of which was skipped."""
+    ran = {test_impact._PARAMS.sub("", r) for r in c.measured}
+    whole = {r for r in c.unmeasured if r not in ran}
+    return set(getattr(c, "skipped_cases", ())) | {r for r in c.ran if test_impact._PARAMS.sub("", r) in whole}
 
 
-def save(dest: str, saved: Saved) -> str:
-    """Write `saved` to `dest/FILE` (the folder made if missing), atomically: a run that stops while
-    writing leaves no file, not half of one. Returns the file's path."""
-    os.makedirs(dest, exist_ok=True)
-    doc = {"format": FORMAT, "version": VERSION, "commit": saved.commit, "clean": saved.clean,
-           "subset": saved.subset, "since": saved.since, "runners": sorted(saved.runners),
-           "all_runners": sorted(saved.all_runners), "listed_any": saved.listed_any,
-           "collected": _encode(saved.collected)}
-    data = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    path = os.path.join(dest, FILE)
+def _write_junit(path: str, c: test_collect.Collected) -> None:
+    times: dict[str, list[float]] = defaultdict(list)
+    for rid, secs in c.times:
+        times[rid].append(secs)
+    cases: list[tuple[str, float | None, bool]] = []  # (id, time, counted): one per run
+    for rid in sorted(c.ran):
+        cases.append((rid, times[rid].pop(0) if times.get(rid) else None, True))
+    # runs no listed id stands for: timed under another id, more often than listed, or not timed
+    for rid in sorted(set(times) | set(c.failed) | set(c.coverage) | _skipped_ids(c)):
+        cases += [(rid, t, False) for t in times.get(rid, ())]
+        if rid not in c.ran and not times.get(rid):
+            cases.append((rid, None, False))
+    failed, skipped = set(c.failed), _skipped_ids(c)
+    suite = ET.Element("testsuite", name="auryn", tests=str(len(cases)),
+                       failures=str(sum(1 for r, _, _ in cases if r in failed)),
+                       skipped=str(sum(1 for r, _, _ in cases if r in skipped)), errors="0")
+    for rid, secs, counted in cases:
+        tc = ET.SubElement(suite, "testcase", name=rid, classname=rid.split("::", 1)[0])
+        if secs is not None:
+            tc.set("time", repr(float(secs)))
+        if not counted:
+            props = ET.SubElement(tc, "properties")
+            ET.SubElement(props, "property", name=_UNCOUNTED, value="false")
+        if rid in failed:
+            ET.SubElement(tc, "failure", message="failed")
+        elif rid in skipped:
+            ET.SubElement(tc, "skipped", message="skipped")
+    root = ET.Element("testsuites")
+    root.append(suite)
+    ET.indent(root)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def _read_junit(path: str) -> tuple[list[str], list[tuple[str, float]], list[str], list[str]]:
+    """-> (ran, times, failed, skipped cases): the run ids counted, each timed run, the failed ids,
+    the skipped parameter cases."""
+    ran, times, failed, skipped = [], [], set(), set()
+    for tc in ET.parse(path).iter("testcase"):
+        rid = tc.get("name") or ""
+        counted = not any(p.get("name") == _UNCOUNTED and p.get("value") == "false" for p in tc.iter("property"))
+        if counted:
+            ran.append(rid)
+        if tc.get("time") is not None:
+            times.append((rid, float(tc.get("time"))))
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed.add(rid)
+        elif tc.find("skipped") is not None and rid != test_impact._PARAMS.sub("", rid):
+            skipped.add(rid)
+    return ran, times, sorted(failed), sorted(skipped)
+
+
+def _dump(path: str, doc: dict) -> None:
     tmp = path + ".part"
-    with open(tmp, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
-        gz.write(data)
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(doc, fh, sort_keys=True, indent=1)
+        fh.write("\n")
     os.replace(tmp, path)
-    return path
 
 
 def discard(dest: str) -> None:
     """Remove a recording `save` wrote in `dest`, if any: a rerun into the same folder that stops
     before saving must not leave the earlier run's to be merged."""
-    for name in (FILE, FILE + ".part"):
-        try:
-            os.remove(os.path.join(dest, name))
-        except FileNotFoundError:
-            pass
+    for name in (SIDECAR, *FILES):  # the sidecar first: without it the folder holds no recording
+        for p in (name, name + ".part"):
+            try:
+                os.remove(os.path.join(dest, p))
+            except FileNotFoundError:
+                pass
 
 
-def load(src: str) -> Saved:
-    """Read the recording `save` wrote in folder `src` (or the file itself)."""
-    path = src if os.path.isfile(src) else os.path.join(src, FILE)
+def save(dest: str, saved: Saved) -> str:
+    """Write `saved` to `dest` (made if missing): the coverage, the JUnit report, then the sidecar,
+    last, so a run that stops while writing leaves no finished recording. Returns `dest`."""
+    os.makedirs(dest, exist_ok=True)
+    discard(dest)
+    c = saved.collected
+    _write_coverage(os.path.join(dest, COVERAGE), c)
+    _write_junit(os.path.join(dest, JUNIT), c)
+    _dump(os.path.join(dest, SIDECAR), {
+        "format": FORMAT, "version": VERSION, "commit": saved.commit, "clean": saved.clean,
+        "subset": saved.subset, "since": saved.since, "runners": sorted(saved.runners),
+        "all_runners": sorted(saved.all_runners), "listed_any": saved.listed_any,
+        "listed": sorted(set(c.listed)), "measured": sorted(set(c.measured)),
+        "unmeasured": sorted(set(c.unmeasured)), "unrecorded": sorted(set(c.unrecorded)),
+        "skipped": sorted(set(c.skipped)), "errors": list(c.errors),
+        "no_lines": sorted(rid for rid, files in c.coverage.items() if not any(files.values()))})
+    return dest
+
+
+def _sidecar(src: str) -> dict:
+    path = os.path.join(src, SIDECAR)
     if not os.path.isfile(path):
-        raise ValueError(f"{src}: no saved recording ({FILE}): did its `coverage collect --save` run finish?")
+        raise ValueError(f"{src}: no saved recording ({SIDECAR}): did its `coverage collect --save` run finish?")
     try:
-        with gzip.open(path, "rb") as fh:
-            doc = json.loads(fh.read().decode("utf-8"))
-    except (OSError, EOFError, ValueError) as e:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
         raise ValueError(f"{path}: not a readable saved recording ({e})") from e
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
         raise ValueError(f"{path}: not a saved recording")
     if doc.get("version") != VERSION:
         raise ValueError(f"{path}: saved recording version {doc.get('version')}, this Auryn reads {VERSION}")
-    return Saved(collected=_decode(doc["collected"]), commit=doc.get("commit"), clean=bool(doc.get("clean")),
+    for name in (COVERAGE, JUNIT):
+        if not os.path.isfile(os.path.join(src, name)):
+            raise ValueError(f"{src}: its recording lacks {name}")
+    return doc
+
+
+def _collected(src: str, doc: dict, data) -> test_collect.Collected:
+    cov, every = _read_coverage(data)
+    try:
+        ran, times, failed, skipped_cases = _read_junit(os.path.join(src, JUNIT))
+    except ET.ParseError as e:
+        raise ValueError(f"{src}: its {JUNIT} is not readable ({e})") from e
+    c = test_collect.Collected(coverage=cov, everywhere=every, failed=failed, ran=ran, times=times,
+                               listed=list(doc.get("listed") or []), measured=list(doc.get("measured") or []),
+                               unmeasured=list(doc.get("unmeasured") or []),
+                               unrecorded=list(doc.get("unrecorded") or []), skipped=list(doc.get("skipped") or []),
+                               errors=list(doc.get("errors") or []))
+    if hasattr(c, "skipped_cases"):
+        c.skipped_cases = skipped_cases
+    for rid in doc.get("no_lines") or []:
+        c.coverage.setdefault(rid, {})
+    c.durations = test_collect._family_times(c.ran, c.times)
+    return c
+
+
+def _saved(src: str, doc: dict, collected: test_collect.Collected) -> Saved:
+    return Saved(collected=collected, commit=doc.get("commit"), clean=bool(doc.get("clean")),
                  subset=bool(doc.get("subset")), since=doc.get("since"), runners=list(doc.get("runners") or []),
                  all_runners=list(doc.get("all_runners") or []), listed_any=bool(doc.get("listed_any", True)),
                  where=src)
+
+
+def load(src: str) -> Saved:
+    """Read the recording `save` wrote in folder `src`."""
+    doc = _sidecar(src)
+    data = _coverage_data(os.path.join(src, COVERAGE))
+    try:
+        data.read()
+    except Exception as e:  # coverage.py's DataError, sqlite3 errors: an unreadable file
+        raise ValueError(f"{src}: its {COVERAGE} is not a readable coverage.py data file ({e})") from e
+    return _saved(src, doc, _collected(src, doc, data))
 
 
 def find(paths: list[str]) -> list[str]:
@@ -152,72 +256,75 @@ def find(paths: list[str]) -> list[str]:
     a CI job downloads several shards' artifacts, one folder each). Sorted, each once."""
     out: list[str] = []
     for p in paths:
-        if os.path.isfile(p) or os.path.isfile(os.path.join(p, FILE)):
+        if os.path.isfile(p):  # one of a recording's files: its folder
+            p = os.path.dirname(p) or "."
+        if os.path.isfile(os.path.join(p, SIDECAR)):
             out.append(p)
             continue
         subs = sorted(os.path.join(p, d) for d in os.listdir(p)) if os.path.isdir(p) else []
-        found = [s for s in subs if os.path.isfile(os.path.join(s, FILE))]
-        if not found:
-            raise ValueError(f"{p}: no saved recording ({FILE}) in it or in its subfolders")
+        if not any(os.path.isfile(os.path.join(s, SIDECAR)) for s in subs):
+            raise ValueError(f"{p}: no saved recording ({SIDECAR}) in it or in its subfolders")
         # a subfolder without one is a shard whose run never finished: refused by `load`
         out += [s for s in subs if os.path.isdir(s)]
-    unique: dict[str, str] = {}  # by the file itself: a folder and its file are one recording
+    unique: dict[str, str] = {}
     for p in out:
-        unique.setdefault(os.path.realpath(p if os.path.isfile(p) else os.path.join(p, FILE)), p)
+        unique.setdefault(os.path.realpath(p), p)
     return sorted(unique.values())
 
 
-def _durations(shards: list[test_collect.Collected]) -> dict[str, float]:
-    """Each test's time across shards. A test whose cases the shards split (each listed others) took
-    their sum -- when every shard listing a case of it timed it, as one run times a test only when
-    every listed case of it was (`test_collect._family_times`). A test two shards both listed (run
-    twice) took the longer of the times of the shards that listed and timed every case of it."""
-    seen: dict[str, list[tuple[set[str], float | None]]] = {}  # test -> (cases listed, time) per shard
-    for c in shards:
-        per: dict[str, set[str]] = {}
-        for rid in c.listed:
-            per.setdefault(test_impact._PARAMS.sub("", rid), set()).add(rid)
-        for bare in set(per) | set(c.durations):
-            seen.setdefault(bare, []).append((per.get(bare, set()), c.durations.get(bare)))
-    out: dict[str, float] = {}
-    for bare in sorted({t for c in shards for t in c.durations}):
-        sets = [s for s, _ in seen[bare]]
-        timed = [t for _, t in seen[bare] if t is not None]
-        every = set().union(*sets)
-        if sum(map(len, sets)) != len(every):  # a case listed twice: run twice
-            whole = [t for s, t in seen[bare] if t is not None and s == every]
-            if whole:  # the longer of the runs that timed every case
-                out[bare] = max(whole)
-        elif len(timed) == len(sets):
-            out[bare] = sum(timed)
-        # else a shard listing some of its cases didn't time them: unknown, as in one run
-    return out
+def _runs(shards: list[test_collect.Collected]) -> tuple[list[str], list[tuple[str, float]]]:
+    """The runs one run of every shard's tests would have timed: each id's runs from one shard -- a
+    case two shards both ran (run twice) from the shard whose runs took longer."""
+    best: dict[str, tuple[float, int, list[str], list[tuple[str, float]]]] = {}
+    for i, c in enumerate(shards):
+        ran: dict[str, list[str]] = defaultdict(list)
+        timed: dict[str, list[tuple[str, float]]] = defaultdict(list)
+        for rid in c.ran:
+            ran[rid].append(rid)
+        for rid, secs in c.times:
+            timed[rid].append((rid, secs))
+        for rid in set(ran) | set(timed):
+            key = (sum(s for _, s in timed[rid]), -i, ran[rid], timed[rid])
+            if rid not in best or key[:2] > best[rid][:2]:
+                best[rid] = key
+    return ([r for rid in sorted(best) for r in best[rid][2]],
+            [t for rid in sorted(best) for t in best[rid][3]])
 
 
-def merge(saved: list[Saved]) -> test_collect.Collected:
+def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Collected:
     """One `Collected` for several shards, as one run that listed and ran every shard's tests would
-    have collected: the tests listed, failed, skipped, measured... unioned (a test measured in one
-    shard is measured, though another skipped it); coverage unioned by test, file and line (a test
-    two shards ran keeps what both ran); the import-time code unioned; times as `_durations`.
-    Refuses a shard whose run had errors: its recording is partial, and so would the graph be."""
+    have collected: the coverage combined by coverage.py (`CoverageData.update`: by test, file and
+    line), the tests listed, failed, skipped, measured... unioned (a test measured in one shard is
+    measured, though another skipped it), times as one run would give them (`_runs`). Refuses a
+    shard whose run had errors: its recording is partial, and so would the graph be."""
     if not saved:
         raise ValueError("no saved recordings to merge")
     bad = [s for s in saved if s.collected.errors]
     if bad:
         raise ValueError("; ".join(f"{s.where}: its run failed ({'; '.join(s.collected.errors)})" for s in bad))
-    fields = {f.name for f in dataclasses.fields(test_collect.Collected)}
-    if fields - _HANDLED:
-        raise ValueError(f"no merge rule for {', '.join(sorted(fields - _HANDLED))}")
     shards = [s.collected for s in saved]
     out = test_collect.Collected()
-    for name in sorted(fields & _UNION):
-        setattr(out, name, sorted({x for c in shards for x in getattr(c, name)}))
+    for name in ("failed", "listed", "skipped", "unmeasured", "measured", "unrecorded", "skipped_cases"):
+        if hasattr(out, name):
+            setattr(out, name, sorted({x for c in shards for x in getattr(c, name)}))
     ran = {test_impact._PARAMS.sub("", r) for r in out.measured}
     out.unmeasured = [r for r in out.unmeasured if test_impact._PARAMS.sub("", r) not in ran]
-    for c in shards:
-        test_collect._merge_coverage(out.coverage, c.coverage)
-        for path, lines in c.everywhere.items():
-            out.everywhere.setdefault(path, set()).update(lines)
-        out.commands += c.commands
-    out.durations = _durations(shards)
+    if dirs is not None:  # the files themselves: combined as coverage.py combines them
+        combined = _coverage_data(None)
+        for d in dirs:
+            one = _coverage_data(os.path.join(d, COVERAGE))
+            one.read()
+            combined.update(one)
+        out.coverage, out.everywhere = _read_coverage(combined)
+    else:
+        for c in shards:
+            test_collect._merge_coverage(out.coverage, c.coverage)
+            for path, lines in c.everywhere.items():
+                out.everywhere.setdefault(path, set()).update(lines)
+    for c in shards:  # a test recorded with no line, failed before one or skipped: still recorded
+        for rid, files in c.coverage.items():
+            if not any(files.values()):
+                out.coverage.setdefault(rid, {})
+    out.ran, out.times = _runs(shards)
+    out.durations = test_collect._family_times(out.ran, out.times)
     return out

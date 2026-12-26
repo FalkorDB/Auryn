@@ -4,10 +4,10 @@ recording to files, and `coverage collect --merge DIR...` ingests them into the 
 
 from __future__ import annotations
 
-import gzip
 import json
 import os
 import textwrap
+import xml.etree.ElementTree as ET
 
 import git
 import pytest
@@ -260,7 +260,9 @@ def test_a_shard_that_failed_stops_the_merge(need_cov, monkeypatch, graph, tmp_p
     assert graph.ro_query("MATCH (t) WHERE t.is_test = true RETURN count(t)").result_set[0][0] == 0
     # a shard killed before it saved: its folder has no recording (or only the part being written)
     os.makedirs(tmp_path / "killed")
-    (tmp_path / "killed" / (recording.FILE + ".part")).write_bytes(b"\x1f\x8b")
+    for name in recording.FILES:  # killed while writing the sidecar, the last file
+        (tmp_path / "killed" / name).write_text("x")
+    os.replace(tmp_path / "killed" / recording.SIDECAR, tmp_path / "killed" / (recording.SIDECAR + ".part"))
     out = _collect(monkeypatch, root, graph, "--merge", good, "--merge", str(tmp_path / "killed"), code=1)
     assert "no saved recording" in out.output and "killed" in out.output
     # a folder of shard folders with one unfinished
@@ -291,61 +293,79 @@ def test_merge_refuses_shards_of_different_commits_or_selections(monkeypatch, gr
     assert res.exit_code != 0 and "this checkout is at" in res.output, res.output
 
 
-def test_the_saved_file_is_compact_deterministic_and_has_forward_slashes(tmp_path):
-    """Paths saved on Windows (a `\\` separator) read back with `/`; the same recording saves to
-    the same bytes; lines are ranges."""
+def test_the_saved_files_are_standard_and_read_back_whole(tmp_path):
+    """coverage.py's data file (a context per test, the empty one for import-time code) and JUnit XML
+    (each run's time and outcome), read by coverage.py itself; the sidecar keeps the rest. Paths
+    saved on Windows (a `\\` separator) read back with `/`; the same recording saves the same
+    JUnit report and sidecar."""
+    from coverage import CoverageData
+
     c = test_collect.Collected(
-        listed=["tests/t.py::test_b", "tests/t.py::test_a"], measured=["tests/t.py::test_a"],
-        coverage={"tests/t.py::test_a": {"pkg\\lib.py": {1, 2, 3, 7}, "pkg/x.py": set()}},
-        everywhere={"pkg\\lib.py": {10, 11}}, durations={"tests/t.py::test_a": 0.25},
-        unrecorded=["tests/t.py::test_a"], commands=["pytest b", "pytest a"])
-    p1 = recording.save(str(tmp_path / "one"), recording.Saved(collected=c, commit="c" * 40, clean=True))
-    p2 = recording.save(str(tmp_path / "two"), recording.Saved(collected=c, commit="c" * 40, clean=True))
-    assert open(p1, "rb").read() == open(p2, "rb").read()
-    doc = json.loads(gzip.open(p1).read())
-    assert doc["collected"]["coverage"]["tests/t.py::test_a"] == {"pkg/lib.py": "1-3,7", "pkg/x.py": ""}
-    assert doc["collected"]["listed"] == ["tests/t.py::test_a", "tests/t.py::test_b"]
-    back = recording.load(str(tmp_path / "one"))
-    assert back.collected.coverage == {"tests/t.py::test_a": {"pkg/lib.py": {1, 2, 3, 7}, "pkg/x.py": set()}}
-    assert back.collected.everywhere == {"pkg/lib.py": {10, 11}} and back.clean and back.commit == "c" * 40
-    assert back.collected.commands == ["pytest b", "pytest a"] and back.collected.durations == c.durations
+        listed=["tests/t.py::test_b", "tests/t.py::test_a", "tests/t.py::test_p[1]", "tests/t.py::test_p[2]"],
+        measured=["tests/t.py::test_a", "tests/t.py::test_p"], unmeasured=["tests/t.py::test_b"],
+        coverage={"tests/t.py::test_a": {"pkg\\lib.py": {1, 2, 3, 7}, "pkg/x.py": set()},
+                  "tests/t.py::test_p[1]": {"pkg/lib.py": {9}}, "tests/t.py::test_b": {}},
+        everywhere={"pkg\\lib.py": {10, 11}}, failed=["tests/t.py::test_p[2]"],
+        ran=["tests/t.py::test_a", "tests/t.py::test_b", "tests/t.py::test_p[1]", "tests/t.py::test_p[2]"],
+        times=[("tests/t.py::test_a", 0.25), ("tests/t.py::test_p[1]", 0.5)],
+        unrecorded=["tests/t.py::test_a"])
+    c.durations = test_collect._family_times(c.ran, c.times)
+    one = recording.save(str(tmp_path / "one"), recording.Saved(collected=c, commit="c" * 40, clean=True))
+    two = recording.save(str(tmp_path / "two"), recording.Saved(collected=c, commit="c" * 40, clean=True))
+    for name in (recording.JUNIT, recording.SIDECAR):
+        assert open(os.path.join(one, name), "rb").read() == open(os.path.join(two, name), "rb").read()
+    data = CoverageData(os.path.join(one, recording.COVERAGE))
+    data.read()
+    assert sorted(data.measured_files()) == ["pkg/lib.py"]
+    assert data.contexts_by_lineno("pkg/lib.py")[10] == [""] and data.contexts_by_lineno("pkg/lib.py")[9] == [
+        "tests/t.py::test_p[1]"]
+    cases = {tc.get("name"): tc for tc in ET.parse(os.path.join(one, recording.JUNIT)).iter("testcase")}
+    assert cases["tests/t.py::test_a"].get("time") == "0.25" and cases["tests/t.py::test_b"].find("skipped") is not None
+    assert cases["tests/t.py::test_p[2]"].find("failure") is not None
+    side = json.load(open(os.path.join(one, recording.SIDECAR)))
+    assert side["no_lines"] == ["tests/t.py::test_b"] and "coverage" not in side
+    back = recording.load(one).collected
+    assert back.coverage == {"tests/t.py::test_a": {"pkg/lib.py": {1, 2, 3, 7}},
+                             "tests/t.py::test_p[1]": {"pkg/lib.py": {9}}, "tests/t.py::test_b": {}}
+    assert back.everywhere == {"pkg/lib.py": {10, 11}} and back.durations == c.durations == {"tests/t.py::test_a": 0.25}
+    for name in ("listed", "measured", "unmeasured", "failed", "unrecorded", "ran", "times"):
+        assert sorted(getattr(back, name)) == sorted(getattr(c, name)), name
 
 
-def test_merge_rules():
-    def shard(**kw):
-        return recording.Saved(collected=test_collect.Collected(**kw))
+def _shard(tmp_path, name, **kw):
+    """A shard saved and read back: what `--merge` reads."""
+    return recording.load(recording.save(str(tmp_path / name), recording.Saved(collected=test_collect.Collected(**kw))))
 
-    a = shard(listed=["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"], measured=["t.py::test_x"],
-              unmeasured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {1}}},
-              durations={"t.py::test_p": 1.0, "t.py::test_x": 2.0, "t.py::test_dup": 3.0, "t.py::test_half": 1.0},
-              everywhere={"a.py": {1}}, failed=["t.py::test_f"])
-    b = shard(listed=["t.py::test_p[2]", "t.py::test_y", "t.py::test_dup", "t.py::test_half[2]"],
-              measured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {2}, "b.py": {5}}},
-              durations={"t.py::test_p": 0.5, "t.py::test_dup": 4.0}, everywhere={"a.py": {3}},
-              failed=["t.py::test_f"])
-    m = recording.merge([a, b])
+
+def test_merge_rules(tmp_path):
+    a = _shard(tmp_path, "a", listed=["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"], measured=["t.py::test_x"],
+               unmeasured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {1}}}, everywhere={"a.py": {1}},
+               failed=["t.py::test_f"], ran=["t.py::test_p[1]", "t.py::test_x", "t.py::test_dup"],
+               times=[("t.py::test_p[1]", 1.0), ("t.py::test_x", 2.0), ("t.py::test_dup", 3.0)])
+    b = _shard(tmp_path, "b", listed=["t.py::test_p[2]", "t.py::test_y", "t.py::test_dup", "t.py::test_h[2]"],
+               measured=["t.py::test_y"], coverage={"t.py::test_dup": {"a.py": {2}, "b.py": {5}}},
+               everywhere={"a.py": {3}}, failed=["t.py::test_f"],
+               ran=["t.py::test_p[2]", "t.py::test_dup", "t.py::test_h[1]", "t.py::test_h[2]"],
+               times=[("t.py::test_p[2]", 0.5), ("t.py::test_dup", 4.0), ("t.py::test_h[1]", 1.0)])
+    dirs = [a.where, b.where]
+    m = recording.merge([a, b], dirs=dirs)
     assert m.listed == sorted({*a.collected.listed, *b.collected.listed})
     assert m.unmeasured == [] and m.measured == ["t.py::test_x", "t.py::test_y"]  # measured where it ran
-    assert m.coverage == {"t.py::test_dup": {"a.py": {1, 2}, "b.py": {5}}}
+    assert m.coverage["t.py::test_dup"] == {"a.py": {1, 2}, "b.py": {5}}  # combined by coverage.py
     assert m.everywhere == {"a.py": {1, 3}} and m.failed == ["t.py::test_f"]
-    # split cases add up; a test both shards ran takes the longer; a case listed but not timed: unknown
+    # split cases add up; a case both shards ran counts once, the longer run; a case run untimed: unknown
     assert m.durations == {"t.py::test_p": 1.5, "t.py::test_x": 2.0, "t.py::test_dup": 4.0}
-    assert recording.merge([a, b]) == recording.merge([b, a])  # order-free
-    # a case both list: only a shard that listed and timed every case of the test times it
-    c = shard(listed=["t.py::test_o[1]"], durations={"t.py::test_o": 1.0})
-    d = shard(listed=["t.py::test_o[1]", "t.py::test_o[2]"])
-    assert "t.py::test_o" not in recording.merge([c, d]).durations
-    d.collected.durations = {"t.py::test_o": 0.5}
-    assert recording.merge([c, d]).durations["t.py::test_o"] == 0.5
+    assert m == recording.merge([b, a], dirs=dirs[::-1])  # order-free
+    assert m.coverage == recording.merge([a, b]).coverage  # coverage.py's combine == the in-memory union
     with pytest.raises(ValueError, match="its run failed"):
-        recording.merge([a, shard(errors=["pytest: boom"])])
+        recording.merge([a, _shard(tmp_path, "c", errors=["pytest: boom"])])
 
 
 def test_find_takes_a_folder_of_shard_folders(tmp_path):
     recording.save(str(tmp_path / "s" / "one"), recording.Saved(collected=test_collect.Collected()))
     assert recording.find([str(tmp_path / "s")]) == [str(tmp_path / "s" / "one")]
-    # a folder and its file, or a parent and the shard: one recording, read once
-    file = os.path.join(str(tmp_path / "s" / "one"), recording.FILE)
+    # a folder and one of its files, or a parent and the shard: one recording, read once
+    file = os.path.join(str(tmp_path / "s" / "one"), recording.SIDECAR)
     assert len(recording.find([str(tmp_path / "s"), file, str(tmp_path / "s" / "one")])) == 1
     # a rerun into the same folder first drops the earlier recording: one that dies leaves none
     recording.discard(str(tmp_path / "s" / "one"))

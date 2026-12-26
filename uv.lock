@@ -171,6 +171,7 @@ version = "0.1.0"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "click" },
+    { name = "coverage" },
     { name = "falkordb" },
     { name = "flask" },
     { name = "gitpython" },
@@ -386,6 +387,7 @@ requires-dist = [
     { name = "auryn-typescript", marker = "extra == 'all'", editable = "packages/typescript" },
     { name = "auryn-typescript", marker = "extra == 'typescript'", editable = "packages/typescript" },
     { name = "click", specifier = ">=8.1" },
+    { name = "coverage", specifier = ">=7.4" },
     { name = "falkordb", specifier = ">=1.5.0" },
     { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'embedded') or (sys_platform == 'linux' and extra == 'embedded')", specifier = ">=0.13.1" },
     { name = "flask", specifier = ">=3.1.3" },
