@@ -28,7 +28,7 @@ On native Windows, Intel macOS, or older Linux, configure a remote FalkorDB back
 the same pinned release the plugin runs (`--no-agents` keeps it from registering a second server):
 
 ```bash
-uvx --from 'falkordb-auryn[embedded]==1.9.9' auryn install --backend remote --no-agents
+uvx --from 'falkordb-auryn[embedded]==1.9.10' auryn install --backend remote --no-agents
 ```
 
 The default `commit` resync trigger installs Git hooks in an indexed repository so its graph stays
