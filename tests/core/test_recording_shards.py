@@ -194,6 +194,11 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     a, b = _snapshot(full), _snapshot(merged)
     assert a["edges"] == b["edges"]
     assert a["nodes"] == b["nodes"]
+    # the parametrized test's per-case marks (#1229): the cases it measured, and the edge to the
+    # function only one case (run in the other shard) reaches says which
+    only = {(_name(s), _name(d)): json.loads(p)["_only"] for s, d, p in b["edges"] if "_only" in json.loads(p)}
+    assert ("test_case", "big") in only, b["edges"]
+    assert any(p.get("_cases") for nid, p in b["nodes"].items() if _name(nid) == "test_case")
     covers = {(_name(s), _name(d)) for s, d, _ in b["edges"]}
     # fixture users, the child process, and both shards' halves of the parametrized test survive
     assert {("test_fast", "shared"), ("test_slow", "shared"), ("test_child", "child"),

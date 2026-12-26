@@ -104,7 +104,7 @@ def _skipped_ids(c: test_collect.Collected) -> set[str]:
     of which was skipped."""
     ran = {test_impact._PARAMS.sub("", r) for r in c.measured}
     whole = {r for r in c.unmeasured if r not in ran}
-    return set(getattr(c, "skipped_cases", ())) | {r for r in c.ran if test_impact._PARAMS.sub("", r) in whole}
+    return set(c.skipped_cases) | {r for r in c.ran if test_impact._PARAMS.sub("", r) in whole}
 
 
 def _write_junit(path: str, c: test_collect.Collected) -> None:
@@ -226,8 +226,8 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
                                unmeasured=list(doc.get("unmeasured") or []),
                                unrecorded=list(doc.get("unrecorded") or []), skipped=list(doc.get("skipped") or []),
                                errors=list(doc.get("errors") or []))
-    if hasattr(c, "skipped_cases"):
-        c.skipped_cases = skipped_cases
+    c.skipped_cases = skipped_cases
+    c.passed_cases = {rid for rid, _ in times}
     for rid in doc.get("no_lines") or []:
         c.coverage.setdefault(rid, {})
     c.durations = test_collect._family_times(c.ran, c.times)
@@ -306,8 +306,10 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
     shards = [s.collected for s in saved]
     out = test_collect.Collected()
     for name in ("failed", "listed", "skipped", "unmeasured", "measured", "unrecorded", "skipped_cases"):
-        if hasattr(out, name):
-            setattr(out, name, sorted({x for c in shards for x in getattr(c, name)}))
+        setattr(out, name, sorted({x for c in shards for x in getattr(c, name)}))
+    # a case one shard skipped and another passed ran, as across a run's runners
+    out.passed_cases = {x for c in shards for x in c.passed_cases}
+    out.skipped_cases = [r for r in out.skipped_cases if r not in out.passed_cases]
     ran = {test_impact._PARAMS.sub("", r) for r in out.measured}
     out.unmeasured = [r for r in out.unmeasured if test_impact._PARAMS.sub("", r) not in ran]
     if dirs is not None:  # the files themselves: combined as coverage.py combines them
