@@ -1508,16 +1508,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                              [] if sel.run_all else sorted(c for ids in sel.measured_cases.values() for c in ids))
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        rows, n_cases = [], {}
+        rows, units = [], {}
         for tid, ids, secs, kept in graph.ro_query(
                 "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs, t._cases").result_set:
             if test_impact.in_project(tid, project):
                 rows.append((ids, secs))
-                if by_case and kept and len(ids or []) == 1:
-                    n_cases[ids[0]] = len(kept)
-        # selected by case: every count is of cases, a test by its measured ones (never fewer than one)
-        known = sum(len(ids or []) for ids, _ in rows) + sum(n - 1 for n in n_cases.values())
-        selected = known if sel.run_all else sum(n_cases.get(rid, 1) for rid in sel.tests)
+                for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
+                    units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
+        known = sum(len(u) for u in units.values())
+        selected = known if sel.run_all else len(_selected_units(sel.tests, units))
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
                                 "known_tests": known, "selected_tests": selected,
                                 "time": _selection_time(rows, sel, listed),
@@ -1539,6 +1538,24 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
+    """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
+    -- a test by its cases when selected by case, a file, class or folder by the known tests in
+    it -- each once. An id the graph doesn't know (a case, a new test) counts as itself."""
+    from auryn.core import test_impact
+
+    out: set[str] = set()
+    for rid in selected:
+        if rid in units:
+            out.update(units[rid])
+        elif test_impact._PARAMS.sub("", rid) in units:  # a case
+            out.add(rid)
+        else:
+            inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
+            out.update(inside or [rid])
+    return out
 
 
 def _write_pytest_plugin(dest: str, ids: list[str], cases: list[str] = ()) -> None:

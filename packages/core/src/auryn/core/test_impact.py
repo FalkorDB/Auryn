@@ -788,8 +788,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             c = _case_of(r)
             failed_cases[n] = None if c is None or (n in failed_cases and failed_cases[n] is None) \
                 else (failed_cases.get(n) or set()) | {c}
-    # a part of a test's cases rerun: a case that failed before and didn't run now still failed
-    for n in rebuilt:
+    # a case that failed before and didn't run now (a part of the cases rerun, or it was skipped)
+    # still failed: it runs again until a run of it passes -- a case since removed then names no
+    # test the runner has, which the plugin and the runner's list leave out
+    for n in case_list:
         rerun = {c for c, _ in runs[n]}
         left = old_failed.get(n, set()) - rerun
         if left and failed_cases.get(n, set()) is not None:

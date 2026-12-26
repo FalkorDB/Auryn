@@ -378,3 +378,19 @@ def test_a_list_of_another_runners_tests_selects_python_tests_whole(graph, tmp_p
     listing.write_text("pkg::TestX\n")
     sel = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
     assert T + "test_forward" in sel["tests"] and not [t for t in sel["tests"] if "[" in t], sel
+
+
+def test_selected_tests_counts_what_runs_once():
+    units = {"t/a.py::test_p": ["t/a.py::test_p[1]", "t/a.py::test_p[2]", "t/a.py::test_p[3]"],
+             "t/a.py::test_q": ["t/a.py::test_q"], "t/b.py::test_r": ["t/b.py::test_r"]}
+    assert len(cli._selected_units(["t/a.py", "t/a.py::test_p"], units)) == 4          # a file, and a test in it
+    assert len(cli._selected_units(["t/a.py::test_p[2]", "t/b.py::test_r"], units)) == 2
+    assert len(cli._selected_units(["t/c.py::test_new", "t"], units)) == 6
+
+
+def test_a_failed_case_skipped_by_a_full_recording_stays_failed(graph, tmp_path, monkeypatch):
+    _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {"pkg/models/m_a.py": {5}} for m in "ac"},
+                                complete=True)
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases").result_set == [[True, ["b"]]]
