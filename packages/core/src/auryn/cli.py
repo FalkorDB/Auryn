@@ -1475,7 +1475,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
     # by parameter case only where the cases no recording measured will run too: named by the
     # runner's list, or kept by the selection plugin (auryn_cases.txt); else whole, as before
-    by_case = bool(pytest_plugin) or listed is not None
+    by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
                                    declared_tests=declared, test_patterns=test_files, cases=by_case)

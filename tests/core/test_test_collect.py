@@ -369,8 +369,9 @@ def test_keep_plugin_keeps_only_the_tests_asked_for_in_a_bracketed_directory(tmp
         "tests/[one]/test_x.py": test, "tests/[two]/test_x.py": test,
     })
     def collected(**env):
+        base = {k: v for k, v in os.environ.items() if k not in (auryn_select.WHOLE_ENV, auryn_select.CASES_ENV)}
         res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_select"], cwd=tmp_path,
-                             env={**os.environ, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt"),
+                             env={**base, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt"),
                                   **env}, capture_output=True, text=True)
         return [line for line in res.stdout.splitlines() if "::" in line] or res.stdout + res.stderr
     # as `coverage collect --tests` runs it: a listed case keeps every case of its test

@@ -143,7 +143,8 @@ def _tests_for(monkeypatch, graph, root, base, *extra):
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json",
                                        *extra])
     assert res.exit_code == 0, (res.output, repr(res.exception))
-    return json.loads(res.stdout)
+    out = res.stdout
+    return json.loads(out[out.index("{"):])  # (an older click mixes stderr's notes in)
 
 
 def _select(monkeypatch, graph, root, base, tmp_path):
@@ -332,3 +333,48 @@ def test_the_order_check_compares_cases(graph, tmp_path, monkeypatch):
     _edit(root, repo, "pkg/layers.py", "max(x, 0)", "max(x, 0) + 0")
     sel = _tests_for(monkeypatch, graph, root, base, "--pytest-plugin", str(tmp_path / "select"))
     assert {T + "test_forward", T + "test_generated", T + "test_indirect", T + "test_plain"} <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("idx, n, form", [
+    ({0, 1, 2, 3, 300}, 400, "0-3,300"),        # a range list
+    (set(range(40)) - {5, 30, 31}, 40, "!5,30-31"),  # all but a few
+    ({1, 3, 5, 7, 9, 11, 13, 15}, 16, "xaaaa"),  # scattered: a bitmap
+    (set(), 3, ""),
+])
+def test_the_case_encoding_round_trips(idx, n, form):
+    assert test_impact._encode_cases(idx, n) == form
+    assert test_impact._decode_cases(form, n) == idx
+    assert test_impact._encode_cases(range(n), n) is None and test_impact._decode_cases(None, n) == set(range(n))
+
+
+def test_the_case_encoding_round_trips_any_set():
+    import random
+
+    rnd = random.Random(1229)
+    for n in (1, 2, 9, 10, 11, 64, 1200):
+        for _ in range(200):
+            idx = set(rnd.sample(range(n), rnd.randint(0, n)))
+            text = test_impact._encode_cases(idx, n)
+            assert test_impact._decode_cases(text, n) == idx, (n, idx, text)
+            assert text is None or len(text) <= n // 4 + 2
+
+
+def test_a_failed_case_stays_failed_until_a_run_of_it_passes(graph, tmp_path, monkeypatch):
+    _setup(graph, tmp_path, monkeypatch)
+    test_impact.ingest_coverage(graph, {T + "test_forward[b]": {"pkg/models/m_b.py": {5}}}, failed=[T + "test_forward[b]"])
+    marks = "MATCH (t {name: 'test_forward'}) RETURN t.last_failed, t._failed_cases"
+    test_impact.ingest_coverage(graph, {T + "test_forward[a]": {"pkg/models/m_a.py": {5}}})  # [b] not rerun
+    assert graph.query(marks).result_set == [[True, ["b"]]]
+    test_impact.ingest_coverage(graph, {T + "test_forward[c]": {"pkg/models/m_c.py": {5}}}, failed=[T + "test_forward[c]"])
+    assert graph.query(marks).result_set == [[True, ["b", "c"]]]
+    test_impact.ingest_coverage(graph, {T + f"test_forward[{m}]": {"pkg/models/m_a.py": {5}} for m in "bc"})
+    assert graph.query(marks).result_set == [[False, None]]
+
+
+def test_a_list_of_another_runners_tests_selects_python_tests_whole(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    listing = tmp_path / "go.txt"
+    listing.write_text("pkg::TestX\n")
+    sel = _tests_for(monkeypatch, graph, root, base, "--test-list", str(listing), "--test-list-format", "ids")
+    assert T + "test_forward" in sel["tests"] and not [t for t in sel["tests"] if "[" in t], sel

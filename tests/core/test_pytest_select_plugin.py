@@ -32,7 +32,7 @@ def _project(root: Path, files: dict[str, str]) -> Path:
 
 def _run(cwd: Path, args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
     # the project's own config only: none of this repository's addopts (xdist, plugins)
-    base = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_TESTS_FILE"))}
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_TESTS_FILE", "AURYN_CASES_FILE", "AURYN_SELECT_WHOLE"))}
     return subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-rs", *args], cwd=cwd,
                           env={**base, **(env or {})}, capture_output=True, text=True)
 

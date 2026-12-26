@@ -730,15 +730,17 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
-    known, known_secs, was_skipped, old_cases = {}, {}, set(), {}
-    for n, tids, secs, skip, kept in graph.ro_query(
-            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases",
-            {"ids": list(ids_of) + list(ran_only)}).result_set:
+    known, known_secs, was_skipped, old_cases, old_failed = {}, {}, set(), {}, {}
+    for n, tids, secs, skip, kept, was_failed, fcases in graph.ro_query(
+            "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases, "
+            "t.last_failed, t._failed_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
         if kept:
             old_cases[n] = list(kept)
+        if was_failed:  # the cases that failed (all of them when the test failed whole)
+            old_failed[n] = set(fcases or kept or ())
 
     disabled = _disabled_tests(graph, [n for n, rids in ids_of.items() if rids & skipped_ids])
 
@@ -786,6 +788,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             c = _case_of(r)
             failed_cases[n] = None if c is None or (n in failed_cases and failed_cases[n] is None) \
                 else (failed_cases.get(n) or set()) | {c}
+    # a part of a test's cases rerun: a case that failed before and didn't run now still failed
+    for n in rebuilt:
+        rerun = {c for c, _ in runs[n]}
+        left = old_failed.get(n, set()) - rerun
+        if left and failed_cases.get(n, set()) is not None:
+            failed_cases[n] = (failed_cases.get(n) or set()) | left
+            failing.add(n)
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
              "skipped": still_skipped(n, ids_of[n]), "cases": case_list.get(n),
              "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None}
@@ -3724,7 +3733,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT CASE WHEN t IS NULL THEN NULL "
-                "ELSE [t.test_ids, t._cases, c._only] END), m._order_check, m._order_scope",
+                "ELSE [t.test_ids, null, null] END), m._order_check, m._order_scope",
                 {"id": modules[path]}).result_set
             at_import, covering, once, shared = loaded_by[0] if loaded_by else (None, [], None, None)
             if outside and once and path not in sel.run_all:
@@ -3746,8 +3755,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if not users:
                     sel.run_all.append(path)
             if outside:
-                for tids, kept, only in covering:
-                    sel.add(by_case(tids, kept, only), f"{path}:{outside[0][0]} outside any function")
+                # (whole: a module's code runs once, under the first case that imports it -- the
+                # others read its values too)
+                for tids, _kept, _only in covering:
+                    sel.add(tids, f"{path}:{outside[0][0]} outside any function")
                 if test_module(path):  # its own import ran it, once: another test module may read it too
                     sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is

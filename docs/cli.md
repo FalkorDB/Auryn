@@ -525,7 +525,7 @@ cases the recording measured of each test selected by case, and the plugin also 
 of such a test it collects: a case added since (a new model), one skipped when recorded, one whose
 id changes from run to run. With `--test-list` those are named instead. Without either, a test is
 selected whole, as nothing would run them. A change to the test itself, its parameter list, a
-fixture or code every case runs selects every case; a case that failed last runs again alone.
+fixture, code every case runs or code outside any function (a module runs once, under the first case importing it) selects every case; a case that failed last runs again alone, until a run of it passes. A `--test-list` turns this on only when it lists Python tests.
 `known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
 its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
 case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
