@@ -229,14 +229,19 @@ def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, 
     # a signature ending on its body's line; a definition added beside one that lost its evaluated default
     ("def f(\n    x): return x\n", "def f(\n    x=1 / 0): return x\n", 1),
     ("def f(x=abs):\n    return x\n", "def f(x=None):\n    return x\n\n\ndef f(x=None):\n    return x\n", 1),
+    # a decorated function deleted (its registration gone); a bare one deleted is its callers' business
+    ("def a():\n    return 1\n\n\n@d\ndef f():\n    return 2\n", "def a():\n    return 1\n", 2),
+    ("def a():\n    return 1\n\n\ndef f():\n    return 2\n", "def a():\n    return 1\n", None),
 ], ids=["annotation-made-default", "comment-in-default", "decorated-literal", "new-function-evaluating",
         "new-function-literal", "method", "one-line-body", "set-call", "decorated-annotation-moved",
-        "same-name-in-order", "inline-body-signature", "definition-added"])
+        "same-name-in-order", "inline-body-signature", "definition-added",
+        "decorated-deleted", "bare-deleted"])
 def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, new, changed):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side).mkdir()
         (tmp_path / side / "m.py").write_text(text)
-    ranges = [(1, len(new.split("\n")))]  # every line: the code tells what changed, not the diff (the first header line)
+    # (a deletion's range is the line before it: `return 1`, for the deleted functions)
+    ranges = [(2, len(new.split("\n")))] if new.startswith("def a") else [(1, len(new.split("\n")))]  # every line: the code tells what changed, not the diff (the first header line)
     assert test_impact._definition_change("m.py", ranges, str(tmp_path / "new"), str(tmp_path / "old")) == changed
 
 

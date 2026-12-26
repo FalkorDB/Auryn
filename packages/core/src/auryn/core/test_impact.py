@@ -2779,6 +2779,10 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
                 changed = what != before[k][0]
             if changed:
                 found.append(touched[0])
+    # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
+    # import is gone too. Its range is where it was (code_changes: the line before a deletion).
+    if ranges and old and any(any(w for w, _ in defs) for qn, defs in old.items() if qn not in new):
+        found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None
 
 
