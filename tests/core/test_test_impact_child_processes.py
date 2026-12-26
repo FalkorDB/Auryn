@@ -371,6 +371,18 @@ def configure(
     callback=lambda: 7,
 ):
     return callback
+
+
+def annotated(
+    x,
+) -> (lambda: 9):
+    return x
+
+
+def unused_lambda(
+    callback=lambda: 8,
+):
+    return callback
 """
 
 SEEDING = """\
@@ -412,6 +424,7 @@ import sys
 def _child(q):
     from pkg import wide
     assert wide.configure()() == 7  # a default lambda, called
+    assert wide.annotated.__annotations__["return"]() == 9  # a return annotation's lambda, called
     q.put(wide.used(1))
 
 
@@ -479,6 +492,8 @@ def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
     # a module only the child imports: its own load-time code is still the test's (its Module node)
     assert _line(WIDE, "LIMIT = 10") in spawned
     assert _line(WIDE, "callback=lambda: 7,") in spawned  # a lambda in a header runs as it's called
+    assert _line(WIDE, ") -> (lambda: 9):") in spawned
+    assert _line(WIDE, "callback=lambda: 8,") not in spawned  # ... and is only made as the module loads
     # what one test module's import ran at collection is its tests'; a child importing that module
     # runs it as well, for the test that started the child
     assert 2 in out.coverage[W.replace("test_wide", "test_init") + "test_init"]["pkg/seeding.py"]
@@ -492,7 +507,7 @@ def test_a_childs_import_time_code_is_no_functions(graph, tmp_path):
         "MATCH (t {id: $t})-[:COVERS]->(f) RETURN f.name",
         {"t": "python://proj/module/tests.test_wide.func.test_spawn_wide()"}).result_set}
     assert {"used", "helper"} <= covers
-    assert not covers & {"unused", "decorated", "encode", "unused_2", "unused_in_script"}, covers
+    assert not covers & {"unused", "decorated", "encode", "unused_2", "unused_in_script", "unused_lambda"}, covers
 
 
 def test_a_change_to_a_function_a_child_only_imports_selects_no_test(monkeypatch, graph, tmp_path):

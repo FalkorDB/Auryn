@@ -42,6 +42,7 @@ import sys
 CFG = "AURYN_COV_CHILD"       # json: how the test run measures, while it records per-test contexts
 CTX = "AURYN_COV_CONTEXT"     # the context coverage records under now, in the test run
 IMPORT = "|child-import"      # a child's import-time code, under `<its context>|child-import` (issue #1223)
+RUN = "|child"                # the rest of what it runs, under `<its context>|child`
 _POPEN_CORE = ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COV_CORE_BRANCH", "COV_CORE_CONTEXT")
 
 _st = {"cov": None, "pid": None, "ctx": None, "done": True, "cfg": None, "part": None, "final": None,
@@ -95,14 +96,14 @@ def start(ctx):
 
 
 def _apply():
-    """Record under the context code runs under now: the test's, or while a module is being imported
-    (or a spawned child prepares: its `__main__` run again, its target unpickled) the test's
+    """Record under the context code runs under now: the test's `|child` one, or while a module is
+    being imported (or a spawned child prepares: its `__main__` run again, its target unpickled) its
     `|child-import` one. Code a child runs as it imports is code every process importing it runs,
     not the test's: in the test run it ran at collection, outside any test (issue #1223)."""
     cov, ctx = _st["cov"], _st["ctx"]
     if cov is None or _st["pid"] != os.getpid() or _st["done"]:
         return
-    want = ctx + IMPORT if ctx and (_st["depth"] or _st["preparing"]) else ctx
+    want = (ctx + (IMPORT if _st["depth"] or _st["preparing"] else RUN)) if ctx else ctx
     if want != _st["cur"]:
         try:
             cov.switch_context(want)
