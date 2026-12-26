@@ -828,12 +828,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     for n in ids_of:
         ran_now = {c for c, _ in runs[n]} - skipped_now[n]
         still = old_late.get(n, set()) & skipped_now[n] if n in replaced else old_late.get(n, set()) - ran_now
-        late = late_now[n] | still
+        late = set() if n in disabled else late_now[n] | still  # (a test disabled outright runs nowhere)
         if n in case_list and n in replaced:
             late &= set(case_list[n]) | skipped_now[n]  # (one the full run doesn't have is gone)
         if late:
             late_cases[n] = sorted(late)
-            if n not in case_list and n not in disabled:
+            if n not in case_list:
                 late_whole.add(n)
 
     def whole_skipped(n: str) -> bool:

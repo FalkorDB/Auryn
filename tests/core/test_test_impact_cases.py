@@ -538,6 +538,18 @@ def test_a_test_listed_under_another_id_keeps_its_skipped_case_whole(graph, tmp_
     assert graph.query(marks).result_set == [[["a"], ["c"], False]]
 
 
+def test_a_skipped_case_of_a_test_disabled_outright_loses_its_mark(graph, tmp_path, monkeypatch):
+    root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
+    test = root / "tests" / "test_models.py"
+    test.write_text(test.read_text().replace('@pytest.mark.parametrize("name", MODELS)',
+                                             '@pytest.mark.skip("off")\n@pytest.mark.parametrize("name", MODELS)'))
+    _commit(repo, "disable")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {T + "test_forward[c]": {"pkg/models/m_c.py": {5}}},
+                                unmeasured=[T + "test_forward"], skipped_cases=[T + "test_forward[c]"])
+    assert graph.query("MATCH (t {name: 'test_forward'}) RETURN t._skipped_cases, t.last_skipped").result_set == [[None, False]]
+
+
 def test_a_skipped_case_survives_a_resync(graph, tmp_path, monkeypatch):
     """Incremental == full: the skipped case's mark comes back with the test's cases and edges."""
     root, repo, base = _late_setup(graph, tmp_path, monkeypatch)
