@@ -220,8 +220,15 @@ def test_an_annotation_python_never_evaluates_is_the_functions_own(monkeypatch, 
     # a method, by its qualified name; a one-line function's body edit isn't its header's
     ("class C:\n    def m(self, x=len):\n        return x\n", "class C:\n    def m(self, x=abs):\n        return x\n", 2),
     ("def f(x=len): return 1\n", "def f(x=len): return 2\n", None),
+    # `set()` is a call (literal_eval takes it unresolved); a decorator may read which parameter an
+    # annotation is on; two definitions of one name are matched in order
+    ("def f(x=None):\n    return x\n", "def f(x=set()):\n    return x\n", 1),
+    ("@d\ndef f(x: int, y):\n    return x\n", "@d\ndef f(x, y: int):\n    return x\n", 1),
+    ("if C:\n    def f(x=1 / 0):\n        return x\nelse:\n    def f(y=abs(2)):\n        return y\n",
+     "if C:\n    def f(x=1 / 0):\n        return x\nelse:\n    def f(y=1 / 0):\n        return y\n", 5),
 ], ids=["annotation-made-default", "comment-in-default", "decorated-literal", "new-function-evaluating",
-        "new-function-literal", "method", "one-line-body"])
+        "new-function-literal", "method", "one-line-body", "set-call", "decorated-annotation-moved",
+        "same-name-in-order"])
 def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, new, changed):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side).mkdir()

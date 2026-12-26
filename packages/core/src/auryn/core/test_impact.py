@@ -2702,8 +2702,8 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     the lines of its header)]} -- a list, as two branches of an `if` may define one name. What a
     header evaluates: its decorators, and the default values and annotations that can do anything
     at import -- not a literal (`2`, `None`, `"Foo"`, `(1, 2)`), which can neither fail nor reach
-    other code, unless a decorator may read the signature (pydantic, typer, FastAPI): on a
-    decorated function every default and annotation counts. Under `from __future__ import
+    other code, unless a decorator may read the signature (pydantic, typer, FastAPI): a decorated
+    function's whole signature counts, each parameter with its default and annotation. Under `from __future__ import
     annotations` an undecorated function's annotations are strings nothing evaluates. Compared as
     source with comments dropped (`ast.unparse`). The header's lines: its decorators to the line
     before its body (its `def` line for a one-line function). None if the text doesn't parse."""
@@ -2718,8 +2718,8 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                and any(a.name == "annotations" for a in n.names) for n in tree.body)
 
-    def counts(e, decorated: bool) -> bool:
-        if decorated:
+    def counts(e) -> bool:
+        if any(isinstance(n, ast.Call) for n in ast.walk(e)):  # literal_eval takes `set()` unresolved
             return True
         try:
             ast.literal_eval(e)
@@ -2729,18 +2729,23 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
 
     out: dict[str, list[tuple[tuple, list[int]]]] = defaultdict(list)
     for qualname, fn in _import_time_functions(tree, qualified=True):
-        a, decorated = fn.args, bool(fn.decorator_list)
-        evaluated = [("decorator", d) for d in fn.decorator_list]
-        evaluated += [("default", d) for d in (*a.defaults, *a.kw_defaults) if d is not None]
-        if not lazy or decorated:
-            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
-            evaluated += [("annotation", p.annotation) for p in params if p is not None and p.annotation is not None]
-            evaluated += [("returns", fn.returns)] if fn.returns is not None else []
-        what = tuple((role, ast.unparse(e)) for role, e in evaluated if counts(e, decorated))
+        a = fn.args
+        if fn.decorator_list:  # what the decorators get: the whole signature, parameters bound
+            what = (*(("decorator", ast.unparse(d)) for d in fn.decorator_list), ("signature", ast.unparse(a)),
+                    *([("returns", ast.unparse(fn.returns))] if fn.returns is not None else []))
+        else:
+            evaluated = [("default", d) for d in (*a.defaults, *a.kw_defaults) if d is not None]
+            if not lazy:
+                params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+                evaluated += [("annotation", p.annotation) for p in params if p is not None and p.annotation is not None]
+                evaluated += [("returns", fn.returns)] if fn.returns is not None else []
+            what = tuple((role, ast.unparse(e)) for role, e in evaluated if counts(e))
         first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
         body = fn.body[0]
         end = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
         out[qualname].append((what, list(range(first, max(end, fn.lineno + 1)))))
+    for defs in out.values():
+        defs.sort(key=lambda d: d[1][0])  # in source order: the k-th definition of a name is matched to the k-th
     return out
 
 
@@ -2759,14 +2764,15 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
     old = _python_definitions(_read(old_root, path)) if old_root is not None else None
     found: list[int] = []
     for qualname, defs in new.items():
-        for what, lines in defs:
+        before = (old or {}).get(qualname)
+        for k, (what, lines) in enumerate(defs):
             touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges)]
             if not touched:
                 continue
-            if old is None or qualname not in old:  # nothing to compare with: all it evaluates is new
-                changed = bool(what)
+            if before is None or len(before) != len(defs):
+                changed = bool(what)  # nothing (sure) to compare with: all it evaluates is new
             else:
-                changed = what not in [w for w, _ in old[qualname]]
+                changed = what != before[k][0]
             if changed:
                 found.append(touched[0])
     return min(found) if found else None
