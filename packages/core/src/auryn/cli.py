@@ -1299,7 +1299,8 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     except (OSError, ValueError) as e:
         raise click.ClickException(f"recordings not merged: {e}") from e
     since, subset = since.pop(), saved[0].subset
-    clean = all(s.clean for s in saved)
+    # the shards' checkouts and this one: a graph synced from uncommitted changes is no commit's either
+    clean = all(s.clean for s in saved) and _clean(root)
     started_at = commits.pop()
     if res is None:  # every shard had no test to run
         click.echo("No tests to run: nothing to record.")

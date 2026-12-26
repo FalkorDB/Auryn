@@ -231,8 +231,14 @@ def test_save_and_merge_write_the_graph_one_full_collect_writes(need_cov, monkey
     assert "tests/test_fast.py::test_case" in recording.merge([recording.load(d) for d in dirs]).durations
     assert all("tests/test_fast.py::test_case" in c.durations for c in saved)
 
-    # a shard's tests only: the other shard's are no longer listed; its own are fine
+    from auryn.core import test_impact
+
+    assert test_impact.coverage_commit(merged, None)  # clean shards, clean checkout: HEAD's
+    # a shard's tests only: the other shard's are no longer listed; its own are fine. Merged in a
+    # checkout with uncommitted changes, the coverage is no commit's
+    (root / "pkg" / "new.py").write_text("x = 1\n")
     _collect(monkeypatch, root, merged, "--merge", dirs[0])
+    assert test_impact.coverage_commit(merged, None) is None
     tests = {_name(nid) for nid, p in _snapshot(merged)["nodes"].items() if p.get("is_test")}
     assert {"test_slow", "test_slow_alone", "test_case"} <= tests and "test_fast" not in tests
 
