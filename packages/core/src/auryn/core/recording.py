@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -68,7 +69,7 @@ def _coverage_data(path: str):
         from coverage import CoverageData
     except ImportError as e:  # a dependency of auryn-core; an install without it is broken
         raise ValueError("coverage.py is needed to save or merge recordings: pip install coverage") from e
-    return CoverageData(path) if path else CoverageData(no_disk=True)
+    return CoverageData(path)
 
 
 def _path(p: str) -> str:
@@ -310,12 +311,17 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
     ran = {test_impact._PARAMS.sub("", r) for r in out.measured}
     out.unmeasured = [r for r in out.unmeasured if test_impact._PARAMS.sub("", r) not in ran]
     if dirs is not None:  # the files themselves: combined as coverage.py combines them
-        combined = _coverage_data(None)
-        for d in dirs:
-            one = _coverage_data(os.path.join(d, COVERAGE))
-            one.read()
-            combined.update(one)
-        out.coverage, out.everywhere = _read_coverage(combined)
+        # into a file, not coverage.py's in-memory database: that one is shared by name within the
+        # process, and a coverage.py measuring this process (pytest-cov) holds it already
+        with tempfile.TemporaryDirectory(prefix="auryn-merge-", ignore_cleanup_errors=True) as tmp:
+            combined = _coverage_data(os.path.join(tmp, COVERAGE))
+            for d in dirs:
+                one = _coverage_data(os.path.join(d, COVERAGE))
+                one.read()
+                combined.update(one)
+            out.coverage, out.everywhere = _read_coverage(combined)
+            if hasattr(combined, "close"):  # coverage.py 7.10+: let the folder go (Windows)
+                combined.close()
     else:
         for c in shards:
             test_collect._merge_coverage(out.coverage, c.coverage)
