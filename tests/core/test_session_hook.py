@@ -335,7 +335,8 @@ def test_every_tool_the_codex_note_names_is_one_its_server_offers():
 
 @pytest.mark.parametrize("python, starts", [
     ("C:\\Users\\me\\.venv\\Scripts\\python.exe", "C:\\Users\\me\\.venv\\Scripts\\python.exe -P -m auryn hook "),
-    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook ")])
+    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook "),
+    ("C:\\O\u2019Brien\\python.exe", "& 'C:\\O\u2019\u2019Brien\\python.exe' -P -m auryn hook ")])
 def test_codexs_windows_commands_run_in_powershell_and_are_ours(monkeypatch, python, starts):
     monkeypatch.setattr(session_hook.sys, "platform", "win32")
     entries = session_hook.hook_entries([python, "-P", "-m", "auryn", "mcp"], agent="codex")
@@ -350,6 +351,8 @@ def test_codexs_commands_start_in_the_windows_shells(tmp_path, shell):
     repo = _repo(tmp_path / "repo")
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
     entry = session_hook.hook_entries([sys.executable, "-P", "-m", "auryn", "mcp"], agent="codex")["SessionStart"]
+    if shell.startswith("cmd") and entry["hooks"][0]["command"].startswith("& "):
+        pytest.skip("this Python's path needs PowerShell's form")
     proc = subprocess.run(shell + entry["hooks"][0]["command"], input=json.dumps({"cwd": str(repo)}),
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"], proc.stderr
