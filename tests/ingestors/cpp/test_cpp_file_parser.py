@@ -465,6 +465,7 @@ def test_a_declaration_says_how_many_arguments_it_takes():
         void none(void);
         void some(int a, int b = 2, char* c = nullptr);
         void c_style(const char* fmt, ...);
+        void braces(int a, Options o = {}, const X& x = {1, 2});
         void broken(int a UNUSED, int b);
         template <class... A> void pack(int x, A&&... rest) {}
         template <class T> void tpl(T a) {}
@@ -476,7 +477,7 @@ def test_a_declaration_says_how_many_arguments_it_takes():
         """
     )
     assert {f.name: f.takes for f in rf.functions} == {
-        "two": (2, 2), "none": (0, 0), "some": (1, 3), "c_style": (1, None), "pack": (1, None),
+        "two": (2, 2), "none": (0, 0), "some": (1, 3), "c_style": (1, None), "braces": (1, 3), "pack": (1, None),
         "broken": (None, None),  # a macro broke the parameter list: unknown
         "tpl": (1, 1), "local": (1, 1),
         "defined": (None, 2),  # its prototype may give a parameter a default

@@ -340,11 +340,18 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             pos += 1
         return out
 
+    def unread(parameter) -> bool:
+        """Whether a parameter has a parse error. The grammar gives every `= {}` default one: it misses a type."""
+        default = parameter.child_by_field_name("default_value")
+        if default is None or not txt(default).lstrip().startswith("{"):
+            return parameter.has_error
+        return any(c.has_error for c in parameter.children if c.id != default.id)
+
     def arg_range(func_declarator, params: list[RawParameter], declared_elsewhere: bool) -> ArgRange:
         """How many arguments a call to the declared callable may pass (raw_model.ArgRange).
         `declared_elsewhere`: this is a definition, and another declaration may hold its default values."""
         plist = func_declarator.child_by_field_name("parameters")
-        if plist is None or plist.has_error:  # `f(int a UNUSED_MACRO)`
+        if plist is None or any(map(unread, plist.children)):  # `f(int a UNUSED_MACRO)`
             return ANY_ARGS
         kinds = {c.type for c in plist.children}
         fewest = sum(c.type == "parameter_declaration" for c in plist.children)

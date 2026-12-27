@@ -48,7 +48,7 @@ from auryn.ingestors.cpp.raw_model import (
     RawUsings,
 )
 
-_LIST_PARAMETER_RE = re.compile(r"\binitializer_list\s*<")
+_LIST_PARAMETER_RE = re.compile(r"\([^(,<]*\binitializer_list\s*<")  # the first parameter, in a method's id
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Type tokens that are never a project type -- C++ primitives/keywords appearing in type text.
 _NON_TYPE_TOKENS = frozenset(
