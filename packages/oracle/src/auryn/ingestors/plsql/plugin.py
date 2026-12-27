@@ -38,6 +38,7 @@ register_git_language(
         file_suffixes=PLSQL_FILE_SUFFIXES,
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
-        parser_version=parser_version("auryn-oracle", "antlr4-python3-runtime", "sqlglot", tag=_cache_tag),
+        parser_version=parser_version("auryn-oracle", "antlr4-python3-runtime", "sqlglot", "auryn-plsql-accel",
+                                      tag=_cache_tag),
     )
 )

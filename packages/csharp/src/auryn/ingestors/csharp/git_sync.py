@@ -138,7 +138,11 @@ def sync(
     repo = GitRepoCache(config.repo_uri, repos_cache_dir(cache_root))
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
-    return sync_at(writer, config, repo, target_sha, ref, cache_root, engine)
+    # (core ingest checks the parser for its own syncs; this entry point is called directly too)
+    from auryn.core import parser_version
+
+    return parser_version.standalone(writer, "csharp", project_id(config.project_name, config.solution_name),
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root, engine))
 
 
 def sync_at(
@@ -394,9 +398,12 @@ def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
 
 
 def cache_version() -> str:
-    """The parse cache's version and the grammar's. The cache version is also part of the fast pass's
-    parser version (plugin.py), so bumping it re-parses a graph already at the indexed commit."""
-    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}"
+    """The parse cache's version, the grammar's and Auryn's (a release may change what a parse extracts).
+    The cache version is also part of the fast pass's parser version (plugin.py), so bumping it
+    re-parses a graph already at the indexed commit."""
+    from auryn.core.parser_version import installed
+
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:

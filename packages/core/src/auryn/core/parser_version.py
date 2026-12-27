@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import platform
 import re
 import shutil
 import sys
@@ -62,7 +63,7 @@ def _dist_infos() -> dict[str, str]:
 
 
 @functools.cache
-def _installed(dist: str) -> str:
+def installed(dist: str) -> str:
     """`dist`'s installed version, read once per process: the code this process loaded, even when an
     upgrade replaces the files while a long-lived process (the deepen daemon) runs."""
     ver = _dist_infos().get(_norm(dist))
@@ -81,7 +82,7 @@ def parser_version(*dists: str, tag: str | Callable[[], str] = "") -> Callable[[
     engine's binary (`tool_stamp`). A callable `tag` is read on each call, so a binary replaced while a
     long-lived process runs is seen."""
     def current() -> str:
-        parts = [f"{d}={_installed(d)}" for d in ("auryn-core", *dists)]
+        parts = [f"{d}={installed(d)}" for d in ("auryn-core", *dists)]
         extra = tag() if callable(tag) else tag
         return " ".join([*parts, extra] if extra else parts)
 
@@ -89,16 +90,18 @@ def parser_version(*dists: str, tag: str | Callable[[], str] = "") -> Callable[[
 
 
 def python_tag() -> str:
-    """The interpreter's version: its `ast` module is the grammar of Python's fast pass."""
-    return f"py{sys.version_info[0]}.{sys.version_info[1]}"
+    """The interpreter's version, patch level included: its `ast` module is the grammar of Python's
+    fast pass."""
+    return f"py{platform.python_version()}"
 
 
-def tool_stamp(env_var: str, which: str | None = None) -> str:
-    """A deep engine's binary, as found without running anything: `env_var`'s path (or name on PATH),
+def tool_stamp(env_var: str, which: str | None = None, bare_on_path: bool = False) -> str:
+    """A deep engine's binary, found as its runner finds it but without running anything: `env_var`'s
+    path (a bare name looked up on PATH with `bare_on_path`, else taken from the working directory),
     else `which` on PATH. Its name, size and modification time: an upgrade replaces the file. Not its
     `--version`: a subprocess on every no-op sync costs more than this check is worth."""
     candidate = os.environ.get(env_var) or ""
-    if candidate and os.sep not in candidate and not (os.altsep and os.altsep in candidate):
+    if candidate and bare_on_path and os.sep not in candidate and not (os.altsep and os.altsep in candidate):
         candidate = shutil.which(candidate) or candidate
     if not candidate and which:
         candidate = shutil.which(which) or ""
@@ -108,6 +111,24 @@ def tool_stamp(env_var: str, which: str | None = None) -> str:
     except OSError:
         return f"{name}=none"
     return f"{name}={st.st_size}:{st.st_mtime_ns}"
+
+
+def folder_stamp(folder: Path) -> str:
+    """The names, sizes and modification times of what `folder` holds: a toolchain manager's record
+    of its installs (rustup's `update-hash`, elan's `toolchains`), which an update rewrites while the
+    proxy binary on PATH stays the same."""
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
+    except OSError:
+        return "none"
+    h = hashlib.sha256()
+    for e in entries:
+        try:
+            st = e.stat()
+        except OSError:
+            continue
+        h.update(f"{e.name}:{st.st_size}:{st.st_mtime_ns};".encode())
+    return h.hexdigest()[:12]
 
 
 def files_digest(paths: Iterable[Path]) -> str:
@@ -146,3 +167,39 @@ def forget_commits(writer, project_ids: list[str]) -> None:
 def stamp(writer, project_id: str, prop: str, value: str) -> None:
     """Record the parser a phase just made `project_id`'s subgraph with."""
     writer.query(f"MATCH (p:Project {{id: $id}}) SET p.{prop} = $v", {"id": project_id, "v": value})
+
+
+def no_delta(stats) -> bool:
+    """A sync that parsed nothing and changed nothing."""
+    return not any(getattr(stats, f, 0) for f in (
+        "files_parsed", "nodes_added", "nodes_updated", "nodes_removed", "edges_added", "edges_updated",
+        "edges_removed"))
+
+
+def standalone(writer, language: str, project_id: str, run: Callable[[], object]):
+    """The same check and stamps around a language's own sync entry point, which core ingest doesn't
+    wrap (`auryn git-sync csharp`, the viewer's sync): returns `run()`'s stats. A graph only this entry
+    point made has its fast stamp too, so a deep graph from it isn't taken for stale."""
+    from auryn.core.registry import discover_git_languages
+
+    lang = discover_git_languages().get(language)
+    if lang is None:
+        return run()
+    try:
+        rows = writer.ro_query("MATCH (p:Project {id: $id}) RETURN p.depth, p._parse_version, p._deep_parse_version",
+                               {"id": project_id}).result_set
+    except Exception:  # noqa: BLE001 -- no graph yet: nothing was made
+        rows = []
+    reparsed = bool(rows) and stale(lang, tuple(rows[0]))
+    if reparsed:
+        forget_commits(writer, [project_id])
+    # read before the run: the parser that made the graph, even if an upgrade lands while it runs
+    fast_v = lang.parser_version() if lang.parser_version else None
+    deep_v = lang.deep_parser_version() if lang.deep_parser_version else None
+    stats = run()
+    if reparsed or not no_delta(stats):
+        if fast_v is not None:
+            stamp(writer, project_id, PARSE_VERSION, fast_v)
+        if deep_v is not None and writer.get_property("Project", {"id": project_id}, "depth") == "deep":
+            stamp(writer, project_id, DEEP_PARSE_VERSION, deep_v)
+    return stats

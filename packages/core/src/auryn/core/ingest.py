@@ -513,16 +513,25 @@ def _forget_stale_parsers(writer, projects: list | None, project_name: str, solu
     return ids
 
 
-def _stamp_parser(writer, lang: GitLanguage, phase: str, result, project_id: str, reparsed: bool) -> None:
+def _phase_parser(lang: GitLanguage, phase: str) -> str | None:
+    """The parser a phase is about to run with, read before it runs: an upgrade landing while it runs
+    must not be stamped on what the older parser made."""
+    current = getattr(lang, "deep_parser_version" if phase.startswith("deep") else "parser_version", None)
+    try:
+        return current() if current is not None else None
+    except Exception:  # only bookkeeping: an unstamped graph is re-parsed by the next sync, never wrong
+        logger.warning("Could not read the %s parser of %s", phase, lang.language, exc_info=True)
+        return None
+
+
+def _stamp_parser(writer, phase: str, result, project_id: str, reparsed: bool, version: str | None) -> None:
     """After a phase that wrote the language's subgraph, or re-parsed it for a parser change (which a
     parse cache can make look like a no-op), record the parser that made it. A no-op sync with an
     unchanged parser writes nothing."""
-    deep = phase.startswith("deep")
-    current = getattr(lang, "deep_parser_version" if deep else "parser_version", None)
-    if current is None or (_no_delta(result) and not reparsed):
+    if version is None or (_no_delta(result) and not reparsed):
         return
-    prop = parser_version.DEEP_PARSE_VERSION if deep else parser_version.PARSE_VERSION
-    parser_version.stamp(writer, project_id, prop, current())
+    prop = parser_version.DEEP_PARSE_VERSION if phase.startswith("deep") else parser_version.PARSE_VERSION
+    parser_version.stamp(writer, project_id, prop, version)
 
 
 def _ingest_from_source_inner(
@@ -904,6 +913,7 @@ def _run_phase(
     """Run one ingest phase (`lang.sync` or `lang.deep_sync`) for a language and return
     (result, error). One phase raising is contained -- logged and reported -- so it never
     aborts the other languages or the other phase."""
+    version = _phase_parser(lang, phase)
     try:
         result = sync_callable(
             writer,
@@ -924,7 +934,7 @@ def _run_phase(
         return None, f"{type(e).__name__}: {e}"
     pid = _project_id(lang.language, project_name, solution_name)
     try:
-        _stamp_parser(writer, lang, phase, result, pid, pid in reparsed)
+        _stamp_parser(writer, phase, result, pid, pid in reparsed, version)
     except Exception:  # only bookkeeping: an unstamped graph is re-parsed by the next sync, never wrong
         logger.warning("Could not record the %s parser of %s", phase, pid, exc_info=True)
 
