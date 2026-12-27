@@ -306,6 +306,7 @@ struct Mode {
     ("func f(done: Handler<Int>) {}", "f { }", "handler<int>"),
     ("func f(_ a: Int /* none */ = 0) {}", "f()", "int"),
     ("func f(a: Swift.Int) {}", "f { }", None),
+    ("func f(a: UInt8) {}", "f { }", None),
     ("func f(body: [() -> Void]) {}\nfunc f(body: Handler) {}", "f { }", "handler"),
     ("func f(start: Handler, end: Bool) {}\nfunc f(start: Handler, end: Handler) {}", "f { } end: { }",
      "handler,handler"),

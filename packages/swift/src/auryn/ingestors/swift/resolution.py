@@ -61,8 +61,8 @@ _SYSTEM_MODULES = frozenset(
 # Common Swift standard-library value types -- a method/static call on one is origin="stdlib".
 _STDLIB_TYPES = frozenset(
     {
-        "String", "Substring", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "Double",
-        "Float", "Bool", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
+        "String", "Substring", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16",
+        "UInt32", "UInt64", "Double", "Float", "Bool", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
         "Range", "ClosedRange", "URL", "Data", "Date", "UUID", "Decimal",
     }
 )
