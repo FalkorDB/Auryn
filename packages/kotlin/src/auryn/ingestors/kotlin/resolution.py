@@ -7,7 +7,9 @@ Adapted from the Java ingestor's resolution (Kotlin is its JVM sibling), with Ko
 top-level `fun`s become `Function`s owned by the Package/Project (HAS_FUNCTION, as in the Rust
 ingestor) and are candidates for a bare call; top-level `val`/`var`s become package/project-scoped
 `Field`s; and, since Kotlin has no `new`, a receiver-less call whose name is a project type is
-resolved as that type's constructor. EXTENDS vs IMPLEMENTS needs no naming heuristic because the
+resolved as that type's constructor. A call follows the file's imports (a name a library import gives
+is never a project namesake) and reaches only an overload that takes its number of arguments, defaults
+and `vararg` counted; argument types aren't compared. EXTENDS vs IMPLEMENTS needs no naming heuristic because the
 parser already split the single `superclass` (the delegation specifier written `Base()`) from the
 `interfaces` list (bare specifiers).
 
@@ -191,6 +193,16 @@ def _merge_defaults(out: list[bool], declared: list[RawFunction]) -> list[bool]:
     return [d or any(f.parameters[i].has_default for f in declared) for i, d in enumerate(out)]
 
 
+@dataclass
+class _Project:
+    """What a call can be resolved against: the project's callables and types by simple name."""
+    type_index: dict[str, list[_Entry]]
+    method_index: dict[str, list[_Candidate]]
+    function_index: dict[str, list[_Candidate]]
+    type_by_id: dict[str, _Entry]
+    packages: frozenset[str]  # every package a project file declares
+
+
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
     file_ids: dict[str, str] = {}
     imports_by_file: dict[str, dict[str, str]] = {}  # file_id -> {simple type name -> fqcn}
@@ -264,6 +276,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # Pass 2: cross-references. `emitted_externs` dedups placeholder nodes across the whole pass so N
     # callers of one stdlib/other-repo callable MERGE onto a single node (ADR 0004).
     emitted_externs: set[str] = set()
+    project = _Project(type_index, method_index, function_index, type_by_id,
+                       frozenset(rf.package for rf in raw_files if rf.package))
     # A callable id several files define (a same-package top-level `fun main()` in two files, a repeated type)
     # merges all definers' CALLS onto one edge, and a line means nothing without its file: no `lines` then.
     conflated = {i for i, n in Counter(c.id for c in callables).items() if n > 1}
@@ -278,8 +292,7 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
             member_types.update(type_fields.get(cal.owner_type_id, {}))
         member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
         yield from _emit_calls(cal, member_types, imports_by_file.get(cal.file_id, {}),
-                               type_index, method_index, function_index, type_by_id, emitted_externs,
-                               cal.id not in conflated)
+                               project, emitted_externs, cal.id not in conflated)
         type_texts = [cal.raw.return_type, *(p.type for p in cal.raw.parameters)]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.package, cal.module, cal.owner_type_id)
     for scope_id, scope_label, pr, package, module in top_props:
@@ -565,22 +578,86 @@ def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None)
     return _pick(same_mod_pkg or same_pkg or same_mod or candidates, args)
 
 
-def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: dict[str, str],
-                  type_index, method_index, function_index, type_by_id):
+def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
+    """The name an import writes for a type, enclosing types included: `p.Outer.Inner`."""
+    names = [e.name]
+    parent = type_by_id.get(e.parent_type_id) if e.parent_type_id else None
+    while parent is not None:
+        names.append(parent.name)
+        parent = type_by_id.get(parent.parent_type_id) if parent.parent_type_id else None
+    return ".".join(([e.package] if e.package else []) + names[::-1])
+
+
+def _call_type(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
+    """The project type `name` means where `cal` is written. An imported name (or its alias) means the
+    type of that qualified name only -- when the project has none it's a library's, however many project
+    types share the simple name."""
+    fqcn = imports.get(name)
+    if fqcn is None:
+        return _resolve_target(name, project.type_index, cal.package, cal.module)
+    simple = fqcn.rsplit(".", 1)[-1]
+    named = [t for t in project.type_index.get(simple, ()) if _qualified_name(t, project.type_by_id) == fqcn]
+    return _resolve_target(simple, {simple: named}, cal.package, cal.module)
+
+
+def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]:
+    """Those of `methods` that are constructors THIS declaration of the type has: an `expect`/`actual`
+    class is declared several times under one id."""
+    declared = {_method_id(target.type_id, m) for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"}
+    return [c for c in methods if c.id in declared]
+
+
+def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _Project):
+    """A bare call of a name the file imports: the project's constructor, top-level function or
+    `object`/companion member of exactly that qualified name that takes the call's arguments, else (the
+    project has no such declaration) a library's -> a placeholder."""
+    name, fqn = call.name, imports[call.name]
+    owner, _, simple = fqn.rpartition(".")
+    methods = _taking(project.method_index.get(simple, []), call.args)  # `simple`: an alias isn't the name
+    target = _call_type(name, cal, imports, project)
+    if target is not None:
+        ctors = _constructors(target, methods)
+        if ctors:
+            return "local", _pick(ctors, call.args), "Method", {}
+    functions = [c for c in _taking(project.function_index.get(simple, []), call.args) if c.package == owner]
+    if functions:
+        return "local", _pick_scoped(functions, cal, call.args), "Function", {}
+    members = [c for c in methods
+               if _qualified_name(project.type_by_id[c.owner_id], project.type_by_id) == owner]
+    if members:
+        return "local", _pick_scoped(members, cal, call.args), "Method", {}
+    package = owner
+    while package.rpartition(".")[2][:1].isupper():  # `p.Obj.member`: the package is `p`
+        package = package.rpartition(".")[0]
+    if target is not None or package in project.packages:
+        return None  # the project's own, but no callable that fits (a property, an implicit constructor)
+    if simple[:1].isupper():
+        return _extern_result(name, simple, imports, receiver_type=None)
+    return "extern", _Extern(linkage=ids.extern_method_key(fqn), name=simple, qualified=fqn,
+                             origin=_origin(fqn), receiver_type=None)
+
+
+def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: dict[str, str], project: _Project):
     """Resolve one call to `("local", target_id, target_label, extra)`, `("extern", _Extern)`, or
     None (an unnameable call, or an intra-project dangling reference deliberately left dropped so an
     incremental resync leaves no stale `extern://` behind). A call binds only to a callable its
-    argument count fits (_taking)."""
+    argument count fits (_taking), and an imported name only to the declaration it imports."""
     name = call.name
     recv = call.receiver
-    methods = _taking(method_index.get(name, []), call.args)
+    function_index = project.function_index
+    methods = _taking(project.method_index.get(name, []), call.args)
 
     if recv is None:
+        # (0) an imported name means the import; only the calling type's own member comes before it.
+        if name in imports and not call.chained:
+            own = [c for c in methods if c.owner_id == cal.owner_type_id]
+            if own:
+                return "local", _pick(own, call.args), "Method", {}
+            return _resolve_imported(call, cal, imports, project)
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
-        target = _resolve_target(name, type_index, cal.package, cal.module)
+        target = _resolve_target(name, project.type_index, cal.package, cal.module)
         if target is not None:
-            declared = {_method_id(target.type_id, m) for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"}
-            ctors = [c for c in methods if c.id in declared]
+            ctors = _constructors(target, methods)
             if ctors:
                 return "local", _pick(ctors, call.args), "Method", {}
             return None  # only an implicit constructor, or none that fits -> intra-project, drop
@@ -596,7 +673,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             if same_type:
                 return "local", _pick(same_type, call.args), "Method", {}
             if functions:  # the name is a function's, so another type's member is no better guess
-                scope = _types_in_scope(cal.owner_type_id, type_index, type_by_id) if cal.owner_type_id else ()
+                scope = _types_in_scope(cal.owner_type_id, project.type_index, project.type_by_id) if cal.owner_type_id else ()
                 methods = [c for c in methods if c.owner_id in scope]
             if methods:
                 return "local", _pick_scoped(methods, cal, call.args), "Method", {}
@@ -618,7 +695,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     if rtype is not None:
         resolved_project = False
         for type_name in _referenced_names(rtype):
-            target_type = _resolve_target(type_name, type_index, cal.package, cal.module)
+            target_type = _call_type(type_name, cal, imports, project)
             if target_type is None:
                 continue
             resolved_project = True
@@ -630,7 +707,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
         head = next(iter(_referenced_names(rtype)), None)
         return _extern_result(head, name, imports, receiver_type=head) if head else None
 
-    target_type = _resolve_target(recv, type_index, cal.package, cal.module)  # a `Type.method()` / companion call
+    target_type = _call_type(recv, cal, imports, project)  # a `Type.method()` / companion call
     if target_type is not None:
         matches = [c for c in methods if c.owner_id == target_type.type_id]
         if matches:
@@ -657,14 +734,12 @@ _MAX_CALL_LINES = 20
 
 
 def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str, str],
-                type_index, method_index, function_index, type_by_id, emitted_externs: set[str],
-                with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
+                project: _Project, emitted_externs: set[str], with_lines: bool = True) -> Iterator[GraphNode | GraphEdge]:
     """One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
     sorted, capped) -- the call-site evidence ask/locate/get_context cite (#950). `with_lines` is False when
     several files define the caller's id. Materialized so the lines land before any edge is consumed."""
     edge_lines: dict[str, set[int]] = {}
-    items = list(_emit_call_items(cal, member_types, imports, type_index, method_index, function_index,
-                                  type_by_id, emitted_externs, edge_lines))
+    items = list(_emit_call_items(cal, member_types, imports, project, emitted_externs, edge_lines))
     for it in items:
         if isinstance(it, GraphEdge):
             # None (not omitted) when conflated: the writer's `SET r += props` never removes an omitted key, so a
@@ -673,11 +748,11 @@ def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str,
     yield from items
 
 
-def _emit_call_items(cal: _Callable, member_types, imports, type_index, method_index, function_index,
-                     type_by_id, emitted_externs, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
+def _emit_call_items(cal: _Callable, member_types, imports, project: _Project, emitted_externs,
+                     edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
     emitted: set[str] = set()  # dedup CALLS targets from this callable (project id or placeholder id)
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, imports, type_index, method_index, function_index, type_by_id)
+        hit = _resolve_call(call, cal, member_types, imports, project)
         if hit is None:
             continue
         if hit[0] == "local":

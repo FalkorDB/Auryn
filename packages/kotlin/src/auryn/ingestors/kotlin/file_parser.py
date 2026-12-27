@@ -246,6 +246,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if n.type == "call_expression":
                 callee = n.child(0)
                 name = recv = None
+                chained = False
                 ident = None  # the callee identifier token: the line SCIP anchors the reference to
                 if callee is not None:
                     if callee.type == "identifier":
@@ -255,11 +256,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         ident = _nav_member_node(callee)
                         name = txt(ident) if ident is not None else None
                         recv = _nav_receiver(callee)
+                        chained = recv is None
                 if name:
                     nargs = _argument_count(n)
-                    key = (name, recv, nargs)
+                    key = (name, recv, nargs, chained)
                     if key not in seen:
-                        seen[key] = RawCall(name=name, receiver=recv, args=nargs)
+                        seen[key] = RawCall(name=name, receiver=recv, args=nargs, chained=chained)
                         out.append(seen[key])
                     seen[key].lines.append(ident.start_point[0] + 1)
             stack.extend(n.children)

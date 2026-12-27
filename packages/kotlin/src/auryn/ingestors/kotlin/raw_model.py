@@ -52,6 +52,9 @@ class RawCall:
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
     all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
     args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown, SPREAD
+    chained: bool = False
+    """The receiver is an expression too complex to name (`a().put()`): `receiver` is None as for a bare
+    `put()`, but the call may be to a member, so an import of that name doesn't decide it."""
 
 
 @dataclass

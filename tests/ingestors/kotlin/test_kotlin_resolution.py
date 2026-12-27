@@ -1,8 +1,8 @@
 """Unit tests for the project-wide Kotlin resolution pass (no FalkorDB): RawFile list -> graph
 nodes/edges. Exercises the package tier, top-level Function/Field emission, EXTENDS/IMPLEMENTS to
 project types only, DEPENDS_ON type references, and CALLS resolution (receiver-typed field method,
-bare same-type, top-level function, constructor via a receiver-less type call, and ADR 0004
-external placeholders + linkage keys)."""
+bare same-type, top-level function, constructor via a receiver-less type call, imports, overloads by
+argument count, and ADR 0004 external placeholders + linkage keys)."""
 
 from __future__ import annotations
 
@@ -411,3 +411,63 @@ def test_an_actual_needs_the_arguments_its_expect_gives_no_default():
     # the actual side alone in reach of the pick (its file sorts first): the same answers
     files = {"a_jvm.kt": files["jvm.kt"], "common.kt": files["common.kt"], "t.kt": files["t.kt"]}
     assert _targets_of(files) == {c.split("(")[0].lower(): t for c, t in calls.items() if t}
+
+
+def test_imported_name_is_the_named_declaration_not_a_namesake():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun build(n: Int) {}\nfun local() {}\nclass Client(val a: Int) { fun send() {} }",
+        "model/Order.kt": (
+            "package model\nclass Order(val a: Int) { fun ship() {} }\nfun price() {}\n"
+            "object Reg {\n    fun find() {}\n}\n"
+        ),
+        "app/Main.kt": (
+            "package app\n"
+            "import org.lib.build\nimport org.lib.Client\nimport org.lib.fetch as get\n"
+            "import model.Order\nimport model.price as cost\nimport model.Reg.find\nimport model.missing\n"
+            "fun run(c: Client, o: Order) { build(1); Client(1); get(); Order(1); cost(); find(); missing(); local()\n"
+            "    c.send(); o.ship() }\n"
+        ),
+        "app/Wild.kt": "package app\nimport model.*\nfun wild() { Order(1); price(); println(1) }\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f == "app.fn.run(client,order)"} == {
+        "extern://kotlin/org.lib.build", "extern://kotlin/org.lib.Client#Client", "extern://kotlin/org.lib.fetch",
+        "extern://kotlin/org.lib.Client#send",
+        "model.class.order.method.order(int)", "model.fn.price()", "model.class.reg.method.find()",
+        "model.class.order.method.ship()", "app.fn.local()",
+    }  # and no edge for model.missing: the package is the project's, the declaration isn't there
+    assert {t for f, t in calls if f == "app.fn.wild()"} >= {"model.class.order.method.order(int)", "model.fn.price()"}
+
+
+def test_own_member_shadows_an_import_and_a_chained_call_ignores_it():
+    _, edges = _resolve({
+        "app/A.kt": (
+            "package app\nimport org.lib.build\nclass A {\n    fun build() {}\n    fun run() { build() }\n}\n"
+            "class B {\n    fun run(x: Any) { x.toString().build() }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f == "app.class.a.method.run()"} == {"app.class.a.method.build()"}
+    assert "app.class.a.method.build()" in {t for f, t in calls if f == "app.class.b.method.run(any)"}
+
+
+def test_an_import_reaches_only_an_overload_that_takes_the_arguments():
+    _, edges = _resolve({
+        "lib/Lib.kt": (
+            "package lib\nfun f(a: Int) {}\nfun f(a: Int, b: Int) {}\n"
+            "class Client(val b: Boolean, val a: Int) {\n    constructor(a: Int) : this(true, a)\n}\n"
+            "object Reg {\n    fun find(a: Int) {}\n    fun find(a: Int, b: Int = 0, c: Int) {}\n}\n"
+        ),
+        "app/Util.kt": "package app\nfun f(a: Int, b: Int, c: Int) {}\n",
+        "app/Main.kt": (
+            "package app\nimport lib.f as g\nimport lib.f\nimport lib.Client\nimport lib.Reg.find\n"
+            "fun one() { f(1) }\nfun two() { g(1, 2) }\nfun three() { f(1, 2, 3) }\n"
+            "fun make() { Client(1) }\nfun unfit() { Client() }\nfun member() { find(1, 2) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {(f.removeprefix("app.fn."), t) for f, t in calls} >= {
+        ("one()", "lib.fn.f(int)"), ("two()", "lib.fn.f(int,int)"),
+        ("make()", "lib.class.client.method.client(int)"), ("member()", "lib.class.reg.method.find(int,int,int)"),
+    }
+    assert not {f for f, _ in calls} & {"app.fn.three()", "app.fn.unfit()"}  # nor app's own f(a, b, c)
