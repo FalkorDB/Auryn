@@ -2420,5 +2420,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     _record_times(out, r.name, sorted(by_id), measured)
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
-                          f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")
+                          "(dotnet-coverage wrote no report, or the assemblies' symbols name other sources"
+                          + ("; on Windows its profiler can't load from a path past 260 characters: put "
+                             "dotnet-coverage on PATH, or use a shorter AURYN_HOME" if os.name == "nt" else "")
+                          + f"):{hint}")
     _check_runs(r, len(by_id), failed, out)

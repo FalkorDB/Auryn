@@ -2467,10 +2467,16 @@ public class PartlyTest
 
 
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
-def test_dotnet_collect_records_each_test_class_alone(tmp_path):
+def test_dotnet_collect_records_each_test_class_alone(tmp_path, monkeypatch, request):
     """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
     with a test filtered out or skipped here runs on every change, a failing one is marked; the build
     is left as it was."""
+    if os.name == "nt":  # the profiler loads from where dotnet-coverage is: a pytest folder is past MAX_PATH
+        import tempfile
+
+        home = tempfile.mkdtemp(prefix="ah")
+        monkeypatch.setenv("AURYN_HOME", home)
+        request.addfinalizer(lambda: shutil.rmtree(home, ignore_errors=True))
     proj = tmp_path / "proj"
     _write(proj, _DOTNET)
     restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
@@ -2527,12 +2533,13 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     assert not list(tmp_path.rglob("*.orig"))
 
 
-def test_dotnet_coverage_tool_on_path_wins(tmp_path):
+def test_dotnet_coverage_tool_on_path_wins(tmp_path, monkeypatch):
     from auryn.core import dotnet_tools
     exe = tmp_path / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
     exe.write_text("")
     exe.chmod(0o755)
     same = lambda a, b: os.path.normcase(a) == os.path.normcase(b)  # noqa: E731  (Windows: `.EXE`)
     assert same(dotnet_tools.coverage_tool("dotnet", {"PATH": str(tmp_path)}), str(exe))
-    rel = os.path.relpath(tmp_path)  # a relative PATH entry: still absolute, for other working folders
+    monkeypatch.chdir(tmp_path.parent)
+    rel = tmp_path.name  # a relative PATH entry: still absolute, for other working folders
     assert same(dotnet_tools.coverage_tool("dotnet", {"PATH": rel}), os.path.abspath(os.path.join(rel, exe.name)))
