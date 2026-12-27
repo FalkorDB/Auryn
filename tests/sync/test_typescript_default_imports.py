@@ -3,6 +3,9 @@ either side calls it, and a resync follows a change of which one that is."""
 
 import pytest
 
+from auryn.ingestors.typescript import resolution
+from auryn.ingestors.typescript.file_parser import parse_source
+
 from ._helpers import GitRepo, walk_and_assert
 from .test_typescript_call_scopes import _assert_calls, _assert_ran, _check
 
@@ -232,3 +235,8 @@ def test_a_resync_follows_a_wrapper_added_and_removed(tmp_path, falkordb_connect
     walk = [*refs, *reversed(refs)]
     _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", walk, project="app", label="TS wrapper",
                                 check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))
+
+
+def test_a_separator_in_a_specifier_does_not_break_reading_the_defaults_back():
+    raw_file = parse_source(b'export { default as Btn } from "./a\x1fb";\n', "a.ts")
+    assert set(resolution.read_defaults(resolution.stored_defaults(raw_file))) == {"Btn"}

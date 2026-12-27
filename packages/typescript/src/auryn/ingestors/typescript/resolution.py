@@ -1285,7 +1285,7 @@ def stored_defaults(rf: RawFile) -> list[str]:
 
 
 def read_defaults(stored: list[str]) -> dict[str, tuple[str, str]]:
-    return {exported: (spec, name) for exported, spec, name in (entry.split("\x1f") for entry in stored)}
+    return {exported: (spec, name) for exported, spec, name in (entry.split("\x1f", 2) for entry in stored)}
 
 
 def default_importers(importers, changed: set[str], proj_id: str) -> set[str]:
