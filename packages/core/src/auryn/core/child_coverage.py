@@ -233,16 +233,85 @@ def _on_sigterm():
         return
     import signal
     import threading
-    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+    if threading.current_thread() is not threading.main_thread():
         return
+    current = signal.getsignal(signal.SIGTERM)
+    if current == signal.SIG_DFL:
+        def handler(signum, frame):
+            _st["term_seen"] = True
+            if _st.get("saving"):  # exiting already (a pool's worker, terminated as it ends): save first
+                _st["term"] = True
+                return
+            finish()
+            _die()
+        handler._auryn = True
+        signal.signal(signal.SIGTERM, handler)
+    elif not getattr(current, "_auryn", False):  # the process's own
+        return
+    _watch_sigterm()  # also in a child forked with ours: the watch is per process
 
-    def handler(signum, frame):
-        if _st.get("saving"):  # exiting already (a pool's worker, terminated as it ends): save first
-            _st["term"] = True
-            return
-        finish()
-        _die()
-    signal.signal(signal.SIGTERM, handler)
+
+def _watch_sigterm():
+    """Python runs a signal's handler in the main thread only, between bytecodes or when a blocking
+    call returns EINTR. A SIGTERM that lands just before the main thread blocks in C is taken by the
+    C-level handler, but the call is never interrupted: a pool worker taking its queue's lock, which
+    `Pool.terminate()` holds for good, then waits forever with the handler pending, and so does the
+    parent joining it (#1279). The signal wakeup fd tells a thread of ours at once; until the handler
+    runs, it sends SIGTERM again to the main thread, which interrupts the call."""
+    import signal
+    import threading
+    import time
+    if not hasattr(signal, "pthread_kill") or _st.get("watch") == os.getpid():
+        return
+    try:
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        old = signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+    except (OSError, ValueError):
+        return
+    if old != -1:  # the process's own (an event loop's): it stays
+        signal.set_wakeup_fd(old)
+        os.close(r)
+        os.close(w)
+        return
+    pid, main = os.getpid(), threading.main_thread().ident
+    _st["watch"], _st["term_seen"] = pid, False
+
+    def watch():
+        while True:
+            try:
+                got = os.read(r, 64)
+            except OSError:
+                return
+            if not got:
+                return
+            if signal.SIGTERM not in got or os.getpid() != pid:
+                continue
+            for _ in range(100):
+                time.sleep(0.05)
+                if _st.get("term_seen"):
+                    break
+                try:
+                    signal.pthread_kill(main, signal.SIGTERM)
+                except (OSError, ValueError):
+                    return
+
+    def forget():  # a forked child: its signals would wake the parent's watch, the pipe being shared
+        _st["watch"] = None
+        try:
+            cur = signal.set_wakeup_fd(-1)
+            if cur != w:  # not ours any more: it stays
+                signal.set_wakeup_fd(cur)
+            os.close(r)
+            os.close(w)
+        except (OSError, ValueError):
+            pass
+
+    if not _st.get("at_fork"):
+        _st["at_fork"] = True
+        os.register_at_fork(after_in_child=lambda: _st["forget"]())
+    _st["forget"] = forget
+    threading.Thread(target=watch, name="auryn-sigterm", daemon=True).start()
 
 
 def _die():
