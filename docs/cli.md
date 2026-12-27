@@ -635,6 +635,13 @@ the empty output as "no tests". In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
+The graph needn't be synced to the change: its functions are matched to the change's lines through
+git, from the commit it was last synced at. A synced graph selects fewer tests for a function the change
+adds or renames, which an older graph doesn't know: there it counts as code that runs as its file loads.
+When it isn't known which version of a changed file the graph holds (synced with uncommitted edits, and edited
+again since; a commit this clone doesn't have; a folder's sync of C#, Kotlin, PHP, Ruby or Swift, which records
+no commit), every test that runs the file's code is selected, with a note on stderr.
+
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
 

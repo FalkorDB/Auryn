@@ -2320,7 +2320,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
-                                   declared_tests=declared, test_patterns=test_files, cases=by_case)
+                                   declared_tests=declared, test_patterns=test_files, cases=by_case,
+                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
+    if sel.stale_files:
+        more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
+        click.echo(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
+                   "it holds: every test that runs its code is selected (`auryn sync` first selects fewer)", err=True)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:

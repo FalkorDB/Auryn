@@ -29,6 +29,7 @@ import json
 import re
 import subprocess
 from bisect import bisect
+from collections.abc import Iterator
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -517,6 +518,7 @@ class _Side:
                 self.held.pop(i, None)
         self._held_lines = sorted(self.held)
         self._decorated: dict[int, int | None] = {}  # _declaration's answers
+        self.here = {held: line for line, held in self.held.items()}  # `held` the other way round
 
     def _within(self, line: int) -> list[int]:
         """`line`, the line it is indented under, the one that is under, ..."""
@@ -568,6 +570,22 @@ class _Side:
         if len(within) > 1:
             return None  # in a declaration that version doesn't have
         return self._around(line)
+
+    def place(self, lo: int, hi: int) -> tuple[int, int] | None:
+        """The lines of this side that are the declaration on lines `lo` to `hi` of the version the
+        graph holds; None when nothing is left of it."""
+        kept = (i for at in range(lo, hi + 1) if (i := self.here.get(at)) and not self.no_code.match(self.lines[i - 1]))
+        first = self.here.get(lo) or next(kept, None)
+        if first is None:
+            return None
+        # on through the lines indented under it, and those that were in it (a string's, at the margin)
+        last, depth = first, _depth(self.lines[first - 1])
+        for i in range(first + 1, len(self.lines) + 1):
+            if not self.no_code.match(self.lines[i - 1]):
+                if _depth(self.lines[i - 1]) <= depth and not lo <= self.held.get(i, 0) <= hi:
+                    break
+                last = i
+        return first, last
 
     def _around(self, line: int) -> _Between | None:
         """Between the lines of that version nearest above and below `line`; None at the end."""
@@ -635,10 +653,28 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
     out: dict[tuple[str, str], list] = {}
     unsure: set[str] = set()
     asked, renamed = _hunks(sides.diff), _old_paths(sides.diff)
+    files = {p: found for p, found in resolved.items() if changed[p] != [_FULL_SPAN]}  # deleted: every symbol, wherever it was
+    for path, pid, known, from_old, from_new in _since_sync(files, projects, repo, sides):
+        lines = _file_lines(repo, sides.new, path)
+        if not known and not _in_place(graph, resolved[path][0], pid, projects, lines):
+            unsure.add(path)
+        hunks = asked.get(path, [])
+        # no `from_new`: the graph holds the new side
+        to_old = from_old if from_new else [h.reversed() for h in hunks]
+        starts = {s["lo"] for s in symbols(resolved[path][0])}
+        old_lines = _file_lines(repo, sides.old, renamed.get(path, path))  # a renamed file's old side
+        out[path, pid] = _translate(hunks, _Side(old_lines, to_old, path, starts),
+                                    _Side(lines, from_new, path, starts))
+    return out, unsure
+
+
+def _since_sync(files: dict[str, tuple[str, set[str]]], projects: dict[str, _Project], repo: str, sides: DiffSides
+                ) -> Iterator[tuple[str, str, bool, list[_Hunk], list[_Hunk]]]:
+    """(diff path, project id, whether a commit holds the version of the file that project holds, the
+    hunks from that version to the diff's old side, those to its new side), for each project of each
+    file. No hunks to the new side: that version is the new side, or isn't known."""
     by_commit: dict[str | None, list[tuple[str, str]]] = {}
-    for path, (graph_path, owners) in resolved.items():
-        if changed[path] == [_FULL_SPAN]:  # deleted: every symbol, wherever it was
-            continue
+    for path, (graph_path, owners) in files.items():
         for pid in owners:
             pr = projects.get(pid)
             commit = pr.commit if pr and graph_path not in pr.dirty else None
@@ -654,17 +690,7 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
             except (subprocess.CalledProcessError, OSError):
                 commit = None  # a commit this clone doesn't have
         for path, pid in pairs:
-            lines = _file_lines(repo, sides.new, path)
-            if not commit and not _in_place(graph, resolved[path][0], pid, projects, lines):
-                unsure.add(path)
-            hunks = asked.get(path, [])
-            # not in `from_new`: the graph holds the new side
-            to_old = from_old.get(path, []) if path in from_new else [h.reversed() for h in hunks]
-            starts = {s["lo"] for s in symbols(resolved[path][0])}
-            old_lines = _file_lines(repo, sides.old, renamed.get(path, path))  # a renamed file's old side
-            out[path, pid] = _translate(hunks, _Side(old_lines, to_old, path, starts),
-                                        _Side(lines, from_new.get(path, []), path, starts))
-    return out, unsure
+            yield path, pid, bool(commit), from_old.get(path, []), from_new.get(path, [])
 
 
 def _in_place(graph, graph_path: str, pid: str, projects, lines: list[str]) -> bool:
