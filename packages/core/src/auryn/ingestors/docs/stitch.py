@@ -17,7 +17,8 @@ document names:
   the document; a module the project lacks, or a path alias, names nothing.
 - A path: a relative link to a code file (`[billing](../src/billing.py)`) or a code span holding one
   (`src/billing.py`) links to that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
-  links to the innermost symbol holding all those lines instead, and the file when no one symbol does.
+  links to the innermost symbol holding all those lines instead, or to the macro, constant or field
+  written there, and to the file when there is none.
 
 Each edge is `LINKS_TO {provenance: docs-stitch}`, the producer's edge between documents with the stitch's
 provenance; its `via` says how the name was written (`link`, `code_span`, `import`).
@@ -155,34 +156,48 @@ _FILE_EXTENSIONS = frozenset({
 })
 
 _CONTAINS = "(type({r}) = 'DEFINES' OR type({r}) STARTS WITH 'HAS_')"
-_IN_LINES = (  # the symbol holds the whole range, not just a part of it
-    "n.line_start > 0 AND n.line_start <= $lo AND n.line_end >= $hi "
-    f"AND {semantic_label('n')} IN $labels RETURN n.id, {semantic_label('n')}, n.line_start, n.line_end"
-)
+_IS_MACRO = " OR ".join(f"n:{label}" for label in MACRO_LABELS)
+
+
+def _in_lines(labels: str) -> str:
+    """The end of a line query: `n`, of one of the labels in that parameter, holds the whole range, not just
+    a part of it. A macro comes with its text (_last_line)."""
+    return (f"n.line_start > 0 AND n.line_start <= $lo AND n.line_end >= $hi AND {semantic_label('n')} IN ${labels} "
+            f"RETURN n.id, {semantic_label('n')}, n.line_start, n.line_end, "
+            f"CASE WHEN {_IS_MACRO} THEN n.source END AS macro")
+
+
 _NOT_SCOPE = " OR ".join(f"x:{label}" for label in SCOPE_LABELS)
 # What the layer was built with, on the docs `Project`: the `AURYN_DOC_LINKS` setting and these rules.
 _STITCH_STATE = "_stitch_state"
 # The labels a name looks up (matching.read_symbols).
 _LOOKUP_LABELS = (*SYMBOL_LABELS, *MACRO_LABELS, *CONTAINER_LABELS, *MEMBER_LABELS, *CONST_LABELS)
+# What a line can be besides a symbol's: one declaration, usually on a line of its own.
+_DECLARATION_LABELS = (*MACRO_LABELS, *CONST_LABELS, *MEMBER_LABELS)
 
 
 def _line_queries() -> tuple[str, ...]:
     """The symbols holding a line range of a file, under every way an ingestor ties a symbol to its file:
     the symbol's own `file_path` (C, TypeScript); a walk down `DEFINES`/`HAS_*` from the file node that
     never enters a package or module (Python, Go, Rust, Java, C++, Bash); or a `DEFINED_IN` edge from the
-    symbol or from the type that HAS it (PHP, Julia, Kotlin, and Swift/Ruby/C# methods)."""
+    symbol or from the type that HAS it (PHP, Julia, Kotlin, and Swift/Ruby/C# methods).
+
+    Only the walk down reads the macros, constants and fields too: the file DEFINES them or their type. A
+    type that is only DEFINED_IN its files can go on in another one (a Swift extension, a reopened Ruby
+    class), and a member there has lines but no file of its own: its lines would be read as this file's."""
     # The symbols' own labels, not every node: an unlabelled match scans the whole graph for each link.
-    queries = [by_label(list(SYMBOL_LABELS), "MATCH (n:{label}) WHERE n.file_path = $p AND " + _IN_LINES)]
+    queries = [by_label(list(SYMBOL_LABELS), "MATCH (n:{label}) WHERE n.file_path = $p AND " + _in_lines("labels"))]
     for label, prop in _SOURCE_FILE_NODES:
         queries.append(
             f"MATCH pt = (f:{label})-[*1..3]->(n) WHERE f.{prop} = $p "
             f"AND all(r IN relationships(pt) WHERE {_CONTAINS.format(r='r')}) "
-            f"AND none(x IN nodes(pt) WHERE x.id <> f.id AND ({_NOT_SCOPE})) AND " + _IN_LINES
+            f"AND none(x IN nodes(pt) WHERE x.id <> f.id AND ({_NOT_SCOPE})) AND "
+            + _in_lines("walked")
         )
         queries.append(
             f"MATCH (o)-[:DEFINED_IN]->(f:{label}) WHERE f.{prop} = $p "
             "MATCH pt = (o)-[*0..2]->(n) WHERE all(r IN relationships(pt) WHERE type(r) STARTS WITH 'HAS_') AND "
-            + _IN_LINES
+            + _in_lines("labels")
         )
     return tuple(queries)
 
@@ -512,23 +527,46 @@ def _innermost_symbol(writer: GraphWriter, schema: Schema, path: str, lines: tup
                       owners: Owners) -> tuple[str, str] | None:
     """The smallest symbol of `proj` whose own file is `path` and that holds all of `lines`, or None: a range
     no one symbol holds links the file. A symbol the walk reaches through a containment edge but that is
-    defined in another file (a Go method of a type in `path`, written in `ops.go`) is not one of its symbols."""
+    defined in another file (a Go method of a type in `path`, written in `ops.go`) is not one of its symbols.
+
+    A macro, constant or field wins only when it is smaller than every symbol there (in `type P struct{ X int }`
+    the line is the struct's) and the only one that small: of `Low, High int` the line names neither."""
     lo, hi = lines
-    params = {"p": path, "lo": lo, "hi": hi, "labels": list(SYMBOL_LABELS)}
+    params = {"p": path, "lo": lo, "hi": hi, "labels": list(SYMBOL_LABELS),
+              "walked": [*SYMBOL_LABELS, *_DECLARATION_LABELS]}
     holding: dict[str, tuple[int, str]] = {}
     for q in _LINE_QUERIES:
-        for nid, label, start, end in writer.ro_query(q, params).result_set:
+        for nid, label, start, end, macro in writer.ro_query(q, params).result_set:
             if nid is None or proj not in owners.of(str(nid)) or start is None or end is None:
                 continue
+            if str(label) in MACRO_LABELS:
+                end = _last_line(int(start), macro)
+                if end < hi:
+                    continue
             holding.setdefault(str(nid), (int(end) - int(start), str(label)))
     if not holding:
         return None
     files = symbol_files(writer, schema, sorted(holding))
     best: tuple[int, str, str] | None = None
+    declared: list[tuple[int, str, str]] = []
     for nid, (size, label) in holding.items():  # first seen wins a tie, as the walk orders them
-        if files.get(nid, path) == path and (best is None or size < best[0]):
+        if files.get(nid, path) != path:
+            continue
+        if label in _DECLARATION_LABELS:
+            declared.append((size, label, nid))
+        elif best is None or size < best[0]:
             best = (size, label, nid)
+    smallest = min((size for size, _label, _nid in declared), default=None)
+    only = [d for d in declared if d[0] == smallest]
+    if len(only) == 1 and (best is None or only[0][0] < best[0]):
+        best = only[0]
     return (best[1], best[2]) if best else None
+
+
+def _last_line(start: int, macro: str | None) -> int:
+    """The last line of a macro, counted from its text: a C or C++ `Macro` node's `line_end` is one line too
+    far, as the parser's `#define` holds its line break."""
+    return start + str(macro or "").rstrip().count("\n")
 
 
 # -- reconcile ------------------------------------------------------------------------------------------

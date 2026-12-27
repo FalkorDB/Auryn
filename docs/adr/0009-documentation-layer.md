@@ -87,6 +87,9 @@ Matching rules:
   `get_origin` just because the project also has a `typing` module.
 - A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line. A range
   (`#L40-L52`) mentions the innermost symbol holding all of it, or the file when no one symbol does.
+  The line of a macro, a constant or a field mentions that one where the graph has its lines and its
+  file: C and C++ macros and fields, Go and Rust constants and fields, Java fields. In the other
+  languages, and on a line that declares several, it mentions the type around them, or the file.
 
 ### Which links are on by default
 

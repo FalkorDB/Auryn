@@ -466,6 +466,47 @@ def test_a_line_link_into_a_file_names_only_a_symbol_defined_there(graph, tmp_pa
         ("types.go", "File", "link", "path")]
 
 
+def test_a_line_link_names_the_macro_constant_or_field_on_that_line(graph, tmp_path):
+    """The line of a macro, a constant or a field links to that one. The line after a macro doesn't, a line that
+    declares two fields links to their type, and so does a type written on one line."""
+    files = {
+        "src/limits.c": "#define MAX_RETRIES 3\n/* seconds */\n#define WAIT(n) \\\n    ((n) * 2)\n/* end */\n",
+        "src/node.hpp": "#define MAX_DEPTH 8\n// a tree\nstruct Node {\n  int left;\n  int right;\n};\n",
+        "shop/limits.go": ("package shop\n\nconst MaxTries = 3\n\ntype Ledger struct {\n\tTotal int\n"
+                           "\tLow, High int\n}\n\ntype Point struct{ X int }\n"),
+    }
+    cases = {
+        "src/limits.c#L1": ("Macro", "MAX_RETRIES", "link", "line"),
+        "src/limits.c#L2": ("File", "limits.c", "link", "path"),
+        "src/limits.c#L3-L4": ("Macro", "WAIT", "link", "line"),
+        "src/limits.c#L4": ("Macro", "WAIT", "link", "line"),
+        "src/limits.c#L5": ("File", "limits.c", "link", "path"),
+        "src/node.hpp#L1": ("Macro", "MAX_DEPTH", "link", "line"),
+        "src/node.hpp#L2": ("File", "node.hpp", "link", "path"),
+        "src/node.hpp#L4": ("Field", "left", "link", "line"),
+        "src/node.hpp#L4-L5": ("Struct", "Node", "link", "line"),
+        "shop/limits.go#L3": ("Const", "MaxTries", "link", "line"),
+        "shop/limits.go#L6": ("Field", "Total", "link", "line"),
+        "shop/limits.go#L7": ("Struct", "Ledger", "link", "line"),
+        "shop/limits.go#L10": ("Struct", "Point", "link", "line"),
+    }
+    readme = "".join(f"# Case {i}\nSee [here]({href}).\n\n" for i, href in enumerate(cases))
+    _ingest(graph, tmp_path, {**files, "README.md": readme})
+    assert {href: _targets(graph, f"Case {i}") for i, href in enumerate(cases)} == {
+        href: [target] for href, target in cases.items()}
+
+
+def test_a_line_link_never_names_a_constant_of_the_class_in_another_file(graph, tmp_path):
+    """`LIMIT` is on line 2 of `more.rb`, where the class of `base.rb` goes on. Its node names no file, only the
+    class does (`base.rb`): line 2 of `base.rb` is the class's."""
+    _ingest(graph, tmp_path, {
+        "lib/base.rb": "class Shelf\n  # notes\nend\n",
+        "lib/more.rb": "class Shelf\n  LIMIT = 3\nend\n",
+        "README.md": "# Notes\nSee [the notes](lib/base.rb#L2).\n",
+    })
+    assert _targets(graph, "Notes") == [("Class", "Shelf", "link", "line")]
+
+
 def test_an_import_never_links_a_same_named_symbol_outside_its_module(graph, tmp_path):
     """`from typing import get_origin` is the standard library's, though the project has a `typing` module
     and a `get_origin` of its own; `from app.reports import Ledger` names no `Ledger` under `app.reports`.
