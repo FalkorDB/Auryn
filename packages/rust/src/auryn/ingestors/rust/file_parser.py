@@ -561,11 +561,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         if isinstance(visible.get(name), str):
                             previous_items.setdefault(name, visible[name])
                             visible[name] = path if not uncertain and proven_import(path) else ""
-                        elif name and name != "*" and not uncertain:
+                        elif name and name != "*" and not (uncertain and name not in visible):
                             # it says which of several functions of the name is meant; under another
-                            # name (`as`), that none of them is
+                            # name (`as`), that none of them is; one that may not be compiled in
+                            # leaves open whether the import around it is
                             previous_items.setdefault(name, visible.get(name))
-                            visible[name] = (path,) if path.rsplit("::", 1)[-1] == name else ""
+                            visible[name] = (path,) if path.rsplit("::", 1)[-1] == name and not uncertain else ""
                 elif child.type in ("function_item", "const_item", "static_item"):
                     name = txt(fieldn(child, "name")).removeprefix("r#")
                     if name:

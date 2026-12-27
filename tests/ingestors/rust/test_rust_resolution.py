@@ -2462,4 +2462,5 @@ def test_a_block_use_says_which_of_several_functions_a_bare_call_means():
     assert callee("use crate::a::helper; { helper(); }") == ["a::helper"]
     assert callee("{ use crate::a::helper; } helper();") == ["helper"]
     assert callee("use crate::a::other as helper; helper();") == []
+    assert callee("use crate::a::helper; { #[cfg(all())] use crate::helper; helper(); }") == []  # either
     assert callee("use crate::a::helper; let helper = || (); helper();") == []

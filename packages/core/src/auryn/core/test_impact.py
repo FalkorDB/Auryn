@@ -1022,6 +1022,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         stale = [i for (i,) in graph.ro_query(
             "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set
             if in_project(i, project) and i not in keep]
+    holders = _holders(spans)
+    # an edge that stays, or is rebuilt from what it was, says what it said before (read here: the writer
+    # deletes the ones to rebuild)
+    kept_inner = {(t, f): inner for t, f, inner in _rows(
+        graph, f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._inner",
+        sorted(holders) if len(replaced) < len(ids_of) else [], 100) if t in ids_of and t not in replaced}
     with _Writer(graph) as writer:
         for chunk in _chunks(stale):  # two runs in different orders flagged it too: the flag stays
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._import_time "
@@ -1046,11 +1052,6 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         # it has cases, whose edges were deleted to be rebuilt.
         fresh_ids = replaced | set(rebuilt)
         owners = _Owners(spans, modules)
-        holders = _holders(spans)
-        # an edge that stays, or is rebuilt from what it was, says what it said before
-        kept_inner = {(t, f): inner for t, f, inner in _rows(
-            graph, f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._inner",
-            sorted(holders) if len(replaced) < len(ids_of) else [], 100) if t in ids_of and t not in replaced}
         marks: list = []
         batch: dict = {True: [], False: [], "cases": []}
 

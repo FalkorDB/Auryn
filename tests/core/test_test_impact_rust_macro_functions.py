@@ -274,3 +274,22 @@ def test_a_line_shared_with_an_inner_function_loses_no_test_of_the_enclosing_one
     """`cypher_fn!(funcs, "sin", fn sin(_, args) { Ok(1) });`: a run of the line is credited to `sin`."""
     test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {8}}, "flow/b.py": {_PATH: {9}}}, source_root=str(repo))
     assert _select(graph, repo, 9, 9, _OLD.replace("done()", "finish()")) == {"flow/a.py", "flow/b.py"}
+
+
+def test_a_parameter_case_not_recorded_again_is_still_selected(graph, repo, monkeypatch):
+    # each write done at once: the edges to rebuild are gone as early as they can be
+    monkeypatch.setattr(test_impact._Writer, "put", lambda self, *job: test_impact._write(self.graph, *job))
+    (repo / "tests").mkdir()
+    (repo / "tests/test_p.py").write_text("def test_x(n):\n    run(n)\n")
+    ingest.ingest_directory(GraphWriter(graph), str(repo), project_name="proj", deep="off", embed="off")
+    one, two = "tests/test_p.py::test_x[1]", "tests/test_p.py::test_x[2]"
+    lines = {_PATH: _START_UP | {4, 5}}
+    _forget(graph)
+    test_impact.ingest_coverage(graph, {one: lines, two: lines}, source_root=str(repo), complete=True)
+    _known(graph)
+    test_impact.ingest_coverage(graph, {one: {_PATH: _START_UP}, "flow/a.py": lines}, source_root=str(repo))
+    marks = graph.query("MATCH (t)-[c:COVERS]->({name: 'register'}) RETURN t.test_ids[0], c._inner").result_set
+    assert dict(map(tuple, marks)) == {"tests/test_p.py::test_x": ["sin"], "flow/a.py": ["labels", "sin"]}
+    (repo / _PATH).write_text(_OLD.replace("x = 1", "x = 2"))
+    sel = test_impact.select_tests(graph, {_PATH: [(4, 4)]}, source_root=str(repo), old_root={_PATH: _OLD}.get)
+    assert "tests/test_p.py::test_x" in sel.tests and "flow/a.py" in sel.tests
