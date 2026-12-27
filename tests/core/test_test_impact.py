@@ -3928,3 +3928,54 @@ def test_mapped_coverage_paths_stay_inside_the_checkout_and_reports_may_start_bl
     blank = tmp_path / "cov.json"
     blank.write_text(" " * 5000 + "{}")
     assert test_impact.read_coverage_file(str(blank), paths) == {}
+
+
+_MSXML = """<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<results>
+  <modules>
+    <module id="1" name="Tests.dll" path="Tests.dll">
+      <functions>
+        <function id="1" name="Add(int, int)" namespace="Demo" type_name="Calc">
+          <ranges>
+            <range source_id="1" start_line="5" end_line="5" start_column="5" end_column="6" covered="yes" />
+            <range source_id="1" start_line="7" end_line="8" start_column="9" end_column="10" covered="no" />
+            <range source_id="1" start_line="10" end_line="11" start_column="9" end_column="22" covered="partial" />
+          </ranges>
+        </function>
+        <function id="2" name="Adds()" namespace="Demo.Tests" type_name="AddTest">
+          <ranges>
+            <range source_id="2" start_line="6" end_line="6" start_column="27" end_column="58" covered="yes" />
+            <range source_id="3" start_line="1" end_line="1" start_column="1" end_column="2" covered="yes" />
+          </ranges>
+        </function>
+      </functions>
+      <source_files>
+        <source_file id="1" path="{root}/Lib/Calc.cs" checksum_type="SHA256" checksum="F9" />
+        <source_file id="2" path="/_/Tests/CalcTest.cs" checksum_type="SHA256" checksum="CB" />
+        <source_file id="3" path="/elsewhere/Dep.cs" checksum_type="SHA256" checksum="00" />
+      </source_files>
+    </module>
+    <module id="2" name="Other.dll" path="Other.dll">
+      <functions>
+        <function id="1" name="F()" namespace="O" type_name="O">
+          <ranges><range source_id="1" start_line="3" end_line="3" covered="yes" /></ranges>
+        </function>
+      </functions>
+      <source_files><source_file id="1" path="{root}/Lib/Other.cs" /></source_files>
+    </module>
+  </modules>
+</results>
+"""
+
+
+def test_microsofts_xml_coverage_format_is_read_by_module(tmp_path):
+    """`dotnet-coverage merge -f xml`: each module's ranges name its own source ids (the same id is
+    another file in the next module); covered yes or partial counts, no doesn't; files outside the
+    repository are dropped, deterministic `/_/` paths map to it."""
+    for f in ("Lib/Calc.cs", "Lib/Other.cs", "Tests/CalcTest.cs"):
+        (tmp_path / f).parent.mkdir(exist_ok=True)
+        (tmp_path / f).write_text("x\n")
+    report = tmp_path / "c.xml"
+    report.write_text(_MSXML.replace("{root}", tmp_path.as_posix()), encoding="utf-8-sig")  # it writes a BOM
+    got = test_impact.read_coverage_file(str(report), test_impact._RepoPaths(str(tmp_path)))
+    assert got == {"Lib/Calc.cs": {5, 10, 11}, "Tests/CalcTest.cs": {6}, "Lib/Other.cs": {3}}

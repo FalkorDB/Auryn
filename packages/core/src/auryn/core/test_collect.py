@@ -2206,6 +2206,7 @@ def _jvm_class_dirs(cwd: str) -> list[str]:
 
 # -- .NET: Microsoft.Testing.Platform test applications (xUnit v3) ---------------------------------
 _DOTNET_PROJECTS = (".csproj", ".fsproj", ".vbproj")
+COVERAGE_FORMAT = "xml"  # what each class's report becomes: Microsoft's XML coverage; "cobertura" works too
 
 
 def _dotnet_projects(cwd: str, r: Runner) -> list[str]:
@@ -2228,7 +2229,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     """Each test class runs alone, in a process of its own, under `dotnet-coverage collect`, against
     assemblies `dotnet-coverage instrument` rewrote: a class's coverage holds all it ran, its fixtures
     and whatever the process sets up once (a cache, a singleton), so a class is the test. Its report
-    is converted to Cobertura. Its runner id is `path/File.cs::Class` (`::Outer::Inner` for a nested
+    is converted to Microsoft's XML coverage format. Its runner id is `path/File.cs::Class` (`::Outer::Inner` for a nested
     class)."""
     cwd = os.path.join(repo_root, r.root)
     env = _env(r, {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1",
@@ -2240,7 +2241,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     out.commands += ["dotnet-coverage instrument <each assembly with symbols>  # not on Windows: the profiler does",
                      "dotnet-coverage collect -f coverage -- dotnet exec <test application> --filter-class <class>"
                      "  # each test class alone",
-                     "dotnet-coverage merge -f cobertura <its report>"]
+                     f"dotnet-coverage merge -f {COVERAGE_FORMAT} <its report>"]
     if dry:
         return
     if not projects:
@@ -2288,15 +2289,17 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             shutil.rmtree(backups, ignore_errors=True)
 
 
-def _cobertura_files(path: str) -> list[str]:
-    """The source files a Cobertura report names (with hits or not), for a diagnostic."""
+def _report_files(path: str) -> list[str]:
+    """The source files a converted report names (with hits or not), for a diagnostic."""
     import xml.etree.ElementTree as ET
 
     seen: dict[str, None] = {}
     try:
         for _, el in ET.iterparse(path, events=("end",)):
-            if el.tag == "class":
-                seen.setdefault(el.get("filename") or "", None)
+            if el.tag in ("class", "source_file"):  # Cobertura's, Microsoft XML's
+                seen.setdefault(el.get("filename") or el.get("path") or "", None)
+                el.clear()
+            elif el.tag == "function":
                 el.clear()
     except ET.ParseError:
         pass
@@ -2340,8 +2343,9 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         app = apps[k]
         folder = os.path.join(tmp, f"c{n}")
         os.makedirs(folder)
-        report, cobertura = os.path.join(folder, "run.coverage"), os.path.join(folder, "coverage.xml")
-        # the binary report, converted after: `collect -f cobertura` writes the same report far slower
+        report, converted = os.path.join(folder, "run.coverage"), os.path.join(folder, "coverage.xml")
+        # the binary report, converted after to Microsoft's XML format (`merge -f xml`): Cobertura holds
+        # the same lines but takes ~3.5 times as long to write (`collect -f cobertura` far longer still)
         cmd = [tool, "collect", "--nologo", "-f", "coverage", "-o", report, "--",
                dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
                "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
@@ -2357,20 +2361,20 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         cov = None
         if os.path.exists(report):
             try:
-                conv = _sh([tool, "merge", "--nologo", report, "-f", "cobertura", "-o", cobertura], folder, env,
-                           r.timeout)
-                why = None if conv.returncode == 0 and os.path.exists(cobertura) else \
+                conv = _sh([tool, "merge", "--nologo", report, "-f", COVERAGE_FORMAT, "-o", converted], folder,
+                           env, r.timeout)
+                why = None if conv.returncode == 0 and os.path.exists(converted) else \
                     f"exited with code {conv.returncode}: {_tail(conv.stdout + conv.stderr)}"
             except subprocess.TimeoutExpired:
                 why = f"timed out after {r.timeout} s"
             if why is None:
-                cov = test_impact.read_coverage_file(cobertura, paths)
+                cov = test_impact.read_coverage_file(converted, paths)
                 if not cov:  # say what it named instead: sources outside the repository, or none
-                    names = _cobertura_files(cobertura)
+                    names = _report_files(converted)
                     text += f"\nits report names {len(names)} source files" + (f", e.g. {names[0]}" if names else "")
             else:  # no coverage: the class counts as failed, the others keep theirs
                 code = None
-                log(f"  {rid}: converting its coverage report to Cobertura (dotnet-coverage merge) {why}")
+                log(f"  {rid}: converting its coverage report (dotnet-coverage merge -f {COVERAGE_FORMAT}) {why}")
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)

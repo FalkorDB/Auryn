@@ -516,7 +516,9 @@ symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or ma
 `collect`'s profiler instruments the assemblies as they load instead, and it skips optimized ones, so
 record a Debug build there. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
-is converted to Cobertura (`dotnet-coverage merge -f cobertura`). The tool is the `dotnet-coverage` on
+is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
+same lines, but writing it made a recording about 3.5 times as long as the plain run, against about
+1.5 times with XML: each report lists every method of every assembly instrumented. The tool is the `dotnet-coverage` on
 `PATH`, else a pinned version that `dotnet tool install` puts in `~/.auryn/cache/dotnet-coverage` once.
 The assemblies are put back afterwards. A test is a **class**, by its file:
 `test/Foo.Tests/BarTest.cs::BarTest` (`::Outer::Inner` for a nested class; a partial class by the

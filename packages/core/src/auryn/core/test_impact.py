@@ -1536,13 +1536,16 @@ def _sniff(text: str) -> str:
     head = text.lstrip()[:4096]
     if head.startswith("mode:"):
         return "go"
+    if "<results" in head and "<coverage" not in head:
+        return "msxml"  # Microsoft's XML coverage format: `dotnet-coverage merge -f xml`
     if head.startswith("<?xml") or "<coverage" in head:
         return "cobertura"
     if re.search(r"^(TN|SF):", head, re.M):
         return "lcov"
     if head.startswith("{") and ('"statementMap"' in head or head.rstrip() == "{}"):
         return "istanbul"
-    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, istanbul JSON or a Go coverprofile)")
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, Microsoft's XML coverage, "
+                     "istanbul JSON or a Go coverprofile)")
 
 
 def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -1664,8 +1667,8 @@ def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
-    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), istanbul JSON
-    or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), Microsoft's XML
+    coverage (`<range covered>`), istanbul JSON or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         head = fh.read(4096)
@@ -1677,6 +1680,8 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
         kind = _sniff(head + fh.read(4096))
         if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
             return _cobertura_lines(path, paths)
+        if kind == "msxml":
+            return _msxml_lines(path, paths)
         fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
@@ -1728,6 +1733,36 @@ def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                         pass
             el.clear()
         elif el.tag == "package":
+            el.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
+    Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
+    (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
+    `<source_file id path>` table; it is read as a stream, a module at a time."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, set[int]] = defaultdict(set)
+    hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
+    for _, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "range":
+            if el.get("covered") in ("yes", "partial"):
+                try:
+                    hit[el.get("source_id") or ""].update(range(int(el.get("start_line")),
+                                                                int(el.get("end_line")) + 1))
+                except (TypeError, ValueError):  # a malformed range: the function's others still count
+                    pass
+        elif el.tag == "function":
+            el.clear()
+        elif el.tag == "source_file":
+            lines = hit.pop(el.get("id") or "", None)
+            rel = paths.rel(el.get("path") or "") if lines else None
+            if rel:
+                out[rel] |= lines
+        elif el.tag == "module":
+            hit.clear()
             el.clear()
     return {k: v for k, v in out.items() if v}
 

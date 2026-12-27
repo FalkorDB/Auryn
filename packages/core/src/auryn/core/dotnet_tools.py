@@ -2,8 +2,8 @@
 `dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`;
 on Windows `collect`'s profiler instruments them as they load instead), each test class runs under
 `dotnet-coverage collect`, and each class's report is
-converted to Cobertura (`dotnet-coverage merge -f cobertura`), which Auryn reads like any other
-runner's. The tool is the one on PATH, else a pinned
+converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, which Visual Studio
+exports too), read by test_impact like any other runner's report. The tool is the one on PATH, else a pinned
 version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-coverage`.
 """
 
