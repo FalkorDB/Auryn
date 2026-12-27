@@ -287,18 +287,16 @@ def _watch_sigterm():
                 return
             if signal.SIGTERM not in got or os.getpid() != pid:
                 continue
+            # until our handler runs; a handler of the process's own (for now) gets its signals once.
+            # Each one re-sent writes a byte too: still unhandled after 5 s, the next round starts
             for _ in range(100):
                 time.sleep(0.05)
-                if _st.get("term_seen"):
+                if _st.get("term_seen") or not getattr(signal.getsignal(signal.SIGTERM), "_auryn", False):
                     break
-                if not getattr(signal.getsignal(signal.SIGTERM), "_auryn", False):
-                    return  # the process put in its own handler: its signals are its own
                 try:
                     signal.pthread_kill(main, signal.SIGTERM)
                 except (OSError, ValueError):
                     return
-            else:
-                return  # 5 s without the handler running: the re-sent signals' own bytes stop here
 
     def forget():  # a forked child: its signals would wake the parent's watch, the pipe being shared
         _st["watch"] = _st["forget"] = None  # once: these descriptors may be another's in the child's children
