@@ -1,8 +1,8 @@
 """Unit tests for the project-wide Kotlin resolution pass (no FalkorDB): RawFile list -> graph
 nodes/edges. Exercises the package tier, top-level Function/Field emission, EXTENDS/IMPLEMENTS to
 project types only, DEPENDS_ON type references, and CALLS resolution (receiver-typed field method,
-bare same-type, top-level function, constructor via a receiver-less type call, and ADR 0004
-external placeholders + linkage keys)."""
+bare same-type, top-level function, constructor via a receiver-less type call, imports, overloads by
+argument count, and ADR 0004 external placeholders + linkage keys)."""
 
 from __future__ import annotations
 
@@ -411,3 +411,223 @@ def test_an_actual_needs_the_arguments_its_expect_gives_no_default():
     # the actual side alone in reach of the pick (its file sorts first): the same answers
     files = {"a_jvm.kt": files["jvm.kt"], "common.kt": files["common.kt"], "t.kt": files["t.kt"]}
     assert _targets_of(files) == {c.split("(")[0].lower(): t for c, t in calls.items() if t}
+
+
+def test_imported_name_is_the_named_declaration_not_a_namesake():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun build(n: Int) {}\nfun local() {}\nclass Client(val a: Int) { fun send() {} }",
+        "model/Order.kt": (
+            "package model\nclass Order(val a: Int) { fun ship() {} }\nfun price() {}\n"
+            "object Reg {\n    fun find() {}\n}\n"
+        ),
+        "app/Main.kt": (
+            "package app\n"
+            "import org.lib.build\nimport org.lib.Client\nimport org.lib.fetch as get\n"
+            "import model.Order\nimport model.price as cost\nimport model.Reg.find\nimport model.missing\n"
+            "fun run(c: Client, o: Order) { build(1); Client(1); get(); Order(1); cost(); find(); missing(); local()\n"
+            "    c.send(); o.ship() }\n"
+        ),
+        "app/Wild.kt": "package app\nimport model.*\nfun wild() { Order(1); price(); println(1) }\n",
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f == "app.fn.run(client,order)"} == {
+        "extern://kotlin/org.lib.build", "extern://kotlin/org.lib.Client#Client", "extern://kotlin/org.lib.fetch",
+        "extern://kotlin/org.lib.Client#send",
+        "model.class.order.method.order(int)", "model.fn.price()", "model.class.reg.method.find()",
+        "model.class.order.method.ship()", "app.fn.local()",
+    }  # and no edge for model.missing: the package is the project's, the declaration isn't there
+    assert {t for f, t in calls if f == "app.fn.wild()"} >= {"model.class.order.method.order(int)", "model.fn.price()"}
+
+
+def test_own_member_shadows_an_import_and_a_chained_call_ignores_it():
+    _, edges = _resolve({
+        "app/A.kt": (
+            "package app\nimport org.lib.build\nclass A {\n    fun build() {}\n    fun run() { build() }\n}\n"
+            "class B {\n    fun run(x: Any) { x.toString().build() }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f == "app.class.a.method.run()"} == {"app.class.a.method.build()"}
+    assert "app.class.a.method.build()" in {t for f, t in calls if f == "app.class.b.method.run(any)"}
+
+
+def test_an_import_reaches_only_an_overload_that_takes_the_arguments():
+    _, edges = _resolve({
+        "lib/Lib.kt": (
+            "package lib\nfun f(a: Int) {}\nfun f(a: Int, b: Int) {}\n"
+            "class Client(val b: Boolean, val a: Int) {\n    constructor(a: Int) : this(true, a)\n}\n"
+            "object Reg {\n    fun find(a: Int) {}\n    fun find(a: Int, b: Int = 0, c: Int) {}\n}\n"
+        ),
+        "app/Util.kt": "package app\nfun f(a: Int, b: Int, c: Int) {}\n",
+        "app/Main.kt": (
+            "package app\nimport lib.f as g\nimport lib.f\nimport lib.Client\nimport lib.Reg.find\n"
+            "fun one() { f(1) }\nfun two() { g(1, 2) }\nfun three() { f(1, 2, 3) }\n"
+            "fun make() { Client(1) }\nfun unfit() { Client() }\nfun member() { find(1, 2) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {(f.removeprefix("app.fn."), t) for f, t in calls} >= {
+        ("one()", "lib.fn.f(int)"), ("two()", "lib.fn.f(int,int)"),
+        ("make()", "lib.class.client.method.client(int)"), ("member()", "lib.class.reg.method.find(int,int,int)"),
+    }
+    assert not {f for f, _ in calls} & {"app.fn.three()", "app.fn.unfit()"}  # nor app's own f(a, b, c)
+
+
+def test_an_inherited_enclosing_or_companion_member_comes_before_an_import():
+    imports = "package app\nimport org.lib.build\nimport org.lib.make\nimport org.lib.free\n"
+    _, edges = _resolve({
+        "app/Root.kt": "package app\nopen class Root {\n    fun build() {}\n}\nopen class Base : Root()\n",
+        "app/Main.kt": imports + (
+            "class Main : Base() {\n    fun run() { build(); make(); free() }\n"
+            "    inner class In {\n        fun inside() { build(); make() }\n    }\n"
+            "    companion object {\n        fun make() {}\n    }\n}\n"
+        ),
+        "app/Lib.kt": imports + "import org.lib.Root\nclass Other : Root() {\n    fun other() { build() }\n}\n",
+    })
+    calls = _edges(edges, "CALLS")
+    root, make, x = "app.class.root.method.build()", "app.class.main.class.companion.method.make()", "extern://kotlin/org.lib."
+    assert {t for f, t in calls if f.endswith(".run()")} == {root, make, x + "free"}
+    assert {t for f, t in calls if f.endswith(".inside()")} == {root, make}
+    assert {t for f, t in calls if f.endswith(".other()")} == {x + "build"}  # its Root is the library's
+
+
+def test_a_nested_class_has_no_outer_instance_and_a_constructor_is_no_member():
+    _, edges = _resolve({
+        "app/Root.kt": "package app\nopen class Root(val n: Int)\nopen class Mid : Root(0)\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\nimport org.lib.Root\n"
+            "class Outer {\n    fun build() {}\n"
+            "    class Nested {\n        fun nested() { build() }\n    }\n"
+            "    inner class In {\n        fun inner() { build() }\n    }\n}\n"
+            "object Single {\n    fun build() {}\n"
+            "    class Nested {\n        fun single() { build() }\n    }\n}\n"
+            "class Child : Mid() {\n    fun ctor() { Root(1) }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f.endswith(".nested()")} == {"extern://kotlin/org.lib.build"}
+    assert {t for f, t in calls if f.endswith(".inner()")} == {"app.class.outer.method.build()"}
+    assert {t for f, t in calls if f.endswith(".single()")} == {"app.class.single.method.build()"}
+    assert {t for f, t in calls if f.endswith(".ctor()")} == {"extern://kotlin/org.lib.Root#Root"}
+
+
+def test_calling_a_parameter_property_or_local_is_no_call_of_a_namesake():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun mine() {}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\n"
+            "fun param(build: () -> Unit, mine: suspend String.(Int) -> Unit) { build(); mine(1) }\n"
+            "fun local() {\n    val build = { 1 }\n    val mine: () -> Unit = other\n    build(); mine()\n}\n"
+            "fun nested() {\n    fun build() {}\n    build()\n}\n"
+            "class Prop(val build: () -> Unit) {\n    fun prop() { build() }\n}\n"
+            "fun value(mine: Map<String, () -> Unit>) {\n    val build = build()\n    mine()\n}\n"  # neither is callable
+        ),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.value(map<string, () -> unit>)", "extern://kotlin/org.lib.build"),
+        ("app.fn.value(map<string, () -> unit>)", "app.fn.mine()"),
+    }
+
+
+def test_a_method_comes_before_a_property_of_its_name_that_holds_a_function():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\n"
+        "class C(val build: () -> Unit) {\n    fun build(n: Int) {}\n"
+        "    fun method() { build(1) }\n    fun property() { build() }\n}\n"
+        "class D(val build: () -> Unit) {\n    fun build() {}\n"
+        "    fun both() { build() }\n    fun parameter(build: () -> Unit) { build() }\n}\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.class.c.method.method()", "app.class.c.method.build(int)"),
+        ("app.class.d.method.both()", "app.class.d.method.build()"),
+    }
+
+
+def test_a_qualified_type_is_not_the_import_of_its_last_name():
+    _, edges = _resolve({
+        "model/Client.kt": "package model\nclass Client {\n    fun send() {}\n}\n",
+        "app/Main.kt": ("package app\nimport vendor.Client\n"
+                        "fun own(c: model.Client) { c.send() }\nfun library(c: Client) { c.send() }\n"),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.own(model.client)", "model.class.client.method.send()"),
+        ("app.fn.library(client)", "extern://kotlin/vendor.Client#send"),
+    }
+
+
+def test_an_imported_member_is_the_node_a_call_on_its_type_reaches():
+    _, edges = _resolve({
+        "app/A.kt": "package app\nimport vendor.Registry.find\nfun a() { find() }\n",
+        "app/B.kt": "package app\nimport vendor.Registry\nfun b() { Registry.find() }\n",
+    })
+    assert {t for _f, t in _edges(edges, "CALLS")} == {"extern://kotlin/vendor.Registry#find"}
+
+
+def test_a_member_type_in_scope_comes_before_an_imported_one():
+    _, edges = _resolve({
+        "app/Base.kt": "package app\nopen class Base {\n    class Bar(val n: Int) {\n        fun use() {}\n    }\n}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.Foo\nimport org.lib.Bar\n"
+            "class Outer : Base() {\n    class Foo(val n: Int) {\n        fun use() {}\n    }\n"
+            "    fun run(f: Foo, b: Bar) { Foo(1); Bar(1); f.use(); b.use() }\n}\n"
+            "fun top() { Foo(1) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    foo, bar = "app.class.outer.class.foo.method.", "app.class.base.class.bar.method."
+    assert {t for f, t in calls if f.startswith("app.class.outer.method.run")} == {
+        foo + "foo(int)", foo + "use()", bar + "bar(int)", bar + "use()"}
+    assert {t for f, t in calls if f == "app.fn.top()"} == {"extern://kotlin/org.lib.Foo#Foo"}
+
+
+def test_a_local_function_value_hides_only_calls_in_its_own_block():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun mine() {}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\n"
+            "fun after(f: Boolean) {\n    if (f) {\n        val build = {}\n        val mine = {}\n        build(); mine()\n    }\n"
+            "    build(); mine()\n}\n"
+            "fun inside(f: Boolean) {\n    val build = {}\n    fun mine() {}\n    if (f) {\n        listOf(1).forEach { build(); mine() }\n    }\n}\n"
+        ),
+    })
+    calls = [(f, t) for f, t in _edges(edges, "CALLS") if "kotlin.collections" not in t]
+    assert set(calls) == {("app.fn.after(boolean)", "extern://kotlin/org.lib.build"), ("app.fn.after(boolean)", "app.fn.mine()")}
+
+
+def test_a_supertypes_private_member_does_not_hide_an_import():
+    _, edges = _resolve({
+        "app/Base.kt": (
+            "package app\nopen class Base {\n    private fun build() {}\n    private class Foo(val n: Int)\n"
+            "    private companion object {\n        fun make() {}\n    }\n}\n"
+        ),
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\nimport org.lib.Foo\nimport org.lib.make\nimport org.lib.own\n"
+            "class Main : Base() {\n    fun run() { build(); Foo(1); make(); own() }\n    private fun own() {}\n"
+            "    inner class In {\n        fun inside() { own() }\n    }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    own, x = "app.class.main.method.own()", "extern://kotlin/org.lib."
+    assert {t for f, t in calls if f.endswith(".run()")} == {x + "build", x + "Foo#Foo", x + "make", own}
+    assert {t for f, t in calls if f.endswith(".inside()")} == {own}
+
+
+def test_a_nested_class_hides_an_import_alias():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport vendor.Remote as Foo\n"
+        "class Outer {\n    class Foo(val n: Int)\n    fun run() { Foo(1) }\n}\nfun top() { Foo(1) }\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.class.outer.method.run()", "app.class.outer.class.foo.method.foo(int)"),
+        ("app.fn.top()", "extern://kotlin/vendor.Remote#Remote"),
+    }
+
+
+def test_calling_an_inherited_or_enclosing_property_is_no_call_of_an_import():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport org.lib.build\nimport org.lib.done\n"
+        "open class Base(val build: () -> Unit, val done: Int)\n"
+        "class Child : Base({}, 1) {\n    fun run() { build(); done() }\n"  # an Int isn't callable
+        "    inner class In {\n        fun inside() { build() }\n    }\n}\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {("app.class.child.method.run()", "extern://kotlin/org.lib.done")}

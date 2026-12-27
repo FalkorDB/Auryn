@@ -9,9 +9,11 @@ with `resolution="resolved"`, upgrading in place (the two-phase model). The Proj
 added by git_sync; everything below hangs off it.
 
 Ambiguity is resolved conservatively: a name that resolves to more than one project
-declaration yields no edge (an honest "name" match, not a guess). Receiver typing narrows
-method calls -- `store.put()` where `store: Store` prefers `Store.put` over a same-named
-method elsewhere."""
+declaration yields no edge (an honest "name" match, not a guess). A called name is read in its
+scope first (scopes.py, `_visible`): a parameter or a package's export is no project function,
+whatever its name. Receiver typing narrows method calls -- `store.put()` where `store: Store`
+prefers `Store.put` over a same-named method elsewhere; on a receiver of unknown type a name a
+JS built-in's method shares (`map.get(k)`) is one more candidate, so ambiguous."""
 
 from __future__ import annotations
 
@@ -22,9 +24,59 @@ from dataclasses import dataclass, field
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.typescript import ids
+from auryn.ingestors.typescript.grammar import dialect_for, is_declaration
 from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
+from auryn.ingestors.typescript.scopes import DEFAULT, LOCAL, NAMESPACE, WHOLE
 
 _NAME = {"resolution": "name"}
+
+# The instance methods of the JS built-ins an untyped receiver most often is (Array, String, Map/Set, Promise,
+# RegExp, Number, Date, Function, iterators, Object.prototype), with the argument counts they take:
+# `name:n` or `name:min-max` (no max: any number). The fast pass types only `this` and a callable's own
+# parameters, so in `cache.get(k)` or `s.trim()` the built-in is a second candidate the project index can't
+# list: taking the one project `trim` as the match linked every `.trim()` in a repo to it. The argument count
+# keeps a name the built-in can't take: `client.get(url, opts)` is no Map's `get`.
+_BUILTIN_METHODS_SPEC = """
+    at:1 concat:0- copyWithin:1-3 entries:0 every:1-2 fill:1-3 filter:1-2 find:1-2 findIndex:1-2 findLast:1-2
+    findLastIndex:1-2 flat:0-1 flatMap:1-2 forEach:1-2 includes:1-2 indexOf:1-2 join:0-1 keys:0 lastIndexOf:1-2
+    map:1-2 pop:0 push:0- reduce:1-2 reduceRight:1-2 reverse:0 shift:0 slice:0-2 some:1-2 sort:0-1 splice:1-
+    toReversed:0 toSorted:0-1 toSpliced:1- unshift:0- values:0 with:2
+
+    charAt:1 charCodeAt:1 codePointAt:1 endsWith:1-2 localeCompare:1-3 match:1 matchAll:1 normalize:0-1
+    padEnd:1-2 padStart:1-2 repeat:1 replace:2 replaceAll:2 search:1 split:0-2 startsWith:1-2 substr:1-2
+    substring:1-2 toLocaleLowerCase:0-1 toLocaleUpperCase:0-1 toLowerCase:0 toUpperCase:0 trim:0 trimEnd:0
+    trimStart:0
+
+    add:1 clear:0 delete:1 get:1 has:1 set:2 difference:1 intersection:1 isDisjointFrom:1 isSubsetOf:1
+    isSupersetOf:1 symmetricDifference:1 union:1 deref:0
+
+    catch:0-1 finally:0-1 then:0-2 next:0-1 return:0-1 throw:0-1 exec:1 test:1 drop:1 take:1 toArray:0
+
+    toExponential:0-1 toFixed:0-1 toPrecision:0-1 getDate:0 getDay:0 getFullYear:0 getHours:0
+    getMilliseconds:0 getMinutes:0 getMonth:0 getSeconds:0 getTime:0 getTimezoneOffset:0 setDate:1
+    setFullYear:1-3 setHours:1-4 setMilliseconds:1 setMinutes:1-3 setMonth:1-2 setSeconds:1-2 setTime:1
+    toDateString:0 toISOString:0 toJSON:0-1 toLocaleDateString:0-2 toLocaleTimeString:0-2 toTimeString:0
+    toUTCString:0
+
+    apply:1-2 bind:1- call:0- hasOwnProperty:1 isPrototypeOf:1 propertyIsEnumerable:1 toLocaleString:0-2
+    toString:0-1 valueOf:0
+"""
+_ANY = 10**6  # no upper bound on the argument count
+
+
+def _arity(spec: str) -> tuple[int, int]:
+    lo, dash, hi = spec.partition("-")
+    return int(lo), int(hi) if hi else (_ANY if dash else int(lo))
+
+
+_BUILTIN_METHODS = {name: _arity(spec) for name, spec in (e.split(":") for e in _BUILTIN_METHODS_SPEC.split())}
+# Global objects whose members are never a project's: `JSON.parse(s)`, `Number.isFinite(n)`, `console.warn(m)`.
+_GLOBAL_OBJECTS = frozenset("""
+    Array ArrayBuffer Atomics BigInt Boolean Buffer CSS DataView Date Error Function Intl Iterator JSON Map Math
+    Number Object Promise Proxy Reflect RegExp Set String Symbol Uint8Array URL WeakMap WeakSet WebAssembly
+    caches console crypto customElements document fetch global globalThis history indexedDB localStorage location
+    navigator performance process self sessionStorage window
+""".split())
 
 
 @dataclass
@@ -38,6 +90,17 @@ class _Callable:
     ctx: tuple | None = None  # (Module id, namespace path) for a namespace member, else None (_ns_lookup)
     is_static: bool = False  # a `static` method: its `super.m()` / `this.m()` name a static `m`
     class_id: str | None = None  # a method's own Class id: `this.m()` looks there, then in the direct base
+    file: _File | None = None  # the names its module binds (see _visible)
+
+
+@dataclass
+class _File:
+    """What resolving a name needs to know of the file it is written in."""
+
+    path: str
+    mid: str  # Module id
+    names: dict[str, tuple[str, str]]  # module-level name -> what it is bound to (RawFile.names)
+    targets: dict[str, str | None] = field(default_factory=dict)  # specifier -> Module id, answered once
 
 
 @dataclass
@@ -48,13 +111,10 @@ class _Scope:
     type_index: dict[str, tuple[str, str]]  # unambiguous bare name -> (label, id)
     func_index: dict[str, list[str]]  # function name -> [Function id, ...]
     method_index: dict[str, list[str]]  # method name -> [Method id, ...] (class methods only)
-    class_by_name: dict[str, str]  # unambiguous class name -> Class id
+    class_index: dict[str, list[str]]  # class name -> [Class id, ...]
     # Class id -> {(method name, is_static) -> Method id}. Keyed by kind too, so a class's `static m` and its
     # instance `m` both stay (a name-only key kept whichever came last). Read it through `_method_of`.
     methods_of_class: dict[str, dict[tuple[str, bool], str]]
-    class_counts: dict[str, int] = field(default_factory=dict)  # class name -> how many classes carry it
-    # (class_by_name keeps only unambiguous names, so _resolve_jsx needs the raw count to tell
-    # "one function + one class" (ambiguous -> no edge) from "one function, no class")
     # (module id, namespace path, simple name) -> [(label, id)] for declarations INSIDE a namespace. They stay
     # out of the project-wide name tables above: a namespace member is reachable by its bare name only from
     # inside that namespace (same file), so only a caller/declaration there may resolve to it (_ns_lookup).
@@ -64,6 +124,11 @@ class _Scope:
     type_ids: dict[str, str] = field(default_factory=dict)  # every type id -> its label, ambiguous names too
     static_method_ids: set | None = None  # lazily built by _is_static_method
     # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
+    scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts: their top-level names are global
+    values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
+    method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
+    packages: dict[str, bool] = field(default_factory=dict)  # import specifier -> _is_package, answered once
+    paths: _ProjectPaths | None = None  # lazily built by _is_package
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
     # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
 
@@ -80,6 +145,9 @@ class GraphIndex:
     functions: list = field(default_factory=list)  # (name, id)
     classes: list = field(default_factory=list)    # (name, class_id)
     methods: list = field(default_factory=list)    # (class_id, method_name, method_id, is_static)
+    scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts
+    values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
+    method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
 
 
 def resolve(files: list[RawFile], proj_id: str) -> list[GraphNode | GraphEdge]:
@@ -110,7 +178,13 @@ def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
         norm = _norm(rf.path)
         items.append(GraphNode("Module", {"id": mid}, {
             "path": norm, "name": posixpath.basename(norm),
-            "dialect": rf.dialect, "is_declaration": rf.is_declaration,
+            # from the path: a cached `rf` may be another file's, with the same content
+            "dialect": dialect_for(rf.path), "is_declaration": is_declaration(rf.path),
+            # For a resync: which modules declare globals, the names each binds to a value (_visible), and the
+            # imports whose meaning a module added or removed elsewhere can change (relinked_importers)
+            "_is_script": rf.declares_globals,
+            "_value_names": _value_names(rf),
+            "_import_specs": _import_specs(rf),
             # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
             # to the handler's id: `["<label>\x1f<id>\x1f<binding>\x1f<descriptor>"]`. Lives on the registrar
             # (re-emitted) side so an incremental resync re-derives it; a gRPC/HTTP/event seam reads it with
@@ -139,10 +213,13 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     type_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
     func_index: dict[str, list[str]] = defaultdict(list)
     method_index: dict[str, list[str]] = defaultdict(list)
-    class_by_name: dict[str, list[str]] = defaultdict(list)
+    class_index: dict[str, list[str]] = defaultdict(list)
     methods_of_class: dict[str, dict[tuple[str, bool], str]] = {}
     module_by_key: dict[str, str] = {}
     ns_syms: dict = defaultdict(list)
+    scripts: set[str] = set()
+    values: dict[str, set[str]] = {}
+    method_arity: dict[str, tuple[int, int]] = {}
 
     if seed is not None:  # every OTHER module's symbols, read back from the graph
         for name, label, nid in seed.types:
@@ -150,15 +227,18 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         for name, nid in seed.functions:
             func_index[name].append(nid)
         for name, cid in seed.classes:
-            class_by_name[name].append(cid)
+            class_index[name].append(cid)
         for cid, mname, mid, is_static in seed.methods:
             methods_of_class.setdefault(cid, {})[(mname, bool(is_static))] = mid
             method_index[mname].append(mid)
         module_by_key.update(seed.module_by_key)
+        scripts |= seed.scripts
+        values.update(seed.values)
+        method_arity.update(seed.method_arity)
 
     for rf in files:
-        _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_by_name, methods_of_class,
-                    ns_syms)
+        _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_index, methods_of_class,
+                    ns_syms, scripts, values, method_arity)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
     registrations = _resolve_registrations(
         [reg for rf in files for reg in _collect_raw_registrations(rf, module_ids[rf.path])],
@@ -172,16 +252,19 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         type_index={n: v[0] for n, v in type_index.items() if len(v) == 1},
         func_index=dict(func_index),
         method_index=dict(method_index),
-        class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
+        class_index=dict(class_index),
         methods_of_class=methods_of_class,
-        class_counts={n: len(v) for n, v in class_by_name.items()},
         ns_syms=dict(ns_syms),
         type_ids={nid: label for v in type_index.values() for label, nid in v},
+        scripts=scripts,
+        values=values,
+        method_arity=method_arity,
         registrations=registrations,
     )
 
 
-def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, methods_of_class, ns_syms) -> None:
+def _index_file(rf, mid, type_index, func_index, method_index, class_index, methods_of_class, ns_syms, scripts,
+                values, method_arity) -> None:
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
     cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
@@ -193,9 +276,13 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, me
             for t, v in tables:
                 t[decl.name].append(v)
 
+    if rf.declares_globals:
+        scripts.add(mid)
+    if names := _value_names(rf):
+        values[mid] = set(names)
     for c in rf.classes:
         cid = ids.class_id(mid, ids.qualified(c))
-        add(c, "Class", cid, (type_index, ("Class", cid)), (class_by_name, cid))
+        add(c, "Class", cid, (type_index, ("Class", cid)), (class_index, cid))
         mmap = methods_of_class.setdefault(cid, {})
         kind_of: dict[str, tuple[str, bool]] = {}
         for m in c.methods:
@@ -205,6 +292,9 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_by_name, me
             # (read back from the graph) does -- else full and incremental would resolve differently.
             kind_of[meth_id] = (m.name, bool(m.is_static))
             method_index[m.name].append(meth_id)
+            arity = _params_arity(dialect_for(rf.path), ((p.name, p.optional, p.is_rest) for p in m.params))
+            if arity is not None:
+                method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
             mmap[key] = meth_id
     for it in rf.interfaces:
@@ -249,18 +339,21 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     type_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
     func_index: dict[str, list[str]] = defaultdict(list)
     method_index: dict[str, list[str]] = defaultdict(list)
-    class_by_name: dict[str, list[str]] = defaultdict(list)
+    class_index: dict[str, list[str]] = defaultdict(list)
     methods_of_class: dict[str, dict[tuple[str, bool], str]] = {}
     broken: list[str] = []
     raw_regs: list[tuple[str, str, str]] = []
     ns_syms: dict = defaultdict(list)
+    scripts: set[str] = set()
+    values: dict[str, set[str]] = {}
+    method_arity: dict[str, tuple[int, int]] = {}
     for path, sha in file_refs:
         rf = load_fn(sha)
         rf.path = path
         if rf.has_error:
             broken.append(path)
-        _index_file(rf, module_ids[path], type_index, func_index, method_index, class_by_name, methods_of_class,
-                    ns_syms)
+        _index_file(rf, module_ids[path], type_index, func_index, method_index, class_index, methods_of_class,
+                    ns_syms, scripts, values, method_arity)
         raw_regs.extend(_collect_raw_registrations(rf, module_ids[path]))
         del rf
     scope = _Scope(
@@ -270,11 +363,13 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         type_index={n: v[0] for n, v in type_index.items() if len(v) == 1},
         func_index=dict(func_index),
         method_index=dict(method_index),
-        class_by_name={n: v[0] for n, v in class_by_name.items() if len(v) == 1},
+        class_index=dict(class_index),
         methods_of_class=methods_of_class,
-        class_counts={n: len(v) for n, v in class_by_name.items()},
         ns_syms=dict(ns_syms),
         type_ids={nid: label for v in type_index.values() for label, nid in v},
+        scripts=scripts,
+        values=values,
+        method_arity=method_arity,
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
     return StreamPlan(scope=scope, file_refs=file_refs, broken=sorted(broken))
@@ -460,7 +555,8 @@ def _emit_functions(files, scope: _Scope, items: list) -> None:
             items.append(GraphEdge("HAS_FUNCTION", "Module", {"id": mid}, "Function", {"id": fid}))
             _emit_parameters(fn, fid, "Function", items)
             _emit_type_edges(fn, fid, "Function", scope, items, ctx)
-            scope.callables.append(_Callable("Function", fid, fn.calls, _receiver_types(fn, None), ctx))
+            scope.callables.append(_Callable("Function", fid, fn.calls, _receiver_types(fn, None), ctx,
+                                             file=_file_of(rf, mid)))
 
 
 def _register_module_calls(files, scope: _Scope) -> None:
@@ -469,7 +565,8 @@ def _register_module_calls(files, scope: _Scope) -> None:
     Modules are not deep-pass callables (`callable_locations`), so these fast edges are never retired."""
     for rf in files:
         if rf.module_calls:
-            scope.callables.append(_Callable("Module", scope.module_ids[rf.path], rf.module_calls, {}))
+            mid = scope.module_ids[rf.path]
+            scope.callables.append(_Callable("Module", mid, rf.module_calls, {}, file=_file_of(rf, mid)))
 
 
 # Node.js built-in modules (and their `node:` forms) -> origin "stdlib"; any other bare specifier
@@ -604,7 +701,7 @@ def _emit_calls(scope: _Scope, items: list) -> None:
         for call in call_owner.calls:
             if call.http_url:
                 _emit_http_call(call_owner, call, http_seen, items)
-            hit = _resolve_call(call, call_owner.receiver_types, scope,
+            hit = _resolve_call(call, call_owner.receiver_types, scope, call_owner.file,
                                 module_scope=call_owner.label == "Module", ctx=call_owner.ctx,
                                 caller_static=call_owner.is_static, this_class=call_owner.class_id)
             if hit is None:
@@ -700,7 +797,8 @@ def _emit_method(m: RawMethod, owner_id: str, owner_name: str, rf, scope: _Scope
     _emit_type_edges(m, meth_id, "Method", scope, items, ctx)
     if not owner_is_interface:  # interface methods have no body -> no calls
         scope.callables.append(_Callable("Method", meth_id, m.calls, _receiver_types(m, owner_name, base_id), ctx,
-                                         is_static=bool(m.is_static), class_id=owner_id))
+                                         is_static=bool(m.is_static), class_id=owner_id,
+                                         file=_file_of(rf, scope.module_ids[rf.path])))
 
 
 def _emit_parameters(callable_obj, owner_id: str, owner_label: str, items: list) -> None:
@@ -743,11 +841,12 @@ def _method_of(scope: _Scope, cid: str | None, name: str, is_static: bool | None
     return methods.get((name, False)) or methods.get((name, True))
 
 
-def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_scope: bool = False, ctx=None,
-                  caller_static: bool = False, this_class: str | None = None):
+def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, file: _File, module_scope: bool = False,
+                  ctx=None, caller_static: bool = False, this_class: str | None = None):
     """(target_label, target_id, extra_props) or None. `new X()` -> X's constructor;
-    `foo()` -> a unique project function; `recv.m()` -> a method, preferring the receiver's
-    declared type, else a unique method name. A JSX element is resolved by `_resolve_jsx`.
+    `foo()` -> the project function that name means where it is written (`_visible`); `recv.m()` -> a
+    method, preferring the receiver's declared type, else a unique method name (`_guess_method`). A JSX
+    element is resolved by `_resolve_jsx`.
 
     A Module caller (`module_scope`) resolves only plain `f()`, `new X()` and bare JSX tags.
     Module-scope code has no receiver types, and Modules are not deep-pass callers, so a guessed
@@ -756,7 +855,7 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
     unique-method fallback must not fire (ambiguous -> NO edge, as in #884). Inside a declared
     callable the fallbacks stay: the deep pass retires wrong guesses there."""
     if call.is_jsx:
-        return _resolve_jsx(call, scope, ctx)
+        return _resolve_jsx(call, scope, file, ctx)
     if module_scope and (call.member_callee or call.receiver is not None):
         return None
     if call.receiver == "super":
@@ -783,28 +882,102 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, module_sc
                 hit = _method_of(scope, cid, call.name, this_kind)
                 return ("Method", hit, extra) if hit is not None else None
     if call.is_new:
-        cid = _class_hit(call.name, scope, ctx)
+        if call.member_callee:  # `new ns.X()`: a module's class, or a member of a value nothing types
+            spec = _namespace_of(call, file)
+            hits = _visible(call.name, scope, file, (spec, call.name), ("class",)) if spec else ()
+            cid = hits[0][1] if len(hits) == 1 else None
+        else:
+            cid = _class_hit(call.name, scope, file, ctx, call.bound)
         if cid is not None:
             ctor = _method_of(scope, cid, "constructor", False)
             if ctor is not None:
                 return ("Method", ctor, {})
         return None
     if call.receiver is None:
-        hits = _func_hits(call.name, scope, ctx)
-        if hits and len(hits) == 1:
-            return ("Function", hits[0], {})
-        return None
-    rtype = receiver_types.get(call.receiver)
+        if call.member_callee:  # `a.b.f()`, `x().f()`: a member of a value the fast pass can't type
+            return None
+        hit = _function_hit(call.name, scope, file, ctx, call.bound)
+        return ("Function", hit, {}) if hit is not None else None
+    # a callback's own `x` hasn't the type of the parameter `x` it hides
+    rtype = receiver_types.get(call.receiver) if not call.receiver_rebound else None
+    typed = call.receiver == "this"
     if rtype is not None:
-        cid = _class_hit(rtype, scope, ctx)
+        cid = _class_hit(rtype, scope, file, ctx, None)
         if cid is not None:
             m = _method_of(scope, cid, call.name)
             if m is not None:
                 return ("Method", m, {"receiver_type": rtype})
-    hits = scope.method_index.get(call.name)
-    if hits and len(hits) == 1 and (this_kind is None or _is_static_method(scope, hits[0]) == this_kind):
-        return ("Method", hits[0], {})
+            typed = True  # the project's own class: an inherited method, never a built-in's
+        elif scope.type_index.get(rtype, ("",))[0] == "Interface" or _from_package(file.names.get(rtype), file, scope):
+            return None  # an interface's method or a package's, not the class method that shares its name
+    elif not typed and (cid := _receiver_class(call, scope, file, ctx)) is not None:
+        this_kind = True  # `Store.get(k)`: a static method, its own or an inherited one
+        hit = _method_of(scope, cid, call.name, True)
+        if hit is not None:
+            return ("Method", hit, {})
+        typed = True
+    elif not typed:
+        bound = call.bound or file.names.get(call.receiver)
+        spec = _namespace_of(call, file)
+        if spec:
+            hits = _visible(call.name, scope, file, (spec, call.name), ("func",))
+            if bound[1] == WHOLE:  # `module.exports` may be a class or an instance: only what the module declares
+                target = _import_target(spec, file, scope)
+                hits = [(k, i) for k, i in hits if target is not None and _in_module(i, target)]
+            if hits or bound[1] == NAMESPACE:
+                return ("Function", hits[0][1], {}) if len(hits) == 1 else None
+        if _from_package(bound, file, scope) or (bound is None and call.receiver in _GLOBAL_OBJECTS):
+            return None  # `axios.get(u)`, `JSON.parse(s)`: no project class's instance
+    hit = _guess_method(call, scope, typed)
+    if hit is not None and (this_kind is None or _is_static_method(scope, hit) == this_kind):
+        return ("Method", hit, {})
     return None
+
+
+def _receiver_class(call, scope: _Scope, file: _File, ctx) -> str | None:
+    """The project class the receiver of `Store.get(k)` names, or None for any other value."""
+    if call.bound == LOCAL or (call.bound or file.names.get(call.receiver) or LOCAL)[1] == NAMESPACE:
+        return None
+    return _class_hit(call.receiver, scope, file, ctx, call.bound)
+
+
+def _namespace_of(call, file: _File) -> str | None:
+    """The specifier of the module `x` stands for in `x.f()` / `new x.C()`: `import * as x from "m"` or
+    `const x = require("m")`. None when `x` is any other value."""
+    spec, exported = call.bound or file.names.get(call.receiver) or LOCAL
+    return spec if exported in (NAMESPACE, WHOLE) else None
+
+
+def _from_package(bound: tuple[str, str] | None, file: _File, scope: _Scope) -> bool:
+    """Whether a name is bound to the export of a package outside the project."""
+    return bound is not None and bound != LOCAL and _is_package(bound[0], scope)
+
+
+def _guess_method(call, scope: _Scope, typed: bool) -> str | None:
+    """The project's only method of the called name, for a receiver whose class isn't known. None when the
+    call passes a number of arguments the method can't take, or -- unless the receiver is known to be a
+    project class (`typed`) -- a JS built-in has a method of that name that can take them."""
+    hits = scope.method_index.get(call.name)
+    if not hits or len(hits) != 1:
+        return None
+    if not typed and call.name in _BUILTIN_METHODS and _fits(call.arg_count, _BUILTIN_METHODS[call.name]):
+        return None
+    return hits[0] if _fits(call.arg_count, scope.method_arity.get(hits[0])) else None
+
+
+def _fits(arg_count: int | None, arity: tuple[int, int] | None) -> bool:
+    return arg_count is None or arity is None or arity[0] <= arg_count <= arity[1]
+
+
+def _params_arity(dialect: str, params) -> tuple[int, int] | None:
+    """The (fewest, most) arguments parameters `(name, optional, is_rest)` take. None in JavaScript, where a
+    call may pass any number."""
+    if dialect != "ts":
+        return None
+    params = [p for p in params if p[0] != "this"]  # TypeScript's `this` parameter isn't passed
+    rest = any(is_rest for _name, _optional, is_rest in params)
+    needed = [i + 1 for i, (_name, optional, is_rest) in enumerate(params) if not (optional or is_rest)]
+    return (max(needed, default=0), _ANY if rest else len(params))
 
 
 def _is_static_method(scope: _Scope, mid: str) -> bool:
@@ -815,8 +988,8 @@ def _is_static_method(scope: _Scope, mid: str) -> bool:
     return mid in scope.static_method_ids
 
 
-def _resolve_jsx(call, scope: _Scope, ctx=None):
-    """`<Card />` -> a unique project function component, else a unique class component's `render`
+def _resolve_jsx(call, scope: _Scope, file: _File, ctx=None):
+    """`<Card />` -> the function component that name means there (`_visible`), else a class component's `render`
     (React invokes it, as `new X()` targets X's constructor). Resolves only when the functions and
     classes sharing the tag name total EXACTLY one -- a `function Card` next to a `class Card`
     (anywhere in the project) is a coin flip the deep pass cannot correct: SCIP's reference to a
@@ -829,7 +1002,7 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
     `render`: SCIP reports the tag as the class symbol (above), so `_emit_calls` flags that edge deep-blind."""
     if call.receiver is not None:
         return None
-    local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))
+    local = _ns_lookup(scope, ctx, call.name, ("Function", "Class")) if call.bound is None else None
     if local is not None:  # an enclosing namespace declares the tag: it decides alone
         if len(local) != 1:
             return None
@@ -837,12 +1010,12 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
             return ("Function", local[0][1], {})
         cid = local[0][1]
     else:
-        hits = scope.func_index.get(call.name) or ()
-        if len(hits) + scope.class_counts.get(call.name, 0) != 1:
+        hits = _visible(call.name, scope, file, call.bound, ("func", "class"))
+        if len(hits) != 1:
             return None
-        if hits:
-            return ("Function", hits[0], {})
-        cid = scope.class_by_name.get(call.name)
+        kind, cid = hits[0]
+        if kind == "func":
+            return ("Function", cid, {})
     if cid is not None:
         render = _method_of(scope, cid, "render", False)
         if render is not None:
@@ -886,18 +1059,169 @@ def _type_hit(name: str, scope: _Scope, ctx):
     return scope.type_index.get(name)
 
 
-def _class_hit(name: str, scope: _Scope, ctx):
-    local = _ns_lookup(scope, ctx, name, ("Class",))
-    if local is not None:
-        return local[0][1] if len(local) == 1 else None
-    return scope.class_by_name.get(name)
+def _class_hit(name: str, scope: _Scope, file: _File, ctx, bound) -> str | None:
+    if bound is None:
+        local = _ns_lookup(scope, ctx, name, ("Class",))
+        if local is not None:
+            return local[0][1] if len(local) == 1 else None
+    hits = _visible(name, scope, file, bound, ("class",))
+    return hits[0][1] if len(hits) == 1 else None
 
 
-def _func_hits(name: str, scope: _Scope, ctx):
-    local = _ns_lookup(scope, ctx, name, ("Function",))
-    if local is not None:
-        return [nid for _label, nid in local]
-    return scope.func_index.get(name)
+def _function_hit(name: str, scope: _Scope, file: _File, ctx, bound) -> str | None:
+    if bound is None:
+        local = _ns_lookup(scope, ctx, name, ("Function",))
+        if local is not None:
+            return local[0][1] if len(local) == 1 else None
+    hits = _visible(name, scope, file, bound, ("func",))
+    return hits[0][1] if len(hits) == 1 else None
+
+
+def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...]) -> list[tuple[str, str]]:
+    """The project declarations -- (kind, id), each of `kinds` ("func", "class") -- the bare `name` can mean in
+    `file`, as JS scoping reads it. `bound` is what it is bound to inside the callable (RawCall.bound).
+
+    - a parameter, a variable or a nested function: none;
+    - declared in the file itself: that one (unless `var build = require(..)` assigns the name after it);
+    - imported or `require`d: the module's own declaration, else -- a barrel's re-export, or a module the
+      resolver can't locate (a tsconfig alias, a workspace package) -- every project declaration of the name.
+      A package's export (`_is_package`), or a value the module binds the name to: none;
+    - declared nowhere in the file: a global, so only what a plain script declares."""
+    def named(n: str) -> list[tuple[str, str]]:
+        tables = {"func": scope.func_index, "class": scope.class_index}
+        return [(k, i) for k in kinds for i in tables[k].get(n, ())]
+
+    if bound is None:
+        bound = file.names.get(name)
+        if bound is None or bound == LOCAL:
+            own = [(k, i) for k, i in named(name) if _in_module(i, file.mid)]
+            if own:
+                return own
+        if bound is None:
+            return [(k, i) for k, i in named(name) if _module_of(i, k, name) in scope.scripts]
+    if bound == LOCAL:
+        return []
+    spec, exported = bound
+    if exported in (DEFAULT, NAMESPACE, WHOLE):
+        exported = name  # the module names its default export as it likes; most often the same
+    hits = named(exported)
+    if not hits:
+        return hits
+    target = _import_target(spec, file, scope)
+    if target is not None:
+        own = [(k, i) for k, i in hits if _in_module(i, target)]
+        return own or (hits if exported not in scope.values.get(target, ()) else [])
+    return [] if _is_package(spec, scope) else hits
+
+
+def _import_target(spec: str, file: _File, scope: _Scope) -> str | None:
+    if spec not in file.targets:
+        file.targets[spec] = _resolve_import(spec, file.path, scope.module_by_key)
+    return file.targets[spec]
+
+
+def _in_module(node_id: str, mid: str) -> bool:
+    return node_id.startswith((mid + ".func.", mid + ".class."))
+
+
+def _module_of(node_id: str, kind: str, name: str) -> str:
+    """The Module id of a top-level function's or class's id (ids.function_id / ids.class_id)."""
+    return node_id[:node_id.rfind(f".{kind}.{name}")]
+
+
+# A first segment no npm package can have, so an alias of the project's own files (`@/ui`, `~/ui`, `#ui`, `$lib/ui`)
+_ALIAS_HEADS = ("@/", "~", "#", "$")
+# Folders a monorepo keeps its packages in, and those a package keeps its source in
+_PACKAGE_PARENTS = frozenset({"packages", "package", "libs", "lib", "apps", "modules", "module", "plugins"})
+_SOURCE_DIRS = frozenset({"src", "source", "lib"})
+
+
+def _is_package(spec: str, scope: _Scope) -> bool:
+    """Whether a non-relative specifier names a package outside the project, as far as the module paths tell."""
+    if spec not in scope.packages:
+        if scope.paths is None:
+            root = scope.proj_id + "/module/"
+            scope.paths = _ProjectPaths((mid[len(root):] for mid in scope.module_by_key.values()), scope.proj_id)
+        scope.packages[spec] = not spec.startswith(".") and not scope.paths.may_name(spec)
+    return scope.packages[spec]
+
+
+def _value_names(rf: RawFile) -> list[str] | None:
+    """The module-level names of `rf` bound to a value that is no graph node: `const build = makeBuilder()`."""
+    return sorted(name for name, bound in rf.names.items() if bound == LOCAL) or None
+
+
+def _import_specs(rf: RawFile) -> list[str] | None:
+    """The specifiers `rf` imports or requires, but for those only an alias of the project can have, sorted."""
+    calls = [*rf.module_calls, *(c for f in rf.functions for c in f.calls),
+             *(c for cl in rf.classes for m in cl.methods for c in m.calls)]
+    specs = {imp.module for imp in rf.imports} | {spec for spec, _name in rf.names.values()}
+    specs |= {c.bound[0] for c in calls if c.bound}
+    return sorted(spec for spec in specs if spec and not spec.startswith(_ALIAS_HEADS)) or None
+
+
+def relinked_importers(importers, before: set[str], after: set[str], proj_id: str) -> set[str]:
+    """The Module ids among `importers` -- (id, path, `_import_specs`) -- with an import that means something
+    else once the project's module paths go from `before` to `after`: a relative path that leads to another
+    module (`./b` to a new `b.ts` rather than `b.js`) or to none, or a package that turns into one of the
+    project's own (or stops being one)."""
+    old_paths, new_paths = {_np(p) for p in before}, {_np(p) for p in after}
+    old, new = _ProjectPaths(before, proj_id), _ProjectPaths(after, proj_id)
+    flips: dict[str, bool] = {}
+
+    def flipped(spec: str) -> bool:
+        if spec not in flips:
+            flips[spec] = old.may_name(spec) != new.may_name(spec)
+        return flips[spec]
+
+    def moved(spec: str, path: str) -> bool:
+        for candidate in _import_candidates(spec, path):
+            if candidate in old_paths or candidate in new_paths:  # the first that exists is the module
+                return (candidate in old_paths) != (candidate in new_paths)
+        return False
+
+    return {mid for mid, path, specs in importers
+            if any(moved(s, path) if s.startswith(".") else flipped(s) for s in specs)}
+
+
+class _ProjectPaths:
+    """Which non-relative import specifiers can stand for a file of the project, judged by the module paths
+    alone (the ingest reads no tsconfig.json or package.json, and a resync isn't told when they change)."""
+
+    def __init__(self, paths, proj_id: str):
+        self._proj_id = proj_id
+        self._packages: set[str] = set()  # the folders that look like a workspace package
+        self._by_pair: dict[tuple[str, str], list[str]] = defaultdict(list)  # two segments in a row -> the paths
+        for path in paths:
+            parts = posixpath.splitext(path)[0].split("/")
+            for i, pair in enumerate(zip(parts, parts[1:], strict=False)):
+                self._by_pair[pair].append(f"/{'/'.join(parts)}/")
+                if pair[0] in _PACKAGE_PARENTS and i + 2 < len(parts):
+                    self._packages.add(pair[1])
+                if pair[1] in _SOURCE_DIRS and i + 2 < len(parts):
+                    self._packages.add(pair[0])
+
+    def may_name(self, spec: str) -> bool:
+        """- an alias head no package can have (`@/ui`);
+        - the project itself (its own name), as its tests and docs import it;
+        - at least two segments of the specifier in a row in a path (`@components/Button` -> `src/components/
+          Button.tsx`, `app/util` -> `src/app/util/index.ts`);
+        - a workspace package: a folder with the package's name that holds a package (`packages/ui/..`,
+          `ui/src/..`). `@mantine/hooks` is not `src/hooks/useX.ts`."""
+        if spec.startswith(_ALIAS_HEADS):
+            return True
+        parts = spec.split("/")
+        package = parts[:2] if spec.startswith("@") else parts[:1]
+        if package[-1] in self._packages or self._proj_id in (
+                ids.project_id("/".join(package)), ids.project_id(package[-1])):
+            return True
+        parts[0] = parts[0].lstrip("@")
+        return len(parts) > 1 and any(
+            f"/{'/'.join(parts)}/" in path for path in self._by_pair.get((parts[0], parts[1]), ()))
+
+
+def _file_of(rf, mid: str) -> _File:
+    return _File(rf.path, mid, rf.names)
 
 
 def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | None = None) -> dict[str, str]:
@@ -943,9 +1267,9 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
             if target is not None:
                 probes.append((target, exported))
                 fallback = exported
-            elif exported != name:
-                # `{ Real as Base } from "pkg"` (or a path the resolver can't follow): the binding is the
-                # package's `Real`, so neither a project `Real` nor a project `Base` is it -- no edge.
+            elif exported != name or _is_package(imp.module, scope):
+                # `{ Base } from "pkg"`, or `{ Real as Base }` from a path the resolver can't follow: the
+                # binding is that module's, so neither a project `Real` nor a project `Base` is it -- no edge.
                 fallback = None
     for m, nm in probes:
         for label in labels:
@@ -973,16 +1297,22 @@ def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str
     node_modules."""
     if not specifier.startswith("."):
         return None
-    base_dir = posixpath.dirname(_np(from_path))
-    target = _np(posixpath.join(base_dir, specifier))
-    # exact (specifier already carried an extension), then extension probes, then index files
-    stem, ext = posixpath.splitext(target)
-    for cand in (target, *(stem + e for e in _JS_TO_TS.get(ext, ())), *(target + e for e in _RESOLVE_EXTS),
-                 *(_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)):
-        hit = module_by_key.get(cand)
+    for candidate in _import_candidates(specifier, from_path):
+        hit = module_by_key.get(candidate)
         if hit is not None:
             return hit
     return None
+
+
+def _import_candidates(specifier: str, from_path: str):
+    """The paths a relative specifier can stand for, the preferred one first."""
+    target = _np(posixpath.join(posixpath.dirname(_np(from_path)), specifier))
+    # exact (specifier already carried an extension), then extension probes, then index files
+    stem, ext = posixpath.splitext(target)
+    yield target
+    yield from (stem + e for e in _JS_TO_TS.get(ext, ()))
+    yield from (target + e for e in _RESOLVE_EXTS)
+    yield from (_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)
 
 
 # -- helpers ------------------------------------------------------------------------------
