@@ -18,7 +18,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from auryn.core.home import home_dir
 
@@ -202,6 +202,63 @@ class Outcomes:
     failed: set[str]
     skipped: set[str]
     secs: float
+    reasons: dict[str, set[str]] = field(default_factory=dict)  # skipped method -> the reasons it gave
+
+
+# A test attribute that skips its method wherever it runs: xUnit's `Skip = "..."` (on [Fact], [Theory]
+# and their subclasses, such as [ConditionalFact]), NUnit's and MSTest's [Ignore("...")] / [Ignore].
+# Such a test never runs anywhere, so it leaves its class's coverage whole. A skip decided at run
+# time (`Assert.Skip`, `Skip.If`, a [SkippableFact], a condition attribute, a platform filter) is not
+# one: elsewhere the test may run.
+_ATTRS_THEN_METHOD = re.compile(
+    r"((?:\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]\s*)+)"         # one or more attribute lists
+    r"(?:(?:public|protected|internal|private|static|virtual|override|async|sealed|new|unsafe|extern)\s+)+"
+    r"[\w<>\[\],.?() ]*?\b(\w+)\s*(?:<[^>()]*>)?\s*\(")         # return type, the method's name
+_STRING = r'(?:@"((?:[^"]|"")*)"|"((?:[^"\\]|\\.)*)")'  # verbatim, or regular
+_STATIC_SKIP = re.compile(r'\bSkip\s*=\s*' + _STRING)
+_IGNORE = re.compile(r'\[(?:[^\]]*,\s*)?Ignore(?:Attribute)?\s*(\(\s*(?:' + _STRING + r')?[^)]*\))?\s*[,\]]')
+
+
+def _unquote(verbatim: str, regular: str) -> str:
+    return verbatim.replace('""', '"') if verbatim else re.sub(r'\\(.)', r'\1', regular)
+
+
+def static_skips(root: str) -> dict[str, set[str]]:
+    """Method name -> the reasons a static skip attribute gives it, in any C# file under `root`
+    ("" for an [Ignore] with none). A skipped test counts as statically skipped only when its name
+    and the reason it reported both match one of these."""
+    out: dict[str, set[str]] = {}
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ("bin", "obj", ".git", "node_modules") and not d.startswith(".")]
+        for name in files:
+            if not name.endswith(".cs"):
+                continue
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if "Skip" not in text and "Ignore" not in text:
+                continue
+            for m in _ATTRS_THEN_METHOD.finditer(text):
+                attrs, method = m.group(1), m.group(2)
+                reasons = {_unquote(v, r) for v, r in _STATIC_SKIP.findall(attrs)}
+                reasons |= {_unquote(v, r) for _, v, r in _IGNORE.findall(attrs)}
+                if reasons:
+                    out.setdefault(method, set()).update(reasons)
+    return out
+
+
+def statically_skipped(outcomes: Outcomes, static: dict[str, set[str]]) -> set[str]:
+    """The methods `outcomes` skipped whose every reported reason is a static skip of a method of
+    that name: what they skipped skips everywhere (a whole test, or a theory's `InlineData` case)."""
+    out = set()
+    for method in outcomes.skipped:
+        given = outcomes.reasons.get(method) or {""}
+        known = static.get(method, set())
+        if known and given <= known:
+            out.add(method)
+    return out
 
 
 def read_junit(path: str) -> Outcomes | None:
@@ -220,8 +277,11 @@ def read_junit(path: str) -> Outcomes | None:
             out.secs += float(case.get("time") or 0)
         except ValueError:
             pass
-        if case.find("skipped") is not None:
+        skipped = case.find("skipped")
+        if skipped is not None:
             out.skipped.add(method)
+            reason = (skipped.get("message") or skipped.text or "").strip()
+            out.reasons.setdefault(method, set()).add(reason)
             continue
         out.ran.add(method)
         if case.find("failure") is not None or case.find("error") is not None:

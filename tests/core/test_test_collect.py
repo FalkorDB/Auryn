@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
-from auryn.core import auryn_select, test_collect
+from auryn.core import auryn_select, dotnet_tools, test_collect
 
 
 def _write(root, files):
@@ -2469,6 +2469,21 @@ public class PartlyTest
     [InlineData(1)]
     [InlineData(2, Skip = "not here")]
     public void Some(int x) => Assert.Equal(x, Calc.Add(x, 0));
+
+    [Fact(Skip = "Issue#123")]
+    public void Later() => Calc.Sub(1, 1);
+}
+
+public class DynamicTest
+{
+    [Fact]
+    public void Runs() => Assert.Equal(2, Calc.Add(1, 1));
+
+    [Fact]
+    public void SometimesSkips()
+    {
+        Assert.Skip("Issue#123");
+    }
 }
 """,
     ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
@@ -2478,8 +2493,8 @@ public class PartlyTest
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
 def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
-    with a test filtered out or skipped here runs on every change, a failing one is marked; the build
-    is left as it was."""
+    with a test filtered out or skipped at run time runs on every change, a failing one is marked; the
+    build is left as it was."""
     proj = tmp_path / "proj"
     _write(proj, _DOTNET)
     restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
@@ -2491,20 +2506,23 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
+                                  t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
-    # one filtered out here, one skipped, one with a skipped case
-    assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    # one filtered out here, one skipped at run time (with a reason a static Skip elsewhere gives too);
+    # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
+    assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
+    assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2637,3 +2655,37 @@ def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
 def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set):
     """Maven's `target/classes` holds `src/main`, not a `src/classes`; an unknown layout names none."""
     assert test_collect._jvm_source_set(classdir) == source_set
+
+
+def test_dotnet_static_skips_are_read_from_test_attributes(tmp_path):
+    """`Skip = "..."` and [Ignore] skip a test everywhere; a skip decided at run time doesn't count,
+    nor does a reported reason other than the attribute's."""
+    _write(tmp_path, {"T/A.cs": '''\
+public class A : Base
+{
+    [Fact(Skip = "Issue#1")]
+    public void Off() { }
+
+    [ConditionalTheory(Skip = @"Issue ""2"""), MemberData(nameof(IsAsyncData))]
+    public override async Task OffAsync(bool async) => await base.OffAsync(async);
+
+    [Test, Ignore("flaky")]
+    public void NUnitOff() { }
+
+    [TestMethod]
+    [Ignore]
+    public void MsTestOff() { }
+
+    [SkippableFact]
+    public void Dynamic() { Skip.If(true, "Issue#1"); }
+
+    [Fact]
+    public void Plain() { }
+}
+'''})
+    static = dotnet_tools.static_skips(str(tmp_path))
+    assert static == {"Off": {"Issue#1"}, "OffAsync": {'Issue "2"'}, "NUnitOff": {"flaky"}, "MsTestOff": {""}}
+    out = dotnet_tools.Outcomes(ran={"Plain"}, failed=set(), skipped={"Off", "Dynamic", "NUnitOff", "MsTestOff"},
+                                secs=0, reasons={"Off": {"Issue#1"}, "Dynamic": {"Issue#1"}, "NUnitOff": {"other"},
+                                                 "MsTestOff": {""}})
+    assert dotnet_tools.statically_skipped(out, static) == {"Off", "MsTestOff"}
