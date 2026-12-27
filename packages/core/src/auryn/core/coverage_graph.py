@@ -50,11 +50,14 @@ def _secs_list(times: dict[str, float]) -> list[str] | None:
 def failing_ids(test_ids, failed_ids) -> list[str]:
     """The runner ids of a failed test (`last_failed`) whose last run failed: those of `_failed_ids`
     it still has. A test method inherited by several classes is one node with an id per class, and
-    one class's failure is not its siblings'. Every id when none of them is recorded (a graph from
-    before the outcome was kept per id, or ids the runner's list has since renamed)."""
+    one class's failure is not its siblings'. Every id when the graph records none (one from before
+    the outcome was kept per id); none when those it records are gone (the runner's list dropped the
+    class that failed)."""
     ids = list(test_ids or ())
-    kept = set(failed_ids or ())
-    return [i for i in ids if i in kept] or ids
+    if not failed_ids:
+        return ids
+    kept = set(failed_ids)
+    return [i for i in ids if i in kept]
 
 
 def test_seconds(test_ids, test_secs) -> dict[str, float]:

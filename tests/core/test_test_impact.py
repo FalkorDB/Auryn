@@ -4088,6 +4088,39 @@ def test_an_abstract_bases_test_keeps_an_outcome_per_class_that_runs_it(graph, t
     assert failing() == {}
 
 
+def _abstract(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(ABSTRACT_TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("abstract", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    circle, square = "pkg/tests/test_lib.py::TestCircle::test_contract", "pkg/tests/test_lib.py::TestSquare::test_contract"
+    ran = {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {17}}
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[square], measured=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {square: ["failed last run"]}
+    return root, circle, square, ran
+
+
+def test_an_inherited_class_that_passes_without_coverage_of_its_own_passed(graph, tmp_path):
+    """Seen to run (junit) with no coverage context: its outcome is still this run's."""
+    _, circle, square, _ = _abstract(graph, tmp_path)
+    test_impact.ingest_coverage(graph, {}, measured=[square])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_failure_of_a_class_the_runner_no_longer_lists_is_not_its_siblings(graph, tmp_path):
+    root, circle, square, _ = _abstract(graph, tmp_path)
+    test_impact.mark_tests(graph, [circle], str(root))  # TestSquare is gone
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_an_inherited_test_disabled_outright_is_no_longer_failing(graph, tmp_path):
+    _, circle, square, _ = _abstract(graph, tmp_path)
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_contract' SET t.decorators = ['pytest.mark.skip']")
+    test_impact.ingest_coverage(graph, {circle: {}, square: {}}, unmeasured=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
 def test_a_graph_without_per_id_outcomes_reruns_every_id_of_a_failed_test(graph, tmp_path):
     """A graph recorded before the outcome was kept per id has `last_failed` alone: every id reruns."""
     root, _ = _repo(tmp_path)

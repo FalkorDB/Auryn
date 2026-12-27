@@ -1080,11 +1080,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
     # Each runner id keeps its own outcome: one that ran now failed or passed now; one that didn't
-    # run (a sibling class of an inherited test not in this run, or skipped) failed if it last did.
+    # run (a sibling class of an inherited test not in this run, or skipped) failed if it last did --
+    # not a test now disabled outright, which runs nowhere.
     failed_by_id: dict[str, list[str] | None] = {}
     for n in ids_of:
         ran_now = (ids_of[n] | (ran_ids & set(known.get(n) or ()))) - skipped_ids
-        fids = (ids_of[n] & failed_ids) | (old_failed_ids.get(n, set()) - ran_now)
+        fids = (ids_of[n] & failed_ids) | (set() if n in disabled else old_failed_ids.get(n, set()) - ran_now)
         if fids:
             failing.add(n)
         elif n in failing:  # by its cases: its one id
@@ -1195,6 +1196,15 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
+    # ... and the outcome of each id of it that ran (not of a test whose failures are kept by case)
+    outcomes = []
+    for n, rids in ran_only.items():
+        if (n in old_failed_ids or rids & failed_ids) and not old_failed.get(n):
+            fids = (old_failed_ids.get(n, set()) - rids) | (rids & failed_ids)
+            outcomes.append({"id": n, "failed": bool(fids), "failed_ids": sorted(fids) or None})
+    for chunk in _chunks(outcomes):
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) WHERE t.is_test = true "
+                      "SET t.last_failed = r.failed, t._failed_ids = r.failed_ids", {"rows": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), pairs, len(shared)
     _stamp_body_hashes(graph, set(ids_of) | covered | set(shared))
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
