@@ -228,3 +228,49 @@ def test_block_doc_comment():
     )
     (w,) = rf.types
     assert w.doc == "Widget is a drawable thing."
+
+
+def test_actors_are_classes_marked_as_actors():
+    rf = _parse(
+        """
+        public actor Store: Cache {
+            var items: [Int] = []
+            init(size: Int) {}
+            func put(_ x: Int) { trim() }
+            nonisolated func trim() {}
+            actor Lock {}
+        }
+        distributed actor Node<S>: Peer { distributed func ping() {} }
+        class Plain {}
+        """
+    )
+    store, node, plain = rf.types
+    assert [(t.name, t.kind, t.is_actor) for t in rf.types] == [
+        ("Store", "Class", True), ("Node", "Class", True), ("Plain", "Class", False),
+    ]
+    assert store.accessibility == "public"
+    assert store.inherits == ["Cache"]
+    assert [p.name for p in store.properties] == ["items"]
+    assert [m.name for m in store.methods] == ["init", "put", "trim"]
+    assert [(t.name, t.is_actor) for t in store.nested_types] == [("Lock", True)]
+    assert (node.modifiers, node.type_parameters) == (["distributed"], ["S"])
+    assert [m.name for m in node.methods] == ["ping"]
+
+
+def test_an_unknown_kind_of_type_is_skipped_not_fatal(monkeypatch):
+    # a newer grammar can name a declaration kind this table doesn't have
+    from auryn.ingestors.swift import file_parser
+
+    monkeypatch.delitem(file_parser._TYPE_KIND, "struct")
+    rf = _parse(
+        """
+        struct Lost { func gone() {} }
+        class Kept { struct AlsoLost {}
+            func f() {} }
+        func g() {}
+        """
+    )
+    assert [t.name for t in rf.types] == ["Kept"]
+    assert rf.types[0].nested_types == []
+    assert [m.name for m in rf.types[0].methods] == ["f"]
+    assert [f.name for f in rf.functions] == ["g"]
