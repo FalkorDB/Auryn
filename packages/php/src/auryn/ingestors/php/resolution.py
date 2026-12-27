@@ -99,7 +99,11 @@ class _Names:
         return [self._local(call.name)] + ([call.name] if self.namespace else [])
 
     def _local(self, name: str) -> str:
-        return f"{self.namespace}\\{name}" if self.namespace else name
+        return _full_name(self.namespace, name)
+
+
+def _full_name(namespace: str, name: str) -> str:
+    return f"{namespace}\\{name}" if namespace else name
 
 
 def _names(uses: list[RawUse], namespace: str) -> _Names:
@@ -150,9 +154,13 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         for m in e.raw_type.methods:
             method_index[m.name].append((e.type_id, _method_id(e.type_id, m), e.namespace))
 
-    function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    # By lowercased full name (`app\models\store`): PHP reads class, function and namespace names in any case.
+    class_index: dict[str, list[_Entry]] = defaultdict(list)
+    for e in entries:
+        class_index[_full_name(e.namespace, e.name).lower()].append(e)
+    function_index: dict[str, list[str]] = defaultdict(list)
     for fe in func_entries:
-        function_index[fe.name].append((fe.func_id, fe.namespace))
+        function_index[_full_name(fe.namespace, fe.name).lower()].append(fe.func_id)
 
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node).
     for e in entries:
@@ -174,10 +182,10 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, _names(e.raw_type.uses, e.namespace), type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_calls(e, _names(e.raw_type.uses, e.namespace), class_index, method_index, function_index, emitted_externs, conflated)
     for fe in func_entries:
         yield from _emit_function_references(fe, type_index)
-        yield from _emit_function_calls(fe, _names(fe.raw_func.uses, fe.namespace), type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_function_calls(fe, _names(fe.raw_func.uses, fe.namespace), class_index, method_index, function_index, emitted_externs, conflated)
 
 
 # -- scope / namespaces --------------------------------------------------------------------
@@ -389,10 +397,9 @@ def _same_type_then_ns(cands, from_type_id: str | None, from_namespace: str):
     return "Method", _pick(same_ns or cands), {}
 
 
-def _class_named(full_name: str, type_index: dict[str, list[_Entry]]) -> _Entry | None:
-    """The project type of exactly this full name (`App\\Models\\Store`; a namespace has no case)."""
-    namespace, _, name = full_name.rpartition("\\")
-    return min((t for t in type_index.get(name, ()) if t.namespace.lower() == namespace.lower()), key=lambda t: t.type_id, default=None)
+def _class_named(full_name: str, class_index: dict[str, list[_Entry]]) -> _Entry | None:
+    """The project type of this full name (`App\\Models\\Store`)."""
+    return min(class_index.get(full_name.lower(), ()), key=lambda t: t.type_id, default=None)
 
 
 def _class_names(type_text: str, names: _Names) -> list[str]:
@@ -401,7 +408,7 @@ def _class_names(type_text: str, names: _Names) -> list[str]:
 
 
 def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types: dict[str, str],
-                  type_index, method_index, function_index):
+                  class_index, method_index, function_index):
     """(target_label, target_id, extra_props) or None.
 
     A class or function name means what PHP's rules say it does (_Names), so an imported one never
@@ -410,7 +417,7 @@ def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types:
     property/param prefers that declared type's method; `Foo::m()` -> Foo's method directly."""
     from_namespace = names.namespace
     if call.kind == "new":
-        target = _class_named(names.class_name(call.written or call.name), type_index)
+        target = _class_named(names.class_name(call.written or call.name), class_index)
         if target is not None:
             ctor = next((m for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"), None)
             if ctor is not None:
@@ -419,8 +426,7 @@ def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types:
 
     if call.kind == "function":
         for full_name in names.function_names(call):
-            namespace, _, name = full_name.rpartition("\\")
-            hits = [func_id for func_id, func_namespace in function_index.get(name, ()) if func_namespace.lower() == namespace.lower()]
+            hits = function_index.get(full_name.lower())
             if hits:
                 return "Function", min(hits), {}
         return None
@@ -433,7 +439,7 @@ def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types:
         recv = call.receiver
         if recv in (None, "self", "static", "parent"):
             return _same_type_then_ns(cands, from_type_id, from_namespace)
-        target_type = _class_named(names.class_name(call.written or recv), type_index)
+        target_type = _class_named(names.class_name(call.written or recv), class_index)
         if target_type is not None:
             matches = [c for c in cands if c[0] == target_type.type_id]
             if matches:
@@ -447,7 +453,7 @@ def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types:
     rtype = receiver_types.get(recv)
     if rtype is not None:
         for class_name in _class_names(rtype, names):
-            target_type = _class_named(class_name, type_index)
+            target_type = _class_named(class_name, class_index)
             if target_type is None:
                 continue
             matches = [c for c in cands if c[0] == target_type.type_id]
@@ -464,7 +470,7 @@ _MAX_CALL_LINES = 20
 
 
 def _emit_callable_calls(from_label, from_id, from_type_id, names: _Names, calls, receiver_types,
-                         type_index, method_index, function_index, emitted_externs,
+                         class_index, method_index, function_index, emitted_externs,
                          conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     # One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
     # sorted, capped; #950). Buffered so each edge is complete when yielded. A caller id defined by several
@@ -474,7 +480,7 @@ def _emit_callable_calls(from_label, from_id, from_type_id, names: _Names, calls
     out: list[GraphNode | GraphEdge] = []
     emitted: set[str] = set()
     for call in calls:
-        hit = _resolve_call(call, from_type_id, names, receiver_types, type_index, method_index, function_index)
+        hit = _resolve_call(call, from_type_id, names, receiver_types, class_index, method_index, function_index)
         if hit is not None:
             target_label, target_id, extra = hit
             edge_lines.setdefault(target_id, set()).update(call.lines)
@@ -488,7 +494,7 @@ def _emit_callable_calls(from_label, from_id, from_type_id, names: _Names, calls
         # symbol not yet ingested. When it's nameable, surface a placeholder reached by an ordinary
         # CALLS edge so the reference exists in the graph and heals when the definer is ingested;
         # dynamic/unknown-receiver and intra-project-dangling calls stay dropped.
-        ext = _external_placeholder(call, names, receiver_types, type_index)
+        ext = _external_placeholder(call, names, receiver_types, class_index)
         if ext is None:
             continue
         label, qualified, short, origin = ext
@@ -523,7 +529,7 @@ def _qualify_class(name_or_type: str, names: _Names) -> str | None:
     return names.class_name(first)
 
 
-def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], type_index):
+def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], class_index):
     """A call that did NOT resolve to a project node -> (label, qualified_name, short_name, origin)
     for a placeholder (ADR 0004), or None to leave it dropped.
 
@@ -542,7 +548,7 @@ def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], t
 
     if call.kind == "new":
         cls = _qualify_class(call.written or call.name, names)
-        if cls and _class_named(cls, type_index) is not None:
+        if cls and _class_named(cls, class_index) is not None:
             return None  # project type (ctor not modelled as an edge) -> not external
         return ("Method", f"{cls}::__construct", "__construct", "external") if cls else None
 
@@ -551,7 +557,7 @@ def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], t
         if recv in (None, "self", "static", "parent"):
             return None  # relative/self scope -> intra-project (or dynamic)
         cls = _qualify_class(call.written or recv, names)
-        if cls and _class_named(cls, type_index) is not None:
+        if cls and _class_named(cls, class_index) is not None:
             return None  # project class, missing method -> intra-project dangling
         return ("Method", f"{cls}::{call.name}", call.name, "external") if cls else None
 
@@ -562,13 +568,13 @@ def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], t
     rtype = receiver_types.get(recv)
     if not rtype:
         return None  # untyped/unknown local variable -> dynamic dispatch, unnameable
-    if any(_class_named(n, type_index) is not None for n in _class_names(rtype, names)):
+    if any(_class_named(n, class_index) is not None for n in _class_names(rtype, names)):
         return None  # receiver typed to a PROJECT class, missing method -> intra-project dangling
     cls = _qualify_class(rtype, names)
     return ("Method", f"{cls}::{call.name}", call.name, "external") if cls else None
 
 
-def _emit_calls(e: _Entry, names: _Names, type_index, method_index, function_index, emitted_externs,
+def _emit_calls(e: _Entry, names: _Names, class_index, method_index, function_index, emitted_externs,
                 conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     property_types = {p.name: p.type for p in e.raw_type.properties if p.type}
     for m in e.raw_type.methods:
@@ -576,17 +582,17 @@ def _emit_calls(e: _Entry, names: _Names, type_index, method_index, function_ind
         receiver_types = {**property_types, **{p.name: p.type for p in m.parameters if p.type}}
         yield from _emit_callable_calls(
             "Method", mid, e.type_id, names, m.calls, receiver_types,
-            type_index, method_index, function_index, emitted_externs, conflated,
+            class_index, method_index, function_index, emitted_externs, conflated,
         )
 
 
-def _emit_function_calls(fe: _FuncEntry, names: _Names, type_index, method_index, function_index, emitted_externs,
+def _emit_function_calls(fe: _FuncEntry, names: _Names, class_index, method_index, function_index, emitted_externs,
                          conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     fn = fe.raw_func
     receiver_types = {p.name: p.type for p in fn.parameters if p.type}
     yield from _emit_callable_calls(
         "Function", fe.func_id, None, names, fn.calls, receiver_types,
-        type_index, method_index, function_index, emitted_externs, conflated,
+        class_index, method_index, function_index, emitted_externs, conflated,
     )
 
 

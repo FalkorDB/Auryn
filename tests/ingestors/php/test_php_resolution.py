@@ -309,3 +309,21 @@ def test_an_import_matches_in_any_case():
         ),
     })
     assert {t for _f, t in _edges(edges, "CALLS")} == {"lib.function.build()", "lib.class.client.method.__construct()"}
+
+
+def test_class_and_function_names_match_in_any_case_and_keep_their_spelling():
+    nodes, edges = _resolve({
+        "util.php": (
+            "<?php namespace App; function Build() {}"
+            " class Client { public function __construct() {} public static function make() {} public function send() {} }"
+        ),
+        "main.php": (
+            "<?php namespace App; use Lib\\Remote as Http;"
+            " function run(CLIENT $c) { build(); new client(); cLient::make(); $c->send(); new HTTP(); }"
+        ),
+    })
+    client = "app.class.client.method."
+    assert {t for f, t in _edges(edges, "CALLS")} == {
+        "app.function.build()", client + "__construct()", client + "make()", client + "send()",
+        "extern://php/Lib\\Remote::__construct"}
+    assert {"Build", "Client"} <= {p.get("name") for _label, p in _nodes_by_id(nodes).values()}
