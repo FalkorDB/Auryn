@@ -13,8 +13,17 @@ ids stops with "found no collectors"; and the ids never pass through a command l
 limit, no `[...]` in a path argument, which pytest 9 refuses). Paths given to pytest still work:
 the plugin narrows what they collect. A listed id keeps:
 
-- that test, with all its parameter cases (`f.py::test_x[1]` keeps `f.py::test_x[2]` too);
+- a parameter case, that case only (`f.py::test_x[1]`);
+- a test without a case, every case of it (`f.py::test_x`);
 - every test of a class, a file or a folder (`f.py::TestX`, `f.py`, `tests/unit`).
+
+A test some cases of which are listed also keeps every case of it the recording never measured --
+a new one (a model added to the list the test is parametrized by), one skipped when recorded, one
+whose id differs from run to run (built from a set or an object's repr) -- as `tests-for` lists
+the measured ones in `auryn_cases.txt` beside this file ($AURYN_CASES_FILE): only what those cases
+were seen to run can tell which change needs them. Without that file, a listed case keeps itself
+only. With $AURYN_SELECT_WHOLE_TESTS=1 (`coverage collect --tests`, which runs the ids a listing
+gave, though a case's id may differ in the run), a listed case keeps every case of its test.
 
 Ids are repository-relative (`/` on every platform). pytest's node ids are relative to its rootdir,
 which can be a folder below the repository: a test matches by either. When the selection names tests
@@ -34,7 +43,10 @@ import sys
 
 TESTS_FILE = "auryn_tests.txt"
 TEST_FILES_FILE = "auryn_test_files.txt"
+CASES_FILE = "auryn_cases.txt"
 ENV = "AURYN_TESTS_FILE"
+CASES_ENV = "AURYN_CASES_FILE"
+WHOLE_ENV = "AURYN_SELECT_WHOLE_TESTS"
 _NO_TESTS_COLLECTED = 5
 
 _state: dict = {}
@@ -75,13 +87,39 @@ def selected_files(ids) -> list[str]:
 
 
 def keeps(whole: set[str], key: str) -> bool:
-    """The test, its class, its file or a folder above it is listed (`whole`: the listed ids, as
-    they are and without their parameter cases)."""
+    """The test, its class, its file or a folder above it is listed (`whole`: the listed ids that
+    keep every case of a test: those without a case)."""
     parts = bare(key).split("::")
     if any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1)):
         return True
     folders = parts[0].split("/")
     return any("/".join(folders[:n]) in whole for n in range(1, len(folders)))
+
+
+def matcher(ids, measured=(), whole_tests: bool = False):
+    """Whether a test, by the ids it may be listed under (`keys`), is selected by `ids`: the rules
+    of the module docstring. `measured`: the cases the recording measured of the tests some cases
+    of which are listed (CASES_FILE); `whole_tests`: a listed case keeps every case of its test."""
+    ids = [normalize(t) for t in ids]
+    if whole_tests:
+        whole = set(ids) | {bare(t) for t in ids}
+        exact: set[str] = set()
+    else:  # (a path alone is a file or a folder, `tests/[one]` too: a case comes after a test's name)
+        exact = {t for t in ids if "::" in t and bare(t) != t}
+        whole = set(ids) - exact
+    some = {bare(t) for t in exact}  # tests some cases of which are listed
+    measured = {normalize(t) for t in measured}
+    known = {bare(t) for t in measured} & some  # ...whose measured cases are known
+
+    def match(keys) -> bool:
+        for k in keys:
+            if k in exact or keeps(whole, k):
+                return True
+            b = bare(k)
+            if b != k and b in known and k not in measured:
+                return True  # a case of such a test the recording never measured
+        return False
+    return match
 
 
 def _repo_root(start: str) -> str | None:
@@ -119,13 +157,16 @@ def _rel(path, roots: list[str]):
 
 
 def pytest_configure(config):
-    path = os.environ.get(ENV) or os.path.join(os.path.dirname(os.path.abspath(__file__)), TESTS_FILE)
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.environ.get(ENV) or os.path.join(here, TESTS_FILE)
+    cases = os.environ.get(CASES_ENV) or os.path.join(here, CASES_FILE)
     try:
         ids = read_tests(path)
+        measured = read_tests(cases) if os.path.exists(cases) or os.environ.get(CASES_ENV) else []
     except OSError as e:
         import pytest
 
-        raise pytest.UsageError(f"auryn_select: can't read the selection {path}: {e}") from e
+        raise pytest.UsageError(f"auryn_select: can't read the selection {e.filename or path}: {e}") from e
     # the repository's root, and pytest's rootdir (node ids); outside a git checkout, where
     # pytest was started stands in for the root
     repo = _repo_root(str(config.rootpath)) or _repo_root(str(config.invocation_params.dir))
@@ -136,7 +177,8 @@ def pytest_configure(config):
     for p in paths:
         parts = p.split("/")
         folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
-    _state.update(path=path, ids=ids, whole=set(ids) | {bare(t) for t in ids}, roots=roots, paths=paths, folders=folders)
+    match = matcher(ids, measured, os.environ.get(WHOLE_ENV) == "1")
+    _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders)
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -167,12 +209,12 @@ def pytest_report_header(config):
 
 
 def pytest_collection_modifyitems(session, config, items):
-    if "whole" not in _state:
+    if "match" not in _state:
         return
-    whole, roots = _state["whole"], _state["roots"]
+    match, roots = _state["match"], _state["roots"]
     kept, dropped = [], []
     for item in items:
-        (kept if any(keeps(whole, k) for k in _keys(item, roots)) else dropped).append(item)
+        (kept if match(_keys(item, roots)) else dropped).append(item)
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept

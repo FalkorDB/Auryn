@@ -2242,6 +2242,226 @@ def test_a_fully_qualified_junit_annotation_marks_a_test():
     assert not test_impact._jvm_test_annotated(["Override"]) and not test_impact._jvm_test_annotated(None)
 
 
+# -- C# (the dotnet runner): a test is its class, `path::Class` ------------------------------------
+CS_LIB = """\
+namespace Ex;
+
+public static class Lib
+{
+    public static int Twice(int x)
+    {
+        return x * 2;
+    }
+
+    public static int Other(int x)
+    {
+        return x;
+    }
+}
+"""
+CS_BASE = """\
+namespace Ex.Tests;
+
+public abstract class BaseTest
+{
+    [Fact]
+    public void Inherited()
+    {
+        Lib.Twice(1);
+    }
+
+    [ConditionalFact]
+    public void OnWindows()
+    {
+        Lib.Other(1);
+    }
+}
+"""
+CS_TESTS = """\
+namespace Ex.Tests;
+
+public class LibTest : BaseTest
+{
+    [Fact]
+    public void Doubles()
+    {
+        Lib.Twice(2);
+    }
+
+    void Helper()
+    {
+    }
+
+    public class Inner
+    {
+        [Theory]
+        public void Deep(int x)
+        {
+            Lib.Twice(x);
+        }
+    }
+}
+"""
+CS_IDS = {
+    "tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}, "tests/BaseTest.cs": {8}},
+    "tests/LibTest.cs::LibTest::Inner": {"src/Lib.cs": {7}, "tests/LibTest.cs": {20}},
+}
+
+
+def _cs_repo(tmp_path, base=CS_BASE, tests=CS_TESTS):
+    root = tmp_path / "csproj"
+    for rel, text in {"src/Lib.cs": CS_LIB, "tests/BaseTest.cs": base, "tests/LibTest.cs": tests}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def _lines_of(text: str, *words: str) -> tuple[int, int]:
+    at = [i + 1 for i, ln in enumerate(text.splitlines()) if any(w in ln for w in words)]
+    return at[0] - 1, at[-1] + 1
+
+
+def test_csharp_ids_resolve_to_test_classes(graph, tmp_path):
+    """A C# test is recorded per class: its id is the class's, nested ones by their chain, and the
+    class node is the test."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, CS_IDS)
+    assert rep.unresolved == []
+    tests = dict(graph.query("MATCH (t {is_test: true}) RETURN t.name, t.test_ids").result_set)
+    assert tests == {"LibTest": ["tests/LibTest.cs::LibTest"], "Inner": ["tests/LibTest.cs::LibTest::Inner"]}
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(7, 7)]}, str(root))
+    assert sorted(sel.tests) == sorted(CS_IDS)
+    assert not test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root)).tests  # Other: no test ran it
+    # any edit to a test class runs it, a helper of its included
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [(11, 12)]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_new_csharp_test_selects_its_class_and_a_base_class_test_its_subclasses(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    added = CS_TESTS.replace("    void Helper()\n    {\n    }\n",
+                             "    void Helper()\n    {\n    }\n\n    [Fact]\n    public void Triples()\n    {\n"
+                             "        Lib.Other(3);\n    }\n")
+    base = CS_BASE.replace("    [ConditionalFact]", "    [SkippableTheory]\n    public void Added(int x)\n    {\n"
+                           "        Lib.Other(x);\n    }\n\n    [ConditionalFact]")
+    (root / "tests/LibTest.cs").write_text(added)
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [_lines_of(added, "Triples")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+    # a test the abstract base adds runs under each subclass, never as the base's own (it runs none)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "Added")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_csharp_base_test_the_recording_never_ran_still_selects_its_subclasses(graph, tmp_path):
+    """A test filtered out where the recording ran (a platform's) has no coverage, yet may run in
+    another job: an edit to it selects the classes that run it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [(_lines_of(CS_BASE, "Lib.Other")[0] + 1,) * 2]},
+                                   str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_new_constructor_of_a_csharp_base_test_class_sets_up_its_subclasses(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    base = CS_BASE.replace("{\n    [Fact]", "{\n    protected BaseTest()\n    {\n        Lib.Other(0);\n    }\n\n    [Fact]", 1)
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "protected BaseTest", "Lib.Other(0)")]},
+                                   str(root))
+    assert "tests/LibTest.cs::LibTest" in sel.tests
+
+
+CS_SETUP_BASE = """\
+namespace Ex.Tests;
+
+public abstract class BaseTest
+{
+}
+"""
+CS_CONCRETE = """\
+namespace Ex.Tests;
+
+public class LibTest : BaseTest
+{
+    [Fact]
+    public void Doubles()
+    {
+        Lib.Twice(2);
+    }
+}
+
+public class MoreTest : LibTest
+{
+}
+"""
+
+
+def test_a_new_constructor_of_a_setup_only_csharp_base_class_sets_up_its_subclasses(graph, tmp_path):
+    """A base class with no test of its own, so no coverage edge: its new constructor still runs
+    before every test of each class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = CS_SETUP_BASE.replace("{\n}", "{\n    protected BaseTest()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "protected BaseTest", "Lib.Other(0)")]},
+                                   str(root))
+    assert "tests/LibTest.cs::LibTest" in sel.tests  # (with the file's other tests)
+
+
+def test_a_csharp_constructor_named_like_a_test_is_setup_not_a_test(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    base_src = CS_SETUP_BASE.replace("BaseTest", "TestBase")
+    root = _cs_repo(tmp_path, base=base_src, tests=CS_CONCRETE.replace(": BaseTest", ": TestBase"))
+    (root / "tests/BaseTest.cs").unlink()
+    (root / "tests/TestBase.cs").write_text(base_src)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = base_src.replace("{\n}", "{\n    protected TestBase()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/TestBase.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/TestBase.cs": [_lines_of(base, "protected TestBase", "Lib.Other(0)")]},
+                                   str(root))
+    assert {"tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"} <= set(sel.tests)
+
+
+def test_a_new_test_of_a_csharp_test_class_another_extends_selects_both(graph, tmp_path):
+    """A concrete test class is also a base class: a test it adds runs under the class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE, tests=CS_CONCRETE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    added = CS_CONCRETE.replace("        Lib.Twice(2);\n    }\n", "        Lib.Twice(2);\n    }\n\n    [Fact]\n"
+                                "    public void Triples()\n    {\n        Lib.Other(3);\n    }\n", 1)
+    (root / "tests/LibTest.cs").write_text(added)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [_lines_of(added, "Triples", "Lib.Other(3)")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"]
+
+
+def test_xunit_kinds_of_fact_are_test_attributes():
+    assert test_impact._jvm_test_annotated(["Fact"]) and test_impact._jvm_test_annotated(["Xunit.TheoryAttribute"])
+    assert test_impact._jvm_test_annotated(["ConditionalFact"]) and test_impact._jvm_test_annotated(["TestMethod"])
+    assert not test_impact._jvm_test_annotated(["Obsolete", "InlineData"])
+
+
 JAVA_INIT = """\
 package org.ex;
 
@@ -3652,3 +3872,26 @@ def test_test_files_named_in_bytes_that_are_not_utf8_never_reach_a_query(graph):
     names = ["tests/test_caf\udce9.py", "src/Caf\udce9Test.java"]
     assert test_impact._tests_in_files(graph, {}, names) == []
     assert test_impact.jvm_inherited_test_ids(graph, names[1:]) == []
+
+
+def test_supertypes_walk_a_diamond_once_and_stop_at_the_depth(graph, monkeypatch):
+    """Each type once, by level: a variable-length match enumerates every path through a hierarchy
+    of interfaces, which diamonds multiply (seen on a C# repository: minutes per changed file)."""
+    graph.query("CREATE (:Entity:Class {id: 'K'}), (:Entity:Interface {id: 'A'}), (:Entity:Interface {id: 'B'}), "
+                "(:Entity:Interface {id: 'C'}), (:Entity:Class {id: 'D'})")
+    for a, b in [("K", "A"), ("K", "B"), ("A", "C"), ("B", "C"), ("K", "D"), ("D", "A")]:
+        rel = "EXTENDS" if b == "D" else "IMPLEMENTS"
+        graph.query(f"MATCH (x {{id: '{a}'}}), (y {{id: '{b}'}}) CREATE (x)-[:{rel}]->(y)")
+    asked = []
+    real = test_impact._rows
+
+    def rows(g, query, ids, *a, **k):
+        asked.append((query, list(ids)))
+        return real(g, query, ids, *a, **k)
+
+    monkeypatch.setattr(test_impact, "_rows", rows)
+    assert test_impact._supertypes(graph, ["K", "A"]) == {"K": {"A", "B", "C", "D"}, "A": {"C"}}
+    assert all("*" not in q for q, _ in asked)  # one hop per query
+    expanded = [i for _, ids in asked for i in ids]
+    assert sorted(expanded) == sorted(set(expanded)) == ["A", "B", "C", "D", "K"]  # each type once
+    assert test_impact._supertypes(graph, ["K"], depth=1) == {"K": {"A", "B", "D"}}

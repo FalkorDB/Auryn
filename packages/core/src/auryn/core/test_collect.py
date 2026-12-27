@@ -46,8 +46,11 @@ detected from build files:
 from __future__ import annotations
 
 import contextlib
+import fnmatch
+import glob
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -63,7 +66,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import auryn_select, child_coverage, coverage_reader, junit_tools, test_impact
+from auryn.core import (auryn_select, child_coverage, coverage_reader, dotnet_tools, junit_tools, source_compile,
+                        test_impact)
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -85,6 +89,11 @@ class Runner:
     want: object = field(default=lambda rid: True, repr=False)  # which listed tests to run
     subset: bool = False            # only some tests run (`want`): listing none of them is fine
     tests: set[str] | None = field(default=None, repr=False)  # the ids `want` keeps, for a subset run
+    # (`lambda: []`, not `list`: the field `list` above shadows the builtin in this class body)
+    projects: list[str] = field(default_factory=lambda: [])  # dotnet runners: the test projects (globs)
+    exclude: list[str] = field(default_factory=lambda: [])   # ... and those left out (globs)
+    args: str | None = None         # dotnet runners: more arguments for each test application
+    build: bool = True              # dotnet runners: build the projects first
 
     def describe(self) -> str:
         where = self.root or "."
@@ -118,6 +127,33 @@ class Collected:
     # recorded (child_coverage): what they run there is unknown, so each runs on every change until
     # a recording measures it whole
     unrecorded: list[str] = field(default_factory=list)
+    # runner ids (a parameter case's own) of cases skipped at run time, a test some cases of which
+    # ran: a case that ran code before it skipped has coverage, yet what it tests never ran
+    skipped_cases: list[str] = field(default_factory=list)
+    # ... and of the cases that passed: one another runner passed is not skipped (`skipped_cases`)
+    passed_cases: set[str] = field(default_factory=set)
+    # what `durations` is computed from (`_record_times`), by runner: the ids it ran, by its listing
+    # (one per run: an id run in two binaries twice), and each passing run's time, by the id the run
+    # recorded. Kept so that shards' recordings merge into the times one run would give (#1232)
+    timing: dict[str, tuple[list[str], list[tuple[str, float]]]] = field(default_factory=dict)
+    # the part of `everywhere` that is fixture code every listed test used (an autouse session
+    # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
+    # every shard's tests used it too (#1232)
+    fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
+    # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
+    # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
+    # whose coverage tells no such file (any but pytest) has an empty set.
+    untested_files: dict[str, set[str]] = field(default_factory=dict)
+    # the repository files a line of which ran (raw: a child's function header too), any runner's
+    ran_files: set[str] = field(default_factory=set)
+
+
+def untested_everywhere(c: Collected) -> set[str]:
+    """The files every runner run measured and ran no line of (`Collected.untested_files`): a file
+    one of them didn't measure may run there unseen (a runner rooted elsewhere importing it, another
+    language's test starting it as a script)."""
+    sets = list(c.untested_files.values())
+    return set.intersection(*map(set, sets)) if sets else set()
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -136,6 +172,15 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
+def _record_times(out: Collected, runner: str, ran: list[str], measured) -> None:
+    """A runner's times into `out`: `durations` by `_family_times`, and what it was computed from."""
+    pairs = list(measured.items() if isinstance(measured, dict) else measured)
+    out.durations.update(_family_times(ran, pairs))
+    runs, times = out.timing.setdefault(runner, ([], []))
+    runs += ran
+    times += pairs
+
+
 def _tail(text: str, lines: int = 25) -> str:
     """A failed command's error output, short enough to log: its first error lines (the cause,
     which a long build prints early) and its last lines."""
@@ -151,7 +196,8 @@ def _globs(value, i: int, key: str = "always") -> list[str]:
     """A runner's `always`, `docs` or `tests`: patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        what = "test-file patterns" if key == "tests" else "test-id patterns"
+        what = {"tests": "test-file patterns", "projects": "project-file patterns",
+                "exclude": "project-file patterns"}.get(key, "test-id patterns")
         raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of {what}")
     return value
 
@@ -183,15 +229,19 @@ def runners(repo_root: str) -> list[Runner]:
         out = []
         for i, r in enumerate(data.get("runner", [])):
             kind = r.get("kind", "command")
-            if kind not in ("pytest", "go", "cargo", "jest", "vitest", "maven", "gradle", "command"):
+            if kind not in ("pytest", "go", "cargo", "jest", "vitest", "maven", "gradle", "command", "dotnet"):
                 raise ValueError(f"{CONFIG}: runner {i}: unknown kind {kind!r}")
             if kind == "command" and not (r.get("list") and r.get("run")):
                 raise ValueError(f"{CONFIG}: runner {i}: a command runner needs `list` and `run`")
+            if kind == "dotnet" and not r.get("projects"):
+                raise ValueError(f"{CONFIG}: runner {i}: a dotnet runner needs `projects`, its test projects")
             out.append(Runner(name=r.get("name", f"{kind}{i}"), kind=kind, root=r.get("root", "").strip("/"),
                               command=r.get("command"), list=r.get("list"), run=r.get("run"),
                               format=r.get("format", "lcov"), jobs=int(r.get("jobs", 0)),
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
-                              why=CONFIG))
+                              projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
+                              exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
+                              args=r.get("args"), build=bool(r.get("build", True)), why=CONFIG))
         return out
     return detect(repo_root)
 
@@ -453,7 +503,7 @@ class _Progress:
 
 def progress_line(done: int, total: int, elapsed: float, what: str = "tests") -> str:
     left = elapsed / done * (total - done) if done else 0
-    step = "coverage" if what == "tests" else "building"
+    step = "coverage" if what in ("tests", "test classes") else "building"
     return (f"  {step}: {done:,} of {total:,} {what} ({100 * done // max(total, 1)}%), "
             f"{_duration(elapsed)} so far, about {_duration(left)} left")
 
@@ -522,9 +572,10 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
             r.jobs = jobs
         log(f"{r.describe()}")
         start = len(out.commands)
+        out.untested_files.setdefault(r.name, set())  # what it tells untested, if anything (its runner adds)
         try:
             {"pytest": _pytest, "go": _go, "cargo": _cargo, "jest": _jest, "vitest": _vitest,
-             "maven": _jvm, "gradle": _jvm, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
+             "maven": _jvm, "gradle": _jvm, "command": _command, "dotnet": _dotnet}[r.kind](repo_root, r, out, dry_run, log)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             out.errors.append(f"{r.name}: {e}")
         if dry_run:
@@ -793,6 +844,12 @@ def _auryn():
     finally:
         for i, p in hidden:
             sys.path.insert(i, p)
+    if os.environ.get("AURYN_COMPILED_OUT"):  # what a test compiles from source (source_compile)
+        try:
+            import auryn_srccompile
+            auryn_srccompile.setup()
+        except Exception:
+            pass
     if os.environ.get("AURYN_COV_CHILD"):
         try:
             import auryn_childcov
@@ -915,6 +972,24 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
 
 
+def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
+    """source_compile's files -> {context: {file: lines of the functions compiled under it}}."""
+    out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    first, last = (int(n) for n in rec["lines"])
+                    out[str(rec["ctx"])][str(rec["file"])].update(range(first, last + 1))
+    return out
+
+
 def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
     """The plugin's files -> {test module: repo-relative files first imported while importing it}."""
     root = os.path.realpath(cwd) + os.sep
@@ -972,6 +1047,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
             shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
             env[auryn_select.ENV] = keep
+            # a listed case keeps every case of its test: the ids are the listing's, and a case's id
+            # may differ in the run (built from a set, a repr) -- its test is recorded whole
+            env[auryn_select.WHOLE_ENV] = "1"
+            env.pop(auryn_select.CASES_ENV, None)
             run = run + ["-p", "auryn_select"]
         # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
         # test's coverage is still its own; a worker's first test also gets the one-time setup
@@ -1013,6 +1092,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         children_out = os.path.join(tmp, "children")
         env["AURYN_COV_CHILD_OUT"] = children_out
         run = run + ["-p", "auryn_children"]
+        # what a test compiles from source (torch.jit.script) runs no Python line: credited as run
+        shutil.copyfile(source_compile.__file__, os.path.join(tmp, "auryn_srccompile.py"))
+        compiled_out = os.path.join(tmp, "compiled")
+        env[source_compile.OUT] = compiled_out
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
         try:
@@ -1024,7 +1107,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith((".coverage", "fixtures.", "children.")):
+                    if f.startswith((".coverage", "fixtures.", "children.", "compiled.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -1042,7 +1125,14 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
         users = _fixture_users(fixtures_out)
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed), r.root)
+        promoted: dict[str, set[int]] = {}
+        untested, ran = set(), set()
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
+                                                   _compiled(compiled_out), untested, ran), r.root)
+        out.ran_files.update(_prefix(r.root, p) for p in ran)
+        out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
+        for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
+            out.fixture_everywhere.setdefault(p, set()).update(ls)
         out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
@@ -1070,7 +1160,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         times, base = _junit_times(junit), (r.root + "/" if r.root else "")
         measured = {rid: times[_junit_key(rid[len(base):])] for rid in cov
                     if rid.startswith(base) and _junit_key(rid[len(base):]) in times}
-        out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
+        _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
         ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
@@ -1079,6 +1169,9 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok
+        out.passed_cases |= set(measured)  # a case one runner skipped and another passed ran
+        out.skipped_cases = [i for i in out.skipped_cases + [_prefix(r.root, i) for i in _junit_skipped_cases(junit, cwd)]
+                             if i not in out.passed_cases]
         _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
@@ -1162,6 +1255,23 @@ def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
         outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
     return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
             sorted(rid for rid, skips in outcome.items() if False in skips))
+
+
+def _junit_skipped_cases(path: str, cwd: str) -> list[str]:
+    """pytest's junit report -> the ids of the parameter cases that didn't run (skipped, or
+    `xfail(run=False)`), as `_junit_skipped` reads an outcome."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    for case in ET.parse(path).iter("testcase"):
+        rid = _junit_module_id(case, cwd)
+        skip = case.find("skipped")
+        if rid is None or rid == test_impact._PARAMS.sub("", rid) or skip is None:
+            continue
+        if case.find("failure") is None and case.find("error") is None and (
+                skip.get("type") != "pytest.xfail" or (skip.get("message") or "").startswith("[NOTRUN]")):
+            out.append(rid)
+    return sorted(out)
 
 
 def _junit_failures(path: str, cwd: str) -> list[str]:
@@ -1295,7 +1405,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
-        out.durations.update(_family_times([_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured))
+        _record_times(out, r.name, [_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured)
         _check_runs(r, len(ids), failed, out)
 
 
@@ -1476,7 +1586,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(rid)
                 failed += 1
-        out.durations.update(_family_times([j[0] for j in jobs], measured))
+        _record_times(out, r.name, [j[0] for j in jobs], measured)
     _check_runs(r, len(jobs), failed, out)
 
 
@@ -1594,8 +1704,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
         # each passing file's own run time, as Jest reports it
-        out.durations.update(_family_times(ids, {rid: got[rid]["secs"] for rid in ids
-                                                 if not got[rid]["failed"] and got[rid]["secs"] is not None}))
+        _record_times(out, r.name, ids, {rid: got[rid]["secs"] for rid in ids
+                                                 if not got[rid]["failed"] and got[rid]["secs"] is not None})
         if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
             raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
                              f"{_tail(res.stderr or res.stdout)}")
@@ -1687,7 +1797,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
                 why = why or text
-    out.durations.update(_family_times(ids, measured))
+    _record_times(out, r.name, ids, measured)
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
     m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
@@ -1740,7 +1850,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(full)
                 failed += 1
-    out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
+    _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)
@@ -2092,3 +2202,181 @@ def _jvm_class_dirs(cwd: str) -> list[str]:
             dirnames[:] = []
     return found
 
+
+
+# -- .NET: Microsoft.Testing.Platform test applications (xUnit v3) ---------------------------------
+_DOTNET_PROJECTS = (".csproj", ".fsproj", ".vbproj")
+
+
+def _dotnet_projects(cwd: str, r: Runner) -> list[str]:
+    """The runner's test projects: the project files its `projects` globs match (a folder stands
+    for the project files in it), minus those `exclude` matches; relative to the runner's root."""
+    found: list[str] = []
+    for pattern in r.projects:
+        for hit in sorted(glob.glob(os.path.join(cwd, pattern), recursive=True)):
+            files = [hit] if hit.endswith(_DOTNET_PROJECTS) else sorted(
+                os.path.join(hit, f) for f in os.listdir(hit) if f.endswith(_DOTNET_PROJECTS)) if os.path.isdir(hit) else []
+            found += [os.path.relpath(f, cwd).replace(os.sep, "/") for f in files]
+    out = []
+    for p in dict.fromkeys(found):
+        if not any(fnmatch.fnmatch(p, x) or fnmatch.fnmatch(posixpath.dirname(p), x.rstrip("/")) for x in r.exclude):
+            out.append(p)
+    return out
+
+
+def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
+    """Each test class runs alone, in a process of its own, against assemblies Auryn's instrumenter
+    rewrote to note every method that starts: a class's coverage holds all it ran, its fixtures and
+    whatever the process sets up once (a cache, a singleton), so a class is the test. Its runner id is
+    `path/File.cs::Class` (`::Outer::Inner` for a nested class)."""
+    cwd = os.path.join(repo_root, r.root)
+    env = _env(r, {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1"})
+    projects = _dotnet_projects(cwd, r)
+    extra = shlex.split(r.args or "")
+    if r.build:
+        out.commands += [f"dotnet build {p}" for p in projects]
+    out.commands.append("dotnet exec <test application> --filter-class <class>  # each test class alone, instrumented")
+    if dry:
+        return
+    if not projects:
+        raise ValueError(f"no project file matches {r.projects}" + (f" (less {r.exclude})" if r.exclude else ""))
+    dotnet = dotnet_tools.find_dotnet(env)
+    for p in projects if r.build else ():
+        res = _sh([dotnet, "build", p, "-nologo", "-v:q", "-nr:false"], cwd, env, None)
+        if res.returncode != 0:
+            raise ValueError(f"dotnet build {p} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
+    apps = [dotnet_tools.evaluate(dotnet, p, cwd, env) for p in projects]
+    tools = dotnet_tools.tools(env, log)
+    index = dotnet_tools.source_index(repo_root)
+    listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting: no tracker needed
+    log(f"  {len(listed)} test classes listed; running each alone, {r.jobs or os.cpu_count()} at a time")
+    # the originals of the assemblies it rewrites, kept apart: removed only once they are back
+    backups = tempfile.mkdtemp(prefix="auryn-dotnet-originals-")
+    with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
+        manifest = os.path.join(tmp, "manifest.json")
+        try:
+            folders = sorted({os.path.dirname(a.path) for a in apps})
+            res = _sh([dotnet, "exec", tools.instrument, repo_root, manifest, backups, *folders], cwd, env, None)
+            if res.returncode != 0:
+                raise ValueError(f"instrumenting the test assemblies failed: {_tail(res.stderr or res.stdout)}")
+            summary, _, names = res.stdout.strip().partition("\nwith symbols:\t")
+            log(f"  {summary}")
+            done = set(filter(None, names.split("\t")))
+            # a repository library the tests run with no probe in it: no change to it would select them
+            missing = sorted({a for app in apps for a in dotnet_tools.project_assemblies(app.path)} - done)
+            if missing:
+                raise ValueError(f"no debug symbols with sources in the repository in {', '.join(missing[:5])}"
+                                 f"{' and more' if len(missing) > 5 else ''}: build the projects with symbols "
+                                 "(a .pdb; not DebugType=none)")
+            docs, probes = dotnet_tools.load_manifest(manifest)
+            if not probes:  # every class would pass with nothing recorded: no test would ever be selected
+                raise ValueError("no method of the test applications has debug symbols with sources in the "
+                                 "repository: build them with symbols (a .pdb; not DebugType=none)")
+            _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp)
+        finally:
+            try:
+                dotnet_tools.restore(backups)
+            except OSError as e:
+                raise ValueError(f"couldn't put the original test assemblies back ({e}): they are in {backups}, "
+                                 "listed in its backups.txt (backup, original); or rebuild the projects") from e
+            shutil.rmtree(backups, ignore_errors=True)
+
+
+def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
+    """The test classes of every application, by runner id, and those to run (`want`)."""
+    listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
+    work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
+    unplaced: list[str] = []
+    for k, app in enumerate(apps):
+        # every test the project has, its own filter aside: one it filters out here (a platform's)
+        # may run in another job, so its class is marked to run on every change
+        res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
+                  os.path.dirname(app.path), env, r.timeout)
+        if res.returncode != 0:
+            raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
+        classes = dotnet_tools.parse_listing(res.stdout)
+        near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
+        for cls, methods in sorted(classes.items()):
+            rid = dotnet_tools.test_id(index, cls, near)
+            if rid is None:
+                unplaced.append(cls)
+                continue
+            listed.setdefault(rid, set()).update(methods)
+            if r.want(rid):
+                work.append((k, cls, rid, frozenset(methods)))
+    if unplaced:  # their tests would never be selected
+        raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
+                         f"e.g. {unplaced[0]}")
+    out.listed += sorted(listed)
+    return listed, work
+
+
+def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp) -> None:
+    hooks = os.pathsep.join(filter(None, [tools.tracker, env.get("DOTNET_STARTUP_HOOKS")]))
+
+    def one(item):
+        n, (k, cls, rid, methods) = item
+        app = apps[k]
+        folder = os.path.join(tmp, f"c{n}")
+        os.makedirs(folder)
+        cmd = [dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
+               "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
+        start = time.monotonic()
+        try:
+            res = _sh(cmd, os.path.dirname(app.path),
+                      {**env, "DOTNET_STARTUP_HOOKS": hooks, "AURYN_DOTNET_HITS": folder,
+                       "AURYN_DOTNET_PROBES": str(len(probes))}, r.timeout)
+            code, text = res.returncode, res.stdout + res.stderr
+        except subprocess.TimeoutExpired:
+            code, text = None, f"timed out after {r.timeout} s"
+        secs = time.monotonic() - start
+        report = os.path.join(folder, "junit.xml")
+        outcomes = dotnet_tools.read_junit(report) if os.path.exists(report) else None
+        # every test this application lists of the class ran here (another application's run of
+        # one doesn't stand for this one's: a linked class may run other code in each)
+        whole = outcomes is not None and not (methods - outcomes.ran) and not outcomes.skipped
+        return k, rid, dotnet_tools.read_hits(folder), outcomes, code, text, secs, whole
+
+    results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
+    measured: dict[str, float] = {}
+    by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
+    for k, rid, hits, outcomes, code, text, secs, whole in results:
+        by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
+    failed = blind = 0
+    for rid, runs in sorted(by_id.items()):
+        lines: dict[str, set[int]] = {}
+        ran: set[str] = set()
+        skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
+        bad = False
+        for k, hits, outcomes, code, text, secs, _ in runs:
+            if hits is not None:
+                for path, ls in dotnet_tools.lines_of(hits, docs, probes).items():
+                    lines.setdefault(path, set()).update(ls)
+            # exit code 8: no test ran (all skipped or filtered out here), which `ran` tells
+            if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
+                bad = True  # a failing test, or a process that died or failed after its tests: partial coverage
+                if outcomes is None:
+                    log(f"  {rid} ({apps[k].project}): no test report, exit code {code}:{_tail(text, 8)}")
+            elif hits is None and outcomes.ran:
+                blind += 1  # passed with no coverage: the tracker didn't load
+                log(f"  {rid}: tests ran but no coverage was written")
+            if outcomes is not None:
+                ran |= outcomes.ran
+                skipped |= outcomes.skipped
+        _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
+        if bad:
+            out.failed.append(rid)
+            failed += 1
+        elif all(code == 0 for _, _, _, code, _, _, _ in runs):
+            measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
+        if not ran:  # every test of it skipped or filtered out here
+            out.unmeasured.append(rid)
+        elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):
+            out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
+        else:
+            out.measured.append(rid)
+    _record_times(out, r.name, sorted(by_id), measured)
+    if blind:
+        out.errors.append(f"{r.name}: {blind} test classes ran but wrote no coverage (is DOTNET_STARTUP_HOOKS "
+                          "allowed in this environment?)")
+    _check_runs(r, len(by_id), failed, out)

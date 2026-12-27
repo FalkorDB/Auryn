@@ -270,3 +270,20 @@ def test_a_method_defined_in_two_files_gets_no_lines():
     calls = [e for e in edges if e.rel_type == "CALLS"]
     assert len(calls) == 1
     assert "lines" in calls[0].properties and calls[0].properties["lines"] is None
+
+
+def test_an_actor_is_a_class_with_members_conformances_and_calls():
+    nodes, edges = _resolve({
+        "Store.swift": "protocol Cache {}\nactor Store: Cache {\n  func put() { trim() }\n  func trim() {}\n}\n",
+        "Ext.swift": "extension Store { func size() {} }\nfunc go(s: Store) async { await s.put() }\nclass Plain {}\n",
+    })
+    by_name = _nodes(nodes, "Class")
+    assert by_name["Store"].properties["is_actor"] is True
+    assert by_name["Plain"].properties["is_actor"] is False
+    store = by_name["Store"].key["id"]
+    assert {str(e.to_key["id"]).split(".method.")[-1] for e in edges
+            if e.rel_type == "HAS_METHOD" and e.from_key["id"] == store} == {"put()", "trim()", "size()"}
+    assert [e.from_key["id"] for e in edges if e.rel_type == "IMPLEMENTS"] == [store]
+    calls = {(e.from_key["id"].rsplit(".", 1)[-1], e.to_key["id"].rsplit(".", 1)[-1])
+             for e in edges if e.rel_type == "CALLS"}
+    assert {("put()", "trim()"), ("go(store)", "put()")} <= calls

@@ -126,7 +126,7 @@ class AgentRegistration:
     scope: str = "user"
     server_name: str = "auryn"  # the name under which the MCP server was registered
     skill_path: str | None = None  # directory the skill was copied to, if any (Claude Code)
-    config_path: str | None = None  # the agent config file our entry was merged into (file-based agents)
+    config_path: str | None = None  # the agent's config file our entry, or Codex's hooks, went into
 
 
 VALID_TRIGGERS = ("manual", "commit", "save")

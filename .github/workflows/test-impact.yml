@@ -66,6 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2   # HEAD^1: main's tip for a PR's merge commit ("Pick the bench stages")
           persist-credentials: false
 
       # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
@@ -139,12 +140,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@a0f37fbd67ea97aae5ff4a347f7bccd04b30a547  # v1.11.0
+        uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.9.9   # bumped deliberately, with the plugin's pin
+          auryn-version: 1.9.14  # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
@@ -165,9 +166,9 @@ jobs:
           RUN_ALL_FILES: ${{ steps.auryn.outputs.run-all-files }}
           SCOPED_TESTS_FILE: ${{ steps.auryn.outputs.scoped-tests-file }}
           SCOPED_RUN_ALL: ${{ steps.auryn.outputs.scoped-run-all }}
-          BASE: ${{ github.event.pull_request.base.sha }}
+          # what the merge commit adds to main, as the action compares; the event's base can be older
+          BASE: HEAD^1
         run: |
-          # the action fetched the base commit (without file contents: enough for a list of names)
           stages=$(python3 .github/scripts/bench_stages.py --tests-file "$TESTS_FILE" --all "$ALL" \
             --action-ok "$ACTION_OK" --run-all-files "$RUN_ALL_FILES" --scoped-tests-file "$SCOPED_TESTS_FILE" \
             --scoped-run-all "${SCOPED_RUN_ALL:-false}" --base "$BASE" --head HEAD)
