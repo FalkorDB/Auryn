@@ -1029,6 +1029,23 @@ def _validated_rel_type_pattern(rel_types: Sequence[str]) -> str:
     return "|".join(rel_types)
 
 
+def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
+    """What to say when `graph` has no edge of some of the asked `edge_types` (a misspelled `CALL`,
+    or `EXTENDS` in a C project), with the types it has: following none of them finds nothing, which
+    reads as "no callers"."""
+    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
+    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
+                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    have = sorted(rows[0][0])
+    absent = [t for t in edge_types if t not in have]
+    return f"no {' or '.join(absent)} edges in this graph; it has: {', '.join(have) or 'none'}" if absent else None
+
+
+def _check_limit(limit: int) -> None:
+    if type(limit) is not int or limit < 1:
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+
+
 def impact_of(
     graph: Graph,
     node_id: str,
@@ -1115,6 +1132,8 @@ def related(
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
 
+    _check_limit(limit)
+
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
     if direction in ("in", "both"):
@@ -1154,6 +1173,8 @@ def related(
         "total": len(related_nodes),
         "truncated": truncated,
     }
+    if edge_types and (hint := _absent_types_hint(graph, edge_types)):
+        result["hint"] = hint
     if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"} and not truncated:
         return _callers_across_dispatch(graph, result, node_id, max_depth, limit)
     return result
@@ -1958,10 +1979,13 @@ def shortest_path(
             stopped = True
 
     if found is None:
-        return {
+        result = {
             "from": start, "to": end, "directed": directed, "edge_types": echo_types,
             "found": False, "stopped_at_limit": stopped, "hops": 0, "nodes": [], "edges": [],
         }
+        if edge_types and (hint := _absent_types_hint(graph, edge_types)):
+            result["hint"] = hint
+        return result
 
     nodes, edges = found
     # NB: serialize_node_LEAN (not _min) here -- shortest_path also backs the viewer's /path endpoint,
