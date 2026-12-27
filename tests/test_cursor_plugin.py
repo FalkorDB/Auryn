@@ -40,7 +40,8 @@ def test_server_runs_the_exact_manifest_version_with_ask():
     assert server["command"] == "uvx"
     assert server["args"][:4] == ["--python", "3.12", "--from", f"falkordb-auryn[embedded]=={_version()}"]
     assert server["env"] == {"AURYN_MCP_TOOLS": "ask"}
-    # Cursor doesn't expand variables in a server's `cwd`, and then doesn't start it.
+    # The folder also makes Cursor start one server per window: windows with the same command share one, and it
+    # would answer about the first window's project. It isn't in `cwd`, where Cursor doesn't expand variables.
     assert "cwd" not in server and server["args"][-1] == "${workspaceFolder}"
 
 
@@ -112,10 +113,9 @@ def test_readme_pins_the_same_release_as_the_server():
 
 
 def _without_cursor_edits(skill: str) -> str:
-    """The skill without how to load the tools and who has `ask`, which differ for the Cursor plugin."""
+    """The skill without how to load the tools, which differs for the Cursor plugin."""
     for pattern in (r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )",
-                    r" If the (?:`auryn_\*`|Auryn) tools aren't already listed, [^.]*\.",
-                    r"If `ask` is in your tool list \([^)]*\), call it first|Call `ask` first"):
+                    r" If the (?:`auryn_\*`|Auryn) tools aren't already listed, [^.]*\."):
         skill, edits = re.subn(pattern, "", skill)
         assert edits == 1, pattern
     return skill

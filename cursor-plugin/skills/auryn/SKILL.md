@@ -52,7 +52,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 - The graph is honest about confidence: call/inheritance edges carry `resolution`
   (resolved | inferred | external). Trust `resolved` over `inferred`, and say so when it
   matters. Check `truncated` on traversal results before calling them complete.
-- Call `ask` first for a question about a symbol you can
+- If `ask` is in your tool list (Codex, GitHub Copilot and Cursor have it), call it first for a question about a symbol you can
   name: one call in plain words returns the lines and code. For subtypes, use `related`.
 - `AURYN_MCP_TOOLS=all` adds `ask` where it's missing, and the admin/escape-hatch tools
   (`list_graphs`, `use_graph`, `impact_of_diff`, `ingest_repository`).

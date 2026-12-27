@@ -6,9 +6,8 @@ it affects.
 
 - the `auryn` MCP server, with the `ask` tool: one question in plain words returns the lines and code
 - the `auryn` skill, which tells Cursor when and how to use it
-- two hooks, silent in repositories you haven't indexed: a note at the start of a session, and a hint
-  when Cursor searches for something the graph has. They need the first Auryn release after 1.11.0;
-  with 1.11.0 they do nothing
+- two hooks: a note at the start of a session, which in a Git repository without a graph tells Cursor to
+  build one when your question needs it, and a hint when Cursor searches for something the graph has
 
 ## Install
 
@@ -21,7 +20,7 @@ cp -R auryn-repo/cursor-plugin ~/.cursor/plugins/local/auryn
 ```
 
 Then run **Developer: Reload Window**, open a project folder and ask, for example, "Who calls
-`charge_card`?". The first time, Cursor asks for your approval to index the repository.
+`charge_card`?". The first time, Cursor tells you it will index the repository, then does it.
 
 On a Teams or Enterprise plan, an admin can import `https://github.com/FalkorDB/Auryn` as a team
 marketplace instead.
@@ -39,7 +38,7 @@ Elsewhere (native Windows, Intel Macs, older Linux), set up a remote FalkorDB fi
 `--no-agents` keeps this from registering a second server:
 
 ```bash
-uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --backend remote --no-agents
+uvx --python 3.12 --from "falkordb-auryn[embedded]==1.12.0" auryn install --backend remote --no-agents
 ```
 
 On an Intel Mac, this command and the plugin itself may fail to install Auryn: current releases of its
@@ -49,12 +48,12 @@ which needs Rust and OpenSSL.
 ## If you already ran `auryn install`
 
 Use either `auryn install` or this plugin for Cursor, not both: with both, Cursor starts two Auryn
-servers and, on releases after 1.11.0, runs the hooks twice. To switch to the plugin, remove what
+servers and runs the hooks twice. To switch to the plugin, remove what
 `auryn install` added:
 
 - the server: the `auryn` entry in `~/.cursor/mcp.json`
-- the hooks, if there: the entries that run `auryn hook` in `~/.cursor/hooks.json`
-- the skill, if there: the `~/.agents/skills/auryn` folder. Codex and GitHub Copilot can use the same
+- the hooks: the entries that run `auryn hook` in `~/.cursor/hooks.json`
+- the skill: the `~/.agents/skills/auryn` folder. Codex and GitHub Copilot can use the same
   folder: if you use Auryn there too, keep it
 
 Your settings in `~/.auryn` and your graphs are kept, and the plugin uses them.
@@ -91,7 +90,7 @@ those out too, use one of these:
   of its Git hooks:
 
   ```bash
-  uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn forget path/to/repo
+  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.12.0" auryn forget path/to/repo
   ```
 
 - **Everything:** `auryn uninstall` takes Auryn's part out of the Git hooks of every indexed
@@ -99,7 +98,7 @@ those out too, use one of these:
   only Cursor. It keeps your graphs and settings in `~/.auryn`; add `--purge` to delete them as well:
 
   ```bash
-  uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn uninstall
+  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.12.0" auryn uninstall
   ```
 
 See the [Auryn README](https://github.com/FalkorDB/Auryn) for languages, backends and settings.
