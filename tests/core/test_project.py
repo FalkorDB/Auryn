@@ -76,3 +76,17 @@ def test_cursors_open_folder_becomes_the_project(tmp_path, monkeypatch, folders,
     enter_editor_workspace()
     wanted = (tmp_path / expected if expected else home).resolve()
     assert resolve_project_root() == wanted and resolve_project_root(".") == wanted
+
+
+def test_a_relative_auryn_home_stays_out_of_cursors_project(tmp_path, monkeypatch):
+    # Auryn's home holds hook modules it runs: a repo must not get to supply it.
+    from auryn.core.home import home_dir
+
+    for d in ("home", "repo"):
+        (tmp_path / d).mkdir()
+    _start_in(monkeypatch, tmp_path / "home", tmp_path / "home")
+    monkeypatch.setenv("AURYN_HOME", "state")
+    monkeypatch.setenv("WORKSPACE_FOLDER_PATHS", str(tmp_path / "repo"))
+    enter_editor_workspace()
+    assert Path.cwd() == (tmp_path / "repo").resolve()
+    assert home_dir().resolve() == (tmp_path / "home" / "state").resolve()

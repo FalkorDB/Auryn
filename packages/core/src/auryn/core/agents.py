@@ -373,15 +373,19 @@ class CodexCli:
                                  config_path=self._install_hooks(server_command))
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server, the skill and the hooks. Best-effort and
-        idempotent. The files need no CLI, so they go even when Codex itself is gone."""
+        """Reverse a register(): remove the MCP server, the skill and the hooks. Idempotent.
+        The files need no CLI, so they go even when Codex itself is gone. A removal Codex reports as
+        failed (its config.toml is broken, say) is an error, so uninstall keeps it on record to retry."""
         try:
             with _codex_home(reg.config_path):
-                self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+                removed = self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
         finally:
             if reg.skill_path:
                 _remove_skill(Path(reg.skill_path))
             self._remove_hooks(reg.config_path)
+        profile_gone = reg.config_path and not Path(reg.config_path).parent.is_dir()
+        if removed.returncode != 0 and not profile_gone:  # having no such server is a success to Codex
+            raise RuntimeError(f"`codex mcp remove` failed: {(removed.stderr or removed.stdout).strip()}")
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─

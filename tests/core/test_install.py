@@ -720,6 +720,22 @@ def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
     assert not (tmp_path / "codex-home" / "hooks.json").exists()
 
 
+@pytest.mark.parametrize("profile_gone", [False, True])  # then there is nothing left to remove
+def test_codex_stays_on_record_when_it_could_not_remove_the_server(tmp_path, profile_gone):
+    import shutil
+
+    from auryn.core.agents import CodexCli
+
+    save_config(Config(agents=(_codex().register(["/py", "-m", "auryn", "mcp"]),)))
+    if profile_gone:
+        shutil.rmtree(tmp_path / "codex-home")
+    broken = CodexCli(run=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "TOML parse error"), binary="codex")
+    do_uninstall(adapters=[broken])
+    assert [a.name for a in load_config().agents] == ([] if profile_gone else ["codex"])
+    do_uninstall(adapters=[_codex()])  # the user fixed config.toml: a second uninstall finishes
+    assert load_config().agents == ()
+
+
 def test_codex_is_found_inside_the_desktop_app(tmp_path, monkeypatch):
     # The ChatGPT desktop app ships the Codex CLI but puts no `codex` on PATH.
     from auryn.core import agents

@@ -47,6 +47,8 @@ def enter_editor_workspace() -> None:
     for n in range(len(parts), 0, -1):  # the first folder's own name may hold a comma: longest match first
         folder = ",".join(parts[:n])
         if folder and os.path.isdir(folder):
+            if home := os.environ.get("AURYN_HOME"):  # a relative one must not come to mean a folder in the repo
+                os.environ["AURYN_HOME"] = os.path.abspath(os.path.expanduser(home))
             os.chdir(folder)
             os.environ[_CLAUDE_PROJECT_DIR] = folder
             return
