@@ -2306,6 +2306,8 @@ def test_csharp_types_name_nested_and_generic_classes_the_way_dotnet_does():
         ''')
     assert dotnet_tools.cs_types(src) == [("A.B.Outer`1", ["Outer`1"]), ("A.B.Outer`1+Inner", ["Outer`1", "Inner"]),
                                           ("A.B.Outer`1+Point", ["Outer`1", "Point"]), ("A.B.Second", ["Second"])]
+    assert dotnet_tools.cs_types("namespace @event.Été;\npublic class ÉTests { int x = 1_000; }") == [
+        ("event.Été.ÉTests", ["ÉTests"])]
     blocks = "namespace N1 { namespace N2 { class C { class D {} } } class E {} }"
     assert [n for n, _ in dotnet_tools.cs_types(blocks)] == ["N1.N2.C", "N1.N2.C+D", "N1.E"]
 

@@ -2250,8 +2250,10 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     index = dotnet_tools.source_index(repo_root)
     listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting: no tracker needed
     log(f"  {len(listed)} test classes listed; running each alone, {r.jobs or os.cpu_count()} at a time")
+    # the originals of the assemblies it rewrites, kept apart: removed only once they are back
+    backups = tempfile.mkdtemp(prefix="auryn-dotnet-originals-")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
-        backups, manifest = os.path.join(tmp, "backup"), os.path.join(tmp, "manifest.json")
+        manifest = os.path.join(tmp, "manifest.json")
         try:
             folders = sorted({os.path.dirname(a.path) for a in apps})
             res = _sh([dotnet, "exec", tools.instrument, repo_root, manifest, backups, *folders], cwd, env, None)
@@ -2264,7 +2266,12 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                                  "repository: build them with symbols (a .pdb; not DebugType=none)")
             _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp)
         finally:
-            dotnet_tools.restore(backups)
+            try:
+                dotnet_tools.restore(backups)
+            except OSError as e:
+                raise ValueError(f"couldn't put the original test assemblies back ({e}): they are in {backups}, "
+                                 "listed in its backups.txt (backup, original); or rebuild the projects") from e
+            shutil.rmtree(backups, ignore_errors=True)
 
 
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
@@ -2345,7 +2352,7 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
-        out.coverage[rid] = lines
+        _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1

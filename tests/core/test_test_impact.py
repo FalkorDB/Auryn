@@ -2424,6 +2424,23 @@ def test_a_new_constructor_of_a_setup_only_csharp_base_class_sets_up_its_subclas
     assert "tests/LibTest.cs::LibTest" in sel.tests  # (with the file's other tests)
 
 
+def test_a_csharp_constructor_named_like_a_test_is_setup_not_a_test(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    base_src = CS_SETUP_BASE.replace("BaseTest", "TestBase")
+    root = _cs_repo(tmp_path, base=base_src, tests=CS_CONCRETE.replace(": BaseTest", ": TestBase"))
+    (root / "tests/BaseTest.cs").unlink()
+    (root / "tests/TestBase.cs").write_text(base_src)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = base_src.replace("{\n}", "{\n    protected TestBase()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/TestBase.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/TestBase.cs": [_lines_of(base, "protected TestBase", "Lib.Other(0)")]},
+                                   str(root))
+    assert {"tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"} <= set(sel.tests)
+
+
 def test_a_new_test_of_a_csharp_test_class_another_extends_selects_both(graph, tmp_path):
     """A concrete test class is also a base class: a test it adds runs under the class extending it."""
     pytest.importorskip("auryn.ingestors.csharp")

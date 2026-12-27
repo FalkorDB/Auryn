@@ -222,7 +222,7 @@ def restore(backups: str) -> None:
 
 _CS_SKIP = {"bin", "obj", "artifacts", "node_modules", ".git", ".vs"}
 _KEYWORD_TYPE = {"class", "struct", "interface", "record"}
-_IDENT = re.compile(r"@?[A-Za-z_]\w*")
+_IDENT = re.compile(r"@?(?:[^\W\d]|_)\w*")  # C# identifiers are Unicode letters, digits and _
 
 
 def _cs_code(text: str) -> str:
@@ -327,7 +327,7 @@ def cs_types(text: str) -> list[tuple[str, list[str]]]:
     """The types a C# file declares: (full name the way .NET spells it, `Ns.Outer+Inner`, and the
     chain of type names, [Outer, Inner]). Generic types get their arity (`Box`1`)."""
     code = _cs_code(text)
-    toks = [(m.group(0), m.end()) for m in re.finditer(r"@?[A-Za-z_]\w*|[^\sA-Za-z_0-9]", code)]
+    toks = [(m.group(0), m.end()) for m in re.finditer(r"@?\w+|[^\s\w]", code)]
     out: list[tuple[str, list[str]]] = []
     file_ns = ""
     stack: list[tuple[str, str]] = []  # ("ns" | "type" | "", name) per open brace
@@ -348,6 +348,7 @@ def cs_types(text: str) -> list[tuple[str, list[str]]]:
             while j < n and toks[j][0] not in ("{", ";"):
                 name.append(toks[j][0])
                 j += 1
+            name = [t.lstrip("@") for t in name]  # `namespace @event`: the CLR's `event`
             if j < n and toks[j][0] == ";":
                 file_ns = "".join(name)
             elif j < n:

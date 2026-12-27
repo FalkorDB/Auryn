@@ -1885,6 +1885,8 @@ class TestList:
             elif node in path_of:
                 self.by_file[path_of[node]].add(rid)
                 self.suffixes.add(os.path.splitext(path_of[node])[1])
+            elif where.endswith(_CLASS_LEVEL):  # a C# test is its class: no span, nor module
+                self.suffixes.add(os.path.splitext(where)[1])
 
     def covers(self, path: str) -> bool:
         """Whether the list speaks for this file's language: a repository with several runners may
@@ -4515,7 +4517,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 select_direct_tests(rids, "new test")
                 continue
         # (a function defined inside a test is code that test runs: as any new code, below)
-        if guess and looks_like_test(s) and not _nested(s, spans.get(s.path, ())):
+        # (not C#'s: a test is an attributed method, and `TestBase()` a constructor, below)
+        if guess and looks_like_test(s) and not s.path.endswith(_CLASS_LEVEL) and not _nested(s, spans.get(s.path, ())):
             rids = _guessed_test_ids(s, spans.get(s.path, ()))
             if rids:
                 select_direct_tests(rids, "new test")
