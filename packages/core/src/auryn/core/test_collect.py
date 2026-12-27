@@ -556,6 +556,7 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
     the coverage of every other test stays as recorded."""
+    _static_skips.cache_clear()  # a recording reads the sources as they are now, once
     with _interruptible():
         return _collect(repo_root, only, dry_run, jobs, log, tests)
 

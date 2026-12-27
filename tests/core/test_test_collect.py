@@ -2720,6 +2720,29 @@ public class B
     [Fact]
     public void Off() { Assert.Skip("Issue#1"); }
 }
+
+public partial class P : External.Base
+{
+    [Theory, MemberData(nameof(Rows), Skip = "Issue#1"), MemberData(nameof(More))]
+    public void FromSources(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+}
+""", "T/P.More.cs": """
+namespace N;
+
+public partial class P
+{
+    [Fact(Skip = "Issue#4")]
+    public void InAnotherFile() { }
+}
+""", "T/Other.cs": """
+namespace Other
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
 """})
     static = dotnet_tools.StaticSkips(str(tmp_path))
 
@@ -2738,3 +2761,6 @@ public class B
     assert excused(a, Redeclared={"Issue#1": 1}) == set()  # its own attributes, without the Skip
     assert excused("T/A.cs::A::Inner", Off={"Issue#1": 1}) == set()
     assert excused("T/A.cs::B", Off={"Issue#1": 1}) == set()
+    # a partial class's other file counts; a base of another namespace (another assembly's) doesn't
+    assert excused("T/A.cs::P", InAnotherFile={"Issue#4": 1}, Check={"same": 1}) == {"InAnotherFile"}
+    assert excused("T/A.cs::P", FromSources={"Issue#1": 3}) == set()  # a data source's skip: rows unknown

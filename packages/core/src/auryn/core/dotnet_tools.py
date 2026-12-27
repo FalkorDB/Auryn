@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from auryn.core.home import home_dir
@@ -348,21 +349,39 @@ def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
         if _CASE_ATTR.match(name):
             for r in reasons:
                 d.cases[r] = d.cases.get(r, 0) + 1
-        else:  # on the test attribute, or a data source's (`MemberData(..., Skip = "...")`): every case
+        elif _TEST_ATTR.search(name) or re.match(r"Ignore(?:Attribute)?$", name):  # every case of it
             d.whole.update(reasons)
+        elif reasons:  # a data source's (`MemberData(..., Skip = "...")`): its rows, how many unknown
+            d.conditional = True
     return d
+
+
+_NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])")
+_USING = re.compile(r"^\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
+
+
+def _parents(ns: str) -> list[str]:
+    """`A.B.C` -> [`A.B.C`, `A.B`, `A`, ``]: where a name used in namespace A.B.C is looked up."""
+    parts = ns.split(".") if ns else []
+    return [".".join(parts[:k]) for k in range(len(parts), -1, -1)]
 
 
 class StaticSkips:
     """The C# test methods of a repository whose skips are static, by class: what they declare and
-    what each class extends, read from the sources (comments and string contents ignored)."""
+    what each class extends, read from the sources (comments and string contents ignored). A type is
+    known by its namespace and nesting, so a partial class's files add up, and a base is resolved
+    the way the compiler looks it up: the namespaces enclosing the class, its file's `using`s, or
+    the qualifier it's written with. A base found nowhere (another assembly's) adds nothing."""
 
     def __init__(self, root: str):
-        self.types: dict[tuple[str, tuple[str, ...]], tuple[list[str], dict[str, _Decl]]] = {}
-        self.by_name: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
-        for folder, dirs, files in os.walk(root):
+        # (container, name) -> bases [(qualifier, name, containers it may be in)], {method: declaration}
+        self.types: dict[tuple[str, str], tuple[list[tuple[str, list[str]]], dict[str, _Decl]]] = {}
+        self.by_name: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {}  # (path, nesting) -> type
+        files = []
+        for folder, dirs, names in os.walk(root):
             dirs[:] = [d for d in dirs if d not in ("bin", "obj", "node_modules") and not d.startswith(".")]
-            for name in files:
+            for name in names:
                 if name.endswith(".cs"):
                     path = os.path.join(folder, name)
                     try:
@@ -370,10 +389,12 @@ class StaticSkips:
                             text = fh.read()
                     except OSError:
                         continue
-                    self._read(os.path.relpath(path, root).replace(os.sep, "/"), text)
+                    files.append((os.path.relpath(path, root).replace(os.sep, "/"), *_scan(text)))
+        global_usings = sorted({m.group(2) for _, code, _ in files for m in _USING.finditer(code) if m.group(1)})
+        for path, code, strings in files:
+            self._read(path, code, strings, global_usings)
 
-    def _read(self, path: str, text: str) -> None:
-        code, strings = _scan(text)
+    def _read(self, path: str, code: str, strings: list[str], global_usings: list[str]) -> None:
         close: dict[int, int] = {}  # each `{`'s matching `}`
         stack: list[int] = []
         for k, ch in enumerate(code):
@@ -381,24 +402,45 @@ class StaticSkips:
                 stack.append(k)
             elif ch == "}" and stack:
                 close[stack.pop()] = k
-        spans = []  # (open, close, name, bases)
+        file_ns, blocks = "", []  # a file-scoped namespace; block ones: (open, close, name)
+        for m in _NAMESPACE.finditer(code):
+            if m.group(2) == ";":
+                file_ns = m.group(1)
+            else:
+                o = m.end() - 1
+                blocks.append((o, close.get(o, len(code)), m.group(1)))
+        usings = [m.group(2) for m in _USING.finditer(code)] + global_usings
+
+        def namespace_at(at: int) -> str:
+            inner = [n for o, c, n in sorted(blocks) if o < at < c]
+            return ".".join(([file_ns] if file_ns else []) + inner)
+
+        spans = []  # (open, close, name, bases as written)
         for m in _TYPE_DECL.finditer(code):
             o = m.end() - 1
-            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip().rsplit(".", 1)[-1] for b in _split_top(m.group(2) or "")]
+            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(2) or "")]
             spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
-        if not spans:
-            return
-        chains = []
+        owners = []
         for o, c, name, bases in spans:
-            chain = tuple(x[2] for x in spans if x[0] < o < x[1]) + (name,)
-            key = (path, chain)
+            nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
+            ns = namespace_at(o)
+            container = ".".join(filter(None, [ns, *nesting]))
+            key = (container, name)
+            self.by_file[(path, (*nesting, name))] = key
+            self.by_name[name].add(key)
             got = self.types.setdefault(key, ([], {}))
-            got[0].extend(b for b in bases if b not in got[0])
-            self.by_name.setdefault(name, []).append(key) if key not in self.by_name.get(name, []) else None
-            chains.append((o, c, key))
+            for written in bases:
+                qualifier, _, simple = written.rpartition(".")
+                scopes = [".".join(filter(None, [ns, *nesting[:k]])) for k in range(len(nesting), 0, -1)]
+                scopes += _parents(ns) + usings
+                where = list(dict.fromkeys([f"{s}.{qualifier}" if s else qualifier for s in scopes]
+                                           if qualifier else scopes))
+                if (simple, where) not in got[0]:
+                    got[0].append((simple, where))
+            owners.append((o, c, key))
         for m in _METHOD_DECL.finditer(code):
             at = m.start(3)
-            owner = min(((c - o, key) for o, c, key in chains if o < at < c), default=None)
+            owner = min(((c - o, key) for o, c, key in owners if o < at < c), default=None)
             if owner is None:
                 continue
             decl = _method_decl(_attributes(m.group(1)), strings)
@@ -420,8 +462,10 @@ class StaticSkips:
         if decl is not None and (decl.test or decl.attributed):
             return [decl] if decl.test else None  # attributes, none of them a test's: can't tell
         found: list[_Decl] = []
-        for b in bases:
-            keys = self.by_name.get(b, [])
+        for simple, where in bases:
+            # the first scope that has a type of that name is the one the compiler binds
+            keys = next(([k for k in self.by_name.get(simple, ()) if k[0] == scope] for scope in where
+                         if any(k[0] == scope for k in self.by_name.get(simple, ()))), [])
             got = [self._declarations(k, method, seen) for k in keys]
             if any(g is None for g in got):
                 return None
@@ -436,8 +480,8 @@ class StaticSkips:
         """The methods of the class `runner_id` names (`path/File.cs::Outer::Inner`) whose every case
         `outcomes` skipped is a static skip of that method, with the reason it reported."""
         path, _, rest = runner_id.partition("::")
-        key = (path, tuple(rest.split("::")))
-        if key not in self.types:
+        key = self.by_file.get((path, tuple(rest.split("::"))))
+        if key is None:
             return set()
         out = set()
         for method, reasons in outcomes.reasons.items():
