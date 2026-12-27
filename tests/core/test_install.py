@@ -612,6 +612,39 @@ def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path, reins
     assert load_config().agents == () and not hooks_file.exists()
 
 
+def test_codex_keeps_the_recorded_hooks_file_when_a_refresh_fails(tmp_path, monkeypatch):
+    from auryn.core.app_config import Config, save_config
+
+    path = tmp_path / "codex-home" / "hooks.json"
+    codex = _codex()
+    save_config(Config(agents=(codex.register(["PY", "-m", "auryn", "mcp"]),)))
+    good = path.read_text()
+    path.write_text(good + "oops")
+    again = codex.register(["PY", "-m", "auryn", "mcp"])
+    assert again.config_path == str(path)
+    path.write_text(good)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "another-profile"))
+    codex.deregister(again)
+    assert not path.exists()
+
+
+def test_a_half_copied_skill_is_not_left_behind(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    dest = tmp_path / "skills" / "auryn"
+
+    def full_disk(src, dst, **kw):
+        dst.mkdir(parents=True)
+        (dst / "SKILL.md").write_text("half")
+        raise OSError("no space left")
+
+    with monkeypatch.context() as m:
+        m.setattr(agents.shutil, "copytree", full_disk)
+        assert agents._install_shared_skill(dest.parent) is None
+    assert not dest.exists()
+    assert agents._install_shared_skill(dest.parent) == str(dest)  # not mistaken for the user's own
+
+
 def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
     from auryn.core.agents import CodexCli
 
@@ -858,6 +891,18 @@ def test_copilot_keeps_the_users_hooks_in_our_file(tmp_path, monkeypatch):
     assert json.loads(path.read_text()) == theirs
 
 
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_copilot_uninstall_cleans_the_file_a_linked_hooks_file_points_to(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    target = tmp_path / "dotfiles.json"
+    target.write_text("{}")
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(target)
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))
+    assert path.is_symlink() and "auryn" not in target.read_text()
+
+
 def test_copilot_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch):
     cp = _copilot(tmp_path, monkeypatch)
     reg = cp.register(["/py", "-m", "auryn", "mcp"])
@@ -869,6 +914,24 @@ def test_copilot_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, m
     path.write_text(broken)
     cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))  # not ours: left alone, and no failure
     assert path.read_text() == broken
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs a file its owner can't read")
+def test_copilot_uninstall_stays_on_record_when_its_hooks_file_cannot_be_read(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    hooks = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    hooks.chmod(0)
+    try:
+        with pytest.raises((RuntimeError, OSError)):
+            cp.deregister(reg)
+    finally:
+        hooks.chmod(0o600)
+    # the server is gone all the same: Copilot must not keep starting it
+    assert "auryn" not in json.loads((tmp_path / ".copilot" / "mcp-config.json").read_text())["mcpServers"]
+    cp.deregister(reg)
+    assert not hooks.exists()
 
 
 def test_copilot_home_moves_everything(tmp_path, monkeypatch):

@@ -243,6 +243,7 @@ def _install_shared_skill(skills_dir: Path) -> str | None:
     dest = skills_dir / _SKILL_NAME
     mine = dest / "SKILL.md"
     recorded = any(a.skill_path == str(dest) for a in load_config().agents)
+    fresh = not mine.exists() and not dest.is_symlink()
     try:
         if mine.is_symlink() or (mine.exists() and not recorded
                                  and mine.read_bytes() != (_skill_source() / "SKILL.md").read_bytes()):
@@ -251,6 +252,9 @@ def _install_shared_skill(skills_dir: Path) -> str | None:
         return _install_skill(dest)
     except OSError as e:
         logger.warning("Skipped the skill (%s): %s", dest, e)
+        if fresh and not recorded:  # half a copy would pass for the user's own skill next time
+            with contextlib.suppress(OSError):
+                _remove_skill(dest)
         return str(dest) if recorded else None
 
 
@@ -291,7 +295,8 @@ class CodexCli:
 
     def _install_hooks(self, server_command: list[str]) -> str | None:
         """Merge our hooks into hooks.json and return its path. Best-effort, like Claude Code's: a file
-        we can't parse is left alone (None), and the MCP registration still stands."""
+        we can't parse is left alone, and the MCP registration still stands. The path is returned even then
+        if an earlier install recorded it: our hooks are still in there for uninstall to find."""
         from auryn.core import session_hook
 
         path = self._hooks_file()
@@ -301,7 +306,8 @@ class CodexCli:
                 data, session_hook.hook_entries(server_command, agent="codex")))
         except Exception as e:  # noqa: BLE001
             logger.warning("Skipped the Codex session hooks (%s): %s", path, e)
-            return None
+            recorded = any(a.name == self.name and a.config_path == str(path) for a in load_config().agents)
+            return str(path) if recorded else None
         return str(path)
 
     def _remove_hooks(self, recorded: str | None) -> None:
@@ -491,22 +497,19 @@ class CopilotAgent(McpConfigAgent):
 
     def _remove_hooks(self, path: Path) -> None:
         """Take our hooks out, and the file with them unless it holds others. Failing is an error when
-        ours are in there, so uninstall keeps Copilot on record to retry."""
+        ours are in there, or may be (the file can't be read), so uninstall keeps Copilot on record to retry."""
         from auryn.core import session_hook
 
         try:
             data = _read_config(path)
             if not session_hook.remove_from_copilot(data):
                 return
-            if data.get("hooks"):
+            if data.get("hooks") or path.is_symlink():  # a link: clean the file it points to, keep both
                 _write_config(path, data)
             else:
                 path.unlink()
         except (RuntimeError, OSError) as e:
-            ours = False
-            with contextlib.suppress(OSError):
-                ours = b"-m auryn hook " in path.read_bytes()
-            if ours:
+            if b"-m auryn hook " in path.read_bytes():  # raises too when the file can't be read
                 raise
             logger.warning("Skipped removing the Copilot session hooks (%s): %s", path, e)
 
@@ -532,8 +535,10 @@ class CopilotAgent(McpConfigAgent):
     def deregister(self, reg: AgentRegistration) -> None:
         if reg.skill_path:
             _remove_skill(Path(reg.skill_path))
-        self._remove_hooks(self._hooks_file(Path(reg.config_path) if reg.config_path else self.config_path))
-        super().deregister(reg)
+        try:
+            self._remove_hooks(self._hooks_file(Path(reg.config_path) if reg.config_path else self.config_path))
+        finally:  # hooks we can't clean must not keep the server registered
+            super().deregister(reg)
 
 
 def github_copilot_adapter() -> CopilotAgent:
