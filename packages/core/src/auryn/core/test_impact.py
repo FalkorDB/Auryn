@@ -3153,8 +3153,17 @@ def _replacing_definitions(old_text: str, new_text: str, spans: list[tuple[str, 
     for op, i1, i2, j1, j2 in matcher.get_opcodes():
         # old lines removed or replaced between gaps j1 and j2: which of them the new lines replace,
         # and which are gone (a renamed helper), no line count tells
-        if op in ("delete", "replace"):
-            out |= {qualname for (qualname, _, _), g in zip(spans, gaps) if j1 <= g <= j2}
+        if op not in ("delete", "replace"):
+            continue
+        lo, hi = j1, j2
+        if op == "delete":  # a deleted run that repeats the lines beside it may as well be anywhere along them
+            a, b = i1, i2
+            while a > 0 and old_lines[a - 1] == old_lines[b - 1]:
+                a, b, lo = a - 1, b - 1, lo - 1
+            a, b = i1, i2
+            while b < len(old_lines) and old_lines[a] == old_lines[b]:
+                a, b, hi = a + 1, b + 1, hi + 1
+        out |= {qualname for (qualname, _, _), g in zip(spans, gaps) if lo <= g <= hi}
     return out
 
 
