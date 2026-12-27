@@ -129,10 +129,16 @@ def _innermost(spans: list[Span], line: int) -> Span | None:
     In Python a top-level function's or method's `def` line runs when its module is imported, not
     when it is called: alone it says nothing about a test (a coverage file from a test run on its
     own holds every `def` its imports ran). A one-line function's body is on that line, so it keeps
-    it."""
+    it. In Rust a function defined inside another runs nothing there: its first line is its own."""
     body = [s for s in spans if s.lo < line <= s.hi]
     pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
-    return min(pool, key=lambda s: s.hi - s.lo) if pool else None
+    if not pool:
+        return None
+    found = min(pool, key=lambda s: s.hi - s.lo)
+    if found.path.endswith(".rs"):
+        held = [s for s in spans if s.lo == line and _nested(s, (found,))]
+        return min(held, key=lambda s: s.hi - s.lo) if held else found
+    return found
 
 
 class _Owners:
@@ -286,6 +292,51 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
     runner collects it as a test of its own -- it is code the enclosing function runs."""
     return any(o.id != span.id and o.lo <= span.lo and span.hi <= o.hi and (o.lo, o.hi) != (span.lo, span.hi)
                for o in file_spans)
+
+
+def _changed_inside(graph, hit: list[Span], lo: int, hi: int, source_root, old_root) -> list[Span]:
+    """`hit`, the functions the changed lines lo..hi touch, without each Rust function that only holds
+    the one they are in: a registration function every test runs is not changed by an edit to a
+    function written inside it. The enclosing function stays whenever the edit may be its own:
+    - the lines reach the inner function's first or last line, and the old file doesn't show that
+      nothing around it changed (_same_around);
+    - no recorded test ran the inner function. The coverage may be older than its node, and then the
+      tests that ran it are credited to the enclosing function."""
+    inner = [s for s in hit if s.path.endswith(".rs") and s.lo <= lo and hi <= s.hi and _nested(s, hit)]
+    if not inner:
+        return hit
+    found = min(inner, key=lambda s: s.hi - s.lo)
+    if (lo == found.lo or hi == found.hi) and not _same_around(
+            found, hi, _read(source_root, found.path), _read(old_root, found.path)):
+        return hit
+    if not graph.ro_query(f"MATCH ()-[:{COVERS}]->(f:Entity {{id: $id}}) RETURN f.id LIMIT 1",
+                          {"id": found.id}).result_set:
+        return hit
+    return [s for s in hit if not _nested(found, (s,))]
+
+
+def _same_around(span: Span, hi: int, new: str | None, old: str | None) -> bool:
+    """Whether a change reaching the first line of the Rust function `span`, down to line `hi`, left
+    what is around the function as it was. The changed lines are the new file's only: lines removed
+    beside the function don't show in them, nor does which part of its first line changed. So the old
+    file must have one such first line, with the same text before `fn name` and the same line above
+    (and for a function on one line, the same text after its body and the same line below). False
+    when that can't be told: a last line of several, a file not given."""
+    if new is None or old is None or (hi == span.hi and span.lo != span.hi):
+        return False
+    head = re.compile(rf"\bfn\s+(r#)?{re.escape(span.name.removeprefix('r#'))}\b")
+
+    def around(text: str) -> list[tuple]:
+        lines = ["", *text.split("\n"), ""]
+        found = []
+        for i, line in enumerate(lines):
+            if m := head.search(line):
+                below = (line[line.rfind("}"):], lines[i + 1]) if span.lo == span.hi else ()
+                found.append((i, line[:m.start()], lines[i - 1], *below))
+        return found
+
+    was, now = around(old), [a for a in around(new) if a[0] == span.lo]
+    return len(was) == len(now) == 1 and was[0][1:] == now[0][1:]
 
 
 def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
@@ -4299,6 +4350,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # base commit's graph, a function below it has its old lines, which the new code now holds)
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
+        hits = {(lo, hi): _changed_inside(graph, hit, lo, hi, source_root, old_root) for (lo, hi), hit in hits.items()}
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to

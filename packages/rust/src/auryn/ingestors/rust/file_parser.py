@@ -27,12 +27,18 @@ Every node type / field name below was confirmed empirically against tree-sitter
   `foo()` -> "free"), a `field_expression` (`value`+`field` -> `x.m()`/`self.m()` -> "method"),
   or a `scoped_identifier` (`path`+`name` -> `Type::assoc()` / `mod::func()` -> "path").
   `struct_expression` (a `Point { .. }` literal) and `macro_invocation` are NOT calls.
+- a macro call's arguments are a `token_tree` of bare tokens, so a function written there
+  (`cypher_fn!(funcs, "labels", fn labels(rt, args) { .. })`) has no `function_item`. One inside a
+  function's body is parsed again on its own (`macro_functions`) and kept on the enclosing
+  RawFunction. Not read: a macro call outside any function, and an `impl`/`trait`/`mod` in one.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+
+from tree_sitter import Range
 
 from auryn.core.docstrings import clean_comment
 
@@ -58,6 +64,11 @@ _MACRO_NOISE_RE = re.compile(
     r'|/\*.*?\*/',                       # block comment
     re.S,
 )
+# Whether a macro call may hold a function at all: most don't, and their tokens are then never walked.
+_MACRO_FN_RE = re.compile(rb"\bfn\s")
+# Macros whose argument is code to generate or text, not code of the function they are called in.
+_TEMPLATE_MACROS = frozenset({"quote", "quote_spanned", "parse_quote", "parse_quote_spanned", "stringify"})
+_FN_QUALIFIERS = frozenset({"pub", "crate", "async", "const", "unsafe", "extern", "default"})
 from auryn.ingestors.rust.grammar import new_parser
 from auryn.ingestors.rust.raw_model import (
     RawCall,
@@ -246,8 +257,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         encoded = ", ".join(" ".join(tokens(arg)) for arg in arguments)
         return " ".join([*reference, f"<{encoded}>"])
 
-    def parameters(params_node) -> tuple[list[RawParameter], str | None]:
-        """(non-self parameters, self_kind) where self_kind is value/ref/mut_ref or None."""
+    def parameters(params_node, untyped: bool = False) -> tuple[list[RawParameter], str | None]:
+        """(non-self parameters, self_kind) where self_kind is value/ref/mut_ref or None. `untyped`: a
+        macro may take bare names (`fn labels(runtime, args)`), which the grammar reads as types."""
         if params_node is None:
             return [], None
         out: list[RawParameter] = []
@@ -276,6 +288,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         self_kind = "value"
                     continue
                 out.append(RawParameter(name=name, type=type_text(fieldn(c, "type")), position=pos))
+                pos += 1
+            elif untyped and c.type == "type_identifier":
+                out.append(RawParameter(name=txt(c), type="", position=pos))
                 pos += 1
             elif c.type == "variadic_parameter":  # `...` in extern fns
                 out.append(RawParameter(name="...", type="", position=pos))
@@ -644,8 +659,91 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 stack.append(iter(reversed(n.children)))
         return out
 
-    def count_macro_calls(body) -> tuple[int, tuple[SourceRange, ...]]:
+    def first_token(tree) -> str:
+        return tree.children[0].type if tree.type == "token_tree" and tree.children else ""
+
+    def macro_function_start(tokens, i: int):
+        """The first token of the function whose `fn` is `tokens[i]`: its qualifiers (`pub(crate) unsafe`),
+        then the attributes and comments above it."""
+        start = i
+        while start:
+            prev = tokens[start - 1]
+            before = tokens[start - 2] if start > 1 else None
+            if txt(prev) in _FN_QUALIFIERS or prev.type.endswith("_comment"):
+                start -= 1
+            elif before is not None and ((first_token(prev) == "(" and txt(before) == "pub")
+                                         or (first_token(prev) == "[" and before.type == "#")
+                                         or (prev.type == "string_literal" and txt(before) == "extern")):
+                start -= 2
+            else:
+                break
+        return tokens[start]
+
+    def macro_function_ranges(macro) -> list[Range]:
+        """Where a macro call's arguments hold a named function with a body, in source order."""
+        if (not _MACRO_FN_RE.search(source, macro.start_byte, macro.end_byte)
+                or txt(fieldn(macro, "macro")).rsplit("::", 1)[-1] in _TEMPLATE_MACROS):
+            return []
+        found: list[Range] = []
+        pending = [c for c in macro.children if c.type == "token_tree"]
+        while pending:
+            tokens = pending.pop().children
+            i = 0
+            while i < len(tokens):
+                kind = tokens[i].type
+                named = kind == "fn" and i + 1 < len(tokens) and tokens[i + 1].type == "identifier"
+                if named or kind in ("impl", "trait", "mod"):
+                    # its body: the first `{..}` before the item could have ended
+                    end = next((j for j in range(i + 1, len(tokens))
+                                if tokens[j].type in (";", "=>", "fn") or first_token(tokens[j]) == "{"), None)
+                    if end is not None and first_token(tokens[end]) == "{":
+                        if named:
+                            first, last = macro_function_start(tokens, i), tokens[end]
+                            found.append(Range(first.start_point, last.end_point, first.start_byte, last.end_byte))
+                        i = end + 1
+                        continue
+                elif kind == "token_tree" and not (
+                        i > 1 and tokens[i - 1].type == "!" and txt(tokens[i - 2]) in _TEMPLATE_MACROS):
+                    pending.append(tokens[i])
+                i += 1
+        return sorted(found, key=lambda r: r.start_byte)
+
+    def macro_functions(body) -> tuple[list, dict[int, list[Range]]]:
+        """(the `function_item` nodes of the functions written inside `body`'s macro calls, their ranges
+        by the macro call's start byte). Each is parsed as Rust from its own tokens, in place, so its
+        positions are the file's. One that doesn't parse as a plain function (the macro's own syntax in
+        its body, a method) gets no node and stays part of the enclosing function."""
+        by_macro: dict[int, list[Range]] = {}
+        nodes = []
+        if body is None or not _MACRO_FN_RE.search(source, body.start_byte, body.end_byte):
+            return nodes, by_macro
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.type == "function_item":
+                continue  # a nested function has no node, nor does what it holds
+            if n.type != "macro_invocation":
+                stack.extend(reversed(n.children))
+                continue
+            for where in macro_function_ranges(n):
+                parser = new_parser()
+                parser.included_ranges = [where]
+                items = [c for c in parser.parse(source).root_node.named_children
+                         if c.type != "attribute_item" and not c.type.endswith("_comment")]
+                if len(items) != 1 or items[0].type != "function_item":
+                    continue
+                inner = fieldn(items[0], "body")
+                params = fieldn(items[0], "parameters")
+                if inner is None or inner.has_error or params is None or parameters(params)[1] is not None:
+                    continue
+                nodes.append(items[0])
+                by_macro.setdefault(n.start_byte, []).append(where)
+        return nodes, by_macro
+
+    def count_macro_calls(body, own_functions: dict[int, list[Range]]) -> tuple[int, tuple[SourceRange, ...]]:
         """Count macro-internal call sites and record the ranges of unindexed nested functions.
+        `own_functions`: the functions inside each macro call that have a node (`macro_functions`), whose
+        call sites are theirs.
 
         Macro arguments are token trees, so a call written inside one (`format!("{}",
         f())`, `assert!(x.is_empty())`) produces no CALLS edge -- counted so the function can flag that
@@ -660,17 +758,24 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 nested_ranges.append((tuple(n.start_point), tuple(n.end_point)))
                 continue  # match collect_calls: these sites belong to the nested function
             if n.type == "macro_invocation":
-                body_txt = _MACRO_NOISE_RE.sub(" ", txt(n))  # blank strings/comments so their `(` don't count
+                text, at = b"", n.start_byte
+                for where in own_functions.get(n.start_byte, ()):
+                    text, at = text + source[at:where.start_byte] + b" ", where.end_byte
+                text += source[at:n.end_byte]
+                # blank strings/comments so their `(` don't count
+                body_txt = _MACRO_NOISE_RE.sub(" ", text.decode("utf-8", "replace"))
                 total += len(_MACRO_CALL_RE.findall(body_txt))  # the macro name is `name!(` -> not matched
                 continue  # its contents are tokens, not real call_expressions -- don't descend
             stack.extend(n.children)
         return total, tuple(nested_ranges)
 
-    def build_function(node, kind: str, has_body: bool, in_test: bool) -> RawFunction:
+    def build_function(node, kind: str, has_body: bool, in_test: bool, in_macro: bool = False) -> RawFunction:
         param_list = fieldn(node, "parameters")
-        params, self_kind = parameters(param_list)
+        params, self_kind = parameters(param_list, untyped=in_macro)
         body = fieldn(node, "body")
-        macro_count, nested_ranges = count_macro_calls(body)
+        inner_functions, inner_ranges = macro_functions(body)
+        macro_count, nested_ranges = count_macro_calls(body, inner_ranges)
+        bindings = parameter_bindings(param_list) | {p.name for p in params if in_macro and not p.type}
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),
@@ -679,7 +784,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             modifiers=modifiers(node),
             return_type=type_text(fieldn(node, "return_type")) or None,
             parameters=params,
-            calls=collect_calls(body, parameter_bindings(param_list)),
+            calls=collect_calls(body, bindings),
             unresolved_macro_calls=macro_count,
             type_parameters=type_parameters(node),
             is_associated=(kind == "METHOD" and self_kind is None),
@@ -692,6 +797,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             test_role=test_role(node, in_test),
             nested_function_ranges=nested_ranges,
             source_range=(tuple(node.start_point), tuple(node.end_point)),
+            macro_functions=[
+                build_function(inner, "FUNCTION", has_body=True, in_test=only_for_tests(node, in_test), in_macro=True)
+                for inner in inner_functions
+            ],
         )
 
     def struct_fields(body) -> list[RawField]:

@@ -83,6 +83,8 @@ class RawFunction:
     # compiled only for tests (`#[cfg(test)]` on it or around it); None: neither, as far as its file shows
     nested_function_ranges: tuple[SourceRange, ...] = ()  # half-open, 0-based rows and UTF-8 byte columns
     source_range: SourceRange | None = None  # half-open declaration span in the same coordinates
+    macro_functions: list["RawFunction"] = field(default_factory=list)  # the functions written inside the
+    # macro calls of its body (`cypher_fn!(.., fn labels(rt, args) { .. })`), each with a node of its own
 
 
 @dataclass
