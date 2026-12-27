@@ -588,6 +588,25 @@ def test_a_method_comes_before_a_property_of_its_name_that_holds_a_function():
     }
 
 
+def test_an_inherited_method_comes_before_a_property_of_its_name_that_holds_a_function():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\n"
+        "open class Base {\n    fun build(n: Int) {}\n    private fun hidden(n: Int) {}\n}\n"
+        "class C(val build: () -> Unit, val hidden: () -> Unit) : Base() {\n"
+        "    fun inherited() { build(1) }\n    fun property() { build() }\n    fun private() { hidden(1) }\n}\n"
+        "class Outer {\n    fun build() {}\n    inner class In(val build: () -> Unit) {\n        fun nearer() { build() }\n    }\n}\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {("app.class.c.method.inherited()", "app.class.base.method.build(int)")}
+
+
+def test_a_class_nested_in_an_object_calls_what_the_object_inherits():
+    source = ("package app\nimport lib.build\nopen class Base {\n    fun build() {}\n}\n"
+              "%s Single : Base() {\n    class Nested {\n        fun run() { build() }\n    }\n}\n")
+    for kind, target in (("object", "app.class.base.method.build()"), ("class", "lib.fn.build()")):  # no outer instance
+        _, edges = _resolve({"lib/Lib.kt": "package lib\nfun build() {}\n", "app/Main.kt": source % kind})
+        assert set(_edges(edges, "CALLS")) == {("app.class.single.class.nested.method.run()", target)}
+
+
 def test_a_qualified_type_is_not_the_import_of_its_last_name():
     _, edges = _resolve({
         "model/Client.kt": "package model\nclass Client {\n    fun send() {}\n}\n",
