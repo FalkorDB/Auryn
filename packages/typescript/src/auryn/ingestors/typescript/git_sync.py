@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from auryn.core.git_source import cache_home
+from auryn.core.git_source import cache_home, parser_tag
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.parallel import parse_blobs_ordered
@@ -133,7 +133,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
             writer.query("MATCH (p:Project {id: $id}) SET p.depth = 'fast'", {"id": proj_id})
             return _finish(writer, proj_id, source, incr)
 
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_ts.v{_PARSE_CACHE_VERSION}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_ts.v{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-typescript')}"
     file_refs, files_parsed, files_cached = _ensure_all_cached(source, target_sha, parse_cache_dir)
 
     def load_fn(blob_sha: str) -> RawFile:
