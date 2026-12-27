@@ -218,6 +218,9 @@ testpaths = ["tests"]
 # -- ungrouped tests still spread normally. Override with `-n0` to run serially (the container-backed
 # CI integration job does; also handy when debugging).
 addopts = "-n auto --dist loadgroup"
+# A test still running after 5 minutes prints every thread's stack (it keeps running): an intermittent
+# hang then names the test and where it waits.
+faulthandler_timeout = 300
 filterwarnings = [
     # Third-party deprecation we don't control: testcontainers' own OracleDbContainer.start()
     # calls the deprecated wait_for_logs(str) internally (our fixtures already use the new

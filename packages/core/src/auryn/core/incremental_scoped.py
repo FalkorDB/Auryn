@@ -484,15 +484,16 @@ def incremental_sync(
         if tid.startswith("extern://") and to_label in spec.node_labels:
             orphan_candidates.add((tid, to_label))
     with phase("write"):
+        from auryn.core.linkage import collect_linkages, reconcile_linkages, release_linkages
+
+        demoted = release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         writer.apply_delta(delta)
         # Cross-repo reconciliation (ADR 0004): heal placeholder<->definer pairs among the
         # linkages this resync touched -- so a save/commit that adds a cross-repo call binds it,
         # and one that removes the last such call lets the placeholder fall away. Targeted index
         # seeks over the emit-set linkages, no scan.
-        from auryn.core.linkage import collect_linkages, reconcile_linkages
-
         reals, placeholders = collect_linkages(target_items)
-        reconcile_linkages(writer, reals, placeholders)
+        reconcile_linkages(writer, reals, placeholders + demoted)
         # Reclaim placeholders no edge points at anymore (see _reclaim_orphans): keeps
         # incremental == full recompute for `extern://` nodes, which a scoped diff can't see.
         reclaimed = _reclaim_orphans(writer, orphan_candidates)
@@ -811,7 +812,7 @@ def incremental_sync_authored(
             orphan_candidates.add((tid, to_label))
 
     with phase("write"):
-        from auryn.core.linkage import collect_linkages, demote_node, reconcile_linkages
+        from auryn.core.linkage import collect_linkages, demote_node, reconcile_linkages, release_linkages
 
         # Demote-before-delete: a linkable node being removed that still has cross-repo inbound refs
         # is re-materialized as its placeholder first (FalkorDB drops all edges on node delete). The
@@ -821,6 +822,7 @@ def incremental_sync_authored(
             lk for nid, lbl in gone if lbl in spec.linkable_labels
             for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep)] if lk
         ]
+        demoted += release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         for nid, _lbl in gone:
             removed_nodes += _delete_node_subtree(writer, spec, nid)
         writer.apply_delta(delta)  # file-local removals, edge deltas, upserts (gone parents already gone -> no-op)
@@ -847,6 +849,11 @@ def incremental_sync_authored(
         files_cached=len(path_to_hash) - len(emit_raws),
         broken_files=broken_files,
     )
+
+
+def _updated_nodes(delta, cur_nodes: dict) -> list[GraphNode]:
+    """The nodes of `delta` the graph already holds (their content changed)."""
+    return [n for n in delta.nodes_to_upsert if node_key(n) in cur_nodes]
 
 
 def _defined_nodes(writer: GraphWriter, spec: ScopedSpec, file_ids: list[str], rels=None) -> list[tuple[str, str]]:
