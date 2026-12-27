@@ -17,6 +17,7 @@ knowledge -- see grammar.py's docstring for why this parser was chosen.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from pathlib import Path
 
@@ -51,7 +52,94 @@ def parse_file(path: str) -> RawFile:
 
 
 def parse_source(source: bytes, path_label: str) -> RawFile:
-    tree = new_parser().parse(source)
+    """What the file declares in every branch of its `#if`s. The grammar reads a group's first branch and
+    skips the others, so a file with an `#else` or `#elif` is read again for them."""
+    root = new_parser().parse(source).root_node
+    raw_file = _read_file(root, source, path_label)
+    while (next_branches := _with_next_branches(source, root)) is not None:
+        source = next_branches
+        root = new_parser().parse(source).root_node
+        raw_file.types.extend(_add_types(raw_file.types, _read_file(root, source, path_label).types))
+    return raw_file
+
+
+_OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n]*(?:(elif)\b|else\b[^\r\n]*)")
+
+
+def _blank(text: bytes) -> bytes:
+    return re.sub(rb"[^\r\n]", b" ", text)
+
+
+def _with_next_branches(source: bytes, root) -> bytes | None:
+    """`source` with the branch just read blanked out in each `#if` group, so that the next one is read:
+    `#elif X` becomes the group's `#if X`, and an `#else` branch stands without directives. Same length and
+    lines. A group inside a branch goes before that branch does. None when every branch has been read."""
+    if not _OTHER_BRANCH_RE.search(source):
+        return None
+    directives, pending = [], [root]
+    while pending:
+        node = pending.pop()
+        if node.type in ("preproc_if", "preproc_else", "preproc_endif"):  # `preproc_else`: all other branches
+            directives.append(node)
+        else:
+            pending.extend(node.children)
+    text = bytearray(source)
+    groups: list[list] = []  # the open ones: [its `#if`, its `preproc_else`, whether a group in it has one]
+    for node in sorted(directives, key=lambda n: n.start_byte):
+        if node.type == "preproc_if":
+            groups.append([node, None, False])
+        elif groups and node.type == "preproc_else":
+            groups[-1][1] = node
+        elif groups:
+            first, others, unread_inside = groups.pop()
+            if others is not None and not unread_inside:
+                # an `#if` or `#endif` node starts after its `#`
+                start, directive = source.rindex(b"#", 0, first.start_byte), _OTHER_BRANCH_RE.match(source, others.start_byte)
+                text[start:directive.end()] = _blank(source[start:directive.end()])
+                if directive[1]:
+                    text[directive.start():directive.start() + 3] = b"#if"
+                else:
+                    end = source.rindex(b"#", 0, node.start_byte)
+                    text[end:node.end_byte] = _blank(source[end:node.end_byte])
+            if groups and (others is not None or unread_inside):
+                groups[-1][2] = True
+    return bytes(text) if text != source else None
+
+
+def _add_types(ours: list[RawType], theirs: list[RawType]) -> list[RawType]:
+    """Add to `ours` the members, bases and calls that only `theirs`, another reading of the same file, has.
+    Returns the types only it has."""
+    parts: dict[tuple, list[RawType]] = {}  # a `partial` type can have several in one file
+    for t in ours:
+        parts.setdefault((t.namespace, t.name, len(t.type_parameters)), []).append(t)
+    new = []
+    for more in theirs:
+        mine = parts.get((more.namespace, more.name, len(more.type_parameters)))
+        if mine is None:
+            new.append(more)
+            continue
+        for kind in ("base_list", "base_refs"):
+            known = [x for t in mine for x in getattr(t, kind)]
+            getattr(mine[0], kind).extend(x for x in getattr(more, kind) if x not in known)
+        for kind in ("fields", "properties", "events", "enum_members"):
+            names = {x.name for t in mine for x in getattr(t, kind)}
+            getattr(mine[0], kind).extend(x for x in getattr(more, kind) if x.name not in names)
+        methods = {_signature(m): m for t in mine for m in t.methods}
+        for method in more.methods:
+            same = methods.get(_signature(method))
+            if same is None:
+                mine[0].methods.append(method)
+            elif same.calls != method.calls:  # one method, with the calls of every branch
+                same.calls.extend(c for c in method.calls if c not in same.calls)
+        mine[0].nested_types.extend(_add_types([n for t in mine for n in t.nested_types], more.nested_types))
+    return new
+
+
+def _signature(method: RawMethod) -> tuple[str, ...]:
+    return method.name, *(p.type for p in method.parameters)
+
+
+def _read_file(root, source: bytes, path_label: str) -> RawFile:
     raw_file = RawFile(path=path_label)
 
     # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
@@ -60,7 +148,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
     statics = raw_file.using_statics  # after a file-scoped namespace: that namespace's own
-    pending = deque(tree.root_node.children)
+    pending = deque(root.children)
     while pending:
         child = pending.popleft()
         if child.type == "using_directive":

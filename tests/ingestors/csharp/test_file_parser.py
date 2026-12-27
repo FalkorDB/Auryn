@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from auryn.ingestors.csharp.file_parser import parse_file
+from auryn.ingestors.csharp.file_parser import parse_file, parse_source
 
 
 def _parse(tmp_path: Path, source: str, filename: str = "Sample.cs"):
@@ -444,3 +444,53 @@ def test_httpclient_interpolated_url_becomes_route_param(tmp_path):
     )
     calls = _type(raw, "Gateway").methods[0].calls
     assert {(c.http_method, c.http_url) for c in calls if c.http_url} == {("GET", "/api/widgets/{param}")}
+
+
+def _declared(source: str) -> dict:
+    """{type: {member: the (callee, line) of its calls, None for a field}} of a source."""
+    raw_file = parse_source(source.encode(), "a.cs")
+    assert len({(t.name, t.line_start) for t in raw_file.types}) == len(raw_file.types)
+    out: dict = {}
+    for t in raw_file.types:
+        for m in t.methods:
+            key = f"{m.name}({','.join(p.type for p in m.parameters)})"
+            assert key not in out.get(t.name, {})
+            out.setdefault(t.name, {})[key] = [(c.name, c.line) for c in m.calls]
+        out.setdefault(t.name, {}).update({f.name: None for f in t.fields})
+    return out
+
+
+def test_every_branch_of_an_if_is_read():
+    # line 1 is `class S {`
+    assert _declared(
+        "class S {\n#if NET6_0\n  public void A() { B(); }\n#else // older\n  public void A() { D(); }\n"
+        "  public void Only() { D(); }\n#endif // NET6_0\n  int f;\n"
+        "  void Body() {\n    C();\n#if X\n    E();\n#elif Y || Z\n    F();\n#else\n    G();\n#endif\n  }\n}\n"
+        "#if X\nclass T { }\n#else\nclass U { void M() { } }\n#endif\n"
+    ) == {
+        "S": {"A()": [("B", 3), ("D", 5)], "Only()": [("D", 6)], "f": None,
+              "Body()": [("C", 10), ("E", 12), ("F", 14), ("G", 16)]},
+        "T": {}, "U": {"M()": []},
+    }
+
+
+def test_nested_ifs_are_read_in_every_branch():
+    assert _declared(
+        "class S {\r\n  # if A\r\n#if B\r\nint ab;\r\n#else\r\nint a_;\r\n#endif\r\n  # elif C\r\nint c;\r\n"
+        "  # else\r\n#if D\r\nint d;\r\n#else\r\nint e;\r\n#endif\r\n  # endif\r\nint f;\r\n}\r\n"
+    ) == {"S": dict.fromkeys(["ab", "f", "a_", "c", "d", "e"])}
+
+
+def test_a_branch_may_cut_through_a_declaration():
+    assert _declared(
+        "class S\n#if A\n  : B\n{\n  void M(int x) {\n#else\n  : C\n{\n  void M(string x) {\n#endif\n    N();\n  }\n}\n"
+    ) == {"S": {"M(int)": [("N", 11)], "M(string)": [("N", 11)]}}
+
+
+def test_a_partial_types_parts_and_an_else_in_a_string_are_read_once():
+    assert _declared(
+        "partial class S { void M() { X(); } }\npartial class S2 { }\n#if A\nclass T { }\n#else\nclass T { int t; }\n#endif\n"
+        "class V { string s = @\"\n#if A\n#else\n#endif\n\"; }\n"
+    ) == {"S": {"M()": [("X", 1)]}, "S2": {}, "T": {"t": None}, "V": {"s": None}}
+    raw_file = parse_source(b"partial class S { void M() { } }\npartial class S { int f; void N() { } }\n#if A\n#else\n#endif\n", "a.cs")
+    assert [[m.name for m in t.methods] + [f.name for f in t.fields] for t in raw_file.types] == [["M"], ["N", "f"]]
