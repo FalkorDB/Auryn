@@ -838,6 +838,9 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     if agents and config.agents:
         click.echo({
             None: "Restart your agent, then ask a structural question — it indexes the repo on first use.",
+            # The agent may not index it: a failed index can have registered the repo, and the
+            # session note then says that it has a graph.
+            "failed": "Index this repo first, as shown above. Then restart your agent and ask a structural question.",
             # Claude Code's hooks speak in a session that starts once the repo is registered: the
             # index registers it as its last step.
             "building": "Restart your agent once the index is done, then ask a structural question. A session "
@@ -849,7 +852,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             "no database": "Once the local database is installed, restart your agent, then ask a structural "
                            "question.",
         }[state if has_database else "no database"])
-        if state:
+        if state and state != "failed":
             click.echo("Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.")
 
 
@@ -1220,12 +1223,12 @@ def _plain(text: str) -> str:
     return _CONTROL_CHARACTERS.sub("", text.replace("\t", " "))
 
 
-def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None:
+def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str:
     """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
     say how it went. Returns "ready" when an agent session started now finds the repo's graph,
     "empty" when the index found nothing to put in one, "building" when it was left before its end
-    was seen, and None when an index failed or couldn't be started, with the command to run by hand:
-    the install itself has succeeded by now, so this never raises.
+    was seen, and "failed" when an index failed or couldn't be started, with the command to run by
+    hand: the install itself has succeeded by now, so this never raises.
 
     `new_backend` says this install changed the backend. The registry is the machine's and a graph
     is the database's, so a registered repo's graph is then in the database used before: its resync
@@ -1246,7 +1249,7 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None
     except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
         click.echo(f"Could not start {'resyncing' if resync else 'indexing'} {folder} "
                    f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
-        return "ready" if resync else None  # a repo whose graph is here has it, resynced or not
+        return "ready" if resync else "failed"  # a repo whose graph is here has it, resynced or not
     log = index_log_path()
     if resync:
         click.echo(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
@@ -1285,10 +1288,10 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str | None
 
 
 def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str,
-                 registered_before: bool = False) -> str | None:
+                 registered_before: bool = False) -> str:
     """Say how the index of `repo` that `install` followed to its end went, from its output in
     `lines`. Returns "ready" when it left the repo with a graph, "empty" when it found nothing to
-    index, None when it failed before that.
+    index, "failed" when it failed before that.
 
     An index registers the repo as its last step, so the registration says it got there. A repo
     that was registered before the run (`registered_before`: its graph is being built in another
@@ -1323,7 +1326,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         for line in errors or lines[-3:]:
             click.echo(f"  {line}", err=True)
         click.echo(again, err=True)
-        return None
+        return "failed"
     # By the folder that was indexed: from a linked worktree that is its main checkout (see
     # lifecycle.index_command), the folder the line before the wait named.
     click.echo(f"Nothing to index in {Path(folder).name}: no files in a language Auryn can read." if empty

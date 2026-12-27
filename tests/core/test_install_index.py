@@ -53,6 +53,7 @@ _MARK = "index 0a1b2c"  # the mark of a stand-in index's run in the log (conftes
 _STILL_RUNNING = "Restart your agent once the index is done, then ask a structural question."
 _HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
 _NOTHING_INDEXED = "it indexes the repo on first use"
+_INDEX_FIRST = "Index this repo first, as shown above. Then restart your agent and ask a structural question.\n"
 _NO_DATABASE_YET = "Once the local database is installed, restart your agent, then ask a structural question.\n"
 _NOT_PURGED = ("Git information is off from now on. What the local database's graphs already hold was not removed, as "
                "that needs the database: each graph loses it the next time it is indexed or resynced, and "
@@ -463,7 +464,7 @@ def test_after_a_change_of_backend_a_run_that_fails_is_a_failed_index(tmp_path, 
     assert result.exit_code == 0, result.output
     assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
     assert f"Run it again with:  {_shown('sync', '--deep', 'inline', str(repo))}\n" in result.output
-    assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+    assert _INDEX_FIRST in result.output and "Indexed shop" not in result.output
 
 
 def test_after_a_change_of_backend_a_run_that_cannot_start_leaves_no_graph_to_ask_about(tmp_path, monkeypatch):
@@ -481,7 +482,7 @@ def test_after_a_change_of_backend_a_run_that_cannot_start_leaves_no_graph_to_as
     assert result.exit_code == 0, result.output
     assert f"Could not start indexing {repo} (OSError: Resource temporarily unavailable)" in result.output
     assert _shown("sync", "--deep", "inline", str(repo)) in result.output
-    assert _NOTHING_INDEXED in result.output and _HAS_A_GRAPH not in result.output
+    assert _INDEX_FIRST in result.output and _HAS_A_GRAPH not in result.output
 
 
 def test_a_backend_is_another_database_by_its_mode_or_its_server():
@@ -689,7 +690,7 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     else:
         assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
         assert "  Traceback (most recent call last):\n    ...\n  ConnectionError: Connection refused\n" in result.output
-        assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+        assert _INDEX_FIRST in result.output and "Indexed shop" not in result.output
     assert "--- index" not in result.output  # the run's mark is for a reader of the log
 
 
@@ -735,7 +736,7 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
     assert "Totals:" not in result.output and "See the error above" not in result.output
     command = ("sync", "--deep", "inline", str(repo)) if registered_before else ("ingest", "dir", str(repo))
     assert f"Run it again with:  {_shown(*command)}\n" in result.output
-    assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
+    assert _INDEX_FIRST in result.output and "Indexed shop" not in result.output
     assert _HAS_A_GRAPH not in result.output
 
 
@@ -762,7 +763,7 @@ def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypa
     assert f"Could not start {doing} {repo} (OSError: Resource temporarily unavailable)" in result.output
     assert (_shown("sync", str(repo)) if registered else _shown("ingest", "dir", str(repo))) in result.output
     assert (_HAS_A_GRAPH in result.output) == registered
-    assert (_NOTHING_INDEXED in result.output) == (not registered)  # nothing was started, and there is no graph
+    assert (_INDEX_FIRST in result.output) == (not registered)  # nothing was started, and there is no graph
 
 
 def test_the_live_line_is_drawn_on_a_terminal_only(monkeypatch):
