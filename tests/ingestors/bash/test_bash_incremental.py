@@ -139,6 +139,40 @@ CASES: list[Case] = [
     Case("add_newly_satisfied_no_source",  # PLACEHOLDER-SAT: define zeta in lib; orphan.sh (no source) must re-bind
          lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nzeta() {\n    printf z\n}\n"),
          ChangeSet(modified=[_LIB])),
+    # A call takes the first definition in id order: one added ahead takes over the callers (util).
+    Case("add_file_with_earlier_definition",
+         lambda r: _write(r, {"src/a.sh": "helper() {\n    printf a\n}\n"}),
+         ChangeSet(added=["src/a.sh"])),
+    Case("add_earlier_definition_to_a_file",
+         lambda r: (r / "src/a.sh").write_text("helper() {\n    printf a\n}\n"),
+         ChangeSet(modified=["src/a.sh"]), {"src/a.sh": "other() {\n    printf a\n}\n"}),
+    Case("remove_earlier_definition",
+         lambda r: (r / "src/a.sh").unlink(),
+         ChangeSet(deleted=["src/a.sh"]), {"src/a.sh": "helper() {\n    printf a\n}\n"}),
+    Case("add_later_definition",  # changes nothing for the callers
+         lambda r: _write(r, {"src/z.sh": "helper() {\n    printf z\n}\n"}),
+         ChangeSet(added=["src/z.sh"])),
+    Case("wrapper_named_as_its_callee",  # `ls` in `ls()` is a self-call (no edge) until a.sh defines ls
+         lambda r: _write(r, {"src/a.sh": "ls() {\n    printf a\n}\n"}),
+         ChangeSet(added=["src/a.sh"]), {"src/wrap.sh": "ls() {\n    ls -G\n}\n"}),
+    # `source` is matched against the file list: a file that comes or goes can change what it means.
+    Case("add_sourced_file",
+         lambda r: _write(r, {"src/late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["src/late.sh"]), {"src/user.sh": "source ./late.sh\n"}),
+    Case("add_better_match_for_a_source",
+         lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["late.sh"]), {"src/user.sh": "source ./late.sh\n", "src/late.sh": "one() {\n    printf 1\n}\n"}),
+    Case("better_match_for_a_source_that_was_its_own_file",  # sourcing itself left no edge
+         lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["late.sh"]), {"src/late.sh": "source ./late.sh\n"}),
+    Case("second_file_makes_a_basename_ambiguous",
+         lambda r: _write(r, {"b/late.sh": "two() {\n    printf 2\n}\n"}),
+         ChangeSet(added=["b/late.sh"]), {"src/user.sh": "source /opt/late.sh\n", "a/late.sh": "one() {\n    printf 1\n}\n"}),
+    Case("removed_file_makes_a_basename_unique",
+         lambda r: (r / "b/late.sh").unlink(),
+         ChangeSet(deleted=["b/late.sh"]),
+         {"src/user.sh": "source /opt/late.sh\n", "a/late.sh": "one() {\n    printf 1\n}\n",
+          "b/late.sh": "two() {\n    printf 2\n}\n"}),
 ]
 
 

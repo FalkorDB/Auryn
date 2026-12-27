@@ -29,7 +29,7 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.graph_client import (
-    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
+    SHARED_NODE_LABEL, GraphWriter, _owned_by, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
     write_chunked,
 )
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -519,15 +519,16 @@ def incremental_sync(
         if tid.startswith("extern://") and to_label in spec.node_labels:
             orphan_candidates.add((tid, to_label))
     with phase("write"):
+        from auryn.core.linkage import collect_linkages, reconcile_linkages, release_linkages
+
+        demoted = release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         writer.apply_delta(delta)
         # Cross-repo reconciliation (ADR 0004): heal placeholder<->definer pairs among the
         # linkages this resync touched -- so a save/commit that adds a cross-repo call binds it,
         # and one that removes the last such call lets the placeholder fall away. Targeted index
         # seeks over the emit-set linkages, no scan.
-        from auryn.core.linkage import collect_linkages, reconcile_linkages
-
         reals, placeholders = collect_linkages(target_items)
-        reconcile_linkages(writer, reals, placeholders)
+        reconcile_linkages(writer, reals, placeholders + demoted)
         # Reclaim placeholders no edge points at anymore (see _reclaim_orphans): keeps
         # incremental == full recompute for `extern://` nodes, which a scoped diff can't see.
         reclaimed = _reclaim_orphans(writer, orphan_candidates)
@@ -704,7 +705,7 @@ def incremental_sync_authored(
     if spec.satisfied_linkage_keys is not None:
         satisfied = spec.satisfied_linkage_keys([r for _, r in parsed])
         seen = {scope_key_for(p) for p in all_emit_paths}
-        cand_files = _placeholder_caller_files(writer, spec, satisfied)
+        cand_files = _placeholder_caller_files(writer, spec, proj_id, satisfied)
         extra = [
             key_to_path[scope_id_to_key[f]] for f in cand_files
             if f in scope_id_to_key and scope_id_to_key[f] in key_to_path
@@ -842,18 +843,27 @@ def incremental_sync_authored(
             orphan_candidates.add((tid, to_label))
 
     with phase("write"):
-        from auryn.core.linkage import collect_linkages, demote_node, reconcile_linkages
+        from auryn.core.linkage import (
+            collect_linkages, demote_node, reconcile_linkages, referenced_from_outside, release_linkages,
+        )
 
+        gone_children = _nested_children(writer, spec, [nid for nid, _ in gone])  # before a demotion moves edges
         # Demote-before-delete: a linkable node being removed that still has cross-repo inbound refs
         # is re-materialized as its placeholder first (FalkorDB drops all edges on node delete). The
         # returned linkage feeds reconcile -- a THIRD repo may define the symbol, so the consumer
         # folds onto that real definition rather than the fresh placeholder.
+        linkable: dict[str, list[str]] = {}
+        for nid, lbl in gone:
+            if lbl in spec.linkable_labels:
+                linkable.setdefault(lbl, []).append(nid)
         demoted = [
-            lk for nid, lbl in gone if lbl in spec.linkable_labels
+            lk for lbl, nids in linkable.items()
+            for nid in sorted(referenced_from_outside(writer, proj_id, lbl, nids, spec.child_sep))
             for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep)] if lk
         ]
-        for nid, _lbl in gone:
-            removed_nodes += _delete_node_subtree(writer, spec, nid)
+        demoted += release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
+        _delete_by_id(writer, [nid for nid, _ in gone] + gone_children)
+        removed_nodes += len(gone)
         writer.apply_delta(delta)  # file-local removals, edge deltas, upserts (gone parents already gone -> no-op)
         reals, placeholders = collect_linkages(target_items)
         reconcile_linkages(writer, reals, placeholders + demoted)
@@ -878,6 +888,11 @@ def incremental_sync_authored(
         files_cached=len(path_to_hash) - len(emit_raws),
         broken_files=broken_files,
     )
+
+
+def _updated_nodes(delta, cur_nodes: dict) -> list[GraphNode]:
+    """The nodes of `delta` the graph already holds (their content changed)."""
+    return [n for n in delta.nodes_to_upsert if node_key(n) in cur_nodes]
 
 
 def _defined_nodes(writer: GraphWriter, spec: ScopedSpec, file_ids: list[str], rels=None) -> list[tuple[str, str]]:
@@ -1037,25 +1052,40 @@ def _caller_files(writer: GraphWriter, spec: ScopedSpec, symbols_by_label: dict[
     return out
 
 
-def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, satisfied_keys: set[str]) -> set[str]:
-    """File ids of files that reference an `extern://` placeholder whose linkage a just-parsed emit
-    file now satisfies (bare-name resolution has no dependency edge for the standard closures).
-    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label."""
+def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, proj_id: str,
+                              satisfied_keys: set[str]) -> set[str]:
+    """File ids of files that link to a symbol whose linkage a just-parsed emit file now satisfies
+    (bare-name resolution has no dependency edge for the standard closures): an `extern://`
+    placeholder, or ANOTHER project's definition that placeholder was folded into (ADR 0004) -- a
+    full resolve binds both to this project's own definition instead. A link is a reference from a
+    symbol the file defines (`CALLS`) or the file's own declaration (`DECLARES` a prototype).
+    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label; this project's own
+    definitions of the key are left out, so only a placeholder or a foreign definer is followed."""
     if not satisfied_keys or not spec.provenance_rels:
         return set()
     rel = "|".join(spec.symbol_ref_rels)
     prov = "|".join(spec.provenance_rels)
     ks = list(satisfied_keys)
+    theirs: tuple[str, ...] | None = None  # projects whose name continues this one's: looked up only if needed
     out: set[str] = set()
     for label in spec.linkable_labels:  # placeholders wear a linkable label (linkage_key indexed)
-        rows = ro_rows_chunked(
-            writer,
-            f"MATCH (x)-[:{rel}]->(p:{label}) WHERE p.linkage_key IN $ks AND p.resolved = false "
-            f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
-            {"ks": ks},
-            "ks",
-        )
-        out |= {str(r[0]) for r in rows}
+        targets = []
+        for pid, resolved in ro_rows_chunked(
+            writer, f"MATCH (p:{label}) WHERE p.linkage_key IN $ks RETURN p.id, p.resolved", {"ks": ks}, "ks",
+        ):
+            pid = str(pid)
+            if resolved is not False and _owned_by(pid, (proj_id,)):
+                if theirs is None:
+                    theirs = writer._nested_projects(proj_id)
+                if not _owned_by(pid, theirs):
+                    continue  # this project's own definition: nothing to rebind
+            targets.append(pid)
+        if not targets:
+            continue
+        for query in (f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (x)-[:{rel}]->(p) "
+                      f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
+                      f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (fr:File)-[:{prov}]->(p) RETURN DISTINCT fr.id"):
+            out |= {str(r[0]) for r in ro_rows_chunked(writer, query, {"ids": targets}, "ids")}
     return out
 
 
@@ -1474,18 +1504,29 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
     return removed
 
 
-def _delete_node_subtree(writer: GraphWriter, spec: ScopedSpec, node_id: str) -> int:
-    """DETACH DELETE a program-global node AND its nested children (Parameters/Fields), which key
-    under ``node_id + child_sep``. The node itself is a point delete; children are a range delete
-    bounded by the child separator, so a sibling that merely shares a name prefix (``Point`` vs
-    ``PointOther``) is never swept. FalkorDB drops the node's edges on delete."""
-    clo, chi = node_id + spec.child_sep, node_id + spec.child_sep + chr(0xFFFF)
-    for label in spec.node_labels:
-        writer.query(
-            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi {detach_delete()}", {"lo": clo, "hi": chi}
-        )
-    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) {detach_delete()}", {"id": node_id})
-    return 1
+def _nested_children(writer: GraphWriter, spec: ScopedSpec, node_ids: list[str]) -> list[str]:
+    """Ids of this language's nodes nested in these program-global ones (Parameters, Fields, a type's
+    members), which key under ``node_id + child_sep``. Read along the edges out of them, one query per level of nesting for
+    all of them at once: an id range per node and label cost thousands of queries on a large hop, and can't
+    be batched (a range bound that comes from an UNWIND row isn't an index seek -- it scans the label)."""
+    found: dict[str, None] = {}
+    seen, level = set(node_ids), list(node_ids)
+    while level:
+        rows = ro_rows_chunked(
+            writer,
+            f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id IN $ids MATCH (p)-->(c) "
+            "WHERE c.id STARTS WITH p.id + $sep AND any(l IN labels(c) WHERE l IN $labels) RETURN DISTINCT c.id",
+            {"ids": level, "sep": spec.child_sep, "labels": list(spec.node_labels)}, "ids")
+        level = [c for (c,) in rows if c not in seen]
+        seen.update(level)
+        found.update(dict.fromkeys(level))
+    return list(found)
+
+
+def _delete_by_id(writer: GraphWriter, node_ids: list[str]) -> None:
+    """DETACH DELETE exactly these nodes."""
+    write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids {detach_delete()}",
+                  {"ids": list(dict.fromkeys(node_ids))}, "ids")
 
 
 def _reclaim_orphaned_aggregation(writer: GraphWriter, spec: ScopedSpec, agg_nodes) -> int:
@@ -1513,17 +1554,15 @@ def _reclaim_orphaned_aggregation(writer: GraphWriter, spec: ScopedSpec, agg_nod
             {"ids": ids_},
             "ids",
         )
-        for (nid,) in rows:
-            # Point-delete by EXACT id -- NOT _delete_node_subtree. An aggregation node's real
-            # children (its packages/types) are reclaimed independently this sync (types via the
-            # `gone` sweep, sub-aggregations via their own refcount), so a subtree delete is
-            # unnecessary here. Worse, _delete_node_subtree's `.`-child range [id., id.￿) would
-            # sweep a dot-prefixed SIBLING: reclaiming Module `api` would delete the still-live
-            # `api.v2` (its id starts with `api.`). Unlike the package prefix chain -- where a parent
-            # keeps a File-DEFINES refcount while any descendant has files -- sibling modules are
-            # independent, so `api` can orphan while `api.v2` lives.
-            writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) DETACH DELETE n", {"id": str(nid)})
-            removed += 1
+        # Exactly these ids, NOT their _nested_children. An aggregation node's real children (its
+        # packages/types) are reclaimed independently this sync (types via the `gone` sweep,
+        # sub-aggregations via their own refcount). Worse, following its ids down would take a
+        # dot-prefixed node along: reclaiming Module `api` could delete the still-live `api.v2`.
+        # Unlike the package prefix chain -- where a parent keeps a File-DEFINES refcount while any
+        # descendant has files -- sibling modules are independent, so `api` can orphan while `api.v2` lives.
+        write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids DETACH DELETE n",
+                      {"ids": [str(nid) for (nid,) in rows]}, "ids")
+        removed += len(rows)
     return removed
 
 
