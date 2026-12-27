@@ -1,7 +1,7 @@
-"""Share a code graph by its RDB file.
+"""Share a code graph by its Valkey RDB file.
 
-A FalkorDB graph *is* a Redis RDB (the local/embedded backend persists to ``store.db``; a remote
-server writes ``dump.rdb`` on SAVE/BGSAVE). So making a graph portable is not a bespoke exporter --
+A FalkorDB graph *is* a Valkey RDB (the local/embedded backend persists to ``store.db``; a remote
+Valkey server writes ``dump.rdb`` on SAVE/BGSAVE). So making a graph portable is not a bespoke exporter --
 it's a flush + file copy. Unlike a JSON/GraphML export, the RDB carries the **whole** graph: vector
 and full-text indexes, embeddings, and every node/edge property, and it loads instantly with no
 re-ingest (verified: copy a ``store.db`` into a fresh ``AURYN_HOME`` and ``auryn list`` shows
@@ -11,7 +11,7 @@ Caveats worth stating to a user:
 - Consuming an RDB needs a FalkorDB (or the bundled embedded) backend -- it is not zero-service the
   way Graphify's plain ``graph.json`` is.
 - The RDB is binary: shareable/committable, but not text-diffable in a PR.
-- RDB format is FalkorDB/redis-version sensitive; export and import with compatible versions.
+- RDB format is FalkorDB/Valkey-version sensitive; export and import with compatible versions.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-_RDB_MAGICS = (b"REDIS", b"VALKE")
+_RDB_MAGIC = b"VALKE"
 
 
 def _config_get(conn, key: str) -> str:
@@ -88,8 +88,8 @@ def import_graph(src: str | Path, db_path: str | Path) -> Path:
     if not src.exists():
         raise FileNotFoundError(src)
     with src.open("rb") as fh:
-        if fh.read(5) not in _RDB_MAGICS:
-            raise ValueError(f"{src} is not a Redis/Valkey RDB file (bad magic); refusing to import it")
+        if fh.read(len(_RDB_MAGIC)) != _RDB_MAGIC:
+            raise ValueError(f"{src} is not a Valkey RDB file (bad magic); refusing to import it")
     dst = Path(db_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)

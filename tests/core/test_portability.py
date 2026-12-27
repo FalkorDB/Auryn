@@ -17,7 +17,7 @@ def test_export_produces_a_loadable_rdb(falkordb_connection, graph, tmp_path):
     except FileNotFoundError:
         pytest.skip("backend RDB not on this filesystem (remote server) -- export needs a local RDB")
     assert out == dest and dest.exists()
-    assert dest.read_bytes()[:5] in (b"REDIS", b"VALKE")  # a genuine Redis/Valkey RDB, not an ad-hoc dump
+    assert dest.read_bytes()[:5] == b"VALKE"  # a genuine Valkey RDB, not an ad-hoc dump
     assert dest.stat().st_size > 0
 
 
@@ -36,10 +36,10 @@ def test_export_waits_for_a_background_save_the_server_is_running(tmp_path):
             return [args[2], str(tmp_path) if args[2] == "dir" else "dump.rdb"]
 
     conn = Conn()
-    (tmp_path / "dump.rdb").write_bytes(b"REDIS0011")
+    (tmp_path / "dump.rdb").write_bytes(b"VALKE0011")
     client = type("C", (), {"connection": conn})()
     out = portability.export_graph(client, tmp_path / "out.rdb")
-    assert conn.calls == 3 and out.read_bytes() == b"REDIS0011"
+    assert conn.calls == 3 and out.read_bytes() == b"VALKE0011"
 
 
 def test_export_gives_up_when_the_background_save_outlasts_the_wait():
@@ -66,16 +66,8 @@ def test_export_raises_other_save_errors(tmp_path):
 
 def test_import_copies_a_valid_rdb_into_the_target_db_path(tmp_path):
     src = tmp_path / "src.rdb"
-    src.write_bytes(b"REDIS0011" + b"\x00" * 32)
-    dst = tmp_path / "home" / "store.db"  # parent doesn't exist yet -- import must create it
-    out = portability.import_graph(src, dst)
-    assert out == dst and dst.read_bytes() == src.read_bytes()
-
-
-def test_import_accepts_a_valkey_rdb(tmp_path):
-    src = tmp_path / "src.rdb"
     src.write_bytes(b"VALKE0011" + b"\x00" * 32)
-    dst = tmp_path / "home" / "store.db"
+    dst = tmp_path / "home" / "store.db"  # parent doesn't exist yet -- import must create it
     out = portability.import_graph(src, dst)
     assert out == dst and dst.read_bytes() == src.read_bytes()
 
@@ -83,8 +75,15 @@ def test_import_accepts_a_valkey_rdb(tmp_path):
 def test_import_rejects_a_non_rdb_file(tmp_path):
     bad = tmp_path / "graph.json"
     bad.write_text('{"nodes": [], "edges": []}')
-    with pytest.raises(ValueError, match="not a Redis/Valkey RDB"):
+    with pytest.raises(ValueError, match="not a Valkey RDB"):
         portability.import_graph(bad, tmp_path / "store.db")
+
+
+def test_import_rejects_a_redis_rdb(tmp_path):
+    src = tmp_path / "legacy.rdb"
+    src.write_bytes(b"REDIS0011" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="not a Valkey RDB"):
+        portability.import_graph(src, tmp_path / "store.db")
 
 
 def test_import_missing_source_raises(tmp_path):
