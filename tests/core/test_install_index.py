@@ -864,6 +864,35 @@ def test_a_repo_whose_language_plugin_is_missing_is_told_which_one(tmp_path, mon
                 f"Install it yourself:  {by_hand}\nRun it again with:  {_shown(*again)}\n") in result.output
 
 
+@pytest.mark.parametrize("filters, include_deps, missing", [
+    ((), False, ["auryn-go"]),
+    ((("exclude_suffixes", (".go",)),), False, []),
+    ((("exclude_dirs", ("cmd",)),), False, []),
+    ((("include_dirs", ("docs",)),), False, []),
+    ((), True, ["auryn-go", "auryn-rust"]),
+    (None, None, ["auryn-go"]),  # registered before Auryn kept them
+], ids=["no filter", "without .go files", "without their folder", "only another folder", "with dependencies",
+        "nothing on record"])
+def test_a_plugin_is_missing_only_for_files_the_repos_index_covers(tmp_path, monkeypatch, filters, include_deps, missing):
+    """The rebuild after a change of backend is a `sync`: it covers the files the repo was registered
+    with, by its filters and its dependency setting. The look for a missing plugin covers the same
+    ones, so Go files that were kept out on purpose ask for no Go plugin."""
+    from auryn.core import ingest
+
+    repo = _repo(tmp_path / "shop")
+    for name in ("cmd/main.go", "docs/guide.md", "node_modules/fast/lib.rs"):
+        (repo / name).parent.mkdir(parents=True)
+        (repo / name).write_text("the shop\n")
+    (repo / ".gitignore").write_text("node_modules/\n")
+    register_repo(RepoRegistration(local_dir=str(repo), filters=filters, include_deps=include_deps))
+    monkeypatch.delenv("AURYN_INGEST_DEPS", raising=False)
+    monkeypatch.setattr(ingest, "discover_git_languages",
+                        lambda: {"python": SimpleNamespace(language="python", file_suffixes=(".py",))})
+
+    assert ingest.missing_plugins(str(repo)) == missing
+    assert "AURYN_INGEST_DEPS" not in os.environ
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypatch, registered):
     """A start that fails leaves the install done too: exit code 0, the agent on record, and the

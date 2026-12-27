@@ -1383,10 +1383,18 @@ def _unclaimed_suffixes(source: Source, target_sha: str, languages: dict[str, Gi
 
 def missing_plugins(root) -> list[str]:
     """The catalog packages that read files of the git work tree at `root` and are not installed: what
-    an ingest of it left out, with auto-install off or after a failed one."""
+    the last ingest of it left out, with auto-install off or after a failed one. It covers the files
+    that ingest did: the file filters and the dependency setting are the ones on record for the repo,
+    as in a `sync`. A file kept out on purpose needs no plugin."""
     from auryn.core import plugins
+    from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
+    from auryn.core.source_filter import SourceFilter
 
-    unclaimed = _unclaimed_suffixes(WorkingTreeSource(root), "", discover_git_languages())
+    reg = get_repo(str(root))
+    file_filter = SourceFilter.build(**((reg.ingest_filters() or {}) if reg else {}))
+    with ingest_deps_override(reg.include_deps if reg else None):
+        unclaimed = _unclaimed_suffixes(WorkingTreeSource(root, file_filter=file_filter), "", discover_git_languages())
     return sorted(plugins.packages_for_suffixes(unclaimed))
 
 
