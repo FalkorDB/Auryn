@@ -131,13 +131,16 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     index = resolution.GraphIndex()
     name_list = list(names)
 
-    for path, mid, is_script in writer.ro_query(
-        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script", {"lo": lo, "hi": hi}
+    for path, mid, is_script, values in writer.ro_query(
+        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script, m._value_names",
+        {"lo": lo, "hi": hi},
     ).result_set:
         if not excluded(mid):
             index.module_by_key[posixpath.normpath(path)] = mid
             if is_script is not False:  # None: written before this property, so a file that may be one
                 index.scripts.add(mid)
+            if values:
+                index.values[mid] = set(values)
 
     if not name_list:
         return index
