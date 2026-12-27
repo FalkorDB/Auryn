@@ -76,7 +76,7 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 6
+_PARSE_CACHE_VERSION = 7  # 7: methods' and types' lines
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver

@@ -524,7 +524,7 @@ would read as gone.
 ```toml
 [[runner]]
 name = "flow"
-kind = "command"                         # or pytest | go | cargo | jest | vitest | maven | gradle (then `command` replaces the tool)
+kind = "command"                         # or pytest | go | cargo | jest | vitest | maven | gradle (then `command` replaces the tool) | dotnet (below)
 root = "tests/flow"
 list = "python -m RLTest --list"         # prints one test id per line
 run = "./run_one.sh {id} {coverage_out}" # runs one test, writes its coverage (lcov | cobertura | go)
@@ -535,6 +535,40 @@ always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the
 docs = ["tests/test_docstrings.py"]      # optional: tests `tests-for` selects when a docstring or a comment changes
 tests = ["tests/flow/test_*.py"]         # optional: for a runner whose test ids are files, the files that are its tests
 ```
+
+A **.NET** suite (xUnit v3 on Microsoft.Testing.Platform) is a `dotnet` runner. It names its test
+projects: globs of project files, or of folders holding them, from the runner's root:
+
+```toml
+[[runner]]
+name = "unit"
+kind = "dotnet"
+projects = ["test/*.Tests"]              # the test projects (a folder stands for its project files)
+exclude = ["test/Slow.Tests"]            # optional: projects the globs match that this runner leaves out
+args = "--max-threads 1"                 # optional: more arguments for each test application
+build = true                             # default: `dotnet build` each project first
+jobs = 4                                 # test classes at a time; 1 for a suite that shares a database
+timeout = 1800                           # seconds per test class
+```
+
+It builds each project (`dotnet build`, with the `dotnet` on `PATH`), lists its tests
+(`--list-tests`), then runs **each test class alone**, in a process of its own (`dotnet exec` of the
+built application with `--filter-class`, the project's own `TestingPlatformCommandLineArguments` and
+`args`), with a JUnit report (`--report-xunit-junit`). Before the runs, a small instrumenter of
+Auryn's (Mono.Cecil, built once with the project's SDK into `~/.auryn/cache/dotnet`) rewrites the
+project's assemblies that have symbols (a `.pdb`) and sources in the repository so that each method
+notes that it ran; a startup hook (`DOTNET_STARTUP_HOOKS`) writes which, when the process ends, its
+child processes too. The assemblies are put back afterwards. A test is a **class**, by its file:
+`test/Foo.Tests/BarTest.cs::BarTest` (`::Outer::Inner` for a nested class; a partial class by the
+file named after it). Its coverage is everything its process ran: its fixtures, and what the process
+sets up once (a cache, a singleton), so no other class's order matters. A test method an abstract
+base class defines runs, and is selected, under each class that extends it; a new or changed one
+(`[Fact]`, `[Theory]` and xUnit's own kinds of fact such as `[ConditionalFact]`, `[Test]`,
+`[TestMethod]`) selects those classes, whatever the coverage saw, and so does a new constructor,
+`Dispose` or `InitializeAsync` of a base class. A class some of whose tests didn't run (skipped, or
+filtered out by the project's own arguments, such as another platform's tests) runs on every change,
+as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
+(VSTest projects and other frameworks are not yet).
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
 test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
