@@ -226,15 +226,16 @@ def _ask_note(agent: str) -> str:
     )
 
 
-def note(root: Path, agent: str | None = None) -> str:
+def note(agent: str | None = None) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex and Copilot have their own."""
+    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex and Copilot have their own.
+    Like theirs it leaves out the folder's name (see _ask_note)."""
     if agent in ASK_AGENTS:
         return _ask_note(agent)
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
-        f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
+        f"[auryn] This repository has an Auryn code graph. Before your first Grep, Glob or source-file "
         f"read for ANY codebase question (editing included), find the node with mcp__auryn__locate "
         f"(or mcp__auryn__search_code), then explore from its id with mcp__auryn__related "
         f"(callers/callees, sub/supertypes, change-impact; direction in/out, max_depth for transitive); "
@@ -283,9 +284,8 @@ def session_start(stdin_text: str = "", agent: str | None = None) -> str:
     could have one, else ''. Never raises."""
     try:
         cwd = _session_cwd(stdin_text)
-        found = registered_graph(cwd)
-        if found:
-            return note(found[0], agent)
+        if registered_graph(cwd):
+            return note(agent)
         return build_note(agent) if _has_code_to_index(cwd) else ""
     except Exception:
         return ""

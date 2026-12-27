@@ -1988,7 +1988,7 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
 
     assert result.exit_code == 0, result.output
     said = session_hook.session_start(session)
-    assert said.startswith("[auryn] shop has an Auryn code graph."), [ran.output for _, ran in runs]
+    assert said.startswith("[auryn] This repository has an Auryn code graph."), [ran.output for _, ran in runs]
     [(args, indexed)] = runs
     assert args == ["ingest", "dir", str(repo)] and indexed.exit_code == 0, indexed.output
     assert graph.ro_query("MATCH (f:Function {name: 'charge'}) RETURN count(f)").result_set == [[1]]

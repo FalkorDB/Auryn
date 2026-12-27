@@ -3186,7 +3186,7 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
             deep_failed.append(lang["language"])
             line += "  [deep: FAILED -> shallow]"
             if lang.get("deep_error"):  # not known here for a background pass
-                line += "  " + " ".join(lang["deep_error"].split())
+                line += "  " + _plain(" ".join(lang["deep_error"].split()))
         elif ds and ds != "inline":  # inline success is the norm; surface async/background/off/skipped
             line += f"  [deep: {ds}]"
         click.echo(line)
