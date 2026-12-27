@@ -3,6 +3,7 @@ on tiny projects, one per runner kind (each skipped when its toolchain is missin
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,8 +11,10 @@ import sys
 import textwrap
 import time
 
+from pathlib import Path
+
 import pytest
-from auryn.core import test_collect
+from auryn.core import auryn_select, test_collect
 
 
 def _write(root, files):
@@ -213,6 +216,48 @@ def test_family_times_need_every_listed_case():
     assert test_collect._family_times(["x", "x"], [("x", 1.0), ("x", 2.0)]) == {"x": 3.0}
 
 
+def test_pytest_credits_a_shared_line_to_every_test_that_runs_it(tmp_path, monkeypatch):
+    """coverage.py's sys.monitoring core (Python 3.14's default, or a project's COVERAGE_CORE)
+    records a line once: only the first test running it would be credited."""
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("COVERAGE_CORE", "sysmon")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def one():\n    return 1\n",
+        "tests/test_lib.py": """\
+            from pkg.lib import one
+
+
+            def test_a():
+                assert one() == 1
+
+
+            def test_b():
+                assert one() == 1
+
+
+            def test_c():
+                assert one() == 1
+        """,
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
+    # coverage.py without its C extension: the Python tracer, which credits every test too
+    _write(tmp_path, {"shadow/coverage/tracer.py": "raise ImportError('no C tracer')\n"})
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "shadow"))
+    import coverage
+    (tmp_path / "shadow" / "coverage" / "__init__.py").write_text(
+        f"__path__ = [{os.path.dirname(coverage.__file__)!r}, {str(tmp_path / 'shadow' / 'coverage')!r}][::-1]\n"
+        f"exec(open({coverage.__file__!r}).read())\n")
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    for name in ("test_a", "test_b", "test_c"):
+        assert 2 in out.coverage[f"tests/test_lib.py::{name}"]["pkg/lib.py"], name
+
+
 def test_pytest_times_skip_skipped_cases_and_follow_the_ids_the_run_recorded(tmp_path, monkeypatch):
     pytest.importorskip("pytest_cov")
     monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
@@ -293,7 +338,7 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
                 assert two() == 2
         """,
     })
-    os.environ.pop("AURYN_KEEP_TESTS", None)
+    os.environ.pop("AURYN_TESTS_FILE", None)
     sel = {"tests/test_lib.py::test_two", "tests/test_lib.py::gone"}
     runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable,
                                  want=test_collect._wanted(sel), subset=True)
@@ -302,6 +347,50 @@ def test_pytest_subset_runs_only_the_tests_asked_for(tmp_path):
     assert len(out.listed) == 3                                   # all listed
     assert sorted(out.coverage) == ["tests/test_lib.py::test_two[1]", "tests/test_lib.py::test_two[2]"]
     assert out.failed == []
+
+
+def test_keep_plugin_keeps_only_the_tests_asked_for_in_a_bracketed_directory(tmp_path):
+    test = """\
+        import pytest
+
+
+        @pytest.mark.parametrize("x", ["1", "a::b"])
+        def test_one(x):
+            pass
+
+
+        @pytest.mark.parametrize("x", ["1", "a::b"])
+        def test_other(x):
+            pass
+    """
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
+        "auryn_select.py": Path(auryn_select.__file__).read_text(), "keep.txt": "tests/[one]/test_x.py::test_one[1]\n",
+        "tests/[one]/test_x.py": test, "tests/[two]/test_x.py": test,
+    })
+    def collected(**env):
+        base = {k: v for k, v in os.environ.items() if k not in (auryn_select.WHOLE_ENV, auryn_select.CASES_ENV)}
+        res = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "auryn_select"], cwd=tmp_path,
+                             env={**base, "PYTHONPATH": str(tmp_path), "AURYN_TESTS_FILE": str(tmp_path / "keep.txt"),
+                                  **env}, capture_output=True, text=True)
+        return [line for line in res.stdout.splitlines() if "::" in line] or res.stdout + res.stderr
+    # as `coverage collect --tests` runs it: a listed case keeps every case of its test
+    assert collected(**{auryn_select.WHOLE_ENV: "1"}) == ["tests/[one]/test_x.py::test_one[1]",
+                                                          "tests/[one]/test_x.py::test_one[a::b]"]
+    assert collected() == ["tests/[one]/test_x.py::test_one[1]"]  # as `tests-for` hands it on: that case
+
+
+@pytest.mark.parametrize("asked, rid, runs", [
+    ("tests/[one]/t.py::test_a", "tests/[one]/t.py::test_a[1]", True),
+    ("tests/[one]/t.py::test_a[1]", "tests/[one]/t.py::test_a[2]", True),   # the test's other cases too
+    ("tests/[one]/t.py::test_a[1]", "tests/[one]/t.py::test_b[1]", False),
+    ("tests/[one]/t.py::test_a[1]", "tests/[two]/t.py::test_a[1]", False),
+    ("t.py::test_ip", "t.py::test_ip[ff::aa:1::2]", True),                  # a parameter holding `::`
+    ("t.py::T::test_a", "t.py::T::test_a[x[0]]", True),
+    ("adds", "adds[1]", True),                                              # an id with no file
+])
+def test_wanted_matches_a_parameter_case_to_its_test(asked, rid, runs):
+    assert test_collect._wanted({asked})(rid) is runs
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
@@ -358,6 +447,373 @@ def test_pytest_xdist_records_each_test_apart(tmp_path, monkeypatch, capfd):
     assert 6 not in out.coverage["tests/test_lib.py::test_one"]["pkg/lib.py"]
     assert 6 in out.coverage["tests/test_lib.py::test_two"]["pkg/lib.py"]
     assert "of 3 tests" in capfd.readouterr().err
+
+
+# A fixture wider than a test sets up once, inside the first test needing it (#1207): its code is
+# every user's -- a bug there fails them all -- and tests-for selects by what each test covers.
+_SHARED_FIXTURES = {
+    "pytest.ini": "[pytest]\n",
+    "pkg/__init__.py": "",
+    "pkg/lib.py": "".join(f"def {n}():\n    return {i}\n\n\n" for i, n in enumerate(
+        ["make", "close", "inner", "klass", "xunit", "auto", "package", "plain", "unit", "broken", "dyn",
+         "over", "sess", "ind", "early", "skips"], 1)),
+    # make: L2, close: L6, inner: L10, klass: L14, xunit: L18, auto: L22, package: L26, plain: L30,
+    # unit: L34, broken: L38, dyn: L42, over: L46, sess: L50, ind: L54, early: L58, skips: L62
+    "tests/__init__.py": "",
+    "tests/test_mod.py": """\
+        import unittest
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module")
+        def mod():
+            yield lib.make()
+            lib.close()
+
+
+        @pytest.fixture(scope="module")
+        def inner():
+            return lib.inner()
+
+
+        @pytest.fixture(scope="module")
+        def outer(inner):
+            return inner
+
+
+        def test_first(mod):
+            pass
+
+
+        def test_second(mod):
+            pass
+
+
+        @pytest.mark.parametrize("x", [1, 2])
+        def test_param(mod, x):
+            pass
+
+
+        def test_outer_1(outer):
+            pass
+
+
+        def test_outer_2(outer):
+            pass
+
+
+        def test_plain():
+            lib.plain()
+
+
+        @pytest.mark.skip
+        def test_skipped(mod):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def broken():
+            lib.broken()
+            raise RuntimeError("setup fails")
+
+
+        def test_broken_1(broken):
+            pass
+
+
+        def test_broken_2(broken):  # gets the error pytest cached: no setup of its own
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def dyn_inner():
+            return lib.dyn()
+
+
+        @pytest.fixture(scope="module")
+        def dyn_outer(request):
+            return request.getfixturevalue("dyn_inner")
+
+
+        def test_dyn_1(dyn_outer):
+            pass
+
+
+        def test_dyn_2(dyn_outer):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def early():
+            return lib.early()
+
+
+        @pytest.fixture(scope="module")
+        def late(request):  # finds `early` set up already
+            return request.getfixturevalue("early")
+
+
+        def test_early(early):
+            pass
+
+
+        @pytest.fixture(scope="module")
+        def skipping():
+            lib.skips()
+            pytest.skip("not here")
+
+
+        def test_skipping_1(skipping):
+            pass
+
+
+        def test_skipping_2(skipping):  # the skip pytest cached
+            pass
+
+
+        def test_late_1(late):
+            pass
+
+
+        def test_late_2(late):
+            pass
+
+
+        @pytest.fixture
+        def ind(request):
+            lib.ind()
+            return request.param
+
+
+        @pytest.mark.parametrize("ind", [1], indirect=True, scope="module")
+        class TestIndirect:
+            def test_1(self, ind):
+                pass
+
+            def test_2(self, ind):
+                pass
+
+
+        class TestClassFixture:
+            @pytest.fixture(scope="class")
+            def klass(self):
+                return lib.klass()
+
+            def test_1(self, klass):
+                pass
+
+            def test_2(self, klass):
+                pass
+
+
+        class TestSetupClass:
+            @classmethod
+            def setup_class(cls):
+                lib.xunit()
+
+            def test_1(self):
+                pass
+
+            def test_2(self):
+                pass
+
+
+        class TestUnit(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                lib.unit()
+
+            def test_1(self):
+                pass
+
+            def test_2(self):
+                pass
+    """,
+    "tests/test_auto.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module", autouse=True)
+        def auto():
+            lib.auto()
+
+
+        def test_1():
+            pass
+
+
+        def test_2():
+            pass
+    """,
+    "tests/sub/__init__.py": "",
+    "tests/sub/conftest.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="package")
+        def package():
+            return lib.package()
+    """,
+    "tests/sub/test_pkg.py": "def test_1(package):\n    pass\n\n\ndef test_2(package):\n    pass\n",
+    # overriding a fixture and asking for it by its own name: both are the tests'
+    "tests/sub/test_over.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="module")
+        def package(package):
+            lib.over()
+            return package
+
+
+        def test_1(package):
+            pass
+
+
+        def test_2(package):
+            pass
+    """,
+    "tests/conftest.py": """\
+        import pytest
+        from pkg import lib
+
+
+        @pytest.fixture(scope="session")
+        def sess():
+            return lib.sess()
+    """,
+    "tests/test_sess.py": "def test_1(sess):\n    pass\n\n\ndef test_2(sess):\n    pass\n",
+    # overriding it without asking for it: the session's instance, still up, isn't this test's
+    "tests/test_sess_override.py": "import pytest\n\n\n@pytest.fixture\ndef sess():\n    return 0\n\n\n"
+                                   "def test_1(sess):\n    pass\n",
+}
+
+
+@pytest.fixture(scope="module")
+def shared_fixture_run(tmp_path_factory):
+    pytest.importorskip("pytest_cov")
+    root = tmp_path_factory.mktemp("shared-fixtures")
+    _write(root, _SHARED_FIXTURES)
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    return out
+
+
+def _lib_lines(out, test):
+    return out.coverage.get(test, {}).get("pkg/lib.py", set())
+
+
+@pytest.mark.parametrize("tests, line", [
+    (["tests/test_mod.py::test_first", "tests/test_mod.py::test_second"], 2),           # module fixture setup
+    (["tests/test_mod.py::test_first", "tests/test_mod.py::test_second"], 6),           # ... and its teardown
+    (["tests/test_mod.py::test_param[1]", "tests/test_mod.py::test_param[2]"], 2),      # parametrized users
+    (["tests/test_mod.py::test_outer_1", "tests/test_mod.py::test_outer_2"], 10),       # through another fixture
+    (["tests/test_mod.py::TestClassFixture::test_1", "tests/test_mod.py::TestClassFixture::test_2"], 14),
+    (["tests/test_mod.py::TestSetupClass::test_1", "tests/test_mod.py::TestSetupClass::test_2"], 18),
+    (["tests/test_mod.py::TestUnit::test_1", "tests/test_mod.py::TestUnit::test_2"], 34),  # unittest setUpClass
+    (["tests/test_auto.py::test_1", "tests/test_auto.py::test_2"], 22),                 # autouse module fixture
+    (["tests/sub/test_pkg.py::test_1", "tests/sub/test_pkg.py::test_2"], 26),           # conftest, package scope
+    (["tests/test_mod.py::test_broken_1", "tests/test_mod.py::test_broken_2"], 38),     # its setup failing
+    (["tests/test_mod.py::test_dyn_1", "tests/test_mod.py::test_dyn_2"], 42),           # asked for at run time
+    (["tests/test_mod.py::test_late_1", "tests/test_mod.py::test_late_2"], 58),         # ... set up before
+    (["tests/test_mod.py::test_skipping_1", "tests/test_mod.py::test_skipping_2"], 62), # its setup skipping
+    (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 46),         # an overriding fixture
+    (["tests/sub/test_over.py::test_1", "tests/sub/test_over.py::test_2"], 26),         # ... and the overridden
+    (["tests/test_sess.py::test_1", "tests/test_sess.py::test_2"], 50),                 # session scope
+    (["tests/test_mod.py::TestIndirect::test_1[1]", "tests/test_mod.py::TestIndirect::test_2[1]"], 54),
+], ids=["module", "module-teardown", "parametrized", "transitive", "class", "setup_class", "setUpClass",
+        "autouse", "package-conftest", "failing-setup", "getfixturevalue", "getfixturevalue-cached", "skipping-setup", "override", "overridden", "session",
+        "indirect-module-scope"])
+def test_pytest_a_shared_fixture_is_every_users_not_only_the_first(shared_fixture_run, tests, line):
+    for test in tests:
+        assert line in _lib_lines(shared_fixture_run, test), test
+
+
+def test_pytest_a_shared_fixture_is_not_credited_to_tests_not_using_it(shared_fixture_run):
+    out = shared_fixture_run
+    assert _lib_lines(out, "tests/test_mod.py::test_plain") == {30}
+    assert _lib_lines(out, "tests/test_mod.py::test_skipped") == set()   # skipped: needs none of it
+    assert {2, 6, 10} & _lib_lines(out, "tests/test_mod.py::TestClassFixture::test_1") == set()
+    assert 22 not in _lib_lines(out, "tests/test_mod.py::test_first")
+    assert 26 not in _lib_lines(out, "tests/test_auto.py::test_1")
+    assert 50 not in _lib_lines(out, "tests/test_sess_override.py::test_1")
+    assert 2 not in out.everywhere.get("pkg/lib.py", set())
+
+
+def test_pytest_tests_that_ran_only_a_fixture_every_test_uses_are_still_recorded(tmp_path):
+    """The tests' own files out of the coverage: all the repository code they ran is a fixture every
+    test used, kept once for all -- each test still ran, with nothing of its own."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n", ".coveragerc": "[run]\nomit = tests/*\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def boot():\n    return 1\n",
+        "tests/conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                             "@pytest.fixture(scope='session', autouse=True)\ndef boot():\n    lib.boot()\n",
+        "tests/test_a.py": "def test_0():\n    pass\n\n\ndef test_1():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]
+    assert {"tests/test_a.py::test_0", "tests/test_a.py::test_1"} <= set(out.coverage)
+
+
+def test_pytest_a_fixture_line_only_some_instances_ran_stays_with_their_tests(tmp_path):
+    """A parametrized session fixture every test uses: what both instances run is every test's, a
+    branch only one ran is the tests of that one -- and part of the suite says nothing of the rest."""
+    pytest.importorskip("pytest_cov")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def boot(x):\n    if x == 'a':\n        return 1\n    return 2\n",
+        "conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                       "@pytest.fixture(scope='session', params=['a', 'b'])\ndef boot(request):\n"
+                       "    return lib.boot(request.param)\n",
+        "tests/test_a.py": "def test_0(boot):\n    pass\n\n\ndef test_1(boot):\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]                    # the `if`: both instances ran it
+    assert {3, 4} & out.everywhere["pkg/lib.py"] == set()
+    for t in ("test_0", "test_1"):
+        assert out.coverage[f"tests/test_a.py::{t}[a]"]["pkg/lib.py"] == {3}
+        assert out.coverage[f"tests/test_a.py::{t}[b]"]["pkg/lib.py"] == {4}
+    # a part of the suite: its tests all using the fixture doesn't make it every test's
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1,
+                                 want=test_collect._wanted({"tests/test_a.py::test_0"}), subset=True)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 not in out.everywhere.get("pkg/lib.py", set())
+    assert {2, 3} <= out.coverage["tests/test_a.py::test_0[a]"]["pkg/lib.py"]
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_pytest_a_fixture_every_test_uses_is_kept_once_for_all(tmp_path, jobs):
+    """An autouse session fixture (one instance per xdist process) is code every test runs: kept
+    once, as import-time code is, rather than as COVERS of each test -- nor of the first alone."""
+    pytest.importorskip("pytest_cov")
+    if jobs > 1:
+        pytest.importorskip("xdist")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "pkg/__init__.py": "", "pkg/lib.py": "def boot():\n    return 1\n\n\ndef one():\n    return 2\n",
+        "conftest.py": "import pytest\nfrom pkg import lib\n\n\n"
+                       "@pytest.fixture(scope='session', autouse=True)\ndef boot():\n    lib.boot()\n",
+        "tests/test_a.py": "".join(f"from pkg import lib\n\n\ndef test_{i}():\n    lib.one()\n\n\n"
+                                   for i in range(4)),
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=jobs)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert 2 in out.everywhere["pkg/lib.py"]
+    for i in range(4):
+        assert out.coverage[f"tests/test_a.py::test_{i}"]["pkg/lib.py"] == {6}
 
 
 def test_pytest_xdist_refusing_changing_test_ids_falls_back_to_one_process(tmp_path, monkeypatch):
@@ -474,6 +930,15 @@ def test_go_a_failed_test_listing_is_an_error(tmp_path):
     out = test_collect.Collected()
     test_collect._go(str(tmp_path), runner, out, False, lambda m: None)
     assert any("go test -list exited with code 1" in e for e in out.errors), out.errors
+
+
+def test_a_python_file_asked_for_runs_its_tests():
+    """`tests-for` names a Python test file whose test ids it can't tell (its module is unclear):
+    a subset recording runs every test of that file -- not none."""
+    want = test_collect._wanted({"a-b/x/test_x.py"})
+    assert want("a-b/x/test_x.py::test_one") and want("a-b/x/test_x.py::TestC::test_m[1]")
+    assert not want("a-b/x/test_y.py::test_one") and not want("a-b/x/test_x.py.bak::t")
+    assert not test_collect._wanted({"a/util"})("a/util::TestA")  # only a Python file widens so
 
 
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
@@ -861,6 +1326,56 @@ def test_pytest_a_failed_test_with_no_coverage_is_still_recorded_as_failed(tmp_p
     out = test_collect.Collected()
     test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
     assert out.failed == ["tests/test_a.py::test_2"] and out.coverage["tests/test_a.py::test_2"] == {}
+
+
+def test_pytest_a_test_whose_every_case_was_skipped_is_recorded_unmeasured(tmp_path, monkeypatch):
+    # skipped in every case: what it tests never ran. One case run, or an expected failure (its code
+    # ran), is a measured test
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n"
+                           "@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_cases(x):\n    if x == 2:\n"
+                           "        pytest.skip('only one')\n\n\n"
+                           "@pytest.mark.parametrize('x', [1, 2])\ndef test_all_cases_skipped(x):\n"
+                           "    pytest.skip('no pandas')\n\n\n"
+                           "@pytest.mark.xfail(reason='known')\ndef test_xfail():\n    assert False\n\n\n"
+                           "@pytest.mark.xfail(run=False, reason='hangs')\ndef test_not_run():\n    pass\n\n\n"
+                           "@pytest.fixture\ndef broken():\n    yield\n    raise RuntimeError('teardown')\n\n\n"
+                           "def test_skip_then_teardown_error(broken):\n    pytest.skip('later')\n\n\n"
+                           "class TestC:\n    @pytest.mark.skip(reason='no rich')\n    def test_m(self):\n        pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert sorted(out.unmeasured) == ["tests/test_a.py::TestC::test_m", "tests/test_a.py::test_all_cases_skipped",
+                                      "tests/test_a.py::test_gpu", "tests/test_a.py::test_not_run"]
+    assert all(any(k.split("[")[0] == u for k in out.coverage) for u in out.unmeasured)
+    assert {"tests/test_a.py::test_cases", "tests/test_a.py::test_xfail",
+            "tests/test_a.py::test_skip_then_teardown_error"} <= set(out.measured)
+
+
+def test_two_runners_coverage_of_one_test_is_merged():
+    # one environment ran the test through, another skipped it part way: both runs' lines stay
+    into = {"t.py::test_x": {"a.py": {1, 2, 3}}}
+    test_collect._merge_coverage(into, {"t.py::test_x": {"a.py": {1}, "b.py": {9}}, "t.py::test_y": {}})
+    assert into == {"t.py::test_x": {"a.py": {1, 2, 3}, "b.py": {9}}, "t.py::test_y": {}}
+
+
+def test_pytest_a_run_whose_every_test_was_skipped_is_recorded(tmp_path, monkeypatch):
+    # nothing ran, so there may be no coverage at all: still a result, not "pytest recorded none"
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\n",
+        "tests/test_a.py": "import pytest\n\n\n@pytest.mark.skip(reason='no gpu')\ndef test_gpu():\n    pass\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.unmeasured == ["tests/test_a.py::test_gpu"] and out.coverage["tests/test_a.py::test_gpu"] == {}
 
 
 @pytest.mark.skipif(not shutil.which("go"), reason="needs go")
@@ -1501,7 +2016,10 @@ def test_maven_junit_collect_and_subset(tmp_path, monkeypatch):
     assert sorted(res.listed) == sorted([t + "Inner::deep", t + "broken", t + "inherited", t + "one", t + "rejects",
                                          setup + "a", setup + "b", never, param, plain,
                                          ex + "AbortTest.java::AbortTest::never"])
-    assert ex + "AbortTest.java::AbortTest::never" not in res.coverage  # every repetition aborted: it didn't run
+    # every repetition aborted: it didn't run -- recorded with no coverage, to run until it does
+    assert res.coverage[ex + "AbortTest.java::AbortTest::never"] == {}
+    assert res.unmeasured == [ex + "AbortTest.java::AbortTest::never"]
+    assert param in res.measured  # one invocation skipped by an assumption, the other ran
     assert sorted(res.failed) == sorted([t + "broken", never])  # a failed @BeforeAll fails its tests
     fixture = "src/main/java/org/ex/Fixture.java"
     for name in ("a", "b"):  # @BeforeAll and @AfterAll run for every test of the class
@@ -1586,6 +2104,10 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     import pytest
     with pytest.raises(ValueError, match="always"):
         test_collect.always_patterns(bad)
+    assert test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = "tests/test_doc*.py"\n',
+                                        "docs") == ["tests/test_doc*.py"]
+    with pytest.raises(ValueError, match="`docs`"):
+        test_collect.runner_patterns('[[runner]]\nkind = "pytest"\ndocs = [""]\n', "docs")
     # a selection-only rule never blocks recording coverage
     (tmp_path / ".auryn" / "tests.toml").write_text(bad)
     assert len(test_collect.runners(str(tmp_path))) == 1
@@ -1692,3 +2214,283 @@ def test_the_type_scan_is_linear_on_many_imports():
 def test_a_declaration_split_across_lines_or_with_a_dollar_is_found():
     assert test_collect._JVM_TYPE.findall("final class\n    ParamTest {}") == ["ParamTest"]
     assert test_collect._JVM_TYPE.findall("class Param$Test {}") == ["Param$Test"]
+
+
+
+@pytest.mark.skipif(not (shutil.which("javac") and shutil.which("java")), reason="needs a JDK")
+def test_jvm_classes_rewritten_after_compiling_are_read_from_the_bytes_they_ran_as(tmp_path):
+    """A shadow jar's relocation rewrites a class (its references to `dep.Box` become `shaded.dep.Box`):
+    its id no longer matches the compiled file. JaCoCo's dump of the bytes it ran as gives its lines,
+    credited to the compiled source -- for the run's probes and for a method an exception left."""
+    from auryn.core import junit_tools
+    t = junit_tools.tools(dict(os.environ))
+    # the JDK that runs them compiles them: a newer javac on PATH would write classes it can't load
+    javac = Path(t.java).resolve().with_name("javac.exe" if os.name == "nt" else "javac")  # past a `java` link
+    javac = str(javac) if javac.exists() else shutil.which("javac")
+    foo = textwrap.dedent("""\
+        package p;
+        import {pkg}.Box;
+        public class Foo {{
+            public static int f(Box b) {{
+                return b.v + 1;
+            }}
+            public static void main(String[] a) {{ System.exit(f(new Box()) == 2 ? 0 : 1); }}
+        }}
+        """)
+    for name, pkg in (("build", "dep"), ("run", "shaded.dep")):
+        src = tmp_path / f"{name}-src"
+        _write(src, {"p/Foo.java": foo.format(pkg=pkg),
+                     f"{pkg.replace('.', '/')}/Box.java": f"package {pkg};\npublic class Box {{ public int v = 1; }}\n"})
+        subprocess.run([javac, "-d", str(tmp_path / name), *map(str, src.rglob("*.java"))], check=True)
+    exec_, dump = tmp_path / "run.exec", tmp_path / "dump"
+    subprocess.run([t.java, f"-javaagent:{t.jacoco_agent}=destfile={exec_},sessionid=T1,includes=p.*,"
+                            f"classdumpdir={dump}", "-cp", str(tmp_path / "run"), "p.Foo"], check=True)
+    (tmp_path / "run.events").write_text("P p/Foo.f(Lshaded/dep/Box;)I\tT2\n")
+    build = tmp_path / "build"
+
+    def analyze(with_dump):
+        spec, out = tmp_path / "spec", tmp_path / "out.json"
+        spec.write_text(f"classes {build}\nexec {exec_}\nevents {tmp_path / 'run.events'}\n"
+                        + (f"dump {dump}\n" if with_dump else ""))
+        subprocess.run([t.java, "-cp", os.pathsep.join(t.analyze_classpath), "auryn.junit.Analyze", str(spec),
+                        str(out)], check=True)
+        return json.loads(out.read_text())
+
+    src = f"{build}!p/Foo.java"
+    got = analyze(True)
+    assert 5 in got["tests"]["T1"][src] and 7 in got["tests"]["T1"][src]
+    assert got["tests"]["T2"] == {src: [5]}  # f's first line, found in the bytes it ran as
+    assert got["unmatched"] == []
+    without = analyze(False)  # no dump: nothing to read it from, and it says so
+    assert without["unmatched"] == ["p/Foo"] and src not in without["tests"]["T1"]
+
+
+def test_classes_compiled_from_test_resources_while_tests_run_are_data():
+    """A test that compiles plugins from sources kept as resources (Kafka's TestPlugins) runs classes
+    no build directory holds: they are test data, not project code whose coverage would be lost.
+    The same class name with a source in the code too still counts."""
+    sources = {"test/plugins/Aliased.java": ["connect/src/testFixtures/resources/test-plugins/a/test/plugins/Aliased.java"],
+               "org/x/Foo.java": ["core/src/main/java/org/x/Foo.java"],
+               "org/x/Both.java": ["m/src/test/resources/org/x/Both.java", "m/src/main/java/org/x/Both.java"]}
+    assert test_collect._jvm_unread_project_classes(
+        ["test/plugins/Aliased", "test/plugins/Aliased$1", "org/x/Foo", "org/x/Both"], sources) == ["org/x/Both", "org/x/Foo"]
+
+
+def test_wanted_keeps_a_python_class_or_file_whole():
+    """As the selection plugin keeps them: a Python class or file id, every test in it."""
+    want = test_collect._wanted({"tests/test_a.py::TestX", "tests/test_b.py"})
+    assert want("tests/test_a.py::TestX::test_m") and want("tests/test_a.py::TestX::test_n[1]")
+    assert want("tests/test_b.py::TestY::test_m")
+    assert not want("tests/test_a.py::TestXY::test_m") and not want("tests/test_a.py::test_x")
+    assert test_collect._wanted({"tests/[unit]"})("tests/[unit]/test_a.py::test_x[1]")   # a folder
+    assert test_collect._wanted({"tests\\core\\test_a.py::test_x"})("tests/core/test_a.py::test_x")
+    assert not test_collect._wanted({"a/util"})("a/util::TestA")                      # a Go package: as before
+
+
+# -- .NET (xUnit v3 on Microsoft.Testing.Platform): a test is its class ------------------------------
+def test_csharp_types_name_nested_and_generic_classes_the_way_dotnet_does():
+    from auryn.core import dotnet_tools
+    src = textwrap.dedent('''\
+        using X;
+        namespace A.B;
+        // class Commented {
+        public class Outer<T> where T : class
+        {
+            string s = $"{(x ? "a" : "b")} {{ }}";
+            string r = """ class Nope { """;
+            char c = '{';
+            public partial class Inner : Base, IFoo { void M() { if (a) { } } }
+            record Point(int X, int Y);
+        }
+        public sealed class Second : Outer<int>.Inner { }
+        ''')
+    assert dotnet_tools.cs_types(src) == [("A.B.Outer`1", ["Outer`1"]), ("A.B.Outer`1+Inner", ["Outer`1", "Inner"]),
+                                          ("A.B.Outer`1+Point", ["Outer`1", "Point"]), ("A.B.Second", ["Second"])]
+    assert dotnet_tools.cs_types("namespace @event.Été;\npublic class ÉTests { int x = 1_000; }") == [
+        ("event.Été.ÉTests", ["ÉTests"])]
+    blocks = "namespace N1 { namespace N2 { class C { class D {} } } class E {} }"
+    assert [n for n, _ in dotnet_tools.cs_types(blocks)] == ["N1.N2.C", "N1.N2.C+D", "N1.E"]
+
+
+def test_a_dotnet_test_class_is_named_by_its_file_the_partial_part_named_after_it_first(tmp_path):
+    from auryn.core import dotnet_tools
+    _write(tmp_path, {"t/CtxTest.Services.cs": "namespace N;\npartial class CtxTest { }\n",
+                      "t/CtxTest.cs": "namespace N;\npublic partial class CtxTest { public class Nested { } }\n",
+                      "t/obj/Gen.cs": "namespace N;\nclass Gen { }\n"})
+    index = dotnet_tools.source_index(str(tmp_path))
+    assert dotnet_tools.test_id(index, "N.CtxTest") == "t/CtxTest.cs::CtxTest"
+    assert dotnet_tools.test_id(index, "N.CtxTest+Nested") == "t/CtxTest.cs::CtxTest::Nested"
+    assert dotnet_tools.test_id(index, "N.Gen") is None  # build output isn't source
+    # two projects with a class of the same name: each its own project's
+    _write(tmp_path, {"a/UnitTest1.cs": "namespace Tests;\nclass UnitTest1 { }\n",
+                      "b/UnitTest1.cs": "namespace Tests;\nclass UnitTest1 { }\n"})
+    index = dotnet_tools.source_index(str(tmp_path))
+    assert dotnet_tools.test_id(index, "Tests.UnitTest1", "b") == "b/UnitTest1.cs::UnitTest1"
+    assert dotnet_tools.test_id(index, "Tests.UnitTest1", "a") == "a/UnitTest1.cs::UnitTest1"
+    assert dotnet_tools.test_id(index, "N.CtxTest", "b") == "t/CtxTest.cs::CtxTest"  # a linked file
+
+
+def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
+    from auryn.core import dotnet_tools
+    listing = ("\n  N.ATest.One\n  N.ATest.Two(x: 1)\n  N.ATest.Two(x: 2)\n  N.Outer+Inner.Deep\n\n"
+               "Test discovery summary: found 4 test(s)\n  duration: 1s\n")
+    assert dotnet_tools.parse_listing(listing) == {"N.ATest": {"One", "Two"}, "N.Outer+Inner": {"Deep"}}
+    # the summary's lines, wherever they come, colored or not
+    assert dotnet_tools.parse_listing("  N.ATest.One\n  duration: 373ms\n\x1b[32mTest discovery summary\x1b[m\n"
+                                      "  N.Late.Two\n") == {"N.ATest": {"One"}}
+    assert dotnet_tools.parse_listing('  N.ATest.Check(v: "Test run summary")\n  N.BTest.Two\n') == {
+        "N.ATest": {"Check"}, "N.BTest": {"Two"}}
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuites><testsuite name="t">'
+                      '<testcase name="N.ATest.One" classname="N.ATest" time="0.5" />'
+                      '<testcase name="N.ATest.Two(x: 1)" classname="N.ATest" time="0.25"><failure message="no" /></testcase>'
+                      '<testcase name="N.ATest.Two(x: 2)" classname="N.ATest" time="0.25" />'
+                      '<testcase name="N.ATest.Off" classname="N.ATest" time="0"><skipped /></testcase>'
+                      '</testsuite></testsuites>')
+    got = dotnet_tools.read_junit(str(report))
+    assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
+    report.write_text('<testsuites><testsuite name="t"><testcase name="N.ATest.One"')  # cut short
+    assert dotnet_tools.read_junit(str(report)) is None
+    # a test named otherwise (a DisplayName) has no class: refused, not dropped
+    with pytest.raises(ValueError, match="DisplayName"):
+        dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n")
+
+
+def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):
+    from auryn.core import dotnet_tools
+    (tmp_path / "App.deps.json").write_text(json.dumps({
+        "targets": {".NETCoreApp,Version=v8.0": {
+            "App/1.0.0": {"runtime": {"App.dll": {}}},
+            "Lib/1.0.0": {"runtime": {"lib/Lib.dll": {}}},
+            "xunit.v3.core/4.0.1": {"runtime": {"lib/net8.0/xunit.v3.core.dll": {}}}}},
+        "libraries": {"App/1.0.0": {"type": "project"}, "Lib/1.0.0": {"type": "project"},
+                      "xunit.v3.core/4.0.1": {"type": "package"}}}))
+    assert dotnet_tools.project_assemblies(str(tmp_path / "App.dll")) == {"App.dll", "Lib.dll"}
+    assert dotnet_tools.project_assemblies(str(tmp_path / "Missing.dll")) == set()
+
+
+def test_dotnet_runner_needs_its_projects(tmp_path):
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\n'})
+    with pytest.raises(ValueError, match="needs `projects`"):
+        test_collect.runners(str(tmp_path))
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["test/*"]\nexclude = ["test/Slow"]\n',
+                      "test/A/A.csproj": "<Project />", "test/Slow/Slow.csproj": "<Project />",
+                      "test/B/B.fsproj": "<Project />"})
+    r = test_collect.runners(str(tmp_path))[0]
+    assert test_collect._dotnet_projects(str(tmp_path), r) == ["test/A/A.csproj", "test/B/B.fsproj"]
+
+
+_DOTNET = {
+    "Lib/Calc.cs": """\
+namespace Demo;
+
+public static class Calc
+{
+    public static int Add(int a, int b)
+    {
+        return a + b;
+    }
+
+    public static int Sub(int a, int b)
+    {
+        return a - b;
+    }
+}
+""",
+    "Tests/Tests.csproj": """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformCommandLineArguments>--filter-not-trait category=failing --ignore-exit-code 8</TestingPlatformCommandLineArguments>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Lib/Calc.cs" Link="Calc.cs" />
+    <PackageReference Include="xunit.v3.mtp-v2" Version="4.0.1" />
+  </ItemGroup>
+</Project>
+""",
+    "Tests/CalcTest.cs": """\
+using Xunit;
+
+namespace Demo.Tests;
+
+public class AddTest
+{
+    [Fact]
+    public void Adds() => Assert.Equal(3, Calc.Add(1, 2));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AddsZero(int x) => Assert.Equal(x, Calc.Add(x, 0));
+}
+
+public class SubTest
+{
+    [Fact]
+    public void Subtracts() => Assert.Equal(1, Calc.Sub(3, 2));
+
+    [Fact]
+    [Trait("category", "failing")]
+    public void OnlyElsewhere() => Assert.Equal(0, Calc.Add(0, 0));
+}
+
+public class Outer
+{
+    public class Inner
+    {
+        [Fact]
+        public void Breaks() => Assert.Equal(0, Calc.Sub(1, 2));
+    }
+}
+
+public class Skipped
+{
+    [Fact(Skip = "not here")]
+    public void Never() => Calc.Add(1, 1);
+}
+
+public class PartlyTest
+{
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2, Skip = "not here")]
+    public void Some(int x) => Assert.Equal(x, Calc.Add(x, 0));
+}
+""",
+    ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
+}
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_collect_records_each_test_class_alone(tmp_path):
+    """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
+    with a test filtered out or skipped here runs on every change, a failing one is marked; the build
+    is left as it was."""
+    proj = tmp_path / "proj"
+    _write(proj, _DOTNET)
+    restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+    if restore.returncode != 0 and "NU1301" in restore.stdout + restore.stderr:
+        pytest.skip("NuGet is unreachable")
+    assert restore.returncode == 0, restore.stdout + restore.stderr
+    dll = next((proj / "Tests" / "bin").rglob("Tests.dll"))
+    before = dll.read_bytes()
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    t = "Tests/CalcTest.cs::"
+    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
+    assert res.failed == [t + "Outer::Inner"]
+    # one filtered out here, one skipped, one with a skipped case
+    assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    assert dll.read_bytes() == before  # the instrumented assembly was put back
+    assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
+    # a subset: only the classes asked for run, every class still listed
+    res = test_collect.collect(str(proj), tests={t + "AddTest"})
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5

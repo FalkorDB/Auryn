@@ -237,11 +237,12 @@ def _scan_pending_containers(writer: GraphWriter, labels: tuple[str, ...]) -> li
     for label in labels:
         query = (
             f"MATCH (c:{label}) WHERE c.embedding IS NULL "
-            "RETURN c.id, c.name, c.qualified_name, c.doc, c._fingerprint"
+            "RETURN c.id, c.name, c.qualified_name, c.doc, c._fingerprint, coalesce(c._embedding_member_rev, 0)"
         )
-        for node_id, name, qname, doc, fp in writer.ro_query(query).result_set:
+        for node_id, name, qname, doc, fp, rev in writer.ro_query(query).result_set:
             pending.append((label, node_id,
-                            {"name": name, "qualified_name": qname, "doc": doc, "source": "", "_fingerprint": fp}))
+                            {"name": name, "qualified_name": qname, "doc": doc, "source": "",
+                             "_fingerprint": fp, "_embedding_member_rev": rev}))
     return pending
 
 
@@ -323,6 +324,10 @@ def embed_graph(
         (label, node_id): props["_embedding_member_rev"]
         for label, node_id, props in pending if label in TYPE_LABELS
     }
+    member_revisions.update({
+        (label, node_id): props["_embedding_member_rev"]
+        for label, node_id, props in containers
+    })
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
 

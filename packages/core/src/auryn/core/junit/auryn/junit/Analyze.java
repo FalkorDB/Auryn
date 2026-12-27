@@ -37,7 +37,10 @@ import org.jacoco.core.data.ExecutionDataStore;
  *   java -cp ... auryn.junit.Analyze SPEC OUT.json
  *
  * SPEC lists one `classes DIR` (compiled classes of the project: the only ones analyzed), `exec
- * FILE` or `events FILE` (the Listener's: `P` records, and `L` for the tests' classes) per line.
+ * FILE` or `events FILE` (the Listener's: `P` records, and `L` for the tests' classes), or `dump DIR`
+ * (JaCoCo's classdumpdir: the bytes each class ran as) per line. A class whose bytes differ from its
+ * compiled file -- rewritten after compiling, as a shadow jar's relocation does -- is analyzed from
+ * the bytes it ran as, and credited to the class directory that compiled it.
  * OUT.json is `{"tests": {id: {"DIR!pkg/Source.java": [lines]}}, "classes": {testClass: ["DIR!pkg/Source.java"]}}`:
  * a source named by the class directory its class file came from and its package path, as class files
  * name it, so two modules' same-named classes stay apart; `classes` gives each test class's source file
@@ -64,6 +67,7 @@ public final class Analyze {
         List<File> classDirs = new ArrayList<>();
         List<File> execs = new ArrayList<>();
         List<File> eventFiles = new ArrayList<>();
+        List<File> dumpDirs = new ArrayList<>();
         for (String line : Files.readAllLines(new File(args[0]).toPath(), StandardCharsets.UTF_8)) {
             if (line.startsWith("classes ")) {
                 classDirs.add(new File(line.substring(8)));
@@ -71,6 +75,8 @@ public final class Analyze {
                 execs.add(new File(line.substring(5)));
             } else if (line.startsWith("events ")) {
                 eventFiles.add(new File(line.substring(7)));
+            } else if (line.startsWith("dump ")) {
+                dumpDirs.add(new File(line.substring(5)));
             }
         }
         Map<String, List<File>> classFiles = new HashMap<>();
@@ -119,6 +125,18 @@ public final class Analyze {
                             found.add(l);
                         }
                     }
+                    if (found.isEmpty()) {  // rewritten after compiling: the bytes it ran as
+                        for (File f : dumpedFor(d, dumpDirs)) {
+                            // which module's class was rewritten isn't recorded: each is credited,
+                            // as byte-identical classes are -- more selected, never less
+                            for (File root : rootsOf(d.getName(), classFiles, rootOf)) {
+                                Lines l = analyze(d, f, root);
+                                if (l != null) {
+                                    found.add(l);
+                                }
+                            }
+                        }
+                    }
                     if (!found.isEmpty()) {
                         cache.put(e.getKey(), found);
                     } else {  // no class file with its id (rebuilt, transformed) or no debug info
@@ -162,7 +180,7 @@ public final class Analyze {
                     passedOwners.computeIfAbsent(line.substring(tab + 1), k -> new TreeSet<>()).add(method.substring(0, dot));
                 }
                 // every class file of that name: which one ran isn't recorded, so all are credited
-                for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf))) {
+                for (String[] at : firstLines.computeIfAbsent(method, m -> firstLine(m, classFiles, rootOf, dumpDirs))) {
                     passed.computeIfAbsent(line.substring(tab + 1), k -> new HashMap<>())
                             .computeIfAbsent(at[0], k -> new TreeSet<>()).add(Integer.parseInt(at[1]));
                 }
@@ -246,7 +264,8 @@ public final class Analyze {
 
     /** {source, first line} of `owner.nameDesc` (as Wrap names a method) in each class file of that
      * name; none when the class is not the project's or the method has no line numbers. */
-    private static List<String[]> firstLine(String method, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+    private static List<String[]> firstLine(String method, Map<String, List<File>> classFiles, Map<File, File> rootOf,
+                                            List<File> dumpDirs) {
         List<String[]> out = new ArrayList<>();
         int paren = method.indexOf('(');
         int dot = method.lastIndexOf('.', paren);
@@ -258,6 +277,21 @@ public final class Analyze {
             String[] at = firstLine(f, owner, name, desc, rootOf.get(f));
             if (at != null) {
                 out.add(at);
+            }
+        }
+        // and every copy as it ran: an exception event names no class id, and a copy rewritten after
+        // compiling (relocated types in its descriptor) may differ from the compiled one -- each
+        // first line, credited to each class directory compiling that class: more, never less
+        Set<String> seen = new java.util.HashSet<>();
+        for (String[] at : out) {
+            seen.add(at[0] + ":" + at[1]);
+        }
+        for (File f : dumpedAs(owner, dumpDirs)) {
+            for (File root : rootsOf(owner, classFiles, rootOf)) {
+                String[] at = firstLine(f, owner, name, desc, root);
+                if (at != null && seen.add(at[0] + ":" + at[1])) {
+                    out.add(at);
+                }
             }
         }
         return out;
@@ -336,6 +370,47 @@ public final class Analyze {
             }
             if (id == d.getId()) {
                 out.add(f);
+            }
+        }
+        return out;
+    }
+
+    /** The class as it ran, dumped by JaCoCo as `pkg/Name.<16 hex digits of its id>.class`. */
+    private static List<File> dumpedFor(ExecutionData d, List<File> dumpDirs) {
+        List<File> out = new ArrayList<>();
+        String name = String.format("%s.%016x.class", d.getName(), d.getId());
+        for (File dir : dumpDirs) {
+            File f = new File(dir, name);
+            if (f.isFile()) {
+                out.add(f);
+                break;  // the same id is the same bytes
+            }
+        }
+        return out;
+    }
+
+    /** Every class directory compiling a class of that name. */
+    private static Set<File> rootsOf(String name, Map<String, List<File>> classFiles, Map<File, File> rootOf) {
+        Set<File> roots = new java.util.LinkedHashSet<>();
+        for (File c : classFiles.getOrDefault(name, new ArrayList<>())) {
+            roots.add(rootOf.get(c));
+        }
+        return roots;
+    }
+
+    /** Every dumped copy of class `name`, whatever its id (`pkg/Name.<id>.class`). */
+    private static List<File> dumpedAs(String name, List<File> dumpDirs) {
+        List<File> out = new ArrayList<>();
+        int slash = name.lastIndexOf('/');
+        String prefix = name.substring(slash + 1) + ".";
+        for (File dir : dumpDirs) {
+            File[] kids = new File(dir, slash < 0 ? "" : name.substring(0, slash)).listFiles();
+            for (File f : kids == null ? new File[0] : kids) {
+                String n = f.getName();
+                if (n.startsWith(prefix) && n.endsWith(".class")
+                        && n.substring(prefix.length(), n.length() - 6).matches("[0-9a-f]{16}")) {
+                    out.add(f);
+                }
             }
         }
         return out;

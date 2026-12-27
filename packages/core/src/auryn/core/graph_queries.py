@@ -585,7 +585,7 @@ def locate_nodes(
             return [((n, None), False) for n in nodes]
         props = [n.properties for n in nodes]
         files = node_files(graph, props)
-        return [((n, f), not include_tests and is_test(f, p.get("qualified_name")))
+        return [((n, f), not include_tests and is_test(f, p.get("qualified_name"), p.get("test_role")))
                 for n, p, f in zip(nodes, props, files)]
 
     try:
@@ -663,6 +663,36 @@ def all_nodes_and_edges(graph: Graph, limit: int = DEFAULT_ALL_LIMIT) -> dict:
     return {"nodes": nodes, "edges": edges, "truncated": truncated}
 
 
+def graph_nodes_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every node in the graph, for loading all of it a page at a time: up to `limit`
+    nodes whose internal id is past `after`, in id order. `next` is the `after` for the next page:
+    the last id of any page that has nodes, so a server whose RESULTSET_SIZE is below `limit` (a short
+    page) still pages on; an empty page ends with None. graph_edges_page pages the edges the same way."""
+    rows = graph.ro_query(
+        "MATCH (n) WHERE id(n) > $after RETURN n, id(n) ORDER BY id(n) LIMIT $limit",
+        {"after": after, "limit": limit},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    return {"nodes": [serialize_node(row[0]) for row in rows], "next": rows[-1][1] if rows else None}
+
+
+def graph_edges_page(graph: Graph, after: int, limit: int = DEFAULT_ALL_LIMIT) -> dict:
+    """One page of every edge in the graph: up to `limit` edges whose internal id is past `after`, in
+    id order, each with its endpoints' ids. `next` as in graph_nodes_page: a short page (the server's
+    RESULTSET_SIZE below `limit`) pages on, an empty one ends."""
+    rows = graph.ro_query(
+        "MATCH (a)-[r]->(b) WHERE id(r) > $after "
+        "RETURN type(r), properties(r), a.id, b.id, id(r) ORDER BY id(r) LIMIT $limit",
+        {"after": after, "limit": limit},
+        timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set
+    edges = [
+        {"from": from_id, "to": to_id, "type": rel_type, "properties": _visible_properties(dict(props))}
+        for rel_type, props, from_id, to_id, _ in rows
+    ]
+    return {"edges": edges, "next": rows[-1][4] if rows else None}
+
+
 def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> None:
     """Recursively pull Node/Edge objects out of one result-set cell. A Cypher
     RETURN can hand back nodes, relationships, paths, lists of those, or plain
@@ -679,6 +709,9 @@ def _collect_graph_objects(cell, nodes_by_internal: dict, raw_edges: list) -> No
             raw_edges.append(e)
     elif isinstance(cell, (list, tuple)):
         for inner in cell:
+            _collect_graph_objects(inner, nodes_by_internal, raw_edges)
+    elif isinstance(cell, dict):  # a map (`RETURN {items: collect(n)}`): its values, as _serialize_cell does
+        for inner in cell.values():
             _collect_graph_objects(inner, nodes_by_internal, raw_edges)
 
 
@@ -732,7 +765,7 @@ def page_bounds(limit: int | None, offset: int | None, total: int) -> tuple[int,
 
 
 def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LIMIT, *, lean: bool = False,
-                   offset: int = 0) -> dict:
+                   offset: int = 0, lift_cap: bool = True) -> dict:
     """Run an arbitrary user-supplied Cypher query **read-only** (GRAPH.RO_QUERY,
     so any write clause is rejected by FalkorDB itself, not by us) and reshape the
     result two ways: the {nodes, edges} the viewer's canvas speaks, AND `columns`/`rows`
@@ -754,9 +787,9 @@ def run_read_query(graph: Graph, cypher: str, limit: int | None = DEFAULT_ALL_LI
     The server's RESULTSET_SIZE cap is lifted first (read_cap); when it can't be and the result or an
     endpoint lookup reaches it, `server_capped` is set and `truncated` too -- what's past the cap is missing.
     The query runs again for each page, so a query paged across calls needs an ORDER BY to keep
-    its rows in the same order."""
+    its rows in the same order. `lift_cap=False` leaves the server's cap as it is (read_cap)."""
     check_page(limit, offset)
-    cap = read_cap(graph)
+    cap = read_cap(graph, lift=lift_cap)
     result = graph.ro_query(cypher, timeout=DEFAULT_QUERY_TIMEOUT_MS)
     server_capped = cap is not None and len(result.result_set) >= cap
 
@@ -916,7 +949,7 @@ def repositories(graph: Graph) -> list[dict]:
 
 
 def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
-              lean: bool = False, per_type_cap: int | None = None) -> dict | None:
+              lean: bool = False, per_type_cap: int | None = None, offset: int | None = None) -> dict | None:
     """One node plus its immediate (1-hop) neighbors, each direction bounded
     independently at `limit`. Unbounded until now -- a node with a huge fan-out
     (e.g. a Project with thousands of HAS_FILE edges into a large ingested
@@ -924,7 +957,9 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
     (confirmed: 2s+ for ~195k edges against a real-shaped large graph, itself
     at risk of the same query-timeout problem root_nodes had) and overwhelming
     for the viewer to render in one go. `truncated` says so if either
-    direction hit it, same convention as all_nodes_and_edges above."""
+    direction hit it, same convention as all_nodes_and_edges above. `offset` pages through them all:
+    each direction in a stable order (by edge), skipping `offset` edges, so a caller that asks again
+    with `offset + limit` while `truncated` gets every neighbor without one huge answer."""
     center = node_detail(graph, node_id)
     if center is None:
         return None
@@ -968,9 +1003,10 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         return {"center": center, "nodes": list(nodes_by_id.values()), "edges": edges,
                 "edge_counts": edge_counts, "truncated": truncated}
 
+    page = "ORDER BY id(r) SKIP $offset " if offset is not None else ""  # paging needs a stable order
     outgoing = graph.ro_query(
-        "MATCH (n:Entity {id: $id})-[r]->(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})-[r]->(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(outgoing) > limit:
@@ -982,8 +1018,8 @@ def neighbors(graph: Graph, node_id: str, limit: int = DEFAULT_ROOT_LIMIT, *,
         edges.append(serialize_edge(node_id, serialized["id"], rel_type, rel_props))
 
     incoming = graph.ro_query(
-        "MATCH (n:Entity {id: $id})<-[r]-(m) RETURN type(r), properties(r), m LIMIT $limit",
-        {"id": node_id, "limit": limit + 1},
+        f"MATCH (n:Entity {{id: $id}})<-[r]-(m) RETURN type(r), properties(r), m {page}LIMIT $limit",
+        {"id": node_id, "limit": limit + 1, "offset": offset or 0},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
     if len(incoming) > limit:
@@ -1009,6 +1045,23 @@ def _validated_rel_type_pattern(rel_types: Sequence[str]) -> str:
         if not _SAFE_REL_TYPE.match(rel_type):
             raise ValueError(f"invalid relationship type: {rel_type!r}")
     return "|".join(rel_types)
+
+
+def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
+    """What to say when `graph` has no edge of some of the asked `edge_types` (a misspelled `CALL`,
+    or `EXTENDS` in a C project), with the types it has: following none of them finds nothing, which
+    reads as "no callers"."""
+    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
+    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
+                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    have = sorted(rows[0][0])
+    absent = [t for t in edge_types if t not in have]
+    return f"no {' or '.join(absent)} edges in this graph; it has: {', '.join(have) or 'none'}" if absent else None
+
+
+def _check_limit(limit: int) -> None:
+    if type(limit) is not int or limit < 1:
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
 
 
 def impact_of(
@@ -1097,6 +1150,8 @@ def related(
     if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
         raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
 
+    _check_limit(limit)
+
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
     if direction in ("in", "both"):
@@ -1136,6 +1191,8 @@ def related(
         "total": len(related_nodes),
         "truncated": truncated,
     }
+    if edge_types and (hint := _absent_types_hint(graph, edge_types)):
+        result["hint"] = hint
     if direction == "in" and edge_types and {str(t).upper() for t in edge_types} == {"CALLS"} and not truncated:
         return _callers_across_dispatch(graph, result, node_id, max_depth, limit)
     return result
@@ -1940,10 +1997,13 @@ def shortest_path(
             stopped = True
 
     if found is None:
-        return {
+        result = {
             "from": start, "to": end, "directed": directed, "edge_types": echo_types,
             "found": False, "stopped_at_limit": stopped, "hops": 0, "nodes": [], "edges": [],
         }
+        if edge_types and (hint := _absent_types_hint(graph, edge_types)):
+            result["hint"] = hint
+        return result
 
     nodes, edges = found
     # NB: serialize_node_LEAN (not _min) here -- shortest_path also backs the viewer's /path endpoint,
@@ -2165,22 +2225,36 @@ def is_external(props: dict) -> bool:
 _LOCATE_LABEL_RANK = {label: 0 for label in (*CALLABLE_LABELS, "Class", "Interface", "APIEndpoint", "Table")}
 
 
+_NAME_SEPARATOR = re.compile(r"[.:#]")
+
+
+def owned_name(q: str) -> str | None:
+    """The bare name a `locate` query with an owner in front ends in (`commit` for `Store::commit`,
+    `save` for `Store.save`), or None when `q` is a bare name."""
+    owner, sep, bare = _NAME_SEPARATOR.sub("\n", q).rpartition("\n")
+    return bare if sep and owner.strip("\n") and bare else None
+
+
 def loose_name(name: str) -> str:
     """The form locate_matches' second try compares: lower case, with `_` and `-` left out, so
     `search_and_geocode_tool`, `search-and-geocode-tool` and `SearchAndGeocodeTool` all read
-    `searchandgeocodetool`. `.` and `::` stay: they qualify a name."""
+    `searchandgeocodetool`. `.`, `::` and `#` stay: they qualify a name."""
     return name.lower().replace("_", "").replace("-", "")
 
 
-def name_match(q: str, name: str) -> int:
-    """How a `locate` match's `name` matches `q`, ignoring case: 0 the same name, 1 a name starting
-    with `q`, 2 one holding it. A name that holds `q` only in loose_name form (locate_matches' second
-    try) is compared in that form, so `SearchAndGeocodeTool` is the same name as
-    `search_and_geocode_tool`."""
-    bare, low = name.lower(), q.lower()
-    if low not in bare:
-        bare, low = loose_name(bare), loose_name(low)
-    return 0 if bare == low else 1 if bare.startswith(low) else 2
+def name_match(q: str, props: dict) -> int:
+    """How a `locate` match answers `q`, ignoring case: 0 its name (or the end of its qualified name,
+    when `q` has an owner in front), 1 a name starting with `q`, 2 one holding it. A match that holds
+    `q` only in loose_name form (locate_matches' second try) is compared in that form, so
+    `SearchAndGeocodeTool` is the same name as `search_and_geocode_tool`."""
+    name, low = str(props.get("name") or "").lower(), q.lower()
+    qualified = str(props.get("qualified_name") or "").lower()
+    if low not in name and low not in qualified:
+        name, qualified, low = loose_name(name), loose_name(qualified), loose_name(low)
+    bare = owned_name(low)
+    if name == low or (bare and (qualified == low or qualified.endswith(("." + low, ":" + low)))):
+        return 0
+    return 1 if name.startswith(low) or (bare and name.startswith(bare)) else 2
 
 
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
@@ -2188,7 +2262,7 @@ def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tup
     placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring
     (name_match); then callables/types before modules before the rest; then by file and line."""
     return (is_external(props), label in ("Parameter", "Attribute"),
-            name_match(q, str(props.get("name") or "")),
+            name_match(q, props),
             _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
             path or "~", node_line(props) or 0)
 
@@ -2202,8 +2276,11 @@ _TEST_PATH = re.compile(
 _TEST_QNAME = re.compile(r"(^|[./:])(tests?|__tests__|conftest)([./:]|$)")
 
 
-def is_test(path: str | None, qualified_name: str | None) -> bool:
-    """A symbol in test code: by its file path, else (no file known) by its qualified name."""
+def is_test(path: str | None, qualified_name: str | None, test_role: str | None = None) -> bool:
+    """A symbol in test code: by the `test_role` its ingestor read from the code (a test, or code compiled
+    only for tests), else by its file path, else (no file known) by its qualified name."""
+    if test_role:
+        return True
     if path:
         return bool(_TEST_PATH.search(path.replace("\\", "/")))
     return bool(qualified_name and _TEST_QNAME.search(qualified_name))
@@ -2317,6 +2394,39 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
     return []
 
 
+def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, set[str]]:
+    """For each (bare name, reference ending in it), the ids find_symbol's qualified-name and name tiers
+    find for the reference, external placeholders left out as resolve_hits does -- unless the lookup
+    would be cut at its row cap, which no narrowing makes unique (lookup_truncated). None for a reference
+    that doesn't end in the name (a Go root package `main`, qualified `demo`): `qualified_name` has no
+    index to find the others by."""
+    names = sorted({name for name, _ref in refs if name})
+    # `name` is indexed per kind, not on the shared label: a seek per kind instead of one full scan
+    kinds = [k for k in node_kinds(graph) if k not in _UNRESOLVABLE_LABELS] if names else []
+    rows = graph.ro_query(
+        " UNION ALL ".join(
+            f"MATCH (n:`{kind}`) WHERE n.name IN $names "
+            "RETURN n.name AS name, n.id AS id, coalesce(n.qualified_name, '') AS qualified, n.resolved AS resolved"
+            for kind in kinds),
+        {"names": names}, timeout=DEFAULT_QUERY_TIMEOUT_MS,
+    ).result_set if kinds else []
+    named: dict[str, dict[str, str]] = {}
+    external: set[str] = set()
+    for name, node_id, qualified, resolved in rows:
+        named.setdefault(name, {})[node_id] = qualified
+        if is_external({"id": node_id, "resolved": resolved}):
+            external.add(node_id)
+    found: dict[str, set[str]] = {}
+    for name, ref in refs:
+        same = named.get(name, {})
+        ids = ({i for i, q in same.items() if q == ref} or (set(same) if ref == name else set())
+               or {i for i, q in same.items() if q.endswith(("." + ref, ":" + ref))})
+        if not ref.endswith(name):
+            ids = set()
+        found[ref] = ids if lookup_truncated(len(ids)) else (ids - external) or ids
+    return found
+
+
 def walk_levels(
     graph: Graph,
     node_id: str,
@@ -2416,25 +2526,35 @@ def name_search(
 ) -> list[tuple[Node, tuple]]:
     """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
     by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
-    `loose` compares the name and `q` in loose_name form instead (locate_matches' second try)."""
-    name, low = "toLower(n.name)", "toLower($q)"
-    if loose:
-        name, low = _LOOSE_NAME.format(name), _LOOSE_NAME.format(low)
+    A `q` with an owner in front (`Store::commit`) also matches a qualified name holding it, on a node
+    whose own name holds the last part -- so `pkg.util` doesn't list everything in that module.
+    `loose` compares every name and `q` in loose_name form instead (locate_matches' second try)."""
+
+    def low(expr: str) -> str:
+        return _LOOSE_NAME.format(f"toLower({expr})") if loose else f"toLower({expr})"
+
+    name, q_ = low("n.name"), low("$q")
+    matches, exact = f"{name} CONTAINS {q_}", f"{name} = {q_}"
+    if bare := owned_name(q):
+        qualified = low("coalesce(n.qualified_name, '')")
+        matches = f"({matches} OR ({name} CONTAINS {low('$bare')} AND {qualified} CONTAINS {q_}))"
+        dot, colon = low("'.' + $q"), low("':' + $q")
+        exact = f"({exact} OR {qualified} = {q_} OR {qualified} ENDS WITH {dot} OR {qualified} ENDS WITH {colon})"
     page = "" if after is None else (
-        f"AND (CASE WHEN {name} = {low} THEN 0 ELSE 1 END > $rank"
-        f" OR (CASE WHEN {name} = {low} THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
+        f"AND (CASE WHEN {exact} THEN 0 ELSE 1 END > $rank"
+        f" OR (CASE WHEN {exact} THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
     )
     rows = graph.ro_query(
         f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
-          AND n.name IS NOT NULL AND {name} CONTAINS {low}
+          AND n.name IS NOT NULL AND {matches}
           {page}
-        RETURN n, {name} = {low} AS exact
+        RETURN n, {exact} AS exact
         ORDER BY exact DESC, id(n)
         LIMIT $limit
         """,
-        {"label": label, "q": q, "limit": limit,
+        {"label": label, "q": q, "bare": bare, "limit": limit,
          "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set

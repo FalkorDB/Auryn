@@ -145,7 +145,9 @@ def main(argv: list[str]) -> int:
     for path, groups in sorted((x for p in parts if p for x in p), key=lambda x: x[0]):
         report[path] = [[lines, [names.setdefault(c, len(names)) for c in ctxs]] for lines, ctxs in groups]
     with open(dest, "w") as fh:
-        json.dump({"auryn_contexts": 1, "contexts": list(names), "files": list(report.items())}, fh,
+        # `filtered`: [report] contexts narrowed the contexts read, so a file with none may have run
+        json.dump({"auryn_contexts": 1, "contexts": list(names), "files": list(report.items()),
+                   "filtered": bool(_cov.config.report_contexts)}, fh,
                   separators=(",", ":"))
     return 0
 

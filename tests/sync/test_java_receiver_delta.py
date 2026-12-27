@@ -319,3 +319,31 @@ def test_case_variant_method_call_matches_full_when_its_type_is_cached(tmp_path,
     assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jrun", p + "use.method.a(t)") == set()
     assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jrun", p + "use.method.b(t)") == {
         p + "t.method.run()"}
+
+
+def test_name_matched_calls_re_resolve_when_a_same_named_method_appears(tmp_path, falkordb_connection):
+    """A call the resolver can only match by name -- on an inherited field (`settings.normalize()`), or
+    a bare call to no method of its own type (`helper()`) -- is decided by every project method of that
+    name. A NEW file adding a same-named method touches no edge of the untouched caller, yet a full resolve
+    re-decides the call (here `Alpha` sorts first), so the delta must re-resolve the caller too (#1073)."""
+    repo = GitRepo.init(tmp_path / "repo")
+    base = "package app;\n\npublic class Base {\n    protected Settings settings;\n}\n"
+    settings = "package app;\n\npublic class Settings {\n    public void normalize(int x) {}\n}\n"
+    child = ("package app;\n\npublic class Child extends Base {\n    public void run() {\n"
+             "        settings.normalize(1);\n        helper();\n    }\n}\n")
+    alpha = ("package app;\n\npublic class Alpha {\n    public static void normalize(int x) {}\n"
+             "    public static void helper() {}\n}\n")
+    repo.write({"src/main/java/app/Base.java": base, "src/main/java/app/Settings.java": settings,
+                "src/main/java/app/Child.java": child, **_IDLE})
+    shas = [repo.commit("c1 settings.normalize binds the only normalize; helper() binds nothing")]
+    repo.write({"src/main/java/app/Alpha.java": alpha})
+    shas.append(repo.commit("c2 add Alpha with normalize and helper: the untouched caller re-decides both"))
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas + [shas[0], shas[1]],
+                              project="jname", label="java name match")
+    _assert_incremental(reports, "java name match")
+    run = "java://jname/package/app.class.child.method.run()"
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[0], "jname", run) == {
+        "java://jname/package/app.class.settings.method.normalize(int)"}
+    assert _full_targets(falkordb_connection, repo, tmp_path, shas[1], "jname", run) == {
+        "java://jname/package/app.class.alpha.method.normalize(int)",
+        "java://jname/package/app.class.alpha.method.helper()"}

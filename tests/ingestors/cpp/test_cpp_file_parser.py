@@ -354,3 +354,105 @@ def test_calls_carry_the_receivers_declared_type_by_scope():
     baz = next(c for c in fn.calls if c.receiver_type == "Baz")
     assert baz.usings.directives == ("std",)        # ...it rides on the locals declared after it
     assert next(c for c in fn.calls if c.receiver_type == "const Foo&").usings is None  # a param: the callable's
+
+
+def test_parameter_name_is_cut_from_its_type_through_every_declarator():
+    rf = _parse(
+        """
+        void f(const Wide& a, Wide&& b, Wide*& c, Wide* const d, int e[3], int (&g)[3], void (&h)(int),
+               void (*i)(int), int (Owner::*j)(int), Wide& k = other, [[maybe_unused]] Wide& l, auto&& m);
+        void unnamed(const Wide&, Wide&&, Wide* = nullptr, void (*)(int), int (&)[2]);
+        """
+    )
+    named, unnamed = rf.functions
+    assert [(p.name, p.type) for p in named.params] == [
+        ("a", "const Wide&"), ("b", "Wide&&"), ("c", "Wide*&"), ("d", "Wide* const"), ("e", "int [3]"),
+        ("g", "int (&)[3]"), ("h", "void (&)(int)"), ("i", "void (*)(int)"), ("j", "int (Owner::*)(int)"),
+        ("k", "Wide&"), ("l", "[[maybe_unused]] Wide&"), ("m", "auto&&"),
+    ]
+    assert [(p.name, p.type) for p in unnamed.params] == [
+        ("", "const Wide&"), ("", "Wide&&"), ("", "Wide*"), ("", "void (*)(int)"), ("", "int (&)[2]")]
+
+
+def test_type_text_leaves_out_comments_and_a_function_types_parameter_names():
+    rf = _parse(
+        """
+        void f(void (*cb)(int count, const Wide& w), std::function<void(int count, Args&&... rest)> fn,
+               int /* count */ n);
+        struct S { std::function<void(int count)> cb; Wide& ref; Wide* const /* why */ ptr; };
+        """
+    )
+    assert [p.type for p in rf.functions[0].params] == [
+        "void (*)(int, const Wide&)", "std::function<void(int, Args&&...)>", "int"]
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("cb", "std::function<void(int)>"), ("ref", "Wide&"), ("ptr", "Wide* const")]
+
+
+def test_comment_before_a_cut_parameter_name_leaves_no_space():
+    rf = _parse(
+        """
+        void f(void (*cb)(int /* note */ count, int/*n*/m));
+        void f(void (*cb)(int count, int m)) {}
+        """
+    )
+    decl, defn = rf.functions
+    assert [p.type for p in decl.params] == [p.type for p in defn.params] == ["void (*)(int, int)"]
+
+
+def test_an_unnamed_array_parameter_keeps_its_size_and_has_no_name():
+    rf = _parse("constexpr int N = 3; void f(int [N]); void f(int values[N]) {}")
+    decl, defn = rf.functions
+    assert [(p.name, p.type) for p in decl.params] == [("", "int [N]")]
+    assert [(p.name, p.type) for p in defn.params] == [("values", "int [N]")]
+
+
+def test_each_declarator_of_a_field_declaration_is_a_field_of_its_own_type():
+    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; "
+                "int d = /* why */ 4; int e /* why */ = /* a */ /* b */ 5; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("first", "Wide&"), ("second", "Wide&"), ("p", "Wide*"), ("q", "Wide*"),
+        ("a", "const int"), ("b", "const int"), ("c", "int"), ("d", "int"), ("e", "int")]
+
+
+def test_an_array_parameter_has_one_type_however_it_is_spaced_or_named():
+    rf = _parse(
+        """
+        void f(void (*cb)(int [3], Wide *[2], Box<int>[2]), int [4], int (&)[5], int [2][3]);
+        void f(void (*cb)(int[3], Wide *[2], Box<int> [2]), int[4], int (&)[5], int[2][3]);
+        void f(void (*cb)(int values[3], Wide *w[2], Box<int> b[2]), int v[4], int (&r)[5], int m[2][3]) {}
+        """
+    )
+    assert {tuple(p.type for p in f.params) for f in rf.functions} == {
+        ("void (*)(int [3], Wide *[2], Box<int> [2])", "int [4]", "int (&)[5]", "int [2][3]")}
+
+
+def test_a_member_that_points_to_a_function_is_a_field_not_a_method():
+    rf = _parse(
+        """
+        struct S {
+            void (*cp)(int count);
+            void (&cb)(int);
+            int (*done)(Wide& w) = nullptr, *raw;
+            void (*table[3])(int);
+            int (Owner::*pm)(int);
+            int (*(*nested)(int))(char);
+            int value, size() const;
+            void plain(int);
+            void (f)(int);
+            void (*getFn())(int);
+            Wide& ref(int (*cmp)(int));
+        };
+        """
+    )
+    (s,) = rf.types
+    assert [(f.name, f.type) for f in s.fields] == [
+        ("cp", "void (*)(int)"), ("cb", "void (&)(int)"), ("done", "int (*)(Wide&)"), ("raw", "int *"),
+        ("table", "void (*[3])(int)"), ("pm", "int (Owner::*)(int)"), ("nested", "int (*(*)(int))(char)"),
+        ("value", "int")]
+    assert [m.name for m in s.methods] == ["size", "plain", "f", "getFn", "ref"]
+
+
+def test_a_bit_fields_width_is_no_type_and_no_name():
+    rf = _parse("struct S { int a : N, : N, b; unsigned : N; std::uint8_t c : N, d : 2; ns::Kind e : 3; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("a", "int"), ("b", "int"), ("c", "std::uint8_t"), ("d", "std::uint8_t"), ("e", "ns::Kind")]
