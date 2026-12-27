@@ -500,6 +500,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        if mode not in ("hybrid", "semantic", "lexical"):
+            raise ValueError(f"mode must be 'hybrid', 'semantic' or 'lexical', got {mode!r}")
+        if k < 1:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
         lexical_hint = None
         vector_notes: list[str] = []  # why the semantic half of a hybrid search was skipped
         try:
