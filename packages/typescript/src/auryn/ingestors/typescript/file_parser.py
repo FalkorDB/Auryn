@@ -489,8 +489,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     scopes = FileScopes(tree, txt, _configured_client_var)
     rf.names = scopes.module_names
-    # Node reads a file with one of these suffixes as a module, whatever is in it
-    rf.is_script = scopes.is_script and not path_label.endswith((".mjs", ".cjs", ".mts", ".cts"))
+    rf.is_script = scopes.is_script
 
     def _arg_count(call_node) -> int | None:
         """How many arguments a call passes; None when a spread or a template string hides it."""

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.typescript import ids
+from auryn.ingestors.typescript.grammar import dialect_for, is_declaration
 from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
 from auryn.ingestors.typescript.scopes import DEFAULT, LOCAL, NAMESPACE, WHOLE
 
@@ -177,10 +178,11 @@ def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
         norm = _norm(rf.path)
         items.append(GraphNode("Module", {"id": mid}, {
             "path": norm, "name": posixpath.basename(norm),
-            "dialect": rf.dialect, "is_declaration": rf.is_declaration,
+            # from the path: a cached `rf` may be another file's, with the same content
+            "dialect": dialect_for(rf.path), "is_declaration": is_declaration(rf.path),
             # For a resync: which modules declare globals, the names each binds to a value (_visible), and the
             # imports whose meaning a module added or removed elsewhere can change (relinked_importers)
-            "_is_script": rf.is_script,
+            "_is_script": rf.declares_globals,
             "_value_names": _value_names(rf),
             "_import_specs": _import_specs(rf),
             # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
@@ -274,7 +276,7 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
             for t, v in tables:
                 t[decl.name].append(v)
 
-    if rf.is_script:
+    if rf.declares_globals:
         scripts.add(mid)
     if names := _value_names(rf):
         values[mid] = set(names)
@@ -290,7 +292,7 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
             # (read back from the graph) does -- else full and incremental would resolve differently.
             kind_of[meth_id] = (m.name, bool(m.is_static))
             method_index[m.name].append(meth_id)
-            arity = _params_arity(rf.dialect, ((p.name, p.optional, p.is_rest) for p in m.params))
+            arity = _params_arity(dialect_for(rf.path), ((p.name, p.optional, p.is_rest) for p in m.params))
             if arity is not None:
                 method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
