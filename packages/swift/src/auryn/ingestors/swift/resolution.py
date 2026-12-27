@@ -465,6 +465,10 @@ def _method_on_type(type_id: str, call: RawCall, method_index, overloads, name: 
     return overloads.pick(call, own)
 
 
+def _declares(type_id: str, name: str, method_index) -> bool:
+    return any(owner_id == type_id for owner_id, _, _ in method_index.get(name, ()))
+
+
 def _referenced_names(type_text: str | None) -> list[str]:
     if not type_text:
         return []
@@ -502,6 +506,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             mid = _method_on_type(cal.owner_id, call, method_index, overloads)
             if mid:
                 return mid, "Method", {}
+            if _declares(cal.owner_id, call.name, method_index):
+                return None  # it hides the functions of that name, though no overload of it fits
         cands = function_index.get(call.name)
         if cands:
             # Prefer a free function in the CALLER's DECLARING module (an unqualified call can't reach

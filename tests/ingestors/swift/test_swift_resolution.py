@@ -321,11 +321,20 @@ def test_what_a_parameter_takes(overloads, call, signature):
 
 
 def test_an_overload_with_unreadable_parameters_is_the_fallback():
-    # the grammar can't read `= #_sourceLocation`, so nothing is known of what that `check` takes
-    overloads = "func check(_ a: Int, at: Location = #_sourceLocation) {\n}\nfunc check(x: Int) {\n}"
+    # the grammar can't read an editor's placeholder, so nothing is known of what that `check` takes
+    overloads = "func check(_ a: Int, at: Location = <#default#>) {\n}\nfunc check(x: Int) {\n}"
     assert _picked(overloads, "check(x: 1)") == ["func.check(int)"]
     (other,) = _picked(overloads, "check(1)")
     assert other != "func.check(int)"
+
+
+def test_an_own_method_hides_a_function_even_when_no_overload_fits():
+    _, edges = _resolve({"a.swift": (
+        "func g(_ x: Int) {}\nclass N {\n    func g(x: Int) {}\n    func own() { g(x: 1) }\n    func hidden() { g(1) }\n}\n"
+    )})
+    assert sorted((e.from_key["id"].rsplit(".", 1)[-1], e.to_key["id"].split("module/")[-1].split(".", 1)[-1])
+                  for e in edges if e.rel_type == "CALLS") == [
+        ("own()", "class.n.method.g(int)")]
 
 
 def test_two_call_shapes_to_one_target_union_into_one_edge():

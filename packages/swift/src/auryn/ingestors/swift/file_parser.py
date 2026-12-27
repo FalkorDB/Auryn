@@ -29,6 +29,7 @@ Every node type / field name below was confirmed empirically against tree-sitter
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -267,6 +268,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         while node is not None:
             if node.type == "optional_type":
                 node = node.child_by_field_name("wrapped")
+            elif node.type == "user_type" and re.match(r"(?:Swift\.)?Optional\s*<", txt(node)):
+                node = next(c for c in node.children if c.type == "type_arguments").child_by_field_name("name")
             elif node.type == "tuple_type" and len(node.named_children) == 1:  # parentheses
                 node = next((c for c in field_children(node.named_children[0], "name") if c.type != "simple_identifier"), None)
             else:
@@ -277,7 +280,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         names = [txt(c) for c in node.children if c.type in ("type_identifier", "ERROR")]
         if len(names) > 1 and names[0] in ("sending", "Swift"):
             names = names[1:]
-        return None if names[-1:] == ["Type"] else ".".join(names)
+        return None if names[-1] in ("Type", "Protocol") else ".".join(names)
 
     def _has_default(parameter) -> bool:
         after = parameter.next_sibling

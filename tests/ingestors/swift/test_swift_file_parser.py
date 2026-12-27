@@ -258,6 +258,9 @@ def test_which_types_may_hold_a_closure():
         "((Int) -> Void)?": "->",
         "(@Sendable () -> Void)!": "->",
         "@escaping @MainActor () async throws -> Void": "->",
+        "Optional<() -> Void>": "->",
+        "Swift.Optional<Handler>": "Handler",
+        "P.Protocol": None,
         "Handler": "Handler",  # each may be a typealias of a function type
         "(Handler)?": "Handler",
         "Handler<Int>": "Handler",
