@@ -9,6 +9,7 @@ absent. Suffix/exclude constants live here (single source of truth); git_sync im
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "rust"
@@ -37,5 +38,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-rust", "tree-sitter", "tree-sitter-rust"),
+        deep_parser_version=parser_version("auryn-rust", tag=lambda: tool_stamp("AURYN_RUST_ANALYZER", "rust-analyzer")),
     )
 )

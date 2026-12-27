@@ -37,6 +37,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from auryn.core import parser_version
 from auryn.core.app_config import effective_disabled_hooks
 from auryn.core.cpp_headers import cpp_header_paths
 from auryn.core.git_source import GitRepoCache, repos_cache_dir
@@ -445,14 +446,18 @@ def _ingest_from_source(
     # commit(s) it is at (which files this sync changes).
     projects = _project_rows(writer, project_name)
     current = schema_migration.check_graph(writer, project_name, rows=projects)
-    coverage = coverage_graph.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
+    # A language another parser made is re-parsed whatever the commit (core/parser_version.py): its
+    # nodes may be rebuilt under other ids, so the coverage of every file is kept, not just the diff's.
+    reparsed = _forget_stale_parsers(writer, projects, project_name, solution_name)
+    coverage = coverage_graph.snapshot_coverage(
+        writer, None if reparsed else _changed_paths(source, target_sha, projects))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
             solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
             defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip,
-            projects=projects)
+            projects=projects, reparsed=frozenset(reparsed))
     finally:
         coverage_graph.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
@@ -463,11 +468,12 @@ def _ingest_from_source(
 
 
 def _project_rows(writer, project_name: str) -> list | None:
-    """(id, _schema_version, commit_sha, repo_uri) of each of the project's :Project nodes; None when the
-    graph can't be read (a first ingest has no graph yet)."""
+    """(id, _schema_version, commit_sha, repo_uri, depth, _parse_version, _deep_parse_version) of each of
+    the project's :Project nodes; None when the graph can't be read (a first ingest has no graph yet)."""
     try:
         return writer.ro_query("MATCH (p:Project) WHERE p.name = $n "
-                               "RETURN p.id, p._schema_version, p.commit_sha, p.repo_uri",
+                               "RETURN p.id, p._schema_version, p.commit_sha, p.repo_uri, p.depth, "
+                               f"p.{parser_version.PARSE_VERSION}, p.{parser_version.DEEP_PARSE_VERSION}",
                                {"n": project_name}).result_set
     except Exception:  # noqa: BLE001 -- no graph yet, or unreadable: nothing to judge
         return None
@@ -480,7 +486,7 @@ def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] |
     snapshot; an empty set (the graph is already at `target_sha`) means nothing to snapshot."""
     if not hasattr(source, "diff_changed_files") or not projects:
         return None
-    shas = {sha for _, _, sha, _ in projects}
+    shas = {sha for _, _, sha, *_ in projects}
     if None in shas:
         return None
     paths: set[str] = set()
@@ -491,6 +497,32 @@ def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] |
             return None
         paths.update(d["modified"], d["added"], d["deleted"], *d["renamed"])
     return paths
+
+
+def _forget_stale_parsers(writer, projects: list | None, project_name: str, solution_name: str | None) -> list[str]:
+    """Forget the commit of each language's Project that another parser made (parser_version.stale),
+    so its sync re-parses every file of it. Returns those Project ids."""
+    if not projects:
+        return []
+    rows = {str(pid): tuple(rest) for pid, _, _, _, *rest in projects}
+    ids = [pid for lang in discover_git_languages().values()
+           if parser_version.stale(lang, rows.get(pid := _project_id(lang.language, project_name, solution_name)))]
+    if ids:
+        logger.info("Parser changed since the last sync -- re-parsing every file of %s", ", ".join(ids))
+        parser_version.forget_commits(writer, ids)
+    return ids
+
+
+def _stamp_parser(writer, lang: GitLanguage, phase: str, result, project_id: str, reparsed: bool) -> None:
+    """After a phase that wrote the language's subgraph, or re-parsed it for a parser change (which a
+    parse cache can make look like a no-op), record the parser that made it. A no-op sync with an
+    unchanged parser writes nothing."""
+    deep = phase.startswith("deep")
+    current = getattr(lang, "deep_parser_version" if deep else "parser_version", None)
+    if current is None or (_no_delta(result) and not reparsed):
+        return
+    prop = parser_version.DEEP_PARSE_VERSION if deep else parser_version.PARSE_VERSION
+    parser_version.stamp(writer, project_id, prop, current())
 
 
 def _ingest_from_source_inner(
@@ -512,6 +544,7 @@ def _ingest_from_source_inner(
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
     projects: list | None = None,
+    reparsed: frozenset[str] = frozenset(),
 ) -> RepoIngestReport:
     """The source-agnostic core shared by ingest_repository (git) and
     ingest_directory (local): dispatch every registered file-based language against an
@@ -560,7 +593,7 @@ def _ingest_from_source_inner(
     present: list[tuple[GitLanguage, int]] = []
     # The Projects an earlier repo sync left. One without a `repo_uri` was written from something other
     # than a repo's files (`auryn run plsql`), so finding none of its files here means nothing.
-    synced = {str(pid) for pid, _, _, repo_uri in projects or () if repo_uri}
+    synced = {str(pid) for pid, _, _, repo_uri, *_ in projects or () if repo_uri}
     cleaned: dict[str, str] = {}  # {language: Project id} synced only to clean up a now-fileless subgraph
     claimed_suffixes: set[str] = set()
     for lang in languages.values():
@@ -599,7 +632,8 @@ def _ingest_from_source_inner(
         if header_error and lang.language in ("c", "cpp"):
             fast[lang.language] = (None, header_error)
             continue
-        fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx)
+        fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx,
+                                         reparsed=reparsed)
 
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`. A language with no
     # files left has nothing to analyze.
@@ -608,7 +642,7 @@ def _ingest_from_source_inner(
     deep_errors: dict[str, str] = {}
     deep_results, deep_status = _run_deep_phase(writer, source, target_sha, to_deepen, deep, *ctx,
                                                 async_eligible=async_eligible, embed=embed,
-                                                deep_errors=deep_errors)
+                                                deep_errors=deep_errors, reparsed=reparsed)
 
     removed_projects: list[str] = []
     for language, pid in cleaned.items():
@@ -865,6 +899,7 @@ def _run_phase(
     solution_name: str | None,
     ref: str | None,
     cache_root: Path | None,
+    reparsed: frozenset[str] = frozenset(),
 ) -> tuple[LanguageIngestResult | None, str | None]:
     """Run one ingest phase (`lang.sync` or `lang.deep_sync`) for a language and return
     (result, error). One phase raising is contained -- logged and reported -- so it never
@@ -887,6 +922,11 @@ def _run_phase(
     except Exception as e:  # one language/phase failing must not abort the others
         logger.exception("%s-phase ingestion of %s failed", phase, lang.language)
         return None, f"{type(e).__name__}: {e}"
+    pid = _project_id(lang.language, project_name, solution_name)
+    try:
+        _stamp_parser(writer, lang, phase, result, pid, pid in reparsed)
+    except Exception:  # only bookkeeping: an unstamped graph is re-parsed by the next sync, never wrong
+        logger.warning("Could not record the %s parser of %s", phase, pid, exc_info=True)
 
     logger.info(
         "Finished %s-phase %s: nodes +%d/-%d/~%d, edges +%d/-%d/~%d (%d parsed, %d cached) in %.2fs",
@@ -929,6 +969,7 @@ def _run_deep_phase(
     async_eligible: bool = True,
     embed: str | None = None,
     deep_errors: dict[str, str] | None = None,
+    reparsed: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, LanguageIngestResult], dict[str, str]]:
     """Second, deeper pass over the two-phase languages whose fast pass succeeded. Returns
     (deep_results, deep_status) keyed by language. See DEEP_MODES for the `deep` values. An inline
@@ -966,7 +1007,7 @@ def _run_deep_phase(
         deep_writer = writer.sibling()
         for lang in to_deepen:
             _spawn_deep(deep_writer, source, target_sha, lang,
-                        source_uri, project_name, solution_name, ref, cache_root)
+                        source_uri, project_name, solution_name, ref, cache_root, reparsed=reparsed)
             deep_status[lang.language] = "background"
         logger.info("Deep phase upgrading in the background for: %s", names)
         return deep_results, deep_status
@@ -992,7 +1033,7 @@ def _run_deep_phase(
     # "inline" (default): run each deep upgrade now, synchronously.
     for lang in to_deepen:
         result, error = _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep",
-                                   source_uri, project_name, solution_name, ref, cache_root)
+                                   source_uri, project_name, solution_name, ref, cache_root, reparsed=reparsed)
         if error is None and result is not None:
             deep_results[lang.language] = result
             deep_status[lang.language] = "inline"
@@ -1003,7 +1044,7 @@ def _run_deep_phase(
     return deep_results, deep_status
 
 
-def _spawn_deep(writer, source, target_sha, lang, *ctx) -> None:
+def _spawn_deep(writer, source, target_sha, lang, *ctx, reparsed: frozenset[str] = frozenset()) -> None:
     """Start (and track) a daemon thread running a language's deep upgrade in the background.
     Exceptions inside are contained by _run_phase (logged, not raised), and its (result, error)
     outcome is stored ON the thread (`.deep_outcome`) so a caller can see which of ITS background
@@ -1014,7 +1055,8 @@ def _spawn_deep(writer, source, target_sha, lang, *ctx) -> None:
     outcome: dict[str, str | None] = {"lang": lang.language, "error": None}
 
     def _target() -> None:
-        _, error = _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep(background)", *ctx)
+        _, error = _run_phase(writer, source, target_sha, lang, lang.deep_sync, "deep(background)", *ctx,
+                              reparsed=reparsed)
         outcome["error"] = error
 
     thread = threading.Thread(target=_target, name=f"deep-{lang.language}", daemon=True)

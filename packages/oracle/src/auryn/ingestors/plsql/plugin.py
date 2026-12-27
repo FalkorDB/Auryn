@@ -10,6 +10,7 @@ come from the language's light config module.
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, register_git_language
 from auryn.ingestors.plsql.config import PLSQL_FILE_SUFFIXES
 
@@ -24,11 +25,19 @@ def _sync(*args, **kwargs):
     return _git_language_sync(*args, **kwargs)
 
 
+def _cache_tag() -> str:
+    """The parse cache's version: a bump means the parse changed."""
+    from auryn.ingestors.plsql.git_sync import _PARSE_CACHE_VERSION
+
+    return f"cache{_PARSE_CACHE_VERSION}"
+
+
 register_git_language(
     GitLanguage(
         language=LANGUAGE,
         file_suffixes=PLSQL_FILE_SUFFIXES,
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
+        parser_version=parser_version("auryn-oracle", "antlr4-python3-runtime", "sqlglot", tag=_cache_tag),
     )
 )

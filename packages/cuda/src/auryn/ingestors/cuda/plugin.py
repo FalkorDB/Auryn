@@ -15,6 +15,7 @@ launches and device qualifiers)."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "cuda"
@@ -38,5 +39,6 @@ register_git_language(
         file_suffixes=FILE_SUFFIXES,
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
+        parser_version=parser_version("auryn-cuda", "auryn-cpp", "tree-sitter", "tree-sitter-cuda"),
     )
 )
