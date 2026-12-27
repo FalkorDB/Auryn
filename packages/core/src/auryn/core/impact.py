@@ -12,10 +12,10 @@ Reuses the same edge set as graph_queries.impact_of and the graph's existing `li
 `line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
 are new. The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
 on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python, PL/SQL), an
-outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift), an incoming `DEFINES`
-from the `File` (C/C++/Go/Java/Rust functions and methods), and the members a type in the file
-holds (`HAS_METHOD`, ...; Kotlin/PHP/Ruby/Swift/Python/C# methods). A change inside a method
-body is that method's change, not its class's (see _innermost).
+outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift, and the functions of
+Kotlin/PHP), an incoming `DEFINES` from the `File` (C/C++/Go/Java/Rust functions and methods), and
+the members a type in the file holds (`HAS_METHOD`, ...; Kotlin/PHP/Ruby/Swift/Python/C# methods).
+A change inside a method body is that method's change, not its class's (see _innermost).
 
 A diff path is matched against the paths each project stores, which are relative to the folder
 the project was indexed from (see _resolve_paths). A diff taken above that folder -- a monorepo,
@@ -370,7 +370,8 @@ def _file_symbols(graph, path: str) -> list[dict]:
         # (b) symbol under a Module/File container (Python, PL/SQL)
         "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
         "WHERE (m.file_path = $p OR m.path = $p)",
-        # (c) a type -> its File via DEFINED_IN (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift)
+        # (c) a type (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift) or a function (Kotlin/PHP) -> its File via
+        #     DEFINED_IN
         "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p)",
         # (d) File -DEFINES-> its functions, methods and types (C/C++/Go/Java/Rust)
         "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p)",

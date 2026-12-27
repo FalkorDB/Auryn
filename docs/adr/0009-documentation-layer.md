@@ -180,7 +180,9 @@ No new tool. With main's tool set:
 - The stitch reads only what a sync's changes reach. Two cases it doesn't see: a name that starts to
   match only through a symbol's new id in an unchanged file (see Sync), and a PL/SQL routine a commit
   adds, whose graph has no file to find it by. Such a name is linked only once the doc is read again (an
-  edit, a change to code it names, a deep pass) or the graph is rebuilt.
+  edit, a change to code it names, a deep pass) or the graph is rebuilt. The same goes for the outermost
+  of four or more nested packages one commit opens, in Kotlin, C# and PHP: the walk up from a symbol
+  takes three levels.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
   visible.
 - Projects in a shared graph may be named under one another (`app`, `app/library`), with one limit: a

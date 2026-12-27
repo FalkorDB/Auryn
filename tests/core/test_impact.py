@@ -1199,6 +1199,14 @@ def test_impact_of_diff_keeps_a_kotlin_class_for_its_primary_constructor(tmp_pat
     assert [(s["name"], s["kind"]) for s in in_body["changed_symbols"]] == [("label", "Method")]
 
 
+def test_impact_of_diff_finds_a_changed_kotlin_top_level_function(tmp_path):
+    """It is in no type, and nothing ties its package to a file: only its own DEFINED_IN edge says which file
+    it is in."""
+    g = _ingested(tmp_path, {"Text.kt": "package demo\n\nfun trimmed(s: String): String {\n    return s\n}\n"})
+    changed = impact_of_diff(g, {"Text.kt": [(4, 4)]})["changed_symbols"]
+    assert [(s["name"], s["kind"]) for s in changed] == [("trimmed", "Function")]
+
+
 def test_impact_of_diff_includes_measured_covers_edges(graph):
     """#1029: COVERS edges recorded by `auryn coverage ingest` are reported as measured test
     coverage per changed symbol, distinct from name-matched tests in the CALLS blast radius."""

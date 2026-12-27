@@ -10,6 +10,9 @@ All notable changes to Auryn are documented here. The format is based on
 - **C and C++: a resync binds a call or prototype to the project's own new definition, not to another repo's (#1200).** A call to `f()` and a header's `void f();` were linked to another repository's `f` while the project had none. When the project then defined `f` in a new file, with the caller and the header unchanged, a full ingest bound both to the new `f`, but a resync kept them on the other repository's. The resync now re-reads the files that link to a definition the project now has itself. A C++ resync also no longer reads the symbols of a project whose name continues this one's with a dot (`app.copy` next to `app`).
 - **Python (deep pass): text that isn't ASCII no longer hides the names after it on its line (#1201).** Jedi was asked about each name at its column in UTF-8 bytes, but it counts characters. After a string such as `"café"` or an emoji on the same line, the position could fall past the name: `self.close()` lost its edge, or got one to something else. The same went for a function used as a value, and for the inferred type of an attribute or a parameter, which came out `Unknown`. A name typed with combining accents now binds too. An existing graph picks this up as its files change, or on a full re-ingest. A file with a lone `\r` as a line ending no longer stops the ingest with an `IndexError`.
 - **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
+- **Kotlin: `impact_of_diff` and `auryn impact` find a changed top-level function.** Nothing in the graph said
+  which file such a function is in, so a change to it was reported as no known symbol. It is now `DEFINED_IN`
+  its file, as PHP's functions are. A graph gets the edge with its next Kotlin sync.
 
 ### Added
 - **`auryn install` gives Codex the skill and the session hooks, not just the MCP server.** The skill goes to `~/.agents/skills/auryn`, and the SessionStart and PreToolUse hooks Claude Code already gets go to `~/.codex/hooks.json` (or `$CODEX_HOME`), worded for Codex: they point it at `ask`, one call for a question about a named symbol. Its server therefore runs with `AURYN_MCP_TOOLS=ask`, a new tool profile: the default tools plus `ask`. Your own hooks and skills are kept (even a skill of your own named `auryn`), and `auryn uninstall` removes only what was added. Codex skips new hooks until you trust them once in `/hooks`. Codex is now also found when only the ChatGPT desktop app is installed on a Mac, which puts no `codex` on `PATH`.
@@ -34,8 +37,8 @@ All notable changes to Auryn are documented here. The format is based on
   Markdown file (`.md`, `.markdown`, `.mdx`) is a `Document`, each heading a `Section` (`HAS_SECTION`,
   nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
   are read with the parser their renderers use, pulldown-cmark (through pyromark), plus MkDocs notes
-  and tabs. Built into `auryn-core`. One language package changes: a Kotlin top-level function is now
-  `DEFINED_IN` its file.
+  and tabs. Built into `auryn-core`. One language package changes, by one edge (Kotlin, under
+  Fixed).
   - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
     (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
     to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was

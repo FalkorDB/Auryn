@@ -377,27 +377,26 @@ def _linked(graph) -> set[str]:
         "RETURN DISTINCT d.path").result_set}
 
 
-def _assert_a_commit_links_as_a_full_read(conn, tmp_path, first, second, gone=()):
-    """Two commits, each synced: `first`, then `second` with the `gone` files removed. The second changes what
-    some document links to, and its own sync must find that out as reading every document again does."""
+def _assert_a_commit_links_as_a_full_read(conn, tmp_path, first, second, linked, gone=()):
+    """Two commits, each synced: `first`, then `second` with the `gone` files removed. Only after the second do
+    the `linked` documents have code to link to, and its own sync must find that out as reading every document
+    again does."""
     repo = GitRepo.init(tmp_path / "repo")
     commits = [repo.write(first).commit("first")]
     if gone:
         repo.rm(*gone)
     commits.append(repo.write(second).commit("second"))
     g = fresh_graph(conn, "stitch_languages")
-    linked = []
+    found = []
     try:
         for sha in commits:
             ingest_repo(GraphWriter(g), repo, sha, tmp_path / "cache", "acme")
-            linked.append(_linked(g))
+            found.append(_linked(g))
         stitch(GraphWriter(g), full=True)
-        full = _linked(g)
+        found.append(_linked(g))
     finally:
         drop(g)
-    before, by_commit = linked
-    assert full != before, "the second commit changes no link, so this checks nothing"
-    assert by_commit == full
+    assert found == [set(), linked, linked], "after the first commit, after the second, after a full read"
 
 
 @pytest.mark.parametrize("lang, links", [*((lang, "all") for lang in LANGUAGES if lang not in _NO_FILE), ("php", "")],
@@ -410,12 +409,14 @@ def test_a_commit_that_adds_code_links_the_documents_that_name_it(falkordb_conne
     path, source, function, method, extra = LANGUAGES[lang]
     owner, _, member = method.rpartition(".")
     names = {"function": function, **({"type": owner, "method": method} if method else {})}
+    if lang == "julia":
+        del names["type"]  # its `LedgerJl` is a module: a bare module name links to nothing
     draft = source
     for i, name in enumerate(filter(None, (function, owner, member))):
         draft = draft.replace(name, f"Draft{i}")
     documents = {f"docs/{kind}.md": f"Later: `{name}`.\n" for kind, name in names.items()}
     _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, {path: draft, **extra, **documents},
-                                          {path: source})
+                                          {path: source}, linked=set(names) if links else {"method"})
 
 
 # lang -> a second package (namespace, folder) for the language's sample: its own, and the other one
@@ -434,39 +435,46 @@ def test_a_commit_that_removes_one_of_two_same_named_symbols_links_the_other(fal
     twin = f"{folder}/other/{file_name}"
     first = {path: source, twin: source.replace(*_OTHER_PACKAGE[lang]), **extra,
              "docs/method.md": f"Call `{method}`.\n"}
-    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, first, {}, gone=[twin])
+    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, first, {}, linked={"method"}, gone=[twin])
 
 
-# lang -> (a file, a later file that opens a package, the package's name)
-_NEW_PACKAGE = {
-    "python": ({"app/__init__.py": ""}, {"app/ledger/__init__.py": "X = 1\n"}, "app.ledger"),
+# lang -> (the files, the later ones that open a package, the names of the package and of a parent that is new too)
+_NEW_PACKAGES = {
+    "python": ({"app/__init__.py": ""}, {"app/books/__init__.py": "", "app/books/ledger/__init__.py": "X = 1\n"},
+               ("app.books.ledger", "app.books")),
     "java": ({"a/Base.java": "package com.base;\npublic class Base {}\n"},
-             {"b/Entry.java": "package com.acme.ledger;\npublic class Entry {}\n"}, "com.acme.ledger"),
-    "kotlin": ({"a/Base.kt": "package base\nclass Base\n"},
-               {"b/Entry.kt": "package com.acme.ledger\nfun entry() = 1\n"}, "com.acme.ledger"),
+             {"b/Entry.java": "package com.acme.ledger;\npublic class Entry {}\n"}, ("com.acme.ledger", "com.acme")),
+    "kotlin": ({"a/Base.kt": "package com.base\nclass Base\n"},
+               {"b/Entry.kt": "package com.acme.ledger\nfun entry() = 1\n"}, ("com.acme.ledger", "com.acme")),
     "csharp": ({"a/Base.cs": "namespace Base { public class B {} }\n"},
-               {"b/Entry.cs": "namespace Acme.Ledger { public class Entry {} }\n"}, "Acme.Ledger"),
+               {"b/Entry.cs": "namespace Acme.Books.Ledger { public class Entry {} }\n"},
+               ("Acme.Books.Ledger", "Acme.Books")),
     "php": ({"a/Base.php": "<?php\nnamespace Base;\nclass B {}\n"},
-            {"b/Entry.php": "<?php\nnamespace Acme\\Ledger;\nclass Entry {}\n"}, "Acme.Ledger"),
+            {"b/Entry.php": "<?php\nnamespace Acme\\Books\\Ledger;\nfunction entry() {}\n"},
+            ("Acme.Books.Ledger", "Acme.Books")),
     "ruby": ({"a/base.rb": "module Base\nend\n"},
-             {"b/entry.rb": "module Acme\n  module Ledger\n  end\nend\n"}, "Acme::Ledger"),
+             {"b/entry.rb": "module Acme\n  module Books\n    module Ledger\n    end\n  end\nend\n"},
+             ("Acme::Books::Ledger", "Acme::Books")),
     "cpp": ({"a/base.cpp": "namespace base { int b() { return 1; } }\n"},
-            {"b/entry.cpp": "namespace acme { namespace ledger { int entry() { return 1; } } }\n"}, "acme::ledger"),
+            {"b/entry.cpp": "namespace acme { namespace books { namespace ledger { int entry() { return 1; } } } }\n"},
+            ("acme::books::ledger", "acme::books")),
     "go": ({"go.mod": "module example.com/acme\n\ngo 1.21\n", "base/base.go": "package base\n\nfunc Base() {}\n"},
-           {"ledger/entry.go": "package ledger\n\nfunc Entry() {}\n"}, "acme.ledger"),
+           {"ledger/entry.go": "package ledger\n\nfunc Entry() {}\n"}, ("acme.ledger",)),
     "rust": ({"Cargo.toml": '[package]\nname = "acme"\nversion = "0.1.0"\nedition = "2021"\n',
               "src/lib.rs": "pub mod base { pub fn b() {} }\n"},
              {"src/lib.rs": "pub mod base { pub fn b() {} }\npub mod books;\n",
-              "src/books/mod.rs": "pub mod ledger { pub fn entry() {} }\n"}, "books::ledger"),
-    "lean": ({"Base.lean": "def base : Nat := 1\n"}, {"Entry.lean": "def Acme.Ledger.entry : Nat := 1\n"},
-             "Acme.Ledger"),
+              "src/books/mod.rs": "pub mod ledger { pub mod entries { pub fn entry() {} } }\n"},
+             ("books::ledger::entries", "books::ledger")),
+    "lean": ({"Base.lean": "def base : Nat := 1\n"}, {"Entry.lean": "def Acme.Books.Ledger.entry : Nat := 1\n"},
+             ("Acme.Books.Ledger", "Acme.Books")),
 }
 
 
-@pytest.mark.parametrize("lang", _NEW_PACKAGE)
+@pytest.mark.parametrize("lang", _NEW_PACKAGES)
 def test_a_commit_that_opens_a_package_links_the_documents_that_name_it(falkordb_connection, tmp_path, monkeypatch,
                                                                         lang):
     monkeypatch.delenv(ALL_LINKS_ENV)
-    first, second, name = _NEW_PACKAGE[lang]
-    document = {"docs/package.md": f"See `{name}`.\n"}
-    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, {**first, **document}, second)
+    first, second, names = _NEW_PACKAGES[lang]
+    documents = dict(zip(("package", "parent"), names))
+    first = {**first, **{f"docs/{which}.md": f"See `{name}`.\n" for which, name in documents.items()}}
+    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, first, second, linked=set(documents))
