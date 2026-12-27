@@ -128,9 +128,21 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
     if plan.mode == "drop_graph":
         g.delete()
         return
+    prefixes = [f"{lang}://{plan.project_name}" for lang in plan.languages]
+    seams = delete_owned(g, prefixes)
+    for prefix in prefixes:
+        for label in _labels(g):
+            g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
+    _reclaim_unreferenced(g, seams)
+    _rerun_post_hooks(g, source_roots)
+
+
+def delete_owned(g, prefixes: list[str]) -> list[str]:
+    """Delete everything these `<lang>://<name>` projects own, but not their Project nodes: the caller
+    deletes those last, so a failure half-way leaves the project there to be deleted again. Returns the
+    seams (_seam_neighbours), for a second _reclaim_unreferenced once the Project nodes are gone."""
     from auryn.core.linkage import demote_cross_repo, in_projects, owned_ranges
 
-    prefixes = [f"{lang}://{plan.project_name}" for lang in plan.languages]
     nested = _nested_projects(g, prefixes)
     # Preserve cross-repo references INTO this project before deleting it: demote each of its
     # still-referenced externally-visible nodes back to a placeholder (ADR 0004), so a consumer
@@ -141,8 +153,8 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
     seams = _seam_neighbours(g, prefixes, labels)  # before the delete: DETACH drops the edges that find them
     for prefix in prefixes:
         for label in labels:
-            # Index-backed deletes per label -- the subtree by id range (one per separator), the
-            # Project root by exact id. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR
+            # Index-backed deletes per label -- the subtree by id range (one per separator); the
+            # Project root goes by exact id, apart. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR
             # form makes FalkorDB drop the range's upper bound and delete sibling projects sorting
             # after this one (a shared-graph data-loss bug). DETACH also clears inbound cross-repo
             # edges left after demote_cross_repo has preserved the ones worth keeping.
@@ -152,9 +164,8 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
                     f"AND NOT {in_projects('n', 'nested')} DETACH DELETE n",
                     {"lo": lo, "hi": hi, "nested": nested},
                 )
-            g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
     _reclaim_unreferenced(g, seams)
-    _rerun_post_hooks(g, source_roots)
+    return seams
 
 
 def _nested_projects(g, prefixes: list[str]) -> list[str]:

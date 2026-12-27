@@ -81,7 +81,7 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 - whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
 - whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).
 
-It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex and GitHub Copilot also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
+It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex, GitHub Copilot and Cursor also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
 Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn`, and the agents' own config and skill folders. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. Index only repositories you trust: indexing can run a project's own build code, such as a Rust crate's build scripts. `--no-index` skips the index.
 

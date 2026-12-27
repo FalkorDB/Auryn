@@ -29,8 +29,8 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.graph_client import (
-    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
-    write_chunked,
+    SHARED_NODE_LABEL, GraphWriter, _owned_by, detach_delete, ingestor_owns_edge, ro_rows_chunked,
+    semantic_label, write_chunked,
 )
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
@@ -559,12 +559,6 @@ def incremental_sync_authored(
     # they survive next to the other ingestor's fresh graph (incremental != full). git reports it as a
     # modification, not a delete, so fold these "disowned" paths into the removal set. Empty unless a spec
     # sets `claims_path` (only C), since otherwise every suffix match is in path_to_hash.
-    # KNOWN RESIDUAL (narrow; PR #16 review): a DECLARES-only program-global symbol -- a function
-    # prototype or forward-declared type that is never DEFINED anywhere in-project -- whose last declarer is
-    # the removed/disowned file is not reclaimed here: the gone-set is DEFINES-based (definition_rels), so a
-    # symbol with zero DEFINES is never in it, and its (now edge-less) node lingers until a full re-ingest.
-    # Rare (a prototype/forward-decl of a symbol defined only in another repo / a flipped header); a robust
-    # fix is a provenance-refcount sweep over DECLARES too, deferred.
     disowned = [p for p in changes.present_paths() if p not in path_to_hash]
     removed_paths = changes.removed_paths() + disowned
     removed_file_ids = [scope_id_for(proj_id, p) for p in removed_paths]
@@ -574,12 +568,14 @@ def incremental_sync_authored(
     removed_keys = {scope_key_for(p) for p in removed_paths}
 
     # Program-global nodes the changed+removed files CURRENTLY define/declare (captured before any
-    # deletion). touched_defined (DEFINES only) drives the orphan sweep (5c) and the rename read-back
-    # seed; a symbol merely DECLARED by a changed/removed header is not "gone" if still defined
-    # elsewhere.
+    # deletion). touched_defined drives the orphan sweep (5c) and the rename read-back seed: the nodes
+    # they DEFINE, plus those they DECLARE that no file defines (a prototype, a forward-declared type:
+    # the declaration is all there is of it). A symbol declared here but defined elsewhere is not
+    # "gone" when its header changes or goes.
     touched_prog = _defined_nodes(writer, spec, changed_file_ids + removed_file_ids)
     touched_defined = _defined_nodes(writer, spec, changed_file_ids + removed_file_ids,
                                      rels=spec.definition_rels or spec.provenance_rels)
+    touched_defined += _declared_only_nodes(writer, spec, proj_id, changed_file_ids + removed_file_ids)
     touched_defined_ids = [nid for nid, _ in touched_defined]
 
     # v2 blast-radius narrowing (ADR 0002-v2 / 0005): parse the changed files up front and diff their
@@ -630,7 +626,9 @@ def incremental_sync_authored(
             seek_ids = set(new_ids)
             if spec.co_definer_candidate_ids is not None:
                 seek_ids.update(i for _, r in changed_parsed for i in spec.co_definer_candidate_ids(r, proj_id))
-            late = _definer_file_ids(writer, spec, seek_ids) - emit_ids - removed_set
+            # (another repo's file may declare the same folded node: only this project's files are its closure)
+            late = (_definer_file_ids(writer, spec, seek_ids)
+                    | _declarer_file_ids(writer, spec, seek_ids) & scope_id_to_key.keys()) - emit_ids - removed_set
             emit_ids |= late
             affected_keys |= {scope_id_to_key[f] for f in late
                               if f in scope_id_to_key and scope_id_to_key[f] not in changed_keys}
@@ -648,6 +646,7 @@ def incremental_sync_authored(
                 # after keeps those deleted files out of the emit set itself -- they are lookup seeds only.
                 seed = emit_ids | removed_set
                 new = (_codefiner_file_ids(writer, spec, emit_ids)
+                       | _codeclarer_file_ids(writer, spec, emit_ids) & scope_id_to_key.keys()
                        | _comember_file_ids(writer, spec, seed)
                        | _comember_owner_file_ids(writer, spec, seed)) - emit_ids - removed_set
                 if not new:
@@ -670,7 +669,7 @@ def incremental_sync_authored(
     if spec.satisfied_linkage_keys is not None:
         satisfied = spec.satisfied_linkage_keys([r for _, r in parsed])
         seen = {scope_key_for(p) for p in all_emit_paths}
-        cand_files = _placeholder_caller_files(writer, spec, satisfied)
+        cand_files = _placeholder_caller_files(writer, spec, proj_id, satisfied)
         extra = [
             key_to_path[scope_id_to_key[f]] for f in cand_files
             if f in scope_id_to_key and scope_id_to_key[f] in key_to_path
@@ -720,6 +719,7 @@ def incremental_sync_authored(
             cur_emit_ids = {scope_id_for(proj_id, p) for p in all_emit_paths}
             seed = cur_emit_ids | _rm_set
             new = (_codefiner_file_ids(writer, spec, cur_emit_ids)
+                   | _codeclarer_file_ids(writer, spec, cur_emit_ids)
                    | _comember_file_ids(writer, spec, seed)
                    | _comember_owner_file_ids(writer, spec, seed)) - cur_emit_ids - _rm_set
             if spec.displaced_caller_files is not None:
@@ -781,10 +781,14 @@ def incremental_sync_authored(
     # 5b. Provenance-scoped read-back + diff for the emit set. `touched_prog_ids` is passed in
     #     explicitly because on a RENAME the program-global node's OLD defining file was just
     #     deleted (5a) and its NEW file isn't ingested yet, so emit-file provenance can't reach it
-    #     -- yet its stale lateral edges (a call it no longer makes) must still be diffed away.
+    #     -- yet its stale lateral edges (a call it no longer makes) must still be diffed away. The nodes
+    #     the emit set only declares and nothing defines are named too: their declarers, all of them in the
+    #     emit set, own them (else a renamed parameter of a prototype leaves the old Parameter behind).
     emit_file_ids = [scope_id_for(proj_id, p) for p in emit_paths]
     with phase("read_fingerprints"):
-        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, touched_defined_ids,
+        owned_by_id = dict.fromkeys(touched_defined_ids)
+        owned_by_id.update((nid, None) for nid, _ in _declared_only_nodes(writer, spec, proj_id, emit_file_ids))
+        cur_nodes, cur_edges = read_authored_fingerprints(writer, spec, emit_file_ids, list(owned_by_id),
                                                           present_file_ids)
     delta = compute_delta(cur_nodes, cur_edges, target_items)
 
@@ -938,6 +942,73 @@ def _codefiner_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[
     return {str(r[0]) for r in rows} - set(file_ids)  # `NOT of.id IN $ids` can't be chunked: filter here
 
 
+def _declaration_rels(spec: ScopedSpec) -> str:
+    """The provenance rels that only DECLARE a node (`DECLARES`; C and C++), as a Cypher alternation. Empty
+    when the language doesn't split a declaration from a definition."""
+    return "|".join(r for r in spec.provenance_rels if r not in spec.definition_rels) if spec.definition_rels else ""
+
+
+def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, file_ids) -> list[tuple[str, str]]:
+    """(id, semantic_label) of the project's nodes these files DECLARE and no file DEFINES: a prototype or
+    a forward-declared type whose definition isn't in the project, a class's method with no body. Their
+    declarations own them, as a definition owns any other node. A declaration folded onto another repo's
+    symbol (ADR 0004) points at that repo's node or at an `extern://` placeholder: never this project's.
+    That repo's name may continue this one's (`app.copy` or `app/lib` next to `app`): see _nested_projects.
+    Nor is a file-scoped node (a static prototype, `foo.c.func.f`) listed: its file's own read-back covers it
+    and tells it from a file named `foo.c.func.f.test.c`, which a delete by the node's id would not."""
+    decl = _declaration_rels(spec)
+    if not decl or not file_ids:
+        return []
+    defn = "|".join(spec.definition_rels)
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (f:File)-[:{decl}]->(n) WHERE f.id IN $fids AND NOT (n)<-[:{defn}]-() "
+        f"RETURN DISTINCT n.id, {semantic_label('n')}, f.id",
+        {"fids": list(file_ids)},
+        "fids",
+    )
+    rows = [(str(nid), str(lbl)) for nid, lbl, fid in rows if not str(nid).startswith(f"{fid}{spec.child_sep}")]
+    if not rows:
+        return []
+    theirs = writer._nested_projects(proj_id)
+    return list(dict.fromkeys(r for r in rows if _owned_by(r[0], (proj_id,)) and not _owned_by(r[0], theirs)))
+
+
+def _declarer_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids) -> set[str]:
+    """File ids that DECLARE any of `node_ids` that no file DEFINES -- `_definer_file_ids` for a
+    declared-only node: a file that newly declares or defines it re-reduces it with its other declarers."""
+    decl = _declaration_rels(spec)
+    if not decl or not node_ids:
+        return set()
+    defn = "|".join(spec.definition_rels)
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (s:{SHARED_NODE_LABEL}) WHERE s.id IN $ids AND NOT (s)<-[:{defn}]-() "
+        f"MATCH (f:File)-[:{decl}]->(s) RETURN DISTINCT f.id",
+        {"ids": sorted(node_ids)},
+        "ids",
+    )
+    return {str(r[0]) for r in rows}
+
+
+def _codeclarer_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[str]:
+    """File ids OUTSIDE `file_ids` that DECLARE a node an emit file also DECLARES and no file DEFINES --
+    `_codefiner_file_ids` for a declared-only node (`f(int a)` in one header, `f(int b)` in another): with
+    all its declarers in the emit set it reduces to the same one as a full recompute."""
+    decl = _declaration_rels(spec)
+    if not decl or not file_ids:
+        return set()
+    defn = "|".join(spec.definition_rels)
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (ef:File)-[:{decl}]->(s)<-[:{decl}]-(of:File) WHERE ef.id IN $ids AND NOT (s)<-[:{defn}]-() "
+        "RETURN DISTINCT of.id",
+        {"ids": list(file_ids)},
+        "ids",
+    )
+    return {str(r[0]) for r in rows} - set(file_ids)  # `NOT of.id IN $ids` can't be chunked: filter here
+
+
 def _comember_file_ids(writer: GraphWriter, spec: ScopedSpec, file_ids) -> set[str]:
     """File ids OUTSIDE `file_ids` that DEFINE a MEMBER (via `spec.type_member_rels`, e.g. HAS_METHOD)
     of a TYPE an emit file DEFINES -- i.e. the files holding a touched type's `impl` blocks / sibling-
@@ -1017,25 +1088,40 @@ def _caller_files(writer: GraphWriter, spec: ScopedSpec, symbols_by_label: dict[
     return out
 
 
-def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, satisfied_keys: set[str]) -> set[str]:
-    """File ids of files that reference an `extern://` placeholder whose linkage a just-parsed emit
-    file now satisfies (bare-name resolution has no dependency edge for the standard closures).
-    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label."""
+def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, proj_id: str,
+                              satisfied_keys: set[str]) -> set[str]:
+    """File ids of files that link to a symbol whose linkage a just-parsed emit file now satisfies
+    (bare-name resolution has no dependency edge for the standard closures): an `extern://`
+    placeholder, or ANOTHER project's definition that placeholder was folded into (ADR 0004) -- a
+    full resolve binds both to this project's own definition instead. A link is a reference from a
+    symbol the file defines (`CALLS`) or the file's own declaration (`DECLARES` a prototype).
+    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label; this project's own
+    definitions of the key are left out, so only a placeholder or a foreign definer is followed."""
     if not satisfied_keys or not spec.provenance_rels:
         return set()
     rel = "|".join(spec.symbol_ref_rels)
     prov = "|".join(spec.provenance_rels)
     ks = list(satisfied_keys)
+    theirs: tuple[str, ...] | None = None  # projects whose name continues this one's: looked up only if needed
     out: set[str] = set()
     for label in spec.linkable_labels:  # placeholders wear a linkable label (linkage_key indexed)
-        rows = ro_rows_chunked(
-            writer,
-            f"MATCH (x)-[:{rel}]->(p:{label}) WHERE p.linkage_key IN $ks AND p.resolved = false "
-            f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
-            {"ks": ks},
-            "ks",
-        )
-        out |= {str(r[0]) for r in rows}
+        targets = []
+        for pid, resolved in ro_rows_chunked(
+            writer, f"MATCH (p:{label}) WHERE p.linkage_key IN $ks RETURN p.id, p.resolved", {"ks": ks}, "ks",
+        ):
+            pid = str(pid)
+            if resolved is not False and _owned_by(pid, (proj_id,)):
+                if theirs is None:
+                    theirs = writer._nested_projects(proj_id)
+                if not _owned_by(pid, theirs):
+                    continue  # this project's own definition: nothing to rebind
+            targets.append(pid)
+        if not targets:
+            continue
+        for query in (f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (x)-[:{rel}]->(p) "
+                      f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
+                      f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (fr:File)-[:{prov}]->(p) RETURN DISTINCT fr.id"):
+            out |= {str(r[0]) for r in ro_rows_chunked(writer, query, {"ids": targets}, "ids")}
     return out
 
 
@@ -1070,8 +1156,9 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     nodes' children. Edges: source-owned lateral + provenance (File→entity), target-owned
     containment. Because the emit set is co-contributor-closed, every shared node read here is
     FULLY re-authored by the emit set, so compute_delta diffs it exactly. `extra_node_ids` are
-    program-global nodes touched by the change whose defining file may have just been deleted (a
-    rename), read directly by id so their stale edges are still diffed."""
+    program-global nodes read directly by id: those touched by the change whose defining file may have
+    just been deleted (a rename), so their stale edges are still diffed, and those an emit file declares
+    and no file defines (`_declared_only_nodes`)."""
     node_fps: dict = {}
     edge_fps: dict = {}
     owned_ids: set[str] = set()
@@ -1080,6 +1167,7 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
     # A node's DEFINITION data (props, lateral edges, children) is owned by its DEFINES file, not a
     # header that merely DECLARES it -- so ownership uses definition_rels, while the provenance EDGE
     # read below still covers DECLARES (a header owns its own declares edge). Absent split, both = prov.
+    # A node no file DEFINES is owned by its declarers: the caller names it in `extra_node_ids`.
     defn = list(spec.definition_rels) or prov
 
     # (a) file-prefixed nodes: File, statics, macros (id == file_id or nests under it). The two-sided
@@ -1124,8 +1212,8 @@ def read_authored_fingerprints(writer: GraphWriter, spec: ScopedSpec, emit_file_
             owned_ids.add(str(nid))
             prog_ids.append(str(nid))
 
-    # (b2) touched program-global nodes named directly by id (a renamed file's defs, whose old
-    #      provenance edge was already deleted -> unreachable via (b) but still carrying stale edges).
+    # (b2) program-global nodes named directly by id (a renamed file's defs, whose old provenance edge
+    #      was already deleted -> unreachable via (b) but still carrying stale edges; declared-only nodes).
     if extra_node_ids:
         for nid, lbl, fp in ro_rows_chunked(
             writer,
