@@ -64,7 +64,8 @@ Registered Auryn with claude-code (user scope); skill → ~/.claude/skills/auryn
 Indexing /home/you/work/acme-app ...
 Indexed acme-app in 1 s: 60 python files, 2 ci files, 1,108 functions and methods.
 Resync on commit: git hooks installed (a failed resync is logged to /home/you/.auryn/run/resync.log).
-Restart your agent, then ask a structural question, for example: "Which functions in this repo are called from the most places?"
+Open your agent in this repo and ask a structural question, for example: "Which functions in this repo are called from the most places?"
+If it is already open, close it and open it again (Claude Code: `claude --continue` keeps the conversation).
 Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.
 ```
 

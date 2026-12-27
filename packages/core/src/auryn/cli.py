@@ -701,7 +701,7 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "with a graph (a repo that is already indexed is resynced). Prompted for if omitted "
                    "(default: yes; no with --no-agents, and where there is no terminal to ask on).")
 @click.option("--wait/--no-wait", "wait", default=True,
-              help="Follow that index for up to a minute and show its progress, so the agent is restarted "
+              help="Follow that index for up to a minute and show its progress, so the agent is opened "
                    "once the repo has a graph. The index is a process of its own and runs on either way; "
                    "--no-wait returns at once (for scripts).")
 @click.option("--yes", "-y", is_flag=True, default=False,
@@ -839,21 +839,22 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
              "or let your agent do it on first use.")
     if agents and config.agents:
         click.echo({
-            None: "Restart your agent, then ask a structural question — it indexes the repo on first use.",
+            None: "Open your agent in your repo and ask a structural question — it indexes the repo on first use.",
             # The agent may not index it: a failed index can have registered the repo, and the
             # session note then says that it has a graph.
-            "failed": "Index this repo first, as shown above. Then restart your agent and ask a structural question.",
-            # The agents' hooks speak in a session that starts once the repo is registered: the
-            # index registers it as its last step.
-            "building": "Restart your agent once the index is done, then ask a structural question. A session "
-                        "opened earlier may never be reminded to use the graph.",
-            "ready": "Restart your agent, then ask a structural question, for example: "
+            "failed": "Index this repo first, as shown above. Then open your agent in it and ask a structural "
+                      "question.",
+            "building": "Once the index is done, open your agent in this repo and ask a structural question.",
+            "ready": "Open your agent in this repo and ask a structural question, for example: "
                      '"Which functions in this repo are called from the most places?"',
-            "empty": "Restart your agent, then ask a structural question in another repo.",
+            "empty": "Open your agent in another repo and ask a structural question.",
             # No question is answered before the database is there (see _install_local_database).
-            "no database": "Once the local database is installed, restart your agent, then ask a structural "
-                           "question.",
+            "no database": "Once the local database is installed, open your agent and ask a structural question.",
         }[state if has_database else "no database"])
+        # An agent connects to its MCP servers when it starts: one that is open now has no Auryn yet.
+        keeps = " (Claude Code: `claude --continue` keeps the conversation)"
+        click.echo("If it is already open, close it and open it again"
+                   f"{keeps if any(a.name == 'claude-code' for a in config.agents) else ''}.")
         if state and state != "failed":
             click.echo("Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.")
 
@@ -865,17 +866,13 @@ _INDEX_WAIT_SECONDS = 60
 
 
 def _repo_to_index():
-    """The folder `install` offers to index: the top of the git work tree it runs in, or None
-    outside one. Never the home directory: with dotfiles kept in git there, every folder below it
-    that has no repository of its own counts as part of that one."""
+    """The folder `install` offers to index, or None (see session_hook.work_tree)."""
     from pathlib import Path
 
+    from auryn.core.session_hook import work_tree
+
     try:
-        top = _git(Path.cwd(), "rev-parse", "--show-toplevel")
-        if not top:
-            return None
-        top = Path(top).resolve()
-        return None if top == Path.home().resolve() else top
+        return work_tree(Path.cwd())
     except Exception:  # noqa: BLE001 -- which repo to offer must never fail the install
         return None  # no git here, a working directory that is gone, a path that can't be read
 

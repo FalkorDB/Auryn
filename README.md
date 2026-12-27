@@ -100,7 +100,7 @@ from **Customizations > Marketplace**. See [the plugin README](antigravity-plugi
 setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
 from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
 
-Restart your agent once the index is done, and ask:
+Once the index is done, open your agent in this repo (if it is already open, close it and open it again) and ask:
 
 > **You:** What breaks if I change the signature of `charge_card`?
 

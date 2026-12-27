@@ -102,6 +102,28 @@ def test_silent_when_the_repo_has_no_graph(tmp_path):
     assert proc.returncode == 0 and proc.stdout == ""
 
 
+def test_a_repo_indexed_during_the_session_is_looked_up_from_then_on(tmp_path, graph):
+    """The session starts with no graph, and an index ends while it is open: one the agent ran, or `auryn
+    ingest dir` in a terminal. The search after that finds the graph, with no new session."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    event = _event(repo, "Grep", {"pattern": "sanitize_label"})
+    asked = []
+
+    def provider(name):
+        asked.append(name)
+        return graph
+
+    assert [nudge_hook.pre_tool_use(event, graph_provider=provider) for _ in range(2)] == ["", ""] and asked == []
+
+    _seed(graph)
+    register_repo(RepoRegistration(local_dir=str(repo.resolve()), graph_name=graph.name))
+
+    assert "`sanitize_label` is at" in _context(nudge_hook.pre_tool_use(event, graph_provider=provider))
+    assert asked == [graph.name]
+
+
 def test_silent_when_no_server_is_running(tmp_path, indexed):
     # registered repo, but no FalkorDB up: the hook must not start one, just stay quiet
     repo, _ = indexed

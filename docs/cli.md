@@ -78,9 +78,9 @@ so the first agent session there starts with a graph.
   installed). After a minute, or on Ctrl-C, it stops following and the index runs on in the
   background. Each run ends its part of the log with a line of its own, `index <id> done` or
   `index <id> failed (exit code N)`: `install` prints the two to look for, since the log also
-  holds earlier runs. `--no-wait` returns at once (for scripts). Restart the
-  agent after the index is done: a session opened earlier gets no session note from the Claude Code or
-  Codex hooks, and no reminder at all if its first search comes before the repo is registered. A repo
+  holds earlier runs. `--no-wait` returns at once (for scripts). Open the agent once the index is
+  done. One that is already open has to be closed and opened again: an agent connects to Auryn
+  when it starts. In Claude Code, `claude --continue` keeps the conversation. A repo
   with no files in a language Auryn can read has nothing to index, and `install` says so. When its
   files need a plugin that is not installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
@@ -394,9 +394,11 @@ exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (de
 
 ### `hook session-start` / `hook pre-tool-use`
 Claude Code and Codex hooks that `auryn install` registers: at session start, a short note when the repo has
-a graph; on an agent's first text search for a symbol, a nudge toward the graph. Run by the agent,
-not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).) `--agent codex` words them for
-Codex, which skips new hooks until you trust them: open `/hooks` in Codex once after installing.
+a graph, or, in a git repo of code that has none, a note that asks the agent to build it before a question
+about how the code fits together; on an agent's first text search for a symbol, a nudge toward the graph.
+Nothing is said outside a git repo, in a repo of documents, or where only a folder of the repo is indexed.
+Run by the agent, not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).) `--agent codex`
+words them for Codex, which skips new hooks until you trust them: open `/hooks` in Codex once after installing.
 
 ### `coverage ingest`
 Records which functions each test ran, from a per-test coverage run. The inputs:

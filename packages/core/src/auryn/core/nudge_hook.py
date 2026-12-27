@@ -335,6 +335,17 @@ def pre_tool_use(payload, *, graph_provider=None, budget_s: float = TIME_BUDGET_
         return ""
 
 
+def _registry_stamp() -> int:
+    """When ~/.auryn/config.toml was last written, 0 when there is none. An index writes it as its last
+    step, to register the repo."""
+    from auryn.core.home import config_path
+
+    try:
+        return config_path().stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None) -> str:
     if not isinstance(payload, dict):
         return ""
@@ -354,6 +365,9 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
         if used_auryn:
             me["used"] = True
             return ""
+        registry = _registry_stamp()
+        if state.get("graph") == "" and state.get("registry") != registry:
+            del state["graph"]  # there was no graph, and an index has ended since: look again
         if (me["used"] or me["nudged"] or me["tries"] >= MAX_TRIES_PER_AGENT
                 or state["nudges"] >= MAX_NUDGES_PER_SESSION or state.get("graph") == ""):
             return ""
@@ -361,6 +375,7 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
             from auryn.core.session_hook import graph_name_for
 
             state["graph"] = graph_name_for(cwd) or ""
+            state["registry"] = registry
             state["cwd"] = str(cwd)
         if not state["graph"]:
             return ""

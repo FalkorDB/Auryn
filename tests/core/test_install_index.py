@@ -51,11 +51,11 @@ _ANSWERED = ("--host", "db", "--port", "6400", "--username", "u", "--password", 
 _MANUAL = (*_ANSWERED, "--trigger", "manual")
 
 _MARK = "index 0a1b2c"  # the mark of a stand-in index's run in the log (conftest's has the same)
-_STILL_RUNNING = "Restart your agent once the index is done, then ask a structural question."
-_HAS_A_GRAPH = "Restart your agent, then ask a structural question, for example: "
+_STILL_RUNNING = "Once the index is done, open your agent in this repo and ask a structural question.\n"
+_HAS_A_GRAPH = "Open your agent in this repo and ask a structural question, for example: "
 _NOTHING_INDEXED = "it indexes the repo on first use"
-_INDEX_FIRST = "Index this repo first, as shown above. Then restart your agent and ask a structural question.\n"
-_NO_DATABASE_YET = "Once the local database is installed, restart your agent, then ask a structural question.\n"
+_INDEX_FIRST = "Index this repo first, as shown above. Then open your agent in it and ask a structural question.\n"
+_NO_DATABASE_YET = "Once the local database is installed, open your agent and ask a structural question.\n"
 _NOT_PURGED = ("Git information is off from now on. What the local database's graphs already hold was not removed, as "
                "that needs the database: each graph loses it the next time it is indexed or resynced, and "
                "`auryn git-info disable` removes it from all of them at once.\n")
@@ -500,7 +500,7 @@ def test_a_backend_is_another_database_by_its_mode_or_its_server():
 
 def test_an_index_that_ends_in_time_is_summed_up_and_the_agent_can_start(tmp_path, monkeypatch):
     """The usual run: the index ends while `install` follows it. `install` then says what was
-    indexed, from the index's own report, and that the agent can be restarted now."""
+    indexed, from the index's own report, and that the agent can be opened now."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     shown = []
@@ -656,7 +656,7 @@ def test_an_index_still_running_when_the_wait_ends_is_left_to_finish(tmp_path, m
     assert ("Still indexing after 60 s: it goes on in the background. "
             f"It is done when the log ({index_log_path()}) shows `{_MARK} done`; if it shows `{_MARK} failed`, "
             f"run it again with:  {_shown('ingest', 'dir', str(repo))}\n") in result.output
-    assert _STILL_RUNNING + " A session opened earlier may never be reminded to use the graph.\n" in result.output
+    assert _STILL_RUNNING in result.output
     assert "Indexed shop" not in result.output
 
 
@@ -893,6 +893,23 @@ def test_a_plugin_is_missing_only_for_files_the_repos_index_covers(tmp_path, mon
     assert "AURYN_INGEST_DEPS" not in os.environ
 
 
+@pytest.mark.parametrize("agent, keeps", [
+    ("claude-code", " (Claude Code: `claude --continue` keeps the conversation)"),
+    ("cursor", ""),
+])
+def test_an_agent_that_is_open_is_to_be_opened_again(tmp_path, monkeypatch, background_index_requests, agent, keeps):
+    """An agent connects to its MCP servers when it starts, so one that is open during the install has no
+    Auryn yet: the closing lines say so. The command that keeps the conversation is Claude Code's
+    own, and is named only where Claude Code is registered."""
+    monkeypatch.chdir(_repo(tmp_path / "shop"))
+    monkeypatch.setattr(_Agent, "name", agent)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert f"{_STILL_RUNNING}If it is already open, close it and open it again{keeps}.\n" in result.output
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_an_index_that_cannot_start_does_not_fail_the_install(tmp_path, monkeypatch, registered):
     """A start that fails leaves the install done too: exit code 0, the agent on record, and the
@@ -1099,7 +1116,7 @@ def test_a_local_database_that_cannot_be_fetched_does_not_fail_the_install(tmp_p
     assert (f"{repo} was not indexed: the local database is not installed. Once it is, run:  "
             f"{_shown('ingest', 'dir', str(repo))}\n") in result.output
     # no question is answered before the database is there: the closing line does not send the user to ask one
-    assert _NO_DATABASE_YET in result.output and "Restart your agent" not in result.output
+    assert _NO_DATABASE_YET in result.output and "Open your agent" not in result.output
 
 
 def test_with_no_uv_on_path_the_command_named_is_one_that_can_run(tmp_path, monkeypatch, local_database,
@@ -1942,9 +1959,9 @@ def _index_for_real(monkeypatch, graph) -> list:
 
 
 def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_speaks(tmp_path, monkeypatch, graph):
-    """The point of it: before `install`, the SessionStart hook has nothing to say in a repo (no
-    graph is registered for it); after it, the hook names the graph -- in the first session, where
-    an agent used to index the repo only after its first question.
+    """The point of it: before `install`, the SessionStart hook can only ask the agent to build the
+    repo's graph (none is registered for it); after it, the hook names the graph -- in the first
+    session, where an agent used to index the repo only after its first question.
 
     The index is the agent's own: the folder's default graph, the folder's name as the project,
     the install-wide trigger wired. `install` sums it up from its output and from the graph. A
@@ -1963,7 +1980,7 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
     session = json.dumps({"session_id": "s", "cwd": str(repo), "source": "startup"})
     runs = _index_for_real(monkeypatch, graph)
 
-    assert session_hook.session_start(session) == ""
+    assert "has no Auryn code graph yet" in session_hook.session_start(session)
 
     result = _install("-y")
 
@@ -2030,6 +2047,7 @@ def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatc
     assert "Totals: nodes +0/-0/~0, edges +0/-0/~0" in ran.output
     assert ("\nNothing to index in shop: no files in a language Auryn can read.\n"
             "Resync on commit: git hooks installed (") in result.output
-    assert ("\nRestart your agent, then ask a structural question in another repo.\n"
+    assert ("\nOpen your agent in another repo and ask a structural question.\n"
+            "If it is already open, close it and open it again.\n"
             "Another repo: run `auryn ingest dir .` in it") in result.output
     assert "Indexed shop" not in result.output and _HAS_A_GRAPH not in result.output
