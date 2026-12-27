@@ -80,7 +80,7 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 
 It then registers the `auryn` MCP server with every agent it detects (Claude Code and Codex also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
-Two agents are different. Aider has no stable MCP setting, so it gets a conventions file instead: load it with `aider --read ~/CONVENTIONS.md`. VS Code is detected on macOS only: on another system, add `auryn mcp` to its user `mcp.json` yourself.
+Two agents are different. Aider gets a conventions file instead of the server: load it with `aider --read ~/CONVENTIONS.md`. VS Code is detected on macOS only: on another system, add `auryn mcp` as a stdio server to its user `mcp.json` yourself.
 
 Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn`, and the agents' own config and skill folders. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. Index only repositories you trust: indexing can run a project's own build code, such as a Rust crate's build scripts. `--no-index` skips the index.
 
@@ -109,7 +109,7 @@ Restart your agent once the index is done, and ask about your own code. An examp
 ● related(node_id="python://…charge_card(...)", direction="both", edge_types=["CALLS"])
     → in:  create_charge  app/api.py:17
     → out: get_account, _guard_limit, connect, execute
-● related(node_id="python://…create_charge(...)", direction="out", edge_types=["EXPOSES_ENDPOINT"])
+● related(node_id="create_charge", direction="out", edge_types=["EXPOSES_ENDPOINT"])
     → POST /charges
 ```
 
