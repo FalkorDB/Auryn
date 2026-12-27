@@ -657,11 +657,21 @@ def _imported_type(name: str, at: _Callable | _Entry, imports: dict[str, str], p
     return _resolve_target(simple, {simple: named}, at.package, at.module)
 
 
-def _qualified_type(written: str, at: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
-    """The project type `Outer.Inner` or `model.Client` means: one whose full name ends with it."""
-    fqcn, simple = _fqcn(written, imports), written.rpartition(".")[2]
-    named = [t for t in project.type_index.get(simple, ()) if f".{_qualified_name(t, project.type_by_id)}".endswith(f".{fqcn}")]
-    return _resolve_target(simple, {simple: named}, at.package, at.module)
+def _qualified_type(written: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
+    """The project type `Outer.Inner` or `model.Client` means: a member of what `Outer` means there, else the one
+    of that full name."""
+    first, *rest = written.split(".")
+    found = _call_type(first, cal, imports, project)
+    if found is None:
+        named = [t for t in project.type_index.get(rest[-1], ()) if _qualified_name(t, project.type_by_id) == written]
+        return _resolve_target(rest[-1], {rest[-1]: named}, cal.package, cal.module)
+    if first in _KOTLIN_BUILTINS and first not in imports and found.package != cal.package:
+        return None  # another package's `Map` isn't the one every file sees
+    for name in rest:
+        found = next(iter(_member_types_of(found, name, project)), None)
+        if found is None:
+            return None
+    return found
 
 
 def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]:

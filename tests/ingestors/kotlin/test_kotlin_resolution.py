@@ -751,6 +751,21 @@ def test_a_qualified_receiver_type_is_matched_by_its_whole_name():
         "extern://kotlin/app.Can.Lid#close", "extern://kotlin/app.Jar.Lid#close"}
 
 
+def test_the_first_name_of_a_qualified_receiver_type_decides():
+    entry = " {\n    class Entry {\n        fun close() {}\n    }\n}\n"
+    _, edges = _resolve({
+        "p/Map.kt": "package p\nclass Map" + entry, "p/Use.kt": "package p\nfun own(e: Map.Entry) { e.close() }\n",
+        "x/Use.kt": "package x\nfun builtin(e: Map.Entry<String, Int>) { e.close() }\n",
+        "s/Outer.kt": "package shadow.vendor\nclass Outer" + entry,
+        "u/Use.kt": "package u\nfun full(e: vendor.Outer.Entry) { e.close() }\n",
+        "v/Use.kt": "package v\nimport vendor.Outer\nfun imported(e: Outer.Entry) { e.close() }\n",
+    })
+    assert sorted((f.split("(")[0], t) for f, t in _edges(edges, "CALLS")) == [
+        ("p.fn.own", "p.class.map.class.entry.method.close()"), ("u.fn.full", "extern://kotlin/vendor.Outer.Entry#close"),
+        ("v.fn.imported", "extern://kotlin/vendor.Outer.Entry#close"),
+        ("x.fn.builtin", "extern://kotlin/kotlin.collections.Map.Entry#close")]
+
+
 def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
     _, edges = _resolve({
         "model/Client.kt": "package model\nclass Client {\n    fun clear() {}\n    fun flush() {}\n    fun getValue() {}\n}\n",
