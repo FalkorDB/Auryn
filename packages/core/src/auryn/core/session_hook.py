@@ -92,19 +92,19 @@ def work_tree(cwd: Path) -> Path | None:
     return None if root == Path.home().resolve() else root
 
 
-def _repo_to_build(cwd: Path) -> Path | None:
-    """The repo a session in `cwd` should be asked to build a graph for, given that none is registered for
-    it (registered_graph). None where there is nothing to build (no work tree, or no tracked file that a
-    language plugin reads), and where a graph was chosen another way: AURYN_GRAPH names one, or
-    a folder inside the repo is registered, so only that part was indexed."""
+def _has_code_to_index(cwd: Path) -> bool:
+    """Whether to ask a session in `cwd` to build its repo's graph, given that none is registered for it
+    (registered_graph). Not where there is no code (no work tree, or no tracked file in a programming
+    language: documents, or infrastructure files alone), nor where a graph was chosen another way:
+    AURYN_GRAPH names one, or a folder inside the repo is registered, so only that part was indexed."""
     from auryn.core.plugins import PLUGIN_PACKAGES
     from auryn.core.project import pinned_graph
 
     root = work_tree(cwd)
     if root is None or pinned_graph() or any(root in folder.parents for folder in _registrations()):
-        return None
+        return False
     tracked = (_git(root, "ls-files", "-z") or "").split("\0")
-    return root if any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked) else None
+    return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)
 
 
 def _shared_graph_below(cwd: Path, by_dir: dict) -> tuple[str, list[Path]] | None:
@@ -241,28 +241,28 @@ def note(root: Path, agent: str | None = None) -> str:
     )
 
 
-def build_note(root: Path, agent: str | None = None) -> str:
+def build_note(agent: str | None = None) -> str:
     """The rule in a repo with no graph: build it, but only for a question it would answer, since a build
-    takes time and can run the project's own build tools. The top folder is named because a session may
-    be in a subfolder, and quoted as JSON, so that nothing in a folder's name ends the quote. Codex and
-    Copilot get no folder name at all, and their own tool for the answer (see _ask_note). Codex also ends
-    a tool call after a time limit (`tool_timeout_sec`), which a first build of a large repo can pass."""
+    takes time and can run the project's own build tools. It asks for the top folder, since a session may
+    be in a subfolder, and doesn't say its path: whoever made the repo chose the folder's name, and the
+    model would read it as part of the rule. Codex and Copilot get their own tool for the answer (see
+    _ask_note). Codex also ends a tool call after a time limit (`tool_timeout_sec`), which a first build
+    of a large repo can pass."""
+    tool = ASK_AGENTS.get(agent, "mcp__auryn__")
     if agent in ASK_AGENTS:
-        tool = ASK_AGENTS[agent]
-        call = f"call {tool}index_repository with `path` set to the repository's top folder"
         then = (f"answer with one {tool}ask call in plain words. {_ask_load(agent)}If the build runs into your time "
                 "limit for a tool call, ask the user to run `auryn ingest dir .` in the repository, and work as usual.")
     else:
         tools = ("mcp__auryn__index_repository,mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,"
                  "mcp__auryn__get_entities")
-        call = f"call mcp__auryn__index_repository(path={json.dumps(str(root), ensure_ascii=False)})"
         then = f"answer with mcp__auryn__locate and mcp__auryn__related. Load first: ToolSearch select:{tools}."
     return (
         "[auryn] This repository has no Auryn code graph yet. For a question about how its code fits together "
         f"(who calls X, what breaks if X changes), build it before your first search: tell the user in one "
-        f"sentence, then {call} (seconds; minutes in a large repo). Then {then} Don't build it for other "
-        "tasks, or in a repo the user doesn't trust: a build can run the project's own build tools. If the "
-        "user says no or it fails, work as usual."
+        f"sentence, then call {tool}index_repository with `path` set to the top folder of this git work tree "
+        f"(seconds; minutes in a large repo). Then {then} Don't build it for other tasks, or in a repo the "
+        "user doesn't trust: a build can run the project's own build tools. If the user says no or it fails, "
+        "work as usual."
     )
 
 
@@ -283,8 +283,7 @@ def session_start(stdin_text: str = "", agent: str | None = None) -> str:
         found = registered_graph(cwd)
         if found:
             return note(found[0], agent)
-        root = _repo_to_build(cwd)
-        return build_note(root, agent) if root else ""
+        return build_note(agent) if _has_code_to_index(cwd) else ""
     except Exception:
         return ""
 
