@@ -692,7 +692,7 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--agents/--no-agents", "agents", default=True,
-              help="Register the MCP server (and the Claude Code and Codex hooks) with every detected agent, in each "
+              help="Register the MCP server (and the Claude Code, Codex and Copilot hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--yes", "-y", is_flag=True, default=False,
@@ -2943,10 +2943,10 @@ def hook_group() -> None:
 
 
 @hook_group.command("session-start")
-@click.option("--agent", type=click.Choice(["codex"]), default=None,
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_session_start(agent) -> None:
-    """Claude Code and Codex SessionStart hook: print a short rule naming the `ask` tool when this repo has
+    """SessionStart hook of Claude Code, Codex and Copilot: print a short rule naming the `ask` tool when this repo has
     a code graph; print nothing otherwise. Always exits 0."""
     from auryn.core.session_hook import main
 
@@ -2954,10 +2954,10 @@ def hook_session_start(agent) -> None:
 
 
 @hook_group.command("pre-tool-use")
-@click.option("--agent", type=click.Choice(["codex"]), default=None,
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_pre_tool_use(agent) -> None:
-    """Claude Code and Codex PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+    """PreToolUse hook of Claude Code, Codex and Copilot: on an agent's first Grep/Glob/grep/rg/find that names a symbol
     or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
     from auryn.core.nudge_hook import main
 

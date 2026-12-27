@@ -125,7 +125,7 @@ class AgentRegistration:
     name: str  # e.g. "claude-code"
     scope: str = "user"
     server_name: str = "auryn"  # the name under which the MCP server was registered
-    skill_path: str | None = None  # directory the skill was copied to, if any (Claude Code)
+    skill_path: str | None = None  # directory the skill was copied to, if any
     config_path: str | None = None  # the agent's config file our entry, or Codex's hooks, went into
 
 

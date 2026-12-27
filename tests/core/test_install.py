@@ -809,6 +809,58 @@ def test_mcp_config_agent_detects_by_app_dir(tmp_path):
     assert agent.detect() is True
 
 
+def _copilot(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    return agents.github_copilot_adapter()
+
+
+def test_copilot_register_adds_the_skill_and_hooks_and_deregister_removes_them(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    home = tmp_path / ".copilot"
+    home.mkdir()
+    (home / "mcp-config.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    theirs = home / "hooks" / "mine.json"
+    theirs.parent.mkdir()
+    theirs.write_text("{}")
+
+    reg = cp.register(["/py", "-P", "-m", "auryn", "mcp"])
+    assert json.loads((home / "mcp-config.json").read_text())["mcpServers"]["auryn"] == {
+        "command": "/py", "args": ["-P", "-m", "auryn", "mcp"], "env": {"AURYN_MCP_TOOLS": "ask"}}
+    skill = tmp_path / "agents-skills" / "auryn"
+    assert (skill / "SKILL.md").exists() and reg.skill_path == str(skill)
+    ours = home / "hooks" / "auryn.json"
+    first = ours.read_text()
+    assert set(json.loads(first)["hooks"]) == {"SessionStart", "PreToolUse"}
+    cp.register(["/py", "-P", "-m", "auryn", "mcp"])
+    assert ours.read_text() == first
+
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "other"))  # uninstall goes by what was recorded
+    _copilot(tmp_path, monkeypatch).deregister(reg)
+    assert not skill.exists() and not ours.exists() and theirs.exists()
+    assert set(json.loads((home / "mcp-config.json").read_text())["mcpServers"]) == {"other"}
+
+
+def test_copilot_keeps_a_hooks_file_of_the_users_with_our_name(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    mine = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    mine.parent.mkdir(parents=True)
+    mine.write_text('{"version": 1, "hooks": {}}')
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    cp.deregister(reg)
+    assert mine.read_text() == '{"version": 1, "hooks": {}}'
+
+
+def test_copilot_home_moves_everything(tmp_path, monkeypatch):
+    # With COPILOT_HOME set, Copilot reads that folder alone, not ~/.agents/skills.
+    home = tmp_path / "elsewhere"
+    monkeypatch.setenv("COPILOT_HOME", str(home))
+    reg = _copilot(tmp_path, monkeypatch).register(["/py", "-m", "auryn", "mcp"])
+    assert reg.config_path == str(home / "mcp-config.json") and (home / "hooks" / "auryn.json").exists()
+    assert (home / "skills" / "auryn" / "SKILL.md").exists() and not (tmp_path / "agents-skills").exists()
+
+
 def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):
     from auryn.core.agents import McpConfigAgent
 

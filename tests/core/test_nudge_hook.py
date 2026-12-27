@@ -261,3 +261,18 @@ def test_codex_is_nudged_without_claudes_tool_loading_step(indexed, command):
         _event(repo, "Bash", {"command": command}), graph_provider=provider, agent="codex"))
     assert text.startswith("[auryn] ") and "mcp__auryn__ask" in text
     assert "ToolSearch" not in text and "get_entities" not in text
+
+
+def test_copilot_is_nudged_with_its_own_tool_names(indexed):
+    repo, provider = indexed
+    out = json.loads(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot"))
+    assert set(out) == {"additionalContext"}  # no permission decision: "allow" would skip the user's approval
+    assert 'auryn-ask("who calls' in out["additionalContext"] and "mcp__" not in out["additionalContext"]
+
+
+def test_copilot_that_used_the_graph_is_not_nudged(indexed):
+    repo, provider = indexed
+    nudge_hook.pre_tool_use(_event(repo, "auryn-ask", {}), graph_provider=provider, agent="copilot")
+    assert nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot") == ""

@@ -322,12 +322,36 @@ def test_the_codex_commands_are_recognized_as_ours():
     assert session_hook.remove_from_settings(settings) and settings == {}
 
 
-def test_every_tool_the_codex_note_names_is_one_its_server_offers():
+@pytest.mark.parametrize("agent", sorted(session_hook.ASK_AGENTS))
+def test_every_tool_the_ask_note_names_is_one_its_server_offers(agent):
     import re
 
-    from auryn.core.agents import CODEX_TOOLS
+    from auryn.core.agents import ASK_TOOLS
     from auryn.mcp.server import AGENT_TOOLS, tool_profile
 
-    named = set(re.findall(r"mcp__auryn__(\w+)", session_hook.note(Path("/x/repo"), "codex")))
-    assert named <= tool_profile(CODEX_TOOLS)
-    assert tool_profile(CODEX_TOOLS) == AGENT_TOOLS | {"ask"}  # everything other agents get, and `ask`
+    named = set(re.findall(rf"{session_hook.ASK_AGENTS[agent]}(\w+)", session_hook.note(Path("/x/repo"), agent)))
+    assert {"ask", "related", "search_code"} <= named
+    assert named <= tool_profile(ASK_TOOLS)
+    assert tool_profile(ASK_TOOLS) == AGENT_TOOLS | {"ask"}  # everything other agents get, and `ask`
+
+
+def test_copilot_gets_its_own_tool_names_and_json(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"hook_event_name": "SessionStart", "cwd": str(repo)})
+    text = session_hook.session_start(event, agent="copilot")
+    assert "auryn-ask" in text and "tool_search_tool" in text and "mcp__" not in text
+
+    env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
+    proc = subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "copilot"],
+                          input=event, capture_output=True, text=True, env=env, timeout=30)
+    assert proc.returncode == 0 and json.loads(proc.stdout) == {"additionalContext": text}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the bash form")
+def test_copilots_hooks_succeed_even_when_auryn_is_gone():
+    # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
+    hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])["hooks"]
+    for (entry,) in hooks.values():
+        assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
+        assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]

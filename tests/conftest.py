@@ -72,6 +72,7 @@ def _isolate_codex(tmp_path, monkeypatch):
     ~/.agents/skills. Point both at per-test paths, so no test can touch the developer's own."""
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setenv("AURYN_AGENTS_SKILLS", str(tmp_path / "agents-skills"))
+    monkeypatch.delenv("COPILOT_HOME", raising=False)  # the Copilot adapter follows it
 
 
 @pytest.fixture(autouse=True)
