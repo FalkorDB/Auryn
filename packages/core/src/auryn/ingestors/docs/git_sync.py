@@ -228,6 +228,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
         f"MATCH (d:{label}) WHERE d.id STARTS WITH $p RETURN d.path, d.id, d.links", {"p": prefix},
     ).result_set]
     keys: dict[str, set[str]] = defaultdict(set)
+    touched = changed | removed
     linked_to_change: set[str] = set()
     for path, nid, links in stored:
         path, nid = str(path), str(nid)
@@ -235,13 +236,13 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
             keys[path].add(nid.rsplit("#", 1)[1])
         else:
             keys.setdefault(path, set())
-        if path in changed or path in removed:
+        if path in touched:
             continue
         for link in links or ():
             if is_external(link):
                 continue
             target, _fragment = split_target(link)
-            if target and resolve_path(path, target) in (changed | removed):
+            if target and resolve_path(path, target) in touched:
                 linked_to_change.add(path)
                 break
 

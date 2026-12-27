@@ -4,8 +4,10 @@ parsers are testable without a graph."""
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import itemgetter
 
 
 @dataclass(frozen=True)
@@ -73,9 +75,16 @@ def build_sections(lines: list[str], headings: list[tuple[int, int, str]], ancho
     return tuple(sections)
 
 
+def on_lines(found: list[tuple], first: int, nxt: int) -> list[tuple]:
+    """The entries of `found` on lines `[first, nxt)`. Each entry starts with its line, and they are in document
+    order, so the range is looked up: a document may have as many headings as entries."""
+    start = bisect_left(found, first, key=itemgetter(0))
+    return found[start:bisect_left(found, nxt, start, key=itemgetter(0))]
+
+
 def between(found: list[tuple[int, str]], first: int, nxt: int) -> tuple[str, ...]:
     """The names found on lines `[first, nxt)`, de-duplicated in document order."""
-    return tuple(dict.fromkeys(name for line, name in found if first <= line < nxt))
+    return tuple(dict.fromkeys(name for _line, name in on_lines(found, first, nxt)))
 
 
 def _unique(slug: str, seen: dict[str, int]) -> str:

@@ -147,6 +147,15 @@ def test_a_line_range_links_the_innermost_symbol_holding_all_of_it(graph, tmp_pa
     ]
 
 
+def test_a_line_number_no_file_has_links_the_file(graph, tmp_path):
+    href = "../app/billing.py#L" + "9" * 5_000
+    _ingest(graph, tmp_path, {**_FILES, "docs/guide.md": f"# Far\nSee [it]({href}) and `Billing.charge`.\n"})
+    assert _mentions(graph, "Far") == [
+        ("app.billing", "link", "path", href),
+        ("app.billing.Billing.charge", "code_span", "name", "Billing.charge"),
+    ]
+
+
 def test_a_link_wins_over_its_own_code_span_text(graph, tmp_path):
     _ingest(graph, tmp_path, {**_FILES, "docs/guide.md": "# Both\nSee [`app/orders.py`](../app/orders.py).\n"})
     assert _mentions(graph, "Both") == [("app.orders", "link", "path", "../app/orders.py")]

@@ -27,12 +27,12 @@ import bisect
 import re
 
 from auryn.ingestors.docs.mkdocs import dedent_mkdocs
-from auryn.ingestors.docs.model import ParsedDoc, between, build_sections
+from auryn.ingestors.docs.model import ParsedDoc, between, build_sections, on_lines
 
-_TITLE = re.compile(r"^title:[ \t]*(.*?)[ \t]*$")
 # A line of YAML front matter: a `key:` (plain or quoted, `"og:image":`), a list item, an indented
-# continuation, the closing bracket of a flow list or map, or a comment.
-_YAML_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[\w$][\w .$-]*)[ \t]*:(\s|$)""")
+# continuation, the closing bracket of a flow list or map, or a comment. A key may hold spaces, and spaces may
+# follow it: `*+` keeps a long run of them from being tried both ways.
+_YAML_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[\w$][\w .$-]*+)[ \t]*+:(\s|$)""")
 _YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#|[\]}])""")
 _SLUG_DROP = re.compile(r"[^\w\- ]")
 
@@ -141,9 +141,8 @@ def _front_matter(lines: list[str]) -> tuple[int, str]:
                 return 0, ""
             title = ""
             for line in lines[1:j]:
-                m = _TITLE.match(line)
-                if m:
-                    title = m.group(1).strip("\"'")
+                if line.startswith("title:"):
+                    title = line.removeprefix("title:").strip(" \t").strip("\"'")
                     break
             return j + 1, title
     return 0, ""  # an unclosed `---` is a thematic break, not front matter
@@ -172,9 +171,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     code, not this project's, and is skipped. A block with no info string is read as either. Relative
     (`from . import x`) and star imports name nothing resolvable."""
     out: dict[str, None] = {}
-    for fence_line, info, code in blocks:
-        if not first <= fence_line < nxt:
-            continue
+    for _fence_line, info, code in on_lines(blocks, first, nxt):
         python = info in _PY_INFO or not info
         script = info in _JS_INFO or not info
         if not python and not script:
@@ -188,9 +185,11 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             if m:
                 names = m.group(2)
                 if "(" in names and ")" not in names:  # a parenthesised list across lines
-                    while k < len(body) and ")" not in names:
-                        names += " " + body[k].split("#", 1)[0]
+                    listed = [names]
+                    while k < len(body) and ")" not in listed[-1]:
+                        listed.append(body[k].split("#", 1)[0])
                         k += 1
+                    names = " ".join(listed)
                 for part in names.strip().strip("()").split(","):
                     name = part.strip().split(" as ")[0].strip().strip("()")
                     if _IDENT.match(name):
@@ -206,9 +205,11 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             if script:  # one space between words: the import patterns backtrack over a long run of them
                 line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
-                while k < len(body) and "}" not in line:
-                    line += " " + body[k]
+                listed = [line]
+                while k < len(body) and "}" not in listed[-1]:
+                    listed.append(body[k])
                     k += 1
+                line = " ".join(listed)
                 if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
                     line += " " + body[k]
                     k += 1

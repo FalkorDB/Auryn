@@ -142,7 +142,7 @@ _SOURCE_FILE_NODES = (("File", "path"), ("Module", "file_path"), ("Module", "pat
 
 _MIN_BARE_NAME = 4
 _IDENT_PATH = re.compile(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$")
-_GENERIC = re.compile(r"<[^<>]*>")
+_ANGLE = re.compile(r"([<>])")
 _NOT_SYMBOLS = frozenset({
     "None", "True", "False", "null", "true", "false", "nil", "self", "this", "super", "undefined", "NaN",
 })
@@ -425,16 +425,27 @@ def _symbol_token(span: str) -> tuple[str, bool] | None:
     call = False
     if "(" in s and s.endswith(")"):
         s, call = s[: s.index("(")], True
-    while True:
-        unwrapped = _GENERIC.sub("", s)
-        if unwrapped == s:
-            break
-        s = unwrapped
+    s = _without_generics(s)
     for sep in ("::", "->", "#"):
         s = s.replace(sep, ".")
     if not _IDENT_PATH.match(s) or s in _NOT_SYMBOLS:
         return None
     return s, call
+
+
+def _without_generics(s: str) -> str:
+    """`s` less each `<...>` with all it holds (`Map<K, List<V>>` -> `Map`), in one pass however deep they nest.
+    A `<` or `>` with no partner stays."""
+    kept: list[str] = []
+    opened: list[int] = []  # where in `kept` each `<` still open is
+    for part in _ANGLE.split(s):
+        if part == ">" and opened:
+            del kept[opened.pop():]
+            continue
+        if part == "<":
+            opened.append(len(kept))
+        kept.append(part)
+    return "".join(kept)
 
 
 def _names_a_symbol(name: str, call: bool) -> bool:
@@ -747,7 +758,7 @@ class _Libraries:
         """The ones of `names` that are a library's: a dotted one under a module of it (`functools.partial`,
         `anyio.to_thread.run_sync`), a bare one it defines (`ContextVar`)."""
         found = {name for name in names if "." in name and any(
-            path in self._modules for path in itertools.accumulate(name.split("."), lambda a, b: f"{a}.{b}"))}
+            name[n:n + 1] in ("", ".") and name[:n] in self._modules for n in self._module_lengths)}
         bare = sorted(name for name in names if "." not in name)  # in chunks, as every lookup by a list of names (#975)
         for i in range(0, len(bare), CHUNK):
             found |= self._read((*_EXTERN_LABELS, *CONTAINER_LABELS), f"n.name IN $names AND {_LIBRARY}", "n.name",
@@ -766,6 +777,11 @@ class _Libraries:
             tops -= self._read(CONTAINER_LABELS, "n.dotted_path IS NOT NULL AND NOT n.id STARTS WITH 'extern://'",
                                "DISTINCT split(n.dotted_path, '.')[0]", {})
         return paths | tops
+
+    @functools.cached_property
+    def _module_lengths(self) -> list[int]:
+        """The lengths of those paths: only a part of a name that long can be one, however many parts it has."""
+        return sorted({len(path) for path in self._modules})
 
     def _read(self, labels, where: str, value: str, params: dict) -> set[str]:
         present = [label for label in labels if label in self._schema.labels]

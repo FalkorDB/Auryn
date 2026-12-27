@@ -12,7 +12,8 @@ DOCUMENT_SUFFIXES = (".md", ".markdown", ".mdx")
 
 # `http:`, `mailto:`, `vscode:` ... -- anything with a scheme, and protocol-relative `//host/...`.
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
-_LINE_FRAGMENT = re.compile(r"^L(\d+)(?:C\d+)?(?:-L?(\d+)(?:C\d+)?)?$")
+# At most nine digits: no file has more lines, and `int` refuses a number of thousands of digits.
+_LINE_FRAGMENT = re.compile(r"^L(\d{1,9})(?:C\d+)?(?:-L?(\d{1,9})(?:C\d+)?)?$")
 
 
 def is_external(target: str) -> bool:
