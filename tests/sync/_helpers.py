@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -119,7 +119,7 @@ def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     nodes = {
         (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            f"MATCH (n) {node_where}RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }

@@ -84,7 +84,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     def make_target():
         # Project node LAST, so commit_sha isn't stamped on a partial graph (see compose git_sync).
-        return itertools.chain(build_graph(files, proj_id), [project_node])
+        # No manifest left: no Project either, as in a first ingest.
+        return itertools.chain(build_graph(files, proj_id), [project_node] if files else [])
 
     stats, _r, _p = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
     elapsed = time.monotonic() - started
