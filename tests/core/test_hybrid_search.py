@@ -4,6 +4,8 @@ side reproducible (no model download)."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from auryn.core.embeddings.search import hybrid_search, rrf_fuse
@@ -137,3 +139,72 @@ def test_hybrid_degrades_to_vector_without_fulltext_index(writer):
     assert writer.fulltext_search("database", 5) == []  # confirm no full-text index
     hits = hybrid_search(writer, emb, "database connection", k=4)
     assert "connect" in [h["id"] for h in hits]
+
+
+@pytest.mark.parametrize("query, first", [
+    ("ansi", "strip_ansi"),
+    ("strip ansi", "strip_ansi"),  # not `strip`, which holds one of the two
+    ("strip ansi codes", "strip_ansi"),
+    ("strip ansi escape codes", "strip"),  # half the words: only after what matched a whole word
+    ("lazy", "_LazyFile"),
+    ("LazyFile", "_LazyFile"),
+    ("lazy file", "_LazyFile"),
+    ("OpenFile", "KeepOpenFile"),
+    ("json", "toJSON"),
+    ("strip", "strip"),  # a whole name before the names that hold it
+])
+def test_fulltext_search_finds_a_name_by_its_parts(graph, query, first):
+    """The index keeps `strip_ansi` as one word, so only that exact word found it."""
+    writer = GraphWriter(graph)
+    graph.query("UNWIND ['strip', 'strip_ansi', 'test_strip_ansi', '_LazyFile', 'KeepOpenFile', 'toJSON', 'Popen'] AS name "
+                "CREATE (:Function:Embeddable {id: name, name: name, doc: ''})")
+    build_lexical_index(writer)
+    assert writer.fulltext_search(query, 5)[0]["id"] == first
+
+
+def test_fulltext_search_ranks_what_a_name_holds(graph):
+    writer = GraphWriter(graph)
+    graph.query("UNWIND ['open', 'open_url', 'reopen', 'Popen', 'strip_ansi', 'escape'] AS name "
+                "CREATE (:Function:Embeddable {id: name, name: name, doc: ''})")
+    build_lexical_index(writer)
+
+    def names(query):
+        return [h["id"] for h in writer.fulltext_search(query, 5)]
+
+    assert names("open") == ["open", "open_url"]  # `reopen` and `Popen` hold it, but no part starts with it
+    assert names("strip ansi escape codes") == ["escape", "strip_ansi"]
+
+
+def test_fulltext_search_reads_the_word_list_no_more_than_it_must(graph, monkeypatch):
+    """A `*word*` reads the index's whole word list: only as many words as find every name are searched
+    for, and none for a sentence."""
+    writer = GraphWriter(graph)
+    graph.query("UNWIND ['strip_ansi', 'ansi_codes', 'b_strip_codes'] AS name "
+                "CREATE (:Function:Embeddable {id: name, name: name, doc: ''})")
+    build_lexical_index(writer)
+    sent, original = [], writer._graph.ro_query
+
+    def ro_query(cypher, params):
+        sent.append(params["q"])
+        return original(cypher, params)
+
+    monkeypatch.setattr(writer, "_graph", SimpleNamespace(ro_query=ro_query))
+
+    def search(query):
+        sent.clear()
+        return {h["id"] for h in writer.fulltext_search(query, 5)}, sum(q.count("*") // 2 for q in sent)
+
+    assert search("ansi") == ({"strip_ansi", "ansi_codes"}, 1)
+    assert search("strip ansi") == ({"strip_ansi"}, 1)
+    assert search("strip ansi codes") == ({"strip_ansi", "ansi_codes", "b_strip_codes"}, 2)
+    assert search("strip ansi codes now") == ({"strip_ansi", "ansi_codes", "b_strip_codes"}, 3)
+    assert search("strip ansi codes from text") == (set(), 0)
+
+
+def test_fulltext_search_keeps_a_sentence_from_matching_names_that_share_one_word(graph):
+    writer = GraphWriter(graph)
+    graph.query("CREATE (:Function:Embeddable {id: 'want', name: 'connect', doc: 'Open a file handle for the user'}) "
+                "WITH 1 AS _ UNWIND range(1, 20) AS i "
+                "CREATE (:Function:Embeddable {id: 'n' + i, name: 'open_thing_' + i, doc: ''})")
+    build_lexical_index(writer)
+    assert [h["id"] for h in writer.fulltext_search("open a file handle for the user", 5)] == ["want"]

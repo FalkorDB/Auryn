@@ -388,6 +388,11 @@ _FT_STOPWORDS = frozenset(
 )
 
 
+# The longest query a name is searched inside for, in words: 91-99% of the names in four repositories
+# have at most this many, and a longer query is a sentence, which names that share words only push down.
+_NAME_QUERY_WORDS = 4
+
+
 def _fulltext_tokens(query: str) -> list[str]:
     """Content tokens for a full-text query: identifier/word runs, lowercased, stopwords and
     single chars dropped. Sanitizing to `[A-Za-z0-9_]` also makes the tokens safe to OR-join
@@ -1672,8 +1677,14 @@ class GraphWriter:
         """Top-k embedded nodes by lexical (BM25) relevance to `query` -- the keyword half of
         hybrid retrieval. The query is reduced to content tokens (see `_fulltext_tokens`) and
         OR-joined, so a natural-language phrase matches on any term (FalkorDB's default AND would
-        over-filter). Same result shape as `knn_search` (`id`, `kind`, `score`, projected props),
-        best-first (`score` is relevance -- higher is better, opposite of the vector distance).
+        over-filter). The index keeps an identifier as one word, so for a query
+        of up to `_NAME_QUERY_WORDS` words names are also searched inside: `strip ansi` finds
+        `strip_ansi`, `lazy` finds `LazyFile` (a word counts where a part of the name starts, so
+        `open` doesn't find `Popen`). A name must hold two of the words, or the only one; one that
+        holds two of four only fills an answer short of `k`. That matching runs at query time, over
+        the index's word list: nothing more is stored. Same result shape as `knn_search` (`id`,
+        `kind`, `score`, projected props), best-first (`score` is relevance -- higher is better,
+        opposite of the vector distance).
         Returns [] on an empty token set. Errors are treated as empty results by default so
         hybrid retrieval can fall back to the vector index."""
         tokens = _fulltext_tokens(query)
@@ -1681,16 +1692,50 @@ class GraphWriter:
             return []
         ft_query = "|".join(tokens)  # OR semantics for recall; tokens are sanitized to be operator-safe
         proj = "".join(f", n.{p} AS {p}" for p in return_properties)
-        cypher = (
-            f"CALL db.idx.fulltext.queryNodes('{self.SHARED_EMBEDDING_LABEL}', $q) YIELD node AS n, score "
-            f"RETURN n.id AS id, {semantic_label('n')} AS kind, "
-            f"score{proj} ORDER BY score DESC LIMIT $k"
-        )
+        call = f"CALL db.idx.fulltext.queryNodes('{self.SHARED_EMBEDDING_LABEL}', $q) YIELD node AS n, score "
+        ret = f"RETURN n.id AS id, {semantic_label('n')} AS kind, score{proj}"
+
+        def rows(cypher: str, params: dict) -> list[dict]:
+            result = self._graph.ro_query(cypher, params)
+            columns = [name for _, name in result.header]
+            return [dict(zip(columns, row)) for row in result.result_set]
+
         try:
-            result = self._graph.ro_query(cypher, {"q": ft_query, "k": k})
+            hits = rows(f"{call}{ret} ORDER BY score DESC LIMIT $k", {"q": ft_query, "k": k})
         except ResponseError:
             if raise_on_error:
                 raise
             return []
-        columns = [name for _, name in result.header]
-        return [dict(zip(columns, row)) for row in result.result_set]
+        # The query's words by length, as written (the last writing of each); two letters are inside too many names
+        words = sorted((w for w in {t.lower(): t for t in re.findall(r"[A-Za-z0-9_]+", query)}.values()
+                        if len(w) >= 3 and w.lower() in tokens), key=lambda w: (-len(w), w))
+        if not words or len(set(tokens)) > _NAME_QUERY_WORDS:
+            return hits
+        # A `*word*` reads the index's whole word list, so only as many as it takes are searched for: a
+        # name holding `need` of the words holds one of any `len(words) - need + 1`.
+        need = min(len(words), 2)
+        scan = len(words) - need + 1
+        # The forms that start a part of a name: `_ansi` or at its start (any case), `Ansi`, `ANSI`, or
+        # as the query has it (`OpenFile` in `KeepOpenFile`).
+        parts = [{"word": w.lower(), "scan": i < scan,
+                  "forms": sorted({w.capitalize(), w.upper()} | ({w} if w != w.lower() else set()))}
+                 for i, w in enumerate(words)]
+        try:
+            # `held`: the words the name holds. The score is of those searched for: the others count the
+            # same. Three tiers: a name that is the whole query (`strip ansi`: `strip_ansi`), the rest,
+            # and a name that holds less than two thirds of the words.
+            named = rows(
+                f"{call}WITH n, score, toLower(n.name) AS low "
+                "WITH n, score, low, [p IN $parts WHERE low STARTS WITH p.word OR low CONTAINS '_' + p.word "
+                "OR any(f IN p.forms WHERE n.name CONTAINS f) | p.scan] AS held WHERE size(held) >= $need "
+                "WITH n, score * size(held) / size([s IN held WHERE s]) AS score, CASE WHEN low IN $whole THEN 0 "
+                "WHEN 3 * size(held) < 2 * size($parts) THEN 2 ELSE 1 END AS tier "
+                f"{ret}, tier ORDER BY tier, score DESC, size(n.name) LIMIT $k",
+                {"q": "@name:(" + "|".join(f"*{p['word']}*" for p in parts[:scan]) + ")", "k": k,
+                 "parts": parts, "need": need, "whole": ["_".join(tokens), "".join(tokens)]})
+        except ResponseError:
+            return hits  # an engine without `*word*` queries: whole words only
+        found: dict[str, dict] = {}
+        for h in sorted(named + hits, key=lambda h: (h.pop("tier", 1), -h["score"])):
+            found.setdefault(h["id"], h)
+        return list(found.values())[:k]
