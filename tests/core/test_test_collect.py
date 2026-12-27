@@ -2764,3 +2764,62 @@ namespace Other
     # a partial class's other file counts; a base of another namespace (another assembly's) doesn't
     assert excused("T/A.cs::P", InAnotherFile={"Issue#4": 1}, Check={"same": 1}) == {"InAnotherFile"}
     assert excused("T/A.cs::P", FromSources={"Issue#1": 3}) == set()  # a data source's skip: rows unknown
+
+
+def test_dotnet_static_skip_bases_bind_as_the_compiler_binds_them(tmp_path):
+    """Another project's type of the same name, a sibling namespace's `using`, or a global base a
+    namespace's own `using` hides lends no static skip; a theory's Skip covers its data sources."""
+    _write(tmp_path, {"P1/P1.csproj": "<Project/>", "P1/A.cs": r"""
+namespace N;
+
+public class A
+{
+    [Fact(Skip = "same")]
+    public void Check() { }
+}
+""", "P2/P2.csproj": "<Project/>", "P2/A.cs": r"""
+namespace First
+{
+    using AStatic;
+}
+
+namespace N
+{
+    using ZRuntime;
+
+    public class A : Base
+    {
+        [Theory(Skip = "Issue#1"), MemberData(nameof(Rows), Skip = "Issue#1")]
+        public void Both(int x) { }
+    }
+}
+""", "P2/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace AStatic
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+
+namespace ZRuntime
+{
+    public class Base
+    {
+        [Fact]
+        public virtual void Check() { Assert.Skip("same"); }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check", "Both"}, secs=0,
+                                reasons={"Check": {"same": 1}, "Both": {"Issue#1": 2}})
+    assert static.excused("P2/A.cs::A", out) == {"Both"}
+    assert static.excused("P1/A.cs::A", out) == {"Check"}

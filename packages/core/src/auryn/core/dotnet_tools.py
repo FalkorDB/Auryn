@@ -337,6 +337,7 @@ class _Decl:
 
 def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
     d = _Decl(attributed=bool(attrs))
+    sources = False
     for name, args in attrs:
         if _CONDITIONAL.search(args):
             d.conditional = True
@@ -352,7 +353,9 @@ def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
         elif _TEST_ATTR.search(name) or re.match(r"Ignore(?:Attribute)?$", name):  # every case of it
             d.whole.update(reasons)
         elif reasons:  # a data source's (`MemberData(..., Skip = "...")`): its rows, how many unknown
-            d.conditional = True
+            sources = True
+    if sources and not d.whole:  # (a test attribute's Skip skips the theory before any row is read)
+        d.conditional = True
     return d
 
 
@@ -369,18 +372,26 @@ def _parents(ns: str) -> list[str]:
 class StaticSkips:
     """The C# test methods of a repository whose skips are static, by class: what they declare and
     what each class extends, read from the sources (comments and string contents ignored). A type is
-    known by its namespace and nesting, so a partial class's files add up, and a base is resolved
-    the way the compiler looks it up: the namespaces enclosing the class, its file's `using`s, or
-    the qualifier it's written with. A base found nowhere (another assembly's) adds nothing."""
+    known by its project (the folder of the nearest `.csproj`), namespace and nesting, so a partial
+    class's files add up and another project's type of the same name stays apart. A base is resolved
+    the way the compiler looks it up: the enclosing types, then each enclosing namespace and the
+    `using`s declared in it, innermost first, then the global namespace with the file's top-level
+    `using`s and its project's global ones. A base found nowhere (another assembly's) adds nothing;
+    one that two other projects declare differently is not known."""
 
     def __init__(self, root: str):
-        # (container, name) -> bases [(qualifier, name, containers it may be in)], {method: declaration}
-        self.types: dict[tuple[str, str], tuple[list[tuple[str, list[str]]], dict[str, _Decl]]] = {}
-        self.by_name: dict[str, set[tuple[str, str]]] = defaultdict(set)
-        self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str]] = {}  # (path, nesting) -> type
+        # (project, container, name) -> bases [(name, scopes)], {method: declaration}
+        self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]]]], dict[str, _Decl]]] = {}
+        self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+        self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
         files = []
+        projects: dict[str, str] = {}  # folder -> its project's folder
         for folder, dirs, names in os.walk(root):
             dirs[:] = [d for d in dirs if d not in ("bin", "obj", "node_modules") and not d.startswith(".")]
+            rel = os.path.relpath(folder, root).replace(os.sep, "/")
+            rel = "" if rel == "." else rel
+            parent = rel.rpartition("/")[0] if "/" in rel else ""
+            projects[rel] = rel if any(n.endswith(".csproj") for n in names) else projects.get(parent, "")
             for name in names:
                 if name.endswith(".cs"):
                     path = os.path.join(folder, name)
@@ -389,12 +400,14 @@ class StaticSkips:
                             text = fh.read()
                     except OSError:
                         continue
-                    files.append((os.path.relpath(path, root).replace(os.sep, "/"), *_scan(text)))
-        global_usings = sorted({m.group(2) for _, code, _ in files for m in _USING.finditer(code) if m.group(1)})
-        for path, code, strings in files:
-            self._read(path, code, strings, global_usings)
+                    files.append((f"{rel}/{name}" if rel else name, projects[rel], *_scan(text)))
+        global_usings: dict[str, set[str]] = defaultdict(set)
+        for _, project, code, _ in files:
+            global_usings[project].update(m.group(2) for m in _USING.finditer(code) if m.group(1))
+        for path, project, code, strings in files:
+            self._read(path, project, code, strings, sorted(global_usings[project]))
 
-    def _read(self, path: str, code: str, strings: list[str], global_usings: list[str]) -> None:
+    def _read(self, path: str, project: str, code: str, strings: list[str], global_usings: list[str]) -> None:
         close: dict[int, int] = {}  # each `{`'s matching `}`
         stack: list[int] = []
         for k, ch in enumerate(code):
@@ -402,18 +415,33 @@ class StaticSkips:
                 stack.append(k)
             elif ch == "}" and stack:
                 close[stack.pop()] = k
-        file_ns, blocks = "", []  # a file-scoped namespace; block ones: (open, close, name)
+        # namespace declarations: (open, close, name); a file-scoped one spans the rest of the file
+        decls = []
         for m in _NAMESPACE.finditer(code):
-            if m.group(2) == ";":
-                file_ns = m.group(1)
-            else:
-                o = m.end() - 1
-                blocks.append((o, close.get(o, len(code)), m.group(1)))
-        usings = [m.group(2) for m in _USING.finditer(code)] + global_usings
+            o = m.end() - 1
+            decls.append((o, close.get(o, len(code)) if m.group(2) == "{" else len(code), m.group(1)))
+        usings = [(m.start(), m.group(2)) for m in _USING.finditer(code) if not m.group(1)]
 
-        def namespace_at(at: int) -> str:
-            inner = [n for o, c, n in sorted(blocks) if o < at < c]
-            return ".".join(([file_ns] if file_ns else []) + inner)
+        def lookup(at: int, nesting: tuple[str, ...]) -> tuple[str, list[list[str]]]:
+            """The namespace at `at`, and the scopes a name used there is looked up in, in order (one
+            list per step: the types of the namespaces in a step are searched together)."""
+            enclosing = sorted((d for d in decls if d[0] < at < d[1]), key=lambda d: d[0])
+            names = []
+            for _, _, n in enclosing:
+                names.append(f"{names[-1]}.{n}" if names else n)
+            ns = names[-1] if names else ""
+            steps: list[list[str]] = [[".".join(filter(None, [ns, *nesting[:k]]))] for k in range(len(nesting), 0, -1)]
+            for i in range(len(enclosing) - 1, -1, -1):
+                o, c, _ = enclosing[i]
+                parts = names[i].split(".")
+                outer = names[i - 1] if i else ""
+                # `namespace A.B` is A.B, then A, each before what encloses the declaration
+                for k in range(len(parts), len(outer.split(".")) if outer else 0, -1):
+                    steps.append([".".join(parts[:k])])
+                steps.append([u for p, u in usings if o < p < c])
+            steps.append([""])
+            steps.append([u for p, u in usings if not any(d[0] < p < d[1] for d in decls)] + global_usings)
+            return ns, [s for s in steps if s]
 
         spans = []  # (open, close, name, bases as written)
         for m in _TYPE_DECL.finditer(code):
@@ -423,18 +451,14 @@ class StaticSkips:
         owners = []
         for o, c, name, bases in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
-            ns = namespace_at(o)
-            container = ".".join(filter(None, [ns, *nesting]))
-            key = (container, name)
+            ns, steps = lookup(o, nesting)
+            key = (project, ".".join(filter(None, [ns, *nesting])), name)
             self.by_file[(path, (*nesting, name))] = key
             self.by_name[name].add(key)
             got = self.types.setdefault(key, ([], {}))
             for written in bases:
                 qualifier, _, simple = written.rpartition(".")
-                scopes = [".".join(filter(None, [ns, *nesting[:k]])) for k in range(len(nesting), 0, -1)]
-                scopes += _parents(ns) + usings
-                where = list(dict.fromkeys([f"{s}.{qualifier}" if s else qualifier for s in scopes]
-                                           if qualifier else scopes))
+                where = [[f"{s}.{qualifier}" if s else qualifier for s in step] for step in steps] if qualifier else steps
                 if (simple, where) not in got[0]:
                     got[0].append((simple, where))
             owners.append((o, c, key))
@@ -451,6 +475,17 @@ class StaticSkips:
             methods = self.types[owner[1]][1]
             methods[m.group(3)] = _merge(methods.get(m.group(3)), decl)
 
+    def _bind(self, project: str, simple: str, where: list[list[str]]) -> list[tuple[str, str, str]]:
+        """The types a base named `simple` binds to: in the first step that has one, its own
+        project's if it has one there, else every other project's (they must agree)."""
+        candidates = self.by_name.get(simple, set())
+        for step in where:
+            found = [k for k in candidates if k[1] in step]
+            if found:
+                own = [k for k in found if k[0] == project]
+                return own or found
+        return []
+
     def _declarations(self, key, method: str, seen: set) -> list[_Decl] | None:
         """The declarations of `method` that a class runs: its own if it has a test attribute there,
         else what it inherits, nearest first; None when that can't be told for sure."""
@@ -463,15 +498,12 @@ class StaticSkips:
             return [decl] if decl.test else None  # attributes, none of them a test's: can't tell
         found: list[_Decl] = []
         for simple, where in bases:
-            # the first scope that has a type of that name is the one the compiler binds
-            keys = next(([k for k in self.by_name.get(simple, ()) if k[0] == scope] for scope in where
-                         if any(k[0] == scope for k in self.by_name.get(simple, ()))), [])
-            got = [self._declarations(k, method, seen) for k in keys]
+            got = [self._declarations(k, method, seen) for k in self._bind(key[0], simple, where)]
             if any(g is None for g in got):
                 return None
             got = [g for g in got if g]
             if len(got) > 1 and any(g != got[0] for g in got[1:]):
-                return None  # two types of that name answer differently
+                return None  # two types it may bind to answer differently
             if got:
                 found += got[0]
         return found
