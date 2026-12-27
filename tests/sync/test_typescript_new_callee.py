@@ -117,6 +117,9 @@ def _walk_versions(connection, tmp_path, base, versions):
     # a class declared twice in one file is one node, so its method is one candidate
     ({"a.ts": _GO, "b.ts": "export class B { frob(a: number) {} }\nclass B { frob(a: number) {} }\n"},
      [{"a.ts": "export function go(x: any) { x.frob(2); }\n"}]),
+    ({"a.ts": 'import { B } from "./b";\nexport function go() { B.frob(); }\n',
+      "b.ts": "export class B { static frob() {} }\nclass B { frob() {} }\n"},
+     [{"a.ts": 'import { B } from "./b";\nexport function go() { B.frob(); B.frob(); }\n'}]),
     # a handler registered by name
     ({"a.ts": 'import { put } from "@/h";\nserver.addService(desc, { put: put });\n'},
      [{"h.ts": "export function put(c) {}\n"}, {"i.ts": "export function put(c) {}\n"}]),

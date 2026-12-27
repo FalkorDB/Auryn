@@ -334,6 +334,9 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
             if arity is not None:
                 method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
+            # a class declared again in the file re-keys a shared method by its last declaration's kind
+            for stale in [k for k, v in mmap.items() if v == meth_id and k != key]:
+                del mmap[stale]
             mmap[key] = meth_id
             if meth_id not in seen:  # a class declared twice in the file is one node, its methods one each
                 seen.add(meth_id)
