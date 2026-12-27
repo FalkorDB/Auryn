@@ -625,8 +625,9 @@ def incremental_sync_authored(
             seek_ids = set(new_ids)
             if spec.co_definer_candidate_ids is not None:
                 seek_ids.update(i for _, r in changed_parsed for i in spec.co_definer_candidate_ids(r, proj_id))
+            # (another repo's file may declare the same folded node: only this project's files are its closure)
             late = (_definer_file_ids(writer, spec, seek_ids)
-                    | _declarer_file_ids(writer, spec, seek_ids)) - emit_ids - removed_set
+                    | _declarer_file_ids(writer, spec, seek_ids) & scope_id_to_key.keys()) - emit_ids - removed_set
             emit_ids |= late
             affected_keys |= {scope_id_to_key[f] for f in late
                               if f in scope_id_to_key and scope_id_to_key[f] not in changed_keys}
@@ -644,7 +645,7 @@ def incremental_sync_authored(
                 # after keeps those deleted files out of the emit set itself -- they are lookup seeds only.
                 seed = emit_ids | removed_set
                 new = (_codefiner_file_ids(writer, spec, emit_ids)
-                       | _codeclarer_file_ids(writer, spec, emit_ids)
+                       | _codeclarer_file_ids(writer, spec, emit_ids) & scope_id_to_key.keys()
                        | _comember_file_ids(writer, spec, seed)
                        | _comember_owner_file_ids(writer, spec, seed)) - emit_ids - removed_set
                 if not new:
@@ -953,8 +954,8 @@ def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, fi
         return []
     # `<proj>.class.x` at global scope, `<proj>/namespace/..` below it
     own = (proj_id + "/", proj_id + ".")
-    longer = writer.graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $dotted RETURN p.id",
-                                   {"dotted": proj_id + "."}).result_set
+    longer = writer.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $dotted RETURN p.id",
+                             {"dotted": proj_id + "."}).result_set
     others = tuple(str(pid) + sep for (pid,) in longer for sep in "/.")
     return list(dict.fromkeys((str(nid), str(lbl)) for nid, lbl in rows
                               if str(nid).startswith(own) and not str(nid).startswith(others)))

@@ -99,4 +99,6 @@ def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connec
     assert declared in {i for _, i in before}  # folded onto theirs
     ingest_repo(GraphWriter(graph), a, a2, tmp_path / "cache", ours)
     assert of_b() == before
+    ((declared,),) = graph.ro_query(declares, {"file": f"{ext}://{ours}/file/{header}"}).result_set
+    assert declared.startswith(f"{ext}://{ours}") and "func" in declared and "q" in declared  # the resync ran
     drop(graph)
