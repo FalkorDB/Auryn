@@ -332,6 +332,22 @@ def test_parallel_hooks_never_lose_an_update_of_the_session_state():
         assert state["nudges"] == 12
 
 
+def test_a_state_someone_else_keeps_locked_gives_no_hint_instead_of_a_wait(monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(nudge_hook, "LOCK_WAIT_S", 0.05)
+    with nudge_hook._session_state("s") as state:
+        state["nudges"] = 1
+    path = nudge_hook._state_dir() / "s.json"
+    before = path.read_text()
+    with open(path) as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        used = {"session_id": "s", "tool_name": "mcp__auryn__locate", "tool_input": {}}
+        start = time.monotonic()
+        assert nudge_hook.pre_tool_use(used) == ""
+        assert time.monotonic() - start < 2
+    assert path.read_text() == before
+
+
 def test_the_state_is_locked_without_fcntl(monkeypatch):
     # As on native Windows, where the hint used to vanish: the lock is held until the state is written.
     from types import SimpleNamespace
@@ -342,7 +358,7 @@ def test_the_state_is_locked_without_fcntl(monkeypatch):
         calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes, os.fstat(fd).st_size > 0))
 
     monkeypatch.setitem(sys.modules, "fcntl", None)
-    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=1, LK_UNLCK=0, locking=locking))
     with nudge_hook._session_state("s") as state:
         state["nudges"] = 2
     assert calls == [(1, 1 << 30, 1, False), (0, 1 << 30, 1, True)]

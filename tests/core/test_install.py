@@ -655,8 +655,25 @@ def test_a_skills_folder_we_cannot_open_only_skips_the_skill(tmp_path):
     folder.chmod(0)
     try:
         assert agents._install_shared_skill(folder.parent) is None
+        assert folder.is_dir()  # not taken for a half copy of ours
     finally:
         folder.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs a folder its owner can't open")
+def test_a_config_we_cannot_reach_is_not_taken_for_a_missing_one(tmp_path):
+    from auryn.core import agents
+
+    config = tmp_path / "hooks" / "auryn.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+    config.parent.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            agents._read_config(config)
+    finally:
+        config.parent.chmod(0o700)
 
 
 def test_a_half_copied_skill_is_not_left_behind(tmp_path, monkeypatch):
