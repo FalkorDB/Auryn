@@ -2665,7 +2665,7 @@ def test_dotnet_static_skips_are_read_from_test_attributes(tmp_path):
     _write(tmp_path, {"T/A.cs": r"""
 namespace N;
 
-public abstract class Base
+public abstract class Base(int x)
 {
     [Theory(Skip = "Issue#1"), MemberData(nameof(IsAsyncData))]
     public virtual Task Inherited(bool async) => Task.CompletedTask;
@@ -2674,7 +2674,7 @@ public abstract class Base
     public virtual void Redeclared() { }
 }
 
-public class A : Base
+public class A(int x) : Base(x)
 {
     [Fact(Skip = "Issue#1")]
     public void Off() { }

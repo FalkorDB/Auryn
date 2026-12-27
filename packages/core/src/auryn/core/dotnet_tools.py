@@ -384,7 +384,7 @@ class StaticSkips:
         spans = []  # (open, close, name, bases)
         for m in _TYPE_DECL.finditer(code):
             o = m.end() - 1
-            bases = [re.sub(r"<.*", "", b).strip().rsplit(".", 1)[-1] for b in _split_top(m.group(2) or "")]
+            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip().rsplit(".", 1)[-1] for b in _split_top(m.group(2) or "")]
             spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
         if not spans:
             return
