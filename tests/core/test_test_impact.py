@@ -2488,7 +2488,7 @@ public abstract class AbstractUnitTest
 """
 
 
-def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_path, capsys):
+def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_path, capsys, monkeypatch):
     """#1334: a test project no runner records (an `exclude` glob caught it) has no coverage, yet
     CI runs it. A whole recording finds its classes in the graph, warns, and `tests-for` selects
     them on every change -- even when the runner's own list, which lacks them, is given."""
@@ -2501,9 +2501,9 @@ def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_pat
     (root / "unit/Unit.Tests.csproj").write_text("<Project />\n")
     (root / "unit/UnitTest.cs").write_text(CS_UNIT_TESTS)
     _ingest(graph, root)
-    res = test_collect.Collected(coverage={k: {p: set(v) for p, v in f.items()} for k, f in CS_IDS.items()},
-                                 listed=sorted(CS_IDS))
-    cli._ingest_collected(graph, root, None, res, unmark=True, whole_runners=True, subset=False, since=None,
+    res0 = test_collect.Collected(coverage={k: {p: set(v) for p, v in f.items()} for k, f in CS_IDS.items()},
+                                  listed=sorted(CS_IDS))
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
                           clean=False, started_at=None)
     never = ["unit/UnitTest.cs::Derived", "unit/UnitTest.cs::UnitTest"]  # not the abstract class
     assert test_impact.never_listed_tests(graph) == never
@@ -2514,9 +2514,35 @@ def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_pat
     assert {r: sel.tests[r] for r in never} == {r: [test_impact.NEVER_LISTED] for r in never}
     sel = test_impact.select_tests(graph, {"src/Lib.cs": [(7, 7)]}, str(root), test_list=sorted(CS_IDS))
     assert set(never) <= set(sel.tests) and not sel.not_listed
+    # through the CLI: the reason in `tests`, the ids in `unrecorded_tests`, a note in the plain output
+    from click.testing import CliRunner
+    repo = git.Repo.init(str(root), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    base = repo.index.commit("base", author=actor, committer=actor).hexsha
+    (root / "src/Lib.cs").write_text(CS_LIB.replace("return x;", "return x + 0;"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=actor, committer=actor)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    args = ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD"]
+    res = CliRunner().invoke(cli.cli, [*args, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    doc = json.loads(res.stdout[res.stdout.index("{"):])
+    assert doc["unrecorded_tests"] == never and all(doc["tests"][r] == [test_impact.NEVER_LISTED] for r in never)
+    res = CliRunner().invoke(cli.cli, args)
+    assert res.exit_code == 0 and "2 selected tests are in no runner's list" in res.output  # (stderr)
+    assert set(never) <= set(res.output.split())
+    # a malformed acknowledgement only costs its silence: the warning is given in full
+    (root / ".auryn").mkdir()
+    (root / ".auryn/tests.toml").write_text("unrecorded = 1\n")
+    capsys.readouterr()
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    err = capsys.readouterr().err
+    assert "`unrecorded` is a list" in err and "2 tests in 1 test project(s)" in err
     # a recording that lists them (the project added to a runner) clears them
-    res.listed = sorted([*CS_IDS, *never])
-    cli._ingest_collected(graph, root, None, res, unmark=True, whole_runners=True, subset=False, since=None,
+    res0.listed = sorted([*CS_IDS, *never])
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
                           clean=False, started_at=None)
     assert test_impact.never_listed_tests(graph) == []
     assert not test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root)).tests
