@@ -27,6 +27,11 @@ class RawParameter:
     position: int
     label: str = ""  # the argument label a caller writes ("to"); "" when suppressed (`_ name`)
     is_variadic: bool = False  # `Int...`
+    has_default: bool = False  # `= value`: a caller may leave the argument out
+
+
+TRAILING_CLOSURE = "{}"
+"""Stands for the first trailing closure in `RawCall.arguments`: Swift writes no label on it."""
 
 
 @dataclass
@@ -38,9 +43,14 @@ class RawCall:
     or the last segment of a chain ("store" for `self.store.m()`). None for a bare call `foo()` /
     a construction `Foo(...)` (resolved by name against functions then types), or a receiver too
     complex to name (a call chain, a subscript, ...)."""
+    arguments: tuple[str, ...] | None = None
+    """The label of each argument in order ("" for one without a label), then the trailing closures:
+    TRAILING_CLOSURE and the labels of any others. None when they aren't known: a subscript, or arguments the
+    grammar couldn't read. Resolution picks the overload they fit."""
     lines: list[int] = field(default_factory=list)
-    """1-based line of the callee identifier at every call site with this (name, receiver) -- one RawCall
-    stands for all of them (unordered; resolution sorts them): the CALLS edge's `lines` call-site evidence."""
+    """1-based line of the callee identifier at every call site with this (name, receiver, arguments) -- one
+    RawCall stands for all of them (unordered; resolution sorts them): the CALLS edge's `lines` call-site
+    evidence."""
 
 
 @dataclass
@@ -52,6 +62,7 @@ class RawFunction:
     attributes: list[str] = field(default_factory=list)  # @objc, @discardableResult, ... (names only)
     return_type: str | None = None  # None for an initializer / a `-> Void` elided return
     parameters: list[RawParameter] = field(default_factory=list)
+    parameters_known: bool = True  # False when the grammar couldn't read them all (`= #_sourceLocation`)
     calls: list[RawCall] = field(default_factory=list)
     is_static: bool = False  # `static`/`class` member -- a type-level function (no instance self)
     has_body: bool = True  # False for a protocol requirement (no `{ ... }`)

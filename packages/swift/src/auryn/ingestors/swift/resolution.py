@@ -25,14 +25,15 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.swift import ids, swiftpm
-from auryn.ingestors.swift.raw_model import RawFunction, RawProperty, RawType
+from auryn.ingestors.swift.raw_model import TRAILING_CLOSURE, RawCall, RawFunction, RawParameter, RawProperty, RawType
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TYPE_NAME_RE = re.compile(r"\w+(\.(?!Type\b)\w+)*")  # `Handler`, `Session.Handler`; not `T.Type`, `[Int]`
 # Tokens that appear in type text but never name a project type (Swift type keywords/sugar). A
 # name that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset(
@@ -101,6 +102,50 @@ class _External:
     extra: dict = field(default_factory=dict)  # extra CALLS-edge props (e.g. receiver_type)
 
 
+@dataclass
+class _Overloads:
+    """Picks the overload a call's arguments fit, by their number and labels. The arguments' types aren't
+    known, so overloads that differ only in those stay ambiguous."""
+
+    type_names: Container[str]  # of the project's types
+    definitions: dict[str, list[RawFunction]] = field(default_factory=lambda: defaultdict(list))
+    """Every definition of a callable id: two that differ only in a label or a default share the id."""
+
+    def pick(self, call: RawCall, candidates: list[str]) -> str | None:
+        """The candidate `call` fits, else one whose parameters aren't known. The first by id when there
+        are several, None when there is none."""
+        if call.arguments is None:
+            return min(candidates, default=None)
+        fitting = [c for c in candidates
+                   if any(d.parameters_known and self._fits(call.arguments, d.parameters) for d in self.definitions[c])]
+        unknown = [c for c in candidates if not all(d.parameters_known for d in self.definitions[c])]
+        return min(fitting or unknown, default=None)
+
+    def _fits(self, arguments: tuple[str, ...], parameters: list[RawParameter]) -> bool:
+        """Whether a call may write `arguments` for `parameters`: in order, leaving out only defaults and
+        variadics. After its first argument, a variadic takes any without a label."""
+        passed = {0}  # how many arguments the parameters so far may have taken
+        for p in parameters:
+            after = set(passed) if p.has_default or p.is_variadic else set()
+            for n in passed:
+                if n < len(arguments) and self._takes(p, arguments[n]):
+                    n += 1
+                    after.add(n)
+                    while p.is_variadic and n < len(arguments) and arguments[n] == "":
+                        n += 1
+                        after.add(n)
+            passed = after
+        return len(arguments) in passed
+
+    def _takes(self, p: RawParameter, argument: str) -> bool:
+        if argument != TRAILING_CLOSURE:
+            return argument == p.label
+        # A trailing closure goes to a function type, or to a plain name that may be a typealias of one.
+        name = p.type.rstrip("?!")
+        return "->" in p.type or (_TYPE_NAME_RE.fullmatch(name) is not None and name not in _STDLIB_TYPES
+                                  and name.rsplit(".", 1)[-1] not in self.type_names)
+
+
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     project_name = project_id.split("://", 1)[-1]
 
@@ -156,6 +201,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     seen_callables: set[str] = set()
     method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, method_id, owner_name)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
+    overloads = _Overloads(type_index)
 
     # Every file defining each callable id. The id is emitted once (first definition wins), but a line
     # means nothing without its file, so an id defined in more than one file gets `lines: None`.
@@ -164,6 +210,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     def _add_method(owner: _Entry, m: RawFunction, decl_module: str, file_id: str) -> None:
         mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters])
         definer_files[mid].add(file_id)
+        overloads.definitions[mid].append(m)
         if mid in seen_callables:
             return
         seen_callables.add(mid)
@@ -182,6 +229,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         for fn in rf.functions:
             fid = ids.function_id(mid, fn.name, [p.type for p in fn.parameters])
             definer_files[fid].add(file_ids[rf.path])
+            overloads.definitions[fid].append(fn)
             if fid in seen_callables:
                 continue
             seen_callables.add(fid)
@@ -234,8 +282,8 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     emitted_externs: set[str] = set()
     for cal in callables:
         conflated = len(definer_files[cal.id]) > 1
-        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, emitted_externs,
-                               conflated)
+        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, overloads,
+                               emitted_externs, conflated)
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.owner_id, cal.decl_module)
 
@@ -388,9 +436,10 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_Entry]],
     return sorted(matches, key=lambda m: m.type_id)[0]  # deterministic on cross-module ambiguity
 
 
-def _method_on_type(type_id: str, name: str, method_index) -> str | None:
-    matches = [c for c in method_index.get(name, []) if c[0] == type_id]
-    return sorted(matches, key=lambda c: c[1])[0][1] if matches else None
+def _method_on_type(type_id: str, call: RawCall, method_index, overloads, name: str | None = None) -> str | None:
+    """The overload of `type_id`'s method `name` (the call's own name unless given) that `call` fits."""
+    own = [mid for owner_id, mid, _ in method_index.get(name or call.name, ()) if owner_id == type_id]
+    return overloads.pick(call, own)
 
 
 def _referenced_names(type_text: str | None) -> list[str]:
@@ -418,7 +467,8 @@ def _emit_hierarchy(e: _Entry, type_index: dict[str, list[_Entry]]) -> Iterator[
         yield GraphEdge(rel, e.kind, {"id": e.type_id}, target.kind, {"id": target.type_id})
 
 
-def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index, method_index):
+def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index, method_index,
+                  overloads: _Overloads):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize)."""
@@ -426,7 +476,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     if recv is None:  # bare `foo()`, implicit-self method, or construction `Foo(...)`
         if cal.owner_id:  # inside a method, an unqualified call resolves to an own member first
-            mid = _method_on_type(cal.owner_id, call.name, method_index)
+            mid = _method_on_type(cal.owner_id, call, method_index, overloads)
             if mid:
                 return mid, "Method", {}
         cands = function_index.get(call.name)
@@ -435,10 +485,11 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             # another module). `cal.decl_module` is the file the callable is written in -- for an
             # extension member, the extension's module, not the owner type's.
             same = [c for c in cands if c[1] == cal.decl_module]
-            return sorted(same or cands)[0][0], "Function", {}
+            fid = overloads.pick(call, [c[0] for c in same]) or overloads.pick(call, [c[0] for c in cands])
+            return (fid, "Function", {}) if fid else None
         tgt = _resolve_target(call.name, type_index, cal.decl_module)  # a project type -> its initializer
         if tgt is not None:
-            init_id = _method_on_type(tgt.type_id, "init", method_index)
+            init_id = _method_on_type(tgt.type_id, call, method_index, overloads, "init")
             if init_id:
                 return init_id, "Method", {"receiver_type": tgt.name}
             return None  # a project type's implicit/memberwise init -> intra-project, drop
@@ -451,7 +502,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     if recv == "self":
         if cal.owner_id:
-            mid = _method_on_type(cal.owner_id, call.name, method_index)
+            mid = _method_on_type(cal.owner_id, call, method_index, overloads)
             if mid:
                 return mid, "Method", {}
         return None  # a missing method on our own type -> intra-project dangling -> drop
@@ -462,7 +513,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         for tn in names:
             tgt = _resolve_target(tn, type_index, cal.decl_module)
             if tgt is not None:
-                mid = _method_on_type(tgt.type_id, call.name, method_index)
+                mid = _method_on_type(tgt.type_id, call, method_index, overloads)
                 if mid:
                     return mid, "Method", {"receiver_type": tgt.name}
         head = names[0] if names else None
@@ -475,7 +526,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     tgt = _resolve_target(recv, type_index, cal.decl_module)  # a static/type call `Type.method()`
     if tgt is not None:
-        mid = _method_on_type(tgt.type_id, call.name, method_index)
+        mid = _method_on_type(tgt.type_id, call, method_index, overloads)
         if mid:
             return mid, "Method", {"receiver_type": tgt.name}
         return None  # static call on a project type missing the member -> intra-project, drop
@@ -484,17 +535,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         origin = "stdlib" if recv in _STDLIB_TYPES else "external"
         return _External(ids.extern_function_key(qualified), "Method", call.name, qualified, origin,
                          {"receiver_type": recv})
-    cands = method_index.get(call.name)  # lowercase receiver of unknown type -> name-based pick
-    if cands:
-        return sorted(cands, key=lambda x: x[1])[0][1], "Method", {}
-    return None
+    # lowercase receiver of unknown type -> pick by name and arguments
+    mid = overloads.pick(call, [c[1] for c in method_index.get(call.name, ())])
+    return (mid, "Method", {}) if mid else None
 
 
 # Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
 _MAX_CALL_LINES = 20
 
 
-def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index,
+def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index, overloads,
                 emitted_externs: set[str], conflated: bool = False) -> Iterator[GraphNode | GraphEdge]:
     member_types: dict[str, str] = {}
     if cal.owner_id:
@@ -505,7 +555,7 @@ def _emit_calls(cal: _Callable, type_members, type_index, function_index, method
     edges: dict[str, GraphEdge] = {}
     sites: dict[str, set[int]] = {}
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index)
+        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index, overloads)
         if hit is None:
             continue
         if isinstance(hit, _External):

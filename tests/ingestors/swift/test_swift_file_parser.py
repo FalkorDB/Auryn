@@ -198,6 +198,57 @@ def test_call_extraction_shapes():
     assert ("deep", "b") in calls               # chain -> last segment before the call
 
 
+def test_call_arguments():
+    rf = _parse(
+        """
+        func run() async {
+            none()
+            labels(1, x: 2, `in`: 3)
+            trailing(1) { 2 }
+            onlyClosure { 1 }
+            several(x: 1) { 2 } then: { 3 } _: { 4 }
+            let a = await awaited(x: 1) { 2 }
+            let b = 1 + added(1) { 2 }
+            let c = try outer(inner(1)) { 2 }
+            if condition(1) { none() }
+            let d = reference(x:_:)
+            subscripted[1]
+        }
+        """
+    )
+    (run,) = rf.functions
+    assert {c.name: c.arguments for c in run.calls} == {
+        "none": (),
+        "labels": ("", "x", "in"),
+        "trailing": ("", "{}"),
+        "onlyClosure": ("{}",),
+        "several": ("x", "{}", "then", ""),
+        "awaited": ("x", "{}"),  # the grammar hangs these closures on the whole `await ...` or `1 + ...`
+        "added": ("", "{}"),
+        "outer": ("", "{}"),
+        "inner": ("",),
+        "condition": ("",),
+        "reference": ("x", ""),
+        "subscripted": None,
+    }
+
+
+def test_parameter_labels_and_defaults():
+    rf = _parse(
+        """
+        func f(_ a: Int, _: Int, `in` b: Int, c: Int = 1, d: () -> Void = {}) {
+        }
+        func unreadable(_ a: Int, at: Location = #_sourceLocation) {
+        }
+        """
+    )
+    f, unreadable = rf.functions
+    assert [(p.label, p.has_default) for p in f.parameters] == [
+        ("", False), ("", False), ("in", False), ("c", True), ("d", True)]
+    assert f.parameters_known
+    assert not unreadable.parameters_known
+
+
 def test_doc_comments():
     rf = _parse(
         """
