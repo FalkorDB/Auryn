@@ -1,8 +1,14 @@
-"""The Codex plugin in codex-plugin/ and the marketplace that lists it."""
+"""The Codex plugin in codex-plugin/ and the marketplace that lists it.
+
+The plugin gives Codex what `auryn install` does, from one source: the server's tool profile and the
+hooks' events, matcher, timeouts and arguments are read from the installer's code, and the skill is
+the pinned release's skill, file for file.
+"""
 
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,10 +16,12 @@ from pathlib import Path
 
 import pytest
 
+from auryn.core import agents, nudge_hook, session_hook
+
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "codex-plugin"
 PIN = re.compile(r"^falkordb-auryn\[embedded\]==(?P<version>\d+\.\d+\.\d+)$")
-PACKAGED_SKILL = "packages/core/src/auryn/assets/skills/auryn/SKILL.md"
+PACKAGED_SKILL = "packages/core/src/auryn/assets/skills/auryn"
 
 
 def _json(path: Path) -> dict:
@@ -47,26 +55,38 @@ def test_server_runs_the_exact_manifest_version():
     assert "cwd" not in server
 
 
-def test_server_offers_ask_like_auryn_install():
-    assert _json(PLUGIN / ".mcp.json")["mcpServers"]["auryn"]["env"] == {"AURYN_MCP_TOOLS": "ask"}
+def test_server_offers_the_tools_auryn_install_gives_codex():
+    assert _json(PLUGIN / ".mcp.json")["mcpServers"]["auryn"]["env"] == {"AURYN_MCP_TOOLS": agents.ASK_TOOLS}
 
 
-@pytest.mark.parametrize("event, matcher, name", [
-    ("SessionStart", None, "session-start"), ("PreToolUse", "Bash|mcp__auryn__.*", "pre-tool-use")])
-def test_hooks_run_the_exact_manifest_version(event, matcher, name):
+def _installed_hooks() -> dict[str, dict]:
+    """The hooks `auryn install` gives Codex, by event."""
+    return session_hook.hook_entries(["python", "-m", "auryn", "mcp"], agent="codex")
+
+
+@pytest.mark.parametrize("event, args", [
+    (session_hook.HOOK_EVENT, session_hook.HOOK_ARGS), (nudge_hook.HOOK_EVENT, nudge_hook.HOOK_ARGS)])
+def test_hooks_are_the_ones_auryn_install_gives_codex(event, args):
     hooks = _json(PLUGIN / "hooks" / "hooks.json")["hooks"]
-    assert set(hooks) == {"SessionStart", "PreToolUse"}
+    assert set(hooks) == set(_installed_hooks())
     (entry,) = hooks[event]
     (hook,) = entry["hooks"]
+    installed = _installed_hooks()[event]
+    (installed_hook,) = installed["hooks"]
 
-    # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
-    uvx, run = "uvx --offline --python 3.12 --from", f"auryn hook {name} --agent codex"
-    release = f"falkordb-auryn[embedded]=={_manifest()['version']}"
-    assert entry.get("matcher") == matcher
+    assert entry.get("matcher") == installed.get("matcher")
+    assert (hook["type"], hook["timeout"]) == (installed_hook["type"], installed_hook["timeout"])
+    # The server's own command, run offline (a hook must not stop to download Auryn: the server does
+    # that, and until then the hooks do nothing), with the installer's arguments in place of `mcp`.
+    server = _json(PLUGIN / ".mcp.json")["mcpServers"]["auryn"]
+    expected = [server["command"], "--offline", *server["args"][:-1], *args, "--agent", "codex"]
     # Always exit 0: uvx exits 2 without Python 3.12, and Codex blocks a tool call whose hook exits 2.
-    assert hook["command"] == f'{uvx} "{release}" {run} || true'
+    posix, ok = hook["command"].rsplit(" || ", 1)
+    assert (shlex.split(posix), ok) == (expected, "true")
     # Codex runs this one in PowerShell or cmd.exe; Windows PowerShell has no `||`.
-    assert hook["commandWindows"] == f'cmd /c "{uvx} {release} {run} || exit 0"'
+    windows = hook["commandWindows"]
+    assert windows.startswith('cmd /c "') and windows.endswith(' || exit 0"')
+    assert windows[len('cmd /c "'):-len(' || exit 0"')].split(" ") == expected
 
 
 @pytest.mark.skipif(not shutil.which("uvx"), reason="needs uvx")
@@ -91,24 +111,24 @@ def test_readme_pins_the_same_release_as_the_server():
     assert pins and set(pins) == {_manifest()["version"]}
 
 
-def _without_tool_loading(skill: str) -> str:
-    skill, steps = re.subn(r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )", "", skill)
-    assert steps == 1
-    return skill.replace("the ToolSearch tool", "the tool_search tool")
-
-
 def test_skill_is_the_pinned_release_skill():
+    """`auryn install` copies the packaged skill to ~/.agents/skills for Codex as it is, so the plugin
+    carries the skill of the release it pins, file for file."""
     tag = f"v{_manifest()['version']}"
-    released = subprocess.run(["git", "show", f"{tag}:{PACKAGED_SKILL}"], cwd=ROOT, capture_output=True, check=False)
-    if released.returncode != 0:
+    listed = subprocess.run(["git", "ls-tree", "-r", "--name-only", tag, "--", f"{PACKAGED_SKILL}/"],
+                            cwd=ROOT, capture_output=True, check=False)
+    if listed.returncode != 0 or not listed.stdout.strip():
         if os.environ.get("CI"):
             pytest.fail(f"tag {tag} is missing; CI must fetch the tag the plugin pins")
         pytest.skip(f"tag {tag} isn't in this clone (git fetch origin tag {tag})")
 
-    # The one difference is how to load deferred tools: Codex calls `tool_search`, not `ToolSearch`.
-    skill = (PLUGIN / "skills" / "auryn" / "SKILL.md").read_text(encoding="utf-8")
-    assert "ToolSearch" not in skill and "`tool_search`" in skill
-    assert _without_tool_loading(skill) == _without_tool_loading(released.stdout.decode())
+    released = {name[len(PACKAGED_SKILL) + 1:]: name for name in listed.stdout.decode().splitlines()}
+    plugin = PLUGIN / "skills" / "auryn"
+    copied = sorted(p.relative_to(plugin).as_posix() for p in plugin.rglob("*") if p.is_file())
+    assert copied == sorted(released), f"the plugin's skill files must be the {tag} skill's files"
+    for relative, name in released.items():
+        shown = subprocess.run(["git", "show", f"{tag}:{name}"], cwd=ROOT, capture_output=True, check=True)
+        assert (plugin / relative).read_bytes() == shown.stdout, f"copy {name} from {tag} to codex-plugin/skills/auryn/{relative}"
 
 
 def test_marketplace_lists_the_plugin():

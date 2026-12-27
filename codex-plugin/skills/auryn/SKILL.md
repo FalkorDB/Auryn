@@ -1,6 +1,6 @@
 ---
 name: auryn
-description: "Use for any structural question about a codebase — where a function/class/module is defined; who calls X or what X calls; everything that depends on a symbol; what will break, what's affected, or how risky it is to change or refactor a function, type, or field (change impact / blast radius); the call path between two functions (does X reach Y, and how); or tracing what an entry point / endpoint / function drives end to end. Prefer this over grepping and reading whole files: it queries a persistent codegraph via the `auryn` MCP server and returns the precise answer -- node connections with their file:line locations -- in a single call, without pulling files into context. If the `auryn_*` tools aren't already listed, they're deferred — load them first with the tool_search tool (query \"auryn\")."
+description: "Use for any structural question about a codebase — where a function/class/module is defined; who calls X or what X calls; everything that depends on a symbol; what will break, what's affected, or how risky it is to change or refactor a function, type, or field (change impact / blast radius); the call path between two functions (does X reach Y, and how); or tracing what an entry point / endpoint / function drives end to end. Prefer this over grepping and reading whole files: it queries a persistent codegraph via the `auryn` MCP server and returns the precise answer -- node connections with their file:line locations -- in a single call, without pulling files into context. If the `auryn_*` tools aren't already listed, they're deferred — load them first with the ToolSearch tool (query \"auryn\")."
 ---
 
 # Auryn
@@ -18,8 +18,11 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 
 ## Workflow
 
-0. **Load the tools if needed.** If the `auryn` tools (such as `mcp__auryn__related`) aren't in
-   your tool list, they're deferred — call the `tool_search` tool (query "auryn") to load them first.
+0. **Load the tools if needed.** If the `auryn_*` tools aren't in your tool list, they're
+   deferred — call the `ToolSearch` tool (query "auryn", or `select:` with the exact name:
+   `mcp__auryn__related` after `auryn install`, `mcp__plugin_auryn_auryn__related` with the
+   Claude Code plugin) to load them first. In GitHub Copilot that tool is `tool_search_tool`, and
+   the names look like `auryn-related`. In Cursor, call them on the `user-auryn` server.
 1. **FIND a node → its id.** **`locate(name=...)`** by name (a line has the file, `L<line>` and
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
@@ -52,7 +55,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 - The graph is honest about confidence: call/inheritance edges carry `resolution`
   (resolved | inferred | external). Trust `resolved` over `inferred`, and say so when it
   matters. Check `truncated` on traversal results before calling them complete.
-- If `ask` is in your tool list (Codex and GitHub Copilot have it), call it first for a question about a symbol you can
+- If `ask` is in your tool list (Codex, GitHub Copilot and Cursor have it), call it first for a question about a symbol you can
   name: one call in plain words returns the lines and code. For subtypes, use `related`.
 - `AURYN_MCP_TOOLS=all` adds `ask` where it's missing, and the admin/escape-hatch tools
   (`list_graphs`, `use_graph`, `impact_of_diff`, `ingest_repository`).
