@@ -6,6 +6,9 @@ All notable changes to Auryn are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
+
 ### Added
 - **Test impact for .NET: a `dotnet` runner for xUnit v3 suites on Microsoft.Testing.Platform.** Auryn ingested C# but couldn't record which code a .NET test runs, so no .NET repository could use test impact. A `dotnet` runner in `.auryn/tests.toml` names its test projects; `coverage collect` builds them, lists their tests and runs each test class alone, in a process of its own, against assemblies rewritten by a small instrumenter of Auryn's (Mono.Cecil, built once with the project's SDK) so that each method notes that it ran. A startup hook writes the methods when the process exits. A test is a class (`path/BarTest.cs::BarTest`): its coverage holds its fixtures and whatever the process sets up once, so the order of the other classes can't hide a dependency. On one 4,000-test project, recording took 4.7 times as long as the plain run with 2 classes at a time, and an instrumented run in one process 10% longer. For selection:
   - a test method that an abstract base class defines selects every class that extends it;
