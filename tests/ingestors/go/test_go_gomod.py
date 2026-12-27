@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
-from auryn.ingestors.go import gomod, ids
+from auryn.ingestors.go import gomod
 
 
 # -- pure: go.mod parsing + import-path derivation -----------------------------------------

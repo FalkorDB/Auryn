@@ -567,3 +567,243 @@ def test_module_local_names_are_only_what_the_top_level_code_rebinds():
         "    inner()\n"
     )
     assert m.local_names == ["Base", "cached", "conf", "db", "fetch", "i", "w"]
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_root_initializer_has_a_package_node(mode):
+    texts = {
+        "__init__.py": "from .helper import work\n\ndef exported():\n    return work()\n\nwork()\n",
+        "helper.py": "def work():\n    return 1\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    modules = [load(path, None) for path in texts]
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            modules[:1], _PROJ, resolution.GraphIndex(
+                module_dotteds={"helper"},
+                callable_by_qname={"helper.work": (f"{_PROJ}/module/helper.func.work()", "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve(modules, _PROJ))
+
+    root = f"{_PROJ}/package/"
+    package = _node(items, root)
+    assert package.label == "Package"
+    assert package.properties["file_path"] == "__init__.py"
+    assert not package.properties.get("linkage_key")
+    assert any(e.from_key["id"] == _PROJ and e.to_key["id"] == root
+               for e in _edges_of(items, "HAS_PACKAGE"))
+    for rel, target in [
+        ("HAS_FUNCTION", f"{root}.func.exported()"),
+        ("IMPORTS", f"{_PROJ}/module/helper"),
+        ("CALLS", f"{_PROJ}/module/helper.func.work()"),
+    ]:
+        assert any(e.from_key["id"] == root and e.to_key["id"] == target
+                   for e in _edges_of(items, rel))
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_import_from_the_root_initializer_binds_to_its_symbols(mode):
+    """`from . import exported` against a root `__init__.py` names `.exported` (the root package's
+    dotted path is empty): the call binds to it and the import edges to the root Package, rather
+    than the call being dropped and the import pointing at a placeholder module `exported`."""
+    texts = {
+        "__init__.py": "def exported():\n    return 1\n",
+        "caller.py": "from . import exported\n\ndef call_root():\n    return exported()\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    root = f"{_PROJ}/package/"
+    exported = f"{root}.func.exported()"
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            [load("caller.py", None)], _PROJ, resolution.GraphIndex(
+                packages={""}, module_dotteds={""},
+                callable_by_qname={".exported": (exported, "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve([load(path, None) for path in texts], _PROJ))
+
+    caller = f"{_PROJ}/module/caller"
+    assert [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "CALLS")] == [
+        (f"{caller}.func.call_root()", exported),
+    ]
+    assert [(e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "IMPORTS")] == [(caller, root)]
+    assert not [n for n in _nodes(items) if n.key["id"].startswith("extern://")]
+
+
+@pytest.mark.parametrize("mode", ["full", "streaming", "incremental"])
+def test_root_member_import_prefers_the_root_definition_over_a_same_named_module(mode):
+    """`from . import exported` binds the root package's `exported` even when `exported.py` exists
+    (Python looks up the package attribute before the submodule), while `from . import helper`
+    names module `helper` -- and still depends on the root Package, so an incremental resync that
+    makes the root define `helper` re-emits this importer."""
+    texts = {
+        "__init__.py": "def exported():\n    return 1\n",
+        "exported.py": "def other():\n    return 2\n",
+        "helper.py": "def work():\n    return 3\n",
+        "caller.py": "from . import exported, helper\n\ndef call_root():\n    exported()\n    helper.work()\n",
+    }
+
+    def load(path, _blob):
+        return parse_module(texts[path], path)
+
+    root = f"{_PROJ}/package/"
+    exported = f"{root}.func.exported()"
+    work = f"{_PROJ}/module/helper.func.work()"
+    if mode == "incremental":
+        items = list(resolution.resolve_incremental(
+            [load("caller.py", None)], _PROJ, resolution.GraphIndex(
+                packages={""}, module_dotteds={"exported", "helper"},
+                callable_by_qname={".exported": (exported, "Function"), "helper.work": (work, "Function")},
+            ),
+        ))
+    elif mode == "streaming":
+        plan = resolution.build_plan([(path, None) for path in texts], load, _PROJ)
+        items = list(resolution.emit_streaming(plan, load, _PROJ))
+    else:
+        items = list(resolution.resolve([load(path, None) for path in texts], _PROJ))
+
+    caller = f"{_PROJ}/module/caller"
+    assert sorted((e.from_key["id"], e.to_key["id"]) for e in _edges_of(items, "CALLS")) == sorted([
+        (f"{caller}.func.call_root()", exported),
+        (f"{caller}.func.call_root()", work),
+    ])
+    assert sorted(e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller) == [
+        f"{_PROJ}/module/helper", root,
+    ]
+
+
+class _NoAnswerOracle:
+    """An oracle that binds nothing -- what Jedi answers for imports it can't follow -- so every call
+    takes the jedi engine's ast fallback."""
+
+    def infer_type(self, module_path, line, col):
+        return None
+
+    def resolve_call(self, module_path, line, col):
+        return None
+
+
+def test_jedi_fallback_prefers_a_root_reexport_over_a_same_named_module():
+    """`from .helper import helper` in the root `__init__.py` makes `from . import helper` bind the
+    function (the package attribute wins over the submodule); the ast engine leaves it unbound
+    (it follows no re-exports), and either way the import depends on the root Package."""
+    texts = {
+        "__init__.py": "from .helper import helper\n",
+        "helper.py": "def helper():\n    return 1\n",
+        "caller.py": "from . import helper\n\ndef call_root():\n    return helper()\n",
+    }
+    modules = [parse_module(text, path) for path, text in texts.items()]
+    caller = f"{_PROJ}/module/caller"
+    for oracle, expected in [(_NoAnswerOracle(), [f"{_PROJ}/module/helper.func.helper()"]), (None, [])]:
+        items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+        assert [e.to_key["id"] for e in _edges_of(items, "CALLS")] == expected
+        # The root Package, and module `helper` too: the import binds the root's re-export (in the
+        # jedi fallback) but `_root_member_import` decides the target from the definition tables an
+        # incremental resync seeds, not the root's re-export table, so incremental == full holds.
+        assert {e.to_key["id"] for e in _edges_of(items, "IMPORTS") if e.from_key["id"] == caller} == {
+            f"{_PROJ}/package/", f"{_PROJ}/module/helper"}
+
+
+_GUARDED = """\
+import os
+from typing import TYPE_CHECKING
+
+
+def helper():
+    return 1
+
+
+if not os.environ.get("SERVER_MODE"):
+    def test_guarded():
+        return helper()
+elif os.name == "nt":
+    def test_elif():
+        return helper()
+else:
+    def test_else():
+        pass
+
+try:
+    class Tried:
+        if True:
+            def method_in_if(self):
+                return helper()
+        with open(os.devnull):
+            class Inner:
+                pass
+except ImportError:
+    def fallback():
+        pass
+else:
+    def no_error():
+        pass
+finally:
+    def last():
+        pass
+
+with open(os.devnull):
+    async def in_with():
+        pass
+
+match os.name:
+    case "posix":
+        def on_posix():
+            pass
+    case _:
+        def elsewhere():
+            pass
+
+if TYPE_CHECKING:
+    def typing_only():
+        pass
+
+
+def outer():
+    if True:
+        def nested():
+            pass
+    return nested()
+
+
+test_guarded()
+"""
+
+
+def test_defs_in_module_and_class_level_blocks_are_collected():
+    m = _module(_GUARDED)
+    assert [f.name for f in m.functions] == ["helper", "test_guarded", "test_elif", "test_else", "fallback",
+                                             "no_error", "last", "in_with", "on_posix", "elsewhere", "outer"]
+    (tried,) = m.classes
+    assert [x.name for x in tried.methods] == ["method_in_if"] and [c.name for c in tried.nested] == ["Inner"]
+    # a def's own body is its nested defs', never the module's
+    assert [n.name for n in m.functions[-1].nested] == ["nested"]
+    items = list(resolution.resolve([m], "python://demo"))
+    helper = "python://demo/module/m.func.helper()"
+    assert (helper, "resolved") in _calls_from(items, "python://demo/module/m.func.test_guarded()")
+    assert (helper, "resolved") in _calls_from(items, "python://demo/module/m.class.tried.method.method_in_if(self)")
+    # module code calling a guarded def reaches its node
+    assert ("python://demo/module/m.func.test_guarded()", "resolved") in _calls_from(items, "python://demo/module/m")
+
+
+def test_a_def_on_both_branches_is_one_node_like_two_top_level_defs():
+    two_branches = _module("import os\nif os.name:\n    def f(x):\n        return 1\nelse:\n    def f(x):\n        return 2\n")
+    top_level = _module("def f(x):\n    return 1\n\n\ndef f(x):\n    return 2\n")
+
+    def fs(m):
+        return [n.key["id"] for n in _nodes(resolution.resolve([m], "python://demo")) if n.key["id"].endswith(".f(x)")]
+    assert fs(two_branches) == fs(top_level) and len(set(fs(two_branches))) == 1

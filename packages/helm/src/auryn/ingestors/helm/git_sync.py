@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.helm.build import build_graph
 from auryn.ingestors.helm.file_parser import parse_chart
@@ -83,13 +84,18 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     if prior_sha == target_sha:  # tier-wide limitation: ignores source file-selection (see k8s git_sync)
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
-    def _read(blob_sha):
-        return source.read_blob(blob_sha) if blob_sha else None
-
     parsed_charts = []
     for cd, (chart_blob, values_blob) in _collect_charts(source, target_sha).items():
+        # A failed read drops the chart; a file that changed under the run aborts the sync.
+        where = cd or "<root>"
+        chart = read_blob_or_skip(source, chart_blob, where, log=logger, what="chart at",
+                                  note="its nodes are removed this sync") if chart_blob else None
+        values = read_blob_or_skip(source, values_blob, where, log=logger, what="chart values at",
+                                   note="its nodes are removed this sync") if values_blob else None
+        if (chart_blob and chart is None) or (values_blob and values is None):
+            continue
         try:
-            parsed_charts.append(parse_chart(cd, _read(chart_blob), _read(values_blob)))
+            parsed_charts.append(parse_chart(cd, chart, values))
         except Exception:
             # KNOWN LIMITATION (tier-wide): a failed read drops the chart from the target, so the
             # recompute REMOVES its prior nodes -- no keep-last-good like the tree-sitter ingestors.

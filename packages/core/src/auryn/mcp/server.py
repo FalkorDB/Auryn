@@ -14,7 +14,7 @@ find a node (`locate` by name, `search_code` by meaning), explore from its id (`
 one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
 change-impact; `path_between` for how two specific nodes connect), and hydrate ids
 (`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
-natural-language `ask` and the graph-admin tools remain under AURYN_MCP_TOOLS=all.
+natural-language `ask` is added by AURYN_MCP_TOOLS=ask, and the graph-admin tools by AURYN_MCP_TOOLS=all.
 """
 
 from __future__ import annotations
@@ -94,8 +94,8 @@ def _snippet(hit: dict) -> str:
 # node (locate/search_code), explore its connections (related = the one point->set traversal that
 # subsumes callers/callees/impact/sub+supertypes; path_between = point->point), hydrate ids
 # (get_entities), aggregate/escape (run_cypher), and the vocabulary (get_schema). The
-# natural-language `ask` and the graph-admin/escape tools stay available under AURYN_MCP_TOOLS=all
-# but aren't advertised. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
+# natural-language `ask` (AURYN_MCP_TOOLS=ask) and the graph-admin/escape tools (AURYN_MCP_TOOLS=all,
+# which has `ask` too) aren't advertised by default. (The old call-graph verbs -- who_calls/callees/impact_of/trace_entrypoint/
 # get_context -- were removed: each was a strict special case of `related`/`path_between`.)
 AGENT_TOOLS = frozenset({
     "auryn_status", "index_repository", "locate", "search_code",
@@ -105,7 +105,8 @@ EXTRA_TOOLS = frozenset({
     "list_graphs", "use_graph", "ingest_repository", "impact_of_diff", "ask",
     "reachable_cves",
 })
-TOOL_PROFILES = {"agent": AGENT_TOOLS, "all": AGENT_TOOLS | EXTRA_TOOLS}
+# "ask" is what `auryn install` gives Codex and Copilot, whose session note leads with that tool.
+TOOL_PROFILES = {"agent": AGENT_TOOLS, "ask": AGENT_TOOLS | {"ask"}, "all": AGENT_TOOLS | EXTRA_TOOLS}
 TOOLS_ENV = "AURYN_MCP_TOOLS"
 
 
@@ -316,7 +317,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 {"id": h.id, "label": h.label, "qualified_name": h.qualified, "location": h.location()}
                 for h in pool[:25]
             ],
-            "hint": "call again with one candidate's id or qualified_name",
+            "hint": "call again with one candidate's id" + (
+                " (a qualified_name here names more than one)" if compact.needs_id(pool, total) else " or qualified_name"),
         }
 
     def _text(g, projects_before, fn, *args, **kwargs) -> str:
@@ -473,7 +475,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         name: str, kind: str | None = None, limit: int = 20, include_tests: bool = False,
         budget: int = compact.DEFAULT_BUDGET, format: str | None = None, graph: str | None = None,
     ) -> Any:
-        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; `format="json"` adds ids and line ranges. For meaning, use search_code."""
+        """Find symbols by name (substring; exact names first), optionally by `kind` (Function, Method, Class, ..., any case). Text: `L<line>  name(signature)` under each file; A name may carry its owner (`Store.save`, `Store::commit`). `format="json"` adds ids and line ranges. For meaning, use search_code."""
         g, gname = _read_graph(graph)
         if kind is not None:
             resolved = gq.resolve_kind(g, kind)
@@ -498,6 +500,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         writer = GraphWriter(g)
         rp = ("name", "qualified_name", "doc", "source")
         mode = (mode or "hybrid").lower()
+        if mode not in ("hybrid", "semantic", "lexical"):
+            raise ValueError(f"mode must be 'hybrid', 'semantic' or 'lexical', got {mode!r}")
+        if k < 1:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
         lexical_hint = None
         vector_notes: list[str] = []  # why the semantic half of a hybrid search was skipped
         try:

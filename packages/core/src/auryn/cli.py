@@ -692,7 +692,7 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--agents/--no-agents", "agents", default=True,
-              help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
+              help="Register the MCP server (and the Claude Code, Codex and Copilot hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--yes", "-y", is_flag=True, default=False,
@@ -768,6 +768,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
+        if any(a.name == "codex" and a.config_path for a in config.agents):  # its hooks were written
+            click.echo("Codex skips new hooks until you approve them: open /hooks in Codex once and trust Auryn's two.")
         click.echo("Restart your agent, then ask a structural question — it indexes the repo on first use.")
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
@@ -1135,13 +1137,13 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
     if test_list:
         mrep = test_impact.mark_tests(graph, ids, str(root), project=project)
         click.echo(f"{mrep.marked} test functions marked from the runner's list; {len(mrep.unmarked)} no longer "
-                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph "
-                                         f"(e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
+                   f"listed, unmarked" + (f"; {len(mrep.unresolved)} with no function in the graph, run "
+                                         f"on every change (e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
     if cov is None:
         return
-    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project)
+    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project, keep_cases=False)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
-               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+               + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
     if second is not None:
         flagged = test_impact.mark_order_dependent(graph, cov, second, project=project)
         click.echo(f"{len(flagged['process'])} functions run once per process (a change runs every test); "
@@ -1162,27 +1164,52 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
               help="With --tests: they are the tests the changes since this commit need, as `tests-for "
                    "--json` reports it (`diffed_from`). When the coverage was recorded there, it is then "
                    "the coverage of HEAD.")
+@click.option("--save", "save_dir", default=None, metavar="DIR",
+              help="Save what the run recorded to DIR instead of ingesting it, the graph untouched: for "
+                   "one shard of a suite CI splits across jobs (a marker, files, a runner each). "
+                   "`--merge` ingests the shards.")
+@click.option("--merge", "merge_dirs", multiple=True, metavar="DIR",
+              help="Run nothing: ingest the recordings `--save` wrote, as one run that listed and ran "
+                   "every shard's tests (a test no shard lists is no longer listed). Repeatable; a DIR "
+                   "may also hold one folder per shard (downloaded artifacts). Shards run with --tests "
+                   "(and --since) update only those tests, as one --tests run does.")
 @_project_option
 @_conn_options
-def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, project, host, port, username,
-                     password, ssl) -> None:
+def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, save_dir, merge_dirs, project, host,
+                     port, username, password, ssl) -> None:
     """Run the whole test suite, each test's coverage recorded apart, and ingest it: for the job that
     runs the suite on the main branch, in the environment the tests run in. Runners come from
     `.auryn/tests.toml`, else are detected (pytest, Go modules, Cargo workspaces, Jest, Vitest, Maven, Gradle). Records which tests
     failed (they run again on every change until they pass) and marks every listed test.
 
     The graph remembers the commit its coverage is of: HEAD, after a whole-suite run (or a --tests
-    --since run) on a clean checkout. `tests-for` diffs from there."""
+    --since run) on a clean checkout. `tests-for` diffs from there.
+
+    In shards: each shard job runs `coverage collect --save DIR` (its own part of the suite, e.g.
+    PYTEST_ADDOPTS="-m slow"), then one job, on the same commit, runs `coverage collect --merge DIR
+    ...` with every shard's DIR."""
     import os
     from pathlib import Path
 
-    from auryn.core import test_collect, test_impact
+    from auryn.core import test_collect
 
+    if save_dir is not None and not save_dir.strip():  # `--save "$DIR"` with DIR unset: never ingest instead
+        raise click.UsageError("--save needs a folder")
+    if merge_dirs:
+        if dry_run or only or jobs or tests_from is not None or since or save_dir:
+            raise click.UsageError("--merge runs nothing: --dry-run, --runner, --jobs, --tests, --since and --save "
+                                   "go with the shards' --save runs")
+        _merge_recordings(path, merge_dirs, graph_name, project, host, port, username, password, ssl)
+        return
     if since and tests_from is None:
         raise click.UsageError("--since goes with --tests")
     root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
     # the checkout the run starts from: its files a run may write don't count, nor a commit made
     # while it runs (the coverage is of the commit it started at)
+    if save_dir and not dry_run:  # an earlier run's recording there: gone, so a run that fails leaves none
+        from auryn.core import recording
+
+        recording.discard(save_dir)
     clean, started_at = _clean(root), _commit(root, "HEAD")
 
     try:
@@ -1198,6 +1225,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
             tests = {line.strip() for line in fh if line.strip()}
         if not tests:
             click.echo("No tests to run: nothing to record.")
+            if save_dir and not dry_run:  # a shard that lists nothing: the merge then unmarks no test
+                _save_recording(save_dir, test_collect.Collected(), root, found, only, clean, started_at,
+                                subset=True, since=since, listed_any=False)
+                return
             if since and not dry_run:
                 _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
                 _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
@@ -1213,26 +1244,114 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, p
     if res.errors:
         for e in res.errors:
             click.echo(click.style(f"error: {e}", fg="red"), err=True)
+        if save_dir:  # saved with its errors: a merge names this shard's failure, not a missing file
+            _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None,
+                            since=since, quiet=True)
+            raise click.ClickException("recording saved with its errors: a merge refuses it (wrong coverage is "
+                                       "worse than none)")
         raise click.ClickException("coverage not ingested: fix the errors above (wrong coverage is worse than none)")
+    if save_dir:
+        _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None, since=since)
+        return
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+    _ingest_collected(graph, root, project, res, unmark=not only, whole_runners=not only, subset=tests is not None,
+                      since=since, clean=clean, started_at=started_at)
+
+
+def _save_recording(dest, res, root, found, only, clean, started_at, subset, since, listed_any=True,
+                    quiet=False) -> None:
+    """`coverage collect --save`: the run's recording to DEST, for `--merge`."""
+    from auryn.core import recording
+
+    names = [r.name for r in found]
+    try:
+        where = recording.save(dest, recording.Saved(
+            collected=res, commit=started_at, clean=clean, subset=subset,
+            since=since and (_commit(root, since) or since),  # a commit, not a ref the merge may not have
+            runners=[n for n in names if not only or n in only], all_runners=names, listed_any=listed_any))
+    except OSError as e:
+        raise click.ClickException(f"couldn't save the recording to {dest}: {e}") from e
+    if not quiet:
+        click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
+                   f"saved to {where} (`coverage collect --merge` ingests it)")
+
+
+def _merge_recordings(path, dirs, graph_name, project, host, port, username, password, ssl) -> None:
+    """`coverage collect --merge`: several shards' saved recordings, ingested as one run."""
+    import os
+    from pathlib import Path
+
+    from auryn.core import recording
+
+    root = Path(path or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    try:
+        saved = [recording.load(p) for p in recording.find(list(dirs))]
+        commits = {s.commit for s in saved}
+        if len(commits) > 1:
+            raise ValueError("the shards ran on different commits (" + ", ".join(sorted(str(c) for c in commits))
+                             + "): merge shards of one commit")
+        head, (ran_at,) = _commit(root, "HEAD"), commits
+        if head and ran_at and head != ran_at:  # their lines are that commit's, not this graph's code
+            raise ValueError(f"the shards ran on {ran_at}, this checkout is at {head}: merge on the shards' commit")
+        since = {s.since for s in saved}
+        if len(since) > 1 or len({s.subset for s in saved}) > 1:
+            raise ValueError("the shards ran different selections (some with --tests or --since, some not)")
+        listing = [s for s in saved if s.listed_any]
+        res = recording.merge(listing, dirs=[s.where for s in listing]) if listing else None
+    except (OSError, ValueError) as e:
+        raise click.ClickException(f"recordings not merged: {e}") from e
+    since, subset = since.pop(), saved[0].subset
+    # the shards' checkouts and this one: a graph synced from uncommitted changes is no commit's either
+    clean = all(s.clean for s in saved) and _clean(root)
+    started_at = commits.pop()
+    if res is None:  # every shard had no test to run
+        click.echo("No tests to run: nothing to record.")
+        if since:
+            _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+            _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
+        return
+    if res.failed:
+        shown = sorted(res.failed)[:20]
+        click.echo("failed: " + ", ".join(shown)
+                   + (f" (+{len(res.failed) - len(shown)} more)" if len(res.failed) > len(shown) else ""))
+    ran = {n for s in saved for n in s.runners}
+    whole_runners = {n for s in saved for n in s.all_runners} <= ran
+    _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+    click.echo(f"merging {len(saved)} recordings", err=True)
+    for n in {n for s in saved for n in s.all_runners}:  # a runner only shards with no test to run ran
+        res.untested_files.setdefault(n, set())  # no file known untested there (test_collect.untested_everywhere)
+    # a shard that listed nothing (no test to run) leaves the suite's list unknown: no test unmarked
+    _ingest_collected(graph, root, project, res, unmark=whole_runners and len(listing) == len(saved),
+                      whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
+
+
+def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:
+    """Write a run's recording (`coverage collect`, or `--merge`'s of several) to the graph."""
+    from auryn.core import test_collect, test_impact
+
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
-    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=not only, project=project)
-    complete = not only and tests is None
+    mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=unmark, project=project)
+    complete = whole_runners and not subset
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
-                                      unmeasured=res.unmeasured, measured=res.measured)
+                                      unmeasured=res.unmeasured, measured=res.measured,
+                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
+                                      untested_files=test_collect.untested_everywhere(res) if complete else None,
+                                      ran_files=res.ran_files)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
-    elif since and not only:
+    elif since and whole_runners:
         _advance_coverage_commit(graph, root, project, since=since, clean=clean and whole, head=started_at)
     click.echo(f"{len(res.listed)} tests listed, {len(res.coverage)} ran, {len(res.failed)} failed; "
                f"{rep.nodes} test functions, {rep.edges} COVERS edges; {len(mrep.unmarked)} tests no longer listed"
                + (f"; {len(res.unmeasured)} skipped every case (they run on every pull request until one runs)"
                   if res.unmeasured else "")
-               + (f"; {len(rep.unresolved)} not found in the graph (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
+               + (f"; {len(res.unrecorded)} started processes whose coverage wasn't recorded (they run on every "
+                  "pull request)" if res.unrecorded else "")
+               + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
 
 
 def _git(root, *args, env: dict | None = None) -> str | None:
@@ -1306,10 +1425,19 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "each runner; languages no list covers are still guessed from names.")
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
+@click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
+              help="Also write, into DIR, a pytest plugin (auryn_select.py, standard library only) with the "
+                   "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
+                   "the tests where Auryn isn't installed: `PYTHONPATH=DIR pytest -p auryn_select`. It "
+                   "collects only the selected files and keeps only the selected tests, so a module "
+                   "skipped at import is reported as skipped. Empty lists when every test must run. "
+                   "With it (or --test-list), a parametrized pytest test only some cases of which ran "
+                   "the changed code is selected by those cases (auryn_cases.txt lists the cases the "
+                   "recording measured: the plugin runs the others too).")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, project, host, port, username, password, ssl) -> None:
+              test_list_format, pytest_plugin, project, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
@@ -1379,13 +1507,16 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 text = p.read_text(errors="replace") if p.is_file() else None
             elif path.rstrip("/") in submodules():  # a commit of another repository: no text
                 text = None
+            elif "\n" in path or "\r" in path:  # the batch takes one name per line: ask for this one alone
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{rev}:{path}"], capture_output=True)
+                text = blob.stdout.decode("utf-8", errors="replace") if blob.returncode == 0 else None
             else:
                 if not batch:
                     batch.append(subprocess.Popen(["git", "-C", str(root), "cat-file", "--batch"],
                                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE))
                     weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
                 proc = batch[0]
-                proc.stdin.write(f"{rev}:{path}\n".encode())
+                proc.stdin.write(f"{rev}:{path}\n".encode("utf-8", "surrogateescape"))  # a name git gave raw
                 proc.stdin.flush()
                 header = proc.stdout.readline().split()
                 if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
@@ -1424,27 +1555,62 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     # (the index's, with --staged: a staged lockfile bump must be read from there)
-    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
-                                   test_list=listed, project=project, old_root=read(old_rev))
     # a runner's `always` tests join every selection, its `docs` tests one that changes a docstring
-    # or a comment: read from the side selected (head's commit, the index with --staged), like the
-    # code; a malformed rule is an error, never dropped (a full run needs none of it, so a bad file
-    # can't block that)
+    # or a comment, its `tests` files run themselves: read from the side selected (head's commit,
+    # the index with --staged), like the code; a malformed rule is an error, never dropped -- but a
+    # full run needs none of it, so a bad file can't block that (raised once the selection says so)
     from auryn.core import test_collect
     always: list[str] = []
     docs: list[str] = []
-    if not sel.run_all and not missing:
+    test_files: list[str] = []
+    new_paths: list[str] = []
+    config_error: Exception | None = None
+    if not missing:
         config_path = ".auryn/tests.toml"  # a git path: '/' on every platform
-        config = (read(new_rev)(config_path) if new_rev is not None
-                  else ((root / test_collect.CONFIG).read_text(encoding="utf-8") if (root / test_collect.CONFIG).is_file() else None))
-        try:
+        try:  # any failure -- unreadable, not UTF-8, the wrong shape ([runner], runner = 1) -- is deferred
+            # its own bytes, strictly UTF-8: the source reader replaces bad bytes, which in a pattern
+            # would quietly match nothing (head's commit, or the index: new_rev "" -> ":path")
+            if new_rev is None:
+                cfg = root / test_collect.CONFIG
+                config = cfg.read_bytes().decode("utf-8") if cfg.is_file() else None
+            else:
+                blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{new_rev}:{config_path}"],
+                                      capture_output=True)
+                config = blob.stdout.decode("utf-8") if blob.returncode == 0 else None
             always = test_collect.always_patterns(config) if config else []
             docs = test_collect.runner_patterns(config, "docs") if config else []
-        except ValueError as e:
-            raise click.ClickException(str(e)) from e
+            test_files = test_collect.runner_patterns(config, "tests") if config else []
+        except Exception as e:  # noqa: BLE001 -- reported below, unless the run is a full one
+            always, docs, test_files = [], [], []
+            config_error = e
+    if test_files and config_error is None:  # the files the change leaves in place (renamed or moved in too)
+        try:
+            new_paths = impact_mod.git_new_paths(str(root), base, head, staged=staged)
+        except subprocess.CalledProcessError as e:
+            raise click.ClickException(f"couldn't list the changed files: {(e.stderr or b'')!s}") from e
+    declared, _ = test_impact.declared_test_files(new_paths, test_files, listed)
+    # by parameter case only where the cases no recording measured will run too: named by the
+    # runner's list, or kept by the selection plugin (auryn_cases.txt); else whole, as before
+    by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
+    sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
+                                   test_list=listed, project=project, old_root=read(old_rev),
+                                   declared_tests=declared, test_patterns=test_files, cases=by_case)
+    if sel.run_all:
+        always, docs, test_files = [], [], []
+    elif config_error is not None:
+        why = str(config_error)
+        if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
+            why = f"{config_path}: {why}"
+        raise click.ClickException(why) from config_error
     test_impact.add_always(graph, sel, always, listed, project)
+    if test_files:
+        test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
         test_impact.add_always(graph, sel, docs, listed, project, reason="documentation changed")
+    if not sel.run_all:  # a test the change deleted: the runner would refuse its id
+        test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
+                                       known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
+    test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
@@ -1456,14 +1622,24 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if listed is not None and sel.unlisted_tests:
         click.echo(f"# {len(sel.unlisted_tests)} listed tests have no function in the graph "
                    f"(e.g. {sel.unlisted_tests[0]}): they run when their file changes", err=True)
+    if pytest_plugin:
+        _write_pytest_plugin(pytest_plugin, [] if sel.run_all else sorted(sel.tests),
+                             [] if sel.run_all else sorted(c for ids in sel.measured_cases.values() for c in ids))
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        rows = [(ids, secs) for tid, ids, secs in graph.ro_query(
-            "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs").result_set
-            if test_impact.in_project(tid, project)]
-        known = sum(len(ids or []) for ids, _ in rows)
+        rows, units = [], {}
+        for tid, ids, secs, kept in graph.ro_query(
+                "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs, t._cases").result_set:
+            if test_impact.in_project(tid, project):
+                rows.append((ids, secs))
+                for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
+                    units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
+        known = sum(len(u) for u in units.values())
+        selected = known if sel.run_all else len(_selected_units(sel.tests, units))
         click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "time": _selection_time(rows, sel, listed),
+                                "known_tests": known, "selected_tests": selected,
+                                "time": _selection_time(rows, sel, listed),
+                                "durations": _selection_durations(rows, sel, listed),
                                 "run_all_reason": run_all_reason,
                                 "diffed_from": _commit(root, old_rev) if old_rev else None,
                                 "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
@@ -1473,12 +1649,80 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
             click.echo(f"# run every test: {run_all_reason} (exit 3)", err=True)
             raise SystemExit(3)
-        for rid in ids:
-            click.echo(rid)
+        from auryn.core.source_filter import is_storable_path
+
+        for rid in ids:  # a name that isn't UTF-8 (lone surrogates) as its own bytes, for the runner to open
+            click.echo(rid if is_storable_path(rid) else rid.encode("utf-8", "surrogateescape"))
         for fid in sel.uncovered:
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
+    """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
+    -- a test by its cases when selected by case, a file, class or folder by the known tests in
+    it -- each once. An id the graph doesn't know (a case, a new test) counts as itself."""
+    from auryn.core import test_impact
+
+    out: set[str] = set()
+    for rid in selected:
+        if rid in units:
+            out.update(units[rid])
+        elif test_impact._PARAMS.sub("", rid) in units:  # a case
+            out.add(rid)
+        else:
+            inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
+            out.update(inside or [rid])
+    return out
+
+
+def _write_pytest_plugin(dest: str, ids: list[str], cases: list[str] = ()) -> None:
+    """`tests-for --pytest-plugin DIR`: the selection plugin, the ids, their Python test files and the
+    measured cases of the tests selected by case (`Selection.measured_cases`), in DIR. A name that
+    isn't UTF-8 is written as its own bytes, as the ids are printed."""
+    import shutil
+
+    from auryn.core import auryn_select
+
+    try:
+        os.makedirs(dest, exist_ok=True)
+        shutil.copyfile(auryn_select.__file__, os.path.join(dest, "auryn_select.py"))
+        for name, lines in ((auryn_select.TESTS_FILE, ids), (auryn_select.TEST_FILES_FILE, auryn_select.selected_files(ids)),
+                            (auryn_select.CASES_FILE, list(cases))):
+            with open(os.path.join(dest, name), "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+                fh.writelines(f"{line}\n" for line in lines)
+    except OSError as e:
+        raise click.ClickException(f"--pytest-plugin: can't write to {dest}: {e}") from e
+
+
+def _selection_durations(rows, sel, listed: list[str] | None = None) -> dict[str, float]:
+    """`tests-for --json`'s "durations": {runner id: seconds} of the tests this run will run, as the
+    last recording measured them -- the selected ones, or on a full run every timed test (only the
+    runner's own, with `listed`) -- for a CI job to split them across machines by time. An id is a
+    whole test's, without a parameter case, its time every case of it: a test only some of whose
+    cases are selected gets its whole time (more than its cases take). A test never timed is absent."""
+    from auryn.core import test_impact
+
+    secs: dict[str, float] = {}
+    for ids, s in rows:
+        secs.update(test_impact.test_seconds(ids, s))
+    if listed is not None:
+        runnable = {test_impact._PARAMS.sub("", rid) for rid in listed}
+        secs = {rid: v for rid, v in secs.items() if rid in runnable}
+    if sel.run_all:
+        return dict(sorted(secs.items()))
+    chosen = {test_impact._PARAMS.sub("", rid) for rid in sel.tests}
+    # a Python file selected as a whole (its tests' ids unclear) runs every test of it: their
+    # times summed under the file, and not also each on its own -- unless the file is a test of its
+    # own with its own time (a command runner's script), kept as recorded
+    files = {rid for rid in chosen if rid.endswith(".py") and "::" not in rid and rid not in secs}
+    out = {rid: v for rid, v in sorted(secs.items()) if rid in chosen and rid.split("::", 1)[0] not in files}
+    for f in sorted(files):
+        timed = [v for rid, v in secs.items() if rid.split("::", 1)[0] == f and rid != f]
+        if timed:
+            out[f] = sum(timed)
+    return dict(sorted(out.items()))
 
 
 def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
@@ -1511,8 +1755,10 @@ def _selection_time(rows, sel, listed: list[str] | None = None) -> dict | None:
             return out
         picked, known_cases = cases(sel.tests), cases(listed or ())
         for rid, s in list(secs.items()):
-            # the test itself, or every case the runner lists of it
-            if rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid)):
+            # the test itself, every case the runner lists of it, or its Python file as a whole
+            where = rid.split("::", 1)[0]
+            if (rid in sel.tests or (rid in picked and picked[rid] == known_cases.get(rid))
+                    or (where != rid and where.endswith(".py") and where in sel.tests)):
                 chosen[rid] = s
             elif rid in picked:  # some of its cases only
                 del secs[rid]
@@ -1913,6 +2159,7 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
     import dataclasses
 
     from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
     from auryn.core.ingest import embed_after_ingest, ingest_directory
     from auryn.core.project import repo_graph_name, resolve_project_root
     from auryn.core.sync_lock import sync_lock
@@ -1955,9 +2202,11 @@ def sync(path, host, port, username, password, ssl, deep, if_registered) -> None
         # which failed, so a failed background pass is surfaced like an inline one (#857).
         embed = "inline" if host else None
         writer = GraphWriter(connect(config))
-        with _surfaced_background_deep() as bg:
+        filters = (reg.ingest_filters() or {}) if reg else {}
+        # Keep the recorded dependency policy in effect until the deep threads have joined.
+        with ingest_deps_override(reg.include_deps if reg else None), _surfaced_background_deep() as bg:
             report = ingest_directory(writer, str(root), project_name=project, deep=deep,
-                                      auto_install=False, embed=embed, defer_embed=True)
+                                      auto_install=False, embed=embed, defer_embed=True, **filters)
     embed_after_ingest(writer, deep, embed)  # lock released -> the vector pass is off the critical path
     if _echo_ingest_report(report, background_failures=bg["failed"]):
         raise SystemExit(1)  # a language or its deep pass failed -> signal it, don't exit 0 (#857, #975)
@@ -2694,21 +2943,25 @@ def hook_group() -> None:
 
 
 @hook_group.command("session-start")
-def hook_session_start() -> None:
-    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_session_start(agent) -> None:
+    """SessionStart hook of Claude Code, Codex and Copilot: print a short rule naming the `ask` tool when this repo has
     a code graph; print nothing otherwise. Always exits 0."""
     from auryn.core.session_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @hook_group.command("pre-tool-use")
-def hook_pre_tool_use() -> None:
-    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_pre_tool_use(agent) -> None:
+    """PreToolUse hook of Claude Code, Codex and Copilot: on an agent's first Grep/Glob/grep/rg/find that names a symbol
     or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
     from auryn.core.nudge_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @click.group("hooks")

@@ -25,7 +25,7 @@ def _manifest() -> dict:
 def test_manifest_points_at_files_in_the_plugin():
     manifest = _manifest()
 
-    paths = [manifest["skills"], manifest["mcpServers"],
+    paths = [manifest["skills"], manifest["mcpServers"], manifest["hooks"],
              manifest["interface"]["logo"], manifest["interface"]["composerIcon"]]
     for path in paths:
         assert path.startswith("./")
@@ -45,10 +45,23 @@ def test_server_runs_the_exact_manifest_version():
     assert "cwd" not in server
 
 
-def test_readme_pins_the_same_release_as_the_server():
-    pins = re.findall(r"falkordb-auryn\[embedded\]==([0-9.]+)", (PLUGIN / "README.md").read_text(encoding="utf-8"))
+def test_server_offers_ask_like_auryn_install():
+    assert _json(PLUGIN / ".mcp.json")["mcpServers"]["auryn"]["env"] == {"AURYN_MCP_TOOLS": "ask"}
 
-    assert pins and set(pins) == {_manifest()["version"]}
+
+@pytest.mark.parametrize("event, matcher, name", [
+    ("SessionStart", None, "session-start"), ("PreToolUse", "Bash|mcp__auryn__.*", "pre-tool-use")])
+def test_hooks_run_the_exact_manifest_version(event, matcher, name):
+    hooks = _json(PLUGIN / "hooks" / "hooks.json")["hooks"]
+    assert set(hooks) == {"SessionStart", "PreToolUse"}
+    (entry,) = hooks[event]
+    (hook,) = entry["hooks"]
+
+    # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
+    command = (f'uvx --offline --python 3.12 --from "falkordb-auryn[embedded]=={_manifest()["version"]}" '
+               f"auryn hook {name} --agent codex")
+    assert entry.get("matcher") == matcher
+    assert (hook["command"], hook["commandWindows"]) == (f"{command} || true", command)
 
 
 def _without_tool_loading(skill: str) -> str:

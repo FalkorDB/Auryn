@@ -354,3 +354,60 @@ def test_calls_carry_the_receivers_declared_type_by_scope():
     baz = next(c for c in fn.calls if c.receiver_type == "Baz")
     assert baz.usings.directives == ("std",)        # ...it rides on the locals declared after it
     assert next(c for c in fn.calls if c.receiver_type == "const Foo&").usings is None  # a param: the callable's
+
+
+def test_parameter_name_is_cut_from_its_type_through_every_declarator():
+    rf = _parse(
+        """
+        void f(const Wide& a, Wide&& b, Wide*& c, Wide* const d, int e[3], int (&g)[3], void (&h)(int),
+               void (*i)(int), int (Owner::*j)(int), Wide& k = other, [[maybe_unused]] Wide& l, auto&& m);
+        void unnamed(const Wide&, Wide&&, Wide* = nullptr, void (*)(int), int (&)[2]);
+        """
+    )
+    named, unnamed = rf.functions
+    assert [(p.name, p.type) for p in named.params] == [
+        ("a", "const Wide&"), ("b", "Wide&&"), ("c", "Wide*&"), ("d", "Wide* const"), ("e", "int [3]"),
+        ("g", "int (&)[3]"), ("h", "void (&)(int)"), ("i", "void (*)(int)"), ("j", "int (Owner::*)(int)"),
+        ("k", "Wide&"), ("l", "[[maybe_unused]] Wide&"), ("m", "auto&&"),
+    ]
+    assert [(p.name, p.type) for p in unnamed.params] == [
+        ("", "const Wide&"), ("", "Wide&&"), ("", "Wide*"), ("", "void (*)(int)"), ("", "int (&)[2]")]
+
+
+def test_type_text_leaves_out_comments_and_a_function_types_parameter_names():
+    rf = _parse(
+        """
+        void f(void (*cb)(int count, const Wide& w), std::function<void(int count, Args&&... rest)> fn,
+               int /* count */ n);
+        struct S { std::function<void(int count)> cb; Wide& ref; Wide* const /* why */ ptr; };
+        """
+    )
+    assert [p.type for p in rf.functions[0].params] == [
+        "void (*)(int, const Wide&)", "std::function<void(int, Args&&...)>", "int"]
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("cb", "std::function<void(int)>"), ("ref", "Wide&"), ("ptr", "Wide* const")]
+
+
+def test_comment_before_a_cut_parameter_name_leaves_no_space():
+    rf = _parse(
+        """
+        void f(void (*cb)(int /* note */ count, int/*n*/m));
+        void f(void (*cb)(int count, int m)) {}
+        """
+    )
+    decl, defn = rf.functions
+    assert [p.type for p in decl.params] == [p.type for p in defn.params] == ["void (*)(int, int)"]
+
+
+def test_an_unnamed_array_parameter_keeps_its_size_and_has_no_name():
+    rf = _parse("constexpr int N = 3; void f(int [N]); void f(int values[N]) {}")
+    decl, defn = rf.functions
+    assert [(p.name, p.type) for p in decl.params] == [("", "int [N]")]
+    assert [(p.name, p.type) for p in defn.params] == [("values", "int [N]")]
+
+
+def test_each_declarator_of_a_field_declaration_is_a_field_of_its_own_type():
+    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("first", "Wide&"), ("second", "Wide&"), ("p", "Wide*"), ("q", "Wide*"),
+        ("a", "const int"), ("b", "const int"), ("c", "int")]

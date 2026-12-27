@@ -41,6 +41,7 @@ from auryn.core import graphql_seam as gs
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label, write_chunked
 from auryn.core.graph_model import GraphEdge, NodeSchema
 from auryn.core.graph_sync import fingerprint
+from auryn.core.local_source import read_blob_or_skip
 
 logger = logging.getLogger("auryn.graphql")
 
@@ -270,11 +271,9 @@ def _source_key(source) -> str:
 
 
 def _read(source, path: str, blob) -> str | None:
-    try:
-        return source.read_blob(blob).decode("utf-8", "replace")
-    except Exception as e:  # noqa: BLE001 -- one unreadable file must never fail the whole stitch
-        logger.warning("GraphQL stitch: could not read %s: %s", path, e)
-        return None
+    # One unreadable file never fails the whole stitch; one that changed under the run does.
+    raw = read_blob_or_skip(source, blob, path, log=logger, what="GraphQL stitch input")
+    return None if raw is None else raw.decode("utf-8", "replace")
 
 
 def _read_sdl_files(source, files: dict[str, str]) -> tuple[list[str], bool]:

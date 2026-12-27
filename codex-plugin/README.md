@@ -4,8 +4,12 @@ Auryn indexes your repository into a code graph on your machine and gives Codex 
 structural questions: where a symbol is defined, who calls it, what it calls, and what a change to
 it affects.
 
-The plugin contains the `auryn` MCP server and the `auryn` skill, which tells Codex when and how to
-use it.
+It gives Codex the same as `auryn install` does:
+
+- the `auryn` MCP server, with the `ask` tool: one question in plain words returns the lines and code
+- the `auryn` skill, which tells Codex when and how to use it
+- two hooks, silent in repositories you haven't indexed: a note at the start of a session, and a hint
+  when Codex searches for something the graph has
 
 ## Install
 
@@ -18,6 +22,8 @@ You can also run the second step from `/plugins` inside Codex. Then start a new 
 example, "Who calls `charge_card`?". The first time, Codex asks for your approval to index the
 repository.
 
+Codex skips a plugin's hooks until you approve them: open `/hooks` and trust Auryn's two.
+
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), with `uvx` on the `PATH` Codex
@@ -29,14 +35,14 @@ Elsewhere (native Windows, Intel Macs, older Linux), set up a remote FalkorDB fi
 `--no-agents` keeps this from registering a second server:
 
 ```bash
-uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.9.1' auryn install --backend remote --no-agents
+uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --backend remote --no-agents
 ```
 
 ## If you already ran `auryn install`
 
 Use either `auryn install` or this plugin for Codex, not both. With both, Codex runs only the
-server from `auryn install`, and can list the skill twice. To switch to the plugin, remove what
-`auryn install` added:
+server from `auryn install`, can list the skill twice, and runs the hooks twice. To switch to the
+plugin, remove what `auryn install` added:
 
 - the server: `codex mcp remove auryn`
 - the skill, if there is one: the `~/.agents/skills/auryn` folder
@@ -58,7 +64,7 @@ Your settings in `~/.auryn` and your graphs are kept, and the plugin uses them.
 To turn off the Git hooks for repositories you index from now on:
 
 ```bash
-uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.9.1' auryn install --trigger manual --no-agents
+uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --trigger manual --no-agents
 ```
 
 ## Remove

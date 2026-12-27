@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.lean import deep as lean_deep
@@ -128,11 +129,11 @@ def _src_dirs(source, lake_entries, roots: list[str]) -> dict[str, list[str]]:
         root = path.rsplit("/", 1)[0] if "/" in path else ""
         if root not in roots:
             continue
-        try:
-            text = source.read_blob(blob).decode("utf-8", "replace")
-        except Exception as exc:  # noqa: BLE001 -- an unreadable lakefile: Lake's default layout
-            logger.warning("lean: could not read %s (%s); assuming Lake's default source layout", path, exc)
+        raw = read_blob_or_skip(source, blob, path, log=logger, what="lean lakefile",
+                                note="assuming Lake's default source layout")
+        if raw is None:
             continue
+        text = raw.decode("utf-8", "replace")
         dirs = lean_deep.src_dirs(text)
         if dirs:
             out[root] = sorted(set(out.get(root, [])) | set(dirs), key=len, reverse=True)
