@@ -201,13 +201,15 @@ class GitRepoCache:
         is read in place: nothing to fetch."""
         if self._local:
             return
-        env = remote_guard.git_env(self._repo_uri)  # checked before every network operation
         if self._path.exists():
+            # checked before every network operation: the URL the cached clone's origin really holds
+            env = remote_guard.git_env(self._repo_uri, str(self._path), remote="origin")
             repo = git.Repo(str(self._path))
             with repo.git.custom_environment(**env):
                 repo.remotes.origin.fetch()
             return
 
+        env = remote_guard.git_env(self._repo_uri)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         repo = git.Repo.clone_from(self._repo_uri, str(self._path), bare=True, env=env or None)
         with repo.config_writer() as cw:
@@ -218,7 +220,7 @@ class GitRepoCache:
         ls-remote rather than the local clone's own HEAD, which only reflects the
         default branch as of whenever this repo was first cloned (see module
         docstring)."""
-        env = {} if self._local else remote_guard.git_env(self._repo_uri)
+        env = {} if self._local else remote_guard.git_env(self._repo_uri, str(self._path))
         repo = git.Repo(str(self._path))
         with repo.git.custom_environment(**env):
             output = repo.git.ls_remote("--symref", self._repo_uri, "HEAD")

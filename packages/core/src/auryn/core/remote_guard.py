@@ -136,47 +136,79 @@ def refusal(uri: object) -> str | None:
     return verdict if isinstance(verdict, str) else None
 
 
-def _effective_url(uri: str) -> str:
-    """The URL git really connects to for `uri`: a `url.<base>.insteadOf` rule in the user's or the
-    system's git config rewrites it (`git ls-remote --get-url` applies them without connecting)."""
+def _git_out(args: list[str], cwd: str | None) -> str | None:
     try:
-        run = subprocess.run(["git", "ls-remote", "--get-url", uri], capture_output=True, text=True,
-                             timeout=10, check=False, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        run = subprocess.run(["git", *args], capture_output=True, text=True, timeout=10, check=False, cwd=cwd,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.SubprocessError):
-        return uri
-    return run.stdout.strip() or uri if run.returncode == 0 else uri
+        return None
+    return run.stdout.strip() if run.returncode == 0 else None
 
 
-def git_env(uri: str) -> dict[str, str]:
-    """The environment a git network operation on `uri` runs with: nothing extra outside
-    :func:`enforced`; inside it, the remote checked (RemoteRefused) and git pinned to what was checked:
-    the address (HTTPS through curl's resolve list, SSH through `HostName`, keeping the host's own
-    key check via `HostKeyAlias`), no proxy (a proxy would resolve the name itself), no redirect,
-    no other protocol."""
+def _effective_url(uri: str, repo_dir: str | None) -> str:
+    """The URL git really connects to for `uri`, in the configuration the operation runs with (the
+    cached repository's own, when there is one): a `url.<base>.insteadOf` rule rewrites it, and
+    `git ls-remote --get-url` applies the rules without connecting."""
+    return _git_out(["ls-remote", "--get-url", uri], repo_dir) or uri
+
+
+_OPENSSH = re.compile(r"(?:^|[\\/])ssh(?:\.exe)?$", re.IGNORECASE)
+
+
+def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
+    """The user's ssh command (GIT_SSH_COMMAND, core.sshCommand, GIT_SSH, else `ssh`) -- its keys and
+    options kept -- with the pin's options FIRST: OpenSSH takes the first value it reads for an option,
+    so nothing in the command or in an ssh config file can point it elsewhere. A command that isn't
+    OpenSSH can't be pinned this way: refused."""
+    command = (os.environ.get("GIT_SSH_COMMAND") or _git_out(["config", "core.sshCommand"], repo_dir)
+               or shlex.quote(os.environ.get("GIT_SSH") or "ssh"))
+    try:
+        argv = shlex.split(command)  # git runs it through a POSIX shell, Git for Windows' too
+    except ValueError:
+        argv = []
+    if not argv or not _OPENSSH.search(argv[0]):
+        raise RemoteRefused("an ssh remote needs OpenSSH here: the configured ssh command can't be pinned")
+    pin = ["-o", f"HostName={address}", "-o", f"HostKeyAlias={host}", "-o", "ProxyCommand=none",
+           "-o", "ProxyJump=none"]
+    return " ".join(shlex.quote(a) for a in [argv[0], *pin, *argv[1:]])
+
+
+def git_env(uri: str, repo_dir: str | None = None, remote: str | None = None) -> dict[str, str]:
+    """The environment a git network operation on `uri` -- in `repo_dir`, a cached repository, if any,
+    through its `remote` (e.g. `origin`) if the operation names one -- runs with: nothing extra outside :func:`enforced`; inside it, the remote checked (RemoteRefused)
+    and git pinned to what was checked: the address (HTTPS through curl's resolve list, SSH through
+    `HostName`, keeping the host's own key check via `HostKeyAlias`), no proxy (a proxy would resolve
+    the name itself), no redirect -- which also turns off dumb HTTP's `http-alternates`, which git
+    treats as redirects -- and no other protocol. The settings are set for the remote's own URL too,
+    so a URL-specific `http.<url>.*` in the user's config can't override them; configuration already
+    passed in the environment (GIT_CONFIG_COUNT) is kept, with these after it."""
     if not is_enforced():
         return {}
     verdict = assess(uri)
     if isinstance(verdict, str):
         raise RemoteRefused(verdict)
-    effective = _effective_url(uri)
+    effective = _effective_url(remote or uri, repo_dir)  # a remote: the URL it really holds, rewritten
     if effective != uri:  # an insteadOf rule: what git connects to must pass too, and is what's pinned
         verdict = assess(effective)
         if isinstance(verdict, str):
             raise RemoteRefused(f"git's config rewrites the remote, and {verdict}")
     scheme, host, port, address = verdict
-    config = [("http.followRedirects", "false"), ("http.proxy", ""), ("protocol.allow", "never"),
-              ("protocol.https.allow", "always"), ("protocol.ssh.allow", "always")]
+    config = [("protocol.allow", "never"), ("protocol.https.allow", "always"), ("protocol.ssh.allow", "always")]
+    for scope in ("http", f"http.{effective}"):
+        config += [(f"{scope}.followRedirects", "false"), (f"{scope}.proxy", "")]
     env = {"GIT_ALLOW_PROTOCOL": "https:ssh", "GIT_TERMINAL_PROMPT": "0", "NO_PROXY": "*", "no_proxy": "*"}
     if scheme == "https":
         pinned = f"[{address}]" if ":" in address else address
         config.append(("http.curloptResolve", f"{host}:{port}:{pinned}"))
     else:
-        ssh = os.environ.get("GIT_SSH_COMMAND") or shlex.quote(os.environ.get("GIT_SSH") or "ssh")
-        env["GIT_SSH_COMMAND"] = (f"{ssh} -o HostName={shlex.quote(address)} "
-                                  f"-o HostKeyAlias={shlex.quote(host)} -o ProxyCommand=none -o ProxyJump=none")
+        env["GIT_SSH_COMMAND"] = _ssh_command(address, host, repo_dir)
         env["GIT_SSH_VARIANT"] = "ssh"
-    env["GIT_CONFIG_COUNT"] = str(len(config))
-    for i, (key, value) in enumerate(config):
+    try:
+        inherited = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        inherited = 0
+    for i, (key, value) in enumerate(config, start=inherited):
         env[f"GIT_CONFIG_KEY_{i}"] = key
         env[f"GIT_CONFIG_VALUE_{i}"] = value
+    env["GIT_CONFIG_COUNT"] = str(inherited + len(config))
     return env

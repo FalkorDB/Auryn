@@ -154,10 +154,39 @@ def test_ssh_is_pinned_to_the_checked_address_and_no_proxy_is_used(dns, monkeypa
         https = remote_guard.git_env("https://github.com/a/b.git")
     assert ssh["GIT_SSH_COMMAND"] == ("ssh -o HostName=140.82.112.3 -o HostKeyAlias=github.com "
                                       "-o ProxyCommand=none -o ProxyJump=none")
+    # the user's own command keeps its keys, with the pin first (OpenSSH takes an option's first value)
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i ~/.ssh/k -o HostName=127.0.0.1")
+    with remote_guard.enforced():
+        own = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
+    assert own.startswith("ssh -o HostName=140.82.112.3 ") and own.endswith("-i '~/.ssh/k' -o HostName=127.0.0.1")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "plink -batch")  # can't be pinned: refused
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="OpenSSH"):
+        remote_guard.git_env("git@github.com:a/b.git")
     for env in (ssh, https):
         assert env["NO_PROXY"] == "*"
         config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
         assert config["http.proxy"] == ""
+    # set for the remote's own URL too: a URL-specific setting in the user's config can't override it
+    assert config["http.https://github.com/a/b.git.followRedirects"] == "false"
+
+
+def test_configuration_passed_in_the_environment_is_kept(dns, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "x")
+    with remote_guard.enforced():
+        env = remote_guard.git_env("https://github.com/a/b.git")
+    assert "GIT_CONFIG_KEY_0" not in env and env["GIT_CONFIG_KEY_1"] == "protocol.allow"
+
+
+def test_a_cached_clone_is_fetched_from_the_url_its_origin_really_holds(dns, tmp_path):
+    """A cache whose origin was changed to an internal host is refused, though the URI it's keyed by passes."""
+    _origin(tmp_path / "origin")
+    cache = GitRepoCache("https://github.com/a/b.git", tmp_path / "cache")
+    subprocess.run(["git", "clone", "-q", "--bare", str(tmp_path / "origin"), str(cache._path)], check=True)
+    subprocess.run(["git", "-C", str(cache._path), "remote", "set-url", "origin", "https://10.0.0.9/b.git"], check=True)
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="resolves to"):
+        cache.fetch()
 
 
 def test_an_insteadof_rewrite_is_checked_and_pinned_too(dns, monkeypatch, tmp_path):
