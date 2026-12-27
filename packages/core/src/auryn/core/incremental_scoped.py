@@ -936,7 +936,8 @@ def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, fi
     """(id, semantic_label) of the project's nodes these files DECLARE and no file DEFINES: a prototype or
     a forward-declared type whose definition isn't in the project, a class's method with no body. Their
     declarations own them, as a definition owns any other node. A declaration folded onto another repo's
-    symbol (ADR 0004) points at that repo's node or at an `extern://` placeholder: never this project's."""
+    symbol (ADR 0004) points at that repo's node or at an `extern://` placeholder: never this project's.
+    That repo's name may begin with this one's (`app`, `app.copy`), so its project id is ruled out by name."""
     decl = _declaration_rels(spec)
     if not decl or not file_ids:
         return []
@@ -948,8 +949,15 @@ def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, fi
         {"fids": list(file_ids)},
         "fids",
     )
-    own = (proj_id + "/", proj_id + ".")  # `<proj>.class.x` at global scope, `<proj>/namespace/..` below it
-    return list(dict.fromkeys((str(nid), str(lbl)) for nid, lbl in rows if str(nid).startswith(own)))
+    if not rows:
+        return []
+    # `<proj>.class.x` at global scope, `<proj>/namespace/..` below it
+    own = (proj_id + "/", proj_id + ".")
+    longer = writer.graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $dotted RETURN p.id",
+                                   {"dotted": proj_id + "."}).result_set
+    others = tuple(str(pid) + sep for (pid,) in longer for sep in "/.")
+    return list(dict.fromkeys((str(nid), str(lbl)) for nid, lbl in rows
+                              if str(nid).startswith(own) and not str(nid).startswith(others)))
 
 
 def _declarer_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids) -> set[str]:

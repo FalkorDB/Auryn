@@ -69,22 +69,34 @@ def test_resync_of_a_method_with_no_body_matches_full(before, after, tmp_path, f
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="decl", label=after)
 
 
-def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connection):
+@pytest.mark.parametrize("ext", ["c", "cpp"])
+@pytest.mark.parametrize("ours, theirs", [("aaa", "bbb"), ("app", "app.copy"), ("app.copy", "app")])
+def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connection, ours, theirs, ext):
     """Repo A's prototype folds onto repo B's definition (ADR 0004). When B keeps only a prototype, its
-    node is declared-only but B's: a resync of A must not take it for one of A's."""
+    node is declared-only but B's: a resync of A must not take it for one of A's, also when one project's
+    name begins with the other's."""
     a, b = GitRepo.init(tmp_path / "a"), GitRepo.init(tmp_path / "b")
-    a.write({"a.h": "#pragma once\nint f(int a);\n"})
+    header = {"c": "a.h", "cpp": "a.hpp"}[ext]
+    a.write({header: "#pragma once\nint f(int a);\n"})
     a1 = a.commit("a1")
-    a.write({"a.h": "#pragma once\nint f(int a);\nint q(void);\n"})
+    a.write({header: "#pragma once\nint q(void);\n"})
     a2 = a.commit("a2")
-    b.write({"b.c": "int f(int b) { return b; }\nint g(void) { return f(1); }\n"})
+    b.write({f"b.{ext}": "int f(int b) { return b; }\nint g(void) { return f(1); }\n"})
     b1 = b.commit("b1")
-    b.write({"b.c": "int f(int b);\nint g(void) { return f(1); }\n"})
+    b.write({f"b.{ext}": "int f(int b);\nint g(void) { return f(1); }\n"})
     b2 = b.commit("b2")
     graph = fresh_graph(falkordb_connection, "decl_cross")
-    for repo, ref, name in ((b, b1, "bbb"), (a, a1, "aaa"), (b, b2, "bbb")):
+    for repo, ref, name in ((b, b1, theirs), (a, a1, ours), (b, b2, theirs)):
         ingest_repo(GraphWriter(graph), repo, ref, tmp_path / "cache", name)
-    of_b = {k: v for k, v in dump(graph)[0].items() if "://bbb" in str(k)}
-    ingest_repo(GraphWriter(graph), a, a2, tmp_path / "cache", "aaa")
-    assert {k: v for k, v in dump(graph)[0].items() if "://bbb" in str(k)} == of_b
+
+    def of_b():  # file and callable ids: `c://app/func/f`, `cpp://app.func.f(int)`
+        own = tuple(f"{ext}://{theirs}{rest}" for rest in ("/", ".func."))
+        return {k: v for k, v in dump(graph)[0].items() if k[1].startswith(own)}
+
+    before = of_b()
+    declares = "MATCH (:File {id: $file})-[:DECLARES]->(n) RETURN n.id"
+    ((declared,),) = graph.ro_query(declares, {"file": f"{ext}://{ours}/file/{header}"}).result_set
+    assert declared in {i for _, i in before}  # folded onto theirs
+    ingest_repo(GraphWriter(graph), a, a2, tmp_path / "cache", ours)
+    assert of_b() == before
     drop(graph)
