@@ -30,6 +30,8 @@ _VARIABLES = {"lexical_declaration", "variable_declaration"}
 _NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "import_alias"}
 # Expressions that wrap a value without changing it: `(x)`, `x as T`, `x satisfies T`, `x!`
 _WRAPPERS = {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"}
+# What CommonJS code assigns its exports object, or its default for an ES module, to
+_COMMONJS_EXPORTS = {"module.exports": WHOLE, "exports.default": DEFAULT, "module.exports.default": DEFAULT}
 _CLASSES = {"class_declaration", "abstract_class_declaration"}
 SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_body", "for_statement", "for_in_statement",
                             "catch_clause", "class"}
@@ -51,6 +53,89 @@ class FileScopes:
         self.is_script = script and not any(self._is_global(tree, *at) for at in commonjs.values())
         """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
         level is global and any other file may call it without importing it."""
+
+    def default_exports(self, root) -> dict[str, tuple[str, str]]:
+        """What the module exports as its default (`DEFAULT`) and as a whole (`WHOLE`: `module.exports = start`),
+        and each name under which it passes on another module's default (`export { default as Btn } from "./b"`).
+        A value is `("", name)` for the module's own declaration, a binding for what another module exports, or
+        LOCAL for anything else: `export default wrap(start)`, a function without a name."""
+        out: dict[str, tuple[str, str]] = {}
+        constants: dict = {}
+        if self.is_script:
+            return out
+        for child in root.children:
+            if child.type == "export_statement":
+                self._default_of(child, root, constants, out)
+            elif child.type == "expression_statement":
+                value, targets = next(iter(child.named_children), None), []
+                while value is not None and value.type == "assignment_expression":  # `exports = module.exports = f`
+                    left = value.child_by_field_name("left")
+                    if left.type == "member_expression":
+                        targets.append(_COMMONJS_EXPORTS.get(self._text(left)))
+                    value = value.child_by_field_name("right")
+                out.update((target, self._exported(value, root, constants)) for target in targets if target)
+        return out
+
+    def _default_of(self, node, root, constants: dict, out: dict) -> None:
+        """Add what one `export` statement says to `default_exports`."""
+        clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+        if clause is not None:
+            spec = _string(node.child_by_field_name("source"), self._text)
+            for c in clause.named_children:
+                name = c.child_by_field_name("name")
+                if c.type == "export_specifier" and name is not None:
+                    exported = self._text(c.child_by_field_name("alias") or name).strip("\"'")
+                    value = (spec, self._text(name).strip("\"'")) if spec else self._exported(name, root, constants)
+                    if DEFAULT in (exported, value[1]):
+                        out[exported] = value
+        elif any(c.type == "default" for c in node.children):
+            declaration = node.child_by_field_name("declaration")
+            if declaration is None:
+                out[DEFAULT] = self._exported(node.child_by_field_name("value"), root, constants)
+            elif declaration.type != "interface_declaration":  # it can stand next to the default value
+                out[DEFAULT] = self._exported(declaration.child_by_field_name("name"), root, constants)
+        elif any(c.type == "=" for c in node.children):  # `export = start`
+            out[WHOLE] = self._exported(node.named_children[-1] if node.named_children else None, root, constants)
+
+    def _exported(self, node, root, constants: dict) -> tuple[str, str]:
+        """What an exported expression is (see `default_exports`), through the constants that only give something
+        another name, `const Modal = Origin as ModalType`, and React's own wrappers (`_component`). `constants`
+        is filled when first needed."""
+        seen: set[str] = set()
+        while True:
+            node = self._component(_unwrapped(node))
+            if node is None or node.type not in ("identifier", "type_identifier"):
+                return _module_value(node, self._text) or LOCAL
+            name = self._text(node)
+            bound = self.module_names.get(name, ("", name))
+            if bound != LOCAL or name in seen:
+                return bound
+            seen.add(name)
+            if not constants:
+                constants.update(self._constants(root))
+            node = constants.get(name)
+
+    def _component(self, node):
+        """The component inside `memo(Card)` or `React.forwardRef(Card)`: React renders it for the wrapper."""
+        while node is not None and node.type == "call_expression":
+            react, _, wrapper = self._text(node.child_by_field_name("function")).rpartition(".")
+            source, exported = self.module_names.get(react or wrapper, LOCAL)
+            if source != "react" or (wrapper if react else exported) not in ("memo", "forwardRef"):
+                return node
+            node = _unwrapped(next(iter(node.child_by_field_name("arguments").named_children), None))
+        return node
+
+    def _constants(self, root) -> dict:
+        """The value of each `const name = ..` of the module."""
+        out = {}
+        for child in root.children:
+            if child.type == "export_statement":
+                child = child.child_by_field_name("declaration")
+            if child is not None and child.type == "lexical_declaration" and child.children[0].type == "const":
+                for d in child.named_children:
+                    if d.type == "variable_declarator":
+                        out[self._text(d.child_by_field_name("name"))] = d.child_by_field_name("value")
+        return out
 
     def _scan(self, tree, on_declarator) -> tuple[bool, dict]:
         """Bind every `var` in the function it is hoisted to. Returns whether the file has no import or export,

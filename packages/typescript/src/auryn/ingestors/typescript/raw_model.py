@@ -218,6 +218,8 @@ class RawFile:
     names: dict[str, tuple[str, str]] = field(default_factory=dict)
     """What each module-level name is bound to: a module's export (an import or a `require`), or scopes.LOCAL
     for a value with no node of its own (`const run = wrap(f)`). Functions and classes have nodes: not here."""
+    default_exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """What its default export is, and the other modules' defaults it passes on (scopes.FileScopes.default_exports)."""
     is_script: bool = False  # no import/export/require (scopes.FileScopes): declares_globals, but for the suffix
 
     @property
