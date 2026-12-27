@@ -273,10 +273,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         recv = _nav_receiver(callee)
                         chained = recv is None
                 if name:
-                    nargs = _argument_count(n)
-                    key = (name, recv, nargs, chained)
+                    nargs, named = _argument_count(n)
+                    key = (name, recv, nargs, named, chained)
                     if key not in seen:
-                        seen[key] = RawCall(name=name, receiver=recv, args=nargs, chained=chained)
+                        seen[key] = RawCall(name=name, receiver=recv, args=nargs, named=named, chained=chained)
                         out.append(seen[key])
                     seen[key].lines.append(ident.start_point[0] + 1)
             declared = local_functions(n)
@@ -285,23 +285,30 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             stack.extend((c, shadowed) for c in n.children)
         return out
 
-    def _argument_count(call) -> int | None:
+    def _argument_count(call) -> tuple[int | None, bool]:
         """How many arguments a call passes, a trailing lambda included (`f(1) { }` is a call around the
-        call `f(1)`); `~n` when it spreads an array beside `n` others, None when it doesn't parse."""
-        count, spreads = 0, 0
+        call `f(1)`); `~n` when it spreads an array beside `n` others, None when it doesn't parse. And whether
+        one is named or a trailing lambda."""
+        count, spreads, named = 0, 0, False
         parts = list(call.children[1:])
         if call.parent is not None and call.parent.type == "call_expression":
             parts += [c for c in call.parent.children[1:] if c.type == "annotated_lambda"]
         for part in parts:
             if part.type == "annotated_lambda":
                 count += 1
+                named = True
             elif part.type == "value_arguments":
                 values = [c for c in part.named_children if c.type == "value_argument"]
                 if part.has_error:
-                    return None
-                spreads += sum(any(g.type == "spread_expression" for g in v.children) for v in values)
+                    return None, False
+                for v in values:
+                    kinds = {g.type for g in v.children}
+                    if "spread_expression" in kinds:
+                        spreads += 1
+                    elif "=" in kinds:
+                        named = True
                 count += len(values)
-        return ~(count - spreads) if spreads else count
+        return ~(count - spreads) if spreads else count, named
 
     def _nav_member_node(nav):
         ident = None

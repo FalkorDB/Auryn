@@ -51,6 +51,8 @@ class RawCall:
     args: int | None = None
     """How many arguments the call passes (picks among overloads). None = unknown; `~n` (negative) for a
     call that spreads an array beside `n` other arguments (`f(a, *xs)` -> `~1`)."""
+    named: bool = False
+    """Whether an argument is named or a trailing lambda: only such a one fills a parameter after a `vararg`."""
     chained: bool = False
     """The receiver is an expression too complex to name (`a().put()`): `receiver` is None as for a bare
     `put()`, but the call may be to a member, so an import of that name doesn't decide it."""

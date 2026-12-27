@@ -623,10 +623,18 @@ def test_the_overload_that_leaves_out_the_fewest_defaults_is_called():
         "fun g(a: Int, b: Int = 0) {}\nfun g(a: Int, vararg b: Int) {}\n"
         "fun v(a: Int = 0, b: Int = 0, vararg s: String) {}\nfun v(a: Int = 0, vararg s: String) {}\n"
         "class C {\n    fun h(a: Int, b: Int = 0, c: Int = 0) {}\n    fun h(a: Int, b: String = \"\") {}\n}\n"
+        "fun t(vararg xs: Int, tail: Int = 0) {}\nfun t(vararg xs: Int) {}\n"
+        "fun l(vararg xs: Int, done: () -> Unit) {}\nfun l(vararg xs: Int) {}\n"
         "fun run(c: C) { f(1); g(1); v(); c.h(1) }\n"
+        "fun plain(a: IntArray) { t(1, 2); t(1, *a); l(1, 2) }\n"
+        "fun named() { t(1, tail = 2); l(1) { } }\n"
     )})
-    assert {t for _f, t in _edges(edges, "CALLS")} == {  # checked with Kotlin 2.1.0
+    calls = _edges(edges, "CALLS")  # checked with Kotlin 2.1.0
+    assert {t for f, t in calls if f.startswith("app.fn.run(")} == {
         "app.fn.f(int,string)", "app.fn.g(int,int)", "app.fn.v(int,string)", "app.class.c.method.h(int,string)"}
+    # only a name or a trailing lambda reaches a parameter after a `vararg`
+    assert {t for f, t in calls if f.startswith("app.fn.plain(")} == {"app.fn.t(int)", "app.fn.l(int)"}
+    assert {t for f, t in calls if f.startswith("app.fn.named(")} == {"app.fn.t(int,int)", "app.fn.l(int,() -> unit)"}
 
 
 def test_an_override_with_unknown_defaults_comes_after_an_overload_that_fits():
@@ -639,3 +647,15 @@ def test_an_override_with_unknown_defaults_comes_after_an_overload_that_fits():
     calls, s = _edges(edges, "CALLS"), "app.class.s.method."
     assert {t for f, t in calls if f == "app.fn.one(s)"} == {s + "f(int,string,int)", s + "g(int,int)"}  # g may have a default
     assert {t for f, t in calls if f == "app.fn.two(s)"} == {s + "f(int,int)"}
+
+
+def test_an_override_matches_a_base_type_that_is_spelled_differently():
+    other = "    fun {0}(x: Int = 0, y: Int = 0) {{}}\n"
+    assert _targets_of({"a.kt": (
+        "package app\ninterface Base {\n    fun f(x: kotlin.String = \"\")\n"
+        "    fun g(x: Map<out kotlin.String,Int> = emptyMap())\n    fun h(x: my.kotlin.String = z)\n}\n"
+        "class C : Base {\n    override fun f(x: String) {}\n    override fun g(x: Map<out String, Int>) {}\n"
+        "    override fun h(x: my.String) {}\n" + "".join(other.format(n) for n in "fgh") + "}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\nfun goH(c: C) { c.h() }\n"
+    )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(map<out string, int>)",
+            "goh": "class.c.method.h(int,int)"}  # `my.kotlin.String` is another type

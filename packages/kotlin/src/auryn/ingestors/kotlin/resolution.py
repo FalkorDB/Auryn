@@ -29,10 +29,11 @@ from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
-from auryn.ingestors.kotlin.raw_model import RawFile, RawFunction, RawType
+from auryn.ingestors.kotlin.raw_model import RawCall, RawFile, RawFunction, RawType
 
 # `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
 _FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
+_KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
@@ -111,12 +112,17 @@ class _Candidate(NamedTuple):
     required: int | None  # parameters a call can't leave out; None = not known
 
 
+def _spelled(type_text: str | None) -> str:
+    """A type as written, without the spaces and the `kotlin.` that don't change what it means."""
+    return "".join(_KOTLIN_PREFIX_RE.sub("", type_text or "").split())
+
+
 def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Iterable[str] = ()) -> list[RawFunction]:
     """The functions of `declared` that `m` can override or be the `actual` of: its name and its parameter
-    types as written, where one that mentions a type variable of the base (`generics`) matches any."""
+    types (_spelled), where one that mentions a type variable of the base (`generics`) matches any."""
     return [d for d in declared
             if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)
-            and all(theirs.type == ours.type or not set(generics).isdisjoint(_referenced_names(theirs.type))
+            and all(_spelled(theirs.type) == _spelled(ours.type) or not set(generics).isdisjoint(_referenced_names(theirs.type))
                     for theirs, ours in zip(d.parameters, m.parameters))]
 
 
@@ -555,29 +561,37 @@ def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
             and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
 
-def _pick(candidates: list[_Candidate], args: int | None) -> str:
+def _pick(candidates: list[_Candidate], call: RawCall) -> str:
     """The owner with the smallest id; of its overloads, one without a `vararg` first, then the one that
     leaves out the fewest defaults (Kotlin's own order), then the smallest id. One that leaves out a
-    parameter not known to have a default comes last. Another owner's exact match means nothing."""
+    parameter not known to have a default comes last. Another owner's exact match means nothing.
+
+    Arguments without a name never fill a parameter after the `vararg`. With a named one or a trailing
+    lambda, which parameters are filled isn't worked out, only how many can be."""
     owner = min(candidates, key=lambda c: c.id).owner_id
 
     def rank(c: _Candidate):
-        varargs = sum(p.is_vararg for p in c.raw.parameters)
-        given = len(c.raw.parameters) if args is None else ~args if args < 0 else args
-        omitted = max(0, len(c.raw.parameters) - varargs - given)
-        return omitted > 0 and c.required is None, varargs, omitted, len(c.raw.parameters) != args, c.id
+        size = len(c.raw.parameters)
+        vararg = next((i for i, p in enumerate(c.raw.parameters) if p.is_vararg), size)
+        after = max(0, size - vararg - 1)
+        given = size if call.args is None else ~call.args if call.args < 0 else call.args
+        if call.named or call.args is None:
+            omitted = max(0, vararg + after - given)
+        else:
+            omitted = max(0, vararg - given) + after
+        return omitted > 0 and c.required is None, vararg < size, omitted, size != call.args, c.id
 
     return min((c for c in candidates if c.owner_id == owner), key=rank).id
 
 
-def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:
+def _pick_scoped(candidates: list[_Candidate], cal: _Callable, call: RawCall) -> str:
     """Module/package-biased pick for method/function candidates: a candidate from the referrer's own
     module+package wins, then same-package, then same-module, then anywhere -- keeps two modules' same-named, same-package callables from
     cross-binding (the callable analog of _resolve_target's bias)."""
     same_mod_pkg = [c for c in candidates if c.module == cal.module and c.package == cal.package]
     same_pkg = [c for c in candidates if c.package == cal.package]
     same_mod = [c for c in candidates if c.module == cal.module]
-    return _pick(same_mod_pkg or same_pkg or same_mod or candidates, args)
+    return _pick(same_mod_pkg or same_pkg or same_mod or candidates, call)
 
 
 def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
@@ -672,14 +686,14 @@ def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _P
         # `target.name`: a nested class called like an alias is neither the alias's name nor `simple`
         ctors = _constructors(target, _taking(project.method_index.get(target.name, []), call.args))
         if ctors:
-            return "local", _pick(ctors, call.args), "Method", {}
+            return "local", _pick(ctors, call), "Method", {}
     functions = [c for c in _taking(project.function_index.get(simple, []), call.args) if c.package == owner]
     if functions:
-        return "local", _pick_scoped(functions, cal, call.args), "Function", {}
+        return "local", _pick_scoped(functions, cal, call), "Function", {}
     members = [c for c in methods
                if _qualified_name(project.type_by_id[c.owner_id], project.type_by_id) == owner]
     if members:
-        return "local", _pick_scoped(members, cal, call.args), "Method", {}
+        return "local", _pick_scoped(members, cal, call), "Method", {}
     segments = owner.split(".")
     while segments and segments[-1][:1].isupper():  # `p.Obj.member`: the package is `p`
         segments.pop()
@@ -714,7 +728,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             if name in imports:
                 near = _member_in_scope(methods, cal, imports, project)
                 if near:
-                    return "local", _pick(near, call.args), "Method", {}
+                    return "local", _pick(near, call), "Method", {}
                 if _holds_function(name, cal, imports, project):
                     return None
                 return _resolve_imported(call, cal, imports, project)
@@ -723,23 +737,23 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
         if target is not None:
             ctors = _constructors(target, callables)
             if ctors:
-                return "local", _pick(ctors, call.args), "Method", {}
+                return "local", _pick(ctors, call), "Method", {}
             return None  # only an implicit constructor, or none that fits -> intra-project, drop
         # (2) a top-level function.
         functions = function_index.get(name, [])
         fcands = _taking(functions, call.args)
         if fcands:
             same_scope = [c for c in fcands if c.owner_id == cal.scope_id]  # exact module+package scope
-            return "local", _pick(same_scope, call.args) if same_scope else _pick_scoped(fcands, cal, call.args), "Function", {}
+            return "local", _pick(same_scope, call) if same_scope else _pick_scoped(fcands, cal, call), "Function", {}
         # (3) a member method reached without a receiver (implicit `this`).
         if methods:
             same_type = [c for c in methods if c.owner_id == cal.owner_type_id]  # same-module (type_id is module-scoped)
             if same_type:
-                return "local", _pick(same_type, call.args), "Method", {}
+                return "local", _pick(same_type, call), "Method", {}
             if functions:  # the name is a function's, so another type's member is no better guess
                 methods = _member_in_scope(methods, cal, imports, project)
             if methods:
-                return "local", _pick_scoped(methods, cal, call.args), "Method", {}
+                return "local", _pick_scoped(methods, cal, call), "Method", {}
         if functions:
             return None  # none of the project's functions of that name takes the arguments
         # (4) a capitalized bare call is a constructor of a non-project type -> external.
@@ -750,7 +764,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     if recv == "this":
         mcands = [c for c in methods if c.owner_id == cal.owner_type_id]
         if mcands:
-            return "local", _pick(mcands, call.args), "Method", {}
+            return "local", _pick(mcands, call), "Method", {}
         return None  # a missing/inherited member on our own type -> intra-project, drop
 
     # receiver is a bare identifier: prefer a field/param's declared type, then a type (static/companion).
@@ -764,7 +778,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             resolved_project = True
             matches = [c for c in methods if c.owner_id == target_type.type_id]
             if matches:
-                return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
+                return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
         if resolved_project:
             return None  # receiver is a project type, but missing this member -> intra-project, drop
         head = next(iter(_referenced_names(rtype)), None)
@@ -774,7 +788,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     if target_type is not None:
         matches = [c for c in methods if c.owner_id == target_type.type_id]
         if matches:
-            return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
+            return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
         return None  # static/companion call on a PROJECT type missing the member -> intra-project, drop
     if recv in imports or recv[:1].isupper():
         return _extern_result(recv, name, imports, receiver_type=recv)
