@@ -1168,17 +1168,22 @@ def _install_local_database() -> bool:
     by now."""
     import importlib
 
-    from auryn.core import graph_client, home, plugins
+    from auryn.core import graph_client, plugins
 
     module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
     try:
-        graph_client._ensure_embedded_store_compatible(str(home.store_db_path()))
-    except graph_client.IncompatibleEmbeddedStoreError as e:
-        click.echo(str(e), err=True)
+        plugins._ensure_version_floor(package, None, module)
+    except KeyboardInterrupt:
+        command, _ = _install_by_hand(package)
+        click.echo(f"Stopped upgrading the local database (falkordb-lite). Install it yourself:  {command}",
+                   err=True)
         return False
-    plugins._ensure_version_floor(package, None, module)
     try:
         importlib.import_module(module)
+        if not graph_client._embedded_version_is_supported():
+            command, _ = _install_by_hand(package)
+            click.echo(f"The local database needs {package}. Install it yourself:  {command}", err=True)
+            return False
         return True
     except ImportError:  # not installed (the same test as plugins.ensure_importable's)
         pass
@@ -1213,6 +1218,9 @@ def _install_local_database() -> bool:
         return False
     except OSError as e:  # the installer itself could not be run (e.g. a broken uv launcher)
         click.echo(f"Could not run the installer for the local database (falkordb-lite): {e}. {by_hand}", err=True)
+        return False
+    if not graph_client._embedded_version_is_supported():
+        click.echo(f"The local database needs {package}. {by_hand}", err=True)
         return False
     click.echo("Installed the local database.")
     return True

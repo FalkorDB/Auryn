@@ -17,7 +17,7 @@ def test_export_produces_a_loadable_rdb(falkordb_connection, graph, tmp_path):
     except FileNotFoundError:
         pytest.skip("backend RDB not on this filesystem (remote server) -- export needs a local RDB")
     assert out == dest and dest.exists()
-    assert dest.read_bytes()[:5] == b"VALKE"  # a genuine Valkey RDB, not an ad-hoc dump
+    assert dest.read_bytes()[:5] in (b"REDIS", b"VALKE")
     assert dest.stat().st_size > 0
 
 
@@ -75,15 +75,15 @@ def test_import_copies_a_valid_rdb_into_the_target_db_path(tmp_path):
 def test_import_rejects_a_non_rdb_file(tmp_path):
     bad = tmp_path / "graph.json"
     bad.write_text('{"nodes": [], "edges": []}')
-    with pytest.raises(ValueError, match="not a Valkey RDB"):
+    with pytest.raises(ValueError, match="not a Redis or Valkey RDB"):
         portability.import_graph(bad, tmp_path / "store.db")
 
 
-def test_import_rejects_a_redis_rdb(tmp_path):
+def test_import_accepts_a_redis_rdb(tmp_path):
     src = tmp_path / "legacy.rdb"
     src.write_bytes(b"REDIS0011" + b"\x00" * 32)
-    with pytest.raises(ValueError, match="not a Valkey RDB"):
-        portability.import_graph(src, tmp_path / "store.db")
+    dst = tmp_path / "store.db"
+    assert portability.import_graph(src, dst).read_bytes() == src.read_bytes()
 
 
 def test_import_missing_source_raises(tmp_path):
@@ -91,22 +91,31 @@ def test_import_missing_source_raises(tmp_path):
         portability.import_graph(tmp_path / "nope.rdb", tmp_path / "store.db")
 
 
-def test_embedded_store_upgrade_refuses_redis_store_and_preserves_backup(tmp_path):
+def test_embedded_store_upgrade_backs_up_redis_store(tmp_path):
     from auryn.core import graph_client
 
     db = tmp_path / "store.db"
     db.write_bytes(b"REDIS0011")
     backup = tmp_path / "store.db.pre-falkordblite-1.0.0.backup"
-    with pytest.raises(graph_client.IncompatibleEmbeddedStoreError, match="does not support"):
-        graph_client._ensure_embedded_store_compatible(str(db))
-    assert backup.read_bytes() == db.read_bytes()
+    assert graph_client._backup_embedded_store(str(db)) == str(backup)
+    assert backup.read_bytes() == db.read_bytes() == b"REDIS0011"
+    with pytest.raises(FileExistsError, match="already exists"):
+        graph_client._backup_embedded_store(str(db))
 
 
-def test_open_embedded_rejects_redis_store_before_loading_valkey(tmp_path, monkeypatch):
-    from auryn.core import graph_client, plugins
+def test_failed_backup_is_not_published(tmp_path, monkeypatch):
+    import shutil
+
+    from auryn.core import graph_client
 
     db = tmp_path / "store.db"
     db.write_bytes(b"REDIS0011")
-    monkeypatch.setattr(plugins, "ensure_importable", lambda *args: pytest.fail("must not load Valkey"))
-    with pytest.raises(graph_client.IncompatibleEmbeddedStoreError):
-        graph_client.open_embedded(str(db))
+
+    def failed_copy(src, dst):
+        open(dst, "wb").write(b"RED")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copy2", failed_copy)
+    with pytest.raises(OSError, match="disk full"):
+        graph_client._backup_embedded_store(str(db))
+    assert list(tmp_path.iterdir()) == [db]

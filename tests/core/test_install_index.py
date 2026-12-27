@@ -975,6 +975,7 @@ def local_database(monkeypatch):
     monkeypatch.setattr("auryn.core.platform_support.unsupported_platform", lambda: None)
     monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
     monkeypatch.setattr(graph_client, "EMBEDDED_PACKAGE", package)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: module in sys.modules)
     monkeypatch.delenv("AURYN_AUTO_INSTALL", raising=False)  # conftest turns it off for the whole suite
     _installers(monkeypatch, uv=True, pip=False)  # as after `uv tool install`, in a shell that has uv
     asked: list[tuple[str, str]] = []
@@ -1071,6 +1072,7 @@ def test_nothing_is_fetched_for_a_database_that_is_there_or_for_a_remote_backend
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: True)
 
     result = CliRunner().invoke(cli, ["install", "--backend", backend, "-y", "--index"])
 
@@ -1251,19 +1253,10 @@ def test_the_local_backend_fetches_its_database_however_it_was_chosen(tmp_path, 
     assert load_config().backend.mode == "local" and local_database == [(_NO_DATABASE[1], "dependency")]
 
 
-def test_install_does_not_upgrade_past_a_redis_format_store(tmp_path, monkeypatch, capsys):
-    from auryn.core import home
-
-    db = tmp_path / "store.db"
-    db.write_bytes(b"REDIS0011")
-    monkeypatch.setattr(home, "store_db_path", lambda: db)
-    monkeypatch.setattr(plugins, "_ensure_version_floor",
-                        lambda *args: pytest.fail("must not upgrade before checking the store"))
-
+def test_install_handles_interrupted_database_upgrade(monkeypatch, capsys):
+    monkeypatch.setattr(plugins, "_ensure_version_floor", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt))
     assert cli_module._install_local_database() is False
-
-    assert "does not support" in capsys.readouterr().err
-    assert Path(f"{db}.pre-falkordblite-1.0.0.backup").read_bytes() == db.read_bytes()
+    assert "Stopped upgrading" in capsys.readouterr().err
 
 
 def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
