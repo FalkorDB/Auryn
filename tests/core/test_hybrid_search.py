@@ -7,6 +7,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from redis import exceptions as redis_errors
 
 from auryn.core.embeddings.search import hybrid_search, rrf_fuse
 
@@ -175,6 +176,47 @@ def test_fulltext_search_ranks_what_a_name_holds(graph):
     assert names("strip ansi escape codes") == ["escape", "strip_ansi"]
 
 
+@pytest.mark.parametrize("query, expected", [
+    ("get id", ["get_id", "userGetId"]),  # `id` counts, though it is too short to search for
+    ("io buffer", ["IOBuffer"]),
+    ("get or create", ["get_or_create", "get_create"]),  # the name itself, `or` and all
+    ("open", ["open_file"]),  # REOPEN is one part, and so is JSON
+    ("son", []),
+    ("json", ["toJSON"]),
+    ("__call__", ["__call__", "call"]),
+])
+def test_fulltext_search_splits_a_name_into_its_parts(graph, query, expected):
+    """Reviews (#1276): a short word wasn't counted, and `OPEN` was found inside `REOPEN`."""
+    writer = GraphWriter(graph)
+    graph.query("UNWIND ['get_id', 'userGetId', 'get_user', 'IOBuffer', 'buffer_pool', 'get_create', 'get_or_create', "
+                "'REOPEN', 'open_file', 'toJSON', '__call__', 'call'] AS name "
+                "CREATE (:Function:Embeddable {id: name, name: name, doc: ''})")
+    build_lexical_index(writer)
+    assert [h["id"] for h in writer.fulltext_search(query, 5)] == expected
+
+
+@pytest.mark.parametrize("error, raises", [("Query timed out", True), ("Syntax error at offset 7 near ansi", False)])
+def test_fulltext_search_raises_when_the_name_query_fails(graph, monkeypatch, error, raises):
+    """Review (#1276): it answered "no match". An engine without `*word*` queries has a syntax error."""
+    writer = GraphWriter(graph)
+    graph.query("CREATE (:Function:Embeddable {id: 'a', name: 'ansi', doc: ''})")
+    build_lexical_index(writer)
+    original = writer._graph.ro_query
+
+    def ro_query(cypher, params):
+        if "*" in params.get("q", ""):
+            raise redis_errors.ResponseError(error)
+        return original(cypher, params)
+
+    monkeypatch.setattr(writer, "_graph", SimpleNamespace(ro_query=ro_query))
+    assert [h["id"] for h in writer.fulltext_search("ansi", 5)] == ["a"]
+    if raises:
+        with pytest.raises(redis_errors.ResponseError, match=error):
+            writer.fulltext_search("ansi", 5, raise_on_error=True)
+    else:
+        assert [h["id"] for h in writer.fulltext_search("ansi", 5, raise_on_error=True)] == ["a"]
+
+
 def test_fulltext_search_reads_the_word_list_no_more_than_it_must(graph, monkeypatch):
     """A `*word*` reads the index's whole word list: only as many words as find every name are searched
     for, and none for a sentence."""
@@ -185,7 +227,7 @@ def test_fulltext_search_reads_the_word_list_no_more_than_it_must(graph, monkeyp
     sent, original = [], writer._graph.ro_query
 
     def ro_query(cypher, params):
-        sent.append(params["q"])
+        sent.append(params.get("q", ""))
         return original(cypher, params)
 
     monkeypatch.setattr(writer, "_graph", SimpleNamespace(ro_query=ro_query))
@@ -199,6 +241,7 @@ def test_fulltext_search_reads_the_word_list_no_more_than_it_must(graph, monkeyp
     assert search("strip ansi codes") == ({"strip_ansi", "ansi_codes", "b_strip_codes"}, 2)
     assert search("strip ansi codes now") == ({"strip_ansi", "ansi_codes", "b_strip_codes"}, 3)
     assert search("strip ansi codes from text") == (set(), 0)
+    assert search("strip the ansi for a") == (set(), 0)  # five words, though only two say anything
 
 
 def test_fulltext_search_keeps_a_sentence_from_matching_names_that_share_one_word(graph):

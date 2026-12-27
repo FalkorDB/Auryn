@@ -389,8 +389,18 @@ _FT_STOPWORDS = frozenset(
 
 
 # The longest query a name is searched inside for, in words: 91-99% of the names in four repositories
-# have at most this many, and a longer query is a sentence, which names that share words only push down.
+# have at most this many. Stopwords count: a longer query is a sentence, which names that share words only push down.
 _NAME_QUERY_WORDS = 4
+# How many names that hold a word are read and ranked: those the engine scores highest, then the shortest.
+_NAME_CANDIDATES = 1000
+_NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+
+
+def _words_in_name(name: str, words: list[str]) -> list[str]:
+    """Those of `words` (lowercase) that `name` holds from the start of a part: `open` is in
+    `open_url` and `KeepOpenFile`, not in `Popen` or `REOPEN`."""
+    low, starts = name.lower(), [m.start() for m in _NAME_PART.finditer(name)]
+    return [w for w in words if any(low.startswith(w, i) for i in starts)]
 
 
 def _fulltext_tokens(query: str) -> list[str]:
@@ -1677,12 +1687,12 @@ class GraphWriter:
         """Top-k embedded nodes by lexical (BM25) relevance to `query` -- the keyword half of
         hybrid retrieval. The query is reduced to content tokens (see `_fulltext_tokens`) and
         OR-joined, so a natural-language phrase matches on any term (FalkorDB's default AND would
-        over-filter). The index keeps an identifier as one word, so for a query
-        of up to `_NAME_QUERY_WORDS` words names are also searched inside: `strip ansi` finds
-        `strip_ansi`, `lazy` finds `LazyFile` (a word counts where a part of the name starts, so
-        `open` doesn't find `Popen`). A name must hold two of the words, or the only one; one that
-        holds two of four only fills an answer short of `k`. That matching runs at query time, over
-        the index's word list: nothing more is stored. Same result shape as `knn_search` (`id`,
+        over-filter). The index keeps an identifier as one word, so for a query written in up to
+        `_NAME_QUERY_WORDS` words names are also searched inside: `strip ansi` finds `strip_ansi`,
+        `lazy` finds `LazyFile` (see _words_in_name). A name must hold two of the words that aren't
+        stopwords, or the only one; one that holds two of four only fills an answer short of `k`. The
+        engine picks the names, over its index's word list, and they are matched and ranked here:
+        nothing more is stored. Same result shape as `knn_search` (`id`,
         `kind`, `score`, projected props), best-first (`score` is relevance -- higher is better,
         opposite of the vector distance).
         Returns [] on an empty token set. Errors are treated as empty results by default so
@@ -1706,36 +1716,37 @@ class GraphWriter:
             if raise_on_error:
                 raise
             return []
-        # The query's words by length, as written (the last writing of each); two letters are inside too many names
-        words = sorted((w for w in {t.lower(): t for t in re.findall(r"[A-Za-z0-9_]+", query)}.values()
-                        if len(w) >= 3 and w.lower() in tokens), key=lambda w: (-len(w), w))
-        if not words or len(set(tokens)) > _NAME_QUERY_WORDS:
-            return hits
+        written = re.findall(r"[a-z0-9_]+", query.lower())
+        words = [w for w in dict.fromkeys(t.strip("_") for t in tokens) if len(w) >= 2]
         # A `*word*` reads the index's whole word list, so only as many as it takes are searched for: a
-        # name holding `need` of the words holds one of any `len(words) - need + 1`.
-        need = min(len(words), 2)
-        scan = len(words) - need + 1
-        # The forms that start a part of a name: `_ansi` or at its start (any case), `Ansi`, `ANSI`, or
-        # as the query has it (`OpenFile` in `KeepOpenFile`).
-        parts = [{"word": w.lower(), "scan": i < scan,
-                  "forms": sorted({w.capitalize(), w.upper()} | ({w} if w != w.lower() else set()))}
-                 for i, w in enumerate(words)]
+        # name holding two of the words holds one of all but one. Two letters are inside too many names.
+        probes = sorted((w for w in words if len(w) >= 3), key=len, reverse=True)[:max(1, len(words) - 1)]
+        if not probes or len(written) > _NAME_QUERY_WORDS:
+            return hits
+        whole = "_".join(written), "".join(written)
+        named = []
         try:
-            # `held`: the words the name holds. The score is of those searched for: the others count the
-            # same. Three tiers: a name that is the whole query (`strip ansi`: `strip_ansi`), the rest,
-            # and a name that holds less than two thirds of the words.
-            named = rows(
-                f"{call}WITH n, score, toLower(n.name) AS low "
-                "WITH n, score, low, [p IN $parts WHERE low STARTS WITH p.word OR low CONTAINS '_' + p.word "
-                "OR any(f IN p.forms WHERE n.name CONTAINS f) | p.scan] AS held WHERE size(held) >= $need "
-                "WITH n, score * size(held) / size([s IN held WHERE s]) AS score, CASE WHEN low IN $whole THEN 0 "
-                "WHEN 3 * size(held) < 2 * size($parts) THEN 2 ELSE 1 END AS tier "
-                f"{ret}, tier ORDER BY tier, score DESC, size(n.name) LIMIT $k",
-                {"q": "@name:(" + "|".join(f"*{p['word']}*" for p in parts[:scan]) + ")", "k": k,
-                 "parts": parts, "need": need, "whole": ["_".join(tokens), "".join(tokens)]})
-        except ResponseError:
-            return hits  # an engine without `*word*` queries: whole words only
+            for c in rows(f"{call}RETURN id(n) AS node, n.name AS name, score ORDER BY score DESC, size(n.name) LIMIT $max",
+                          {"q": "@name:(" + "|".join(f"*{p}*" for p in probes) + ")", "max": _NAME_CANDIDATES}):
+                held, low = _words_in_name(c["name"], words), c["name"].lower()
+                scored = sum(w in probes for w in held)
+                if not scored or len(held) < min(len(words), 2):
+                    continue
+                # the name is the query, or is but for underscores; holds two thirds of the words; or fewer
+                tier = (0 if low in whole else 1 if low.replace("_", "") == whole[1].replace("_", "")
+                        else 2 if 3 * len(held) >= 2 * len(words) else 3)
+                # the score is of the words searched for: the others count the same
+                named.append((tier, -c["score"] * len(held) / scored, len(low), c["node"]))
+            best = [[node, tier, -score] for tier, score, _, node in sorted(named)[:k]]
+            # by UNWIND, which seeks each id: `id(n) IN $ids` scans every node
+            named = rows(f"UNWIND $best AS b MATCH (n) WHERE id(n) = b[0] WITH n, b[2] AS score, b[1] AS tier {ret}, tier",
+                         {"best": best}) if best else []
+        except ResponseError as e:
+            # an engine without `*word*` queries has a syntax error: whole words only
+            if raise_on_error and "syntax error" not in str(e).lower():
+                raise
+            return hits
         found: dict[str, dict] = {}
-        for h in sorted(named + hits, key=lambda h: (h.pop("tier", 1), -h["score"])):
+        for h in sorted(named + hits, key=lambda h: (h.pop("tier", 2), -h["score"])):
             found.setdefault(h["id"], h)
         return list(found.values())[:k]
