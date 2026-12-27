@@ -127,7 +127,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 |---|---|---|
 | `auryn_status` | read | Is there a graph yet, and what's in it? **Called first.** |
 | `index_repository` | **write** | Build or update the graph for a local directory. |
-| `locate` | read | Find a node by name → its `id`, exact name first; `kind` in any case. The entry point: other tools take the `id` it returns. |
+| `locate` | read | Find a node by name, exact name first; `kind` in any case. The entry point: pass the name to `related` or `path_between`. When the name is not unique, `locate` prints an `id` to pass instead. |
 | `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
 | `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
 | `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
