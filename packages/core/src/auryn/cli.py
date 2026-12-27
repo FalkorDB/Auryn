@@ -2142,8 +2142,9 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
 @click.option("--known", "with_known", is_flag=True, default=False,
-              help="With --json, also: known_ids (every test id the graph knows, as known_tests counts them: "
-                   "those a runner's list marked too), failing_ids (those whose last recorded run failed; "
+              help="With --json, also: known_ids (every test id the graph knows, whole: "
+                   "those a runner's list marked too; known_tests may count a parametrized test by its "
+                   "cases, so the two can differ), failing_ids (those whose last recorded run failed; "
                    "kept per test function, so a test method inherited by several classes is listed under "
                    "all its ids when one failed, as 'failed last run' selects it) and graph_nodes / "
                    "graph_edges (the graph's size). For a post-merge check that compares a full run with "

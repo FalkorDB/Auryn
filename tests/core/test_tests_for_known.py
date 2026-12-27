@@ -67,7 +67,7 @@ def test_known_adds_the_ids_the_failing_ones_and_the_graph_size(graph, tmp_path,
     doc = _json(_run(root, base, "--json", "--known"))
     assert "tests/test_a.py::test_f" in doc["tests"]  # (test_g too: it failed last time)
     assert doc["known_ids"] == ["tests/test_a.py::test_f", "tests/test_a.py::test_g"]
-    assert doc["known_tests"] == len(doc["known_ids"])
+    assert doc["known_tests"] == len(doc["known_ids"])  # (no parametrized test here: the same count)
     assert doc["failing_ids"] == ["tests/test_a.py::test_g"]
     nodes = graph.ro_query("MATCH (n) RETURN count(n)").result_set[0][0]
     edges = graph.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0]
