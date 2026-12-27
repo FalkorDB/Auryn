@@ -4494,6 +4494,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
         covered.add(fid)
         sel.add(by_case(tids, kept, only), f"covers {changed_spans[fid].name}")
+    # a Rust function holding others (written in its macro calls): a test may have run only one of those,
+    # the enclosing function having run before the test was measured (a registration at start-up)
+    holder = {}
+    for s in changed_spans.values():
+        if s.path.endswith(".rs"):
+            holder.update({i.id: s for i in spans.get(s.path) or () if i.id not in changed_spans and _nested(i, (s,))})
+    for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                                              "RETURN f.id, t.test_ids, t._cases, c._only", list(holder)):
+        covered.add(holder[fid].id)
+        sel.add(by_case(tids, kept, only), f"covers a function inside {holder[fid].name}")
     # a test whose coverage is taken per class (one server or fixture per class): an edit to any
     # of its methods changes that test
     in_test_class = dict(graph.ro_query(

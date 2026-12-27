@@ -82,6 +82,14 @@ def test_an_edit_of_the_enclosing_function_still_selects_all_its_tests(graph, re
     assert _select(graph, repo, 8, 8, _OLD.replace("Ok(1) });", "Ok(1) }, strict);")) == _ALL
 
 
+def test_an_edit_of_the_enclosing_function_selects_a_test_that_ran_only_an_inner_one(graph, repo):
+    """Registering ran before the test was measured: the test still depends on how it was registered."""
+    test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {4, 5}}, "flow/b.py": {_PATH: _START_UP}},
+                                source_root=str(repo))
+    assert _select(graph, repo, 9, 9, _OLD.replace("done()", "finish()")) == {"flow/a.py", "flow/b.py"}
+    assert _select(graph, repo, 4, 4, _OLD.replace("x = 1", "x = 2")) == {"flow/a.py"}
+
+
 def test_coverage_older_than_the_node_never_selects_less(graph, repo):
     """Recorded before the inner function had a node, its lines are credited to the enclosing one."""
     graph.query("MATCH (f {name: 'labels'}) SET f._lo = f.line_start, f.line_start = 0")
