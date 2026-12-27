@@ -263,15 +263,16 @@ def _powershell_quote(arg: str) -> str:
 
 
 def _codex_command(cmd: list[str]) -> str:
-    """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or cmd.exe:
-    both take a plain path as it is, but neither runs one in single quotes, as shlex writes it."""
+    """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or
+    cmd.exe when Codex finds no PowerShell. Both take a plain path as it is. A path with a space, say,
+    needs PowerShell's `& '...'`, which cmd.exe can't run."""
     import re
     import shlex
 
     if sys.platform != "win32":
         return shlex.join(cmd)
     program, *args = cmd
-    if re.search(r"[^\w:\\/.~-]", program):  # a space, say: PowerShell's form
+    if re.search(r"[^\w:\\/.~-]", program):
         program = "& " + _powershell_quote(program)
     return " ".join([program, *args])
 
