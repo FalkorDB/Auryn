@@ -520,6 +520,26 @@ def test_an_inherited_enclosing_or_companion_member_comes_before_an_import():
     assert {t for f, t in calls if f.endswith(".other()")} == {x + "build"}  # its Root is the library's
 
 
+def test_a_nested_class_has_no_outer_instance_and_a_constructor_is_no_member():
+    _, edges = _resolve({
+        "app/Root.kt": "package app\nopen class Root(val n: Int)\nopen class Mid : Root(0)\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\nimport org.lib.Root\n"
+            "class Outer {\n    fun build() {}\n"
+            "    class Nested {\n        fun nested() { build() }\n    }\n"
+            "    inner class In {\n        fun inner() { build() }\n    }\n}\n"
+            "object Single {\n    fun build() {}\n"
+            "    class Nested {\n        fun single() { build() }\n    }\n}\n"
+            "class Child : Mid() {\n    fun ctor() { Root(1) }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    assert {t for f, t in calls if f.endswith(".nested()")} == {"extern://kotlin/org.lib.build"}
+    assert {t for f, t in calls if f.endswith(".inner()")} == {"app.class.outer.method.build()"}
+    assert {t for f, t in calls if f.endswith(".single()")} == {"app.class.single.method.build()"}
+    assert {t for f, t in calls if f.endswith(".ctor()")} == {"extern://kotlin/org.lib.Root#Root"}
+
+
 def test_calling_a_parameter_property_or_local_is_no_call_of_a_namesake():
     _, edges = _resolve({
         "app/Util.kt": "package app\nfun mine() {}\n",

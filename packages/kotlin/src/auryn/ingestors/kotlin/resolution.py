@@ -608,7 +608,7 @@ def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
 def _call_type(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
     """The project type `name` means where `cal` is written: a member type in scope before an import."""
     if name in imports and name in project.type_index:
-        member = next((m for t, own in _types_in_scope(cal, imports, project) for m in _member_types_of(t, name, project)
+        member = next((m for t, own, _ in _types_in_scope(cal, imports, project) for m in _member_types_of(t, name, project)
                        if own or m.raw_type.accessibility != "private"), None)
         if member is not None:
             return member
@@ -634,16 +634,18 @@ def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]
     return [c for c in methods if c.id in declared]
 
 
-def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) -> Iterator[tuple[_Entry, bool]]:
+def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) -> Iterator[tuple[_Entry, bool, bool]]:
     """The project types whose members a bare name in `cal` can mean, the nearest first: its type, the
     supertypes and the companions of these, then the same for each enclosing type. With each, whether
-    its private members count: a supertype's aren't inherited."""
+    its private members count (a supertype's aren't inherited), and whether its instance members do:
+    past a class that isn't `inner` there is no outer instance, only `object`s and companions."""
     scope = project.type_by_id.get(cal.owner_type_id) if cal.owner_type_id else None
+    instance = True
     while scope is not None:
         seen = {scope.type_id}
         types = [scope]
         for t in types:
-            yield t, t is scope
+            yield t, t is scope, instance or t.raw_type.is_object
             for name in filter(None, (t.raw_type.superclass, *t.raw_type.interfaces)):
                 # only the calling file's imports are at hand: another file's supertype is looked up by name
                 sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project)
@@ -653,7 +655,8 @@ def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) 
         for t in types:
             for nested in t.raw_type.nested_types:
                 if nested.is_companion and (t is scope or nested.accessibility != "private"):
-                    yield from ((c, t is scope) for c in _member_types_of(t, nested.name, project))
+                    yield from ((c, t is scope, True) for c in _member_types_of(t, nested.name, project))
+        instance = instance and "inner" in scope.raw_type.modifiers
         scope = project.type_by_id.get(scope.parent_type_id) if scope.parent_type_id else None
 
 
@@ -662,17 +665,18 @@ def _member_types_of(t: _Entry, name: str, project: _Project) -> list[_Entry]:
 
 
 def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[str, str], project: _Project) -> list[_Candidate]:
-    """Those of `methods` on the nearest type in scope that has any."""
+    """Those of `methods` on the nearest type in scope that has any; a constructor is no member."""
+    methods = [c for c in methods if c.raw.kind != "CONSTRUCTOR"]
     if not methods:
         return []
-    return next((hits for t, own in _types_in_scope(cal, imports, project)
+    return next((hits for t, own, instance in _types_in_scope(cal, imports, project) if instance
                  if (hits := [c for c in methods if c.owner_id == t.type_id and (own or c.raw.accessibility != "private")])), [])
 
 
 def _holds_function(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> bool:
     """Whether a type in scope has a property `name` that holds a function."""
     return any(f.name == name and (own or f.accessibility != "private") and _FUNCTION_TYPE_RE.match(f.type or "")
-               for t, own in _types_in_scope(cal, imports, project) for f in t.raw_type.fields)
+               for t, own, instance in _types_in_scope(cal, imports, project) if instance for f in t.raw_type.fields)
 
 
 def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _Project):
