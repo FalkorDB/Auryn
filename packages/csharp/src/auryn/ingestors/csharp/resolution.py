@@ -77,6 +77,11 @@ class _TypeEntry:
     scope: _FileScope | None = None  # what THIS declaration's code sees (set by _assign_scopes)
 
 
+_Candidate = tuple[str, str, str, int]
+"""A method a call may bind to: its type's id, its id, its type's namespace, and the first reading of its file
+that declares it (0 unless only an `#else` or `#elif` does)."""
+
+
 @dataclass(frozen=True)
 class _MethodShape:
     """How a method can be called -- for checking a call's form and argument count against it."""
@@ -165,14 +170,20 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     for entry in entries:
         type_index[entry.name].append(entry)
 
-    method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    method_index: dict[str, list[_Candidate]] = defaultdict(list)
     method_shapes: dict[str, _MethodShape] = {}
     extensions: dict[str, list[tuple[str, _MethodShape]]] = defaultdict(list)
+    first_reading: dict[str, int] = {}
+    for entry in sorted(entries, key=_reading):  # a method declared in two branches is called as in the first
+        for method in entry.raw_type.methods:
+            method_id = _method_id(entry.type_id, method)
+            first_reading.setdefault(method_id, _reading(entry))
+            method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
     for entry in entries:
         for method in entry.raw_type.methods:
             method_id = _method_id(entry.type_id, method)
-            method_index[method.name].append((entry.type_id, method_id, entry.namespace))
-            shape = method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
+            method_index[method.name].append((entry.type_id, method_id, entry.namespace, first_reading[method_id]))
+            shape = method_shapes[method_id]
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
 
@@ -186,8 +197,9 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # HAS_NESTED_TYPE/DEFINED_IN/HAS_METHOD/etc.) -- so pass 2's cross-references
     # always have somewhere to land, same two-pass reasoning as the SQL/PL/SQL
     # ingestors' FK/DEPENDS_ON ordering fixes.
-    for entry in entries:
-        yield from _emit_type_and_members(entry, final_label_by_type_id)
+    # A node written twice keeps the later properties, so a file's first reading comes last.
+    for entry in sorted(entries, key=lambda e: -_reading(e)):
+        yield from _emit_type_and_members(entry, final_label_by_type_id, first_reading)
 
     # Pass 2: cross-references (EXTENDS/IMPLEMENTS, DEPENDS_ON, API endpoints). `emitted_externs`
     # dedups ADR 0004 placeholder Method nodes across the whole project (many callers can share
@@ -473,7 +485,9 @@ def _type_properties(raw_type: RawType, label: str) -> dict[str, object]:
     return props
 
 
-def _emit_type_and_members(entry: _TypeEntry, final_label_by_type_id: dict[str, str]) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type_and_members(
+    entry: _TypeEntry, final_label_by_type_id: dict[str, str], first_reading: dict[str, int]
+) -> Iterator[GraphNode | GraphEdge]:
     label = final_label_by_type_id[entry.type_id]
     yield GraphNode(label, {"id": entry.type_id}, _type_properties(entry.raw_type, label))
 
@@ -488,7 +502,9 @@ def _emit_type_and_members(entry: _TypeEntry, final_label_by_type_id: dict[str, 
     # the file a method is in, which a type declared in several (partial) files can't tell
     file_path = entry.file_id.split("/file/", 1)[1] if "/file/" in entry.file_id else None
     for method in entry.raw_type.methods:
-        yield from _emit_method(entry.type_id, label, method, entry.qualified_name, file_path)
+        # a method of two branches has the parameters of the first: another one may name them otherwise
+        parameters = first_reading[_method_id(entry.type_id, method)] == _reading(entry)
+        yield from _emit_method(entry.type_id, label, method, entry.qualified_name, file_path, parameters)
     for prop in entry.raw_type.properties:
         yield from _emit_property(entry.type_id, label, prop)
     for raw_field in entry.raw_type.fields:
@@ -507,7 +523,8 @@ def _method_id(type_id: str, method: RawMethod) -> str:
 
 
 def _emit_method(
-    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str, file_path: str | None = None
+    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str, file_path: str | None = None,
+    parameters: bool = True,
 ) -> Iterator[GraphNode | GraphEdge]:
     method_id = _method_id(type_id, method)
     props: dict[str, object] = {
@@ -542,7 +559,7 @@ def _emit_method(
         props["linkage_key"] = ids.extern_method_key(f"{type_qualified_name}.{method.name}")
     yield GraphNode("Method", {"id": method_id}, props)
     yield GraphEdge("HAS_METHOD", type_label, {"id": type_id}, "Method", {"id": method_id})
-    for i, param in enumerate(method.parameters):
+    for i, param in enumerate(method.parameters if parameters else ()):
         yield from _emit_parameter(method_id, "Method", param, i)
 
 
@@ -666,8 +683,14 @@ def _emit_type_references(
         yield from _edges_for_referenced_names("Field", field_id, names, entry.namespace, type_index, final_label_by_type_id)
 
 
-def _pick(candidates: list[tuple[str, str, str]]) -> tuple[str, str]:
-    chosen = sorted(candidates, key=lambda c: c[1])[0]
+def _reading(entry: _TypeEntry) -> int:
+    """Which reading of its file the declaration is from (see RawType.reading)."""
+    return (entry.outermost or entry.raw_type).reading
+
+
+def _pick(candidates: list[_Candidate]) -> tuple[str, str]:
+    """One of several overloads a call fits, the same every time: one an `#if`'s first branch declares first."""
+    chosen = min(candidates, key=lambda c: (c[3], c[1]))
     return chosen[0], chosen[1]
 
 
@@ -675,7 +698,7 @@ def _resolve_call(
     call: RawCall,
     from_type_id: str,
     from_namespace: str,
-    method_index: dict[str, list[tuple[str, str, str]]],
+    method_index: dict[str, list[_Candidate]],
     type_index: dict[str, list[_TypeEntry]],
     member_types: dict[str, _MemberType],
     type_params: frozenset[str] = frozenset(),
@@ -770,7 +793,7 @@ def _resolve_call(
 def _bare_call_target(
     call: RawCall,
     caller: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     method_shapes: dict[str, _MethodShape],
     scope: _FileScope | None,
@@ -820,7 +843,7 @@ def _maybe_type_name(receiver: str, scope: _FileScope | None) -> bool:
 
 def _unique_method(
     target_types: list[_TypeEntry],
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     arg_count: int,
     method_shapes: dict[str, _MethodShape] | None,
@@ -946,7 +969,7 @@ def _generic_arity(type_text: str) -> int | None:
 
 def _unknown_receiver_target(
     call: RawCall,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     method_shapes: dict[str, _MethodShape] | None,
     from_type_id: str = "",
 ) -> tuple[str, str] | None:
@@ -1015,7 +1038,7 @@ def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]
 
 def _method_on_type(
     target: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     arg_count: int | None = None,
     method_shapes: dict[str, _MethodShape] | None = None,
@@ -1041,10 +1064,10 @@ def _method_on_type(
 
 def _nearest_fitting(
     target: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     accepts,
-) -> list[tuple[str, str, str]]:
+) -> list[_Candidate]:
     """The distinct candidates `accepts` admits on the NEAREST inheritance level of `target` that has
     any: `target` itself, else its project base classes (base interfaces only for an interface
     target), level by level -- every type at one distance competes (an interface's two base
@@ -1071,7 +1094,8 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
     bare receiver inside `entry`'s methods: its own (from every partial part) first, then those
     inherited from project base classes (nearest wins), so `_repo.Get()` in a subclass types `_repo`
     from the base -- read in the namespace and usings of the part that declares it. A `dynamic`
-    member is kept with an empty type (it still shadows an inherited one; its calls are untyped)."""
+    member is kept with an empty type (it still shadows an inherited one; its calls are untyped).
+    A name an `#if` and its `#else` type differently is read as in `entry`'s own branch, else as in the first."""
     member_types: dict[str, _MemberType] = {}
     seen: set[str] = set()
     queue = [entry]
@@ -1080,7 +1104,8 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
         if current.type_id in seen:
             continue
         seen.add(current.type_id)
-        for part in _parts(current, type_index):
+        for part in sorted(_parts(current, type_index),
+                           key=lambda p: (p is not entry, _reading(p) != _reading(entry), _reading(p))):
             raw_type = part.raw_type
             for name, type_text in (
                 *((f.name, f.type) for f in raw_type.fields),
@@ -1093,13 +1118,16 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
     return member_types
 
 
-def _type_params_in_scope(entry: _TypeEntry, entries_by_id: dict[str, _TypeEntry]) -> frozenset[str]:
+def _type_params_in_scope(
+    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], entries_by_id: dict[str, _TypeEntry]
+) -> frozenset[str]:
     """Generic type parameters of `entry` and every type enclosing it -- a receiver typed `T` is a
     type variable, never an external type."""
     names: set[str] = set()
     current: _TypeEntry | None = entry
     while current is not None:
-        names.update(current.raw_type.type_parameters)
+        names.update(name for part in _parts(current, type_index) if _reading(part) == _reading(entry)
+                     for name in part.raw_type.type_parameters)
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
     return frozenset(names)
 
@@ -1357,7 +1385,7 @@ _MAX_CALL_LINES = 20
 
 def _emit_calls(
     entry: _TypeEntry,
-    method_index: dict[str, list[tuple[str, str, str]]],
+    method_index: dict[str, list[_Candidate]],
     type_index: dict[str, list[_TypeEntry]],
     emitted_externs: set[str],
     entries_by_id: dict[str, _TypeEntry],
@@ -1370,7 +1398,7 @@ def _emit_calls(
     (caller id, target id)) and their call-site lines to `call_lines`, for `resolve` to complete and yield."""
     scope = entry.scope
     member_types = _member_types(entry, type_index)
-    type_type_params = _type_params_in_scope(entry, entries_by_id)
+    type_type_params = _type_params_in_scope(entry, type_index, entries_by_id)
 
     for method in entry.raw_type.methods:
         method_id = _method_id(entry.type_id, method)
