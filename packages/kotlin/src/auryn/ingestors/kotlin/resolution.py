@@ -33,7 +33,8 @@ from auryn.ingestors.kotlin.raw_model import RawCall, RawFile, RawFunction, RawT
 
 # `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
 _FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
-_KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?=[A-Z])")
+# the packages every Kotlin file imports: `kotlin.collections.List` is `List`
+_KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?:(?:annotation|collections|comparisons|io|ranges|sequences|text)\.)?(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUALIFIED_RE = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
@@ -114,17 +115,21 @@ class _Candidate(NamedTuple):
 
 
 def _spelled(type_text: str | None) -> str:
-    """A type as written, without the spaces and the `kotlin.` that don't change what it means."""
+    """A type as written, without the spaces and the default-import package (`kotlin.`,
+    `kotlin.collections.`, ...) that don't change what it means."""
     return "".join(_KOTLIN_PREFIX_RE.sub("", type_text or "").split())
 
 
 def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Iterable[str] = ()) -> list[RawFunction]:
     """The functions of `declared` that `m` can override or be the `actual` of: its name and its parameter
-    types (_spelled), where one that mentions a type variable of the base (`generics`) matches any."""
-    return [d for d in declared
-            if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)
-            and all(_spelled(theirs.type) == _spelled(ours.type) or not set(generics).isdisjoint(_referenced_names(theirs.type))
-                    for theirs, ours in zip(d.parameters, m.parameters))]
+    types (_spelled), where one that mentions a type variable of the base (`generics`) matches any. An
+    exact match comes first: then a generic one is another overload's."""
+    shaped = [d for d in declared if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)]
+    exact = [d for d in shaped if all(_spelled(theirs.type) == _spelled(ours.type)
+                                      for theirs, ours in zip(d.parameters, m.parameters))]
+    return exact or [d for d in shaped
+                     if all(_spelled(theirs.type) == _spelled(ours.type) or not set(generics).isdisjoint(_referenced_names(theirs.type))
+                            for theirs, ours in zip(d.parameters, m.parameters))]
 
 
 class _Defaults:

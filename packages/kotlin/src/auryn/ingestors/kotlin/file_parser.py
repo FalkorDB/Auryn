@@ -303,10 +303,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     return None, False
                 for v in values:
                     kinds = {g.type for g in v.children}
-                    if "spread_expression" in kinds:
-                        spreads += 1
-                    elif "=" in kinds:
-                        named = True
+                    spreads += "spread_expression" in kinds
+                    named = named or "=" in kinds  # `xs = *a` is named too
                 count += len(values)
         return ~(count - spreads) if spreads else count, named
 

@@ -705,3 +705,13 @@ def test_an_override_matches_a_base_type_that_is_spelled_differently():
         "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\nfun goH(c: C) { c.h() }\n"
     )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(map<out string, int>)",
             "goh": "class.c.method.h(int,int)"}  # `my.kotlin.String` is another type
+
+
+def test_an_override_takes_its_exact_bases_defaults_and_a_collection_is_spelled_either_way():
+    assert _targets_of({"a.kt": (
+        "package app\ninterface I<T> {\n    fun f(x: T? = null)\n    fun f(x: Int)\n"
+        "    fun g(x: kotlin.collections.List<Int> = emptyList())\n}\nclass Z\n"
+        "class C : I<String> {\n    override fun f(x: String?) {}\n    override fun f(x: Int) {}\n"
+        "    override fun g(x: List<Int>) {}\n    fun g(x: Z? = null, y: Z? = null) {}\n}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\n"
+    )}) == {"gof": "class.c.method.f(string?)", "gog": "class.c.method.g(list<int>)"}
