@@ -868,3 +868,13 @@ def test_callable_locations_flag_callables_with_bodies_in_several_files():
     flags = {_tail({"id": loc.id}): loc.multi_file for loc in resolution.callable_locations(raw, _PROJ)}
     assert flags["~.func.run()"] and flags["~.class.w.method.go()"]
     assert not flags["~.func.solo()"] and not flags["~.class.w.method.one()"]
+
+
+def test_unnamed_array_declaration_and_named_definition_are_one_node():
+    nodes, _ = _resolve({
+        "s.hpp": "constexpr int N = 3; void f(int [N]);",
+        "s.cpp": '#include "s.hpp"\nvoid f(int values[N]) {}\n',
+    })
+    (fn,) = _nodes(nodes, "Function")
+    assert fn.properties["defined"] is True
+

@@ -204,7 +204,9 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
     def value_name_node(decl):
         """The leaf name a parameter's or field's declarator declares, through every wrapper: `* p`,
         `& r`, `&&... pack`, `(*fn)(int)`, `(&arr)[3]`, `(Owner::*pm)(int)`. None when it is unnamed."""
-        node = declarator_shape(decl)[0] if decl is not None else None
+        if decl is None or decl.type.startswith("abstract_"):
+            return None  # unnamed (`int [N]`, `void (*)(int)`): an identifier in it (`N`) is no name
+        node = declarator_shape(decl)[0]
         while node is not None and node.type in ("qualified_identifier", "pointer_type_declarator"):
             if node.type == "qualified_identifier":  # `Owner::*pm`: the name is under the `*`
                 node = node.child_by_field_name("name")
@@ -215,27 +217,37 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
     def not_type_spans(container, end: int) -> list[tuple[int, int, bytes]]:
         """(start, end, replacement) of the text inside a declaration (up to byte `end`) that is no part of
         its type: comments, and the names of the parameters a function type in it spells out, with the space
-        before them (`void (*)(int count)` is `void (*)(int)`)."""
-        out: list[tuple[int, int, bytes]] = []
+        before them, comments included (`void (*)(int /* n */ count)` is `void (*)(int)`)."""
+        comments: dict[int, int] = {}  # end byte -> start byte
+        params = []
         stack = list(container.children)
         while stack:
             n = stack.pop()
             if n.start_byte >= end:
                 continue
             if n.type == "comment":
-                out.append((n.start_byte, n.end_byte, b" "))
+                comments[n.end_byte] = n.start_byte
                 continue
             if n.type in _PARAMETER_NODES:
-                name = value_name_node(n.child_by_field_name("declarator"))
-                if name is not None:
-                    start = name.start_byte
-                    while start > n.start_byte and source[start - 1 : start].isspace():
-                        start -= 1
-                    out.append((start, name.end_byte, b""))
+                params.append(n)
             stack.extend(n.children)
+        out: list[tuple[int, int, bytes]] = [(s, e, b" ") for e, s in comments.items()]
+        for n in params:
+            name = value_name_node(n.child_by_field_name("declarator"))
+            if name is None:
+                continue
+            start = name.start_byte
+            while start > n.start_byte:
+                if source[start - 1 : start].isspace():
+                    start -= 1
+                elif start in comments:
+                    start = comments[start]
+                else:
+                    break
+            out.append((start, name.end_byte, b""))
         return out
 
-    def written_type(container, name_node, upto=None) -> str:
+    def written_type(container, name_node, upto=None, skip=()) -> str:
         """The type exactly as written, minus the identifier being declared and any storage-class
         keyword: the container text with the name excised. Keeps `const`, `*`, `&`, `[]`, qualifiers that
         live in the declarator -- e.g. `const Shape *s` -> `const Shape *`. Comments and the parameter
@@ -243,15 +255,18 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         is searched for the types it names, so an identifier that is no type must not be in it. `upto`
         bounds the text to `[start, upto)` -- used for a defaulted parameter to cut at the `=` token, so
         the declaration and its out-of-line definition run the SAME normalization over the SAME type text
-        and thus share an id (the default value never reaches the type), whatever the type contains."""
+        and thus share an id (the default value never reaches the type), whatever the type contains.
+        `skip` holds more (start, end) byte spans to leave out: a field's sibling declarators."""
         a = container.start_byte
         b = upto if upto is not None else container.end_byte
-        cuts = not_type_spans(container, b)
+        cuts = not_type_spans(container, b) + [(start, end, b"") for start, end in skip]
         if name_node is not None and a <= name_node.start_byte and name_node.end_byte <= b:
             cuts.append((name_node.start_byte, name_node.end_byte, b""))
         piece, at = b"", a
-        for start, end, replacement in sorted(cuts):
-            piece += source[at:start] + replacement
+        for start, end, replacement in sorted(cuts, key=lambda c: (c[0], -c[1])):
+            if end <= at:
+                continue  # inside a cut already made (a comment before a cut parameter name)
+            piece += source[at:max(start, at)] + replacement
             at = end
         piece += source[at:b]
         text = " ".join(piece.decode("utf-8", "replace").split()).strip().rstrip(";").strip()
@@ -697,12 +712,20 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     meth = method_from_declarator(m, fdecl, rt.name, "ORDINARY", is_def=False)
                     if meth is not None:
                         rt.methods.append(meth)
-                else:  # a member variable
-                    nnode = value_name_node(decl)
-                    fname = txt(nnode)
-                    if fname:
+                else:  # member variables: `Wide& first, &second;` declares two, each typed by its own declarator
+                    decls = m.children_by_field_name("declarator")
+                    inits = [(v.prev_sibling.start_byte if v.prev_sibling.type == "=" else v.start_byte, v.end_byte)
+                             for v in m.children_by_field_name("default_value")]  # `= 1`, `{1}`: no type
+                    for i, d in enumerate(decls):
+                        nnode = value_name_node(d)
+                        fname = txt(nnode)
+                        if not fname:
+                            continue
+                        skip = inits + ([(decls[0].start_byte, d.start_byte)] if i else [])
+                        if i + 1 < len(decls):
+                            skip.append((d.end_byte, decls[-1].end_byte))
                         ls, le = lines(m)
-                        rt.fields.append(RawField(name=fname, type=written_type(m, nnode),
+                        rt.fields.append(RawField(name=fname, type=written_type(m, nnode, skip=skip),
                                                   is_static=is_static(m), line_start=ls, line_end=le))
             elif m.type == "declaration":  # ctor/dtor prototype (no return type)
                 decl = m.child_by_field_name("declarator")

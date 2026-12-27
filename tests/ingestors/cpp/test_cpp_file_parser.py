@@ -386,3 +386,28 @@ def test_type_text_leaves_out_comments_and_a_function_types_parameter_names():
         "void (*)(int, const Wide&)", "std::function<void(int, Args&&...)>", "int"]
     assert [(f.name, f.type) for f in rf.types[0].fields] == [
         ("cb", "std::function<void(int)>"), ("ref", "Wide&"), ("ptr", "Wide* const")]
+
+
+def test_comment_before_a_cut_parameter_name_leaves_no_space():
+    rf = _parse(
+        """
+        void f(void (*cb)(int /* note */ count, int/*n*/m));
+        void f(void (*cb)(int count, int m)) {}
+        """
+    )
+    decl, defn = rf.functions
+    assert [p.type for p in decl.params] == [p.type for p in defn.params] == ["void (*)(int, int)"]
+
+
+def test_an_unnamed_array_parameter_keeps_its_size_and_has_no_name():
+    rf = _parse("constexpr int N = 3; void f(int [N]); void f(int values[N]) {}")
+    decl, defn = rf.functions
+    assert [(p.name, p.type) for p in decl.params] == [("", "int [N]")]
+    assert [(p.name, p.type) for p in defn.params] == [("values", "int [N]")]
+
+
+def test_each_declarator_of_a_field_declaration_is_a_field_of_its_own_type():
+    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("first", "Wide&"), ("second", "Wide&"), ("p", "Wide*"), ("q", "Wide*"),
+        ("a", "const int"), ("b", "const int"), ("c", "int")]
