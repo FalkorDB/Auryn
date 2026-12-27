@@ -39,12 +39,12 @@ HOOK_ARGS = ("hook", "session-start")
 
 
 def _git(cwd: Path, *args: str, errors: str = "strict") -> str | None:
-    """What git prints, None for nothing or an error. `errors` is for text that isn't UTF-8 (see bytes.decode).
-    Only git's own line end is cut off: a folder's name can end in a space, and without it the path is
-    another folder's."""
+    """What git prints, None for nothing or an error. Git prints paths in UTF-8 on every OS (not in Windows'
+    code page); `errors` is for text that isn't UTF-8 (see bytes.decode). Only git's own line end is cut
+    off: a folder's name can end in a space, and without it the path is another folder's."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, errors=errors, timeout=3,
+            ["git", *args], cwd=cwd, capture_output=True, encoding="utf-8", errors=errors, timeout=3,
         )
     except Exception:
         return None
@@ -288,6 +288,18 @@ def event_cwd(data) -> Path:
     return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
+def read_stdin() -> str:
+    """What a hook was sent on stdin, '' for a terminal. The agents send UTF-8 on every OS, which on Windows
+    isn't the default encoding of sys.stdin (the code page would garble a folder named in another script), and
+    may put a byte order mark first."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is None:  # replaced by a text-only stream
+        return sys.stdin.read()
+    return stream.read().decode("utf-8-sig", errors="replace")
+
+
 def parse_event(stdin_text: str) -> dict:
     """The JSON object a hook was sent, {} for anything else. Cursor on Windows may put a byte order mark first."""
     try:
@@ -321,7 +333,7 @@ def session_start(stdin_text: str = "", agent: str | None = None) -> str:
 def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook session-start`: always exits 0."""
     try:
-        text = sys.stdin.read() if not sys.stdin.isatty() else ""
+        text = read_stdin()
     except Exception:
         text = ""
     out = session_start(text, agent)
