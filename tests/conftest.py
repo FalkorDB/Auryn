@@ -67,6 +67,14 @@ def _isolate_claude_settings(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_codex(tmp_path, monkeypatch):
+    """The Codex adapter writes hooks into $CODEX_HOME/hooks.json and copies the skill into
+    ~/.agents/skills. Point both at per-test paths, so no test can touch the developer's own."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("AURYN_AGENTS_SKILLS", str(tmp_path / "agents-skills"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cache_home(tmp_path, monkeypatch):
     """Point the on-disk caches -- the git clone cache (`repos/`) and the per-language parse caches --
     at a per-test directory instead of the shared `~/.cache/auryn`. A test that doesn't pass an

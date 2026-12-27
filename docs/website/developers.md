@@ -133,7 +133,7 @@ tool goes through `GRAPH.RO_QUERY`, so it's structurally incapable of mutating t
 | `get_schema` | Labels, relationship types, counts |
 | `run_cypher(query)` | Arbitrary **read-only** Cypher — aggregates and the escape hatch |
 
-`AURYN_MCP_TOOLS=all` adds `ingest_repository` (build from a git URL), `list_graphs`/`use_graph`,
+`AURYN_MCP_TOOLS=ask` adds only `ask` (what `auryn install` sets for Codex). `AURYN_MCP_TOOLS=all` adds `ingest_repository` (build from a git URL), `list_graphs`/`use_graph`,
 `ask`, `impact_of_diff` and `reachable_cves`.
 
 Transport: stdio (the agent launches `auryn mcp` as a subprocess). One server instance = one graph.
