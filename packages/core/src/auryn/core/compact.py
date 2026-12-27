@@ -642,12 +642,15 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
     """Mark the hits whose printed name, passed back to a tool, would not pick them alone, so their line
     adds the id: the graph has others of that name, or the line cuts it short. No name leads to a
-    Parameter, and its id repeats the whole signature: only a search for parameters shows those."""
-    printed = {h.id: h.short() for h in hits if h.label != "Parameter"}
+    Parameter, and its id repeats the whole signature: only a search for parameters shows those. A document
+    or a section always shows its id: code of its name, in any case, answers first (find_symbol)."""
+    printed = {h.id: h.short() for h in hits if h.label not in ("Parameter", *gq.DOC_LABELS)}
     picked = gq.symbols_named(graph, [(str(h.props.get("name") or ""), printed[h.id]) for h in hits if h.id in printed])
     for h in hits:
         if h.label == "Parameter":
             h.show_id = kind == "Parameter"
+        elif h.label in gq.DOC_LABELS:
+            h.show_id = True
         else:
             picks = printed[h.id] == h.id or picked[printed[h.id]] == {h.id}  # a docs placeholder prints its id
             h.show_id = not picks or printed[h.id] not in h.display()

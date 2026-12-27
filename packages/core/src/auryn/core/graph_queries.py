@@ -2352,28 +2352,25 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
 
 def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, set[str]]:
     """For each (bare name, reference ending in it), the ids find_symbol's qualified-name and name tiers
-    find for the reference, documents and sections left out when code has the name, as find_symbol does,
-    and external placeholders as resolve_hits does -- unless the lookup would be cut at its row cap, which
-    no narrowing makes unique (lookup_truncated). None for a reference that doesn't end in the name (a Go
-    root package `main`, qualified `demo`): `qualified_name` has no index to find the others by."""
+    find for the reference, external placeholders left out as resolve_hits does -- unless the lookup
+    would be cut at its row cap, which no narrowing makes unique (lookup_truncated). None for a reference
+    that doesn't end in the name (a Go root package `main`, qualified `demo`): `qualified_name` has no
+    index to find the others by. Nor a document or a section: find_symbol takes code of that name, in any
+    case, before it."""
     names = sorted({name for name, _ref in refs if name})
     # `name` is indexed per kind, not on the shared label: a seek per kind instead of one full scan
-    kinds = [k for k in node_kinds(graph) if k not in _UNRESOLVABLE_LABELS] if names else []
+    kinds = [k for k in node_kinds(graph) if k not in (*_UNRESOLVABLE_LABELS, *DOC_LABELS)] if names else []
     rows = graph.ro_query(
         " UNION ALL ".join(
             f"MATCH (n:`{kind}`) WHERE n.name IN $names "
-            "RETURN n.name AS name, n.id AS id, coalesce(n.qualified_name, '') AS qualified, n.resolved AS resolved, "
-            f"{str(kind in DOC_LABELS).lower()} AS is_doc"
+            "RETURN n.name AS name, n.id AS id, coalesce(n.qualified_name, '') AS qualified, n.resolved AS resolved"
             for kind in kinds),
         {"names": names}, timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set if kinds else []
     named: dict[str, dict[str, str]] = {}
     external: set[str] = set()
-    docs: set[str] = set()
-    for name, node_id, qualified, resolved, is_doc in rows:
+    for name, node_id, qualified, resolved in rows:
         named.setdefault(name, {})[node_id] = qualified
-        if is_doc:
-            docs.add(node_id)
         if is_external({"id": node_id, "resolved": resolved}):
             external.add(node_id)
     found: dict[str, set[str]] = {}
@@ -2383,7 +2380,6 @@ def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, se
                or {i for i, q in same.items() if q.endswith(("." + ref, ":" + ref))})
         if not ref.endswith(name):
             ids = set()
-        ids = (ids - docs) or ids
         found[ref] = ids if lookup_truncated(len(ids)) else (ids - external) or ids
     return found
 

@@ -614,6 +614,21 @@ def test_a_heading_never_hides_the_code_it_names(graph, tmp_path):
     assert ask.ask(graph, "who calls installation or settle").startswith("callers of app.core.settle")
 
 
+def test_locate_shows_the_id_of_a_heading_not_of_the_code_it_names(graph, tmp_path):
+    """Passed back to a tool, `settle` is the function and `ledger` the class, so their lines need no id;
+    the headings "Settle" and "ledger", printed the same way, do."""
+    _ingest(graph, tmp_path, {
+        "app/__init__.py": "",
+        "app/core.py": "class Ledger:\n    pass\n\n\ndef settle():\n    return 1\n",
+        "docs/guide.md": "# Guide\nText.\n\n## ledger\nText.\n\n## Settle\nText.\n",
+    })
+    for name, label in (("ledger", "Class"), ("settle", "Function")):
+        lines = compact.locate(graph, name).splitlines()
+        assert [line for line in lines if line.endswith(f"  {label}")], lines
+        [section] = [line for line in lines if "  Section" in line]
+        assert section.endswith(f"  id=docs://demo/doc/docs/guide.md#{name}")
+
+
 def test_a_missing_name_is_no_symbol(graph, tmp_path):
     """A name the docs write and no code of their project defines keeps a placeholder. It answers no lookup by
     name: `ask` doesn't report "no callers" of it, and it doesn't hide another project's `shop.core.Ledger.post`."""
