@@ -488,6 +488,48 @@ def test_tests_for_what_java_has_beside_a_method(monkeypatch, graph, tmp_path, o
     assert needed <= {t.rpartition("::")[2] for t in out["tests"]}, out
 
 
+def test_tests_for_an_initializer_added_below_a_one_line_method(monkeypatch, graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.java")
+    root = tmp_path / "r"
+    root.mkdir()
+    conf = "class Conf {\n    int v;\n\n    int one() { return 1; }\n\n    int two() {\n        return v;\n    }\n}\n"
+    (root / "Conf.java").write_text(conf)
+    (root / "ConfTest.java").write_text("import org.junit.jupiter.api.Test;\n\nclass ConfTest {\n" + "\n".join(
+        f"    @Test\n    void {n}() {{\n        run();\n    }}\n" for n in ("one", "two")) + "}\n")
+    _commit_all(_repo(root), "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"ConfTest.java::ConfTest::one": {"Conf.java": {4}},
+                                        "ConfTest.java::ConfTest::two": {"Conf.java": {7}}}, complete=True)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "Conf.java").write_text("// one\n" * 3 + conf.replace("return 1; }\n", "return 1; }\n\n    {\n        v = 2;\n    }\n"))
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
+    assert "ConfTest.java::ConfTest::two" in out["tests"], out
+
+
+def test_tests_for_a_constant_computed_from_one_in_a_file_where_only_comments_moved_it(monkeypatch, graph, tmp_path):
+    """`ALIAS = Config.BASE` is read where the edit has it, though only comments above it changed."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "Config.java").write_text("class Config {\n    static final int BASE = 1;\n}\n")
+    (root / "Alias.java").write_text("class Alias {\n    static final int OTHER = 2;\n    static final int ALIAS = Config.BASE;\n}\n")
+    (root / "Use.java").write_text("class Use {\n    int alias() {\n        return Alias.ALIAS;\n    }\n\n"
+                                   "    int other() {\n        return Alias.OTHER;\n    }\n}\n")
+    (root / "UseTest.java").write_text(
+        "import org.junit.jupiter.api.Test;\n\nclass UseTest {\n    @Test\n    void alias() {\n        new Use().alias();\n    }\n\n"
+        "    @Test\n    void other() {\n        new Use().other();\n    }\n}\n")
+    _commit_all(_repo(root), "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"UseTest.java::UseTest::alias": {"Use.java": {3}},
+                                        "UseTest.java::UseTest::other": {"Use.java": {7}}}, complete=True)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "Config.java").write_text("class Config {\n    static final int BASE = 5;\n}\n")
+    (root / "Alias.java").write_text("class Alias {\n    // one\n    // two\n    static final int OTHER = 2;\n"
+                                     "    static final int ALIAS = Config.BASE;\n}\n")
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
+    assert "UseTest.java::UseTest::alias" in out["tests"], out
+
+
 def test_tests_for_code_no_test_runs_in_a_version_of_the_file_no_commit_has(monkeypatch, graph, tmp_path):
     """Where the graph's functions are isn't known, so every one may have changed: one no test runs is
     reported as such, not left out."""

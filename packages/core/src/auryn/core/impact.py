@@ -586,7 +586,7 @@ class _Side:
             text = self.lines[i - 1]
             if not self.no_code.match(text):
                 # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
-                block = text.lstrip().startswith("{") and self.lines[last - 1].lstrip().startswith("}")
+                block = text.lstrip().startswith("{") and self.lines[last - 1].rstrip().endswith("}")  # `int one() { return 1; }` too
                 if (block and _depth(text) == depth + 1 or i > tail and _depth(text) <= depth) \
                         and not lo <= self.held.get(i, 0) <= hi:
                     break

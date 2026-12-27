@@ -4203,12 +4203,13 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     from auryn.core import impact
 
     projects = impact._projects(graph)
-    files = {}
-    for path, ranges in changed.items():
-        owners = {impact._project_of(s.id, projects) for s in (*spans.get(path, ()), *decls.get(path, ()))}
-        if owners and ranges != [impact._FULL_SPAN]:
-            files[path] = (path, owners)
     asked, renamed = impact._hunks(sides.diff), impact._old_paths(sides.diff)
+    files = {}
+    # (also a file where only comments changed: what is read at a constant's lines must be its own)
+    for path in {*changed, *asked}:
+        owners = {impact._project_of(s.id, projects) for s in (*spans.get(path, ()), *decls.get(path, ()))}
+        if owners and changed.get(path) != [impact._FULL_SPAN]:
+            files[path] = (path, owners)
     touched: set[str] = set()
     unplaced: set[str] = set()
     unknown: set[str] = set()
@@ -4218,7 +4219,8 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         if not known:
             mine = [d for d in decls.get(path, ()) if impact._project_of(d.id, projects) == pid]
             if not (impact._in_place(graph, path, pid, projects, lines) and all(_declared_on(d, lines) for d in mine)):
-                unknown.add(path)  # its lines stay the graph's: select_tests counts all of them as changed
+                if path in changed:  # (only comments changed: nothing to select)
+                    unknown.add(path)  # its lines stay the graph's: select_tests counts all of them as changed
                 continue
             from_new = []  # its symbols are where the graph has them: it holds the new side
         hunks = asked.get(path, [])
@@ -4318,7 +4320,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         sel.stale_files = sorted(unknown)
         # which of their lines changed isn't known: all of them did, for every rule below (setup, a
         # test's base class, code no test runs), each function as the graph has it
-        changed = {**changed, **{p: [(1, max([len((_read(source_root, p) or "").split("\n"))]
+        # (a Go file's build-constraints marker stays: its package's tests run too)
+        changed = {**changed, **{p: [r for r in changed[p] if r == BUILD_CONSTRAINTS]
+                                 + [(1, max([len((_read(source_root, p) or "").split("\n"))]
                                             + [s.hi for s in (*spans.get(p, ()), *decl_spans.get(p, ()))]))]
                                  for p in unknown}}
     measured_paths: set[str] | None = None
@@ -4898,8 +4902,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not s.path.endswith(_CLASS_LEVEL):
                 continue
             # C#: a test class may be another's base, whose tests run this method too (below)
-        if fid in unplaced:
-            continue  # what is in its place now is a change to the file's own code: selected above
+        if fid in unplaced and not re.search(rf"(?<!\w){re.escape(s.name.rsplit('.', 1)[-1])}(?!\w)",
+                                             _read(source_root, s.path) or ""):
+            continue  # deleted or renamed: what is in its place now is a change to the file's own code, selected above
         if s.path.endswith(_CLASS_LEVEL) and _jvm_test_annotated(annotations.get(fid)):
             # a C# test method, its own class's or a base class's: the classes that run it, whatever
             # the coverage saw (a test filtered out where the recording ran may run in another job)
