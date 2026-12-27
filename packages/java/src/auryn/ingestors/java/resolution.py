@@ -670,7 +670,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
-    candidates = _taking(method_index.get(call.name) or [], call.args)
+    candidates = _taking([c for c in method_index.get(call.name) or () if not c.is_ctor], call.args)
     recv = call.receiver
     if recv is not None and recv != "this":
         if call.receiver_local:  # a local/parameter shadows any same-named field

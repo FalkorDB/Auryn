@@ -841,6 +841,11 @@ def test_comments_and_quotes_in_a_parameter_type_do_not_change_its_count():
         "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)', "h(java.util.list<@a(1 < 2) string>,int)"}
 
 
+def test_a_method_named_like_its_class_is_not_the_constructor():
+    _, edges = _resolve({"A.java": "class N { N(String a, String b) {} void N(int... xs) {} void go() { N(1, 2); new N(null, null); } }\n"})
+    assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go()")} == {"n(int)", "n(string,string)"}
+
+
 _UTIL = "package app; public class Util { public static void build(int n) {} public static void own() {} }"
 
 

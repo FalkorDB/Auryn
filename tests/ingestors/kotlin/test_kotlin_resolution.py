@@ -392,6 +392,22 @@ def test_an_overrides_defaults_are_not_read_from_another_overload():
     )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(long,int)"}
 
 
+def test_defaults_are_read_once_through_a_shared_ancestor():
+    """Two interfaces a level, each extending both above it: 2^40 paths lead to Root."""
+    text = "package app\ninterface A0 {\n    fun f(x: Int = 0)\n    fun g(x: Int)\n}\ninterface B0 : A0\n"
+    for i in range(1, 41):
+        text += f"interface A{i} : A{i - 1}, B{i - 1}\ninterface B{i} : B{i - 1}, A{i - 1}\n"
+    text += ("class C : A40, B40 {\n    override fun f(x: Int) {}\n    override fun g(x: Int) {}\n}\n"
+             "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\n")
+    assert _targets_of({"a.kt": text}) == {"gof": "class.c.method.f(int)"}
+
+
+def test_a_method_named_like_its_class_is_not_the_constructor():
+    assert _targets_of({"a.kt": (
+        "package app\nclass Foo(a: Int) {\n    fun Foo(x: Int, y: Int = 0) {}\n}\nfun go(f: Foo) { f.Foo(1) }\nfun goNew() { Foo(1) }\n"
+    )}) == {"go": "class.foo.method.foo(int,int)", "gonew": "class.foo.method.foo(int)"}
+
+
 def test_an_override_of_a_base_outside_the_project_may_need_no_argument():
     assert _targets_of({
         "c.kt": "package app\nclass C : org.lib.Base() {\n    override fun f(a: Int) {}\n}\n",

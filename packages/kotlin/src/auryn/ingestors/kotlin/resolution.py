@@ -127,6 +127,7 @@ class _Defaults:
     def __init__(self, raw_files: list[RawFile], type_index: dict[str, list[_Entry]]) -> None:
         self._type_index = type_index
         self._keys: dict[int, tuple[str, ...]] = {}  # id(RawType) -> its package and enclosing type names
+        self._above: dict[tuple, list[bool] | None] = {}  # _overridden's answers, by type and signature
         # what the `expect` type of that key declares; under the package alone, the `expect` functions
         self._expected: dict[tuple[str, ...], list[RawFunction]] = defaultdict(list)
         for rf in raw_files:
@@ -144,12 +145,12 @@ class _Defaults:
     def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int:
         """How many arguments a call of `m` must pass: 0 when the declaration that would say isn't in
         the project."""
-        inherited = self._inherited(m, owner, package, frozenset())
+        inherited = self._inherited(m, owner, package)
         if inherited is None:
             return 0
         return sum(not (p.is_vararg or p.has_default or d) for p, d in zip(m.parameters, inherited))
 
-    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str, seen: frozenset[str]) -> list[bool] | None:
+    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str) -> list[bool] | None:
         """For each parameter of `m`, whether the declarations it overrides or is the `actual` of give it
         a default; None when one of them isn't in the project."""
         out = [False] * len(m.parameters)
@@ -162,30 +163,36 @@ class _Defaults:
             elif not expected or (m.kind != "CONSTRUCTOR" and not overrides):
                 return None  # (an unmatched constructor is one the `expect` class doesn't have: its own defaults)
         if overrides:
-            bases = self._overridden(m, owner, seen)
+            bases = self._overridden(m, owner)
             if bases is None:
                 return None
             out = [a or b for a, b in zip(out, bases)]
         return out
 
-    def _overridden(self, m: RawFunction, owner: _Entry, seen: frozenset[str]) -> list[bool] | None:
+    def _overridden(self, m: RawFunction, owner: _Entry) -> list[bool] | None:
         """The defaults the nearest declarations of `m` above `owner` have; None when there is none in the
-        project, or it overrides one that isn't."""
+        project, or it overrides one that isn't. Looked up once per type, however many paths lead to it."""
+        key = (id(owner.raw_type), m.name, tuple(p.type for p in m.parameters))
+        if key not in self._above:
+            self._above[key] = None  # what a cycle back here finds
+            self._above[key] = self._look_above(m, owner)
+        return self._above[key]
+
+    def _look_above(self, m: RawFunction, owner: _Entry) -> list[bool] | None:
         out: list[bool] | None = None
-        seen = seen | {owner.type_id}  # a cycle (or a base that shares its subtype's name) stops
         for name in (owner.raw_type.superclass, *owner.raw_type.interfaces):
             base = _resolve_target(name, self._type_index, owner.package, owner.module)
-            if base is None or base.type_id in seen:
+            if base is None or base.type_id == owner.type_id:
                 continue
             matches = _same_signature(m, base.raw_type.methods, base.raw_type.type_parameters)
             if not matches:
-                found = self._overridden(m, base, seen)
+                found = self._overridden(m, base)
                 if found is None:
                     continue  # this supertype doesn't declare it: another one does
             else:
                 found = _merge_defaults([False] * len(m.parameters), matches)
                 for match in matches:
-                    above = self._inherited(match, base, base.package, seen)
+                    above = self._inherited(match, base, base.package)
                     if above is None:
                         return None
                     found = [a or b for a, b in zip(found, above)]
@@ -688,7 +695,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     name = call.name
     recv = call.receiver
     function_index = project.function_index
-    methods = _taking(project.method_index.get(name, []), call.args)
+    callables = _taking(project.method_index.get(name, []), call.args)
+    methods = [c for c in callables if c.raw.kind != "CONSTRUCTOR"]
 
     if recv is None:
         if not call.chained:
@@ -706,7 +714,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
         target = _resolve_target(name, project.type_index, cal.package, cal.module)
         if target is not None:
-            ctors = _constructors(target, methods)
+            ctors = _constructors(target, callables)
             if ctors:
                 return "local", _pick(ctors, call.args), "Method", {}
             return None  # only an implicit constructor, or none that fits -> intra-project, drop
