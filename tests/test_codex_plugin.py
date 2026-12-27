@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -58,10 +60,29 @@ def test_hooks_run_the_exact_manifest_version(event, matcher, name):
     (hook,) = entry["hooks"]
 
     # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
-    command = (f'uvx --offline --python 3.12 --from "falkordb-auryn[embedded]=={_manifest()["version"]}" '
-               f"auryn hook {name} --agent codex")
+    uvx, run = "uvx --offline --python 3.12 --from", f"auryn hook {name} --agent codex"
+    release = f"falkordb-auryn[embedded]=={_manifest()['version']}"
     assert entry.get("matcher") == matcher
-    assert (hook["command"], hook["commandWindows"]) == (f"{command} || true", command)
+    # Always exit 0: uvx exits 2 without Python 3.12, and Codex blocks a tool call whose hook exits 2.
+    assert hook["command"] == f'{uvx} "{release}" {run} || true'
+    # Codex runs this one in PowerShell or cmd.exe; Windows PowerShell has no `||`.
+    assert hook["commandWindows"] == f'cmd /c "{uvx} {release} {run} || exit 0"'
+
+
+@pytest.mark.skipif(not shutil.which("uvx"), reason="needs uvx")
+@pytest.mark.parametrize("shell", ["cmd", "powershell"] if sys.platform == "win32" else ["sh"])
+@pytest.mark.parametrize("event", ["SessionStart", "PreToolUse"])
+def test_hooks_never_fail_without_python_312(event, shell, tmp_path):
+    hook = _json(PLUGIN / "hooks" / "hooks.json")["hooks"][event][0]["hooks"][0]
+    env = {**os.environ, "UV_PYTHON_PREFERENCE": "only-managed", "UV_PYTHON_INSTALL_DIR": str(tmp_path)}
+    line = {"sh": ["sh", "-c", hook["command"]],
+            "cmd": f'cmd.exe /C "{hook["commandWindows"]}"',  # the line Codex builds
+            "powershell": ["powershell", "-NoProfile", "-Command", hook["commandWindows"]]}[shell]
+
+    run = subprocess.run(line, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    assert "No interpreter found" in run.stderr
+    assert (run.returncode, run.stdout.strip()) == (0, "")
 
 
 def test_readme_pins_the_same_release_as_the_server():

@@ -9,8 +9,8 @@ Three shapes:
 - **Antigravity, GitHub Copilot, Cursor, Windsurf, Gemini CLI, VS Code Copilot Chat** register by
   merging an entry into a JSON config file (:class:`McpConfigAgent`). Most use the standard
   ``mcpServers`` map, but VS Code uses a ``servers`` map with a ``type: stdio`` entry -- both are
-  the same adapter parameterised by ``servers_key`` / ``entry_extra``. Copilot also gets the skill
-  and the session hooks (:class:`CopilotAgent`).
+  the same adapter parameterised by ``servers_key`` / ``entry_extra``. Copilot and Cursor also get
+  the skill and the session hooks (:class:`HookedMcpAgent`).
 - **Generic AGENTS.md / Aider** register by merging a delimited markdown section into an
   instructions file (:class:`AgentsMdAgent`) -- for agents that read repo/user guidance from
   Markdown rather than an MCP config. Aider has no stable native MCP config, so it is served this
@@ -44,7 +44,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 _SKILL_NAME = "auryn"
 _SERVER_NAME = "auryn"
 _MCP_SERVERS_KEY = "mcpServers"
-ASK_TOOLS = "ask"  # the tool profile (mcp/server.py) of the server registered with Codex and Copilot
+ASK_TOOLS = "ask"  # the tool profile (mcp/server.py) of the server registered with Codex, Copilot and Cursor
 
 
 def _default_run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -231,7 +231,7 @@ class ClaudeCode:
 
 
 def _shared_skills_dir() -> Path:
-    """~/.agents/skills, the user-level folder several agents scan (Codex, GitHub Copilot)."""
+    """~/.agents/skills, the user-level folder several agents scan (Codex, GitHub Copilot, Cursor)."""
     env = os.environ.get("AURYN_AGENTS_SKILLS")  # test/override hook
     return Path(env).expanduser() if env else Path.home() / ".agents" / "skills"
 
@@ -269,6 +269,22 @@ def _codex_app_binaries() -> list[Path]:
         return []
     inside = Path("ChatGPT.app") / "Contents" / "Resources" / "codex-cli" / "bin" / "codex"
     return [apps / inside for apps in (Path("/Applications"), Path.home() / "Applications")]
+
+
+@contextlib.contextmanager
+def _codex_home(hooks_file: str | None):
+    """Point the `codex` CLI at the profile whose hooks file install recorded, if any: CODEX_HOME may
+    name another one by the time of the uninstall."""
+    before = os.environ.get("CODEX_HOME")
+    if hooks_file:
+        os.environ["CODEX_HOME"] = str(Path(hooks_file).parent)
+    try:
+        yield
+    finally:
+        if before is not None:
+            os.environ["CODEX_HOME"] = before
+        elif hooks_file:
+            del os.environ["CODEX_HOME"]
 
 
 class CodexCli:
@@ -357,14 +373,19 @@ class CodexCli:
                                  config_path=self._install_hooks(server_command))
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server, the skill and the hooks. Best-effort and
-        idempotent. The files need no CLI, so they go even when Codex itself is gone."""
+        """Reverse a register(): remove the MCP server, the skill and the hooks. Idempotent.
+        The files need no CLI, so they go even when Codex itself is gone. A removal Codex reports as
+        failed (its config.toml is broken, say) is an error, so uninstall keeps it on record to retry."""
         try:
-            self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+            with _codex_home(reg.config_path):
+                removed = self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
         finally:
             if reg.skill_path:
                 _remove_skill(Path(reg.skill_path))
             self._remove_hooks(reg.config_path)
+        profile_gone = reg.config_path and not Path(reg.config_path).parent.is_dir()
+        if removed.returncode != 0 and not profile_gone:  # having no such server is a success to Codex
+            raise RuntimeError(f"`codex mcp remove` failed: {(removed.stderr or removed.stdout).strip()}")
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─
@@ -487,40 +508,18 @@ def antigravity_adapter() -> McpConfigAgent:
     return McpConfigAgent("antigravity", h / ".gemini", h / ".gemini" / "config" / "mcp_config.json")
 
 
-class CopilotAgent(McpConfigAgent):
-    """GitHub Copilot: the CLI, the desktop app and VS Code's Copilot sessions all read ~/.copilot. On
-    top of the MCP entry it gets the skill, and the two session hooks in a file of our own,
-    hooks/auryn.json, so no settings of the user's are edited (session_hook.copilot_hooks)."""
-
-    def detect(self) -> bool:
-        """Copilot has run here, or VS Code has: its Copilot sessions create ~/.copilot only on first use."""
-        return super().detect() or _vscode_user_dir().exists()
+class HookedMcpAgent(McpConfigAgent):
+    """An McpConfigAgent that also gets the skill and the two session hooks, in a JSON file whose events
+    list the commands directly. A subclass names that file and its entries."""
 
     def _hooks_file(self, config_path: Path) -> Path:
-        return config_path.parent / "hooks" / "auryn.json"
+        raise NotImplementedError
 
-    def _remove_hooks(self, path: Path) -> None:
-        """Take our hooks out, and the file with them unless it holds others. Failing is an error when
-        ours are in there, or may be (the file can't be read), so uninstall keeps Copilot on record to retry."""
-        from auryn.core import session_hook
-
-        try:
-            data = _read_config(path)
-            if not session_hook.remove_from_copilot(data):
-                return
-            # The user's own settings keep the file. So does a link: clean the file it points to, keep both.
-            if data.get("hooks") or data.keys() - {"version", "hooks"} or path.is_symlink():
-                _write_config(path, data)
-            else:
-                path.unlink()
-        except (RuntimeError, OSError) as e:
-            if b"-m auryn hook " in path.read_bytes():  # raises too when the file can't be read
-                raise
-            logger.warning("Skipped removing the Copilot session hooks (%s): %s", path, e)
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        raise NotImplementedError
 
     def _skills_dir(self) -> Path:
-        # With COPILOT_HOME set, Copilot doesn't scan ~/.agents/skills.
-        return self.app_dir / "skills" if os.environ.get("COPILOT_HOME") else _shared_skills_dir()
+        return _shared_skills_dir()
 
     def register(self, server_command: list[str]) -> AgentRegistration:
         reg = super().register(server_command)
@@ -529,13 +528,33 @@ class CopilotAgent(McpConfigAgent):
         path = self._hooks_file(self.config_path)
         try:
             data = _read_config(path)
-            session_hook.remove_from_copilot(data)
-            for event, entries in session_hook.copilot_hooks(server_command).items():
+            session_hook.remove_flat(data)
+            for event, entries in self._hook_entries(server_command).items():
                 data.setdefault("hooks", {}).setdefault(event, []).extend(entries)
             _write_config(path, {"version": 1, **data})
         except Exception as e:  # noqa: BLE001  # the MCP server is registered: it must still get recorded
-            logger.warning("Skipped the Copilot session hooks (%s): %s", path, e)
+            logger.warning("Skipped the %s session hooks (%s): %s", self.name, path, e)
         return replace(reg, skill_path=_install_shared_skill(self._skills_dir()))
+
+    def _remove_hooks(self, path: Path) -> None:
+        """Take our hooks out, and the file with them unless it holds others. Failing is an error when
+        ours are in there, or may be (the file can't be read), so uninstall keeps the agent on record to retry."""
+        from auryn.core import session_hook
+
+        try:
+            data = _read_config(path)
+            if not session_hook.remove_flat(data):
+                return
+            # The user's own settings keep the file. So does a link: clean the file it points to, keep both.
+            if data.get("hooks") or data.keys() - {"version", "hooks"} or path.is_symlink():
+                _write_config(path, data)
+            else:
+                path.unlink()
+        except (RuntimeError, OSError) as e:
+            # The PowerShell form quotes each word. Raises too when the file can't be read.
+            if b"-m auryn hook " in path.read_bytes().replace(b"'", b""):
+                raise
+            logger.warning("Skipped removing the %s session hooks (%s): %s", self.name, path, e)
 
     def deregister(self, reg: AgentRegistration) -> None:
         if reg.skill_path:
@@ -546,6 +565,39 @@ class CopilotAgent(McpConfigAgent):
             super().deregister(reg)
 
 
+class CopilotAgent(HookedMcpAgent):
+    """GitHub Copilot: the CLI, the desktop app and VS Code's Copilot sessions all read ~/.copilot. The
+    hooks go to a file of their own, hooks/auryn.json."""
+
+    def detect(self) -> bool:
+        """Copilot has run here, or VS Code has: its Copilot sessions create ~/.copilot only on first use."""
+        return super().detect() or _vscode_user_dir().exists()
+
+    def _hooks_file(self, config_path: Path) -> Path:
+        return config_path.parent / "hooks" / "auryn.json"
+
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        from auryn.core import session_hook
+
+        return session_hook.copilot_hooks(server_command)
+
+    def _skills_dir(self) -> Path:
+        # With COPILOT_HOME set, Copilot doesn't scan ~/.agents/skills.
+        return self.app_dir / "skills" if os.environ.get("COPILOT_HOME") else _shared_skills_dir()
+
+
+class CursorAgent(HookedMcpAgent):
+    """Cursor (named Grok Build since late 2026; it still reads ~/.cursor)."""
+
+    def _hooks_file(self, config_path: Path) -> Path:
+        return config_path.parent / "hooks.json"
+
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        from auryn.core import session_hook
+
+        return session_hook.cursor_hooks(server_command)
+
+
 def github_copilot_adapter() -> CopilotAgent:
     home = os.environ.get("COPILOT_HOME")  # Copilot's own variable
     h = Path(home).expanduser() if home else _home() / ".copilot"
@@ -553,9 +605,10 @@ def github_copilot_adapter() -> CopilotAgent:
                         entry_extra={"env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
 
 
-def cursor_adapter() -> McpConfigAgent:
+def cursor_adapter() -> CursorAgent:
     h = _home()
-    return McpConfigAgent("cursor", h / ".cursor", h / ".cursor" / "mcp.json")
+    return CursorAgent("cursor", h / ".cursor", h / ".cursor" / "mcp.json",
+                       entry_extra={"env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
 
 
 def windsurf_adapter() -> McpConfigAgent:

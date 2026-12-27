@@ -625,6 +625,23 @@ def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path, reins
     assert load_config().agents == () and not hooks_file.exists()
 
 
+@pytest.mark.parametrize("now", [None, "other-profile"])
+def test_codex_uninstall_removes_the_server_from_the_profile_it_installed_into(tmp_path, monkeypatch, now):
+    from auryn.core.agents import CodexCli
+
+    homes = []
+
+    def run(cmd):
+        homes.append(os.environ.get("CODEX_HOME"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    codex = CodexCli(run=run, binary="codex")
+    reg = codex.register(["PY", "-m", "auryn", "mcp"])
+    monkeypatch.setenv("CODEX_HOME", now) if now else monkeypatch.delenv("CODEX_HOME")
+    codex.deregister(reg)
+    assert homes[-1] == str(tmp_path / "codex-home") and os.environ.get("CODEX_HOME") == now
+
+
 def test_codex_keeps_the_recorded_hooks_file_when_a_refresh_fails(tmp_path, monkeypatch):
     from auryn.core.app_config import Config, save_config
 
@@ -701,6 +718,22 @@ def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
         CodexCli(run=gone, binary="codex").deregister(reg)
     assert not (tmp_path / "agents-skills" / "auryn").exists()
     assert not (tmp_path / "codex-home" / "hooks.json").exists()
+
+
+@pytest.mark.parametrize("profile_gone", [False, True])  # then there is nothing left to remove
+def test_codex_stays_on_record_when_it_could_not_remove_the_server(tmp_path, profile_gone):
+    import shutil
+
+    from auryn.core.agents import CodexCli
+
+    save_config(Config(agents=(_codex().register(["/py", "-m", "auryn", "mcp"]),)))
+    if profile_gone:
+        shutil.rmtree(tmp_path / "codex-home")
+    broken = CodexCli(run=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "TOML parse error"), binary="codex")
+    do_uninstall(adapters=[broken])
+    assert [a.name for a in load_config().agents] == ([] if profile_gone else ["codex"])
+    do_uninstall(adapters=[_codex()])  # the user fixed config.toml: a second uninstall finishes
+    assert load_config().agents == ()
 
 
 def test_codex_is_found_inside_the_desktop_app(tmp_path, monkeypatch):
@@ -995,6 +1028,46 @@ def test_copilot_home_moves_everything(tmp_path, monkeypatch):
     reg = _copilot(tmp_path, monkeypatch).register(["/py", "-m", "auryn", "mcp"])
     assert reg.config_path == str(home / "mcp-config.json") and (home / "hooks" / "auryn.json").exists()
     assert (home / "skills" / "auryn" / "SKILL.md").exists() and not (tmp_path / "agents-skills").exists()
+
+
+def test_cursor_register_adds_the_skill_and_hooks_and_deregister_removes_them(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    cu = agents.cursor_adapter()
+    home = tmp_path / ".cursor"
+    assert cu.detect() is False
+    home.mkdir()
+    theirs = {"version": 1, "hooks": {"preToolUse": [{"command": "my-check", "matcher": "Shell"}]}}
+    (home / "hooks.json").write_text(json.dumps(theirs))
+    assert cu.detect() is True
+
+    reg = cu.register(["/py", "-m", "auryn", "mcp"])
+    first = (home / "hooks.json").read_text()
+    cu.register(["/py", "-m", "auryn", "mcp"])
+    assert (home / "hooks.json").read_text() == first
+    hooks = json.loads(first)["hooks"]
+    assert [len(hooks[e]) for e in ("sessionStart", "preToolUse")] == [1, 2]
+    assert json.loads((home / "mcp.json").read_text())["mcpServers"]["auryn"]["env"] == {"AURYN_MCP_TOOLS": "ask"}
+    skill = tmp_path / "agents-skills" / "auryn"
+    assert (skill / "SKILL.md").exists() and reg.skill_path == str(skill)
+
+    cu.deregister(reg)
+    assert json.loads((home / "hooks.json").read_text()) == theirs and not skill.exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_cursor_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch, platform):
+    from auryn.core import agents, session_hook
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(session_hook.sys, "platform", platform)
+    cu = agents.cursor_adapter()
+    reg = cu.register(["/py", "-m", "auryn", "mcp"])
+    path = tmp_path / ".cursor" / "hooks.json"
+    path.write_text(path.read_text() + "// broken")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        cu.deregister(reg)
 
 
 def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):

@@ -29,6 +29,8 @@ Codex skips a plugin's hooks until you approve them: open `/hooks` and trust Aur
 - [uv](https://docs.astral.sh/uv/getting-started/installation/), with `uvx` on the `PATH` Codex
   sees. `uvx` downloads the pinned Auryn release and its dependencies on first start, and Python
   3.12 if you don't have it.
+- A network connection when Codex starts, not only the first time: `uvx` checks PyPI again if its last
+  check is more than about 10 minutes old, and without a network the server doesn't start.
 - For the local database: an Apple-silicon Mac, or Linux with glibc 2.34 or newer.
 
 Elsewhere (native Windows, Intel Macs, older Linux), set up a remote FalkorDB first.
@@ -37,6 +39,10 @@ Elsewhere (native Windows, Intel Macs, older Linux), set up a remote FalkorDB fi
 ```bash
 uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --backend remote --no-agents
 ```
+
+On an Intel Mac, this command and the plugin itself may fail to install Auryn: current releases of its
+`cryptography` dependency have no prebuilt Intel Mac package, so `uvx` has to build it from source,
+which needs Rust and OpenSSL.
 
 ## If you already ran `auryn install`
 
@@ -58,15 +64,20 @@ Your settings in `~/.auryn` and your graphs are kept, and the plugin uses them.
   machine. Auryn has no hosted service.
 - Indexing a repository adds Git hooks that refresh its graph after each commit. They run Auryn from
   uv's cache. If you clear that cache, they start working again the next time the plugin starts.
-  To avoid them, run the setup command below before you index.
+  To avoid them, choose manual refresh (below) before you index.
 - Indexing can run code indexers and build tools already on your machine. Index only repositories
   you trust.
 
-To turn off the Git hooks for repositories you index from now on:
+To refresh graphs only when you ask, put this in `~/.auryn/config.toml` (if the file already has a
+`[resync]` section, change its `trigger`):
 
-```bash
-uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --trigger manual --no-agents
+```toml
+[resync]
+trigger = "manual"
 ```
+
+Repositories you index from now on get no Git hooks. Ones you already indexed keep theirs, but stop
+refreshing on commit, unless you chose a trigger for that repository.
 
 ## Remove
 
@@ -74,5 +85,23 @@ uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn install --trig
 codex plugin remove auryn@auryn
 codex plugin marketplace remove auryn
 ```
+
+This leaves your graphs, your settings and Auryn's Git hooks, which still run on each commit. To take
+those out too, use one of these:
+
+- **One repository:** `auryn forget` deletes its graph and saved settings, and takes Auryn's part out
+  of its Git hooks:
+
+  ```bash
+  uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn forget path/to/repo
+  ```
+
+- **Everything:** `auryn uninstall` takes Auryn's part out of the Git hooks of every indexed
+  repository, stops the local database, and removes Auryn from every agent `auryn install` set up, not
+  only Codex. It keeps your graphs and settings in `~/.auryn`; add `--purge` to delete them as well:
+
+  ```bash
+  uvx --python 3.12 --from 'falkordb-auryn[embedded]==1.11.0' auryn uninstall
+  ```
 
 See the [Auryn README](https://github.com/FalkorDB/Auryn) for languages, backends and settings.
