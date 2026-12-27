@@ -2354,12 +2354,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
         rows, units, failing = [], {}, set()
-        for tid, ids, secs, kept, failed in graph.ro_query(
+        for tid, ids, secs, kept, failed, failed_ids in graph.ro_query(
                 "MATCH (t:Entity) WHERE t.is_test = true "
-                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed").result_set:
+                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed, t._failed_ids").result_set:
             if test_impact.in_project(tid, project):
                 rows.append((ids, secs))
-                if failed:
+                if failed_ids is not None:
+                    failing.update(failed_ids)
+                elif failed:
                     failing.update(ids or ())
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])

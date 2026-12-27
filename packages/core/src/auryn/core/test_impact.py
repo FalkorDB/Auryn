@@ -964,10 +964,13 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         skipped_all = {_PARAMS.sub("", r) for r in unmeasured}  # every case skipped: none measured
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
-    known, known_secs, was_skipped, old_cases, old_failed, old_late = {}, {}, set(), {}, {}, {}
-    for n, tids, secs, skip, kept, was_failed, fcases, late in graph.ro_query(
+    known, known_secs, was_skipped, old_cases, old_failed, old_failed_ids, old_late = (
+        {}, {}, set(), {}, {}, {}, {}
+    )
+    for n, tids, secs, skip, kept, was_failed, fcases, fids, late in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases, "
-            "t.last_failed, t._failed_cases, t._skipped_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
+            "t.last_failed, t._failed_cases, t._failed_ids, t._skipped_cases",
+            {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
@@ -975,6 +978,10 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             old_cases[n] = list(kept)
         if late:
             old_late[n] = set(late)
+        if fids is not None:
+            old_failed_ids[n] = set(fids)
+        elif was_failed and len(tids or ()) > 1:
+            old_failed_ids[n] = set(tids or ())
         if was_failed:  # the cases that failed (all of them when the test failed whole)
             old_failed[n] = set(fcases or kept or ())
 
@@ -1072,11 +1079,24 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if failed_cases.get(n, set()) is not None:
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
-    rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
-             "skipped": whole_skipped(n), "cases": case_list.get(n),
-             "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
-             "late": late_cases.get(n)}
-            for n in ids_of]
+    def _failed_ids_for(n: str, all_ids: list[str]) -> list[str] | None:
+        if len(all_ids) <= 1:
+            return None
+        this_failed = ids_of[n] & failed_ids
+        passed_now = ids_of[n] - failed_ids - skipped_ids
+        kept_failed = old_failed_ids.get(n, set()) - passed_now
+        merged = (this_failed | kept_failed) & set(all_ids)
+        return sorted(merged) if merged else None
+
+    rows = []
+    for n in ids_of:
+        row_ids = sorted(ids_of[n] | set(known.get(n) or ()))
+        row_failed_ids = _failed_ids_for(n, row_ids)
+        rows.append({"id": n, "test_ids": row_ids, "failed": n in failing or bool(row_failed_ids),
+                     "skipped": whole_skipped(n), "cases": case_list.get(n),
+                     "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
+                     "failed_ids": row_failed_ids,
+                     "late": late_cases.get(n)})
     for row in rows:  # each id's new time, else its last one
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
         times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
@@ -1111,11 +1131,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._order_dependent = true, "
                        "n._import_time = true, n.is_test = coalesce(n.is_test, false)", {"ids": chunk})
         for chunk in _chunks(rows):
-            # (`_cases` / `_failed_cases` null on a test without cases: no property)
+            # (`_cases` / `_failed_cases` / `_failed_ids` null when not applicable: no property)
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
                        "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases, "
-                       "t._skipped_cases = r.late", {"rows": chunk})
+                       "t._failed_ids = r.failed_ids, t._skipped_cases = r.late", {"rows": chunk})
         for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         for chunk in _chunks(uncased):
@@ -1273,7 +1293,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
                       f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped, n._cases, "
-                      f"n._failed_cases, n._skipped_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"n._failed_cases, n._failed_ids, n._skipped_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no

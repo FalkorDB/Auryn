@@ -84,3 +84,51 @@ def test_known_needs_json(graph, tmp_path, monkeypatch):
     root, base = _setup(graph, tmp_path, monkeypatch)
     res = _run(root, base, "--known")
     assert res.exit_code == 2 and "--json" in res.output
+
+
+def test_known_tracks_failing_ids_per_concrete_test_id(graph, tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "def f(x):\n    return x + 1\n",
+        "tests/__init__.py": "",
+        "tests/test_inherited.py": (
+            "from pkg.a import f\n\n\n"
+            "class Base:\n"
+            "    expected = 2\n\n"
+            "    def test_shared(self):\n"
+            "        assert f(1) == self.expected\n\n\n"
+            "class TestPass(Base):\n"
+            "    expected = 2\n\n\n"
+            "class TestFail(Base):\n"
+            "    expected = 99\n"
+        ),
+    }
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    base = repo.index.commit("base", author=actor, committer=actor).hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    assert not out.errors and out.failed == {"tests/test_inherited.py::TestFail::test_shared"}
+    test_impact.mark_tests(graph, out.listed, str(root))
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True, failed=out.failed,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded,
+                                durations=out.durations, skipped_cases=out.skipped_cases)
+    test_impact.set_coverage_commit(graph, base)
+    (root / "pkg/a.py").write_text("def f(x):\n    return x + 1 + 0\n")
+    repo.git.add(A=True)
+    repo.index.commit("edit f", author=actor, committer=actor)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    doc = _json(_run(root, base, "--json", "--known"))
+    assert doc["known_ids"] == [
+        "tests/test_inherited.py::TestFail::test_shared",
+        "tests/test_inherited.py::TestPass::test_shared",
+    ]
+    assert doc["failing_ids"] == ["tests/test_inherited.py::TestFail::test_shared"]
