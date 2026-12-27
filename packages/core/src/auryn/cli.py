@@ -2017,6 +2017,11 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     except (OSError, ValueError) as e:
         raise click.ClickException(f"recordings not merged: {e}") from e
     since, subset = since.pop(), saved[0].subset
+    if subset and not since and res is not None and _recorded_whole(res):
+        # shards that split a runner's tests between them (`--tests`, one list each): together a whole run
+        subset = False
+        click.echo("the shards' --tests lists together recorded every test listed: merged as one whole run",
+                   err=True)
     # the shards' checkouts and this one: a graph synced from uncommitted changes is no commit's either
     clean = all(s.clean for s in saved) and _clean(root)
     started_at = commits.pop()
@@ -2041,6 +2046,16 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
                       whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
 
 
+def _recorded_whole(res) -> bool:
+    """Whether a run (shards merged) recorded every test its runners listed: each ran (coverage, or
+    none), failed, or was skipped whole."""
+    from auryn.core import test_impact
+
+    seen = set(res.coverage) | set(res.failed) | set(res.skipped) | set(res.skipped_cases) | set(res.passed_cases)
+    whole = set(res.unmeasured)  # a test every case of which was skipped: recorded by its bare id
+    return bool(res.listed) and all(r in seen or test_impact._PARAMS.sub("", r) in whole for r in res.listed)
+
+
 def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:
     """Write a run's recording (`coverage collect`, or `--merge`'s of several) to the graph."""
     from auryn.core import test_collect, test_impact
@@ -2049,6 +2064,10 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
     # --runner: the coverage is only part of the suite's
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=unmark, project=project)
     complete = whole_runners and not subset
+    shared = test_collect.credit_state_dependent(res)
+    if shared:
+        click.echo(f"{shared} tests credited code whose coverage depended on what other tests left behind "
+                   f"(a shared database): run in another order, they may run it", err=True)
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,

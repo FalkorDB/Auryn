@@ -466,3 +466,28 @@ def test_import_time_code_a_fixture_also_runs_stays_every_tests(tmp_path):
     test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere, fixtures={ctx: ("f", {test})},
                                  listed=[test], promoted=promoted)
     assert {2, 3} <= everywhere["pkg/lib.py"] and promoted == {"pkg/lib.py": {3}}
+
+
+def test_state_dependent_lines_are_saved_and_merged(tmp_path):
+    """A dotnet runner's `state_lines` survive saving, and shards' combine: a class in one shard
+    that created a shared store credits a class of another shard that found it."""
+    a = _shard(tmp_path, "a", listed=["T/A.cs::First"], coverage={"T/A.cs::First": {"s.cs": {1, 2, 3}}},
+               state_lines={"T/A.cs::First": {"s.cs": {2, 3}}})
+    b = _shard(tmp_path, "b", listed=["T/B.cs::Later"], coverage={"T/B.cs::Later": {"s.cs": {1, 2}}})
+    assert a.collected.state_lines == {"T/A.cs::First": {"s.cs": {2, 3}}}
+    assert "|state|T/A.cs::First" not in a.collected.coverage
+    for m in (recording.merge([a, b], dirs=[a.where, b.where]), recording.merge([a, b])):
+        assert m.state_lines == {"T/A.cs::First": {"s.cs": {2, 3}}} and set(m.coverage) == {"T/A.cs::First", "T/B.cs::Later"}
+        assert test_collect.credit_state_dependent(m) == 1 and m.coverage["T/B.cs::Later"] == {"s.cs": {1, 2, 3}}
+
+
+def test_subset_shards_that_together_ran_every_listed_test_merge_as_a_whole_run():
+    """A runner too slow for one job splits its tests between shards (`--tests`, one list each):
+    merged, they are one whole run when every listed test was recorded; a case left out is not."""
+    whole = test_collect.Collected(listed=["T/A.cs::A", "T/B.cs::B", "t.py::test_p[1]", "t.py::test_s"],
+                                   coverage={"T/A.cs::A": {"a.cs": {1}}, "t.py::test_p[1]": {}},
+                                   failed=["T/B.cs::B"], unmeasured=["t.py::test_s"])
+    assert cli._recorded_whole(whole)
+    part = test_collect.Collected(listed=["t.py::test_p[1]", "t.py::test_p[2]"], coverage={"t.py::test_p[1]": {}})
+    assert not cli._recorded_whole(part)
+    assert not cli._recorded_whole(test_collect.Collected())

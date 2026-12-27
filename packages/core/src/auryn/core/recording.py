@@ -53,6 +53,7 @@ FORMAT = "auryn-recording"
 VERSION = 1
 _UNCOUNTED = "auryn.counted"
 FIXTURES = "|suite-fixture"  # the coverage context of `Collected.fixture_everywhere`
+STATE = "|state|"  # + a test id: the coverage context of its `Collected.state_lines`
 
 
 @dataclass
@@ -83,7 +84,8 @@ def _path(p: str) -> str:
 
 def _write_coverage(path: str, c: test_collect.Collected) -> None:
     data = _coverage_data(path)
-    for ctx, files in [("", c.everywhere), (FIXTURES, c.fixture_everywhere)] + sorted(c.coverage.items()):
+    for ctx, files in ([("", c.everywhere), (FIXTURES, c.fixture_everywhere)] + sorted(c.coverage.items())
+                       + sorted((STATE + rid, files) for rid, files in c.state_lines.items())):
         lines = {_path(p): sorted(ls) for p, ls in files.items() if ls}
         if lines or not ctx:  # the empty context always: coverage.py writes no file without one
             data.set_context(ctx)
@@ -101,6 +103,11 @@ def _read_coverage(data) -> tuple[dict[str, dict[str, set[int]]], dict[str, set[
                 cov[ctx].setdefault(path.replace("\\", "/") if os.sep == "\\" else path, set()).add(line)
     every, fixtures = cov.pop("", {}), cov.pop(FIXTURES, {})
     return dict(cov), every, fixtures
+
+
+def _pop_state(cov: dict[str, dict[str, set[int]]]) -> dict[str, dict[str, set[int]]]:
+    """Take the `STATE` contexts out of a recording's coverage: {test id: its state lines}."""
+    return {ctx[len(STATE):]: cov.pop(ctx) for ctx in [c for c in cov if c.startswith(STATE)]}
 
 
 def _runs_of(c: test_collect.Collected) -> set[str]:
@@ -249,6 +256,7 @@ def _sidecar(src: str) -> dict:
 
 def _collected(src: str, doc: dict, data) -> test_collect.Collected:
     cov, every, fixtures = _read_coverage(data)
+    state = _pop_state(cov)
     try:
         timing, failed, skipped_cases = _read_junit(os.path.join(src, JUNIT))
     except ET.ParseError as e:
@@ -259,6 +267,7 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
                                unrecorded=list(doc.get("unrecorded") or []), skipped=list(doc.get("skipped") or []),
                                errors=list(doc.get("errors") or []), skipped_cases=skipped_cases)
     c.passed_cases = {rid for _, times in timing.values() for rid, _ in times}
+    c.state_lines = state
     for rid in doc.get("no_lines") or []:
         c.coverage.setdefault(rid, {})
     # (a recording saved before #1240 has none: no file is known untested by its runners)
@@ -392,11 +401,13 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
                 one.read()
                 combined.update(one)
             out.coverage, out.everywhere, _ = _read_coverage(combined)
+            out.state_lines = _pop_state(out.coverage)
             if hasattr(combined, "close"):  # coverage.py 7.10+: let the folder go (Windows)
                 combined.close()
     else:
         for c in shards:
             test_collect._merge_coverage(out.coverage, c.coverage)
+            test_collect._merge_coverage(out.state_lines, c.state_lines)
             for path, lines in c.everywhere.items():
                 out.everywhere.setdefault(path, set()).update(lines)
     _fixture_code(out, saved)

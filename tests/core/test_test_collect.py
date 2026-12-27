@@ -2474,6 +2474,24 @@ public class PartlyTest
     public void Later() => Calc.Sub(1, 1);
 }
 
+public class StateTest
+{
+    [Fact]
+    public void DependsOnWhatWasLeft()
+    {
+        var marker = Path.Combine(AppContext.BaseDirectory, "state.marker");
+        if (File.Exists(marker))
+        {
+            Assert.Equal(1, Calc.Sub(2, 1));
+        }
+        else
+        {
+            File.WriteAllText(marker, "");
+            Assert.Equal(2, Calc.Add(1, 1));
+        }
+    }
+}
+
 public class DynamicTest
 {
     [Fact]
@@ -2507,7 +2525,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
     assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
-                                  t + "SubTest"]
+                                  t + "StateTest", t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
@@ -2517,12 +2535,19 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
     assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
     assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
+    # each class ran twice, the second time on what the first pass left: the class that found the
+    # marker another run left took the other path, and both are credited to who reached either
+    state = res.state_lines[t + "StateTest"]["Lib/Calc.cs"]
+    assert {7, 12} <= state and {7, 12} <= res.coverage[t + "StateTest"]["Lib/Calc.cs"]
+    assert t + "AddTest" not in res.state_lines  # the same both times
+    assert test_collect.credit_state_dependent(res) >= 2
+    assert {7, 12} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"] and {7, 12} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 7
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2823,3 +2848,24 @@ namespace ZRuntime
                                 reasons={"Check": {"same": 1}, "Both": {"Issue#1": 2}})
     assert static.excused("P2/A.cs::A", out) == {"Both"}
     assert static.excused("P1/A.cs::A", out) == {"Check"}
+
+def test_state_dependent_lines_are_credited_to_every_test_that_reached_them():
+    """A class whose two runs covered different lines (the first created a shared store, the second
+    found it) has them credited to each test that covered any of them, and only to those."""
+    c = test_collect.Collected(coverage={
+        "first": {"store.cs": {1, 2, 3}, "lib.cs": {10}},       # created the store, then cleaned it
+        "later": {"store.cs": {1, 2}, "scaffold.cs": {5}},      # only found it, both runs
+        "other": {"lib.cs": {10}, "unrelated.cs": {7}},         # never touched the store
+    }, state_lines={"first": {"store.cs": {3}, "scaffold.cs": {5}}})
+    assert test_collect.credit_state_dependent(c) == 1
+    assert c.coverage["later"] == {"store.cs": {1, 2, 3}, "scaffold.cs": {5}}
+    assert c.coverage["other"] == {"lib.cs": {10}, "unrelated.cs": {7}}
+    assert test_collect.credit_state_dependent(test_collect.Collected(coverage={"a": {"x": {1}}})) == 0
+
+
+def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\nrepeat = 0\n'})
+    with pytest.raises(ValueError, match="repeat"):
+        test_collect.runners(str(tmp_path))
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\n'})
+    assert test_collect.runners(str(tmp_path))[0].repeat == 2

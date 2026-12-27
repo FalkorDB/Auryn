@@ -95,6 +95,10 @@ class Runner:
     exclude: list[str] = field(default_factory=lambda: [])   # ... and those left out (globs)
     args: str | None = None         # dotnet runners: more arguments for each test application
     build: bool = True              # dotnet runners: build the projects first
+    # dotnet runners: how many times each class runs (each pass after the whole previous one): a class
+    # whose coverage depends on what the suite left behind (a database another class created) is
+    # recorded on both states; what differs is credited by `credit_state_dependent`. 1: once
+    repeat: int = 2
 
     def describe(self) -> str:
         where = self.root or "."
@@ -141,6 +145,10 @@ class Collected:
     # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
     # every shard's tests used it too (#1232)
     fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
+    # runner id -> {path: lines} its runs didn't all cover alike (a dotnet runner's `repeat`): code
+    # that ran or not by what other tests had left behind (a database that existed or not). See
+    # `credit_state_dependent`
+    state_lines: dict[str, dict[str, set[int]]] = field(default_factory=dict)
     # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
     # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
     # whose coverage tells no such file (any but pytest) has an empty set.
@@ -242,9 +250,16 @@ def runners(repo_root: str) -> list[Runner]:
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
-                              args=r.get("args"), build=bool(r.get("build", True)), why=CONFIG))
+                              args=r.get("args"), build=bool(r.get("build", True)),
+                              repeat=_repeat(r.get("repeat", 2), i), why=CONFIG))
         return out
     return detect(repo_root)
+
+
+def _repeat(value, i: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{CONFIG}: runner {i}: `repeat` is how many times each test class runs: 1 or more")
+    return value
 
 
 def _walk(repo_root: str):
@@ -1216,6 +1231,40 @@ def _junit_key(nodeid: str) -> tuple[str, str]:
     names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
     names[-1] += bracket + params
     return ".".join(names[:-1]), names[-1]
+
+
+def credit_state_dependent(c: Collected) -> int:
+    """Credit code whose coverage depended on state the suite leaves behind to every test that
+    reached it. A test class run twice (a dotnet runner's `repeat`) that covered some lines in one
+    run and not the other ran them or not by that state: the first class to touch a shared database
+    created it, the later ones found it and cleaned it, by the order they ran in. In another order
+    (a CI run, in parallel) any of them may take either path. So each test that covered any such
+    line of one class gets all of that class's: a change to the path one of them took selects them
+    all. Returns how many tests were credited lines."""
+    if not c.state_lines:
+        return 0
+    owners: dict[tuple[str, int], list[str]] = defaultdict(list)  # a state-dependent line -> whose
+    for rid, files in c.state_lines.items():
+        for path, lines in files.items():
+            for ln in lines:
+                owners[(path, ln)].append(rid)
+    by_path: dict[str, set[int]] = defaultdict(set)
+    for path, ln in owners:
+        by_path[path].add(ln)
+    credited = 0
+    for rid, files in c.coverage.items():
+        sources = {o for path, lines in files.items() if path in by_path
+                   for ln in lines & by_path[path] for o in owners[(path, ln)]}
+        sources.discard(rid)
+        more = False
+        for src in sources:
+            for path, lines in c.state_lines[src].items():
+                got = files.setdefault(path, set())
+                if not lines <= got:
+                    got |= lines
+                    more = True
+        credited += more
+    return credited
 
 
 def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[str, set[int]]]) -> None:
@@ -2445,6 +2494,32 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
+    # each later pass runs every class again, on what the whole previous pass left: per class and file,
+    # the lines every pass covered and those any did
+    every_pass: dict[str, dict[str, set[int]]] = {}
+    any_pass: dict[str, dict[str, set[int]]] = {}
+    for pass_no in range(1, r.repeat):
+        if not work:
+            break
+        log(f"  running each class again, on the state the previous run left (repeat = {r.repeat})")
+        again = _parallel(one, [(len(work) * pass_no + i, w) for i, w in enumerate(work)], r.jobs, log,
+                          "test classes (again)")
+        mine: dict[str, dict[str, set[int]]] = {}
+        unwell = 0
+        for _k, rid, hits, outcomes, code, *_rest in again:
+            _merge_coverage(mine, {rid: hits or {}})
+            unwell += outcomes is None or code is None or bool(outcomes.failed)
+        if unwell:  # its coverage is partial: what it missed counts as state-dependent (more selected)
+            log(f"  {unwell} test classes failed or crashed when run again (state left by the previous run?)")
+        for rid, files in mine.items():
+            for path, ls in files.items():
+                any_pass.setdefault(rid, {}).setdefault(path, set()).update(ls)
+        for rid in {item[1] for item in again}:
+            files = mine.get(rid, {})
+            if rid not in every_pass:
+                every_pass[rid] = {p: set(ls) for p, ls in files.items()}
+            else:
+                every_pass[rid] = {p: ls & files.get(p, set()) for p, ls in every_pass[rid].items()}
     measured: dict[str, float] = {}
     by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
     for k, rid, hits, outcomes, code, text, secs, whole in results:
@@ -2474,6 +2549,14 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
                 excused |= static.excused(rid, outcomes)
+        if rid in every_pass:  # what one run covered and another didn't depends on the state it ran on
+            both = {p: ls & lines.get(p, set()) for p, ls in every_pass[rid].items()}
+            for path, ls in [*lines.items(), *any_pass.get(rid, {}).items()]:
+                differ = ls - both.get(path, set())
+                if differ:
+                    out.state_lines.setdefault(rid, {}).setdefault(path, set()).update(differ)
+            for path, ls in any_pass.get(rid, {}).items():
+                lines.setdefault(path, set()).update(ls)
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
