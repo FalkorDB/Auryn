@@ -19,7 +19,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-_RDB_MAGIC = b"REDIS"
+_RDB_MAGICS = (b"REDIS", b"VALKE")
 
 
 def _config_get(conn, key: str) -> str:
@@ -88,8 +88,8 @@ def import_graph(src: str | Path, db_path: str | Path) -> Path:
     if not src.exists():
         raise FileNotFoundError(src)
     with src.open("rb") as fh:
-        if fh.read(len(_RDB_MAGIC)) != _RDB_MAGIC:
-            raise ValueError(f"{src} is not a Redis RDB file (bad magic); refusing to import it")
+        if fh.read(5) not in _RDB_MAGICS:
+            raise ValueError(f"{src} is not a Redis/Valkey RDB file (bad magic); refusing to import it")
     dst = Path(db_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)

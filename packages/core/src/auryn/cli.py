@@ -1171,6 +1171,7 @@ def _install_local_database() -> bool:
     from auryn.core import graph_client, plugins
 
     module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
+    plugins._ensure_version_floor(package, None, module)
     try:
         importlib.import_module(module)
         return True
