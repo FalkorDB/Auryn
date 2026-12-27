@@ -57,6 +57,29 @@ def test_file_scoped_namespace_applies_to_every_following_type(tmp_path):
     assert {t.name for t in raw_file.types} == {"First", "Second"}
 
 
+def test_file_scoped_namespace_with_usings_after_it_and_nested_types(tmp_path):
+    """tree-sitter-c-sharp 0.25 nests what follows `namespace X;` inside it, older versions
+    leave it beside it: the same types, usings and members come out of both."""
+    raw_file = _parse(
+        tmp_path,
+        """
+        using System;
+        namespace Acme.Widgets;
+        using System.Linq;
+
+        public class Outer(int a) : Base<Outer.Inner>(a)
+        {
+            public int F() => 1;
+            public class Inner { }
+        }
+
+        public record Point(int X, int Y);
+        """,
+    )
+    assert raw_file.using_namespaces == ["System", "System.Linq"]
+    assert {t.name: t.namespace for t in raw_file.types} == {"Outer": "Acme.Widgets", "Point": "Acme.Widgets"}
+
+
 def test_using_directives_are_collected(tmp_path):
     raw_file = _parse(
         tmp_path,

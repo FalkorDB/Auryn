@@ -268,3 +268,17 @@ class TestTwoPhaseDepth:
         # deep >= fast, so the fast re-run short-circuits to a no-op and leaves the deep graph intact
         assert stats == type(stats)(commit_sha=first_commit, elapsed_seconds=stats.elapsed_seconds)
         assert self._depth(graph) == "deep"
+
+    def test_a_fast_graph_another_parser_made_is_redone_at_the_same_commit(self, origin_repo, graph, tmp_path,
+                                                                           config):
+        _, first_commit, _ = origin_repo
+        writer = GraphWriter(graph)
+        sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
+        same = sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
+        assert same.files_parsed == same.files_cached == 0  # this parser's graph: nothing to redo
+        # as an older grammar left it: no types at all
+        graph.query("MATCH (p:Project {id:'csharp://Widgets'}) SET p._parse_version = '7'")
+        graph.query("MATCH (n) WHERE NOT n:Project AND NOT n:File DETACH DELETE n")
+        redone = sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
+        assert redone.files_parsed + redone.files_cached > 0
+        assert graph.query("MATCH (n:Class) RETURN count(n)").result_set[0][0] > 0

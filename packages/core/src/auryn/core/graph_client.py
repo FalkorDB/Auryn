@@ -476,10 +476,19 @@ _SHARED_LABELS = (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL)
 # ingestor never re-emits (and a skipped hook could not restore them).
 INGESTOR_OWNED_TARGETS: dict[str, tuple[str, ...]] = {"CALLS_API": ("extern://http/",)}
 
+# Edge types between a project's own nodes that no language ingestor authors: test impact's COVERS
+# (test -> code it ran) is written by `coverage collect` and kept across a resync by the coverage
+# snapshot. A diff that claimed them would delete every one on each full recompute (C#: 729k edges,
+# 4 of a 4.5-minute sync) for the snapshot to write them back.
+LAYER_OWNED_EDGES: tuple[str, ...] = ("COVERS",)
+
 
 def ingestor_owns_edge(rel: str, to_id) -> bool:
-    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook)? True
-    for every type outside INGESTOR_OWNED_TARGETS; for a shared type, only into its owned namespaces."""
+    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook or a
+    layer such as test impact)? True for every type outside INGESTOR_OWNED_TARGETS and
+    LAYER_OWNED_EDGES; for a shared type, only into its owned namespaces."""
+    if rel in LAYER_OWNED_EDGES:
+        return False
     prefixes = INGESTOR_OWNED_TARGETS.get(rel)
     return prefixes is None or str(to_id).startswith(prefixes)
 
@@ -516,7 +525,7 @@ def _edge_fingerprint_query(from_label: str) -> str:
     the full-recompute diff never removes. Both the `extern://` and `image://` target NODES are shared
     and GC'd elsewhere (the linkage reconciler / the deploy stitch), not by this per-project diff.
 
-    Two kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
+    Three kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
     DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) every edge into
     an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API` (INGESTOR_OWNED_TARGETS). That namespace is a SEAM: a caller's
     `CALLS_API` is authored by its ingestor's resolve like any call placeholder, so it is diffed here (a
@@ -524,16 +533,17 @@ def _edge_fingerprint_query(from_label: str) -> str:
     http-endpoints hook's EXPOSES_ENDPOINT (rebuilt by its own clear/GC), the k8s stitch's SERVES/ROUTES,
     and a C# declared route's EXPOSES_ENDPOINT (see csharp git_sync._prune_stale_endpoint_edges). Diffing
     the hook-owned ones here would churn edges the target never emits (and drop them entirely if the hook
-    is disabled). The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
+    is disabled); (3) LAYER_OWNED_EDGES, such as test impact's COVERS, between the project's own nodes. The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
     by their ingestor's resolve, so are safe to diff."""
     return (
         f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
-        "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
+        "MATCH (a)-[r]->(b) WHERE (b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
         + "".join(f"   OR (b.id STARTS WITH '{p}' AND type(r) = '{rel}') "
                   for rel, prefixes in INGESTOR_OWNED_TARGETS.items() for p in prefixes)
-        + "   OR b.id STARTS WITH 'image://' "
-        f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
+        + "   OR b.id STARTS WITH 'image://') "
+        + "".join(f"AND type(r) <> '{rel}' " for rel in LAYER_OWNED_EDGES)
+        + f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
     )
 
 
