@@ -75,6 +75,12 @@ def _walk_versions(connection, tmp_path, base, versions):
     ({"a.js": 'const { build } = require("./b");\nfunction go() { build(1); }\nmodule.exports = go;\n',
       "b.js": 'module.exports = require("./c");\n', "c.js": "function build(d) {}\nmodule.exports = { build };\n"},
      [{"b.js": "const build = memo(1);\nmodule.exports = { build };\n"}]),
+    # the same behind a barrel, where the importer has no edge to the module: a function, a value, a function
+    ({"a.ts": 'import { build } from "./all";\nexport function go() { build(1); }\n', "all.ts": 'export * from "./b";\n',
+      "b.ts": _BUILD}, [{"b.ts": "export const build = memo(1);\n"}, {"b.ts": _BUILD}]),
+    # and in the module the importer names, a barrel for another one before and after
+    ({"a.ts": 'import { build } from "./b";\nexport function go() { build(1); }\n', "b.ts": 'export * from "./c";\n',
+      "c.ts": _BUILD}, [{"b.ts": "export const build = memo(1);\n"}, {"b.ts": 'export * from "./c";\n'}]),
     # what a class of a `require`d or `import()`ed module, which has no IMPORTS edge, gains: a constructor, `render`
     ({"a.ts": 'export async function go() { const { S } = await import("./b"); new S(); }\n',
       "b.ts": "export class S {}\n"}, [{"b.ts": "export class S { constructor() {} }\n"}]),

@@ -36,9 +36,11 @@ _NAME = {"resolution": "name"}
 # (`declared_keys`, incremental._ts_displaced_caller_files). A key is a bare name for a function or a type, with
 # METHOD_REF before it for a method, and GLOBAL_REF for a name only a plain script's declaration can answer. A
 # name the file itself or a module it imports answers isn't recorded: a change there re-resolves it anyway. One
-# from a `require`d or `import()`ed module is: no IMPORTS edge leads there.
+# from a `require`d or `import()`ed module is: no IMPORTS edge leads there. VALUE_REF is before a name such a
+# module doesn't declare, which it may bind to a value.
 METHOD_REF = "*."
 GLOBAL_REF = "^"
+VALUE_REF = "="
 
 # The instance methods of the JS built-ins an untyped receiver most often is (Array, String, Map/Set, Promise,
 # RegExp, Number, Date, Function, iterators, Object.prototype), with the argument counts they take:
@@ -167,7 +169,7 @@ class GraphIndex:
         out: set[tuple] = {(name, nid) for name, _label, nid in self.types} | set(self.functions)
         for kind, decls in (("func", self.functions), ("class", self.classes)):
             out |= {(GLOBAL_REF + name, nid) for name, nid in decls if _module_of(nid, kind, name) in self.scripts}
-        out |= {(name, mid) for mid, names in self.values.items() for name in names}  # they stop a lookup: _visible
+        out |= {(VALUE_REF + name, mid) for mid, names in self.values.items() for name in names}
         class_names = {cid: name for name, cid in self.classes}
         for cid, name, nid, is_static in self.methods:
             out.add((METHOD_REF + name, nid, is_static, self.method_arity.get(nid)))
@@ -1140,9 +1142,9 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     target = _import_target(spec, file, scope)
     if target is not None:
         own = [(k, i) for k, i in hits if _in_module(i, target)]
+        if spec not in file.imported:
+            scope.looked_up |= {exported} if own else {exported, VALUE_REF + exported}
         if own:
-            if spec not in file.imported:
-                scope.looked_up.add(exported)
             return own
     elif _is_package(spec, scope):
         return []
