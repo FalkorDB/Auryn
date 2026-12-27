@@ -350,7 +350,8 @@ def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -
 def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
     """The function `outer` of a Rust file: its text (from the end of what precedes it, so with its
     attributes and `pub`, and with what else its first and last lines hold) with the functions `inner`
-    cut out, and each one's text, first and last line.
+    cut out, each one's name left in its place (two that swap places change `outer`), and each one's
+    text, first and last line.
     None when one of them isn't found exactly once."""
     comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
     if any("/*" in c[2:] for c in comments):
@@ -364,7 +365,7 @@ def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[
         cut = _rust_function(masked, name, *where)
         if cut is None:
             return None
-        cuts.append(cut)
+        cuts.append((*cut, name))
         parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
     begin, depth = where[0], 0
     while begin and (depth or masked[begin - 1] not in "{};"):  # a brace in an attribute ends no item
@@ -374,10 +375,10 @@ def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[
     begin = min(begin, text.rfind("\n", 0, first) + 1)
     end = text.find("\n", where[1])
     rest, at = [], begin
-    for lo, hi in sorted(cuts):
+    for lo, hi, name in sorted(cuts):
         if lo < at:
             return None
-        rest.append(text[at:lo])
+        rest += [text[at:lo], name]
         at = hi
     return "\0".join([*rest, text[at:] if end < 0 else text[at:end]]), parts
 

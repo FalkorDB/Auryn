@@ -293,3 +293,27 @@ def test_a_parameter_case_not_recorded_again_is_still_selected(graph, repo, monk
     (repo / _PATH).write_text(_OLD.replace("x = 1", "x = 2"))
     sel = test_impact.select_tests(graph, {_PATH: [(4, 4)]}, source_root=str(repo), old_root={_PATH: _OLD}.get)
     assert "tests/test_p.py::test_x" in sel.tests and "flow/a.py" in sel.tests
+
+
+def test_inner_functions_that_swap_places_change_the_enclosing_one(graph, tmp_path):
+    """Both bodies change too, so each changed line is within a changed inner function."""
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    (root / "flow").mkdir()
+    old = "pub fn register() {\n    reg!(fn one() { 1 });\n    reg!(fn two() { 2 });\n    done();\n}\n"
+    (root / _PATH).write_text(old)
+    for t in _COVERAGE:
+        (root / t).write_text("import env\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {1, 2, 4}}, "flow/b.py": {_PATH: {1, 3, 4}},
+                                        "flow/c.py": {_PATH: {1, 4}}}, source_root=str(root))
+
+    def select(new):
+        (root / _PATH).write_text(new)
+        return set(test_impact.select_tests(graph, {_PATH: [(2, 2), (3, 3)]}, source_root=str(root),
+                                            old_root={_PATH: old}.get, test_list=list(_COVERAGE)).tests)
+
+    in_place = old.replace("{ 1 }", "{ 10 }").replace("{ 2 }", "{ 20 }")
+    assert select(in_place) == {"flow/a.py", "flow/b.py"}
+    assert select(in_place.replace("one() { 10 }", "X").replace("two() { 20 }", "one() { 10 }")
+                  .replace("X", "two() { 20 }")) == _ALL
