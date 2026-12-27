@@ -7,6 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- **C and C++: a resync binds a call or prototype to the project's own new definition, not to another repo's (#1200).** A call to `f()` and a header's `void f();` were linked to another repository's `f` while the project had none. When the project then defined `f` in a new file, with the caller and the header unchanged, a full ingest bound both to the new `f`, but a resync kept them on the other repository's. The resync now re-reads the files that link to a definition the project now has itself. A C++ resync also no longer reads the symbols of a project whose name continues this one's with a dot (`app.copy` next to `app`).
 - **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
 
 ### Added

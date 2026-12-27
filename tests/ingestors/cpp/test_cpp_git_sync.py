@@ -279,7 +279,7 @@ def test_incremental_ignores_dotted_sibling_project(falkordb_connection, tmp_pat
     (`app` vs `app.copy` share the `.` prefix). Incremental sync must match a full ingest."""
     from uuid import uuid4
 
-    from tests.sync._helpers import GitRepo, assert_graphs_equal, dump
+    from sync._helpers import GitRepo, assert_graphs_equal, dump
 
     app_repo = GitRepo.init(tmp_path / "app")
     app_repo.write({
@@ -360,7 +360,7 @@ def test_adding_local_definition_relinks_cross_project_calls(falkordb_connection
     symbols so incremental sync matches a full ingest."""
     from uuid import uuid4
 
-    from tests.sync._helpers import GitRepo, assert_graphs_equal, dump
+    from sync._helpers import GitRepo, assert_graphs_equal, dump
 
     repo_b = GitRepo.init(tmp_path / "repo_b")
     repo_b.write({
