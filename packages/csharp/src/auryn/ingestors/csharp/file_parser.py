@@ -149,6 +149,8 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         attributes=_attributes(node),
         source=_type_text(node),
         doc=leading_comment(node, source),
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
     )
 
     if kind == "Record":
@@ -337,6 +339,8 @@ def _build_method(node, kind: str, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
         type_parameters=type_parameters,
         is_extension=_is_extension(node.child_by_field_name("parameters")),
         calls=calls,
@@ -371,6 +375,8 @@ def _build_operator_method(node, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
         calls=_extract_calls(body_node, params) if body_node is not None else [],
     )
 
@@ -394,6 +400,8 @@ def _build_conversion_operator_method(node, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
         calls=_extract_calls(body_node, params) if body_node is not None else [],
     )
 
