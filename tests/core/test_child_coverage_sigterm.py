@@ -67,7 +67,7 @@ def test_a_forked_child_of_a_watched_process_has_a_watch_of_its_own(tmp_path):
                 time.sleep(0.3)
                 signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
             threading.Thread(target=other).start()
-            lock.acquire()
+            lock.acquire(timeout=30)  # bounded: a child left blocked would outlive the test
             os._exit(0)
         _, status = os.waitpid(pid, 0)
         time.sleep(1)  # the parent's watch would have re-sent it SIGTERM by now
