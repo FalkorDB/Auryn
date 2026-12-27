@@ -21,6 +21,7 @@ from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.typescript import ids, resolution
 from auryn.ingestors.typescript.file_parser import parse_source
+from auryn.ingestors.typescript.grammar import dialect_for
 from auryn.ingestors.typescript.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
@@ -63,6 +64,8 @@ def _ts_referenced_names(rf) -> set[str]:
             names.add(call.name)
             if call.receiver:
                 names.add(call.receiver)
+            if call.bound and call.bound[1]:
+                names.add(call.bound[1])
             if getattr(call, "is_new", False):
                 names.add("constructor")
             if getattr(call, "is_jsx", False):
@@ -89,6 +92,7 @@ def _ts_referenced_names(rf) -> set[str]:
         # heritage resolves `{ Real as Base }` by the EXPORTED name, so the provider's `Real` must be in the
         # seed index too (the local `Base` is seeded where it is used)
         names.update(getattr(imp, "renamed", {}).values())
+    names.update(exported for _spec, exported in rf.names.values() if exported)  # `{ a: b } = require(..)` too
     for fn in rf.functions:
         callable_(fn)
     for cls in rf.classes:
@@ -127,11 +131,13 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     index = resolution.GraphIndex()
     name_list = list(names)
 
-    for path, mid in writer.ro_query(
-        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id", {"lo": lo, "hi": hi}
+    for path, mid, is_script in writer.ro_query(
+        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script", {"lo": lo, "hi": hi}
     ).result_set:
         if not excluded(mid):
             index.module_by_key[posixpath.normpath(path)] = mid
+            if is_script:
+                index.scripts.add(mid)
 
     if not name_list:
         return index
@@ -165,16 +171,44 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     # methods_of_class / method_index cover CLASS methods only (interface methods aren't call
     # targets) -- exactly what _build_scope collects -- so read them via Class-[:HAS_METHOD].
     # `is_static` too: a class's static and instance `m` are distinct lookup keys (methods_of_class).
-    for cid, mname, mid, is_static in ro_rows_chunked(
+    # Its parameters and its file's dialect too: how many arguments it takes (resolution._guess_method).
+    for cid, mname, mid, is_static, path, params in ro_rows_chunked(
         writer,
         "MATCH (c:Class)-[:HAS_METHOD]->(m:Method) WHERE c.id >= $lo AND c.id < $hi AND m.name IN $names "
-        "RETURN c.id, m.name, m.id, m.is_static = true",
+        "OPTIONAL MATCH (m)-[:HAS_PARAMETER]->(p:Parameter) "
+        "RETURN c.id, m.name, m.id, m.is_static = true, m.file_path, "
+        "collect([p.position, p.name, p.optional, p.is_rest])",
         {"lo": lo, "hi": hi, "names": name_list},
         "names",
     ):
         if not excluded(cid):
             index.methods.append((cid, mname, mid, bool(is_static)))
+            arity = resolution._params_arity(
+                dialect_for(path), [(n, bool(o), bool(r)) for pos, n, o, r in sorted(
+                    (p for p in params if p[0] is not None), key=lambda p: p[0])])
+            if arity is not None:
+                index.method_arity[mid] = arity
     return index
+
+
+def _ts_relinked_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_ids) -> set[str]:
+    """Modules no edge ties to a file this sync adds or removes, though one of their imports now means something
+    else: `./b` written before `b.ts` exists, or `ui` once `packages/ui/` does. No query beyond an id lookup
+    unless the set of files changed."""
+    emitted = {ids.module_id(proj_id, rf.path): posixpath.normpath(rf.path) for rf in emit_raws}
+    known = {mid for (mid,) in ro_rows_chunked(
+        writer, "MATCH (m:Module) WHERE m.id IN $ids RETURN m.id", {"ids": list(emitted)}, "ids")}
+    removed = set(removed_ids)
+    if not removed and known == set(emitted):
+        return set()
+    lo, hi = _range(proj_id + "/")
+    modules = writer.ro_query("MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.id, m.path, m._unlinked_imports",
+                              {"lo": lo, "hi": hi}).result_set
+    before = {path for _mid, path, _specs in modules}
+    gone = {path for mid, path, _specs in modules if mid in removed}
+    return resolution.relinked_importers(
+        [(mid, path, specs) for mid, path, specs in modules if specs], before,
+        (before - gone) | {emitted[mid] for mid in set(emitted) - known}, proj_id)
 
 
 def _ts_is_broken(rf) -> bool:
@@ -220,6 +254,7 @@ TS_SPEC = ScopedSpec(
     read_index=read_graph_index,
     resolve_incremental=resolution.resolve_incremental,
     project_node=_ts_project_node,
+    displaced_caller_files=_ts_relinked_importers,
 )
 
 

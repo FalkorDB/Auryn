@@ -1,0 +1,224 @@
+"""What a name in a call means where it is written: a parameter or local variable, a name the module imports
+or `require`s, one the module declares, or none of these (a global). Calls resolve by name, so without this
+`build()` imported from "esbuild" and a callback parameter `cb()` would match any project function so named.
+
+A name's meaning (a "binding") is a pair:
+- `(specifier, exported name)` for one that comes from a module: `import { a as b } from "m"` binds b to
+  `("m", "a")`. The exported name is DEFAULT for a default import, NAMESPACE for `import * as ns`, and WHOLE
+  for a CommonJS `const m = require("m")` (the exports object, which may itself be the function or class);
+- `LOCAL` for any other value: a parameter, a variable, a function or class nested in another function.
+
+A module-level function, or one directly in a namespace, is a graph node resolution finds by its id, so it
+gets no binding here. Everything is per file: no other file is read."""
+
+from __future__ import annotations
+
+LOCAL = ("", "")
+DEFAULT, NAMESPACE, WHOLE = "default", "*", "="
+
+_FUNCTIONS = {"function_declaration", "generator_function_declaration", "function_expression", "generator_function",
+              "arrow_function", "method_definition"}
+_FUNCTION_VALUES = {"function_expression", "arrow_function"}
+_NAMESPACES = {"internal_module", "module"}
+_VARIABLES = {"lexical_declaration", "variable_declaration"}
+# Declarations of one named value (`function_declaration` and classes are handled apart: they can be nodes)
+_NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "internal_module", "module", "import_alias"}
+_CLASSES = {"class_declaration", "abstract_class_declaration"}
+SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_case", "switch_default", "for_statement", "for_in_statement",
+                            "catch_clause"}
+"""Node types that can open a scope (FileScopes.enter)."""
+
+
+class FileScopes:
+    """The bindings of one parsed file. A scope is a link `[node, enclosing scope, names]` (`enter`), its names
+    read on the first lookup; None is the module."""
+
+    def __init__(self, root, text):
+        self._text = text
+        self._vars: dict[int, list] = {}  # function or namespace body node id (0: the module) -> its `var`s
+        self.declarators: list = []  # every `variable_declarator` node of the file
+        self.is_script = self._scan(root)
+        """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
+        level is global and any other file may call it without importing it."""
+        self.module_names = self._block(root, holds_nodes=True)
+        for decl in self._vars.get(0, ()):
+            at_top = decl.parent == root or (decl.parent.type == "export_statement" and decl.parent.parent == root)
+            self._variables(decl, self.module_names, holds_nodes=at_top)
+
+    def _scan(self, root) -> bool:
+        """Group every `var` under the function it is hoisted to; True when nothing makes the file a module.
+        The parser's one walk of the whole tree, so it also collects `declarators`."""
+        script = not any(c.type in ("import_statement", "export_statement") for c in root.children)
+        owner = 0
+        stack: list = [root]  # nodes, and (owner,) where a function's subtree ends
+        while stack:
+            node = stack.pop()
+            if type(node) is tuple:
+                owner = node[0]
+                continue
+            kind = node.type
+            if kind == "variable_declarator":
+                self.declarators.append(node)
+            elif kind == "variable_declaration":
+                self._vars.setdefault(owner, []).append(node)
+            elif kind in _FUNCTIONS or (kind == "statement_block" and node.parent.type in _NAMESPACES):
+                stack.append((owner,))
+                owner = node.id
+            elif script and (_required(node, self._text) is not None or (kind == "member_expression" and self._text(
+                    node.child_by_field_name("object")) in ("exports", "module"))):
+                script = False
+            stack.extend(node.named_children)
+        return script
+
+    @staticmethod
+    def enter(node, scope) -> list:
+        """The scope of the children of `node` (one of SCOPE_NODES), given the one `node` is in."""
+        return [node, scope, None]
+
+    def lookup(self, scope, name: str) -> tuple[str, str] | None:
+        """The binding of `name` in `scope`, or None when nothing below the module level declares it."""
+        while scope is not None:
+            names = scope[2]
+            if names is None:
+                names = scope[2] = self._names(scope[0])
+            if name in names:
+                return names[name]
+            scope = scope[1]
+        return None
+
+    def _names(self, node) -> dict:
+        """The names the scope `node` opens declares."""
+        kind = node.type
+        names: dict = {}
+        if kind in _FUNCTIONS:
+            if kind in ("function_expression", "generator_function"):
+                self._pattern(node.child_by_field_name("name"), None, names)
+            self._pattern(node.child_by_field_name("parameter"), None, names)  # `x => ...`
+            params = node.child_by_field_name("parameters")
+            for p in params.named_children if params is not None else ():
+                self._pattern(p.child_by_field_name("pattern"), None, names)
+            for decl in self._vars.get(node.id, ()):
+                self._variables(decl, names)
+        elif kind == "statement_block":
+            names = self._block(node, holds_nodes=node.parent is not None and node.parent.type in _NAMESPACES)
+            for decl in self._vars.get(node.id, ()):
+                self._variables(decl, names, holds_nodes=True)
+        elif kind in ("switch_case", "switch_default"):
+            names = self._block(node)
+        elif kind == "for_statement":
+            init = node.child_by_field_name("initializer")
+            if init is not None and init.type in _VARIABLES:
+                self._variables(init, names)
+        elif kind == "for_in_statement":
+            self._pattern(node.child_by_field_name("left"), None, names)
+        elif kind == "catch_clause":
+            self._pattern(node.child_by_field_name("parameter"), None, names)
+        return names
+
+    def _block(self, node, holds_nodes: bool = False) -> dict:
+        """The names a block declares directly. `holds_nodes`: its functions and classes are graph nodes."""
+        names: dict = {}
+        for child in node.children:
+            if child.type == "export_statement":
+                child = child.child_by_field_name("declaration")
+                if child is None:
+                    continue
+            if child.type == "expression_statement" and child.named_child_count == 1 \
+                    and child.named_children[0].type in _NAMESPACES:
+                child = child.named_children[0]
+            kind = child.type
+            if kind == "lexical_declaration":
+                self._variables(child, names, holds_nodes)
+            elif kind == "import_statement":
+                self._import(child, names)
+            elif kind in _NAMED_VALUES or (not holds_nodes and (kind in _CLASSES or kind == "function_declaration")):
+                name = child.child_by_field_name("name") or next(iter(child.named_children), None)
+                if name is not None:
+                    names[self._text(name)] = LOCAL
+        return names
+
+    def _variables(self, decl, names: dict, holds_nodes: bool = False) -> None:
+        for d in decl.named_children:
+            if d.type != "variable_declarator":
+                continue
+            value = d.child_by_field_name("value")
+            if holds_nodes and value is not None and value.type in _FUNCTION_VALUES:
+                continue
+            self._pattern(d.child_by_field_name("name"), _module_value(value, self._text), names)
+
+    def _pattern(self, node, source: tuple[str, str] | None, names: dict) -> None:
+        """Bind each name a declaration pattern introduces. `source` is the module value it takes apart."""
+        if node is None:
+            return
+        kind = node.type
+        if kind in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
+            whole = source is None or source[1] != WHOLE or kind != "shorthand_property_identifier_pattern"
+            names[self._text(node)] = (source or LOCAL) if whole else (source[0], self._text(node))
+        elif kind == "object_pattern":
+            for c in node.named_children:
+                target = c.child_by_field_name("left") if c.type == "object_assignment_pattern" else c
+                if target is not None and target.type == "pair_pattern":
+                    key = self._text(target.child_by_field_name("key"))
+                    part = (source[0], key) if source is not None and source[1] == WHOLE else None
+                    self._pattern(target.child_by_field_name("value"), part, names)
+                else:
+                    self._pattern(target, source if source is not None and source[1] == WHOLE else None, names)
+        elif kind == "assignment_pattern":
+            self._pattern(node.child_by_field_name("left"), source, names)
+        elif kind in ("array_pattern", "rest_pattern"):
+            for c in node.named_children:
+                self._pattern(c, None, names)
+
+    def _import(self, node, names: dict) -> None:
+        clause = next((c for c in node.children if c.type in ("import_clause", "import_require_clause")), None)
+        if clause is None:
+            return
+        spec = _string(node.child_by_field_name("source") or clause.child_by_field_name("source"), self._text)
+        if not spec:
+            return
+        for c in clause.named_children:
+            if c.type == "identifier":
+                names[self._text(c)] = (spec, WHOLE if clause.type == "import_require_clause" else DEFAULT)
+            elif c.type == "namespace_import" and c.named_children:
+                names[self._text(c.named_children[0])] = (spec, NAMESPACE)
+            elif c.type == "named_imports":
+                for s in c.named_children:
+                    if s.type == "import_specifier":
+                        exported = self._text(s.child_by_field_name("name"))
+                        names[self._text(s.child_by_field_name("alias") or s.child_by_field_name("name"))] = (
+                            spec, exported)
+
+
+def _string(node, text) -> str:
+    if node is None or node.type != "string":
+        return ""
+    return "".join(text(c) for c in node.children if c.type == "string_fragment")
+
+
+def _required(node, text) -> str | None:
+    """The specifier of a `require("m")` or `import("m")` call, else None."""
+    if node.type != "call_expression":
+        return None
+    callee = node.child_by_field_name("function")
+    if callee is None or not (callee.type == "import" or (callee.type == "identifier" and text(callee) == "require")):
+        return None
+    args = node.child_by_field_name("arguments")
+    return _string(args.named_children[0], text) or None if args is not None and args.named_children else None
+
+
+def _module_value(node, text) -> tuple[str, str] | None:
+    """The module value an initializer reads: `require("m")`, `await import("m")`, `require("m").part`."""
+    if node is not None and node.type == "await_expression" and node.named_children:
+        node = node.named_children[0]
+    elif node is not None and node.type == "call_expression" and node.child_by_field_name("function").type == "import":
+        return None  # not awaited: a promise
+    if node is None:
+        return None
+    if node.type == "member_expression":
+        inner = node.child_by_field_name("object")
+        while inner is not None and inner.type in ("parenthesized_expression", "await_expression"):
+            inner = next(iter(inner.named_children), None)
+        spec = _required(inner, text) if inner is not None else None
+        return (spec, text(node.child_by_field_name("property"))) if spec else None
+    spec = _required(node, text)
+    return (spec, WHOLE) if spec else None

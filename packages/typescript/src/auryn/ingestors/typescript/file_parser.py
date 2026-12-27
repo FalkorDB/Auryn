@@ -56,6 +56,7 @@ from auryn.ingestors.typescript.raw_model import (
     RawProperty,
     RawTypeAlias,
 )
+from auryn.ingestors.typescript.scopes import SCOPE_NODES, FileScopes
 
 # Callee wrappers that are transparent to a call's target -- unwrapped so the inner identifier is the
 # recorded call site (what SCIP anchors its occurrence to): `(f)()`, `f!()`, `(f as T)()`,
@@ -476,22 +477,41 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         """Names bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
         `api.get(...)` counts as HTTP. Precise (only axios.create), so no false positive on any x.get()."""
         names: set[str] = set()
-        stack = [tree.root_node]
-        while stack:
-            n = stack.pop()
-            if n.type == "variable_declarator":
-                name_node, value = field(n, "name"), field(n, "value")
-                if (name_node is not None and name_node.type == "identifier"
-                        and value is not None and value.type == "call_expression"):
-                    callee = field(value, "function")
-                    if (callee is not None and callee.type == "member_expression"
-                            and txt(field(callee, "object")) == "axios"
-                            and txt(field(callee, "property")) == "create"):
-                        names.add(txt(name_node))
-            stack.extend(n.children)
+        for n in scopes.declarators:
+            name_node, value = field(n, "name"), field(n, "value")
+            if (name_node is not None and name_node.type == "identifier"
+                    and value is not None and value.type == "call_expression"):
+                callee = field(value, "function")
+                if (callee is not None and callee.type == "member_expression"
+                        and txt(field(callee, "object")) == "axios"
+                        and txt(field(callee, "property")) == "create"):
+                    names.add(txt(name_node))
         return frozenset(names)
 
+    scopes = FileScopes(tree.root_node, txt)
     http_client_vars = _configured_client_vars()
+    rf.names, rf.is_script = scopes.module_names, scopes.is_script
+
+    def scope_at(node):
+        """The scope `node` is in (see scopes.FileScopes)."""
+        outer, p = [], node.parent
+        while p is not None:
+            if p.type in SCOPE_NODES:
+                outer.append(p)
+            p = p.parent
+        scope = None
+        for n in reversed(outer):
+            scope = scopes.enter(n, scope)
+        return scope
+
+    def _arg_count(call_node) -> int | None:
+        """How many arguments a call passes; None when a spread or a template string hides it."""
+        args = field(call_node, "arguments")
+        if args is None:
+            return 0  # `new Foo`
+        if args.type != "arguments" or any(a.type == "spread_element" for a in args.children):
+            return None
+        return sum(1 for a in args.named_children if a.type != "comment")
 
     def _rebinds_super(n, body) -> bool:
         """True if `super` at call `n` belongs to a class or object method nested inside `body` (a
@@ -512,13 +532,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # Start from the body node itself, not its children: an expression-bodied arrow
         # (`() => make(s)`) has the call_expression *as* the body, so descending straight into
         # children would skip the outermost call.
-        stack = [body]
+        scope = scope_at(body)
+        stack: list = [body]  # nodes, and (scope,) where the subtree of one that opened a scope ends
         while stack:
             n = stack.pop()
+            if type(n) is tuple:
+                scope = n[0]
+                continue
             if prune is not None and prune(n):
                 continue  # a subtree whose calls belong to another scope (a method body, a nested decl)
-            if n.type in ("call_expression", "new_expression"):
-                is_new = n.type == "new_expression"
+            node_type = n.type
+            if node_type in ("call_expression", "new_expression"):
+                is_new = node_type == "new_expression"
                 callee = field(n, "constructor" if is_new else "function")
                 # Unwrap callee wrappers that are transparent to the call target, so the call site is
                 # recorded (and SCIP's occurrence, anchored at the inner identifier, matches): `(b.run)()`,
@@ -545,16 +570,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
                                            http_method=http_method, line=line, col=col,
                                            member_callee=callee is not None and callee.type == "member_expression",
-                                           handler_args=handler_args, register_target=register_target))
-            elif n.type in _JSX_ELEMENTS:
+                                           handler_args=handler_args, register_target=register_target,
+                                           arg_count=_arg_count(n), bound=scopes.lookup(scope, recv or nm)))
+            elif node_type in _JSX_ELEMENTS:
                 tag = field(n, "name")
                 if _is_component_tag(tag):
                     nm, recv = _callee(tag)
                     if tag.type == "member_expression" and recv is None:
                         recv = txt(field(tag, "object"))  # `<A.B.C>`: still a member tag, never bare
                     out.append(RawCall(name=nm, receiver=recv, line=_callee_line(tag), col=_callee_col(tag),
-                                       is_jsx=True))
-            stack.extend(n.children)
+                                       is_jsx=True, bound=scopes.lookup(scope, recv or nm)))
+            elif node_type in SCOPE_NODES:
+                stack.append((scope,))
+                scope = scopes.enter(n, scope)
+            stack.extend(n.named_children)
         return out
 
     def _is_component_tag(tag) -> bool:
