@@ -129,7 +129,11 @@ def test_enforced_fetches_refuse_file_remotes_but_read_a_local_repository_in_pla
 
 @pytest.mark.parametrize("uri", ["https://github.com/..", "https://github.com/a/../../..", "https://github.com/%2e%2e",
                                  "ssh://git@github.com/../..", "git@github.com:../../..", "https://github.com/a/..\\..\\.."])
-def test_a_clone_cache_stays_inside_its_root(tmp_path, uri):
+def test_a_clone_cache_stays_inside_its_root(tmp_path, uri, monkeypatch):
+    """A clone goes to a hashed folder under the cache root, never one named from the URI. (On Windows
+    `https://h/a/../..` also names an existing folder -- the path collapses -- and a repository there
+    is read in place, never written: hence run from a folder that isn't one.)"""
+    monkeypatch.chdir(tmp_path)
     root = tmp_path / "cache"
     cache = GitRepoCache(uri, root)
     assert cache._path.resolve().parent == root.resolve()
