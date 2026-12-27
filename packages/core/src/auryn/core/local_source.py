@@ -309,15 +309,17 @@ class WorkingTreeSource(LocalDirectorySource):
 
     def head(self) -> str | None:
         """The current HEAD commit sha -- the base a save-triggered resync diffs against -- or None
-        while HEAD has no commit (a new repository, an orphan branch). Only git's own answer for
-        that, exit code 1, gives None: a repository git refuses to read is still an error."""
+        while HEAD has no commit (a new repository, an orphan branch). Only that gives None: a
+        repository or a branch git can't read is still an error."""
         import git
 
+        repo = self._repo()
         try:
-            return self._repo().git.rev_parse("--verify", "--quiet", "HEAD")
+            return repo.git.rev_parse("--verify", "--quiet", "HEAD")
         except git.GitCommandError as e:
             if e.status != 1:
                 raise
+            repo.git.symbolic_ref("HEAD")  # a damaged branch gives exit code 1 too, but it fails here
             return None
 
     def changed_since(self, base_commit: str, suffix: str) -> dict:
