@@ -291,13 +291,17 @@ def _watch_sigterm():
                 time.sleep(0.05)
                 if _st.get("term_seen"):
                     break
+                if not getattr(signal.getsignal(signal.SIGTERM), "_auryn", False):
+                    return  # the process put in its own handler: its signals are its own
                 try:
                     signal.pthread_kill(main, signal.SIGTERM)
                 except (OSError, ValueError):
                     return
+            else:
+                return  # 5 s without the handler running: the re-sent signals' own bytes stop here
 
     def forget():  # a forked child: its signals would wake the parent's watch, the pipe being shared
-        _st["watch"] = None
+        _st["watch"] = _st["forget"] = None  # once: these descriptors may be another's in the child's children
         try:
             cur = signal.set_wakeup_fd(-1)
             if cur != w:  # not ours any more: it stays
@@ -309,7 +313,7 @@ def _watch_sigterm():
 
     if not _st.get("at_fork"):
         _st["at_fork"] = True
-        os.register_at_fork(after_in_child=lambda: _st["forget"]())
+        os.register_at_fork(after_in_child=lambda: _st.get("forget") and _st["forget"]())
     _st["forget"] = forget
     threading.Thread(target=watch, name="auryn-sigterm", daemon=True).start()
 

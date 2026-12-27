@@ -49,24 +49,46 @@ def test_a_sigterm_taken_off_the_main_thread_still_ends_the_process(tmp_path):
     assert res.stdout.split() == ["blocking"]
 
 
-def test_a_forked_child_of_a_watched_process_wakes_its_own_watch_only(tmp_path):
-    """A child forked from a watched process shares its wakeup pipe: its signals must not wake the
-    parent's watch (which would then terminate the parent)."""
+def test_a_forked_child_of_a_watched_process_has_a_watch_of_its_own(tmp_path):
+    """A child forked from a watched process (a forked multiprocessing child) shares its wakeup pipe:
+    it watches its own, so its SIGTERM ends it, blocked as above, and doesn't end its parent."""
     code = textwrap.dedent("""
-        import os, signal, sys, time
+        import multiprocessing, os, signal, sys, threading, time
         sys.path.insert(0, {where!r})
         import auryn_childcov as child_coverage
         child_coverage._on_sigterm()
+        lock = multiprocessing.Lock()
+        lock.acquire()
         pid = os.fork()
         if pid == 0:
             child_coverage._on_sigterm()  # as a forked multiprocessing child does
-            time.sleep(30)
+
+            def other():
+                time.sleep(0.3)
+                signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+            threading.Thread(target=other).start()
+            lock.acquire()
             os._exit(0)
-        time.sleep(0.5)
-        os.kill(pid, signal.SIGTERM)
         _, status = os.waitpid(pid, 0)
         time.sleep(1)  # the parent's watch would have re-sent it SIGTERM by now
         print("child", os.waitstatus_to_exitcode(status), "parent alive", flush=True)
     """)
     res = _run(code, tmp_path)
     assert res.stdout.split() == ["child", str(-signal.SIGTERM), "parent", "alive"], (res.returncode, res.stdout, res.stderr)
+
+
+def test_a_handler_of_the_process_own_is_left_alone(tmp_path):
+    """A process that puts in its own SIGTERM handler after ours gets each SIGTERM once."""
+    code = textwrap.dedent("""
+        import os, signal, sys, time
+        sys.path.insert(0, {where!r})
+        import auryn_childcov as child_coverage
+        child_coverage._on_sigterm()
+        calls = []
+        signal.signal(signal.SIGTERM, lambda *a: calls.append(1))
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)
+        print("calls", len(calls), flush=True)
+    """)
+    res = _run(code, tmp_path)
+    assert res.stdout.split() == ["calls", "1"], (res.returncode, res.stdout, res.stderr)
