@@ -198,6 +198,101 @@ def test_call_extraction_shapes():
     assert ("deep", "b") in calls               # chain -> last segment before the call
 
 
+def test_call_arguments():
+    rf = _parse(
+        """
+        func run() async {
+            none()
+            labels(1, x: 2, `in`: 3)
+            trailing(1) { 2 }
+            onlyClosure { 1 }
+            several(x: 1) { 2 } then: { 3 } _: { 4 }
+            let a = await awaited(x: 1) { 2 }
+            let b = 1 + added(1) { 2 }
+            let c = try outer(inner(1)) { 2 }
+            if condition(1) { none() }
+            let d = reference(x:_:)
+            subscripted[1]
+        }
+        """
+    )
+    (run,) = rf.functions
+    # {}: a trailing closure, whose label is None when it's the first
+    shown = {c.name: c.arguments and [f"{a.label}{{}}" if a.is_trailing_closure else a.label for a in c.arguments]
+             for c in run.calls}
+    assert shown == {
+        "none": (),
+        "labels": ["", "x", "in"],
+        "trailing": ["", "None{}"],
+        "onlyClosure": ["None{}"],
+        "several": ["x", "None{}", "then{}", "{}"],
+        "awaited": ["x", "None{}"],  # the grammar hangs these closures on the whole `await ...` or `1 + ...`
+        "added": ["", "None{}"],
+        "outer": ["", "None{}"],
+        "inner": [""],
+        "condition": [""],
+        "reference": ["x", ""],
+        "subscripted": None,
+    }
+
+
+def test_parameter_labels_and_defaults():
+    rf = _parse(
+        """
+        func f(_ a: Int, _: Int, `in` b: Int, c: Int /* one */ = 1, d: () -> Void = {}) {
+        }
+        func unreadable(_ a: Int, at: Location = <#default#>) {
+        }
+        """
+    )
+    f, unreadable = rf.functions
+    assert [(p.label, p.has_default) for p in f.parameters] == [
+        ("", False), ("", False), ("in", False), ("c", True), ("d", True)]
+    assert f.parameters_known
+    assert not unreadable.parameters_known
+
+
+def test_which_types_may_hold_a_closure():
+    types = {
+        "() -> Void": "->",
+        "((Int) -> Void)?": "->",
+        "(@Sendable () -> Void)!": "->",
+        "@escaping @MainActor () async throws -> Void": "->",
+        "Optional<() -> Void>": "->",
+        "Swift.Optional<Handler>": "Handler",
+        "P.Protocol": None,
+        "Handler": "Handler",  # each may be a typealias of a function type
+        "(Handler)?": "Handler",
+        "Handler<Int>": "Handler",
+        "Callbacks.Handler": "Callbacks.Handler",
+        "Swift.Int": "Int",
+        "sending Result<A, B>": "Result",
+        "[() -> Void]": None,
+        "[Int: () -> Void]": None,
+        "(Int, () -> Void)": None,
+        "(() -> Void).Type": None,
+        "T.Type": None,
+        "any P": None,
+    }
+    rf = _parse("\n".join(f"func f(a: {t}) {{\n}}" for t in types))
+    assert {t: f.parameters[0].closure_type for t, f in zip(types, rf.functions, strict=True)} == types
+
+
+def test_typealiases_at_every_level():
+    rf = _parse(
+        """
+        typealias A = () -> Void
+        struct S {
+            typealias B<T> = (T) -> Void
+        }
+        extension S {
+            typealias C = Int
+        }
+        """
+    )
+    assert rf.typealiases == ["A", "B", "C"]
+
+
 def test_call_under_a_prefix_operator():
     """tree-sitter-swift 0.7.4 puts the call suffix of `!x.m(y)` on the prefix expression; the call
     must still be found, with its receiver."""

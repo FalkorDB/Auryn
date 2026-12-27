@@ -8,6 +8,8 @@ placeholders, and the ADR 0004 cross-repo linkage keys."""
 
 from __future__ import annotations
 
+import pytest
+
 from auryn.ingestors.swift import resolution
 from auryn.ingestors.swift.file_parser import parse_source
 from auryn.ingestors.swift.ids import project_id
@@ -235,6 +237,104 @@ def test_doc_property_reaches_nodes():
 def test_nested_types_use_has_nested_type():
     _, edges = _resolve({"F.swift": "struct Outer {\n  struct Inner {}\n}"})
     assert ("~.struct.outer", "~.struct.outer.struct.inner") in _edges(edges, "HAS_NESTED_TYPE")
+
+
+def _picked(definitions: str, call: str) -> list[str]:
+    """The ids, below the module, that `call` in a free function links to, given `definitions`."""
+    _, edges = _resolve({"a.swift": f"{definitions}\nfunc caller(n: N) {{\n    {call}\n}}\n"})
+    return sorted(to.removeprefix("~.") for frm, to in _edges(edges, "CALLS") if frm == "~.func.caller(n)")
+
+
+_F = """class N {
+    func f(_ a: Int, _ b: Int) {}
+    func f(_ a: Int) {}
+    func f(x: Int) {}
+    func f(_ a: Int, x: Int, y: Int = 0) {}
+    func f(_ a: Int, done: () -> Void) {}
+    func f(_ a: Int, start: Handler, end: Handler) {}
+    func f(all: Int..., last: Int) {}
+}"""
+
+
+@pytest.mark.parametrize("call, signature", [
+    ("n.f(1)", "int"),
+    ("n.f(1, 2)", "int,int"),
+    ("n.f(1, x: 2)", "int,int,int"),
+    ("n.f(1, x: 2, y: 3)", "int,int,int"),
+    ("n.f(1, done: g)", "int,() -> void"),
+    ("n.f(1) { }", "int,() -> void"),
+    ("n.f(1) { } end: { }", "int,handler,handler"),
+    ("n.f(1, start: g) { }", "int,handler,handler"),
+    ("n.f(all: 1, 2, 3, last: 4)", "int,int"),  # shares its id with `f(_:_:)`
+    ("n.f(last: 4)", "int,int"),
+    ("n.f(1, 2, 3)", None),
+    ("n.f(z: 1)", None),
+])
+def test_a_call_links_to_the_overload_its_arguments_fit(call, signature):
+    assert _picked(_F, call) == ([f"class.n.method.f({signature})"] if signature else [])
+
+
+def test_initializers_and_free_functions_are_picked_by_arguments():
+    inits = "class N {\n    init(_ a: Int, _ b: Int) {}\n    init(_ a: Int) {}\n}"
+    assert _picked(inits, "_ = N(1)") == ["class.n.method.init(int)"]
+    assert _picked(inits, "_ = N(1, 2)") == ["class.n.method.init(int,int)"]
+    frees = "func g(_ a: Int, _ b: Int) {}\nfunc g(_ a: Int) {}"
+    assert _picked(frees, "g(1)") == ["func.g(int)"]
+    assert _picked(frees, "g(1, 2)") == ["func.g(int,int)"]
+    # none of a struct's own initializers fits: it's the memberwise one, which has no node
+    point = "struct P {\n    var x: Int\n}\nextension P {\n    init(polar: Int) {}\n}"
+    assert _picked(point, "_ = P(x: 1)") == []
+
+
+def test_overloads_that_differ_only_in_a_label_share_a_node():
+    twins = "class N {\n    func f(x: Int) {}\n    func f(y: Int) {}\n}"
+    assert _picked(twins, "n.f(x: 1)") == _picked(twins, "n.f(y: 1)") == ["class.n.method.f(int)"]
+
+
+def test_a_trailing_closure_is_not_passed_as_a_project_type_or_a_metatype():
+    overloads = """class N {
+    func f(_ a: Int, as b: T.Type) {}
+    func f(_ a: Int, m: Mode) {}
+    func f(_ a: Int, z: (Int) -> Void) {}
+}
+struct Mode {
+}"""
+    assert _picked(overloads, "n.f(1) { }") == ["class.n.method.f(int,(int) -> void)"]
+
+
+@pytest.mark.parametrize("overloads, call, signature", [
+    ("func f(done: Handler<Int>) {}", "f { }", "handler<int>"),
+    ("func f(_ a: Int /* none */ = 0) {}", "f()", "int"),
+    ("func f(a: Swift.Int) {}", "f { }", None),
+    ("func f(a: UInt8) {}", "f { }", None),
+    ("func f(body: [() -> Void]) {}\nfunc f(body: Handler) {}", "f { }", "handler"),
+    ("func f(start: Handler, end: Bool) {}\nfunc f(start: Handler, end: Handler) {}", "f { } end: { }",
+     "handler,handler"),
+    # `Handler` is a project type too, but the parameter may mean the typealias
+    ("struct Handler {}\nenum Callbacks {\n    typealias Handler = () -> Void\n}\nfunc f(_ a: Callbacks.Handler) {}",
+     "f { }", "callbacks.handler"),
+    ("struct Handler {}\nfunc f(_ a: Library.Handler) {}", "f { }", "library.handler"),
+    ("struct S {\n    struct Mode {}\n}\nfunc f(_ a: S.Mode) {}", "f { }", None),
+])
+def test_what_a_parameter_takes(overloads, call, signature):
+    assert _picked(overloads, call) == ([f"func.f({signature})"] if signature else [])
+
+
+def test_an_overload_with_unreadable_parameters_is_the_fallback():
+    # the grammar can't read an editor's placeholder, so nothing is known of what that `check` takes
+    overloads = "func check(_ a: Int, at: Location = <#default#>) {\n}\nfunc check(x: Int) {\n}"
+    assert _picked(overloads, "check(x: 1)") == ["func.check(int)"]
+    (other,) = _picked(overloads, "check(1)")
+    assert other != "func.check(int)"
+
+
+def test_an_own_method_hides_a_function_even_when_no_overload_fits():
+    _, edges = _resolve({"a.swift": (
+        "func g(_ x: Int) {}\nclass N {\n    func g(x: Int) {}\n    func own() { g(x: 1) }\n    func hidden() { g(1) }\n}\n"
+    )})
+    assert sorted((e.from_key["id"].rsplit(".", 1)[-1], e.to_key["id"].split("module/")[-1].split(".", 1)[-1])
+                  for e in edges if e.rel_type == "CALLS") == [
+        ("own()", "class.n.method.g(int)")]
 
 
 def test_two_call_shapes_to_one_target_union_into_one_edge():
