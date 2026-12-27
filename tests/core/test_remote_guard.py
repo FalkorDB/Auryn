@@ -127,8 +127,8 @@ def test_enforced_fetches_refuse_file_remotes_but_read_a_local_repository_in_pla
     assert any((tmp_path / "cache").iterdir())
 
 
-@pytest.mark.parametrize("uri", ["https://github.com/..", "https://github.com/a/../../..", "/..", "../../etc",
-                                 "C:\\..\\..", "https://github.com/%2e%2e"])
+@pytest.mark.parametrize("uri", ["https://github.com/..", "https://github.com/a/../../..", "https://github.com/%2e%2e",
+                                 "ssh://git@github.com/../..", "git@github.com:../../..", "https://github.com/a/..\\..\\.."])
 def test_a_clone_cache_stays_inside_its_root(tmp_path, uri):
     root = tmp_path / "cache"
     cache = GitRepoCache(uri, root)
