@@ -61,6 +61,59 @@ _WITH_TESTS = ("tia/",)
 # dependency that a sliced checkout can't satisfy).
 EXTRA_FILES = {
     "tia/py/pytest.ini": "[pytest]\ntestpaths = toolz\n",
+    # A test whose code runs in a spawned child (issue #1223): the child imports all of toolz but calls
+    # only `identity`. The py-child-imports-only scenario edits `join`, which the child imports and
+    # never calls: what the child ran as it imported toolz (`join`'s signature defaults) is no test's.
+    "tia/py/toolz/tests/test_child_process.py": """\
+import multiprocessing
+
+
+def _child(q):
+    from toolz import identity
+    q.put(identity(1))
+
+
+def test_spawned_child():
+    ctx = multiprocessing.get_context("spawn")
+    q = ctx.Queue()
+    p = ctx.Process(target=_child, args=(q,))
+    p.start()
+    assert q.get(timeout=60) == 1
+    p.join()
+    assert p.exitcode == 0
+""",
+    # A test parametrized by module (#1229), as a model zoo's tests are by model: each case runs one
+    # module's function. The py-bug-by-module scenario breaks recipes' `countby`: of this test, only the
+    # `recipes` case runs it -- the other cases are not selected.
+    "tia/py/toolz/tests/test_by_module.py": """\
+import pytest
+
+from toolz import dicttoolz, functoolz, itertoolz, recipes
+
+
+def _dicttoolz():
+    return dicttoolz.valmap(lambda v: v + 1, {"a": 1}) == {"a": 2}
+
+
+def _functoolz():
+    return functoolz.juxt(len, sum)([1, 2]) == (2, 3)
+
+
+def _itertoolz():
+    return list(itertoolz.interpose(0, [1, 2])) == [1, 0, 2]
+
+
+def _recipes():
+    return recipes.countby(len, ["a", "bb", "cc"]) == {1: 1, 2: 2}
+
+
+CASES = {"dicttoolz": _dicttoolz, "functoolz": _functoolz, "itertoolz": _itertoolz, "recipes": _recipes}
+
+
+@pytest.mark.parametrize("module", sorted(CASES))
+def test_module(module):
+    assert CASES[module]()
+""",
     # commons-cli's own pom inherits commons-parent and binds release checks to the build: this one
     # only compiles and runs the tests (Auryn adds its agents to the test JVMs itself).
     "tia/java/pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
@@ -107,9 +160,15 @@ TIA_SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...], str], ...
     ("py-comment", "py", (("toolz/functoolz.py", "            return self._partial(*args, **kwargs)\n",
                            "            # a comment only\n            return self._partial(*args, **kwargs)\n"),),
      "no code changed (in curry.__call__, which nearly every test runs)"),
+    ("py-bug-by-module", "py", (("toolz/recipes.py", "    return frequencies(map(key, seq))\n",
+                                 "    return frequencies(map(key, list(seq)[1:]))\n"),),
+     "a function one case of a parametrized test runs: that case is selected, not the test's other cases"),
     ("py-new-function", "py", (("toolz/utils.py", "def raises(err, lamda):",
                                 "def unused_helper(x):\n    return x\n\n\ndef raises(err, lamda):"),),
      "a function nothing calls"),
+    ("py-child-imports-only", "py", (("toolz/itertoolz.py", "    d = groupby(leftkey, leftseq)\n",
+                                      "    d = dict(groupby(leftkey, leftseq))\n"),),
+     "a function a spawned child imports and never calls: join's own tests, not the spawning test's"),
     ("go-bug-strict-slash", "go", (("mux.go", "\tr.strictSlash = value\n", "\tr.strictSlash = !value\n"),),
      "an inverted flag: 3 tests fail"),
     ("go-bug-methods", "go", (("route.go", "\t\tmethods[k] = strings.ToUpper(v)", "\t\tmethods[k] = strings.ToLower(v)"),),

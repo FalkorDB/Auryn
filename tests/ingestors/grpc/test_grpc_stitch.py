@@ -619,3 +619,28 @@ def test_grpc_node_registration_incremental_crossfile(graph, tmp_path):
     assert sorted(r[0] for r in graph.query(
         "MATCH (:Function)-[:IMPLEMENTS_RPC]->(m:RpcMethod) RETURN m.name").result_set) == ["Charge"]
     assert graph.query("MATCH ()-[r:IMPLEMENTS_RPC]->() RETURN count(r)").result_set == [[1]]
+
+
+def test_proto_edited_mid_sync_aborts_the_hook_and_records_no_stamp(graph, tmp_path, monkeypatch):
+    """Regression (#1184 follow-up): a `.proto` that changes on disk between the snapshot walk and
+    the hook's read must fail the gRPC hook -- not be skipped as unreadable. A skipped contract
+    would be reported as success and the hook stamp recorded, so a no-op resync after the file is
+    restored would never rebuild the missing contract."""
+    from auryn.core.local_source import LocalDirectorySource
+
+    (tmp_path / "user.proto").write_text(_PROTO)
+    real_read_blob = LocalDirectorySource.read_blob
+    target = (tmp_path / "user.proto").resolve()
+
+    def racing_read_blob(self, content_hash):
+        if self._by_hash.get(content_hash) == target:
+            target.write_text(_PROTO + "\n// edited\n")
+        return real_read_blob(self, content_hash)
+
+    recorded = []
+    monkeypatch.setattr(ingest._HookStamp, "record", lambda self: recorded.append(self))
+    monkeypatch.setattr(LocalDirectorySource, "read_blob", racing_read_blob)
+    report = ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="svc",
+                                     deep="off", auto_install=False)
+    assert "SnapshotChangedError" in (report.enrichments.get("grpc-contract") or {}).get("error", "")
+    assert recorded == []

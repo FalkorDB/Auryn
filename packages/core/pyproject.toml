@@ -15,6 +15,9 @@ dependencies = [
     # errors reach the agent as ToolError (mcp/server.py), which mcp passes through.
     "mcp>=2.2",
     "tomli-w>=1.0",  # write ~/.auryn/config.toml (install manifest); reads use stdlib tomllib
+    # `coverage collect --save/--merge` (#1232): a shard's coverage is a coverage.py data file, and
+    # shards combine with coverage.py's own API. Imported lazily, only there
+    "coverage>=7.4",
 ]
 
 [project.optional-dependencies]

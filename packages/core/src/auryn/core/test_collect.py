@@ -63,7 +63,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import coverage_reader, junit_tools, test_impact
+from auryn.core import auryn_select, child_coverage, coverage_reader, junit_tools, source_compile, test_impact
 
 CONFIG = os.path.join(".auryn", "tests.toml")
 _SKIP_DIRS = {".git", "node_modules", "target", "vendor", ".venv", "venv", "__pycache__", "build", "dist", ".tox"}
@@ -114,6 +114,37 @@ class Collected:
     # Vitest's per-file results, one process per test: go, cargo, command). Absent: unknown (JVM
     # runners; a case failed, skipped or unmeasured): never a share of a total. See `_family_times`.
     durations: dict[str, float] = field(default_factory=dict)
+    # runner ids (a parameter case's own) of tests that started a process whose coverage wasn't
+    # recorded (child_coverage): what they run there is unknown, so each runs on every change until
+    # a recording measures it whole
+    unrecorded: list[str] = field(default_factory=list)
+    # runner ids (a parameter case's own) of cases skipped at run time, a test some cases of which
+    # ran: a case that ran code before it skipped has coverage, yet what it tests never ran
+    skipped_cases: list[str] = field(default_factory=list)
+    # ... and of the cases that passed: one another runner passed is not skipped (`skipped_cases`)
+    passed_cases: set[str] = field(default_factory=set)
+    # what `durations` is computed from (`_record_times`), by runner: the ids it ran, by its listing
+    # (one per run: an id run in two binaries twice), and each passing run's time, by the id the run
+    # recorded. Kept so that shards' recordings merge into the times one run would give (#1232)
+    timing: dict[str, tuple[list[str], list[tuple[str, float]]]] = field(default_factory=dict)
+    # the part of `everywhere` that is fixture code every listed test used (an autouse session
+    # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
+    # every shard's tests used it too (#1232)
+    fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
+    # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
+    # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
+    # whose coverage tells no such file (any but pytest) has an empty set.
+    untested_files: dict[str, set[str]] = field(default_factory=dict)
+    # the repository files a line of which ran (raw: a child's function header too), any runner's
+    ran_files: set[str] = field(default_factory=set)
+
+
+def untested_everywhere(c: Collected) -> set[str]:
+    """The files every runner run measured and ran no line of (`Collected.untested_files`): a file
+    one of them didn't measure may run there unseen (a runner rooted elsewhere importing it, another
+    language's test starting it as a script)."""
+    sets = list(c.untested_files.values())
+    return set.intersection(*map(set, sets)) if sets else set()
 
 
 def _family_times(listed: list[str], measured) -> dict[str, float]:
@@ -132,6 +163,15 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
+def _record_times(out: Collected, runner: str, ran: list[str], measured) -> None:
+    """A runner's times into `out`: `durations` by `_family_times`, and what it was computed from."""
+    pairs = list(measured.items() if isinstance(measured, dict) else measured)
+    out.durations.update(_family_times(ran, pairs))
+    runs, times = out.timing.setdefault(runner, ([], []))
+    runs += ran
+    times += pairs
+
+
 def _tail(text: str, lines: int = 25) -> str:
     """A failed command's error output, short enough to log: its first error lines (the cause,
     which a long build prints early) and its last lines."""
@@ -144,17 +184,19 @@ def _tail(text: str, lines: int = 25) -> str:
 # -- detection ---------------------------------------------------------------------------------
 
 def _globs(value, i: int, key: str = "always") -> list[str]:
-    """A runner's `always` or `docs`: test-id patterns (fnmatch) as a list, or one as a string."""
+    """A runner's `always`, `docs` or `tests`: patterns (fnmatch) as a list, or one as a string."""
     value = [value] if isinstance(value, str) else value
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of test-id patterns")
+        what = "test-file patterns" if key == "tests" else "test-id patterns"
+        raise ValueError(f"{CONFIG}: runner {i}: `{key}` is a list of {what}")
     return value
 
 
 def runner_patterns(text: str, key: str) -> list[str]:
-    """Every runner's test-id patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
-    (tests every selection adds) or `docs` (tests that check the documentation written in the
-    code: added when a change touches a docstring or a comment). A malformed file or pattern raises
+    """Every runner's patterns under `key`, from the text of a `.auryn/tests.toml`: `always`
+    (tests every selection adds), `docs` (tests that check the documentation written in the
+    code: added when a change touches a docstring or a comment) or `tests` (the files that are a
+    runner's tests, for one whose test ids are files: a new or changed one runs itself). A malformed file or pattern raises
     ValueError: a safety rule is never dropped silently."""
     try:
         data = tomllib.loads(text)
@@ -466,13 +508,32 @@ def _parallel(fn, items: list, jobs: int, log=None, what: str = "tests") -> list
         return list(pool.map(run, items))
 
 
+# A runner id without its parameter case: the selection plugin's rule (`tests/[one]/test_x.py::test_x[1]`)
+_bare_id = auryn_select.bare
+
+
 def _wanted(tests: set[str] | None):
     """A filter on repository-relative runner ids: all of them (tests None), or those in `tests`,
-    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`)."""
+    a parametrized id (`f.py::test_x[1]`) matching its bare form (`f.py::test_x`), and a Python
+    file (`f.py`, which `tests-for` names when it can't tell its tests' ids), class (`f.py::TestX`)
+    or folder every Python test in it, as the selection plugin keeps them."""
     if tests is None:
         return lambda rid: True
-    bare = {test_impact._PARAMS.sub("", t) for t in tests}
-    return lambda rid: rid in tests or test_impact._PARAMS.sub("", rid) in bare
+    bare = {_bare_id(t) for t in tests}
+    # Python ids (`/` for a Windows `\`), and folders: matched as the plugin does. Other runners'
+    # ids match exactly or by their case only (a Go package doesn't select its tests).
+    py: set[str] = set()
+    for t in tests:
+        n = auryn_select.normalize(t)
+        path = n.split("::", 1)[0]
+        if path.endswith(".py") or ("::" not in n and "/" in n):
+            py |= {n, _bare_id(n)}
+
+    def want(rid: str) -> bool:
+        if rid in tests or _bare_id(rid) in bare:
+            return True
+        return bool(py) and rid.split("::", 1)[0].endswith(".py") and auryn_select.keeps(py, rid)
+    return want
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
@@ -497,6 +558,7 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
             r.jobs = jobs
         log(f"{r.describe()}")
         start = len(out.commands)
+        out.untested_files.setdefault(r.name, set())  # what it tells untested, if anything (its runner adds)
         try:
             {"pytest": _pytest, "go": _go, "cargo": _cargo, "jest": _jest, "vitest": _vitest,
              "maven": _jvm, "gradle": _jvm, "command": _command}[r.kind](repo_root, r, out, dry_run, log)
@@ -520,24 +582,6 @@ def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
             out.errors.append(f"{r.name}: the runner lists no tests")
     elif failed > max(5, listed // 2):
         out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
-
-
-# Loaded with `-p auryn_keep` for a subset run: keeps the collected tests whose id is in the file
-# $AURYN_KEEP_TESTS (exactly, or the test without its parameters).
-_KEEP_PLUGIN = """\
-import os, re
-_P = re.compile(r"\\[.*\\]$")
-def pytest_collection_modifyitems(config, items):
-    with open(os.environ["AURYN_KEEP_TESTS"]) as fh:
-        keep = {l.strip() for l in fh if l.strip()}
-    bare = {_P.sub("", k) for k in keep}
-    kept, dropped = [], []
-    for i in items:
-        (kept if i.nodeid in keep or _P.sub("", i.nodeid) in bare else dropped).append(i)
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
-    items[:] = kept
-"""
 
 
 # Loaded with `-p auryn_progress` into the pytest run, whose output is captured: writes a progress
@@ -606,6 +650,270 @@ def pytest_make_collect_report(collector):
 """
 
 
+# Loaded with `-p auryn_fixtures` into the test run: a fixture wider than a test (class, module,
+# package or session scope -- `setup_class`, `setup_module` and unittest's `setUpClass` are such
+# fixtures too) sets up once, inside the first test that needs it, and tears down inside the last.
+# Its setup and teardown run under a context of their own, `<that test>|fixture-<pid>-<n>`, and
+# $AURYN_FIXTURES_OUT.<pid> lists every test that used that instance of the fixture, for
+# test_impact.read_pytest_json to credit its lines to all of them: the fixtures the test resolved
+# (`item._request._fixture_defs`, through other fixtures too; else, its setup having failed, the
+# closure `item.fixturenames`), the one each overriding fixture overrides when it asks for its own
+# name, and the fixtures one asked for at run time (`request.getfixturevalue`) as it set up. Without
+# that file the context is read as the first test's own, as before.
+_FIXTURES_PLUGIN = """\
+import itertools, json, os
+import pytest
+_s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "deps": {}, "n": itertools.count()}
+def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=test`), while started
+    ctx = config.pluginmanager.getplugin("_cov_contexts")
+    if ctx is None:
+        return None
+    ctl = getattr(ctx, "cov_controller", None)  # pytest-cov 7; before, the plugin held the Coverage
+    if ctl is None:
+        ctl = getattr(config.pluginmanager.getplugin("_cov"), "cov_controller", None)
+        cov = getattr(ctx, "cov", None)
+    else:
+        cov = getattr(ctl, "cov", None)
+    return cov if ctl is None or getattr(ctl, "started", True) else None
+def _switch(config, context):
+    cov = _cov(config)
+    if cov is not None and context:
+        os.environ["AURYN_COV_CONTEXT"] = context  # a child process started now records under it
+        try:
+            cov.switch_context(context)
+        except Exception:  # coverage stopped already (session teardown): nothing to record
+            pass
+def _back(config):
+    _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
+def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
+    _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
+    os.environ["AURYN_COV_CONTEXT"] = _s["phase"]
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_setup(item):
+    _phase(item, "setup")
+    exc = (yield).excinfo
+    # a setup that failed (a fixture raising, or cached as raised) got only part of its fixtures; so
+    # did one a fixture skipped, unlike one a mark skipped before any fixture set up
+    _s["partial"] = exc is not None and (not isinstance(exc[1], pytest.skip.Exception) or _in_fixture(exc[2]))
+def _in_fixture(tb):
+    while tb is not None:
+        name = tb.tb_frame.f_code.co_filename.replace(os.sep, "/")
+        if name.endswith("/_pytest/fixtures.py"):
+            return True
+        tb = tb.tb_next
+    return False
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item):
+    _phase(item, "run")
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item):  # before any fixture tears down: those of the test are all up
+    _phase(item, "teardown")
+    _use(item)
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtest_logfinish(nodeid, location):
+    yield
+    _s["item"] = _s["phase"] = None
+def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
+    used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
+    by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}
+    if isinstance(used, dict):
+        todo = list(used.values())
+    else:
+        todo = [by_name[n][-1] for n in getattr(item, "fixturenames", ()) if by_name.get(n)]
+    seen = []
+    for d in todo:
+        while d is not None:
+            seen.append(d)
+            # one asking for its own name gets the fixture it overrides, one level up
+            defs = list(by_name.get(d.argname, ())) if d.argname in getattr(d, "argnames", ()) else []
+            i = next((k for k, x in enumerate(defs) if x is d), 0)
+            d = defs[i - 1] if i > 0 else None
+    return seen
+def _use(item):
+    active = _s["active"]
+    if not active:
+        return
+    for d in _defs(item):
+        ctx = active.get(id(d))
+        if ctx is not None:
+            _s["users"][ctx][1].add(item.nodeid)
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    # the request's scope: `parametrize(..., indirect=True, scope="module")` shares a function fixture
+    if getattr(request, "scope", fixturedef.scope) == "function" or _s["item"] is None or _cov(request.config) is None:
+        yield
+        return
+    config = request.config
+    ctx = "%s|fixture-%d-%d" % (_s["item"], os.getpid(), next(_s["n"]))
+    key = id(fixturedef)
+    def end():  # runs last of the fixture's finalizers: after its own teardown
+        if _s["active"].get(key) == ctx:
+            del _s["active"][key]
+        if _s["stack"] and _s["stack"][-1] == ctx:
+            _s["stack"].pop()
+            _back(config)
+    fixturedef.addfinalizer(end)
+    get = getattr(request, "getfixturevalue", None)
+    if get is not None:
+        def getfixturevalue(argname):  # asked for at run time, set up now or before: a dependency too
+            value = get(argname)
+            try:
+                dep = _s["active"].get(id(request._get_active_fixturedef(argname)))
+            except Exception:
+                dep = None
+            if dep is not None and dep != ctx:
+                _s["deps"].setdefault(ctx, set()).add(dep)
+            return value
+        request.getfixturevalue = getfixturevalue
+    if _s["stack"]:  # asked for while another fixture sets up: each of its users uses this one too
+        _s["deps"].setdefault(_s["stack"][-1], set()).add(ctx)
+    _s["stack"].append(ctx)
+    _switch(config, ctx)
+    try:
+        yield
+    finally:
+        _s["stack"].pop()
+        _back(config)
+    _s["active"][key] = ctx
+    _s["users"][ctx] = ("%s::%s" % (fixturedef.baseid, fixturedef.argname), {_s["item"]})
+    def begin():  # runs first: the teardown the fixture's own code does comes under its context
+        _s["stack"].append(ctx)
+        _switch(config, ctx)
+    fixturedef.addfinalizer(begin)
+def pytest_unconfigure(config):
+    if not _s["users"]:
+        return
+    users, grew = _s["users"], True
+    while grew:
+        grew = False
+        for parent, children in _s["deps"].items():
+            for child in children:
+                if parent in users and child in users and not users[parent][1] <= users[child][1]:
+                    users[child][1].update(users[parent][1])
+                    grew = True
+    with open(os.environ["AURYN_FIXTURES_OUT"] + "." + str(os.getpid()), "a") as fh:
+        for ctx, (fixture, tests) in _s["users"].items():
+            fh.write(json.dumps({"ctx": ctx, "fixture": fixture, "tests": sorted(tests)}) + "\\n")
+"""
+
+
+# Loaded with `-p auryn_children` into the test run, beside `auryn_childcov.py` (child_coverage) and a
+# `sitecustomize.py` that measures every Python the tests start under the test that started it.
+_CHILDREN_PLUGIN = """\
+import pytest
+import auryn_childcov
+def pytest_configure(config):
+    auryn_childcov.setup(config)
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    auryn_childcov.arm()
+def pytest_unconfigure(config):
+    auryn_childcov.write_started()
+"""
+
+# On $PYTHONPATH for the test run and every process it starts: runs the sitecustomize it hides (an
+# environment's own), then, in a process a test started, measures it (child_coverage.child_main).
+_SITECUSTOMIZE = """\
+import os, sys
+def _auryn():
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    ours = sys.modules.pop("sitecustomize", None)
+    hidden = [(i, p) for i, p in enumerate(sys.path) if os.path.realpath(os.path.abspath(p or os.curdir)) == here]
+    for i, _ in reversed(hidden):
+        del sys.path[i]
+    try:
+        import sitecustomize  # noqa: F401
+    except ImportError as e:
+        if getattr(e, "name", None) != "sitecustomize":
+            raise
+        sys.modules["sitecustomize"] = ours
+    finally:
+        for i, p in hidden:
+            sys.path.insert(i, p)
+    if os.environ.get("AURYN_COMPILED_OUT"):  # what a test compiles from source (source_compile)
+        try:
+            import auryn_srccompile
+            auryn_srccompile.setup()
+        except Exception:
+            pass
+    if os.environ.get("AURYN_COV_CHILD"):
+        try:
+            import auryn_childcov
+            auryn_childcov.child_main()
+        except Exception:
+            pass
+_auryn()
+del _auryn
+"""
+
+
+def _child_records(prefix: str) -> tuple[dict[tuple[str, int], int], dict[tuple[str, int], int]]:
+    """The children plugin's files -> ({(context, pid): children that pid started under it},
+    {(context, pid): children of that pid that saved their coverage under it})."""
+    started: dict[tuple[str, int], int] = defaultdict(int)
+    saved: dict[tuple[str, int], int] = defaultdict(int)
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    key = (rec["ctx"], int(rec["by"]))
+                    if "started" in rec:
+                        started[key] += int(rec["started"])
+                    else:
+                        saved[key] += 1
+    return started, saved
+
+
+def _unrecorded_children(started: dict[tuple[str, int], int], saved: dict[tuple[str, int], int],
+                         fixtures: dict[str, tuple[str, set[str]]], combined: bool = True) -> set[str]:
+    """The tests (pytest node ids) that started a Python process whose coverage didn't come back:
+    under a context of the test, fewer children of some process saved their coverage than it
+    started -- matched by the process that started them, so a Python started through a shell
+    (counted by no one) can't stand in for a lost one. A shared fixture's context is each of its
+    users'. Not `combined` (the children's data couldn't be folded into the run's): every test that
+    started one. `saved` is read before the children's data is combined (a child saves its data,
+    then says so): a child saving later, past the run, has its data left out, and counts as lost."""
+    out: set[str] = set()
+    for (ctx, by), n in started.items():
+        if not combined or saved.get((ctx, by), 0) < n:
+            out |= {ctx.rsplit("|", 1)[0]} | (fixtures[ctx][1] if ctx in fixtures else set())
+    return out
+
+
+def _combine_children(py: list[str], cwd: str, env: dict, data: str, timeout: int | None, log) -> bool:
+    """Fold into the run's data file the child processes' parallel data files pytest-cov left
+    (it combines those written before it ends; a child may outlive it). False if that failed."""
+    folder, base = os.path.split(data)
+    left = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.startswith(base + "."))
+    if not left:
+        return True
+    res = _sh(py + ["-m", "coverage", "combine", "--append", "-q", *left], cwd, env, timeout)
+    ok = res.returncode == 0 and not any(os.path.exists(f) for f in left)  # it skips a file it can't read
+    if not ok:
+        log(f"  couldn't combine the coverage of {len(left)} child processes ({_tail(res.stderr or res.stdout, 3)}): "
+            "the tests that started processes run on every change")
+    return ok
+
+
+def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
+    """The fixture plugin's files -> {fixture context: (the fixture, the tests that used it)}."""
+    out: dict[str, tuple[str, set[str]]] = {}
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    out[rec["ctx"]] = (rec["fixture"], set(rec["tests"]))
+    return out
+
+
 def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
     """A `--collect-only` run (seconds: it only imports the test modules) recording what each test
     module's import ran: (its coverage report, the modules first imported by each). (None, {}) if
@@ -650,6 +958,24 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
 
 
+def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
+    """source_compile's files -> {context: {file: lines of the functions compiled under it}}."""
+    out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + "."):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line)
+                    first, last = (int(n) for n in rec["lines"])
+                    out[str(rec["ctx"])][str(rec["file"])].update(range(first, last + 1))
+    return out
+
+
 def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
     """The plugin's files -> {test module: repo-relative files first imported while importing it}."""
     root = os.path.realpath(cwd) + os.sep
@@ -692,6 +1018,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
+        listed = list(ids)  # the whole suite, whichever of it runs
         out.listed += [_prefix(r.root, i) for i in ids]
         if r.subset:  # the asked-for tests that pytest lists
             ids = [i for i in ids if r.want(_prefix(r.root, i))]
@@ -701,12 +1028,16 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # A plugin keeps them, read from a file: thousands of ids on the command line would
             # pass the system's limit on arguments.
             keep = os.path.join(tmp, "tests.txt")
-            with open(keep, "w") as fh:
+            with open(keep, "w", encoding="utf-8", errors="surrogateescape") as fh:  # as the plugin reads it
                 fh.write("\n".join(ids))
-            with open(os.path.join(tmp, "auryn_keep.py"), "w") as fh:
-                fh.write(_KEEP_PLUGIN)
-            env["AURYN_KEEP_TESTS"] = keep
-            run = run + ["-p", "auryn_keep"]
+            # the plugin `tests-for --pytest-plugin` hands a CI job: one set of matching rules
+            shutil.copyfile(auryn_select.__file__, os.path.join(tmp, "auryn_select.py"))
+            env[auryn_select.ENV] = keep
+            # a listed case keeps every case of its test: the ids are the listing's, and a case's id
+            # may differ in the run (built from a set, a repr) -- its test is recorded whole
+            env[auryn_select.WHOLE_ENV] = "1"
+            env.pop(auryn_select.CASES_ENV, None)
+            run = run + ["-p", "auryn_select"]
         # pytest-xdist, if the project has it: the tests split across processes, one per CPU. Each
         # test's coverage is still its own; a worker's first test also gets the one-time setup
         # the process runs (more lines, never fewer: a little more selected, never less).
@@ -733,6 +1064,24 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             env.setdefault("AURYN_PROGRESS_EVERY", str(_every()))  # _env leaves ours out; a runner's own stays
             run = run + ["-p", "auryn_progress"]
         shutil.copyfile(coverage_reader.__file__, os.path.join(tmp, _READER))
+        # which tests used each fixture wider than a test: its setup is credited to all of them
+        with open(os.path.join(tmp, "auryn_fixtures.py"), "w") as fh:
+            fh.write(_FIXTURES_PLUGIN)
+        fixtures_out = os.path.join(tmp, "fixtures")
+        env["AURYN_FIXTURES_OUT"] = fixtures_out
+        run = run + ["-p", "auryn_fixtures"]
+        # what a test runs in a child process: measured there, under the test
+        shutil.copyfile(child_coverage.__file__, os.path.join(tmp, "auryn_childcov.py"))
+        for name, text in (("auryn_children.py", _CHILDREN_PLUGIN), ("sitecustomize.py", _SITECUSTOMIZE)):
+            with open(os.path.join(tmp, name), "w") as fh:
+                fh.write(text)
+        children_out = os.path.join(tmp, "children")
+        env["AURYN_COV_CHILD_OUT"] = children_out
+        run = run + ["-p", "auryn_children"]
+        # what a test compiles from source (torch.jit.script) runs no Python line: credited as run
+        shutil.copyfile(source_compile.__file__, os.path.join(tmp, "auryn_srccompile.py"))
+        compiled_out = os.path.join(tmp, "compiled")
+        env[source_compile.OUT] = compiled_out
         # what each test module's import runs: a short collect-only pass, beside the test run
         importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
         try:
@@ -744,7 +1093,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith(".coverage"):
+                    if f.startswith((".coverage", "fixtures.", "children.", "compiled.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -754,12 +1103,23 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"pytest exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         if not os.path.exists(data):
             raise ValueError(f"pytest wrote no coverage (is pytest-cov installed?): {_tail(res.stderr)}")
+        saved = _child_records(children_out)[1]  # before combining: see _unrecorded_children
+        combined = _combine_children(py, cwd, env, data, r.timeout, log)
         rep = _coverage_report(py, cwd, env, data, js, tmp, r.timeout, r.jobs or os.cpu_count() or 1)
         if rep.returncode != 0 or not os.path.exists(js):
             raise ValueError(f"coverage json failed: {_tail(rep.stderr or rep.stdout)}")
         imports, first = importing.result()
         every: dict[str, set[int]] = {}
-        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every), r.root)
+        users = _fixture_users(fixtures_out)
+        promoted: dict[str, set[int]] = {}
+        untested, ran = set(), set()
+        cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
+                                                   _compiled(compiled_out), untested, ran), r.root)
+        out.ran_files.update(_prefix(r.root, p) for p in ran)
+        out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
+        for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
+            out.fixture_everywhere.setdefault(p, set()).update(ls)
+        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)
@@ -786,7 +1146,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         times, base = _junit_times(junit), (r.root + "/" if r.root else "")
         measured = {rid: times[_junit_key(rid[len(base):])] for rid in cov
                     if rid.startswith(base) and _junit_key(rid[len(base):]) in times}
-        out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
+        _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
         ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
@@ -795,6 +1155,9 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 cov[u] = {}
         out.unmeasured += unmeasured
         out.measured += ran_ok
+        out.passed_cases |= set(measured)  # a case one runner skipped and another passed ran
+        out.skipped_cases = [i for i in out.skipped_cases + [_prefix(r.root, i) for i in _junit_skipped_cases(junit, cwd)]
+                             if i not in out.passed_cases]
         _merge_coverage(out.coverage, cov)  # another runner's run of the same test adds to it
         out.failed += failed
         _check_runs(r, len(ids), len(failed), out)
@@ -878,6 +1241,23 @@ def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
         outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
     return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
             sorted(rid for rid, skips in outcome.items() if False in skips))
+
+
+def _junit_skipped_cases(path: str, cwd: str) -> list[str]:
+    """pytest's junit report -> the ids of the parameter cases that didn't run (skipped, or
+    `xfail(run=False)`), as `_junit_skipped` reads an outcome."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    for case in ET.parse(path).iter("testcase"):
+        rid = _junit_module_id(case, cwd)
+        skip = case.find("skipped")
+        if rid is None or rid == test_impact._PARAMS.sub("", rid) or skip is None:
+            continue
+        if case.find("failure") is None and case.find("error") is None and (
+                skip.get("type") != "pytest.xfail" or (skip.get("message") or "").startswith("[NOTRUN]")):
+            out.append(rid)
+    return sorted(out)
 
 
 def _junit_failures(path: str, cwd: str) -> list[str]:
@@ -1011,7 +1391,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
-        out.durations.update(_family_times([_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured))
+        _record_times(out, r.name, [_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured)
         _check_runs(r, len(ids), failed, out)
 
 
@@ -1192,7 +1572,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(rid)
                 failed += 1
-        out.durations.update(_family_times([j[0] for j in jobs], measured))
+        _record_times(out, r.name, [j[0] for j in jobs], measured)
     _check_runs(r, len(jobs), failed, out)
 
 
@@ -1310,8 +1690,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
         # each passing file's own run time, as Jest reports it
-        out.durations.update(_family_times(ids, {rid: got[rid]["secs"] for rid in ids
-                                                 if not got[rid]["failed"] and got[rid]["secs"] is not None}))
+        _record_times(out, r.name, ids, {rid: got[rid]["secs"] for rid in ids
+                                                 if not got[rid]["failed"] and got[rid]["secs"] is not None})
         if res.returncode != 0 and not failed:  # e.g. a globalTeardown that threw: the run failed
             raise ValueError(f"jest exited with code {res.returncode} though every test file passed: "
                              f"{_tail(res.stderr or res.stdout)}")
@@ -1403,7 +1783,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
                 why = why or text
-    out.durations.update(_family_times(ids, measured))
+    _record_times(out, r.name, ids, measured)
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
     m = re.search(r"@vitest/coverage-(v8|istanbul)", why) if ids and failed == len(ids) else None
@@ -1456,7 +1836,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(full)
                 failed += 1
-    out.durations.update(_family_times([_prefix(r.root, i) for i in ids], measured))
+    _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
     _check_runs(r, len(ids), failed, out)

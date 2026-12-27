@@ -38,6 +38,24 @@ def _rdb_path_of(client) -> Path:
     return Path(_config_get(conn, "dir")) / _config_get(conn, "dbfilename")
 
 
+def _save(conn, wait: float = 120.0) -> None:
+    """``SAVE``, after any background save the server is already running: it refuses SAVE until that
+    one ends ("Background save already in progress"), and an automatic one (the server's ``save``
+    schedule) can start at any moment. A background save that ends first wrote an older state, so
+    this still saves after it."""
+    import time
+
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            conn.execute_command("SAVE")
+            return
+        except Exception as e:  # redis.ResponseError; the client library is the backend's
+            if "background save already in progress" not in str(e).lower() or time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+
 def export_graph(client, dest: str | Path) -> Path:
     """Snapshot the connected backend's graph(s) to a portable RDB at ``dest``.
 
@@ -46,7 +64,7 @@ def export_graph(client, dest: str | Path) -> Path:
     Works when the RDB is on the local filesystem (the embedded/local backend); for a remote server
     whose filesystem you can't reach, run ``BGSAVE`` on it and copy its ``dump.rdb`` directly."""
     conn = client.connection
-    conn.execute_command("SAVE")  # flush the in-memory graph to the RDB before copying
+    _save(conn)  # flush the in-memory graph to the RDB before copying
     src = _rdb_path_of(client)
     if not src.exists():
         raise FileNotFoundError(
