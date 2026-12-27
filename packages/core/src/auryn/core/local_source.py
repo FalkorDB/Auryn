@@ -307,9 +307,18 @@ class WorkingTreeSource(LocalDirectorySource):
             if rel and DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]):
                 yield rel
 
-    def head(self) -> str:
-        """The current HEAD commit sha -- the base a save-triggered resync diffs against."""
-        return self._repo().head.commit.hexsha
+    def head(self) -> str | None:
+        """The current HEAD commit sha -- the base a save-triggered resync diffs against -- or None
+        while HEAD has no commit (a new repository, an orphan branch). Only git's own answer for
+        that, exit code 1, gives None: a repository git refuses to read is still an error."""
+        import git
+
+        try:
+            return self._repo().git.rev_parse("--verify", "--quiet", "HEAD")
+        except git.GitCommandError as e:
+            if e.status != 1:
+                raise
+            return None
 
     def changed_since(self, base_commit: str, suffix: str) -> dict:
         """{modified, added, deleted, renamed} of `suffix` files that differ between
