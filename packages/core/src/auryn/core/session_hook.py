@@ -38,13 +38,15 @@ HOOK_EVENT = "SessionStart"
 HOOK_ARGS = ("hook", "session-start")
 
 
-def _git(cwd: Path, *args: str, errors: str = "strict") -> str | None:
-    """What git prints, None for nothing or an error. `errors` is for text that isn't UTF-8 (see bytes.decode).
-    Only git's own line end is cut off: a folder's name can end in a space, and without it the path is
-    another folder's."""
+def _git(cwd: Path, *args: str) -> str | None:
+    """What git prints, None for nothing or an error. It is read as a path is (os.fsdecode): on Windows as
+    UTF-8, which git prints there too (not the code page); elsewhere a name that isn't valid text keeps its
+    bytes. Only git's own line end is cut off: a folder's name can end in a space, and without it the path
+    is another folder's."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, errors=errors, timeout=3,
+            ["git", *args], cwd=cwd, capture_output=True, encoding=sys.getfilesystemencoding(),
+            errors="surrogateescape", timeout=3,
         )
     except Exception:
         return None
@@ -73,7 +75,12 @@ def repo_roots(cwd: Path) -> list[Path]:
 def _registrations() -> dict[Path, object]:
     """Every registered repo, keyed by its resolved directory."""
     from auryn.core.app_config import load_config
+    from auryn.core.home import home_dir
 
+    try:
+        home_dir()
+    except (RuntimeError, KeyError):  # no AURYN_HOME and no home folder to put ~/.auryn in: nothing registered
+        return {}
     by_dir = {}
     for reg in load_config().repos:
         try:
@@ -86,12 +93,19 @@ def _registrations() -> dict[Path, object]:
 def work_tree(cwd: Path) -> Path | None:
     """The folder to index for someone working in `cwd`: the top of its git work tree, or None outside
     one. Never the home directory: with dotfiles kept in git there, every folder below it that has no
-    repository of its own counts as part of that one."""
+    repository of its own counts as part of that one. On Windows Path.home raises without USERPROFILE;
+    HOME then names it, and with neither no work tree is told."""
     top = _git(cwd, "rev-parse", "--show-toplevel")
     if not top:
         return None
     root = Path(top).resolve()
-    return None if root == Path.home().resolve() else root
+    try:
+        home = Path.home().resolve()
+    except (RuntimeError, KeyError):
+        if not os.environ.get("HOME"):
+            return None  # it may be this one
+        home = Path(os.environ["HOME"]).resolve()
+    return None if root == home else root
 
 
 def _has_code_to_index(cwd: Path) -> bool:
@@ -108,8 +122,7 @@ def _has_code_to_index(cwd: Path) -> bool:
         return False
     if any(root in folder.parents and work_tree(folder) == root for folder in _registrations()):
         return False
-    # one old file name that isn't UTF-8 must not hide the others
-    tracked = (_git(root, "ls-files", "-z", errors="surrogateescape") or "").split("\0")
+    tracked = (_git(root, "ls-files", "-z") or "").split("\0")
     return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)
 
 
@@ -288,6 +301,18 @@ def event_cwd(data) -> Path:
     return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
+def read_stdin() -> str:
+    """What a hook was sent on stdin, '' for a terminal. The agents send UTF-8 on every OS, which on Windows
+    isn't the default encoding of sys.stdin (the code page would garble a folder named in another script), and
+    may put a byte order mark first."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is None:  # replaced by a text-only stream
+        return sys.stdin.read()
+    return stream.read().decode("utf-8-sig", errors="replace")
+
+
 def parse_event(stdin_text: str) -> dict:
     """The JSON object a hook was sent, {} for anything else. Cursor on Windows may put a byte order mark first."""
     try:
@@ -321,7 +346,7 @@ def session_start(stdin_text: str = "", agent: str | None = None) -> str:
 def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook session-start`: always exits 0."""
     try:
-        text = sys.stdin.read() if not sys.stdin.isatty() else ""
+        text = read_stdin()
     except Exception:
         text = ""
     out = session_start(text, agent)

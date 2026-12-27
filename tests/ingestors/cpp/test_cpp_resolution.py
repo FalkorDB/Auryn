@@ -872,9 +872,7 @@ def test_callable_locations_flag_callables_with_bodies_in_several_files():
 
 def test_unnamed_array_declaration_and_named_definition_are_one_node():
     nodes, _ = _resolve({
-        "s.hpp": "constexpr int N = 3; void f(int [N]);",
-        "s.cpp": '#include "s.hpp"\nvoid f(int values[N]) {}\n',
+        "s.hpp": "constexpr int N = 3; void f(int [N]); void g(void (*cb)(int [3]));",
+        "s.cpp": '#include "s.hpp"\nvoid f(int values[N]) {}\nvoid g(void (*cb)(int values[3])) {}\n',
     })
-    (fn,) = _nodes(nodes, "Function")
-    assert fn.properties["defined"] is True
-
+    assert [fn.properties["defined"] for fn in _nodes(nodes, "Function")] == [True, True]

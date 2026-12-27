@@ -230,6 +230,13 @@ def test_an_unknown_receiver_is_not_linked_to_a_built_ins_name_or_an_unfit_metho
     _check(falkordb_connection, tmp_path, {"a.ts": f"export function go(x) {{ {call}; }}\n", "s.ts": _STORE}, set())
 
 
+@pytest.mark.parametrize("call", ["x.then()", "x.catch()", "x.finally()"])
+def test_a_promise_callback_left_out_is_still_a_built_ins_call(tmp_path, falkordb_connection, call):
+    # Review (#1267): the Promise callbacks are optional, so `p.then()` is a built-in's call too
+    tasks = "export class Task {\n  then() {}\n  catch() {}\n  finally() {}\n}\n"
+    _check(falkordb_connection, tmp_path, {"a.ts": f"export function go(x) {{ {call}; }}\n", "t.ts": tasks}, set())
+
+
 @pytest.mark.parametrize("receiver, call, method", [
     ("x", "x.get('k', 1)", "get(key,fallback)"),  # no built-in `get` takes two arguments
     ("x", "x.parse(1)", "parse(s)"), ("x", "x.frob(1)", "frob(a,b)"), ("x", "x.frob(...x)", "frob(a,b)"),
