@@ -18,6 +18,8 @@ _BASE = {
     "c/c.go": "package c\n\nfunc Unrelated() { helper(1) }\n",  # another package's helper is never bound
 }
 _HELPER = "package a\n\nfunc helper(x %s) {}\n"
+_NO_MODULE = 'package a\n\nimport "b"\n\ntype E struct{ b.O }\n\nfunc Go(o b.O) { o.Run(1) }\n'
+_USES_T = "package a\n\nfunc Go(t T) { t.Frob(1) }\n"
 _OWNER = "package a\n\ntype Owner struct{ v %s }\n"
 _B_FULL = "package b\n\ntype O struct{}\n\nfunc (o O) Run(x int) {}\n\nfunc Build(x int) {}\n"
 
@@ -49,6 +51,13 @@ _CASES = {
         {"a/t.go": None, "a/h2.go": "package a\n\ntype T interface{ Frob(x uintptr) }\n"},
         {"a/t.go": None, "a/h2.go": "package a\n\ntype T interface{ Frob(x uintptr) }\n",
          "a/h1.go": "package a\n\ntype T interface{ Frob(x int) }\n"}),
+    # another kind (or arity) is another type id: `T` now means the struct, which has no Frob
+    "build-tagged twin type of another kind": (
+        {"a/t.go": None, "a/a.go": _USES_T, "a/h2.go": "package a\n\ntype T interface{ Frob(x int) }\n"},
+        {"a/t.go": None, "a/a.go": _USES_T, "a/h2.go": "package a\n\ntype T interface{ Frob(x int) }\n",
+         "a/h1.go": "package a\n\ntype T struct{}\n"}),
+    "package of a project without go.mod": (
+        {"go.mod": None, "b/b.go": None, "a/a.go": _NO_MODULE}, {"go.mod": None, "b/b.go": _B_FULL, "a/a.go": _NO_MODULE}),
     # resolved to itself (no edge) until the twin came
     "twin of a function that calls its own name": (
         {"a/h2.go": "package a\n\nfunc helper(x uintptr) { helper(1) }\n"},
@@ -65,7 +74,7 @@ def test_an_untouched_file_binds_what_appears_elsewhere(case, tmp_path, falkordb
     repo = GitRepo.init(tmp_path / "repo")
 
     def commit(changes: dict) -> str:
-        for path in repo.root.rglob("*.go"):
+        for path in [*repo.root.rglob("*.go"), *repo.root.glob("go.mod")]:
             path.unlink()
         return repo.write({p: t for p, t in {**_BASE, **changes}.items() if t is not None}).commit(case)
 

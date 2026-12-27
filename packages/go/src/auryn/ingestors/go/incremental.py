@@ -143,7 +143,8 @@ def _go_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_
       (resolution._func_unresolved_refs, core RESOLUTION_REFS);
     * a call takes the first of a package's same-named definitions in id order (build-tagged twins with
       different signatures: `open(fd int)`, `open(fd uintptr)`), so a new one can take over the callers
-      of the one in use, and the calls that definition makes to its own name;
+      of the one in use, and the calls that definition makes to its own name. A type's twin of another
+      kind or arity likewise takes over what names the type or calls its methods;
     * a package that comes or goes turns every unresolved reference to it from external to dropped, or
       back. (What it defined and was used is the standard closure's: those callers have an edge.)
 
@@ -153,9 +154,9 @@ def _go_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_
         writer, "MATCH (f:File)-[:DEFINES]->(n) WHERE f.id IN $fids RETURN DISTINCT n.id",
         {"fids": sorted(file_ids)}, "fids")}
 
-    # Each definition: (the ids it could have, its package, the name a reference records, and for a
-    # callable its (label, the owners it could have, simple name)). See _go_method_candidate_ids on a method's.
-    defined: list[tuple[list[str], str, str, tuple[str, list[str], str] | None]] = []
+    # Each definition: (the ids it could have, its package, the name a reference records, and its (owner's
+    # relationship, the owners it could have, simple name)). See _go_method_candidate_ids on a method's.
+    defined: list[tuple[list[str], str, str, tuple[str, list[str], str]]] = []
     packages: set[str] = set()
     left: set[str] = set()  # packages an emit file was part of and no emit file is now
     for rf in raws:
@@ -168,16 +169,16 @@ def _go_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_
         for fn in rf.functions:
             ptypes = [p.type for p in fn.parameters]
             if fn.receiver is None:
-                defined.append(([ids.function_id(pid, fn.name, ptypes)], pid, fn.name, ("Function", [pid], fn.name)))
+                defined.append(([ids.function_id(pid, fn.name, ptypes)], pid, fn.name, ("HAS_FUNCTION", [pid], fn.name)))
             else:
                 tids = _go_receiver_type_ids(pid, fn.receiver)
                 defined.append(([ids.method_id(tid, fn.name, ptypes) for tid in tids], pid,
-                                f"{fn.receiver.type_name}.{fn.name}", ("Method", tids, fn.name)))
+                                f"{fn.receiver.type_name}.{fn.name}", ("HAS_METHOD", tids, fn.name)))
         for t in rf.types:
             tid = ids.type_id(pid, t.kind, t.name, t.type_parameters)
-            defined.append(([tid], pid, t.name, None))
+            defined.append(([tid], pid, t.name, ("HAS_TYPE", [pid], t.name)))
             defined.extend(([ids.method_id(tid, m.name, [p.type for p in m.parameters])], pid, f"{t.name}.{m.name}",
-                            ("Method", [tid], m.name)) for m in t.methods)
+                            ("HAS_METHOD", [tid], m.name)) for m in t.methods)
     left -= packages
     new = [d for d in defined if known.isdisjoint(d[0])]
     if new:  # new to these files, but another may define it, or did until this resync: a moved symbol
@@ -207,7 +208,7 @@ def _go_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_
         writer, proj_id, {resolution.ref_key(import_paths[pid], name) for _, pid, name, _ in new},
         {resolution.ref_key(ip, "") for ip in changed_packages},
         labels=("Function", "Method", "Struct", "Interface", "TypeAlias"))
-    return out | _go_twin_files(writer, proj_id, [callable_ for *_, callable_ in new if callable_])
+    return out | _go_twin_files(writer, proj_id, [place for *_, place in new])
 
 
 def _packages_only_in(writer: GraphWriter, file_ids) -> dict[str, str]:
@@ -222,24 +223,24 @@ def _packages_only_in(writer: GraphWriter, file_ids) -> dict[str, str]:
     return {pid: ip for (pid, ip), fids in definers.items() if fids <= set(file_ids)}
 
 
-def _go_twin_files(writer: GraphWriter, proj_id: str, callables) -> set[str]:
-    """Files that define, or call, a function or method with the package (or type) and name of one of
-    `callables` (label, possible owner ids, name)."""
-    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+def _go_twin_files(writer: GraphWriter, proj_id: str, places) -> set[str]:
+    """Files that define, name or call a definition with the owner and name of one of `places` (owner's
+    relationship, possible owner ids, name), or call a method of such a type."""
+    twins: set[str] = set()
+    for rel in ("HAS_FUNCTION", "HAS_METHOD", "HAS_TYPE"):
+        new = {(owner, name) for r, owners, name in places if r == rel for owner in owners}
+        if new:
+            twins |= {str(nid) for owner, name, nid in ro_rows_chunked(
+                writer, f"MATCH (o:{SHARED_NODE_LABEL}) WHERE o.id IN $owners MATCH (o)-[:{rel}]->(n) "
+                "WHERE n.name IN $names RETURN o.id, n.name, n.id",
+                {"owners": sorted({owner for owner, _ in new}), "names": sorted({name for _, name in new})}, "owners")
+                if (owner, name) in new}
     out: set[str] = set()
-    for label, rel in (("Function", "HAS_FUNCTION"), ("Method", "HAS_METHOD")):
-        new = {(owner, name) for lb, owners, name in callables if lb == label for owner in owners}
-        if not new:
-            continue
-        twins = {str(nid) for owner, name, nid in ro_rows_chunked(
-            writer, f"MATCH (n:{label}) WHERE n.name IN $names AND n.id >= $lo AND n.id < $hi "
-            f"MATCH (o)-[:{rel}]->(n) RETURN o.id, n.name, n.id",
-            {"names": sorted({name for _, name in new}), "lo": lo, "hi": hi}, "names") if (owner, name) in new}
-        for path in ("(f:File)-[:DEFINES]->(n)", "(f:File)-[:DEFINES]->()-[:CALLS]->(n)") if twins else ():
-            out |= {str(f) for (f,) in ro_rows_chunked(
-                writer, f"MATCH (n:{label}) WHERE n.id IN $ids MATCH {path} RETURN DISTINCT f.id",
-                {"ids": sorted(twins)}, "ids")}
-    return {f for f in out if f.startswith(lo)}  # a caller in another project isn't this sync's
+    for path in ("(n)", "()-[:CALLS|DEPENDS_ON|EMBEDS]->(n)", "()-[:CALLS]->()<-[:HAS_METHOD]-(n)") if twins else ():
+        out |= {str(f) for (f,) in ro_rows_chunked(
+            writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids MATCH (f:File)-[:DEFINES]->{path} "
+            "RETURN DISTINCT f.id", {"ids": sorted(twins)}, "ids")}
+    return {f for f in out if f.startswith(proj_id + "/")}  # a caller in another project isn't this sync's
 
 
 def _module_map(writer: GraphWriter, proj_id: str) -> dict[str, str]:

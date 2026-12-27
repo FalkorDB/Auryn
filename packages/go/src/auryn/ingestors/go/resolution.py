@@ -471,12 +471,18 @@ class _Resolver:
 
     def expected_import_path(self, qualifier: str, import_paths: dict) -> str | None:
         """The import path of the project package a qualifier names, or WOULD name: an imported path
-        inside one of the project's modules counts though no file of that package exists yet."""
+        inside one of the project's modules counts though no file of that package exists yet. Without a
+        go.mod a package's path is its directory, so any path but a host's (`x.org/y`) or the standard
+        library's could be one."""
         ip = self.ip_for_qualifier(qualifier, import_paths)
         written = import_paths.get(qualifier)
-        if ip is None and written and any(written == m or written.startswith(m + "/") for m in self.module_paths):
-            return written
-        return ip
+        if ip is not None or not written:
+            return ip
+        if self.module_paths:
+            ours = any(written == m or written.startswith(m + "/") for m in self.module_paths)
+        else:
+            ours = "." not in written.split("/", 1)[0] and _go_origin(written) != "stdlib"
+        return written if ours else None
 
     def resolve_type_ref(self, ref: str, from_import_path: str, import_paths: dict) -> _Type | None:
         """A "Name" (same-package only) or "pkg.Name" (cross-package via the import block) ref -> a
