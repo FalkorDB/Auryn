@@ -1,8 +1,9 @@
 """The .NET side of the `dotnet` runner (test_collect). Coverage comes from Microsoft's own
-`dotnet-coverage` tool: it instruments the project's assemblies (`dotnet-coverage instrument`, which
-needs no profiler, so it works on every platform the SDK runs on), each test class runs under
-`dotnet-coverage collect`, and its report is converted to Cobertura (`dotnet-coverage merge -f
-cobertura`), which Auryn reads like any other runner's. The tool is the one on PATH, else a pinned
+`dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`;
+on Windows `collect`'s profiler instruments them as they load instead), each test class runs under
+`dotnet-coverage collect`, and each class's report is
+converted to Cobertura (`dotnet-coverage merge -f cobertura`), which Auryn reads like any other
+runner's. The tool is the one on PATH, else a pinned
 version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-coverage`.
 """
 
@@ -89,7 +90,8 @@ def instrument(tool: str, files: list[str], backups: str, env: dict[str, str]) -
 
 
 def restore(backups: str) -> None:
-    """Puts back every assembly `instrument` replaced (its backups.txt), last first."""
+    """Puts back every assembly `instrument` replaced (its backups.txt), last first, and removes the
+    `.orig` copies `dotnet-coverage instrument` leaves beside them."""
     index = os.path.join(backups, "backups.txt")
     if not os.path.exists(index):
         return
@@ -97,6 +99,16 @@ def restore(backups: str) -> None:
         pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
     for backup, original in reversed(pairs):
         shutil.copyfile(backup, original)
+        if os.path.exists(original + ".orig"):
+            os.remove(original + ".orig")
+
+
+def static_instrumentation() -> bool:
+    """Whether the assemblies are instrumented beforehand (`dotnet-coverage instrument`): everywhere
+    but Windows. It needs no profiler, which `dotnet-coverage` ships for neither arm64 Linux nor arm64
+    macOS, and it covers optimized builds too. On Windows, statically instrumented assemblies report
+    nothing, so `collect`'s profiler instruments them as they load (an optimized one is skipped)."""
+    return os.name != "nt"
 
 
 # -- the test applications ------------------------------------------------------------------------

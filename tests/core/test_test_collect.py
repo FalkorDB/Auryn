@@ -2490,6 +2490,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # one filtered out here, one skipped, one with a skipped case
     assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
+    assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
@@ -2508,6 +2509,7 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     def fake(cmd, **kw):  # dotnet-coverage instrument <file>: rewrites it and its symbols in place
         calls.append(cmd)
         for f in (cmd[-1], cmd[-1][:-4] + ".pdb"):
+            shutil.copyfile(f, f + ".orig")  # as the real tool leaves them
             with open(f, "ab") as fh:
                 fh.write(b"+probes")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -2522,6 +2524,7 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     dotnet_tools.restore(str(backups))
     assert (a.read_bytes(), b.read_bytes(), c.read_bytes()) == (b"lib", b"lib", b"other")
     assert [f.with_suffix(".pdb").read_bytes() for f in (a, b, c)] == [b"lib.pdb", b"lib.pdb", b"other.pdb"]
+    assert not list(tmp_path.rglob("*.orig"))
 
 
 def test_dotnet_coverage_tool_on_path_wins(tmp_path):

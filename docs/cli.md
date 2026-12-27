@@ -512,7 +512,9 @@ built application with `--filter-class`, the project's own `TestingPlatformComma
 `args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
 [`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
 the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
-symbols, a `.pdb`), which needs no profiler and so works on every platform the SDK runs on. Each class
+symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS). On Windows,
+`collect`'s profiler instruments the assemblies as they load instead, and it skips optimized ones, so
+record a Debug build there. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Cobertura (`dotnet-coverage merge -f cobertura`). The tool is the `dotnet-coverage` on
 `PATH`, else a pinned version that `dotnet tool install` puts in `~/.auryn/cache/dotnet-coverage` once.
