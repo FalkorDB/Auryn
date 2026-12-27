@@ -661,12 +661,12 @@ def _qualified_type(written: str, cal: _Callable, imports: dict[str, str], proje
     """The project type `Outer.Inner` or `model.Client` means: a member of what `Outer` means there, else the one
     of that full name."""
     first, *rest = written.split(".")
-    found = _call_type(first, cal, imports, project)
-    if found is None:
+    if first not in imports and (first[:1].islower() or first not in project.type_index):  # a package
         named = [t for t in project.type_index.get(rest[-1], ()) if _qualified_name(t, project.type_by_id) == written]
         return _resolve_target(rest[-1], {rest[-1]: named}, cal.package, cal.module)
-    if first in _KOTLIN_BUILTINS and first not in imports and found.package != cal.package:
-        return None  # another package's `Map` isn't the one every file sees
+    found = _call_type(first, cal, imports, project)
+    if found is None or first in _KOTLIN_BUILTINS and first not in imports and found.package != cal.package:
+        return None  # a library's; another package's `Map` isn't the one every file sees
     for name in rest:
         found = next(iter(_member_types_of(found, name, project)), None)
         if found is None:

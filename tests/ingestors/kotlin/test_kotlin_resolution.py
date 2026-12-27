@@ -757,11 +757,13 @@ def test_the_first_name_of_a_qualified_receiver_type_decides():
         "p/Map.kt": "package p\nclass Map" + entry, "p/Use.kt": "package p\nfun own(e: Map.Entry) { e.close() }\n",
         "x/Use.kt": "package x\nfun builtin(e: Map.Entry<String, Int>) { e.close() }\n",
         "s/Outer.kt": "package shadow.vendor\nclass Outer" + entry,
-        "u/Use.kt": "package u\nfun full(e: vendor.Outer.Entry) { e.close() }\n",
+        "u/Use.kt": "package u\nfun full(e: vendor.Outer.Entry) { e.close() }\nfun own(e: shadow.vendor.Outer.Entry) { e.close() }\n",
+        "o/shadow.kt": "package other\nclass shadow\n", "Outer.kt": "class Outer" + entry,  # neither is meant anywhere
         "v/Use.kt": "package v\nimport vendor.Outer\nfun imported(e: Outer.Entry) { e.close() }\n",
     })
     assert sorted((f.split("(")[0], t) for f, t in _edges(edges, "CALLS")) == [
         ("p.fn.own", "p.class.map.class.entry.method.close()"), ("u.fn.full", "extern://kotlin/vendor.Outer.Entry#close"),
+        ("u.fn.own", "shadow.vendor.class.outer.class.entry.method.close()"),
         ("v.fn.imported", "extern://kotlin/vendor.Outer.Entry#close"),
         ("x.fn.builtin", "extern://kotlin/kotlin.collections.Map.Entry#close")]
 
