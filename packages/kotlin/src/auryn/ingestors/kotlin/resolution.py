@@ -23,16 +23,18 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
-from auryn.ingestors.kotlin.raw_model import SPREAD, RawFile, RawFunction, RawType
+from auryn.ingestors.kotlin.raw_model import RawCall, RawFile, RawFunction, RawType
 
 # `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
 _FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
+# the packages every Kotlin file imports: `kotlin.collections.List` is `List`
+_KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?:(?:annotation|collections|comparisons|io|ranges|sequences|text)\.)?(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUALIFIED_RE = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
@@ -109,14 +111,30 @@ class _Candidate(NamedTuple):
     package: str
     module: str
     raw: RawFunction
-    required: int  # parameters a call can't leave out
+    required: int | None  # parameters a call can't leave out; None = not known
 
 
-def _same_signature(m: RawFunction, declared: list[RawFunction]) -> list[RawFunction]:
-    """The functions of `declared` that `m` can override or be the `actual` of: its name and parameter
-    types; when no types match as written (`T` in a generic base), its name and parameter count."""
-    same = [d for d in declared if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)]
-    return [d for d in same if [p.type for p in d.parameters] == [p.type for p in m.parameters]] or same
+def _spelled(type_text: str | None) -> str:
+    """A type as written, without the spaces and the default-import package (`kotlin.`,
+    `kotlin.collections.`, ...) that don't change what it means."""
+    return "".join(_KOTLIN_PREFIX_RE.sub("", type_text or "").split())
+
+
+def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Iterable[str] = ()) -> list[RawFunction]:
+    """The functions of `declared` that `m` can override or be the `actual` of: its name and its parameter
+    types (_spelled), where one that mentions a type variable of the base (`generics`) matches any. An
+    exact match comes first: then a generic one is another overload's."""
+    shaped = [d for d in declared if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)]
+    exact = [d for d in shaped if all(_spelled(theirs.type) == _spelled(ours.type)
+                                      for theirs, ours in zip(d.parameters, m.parameters))]
+    return exact or [d for d in shaped
+                     if all(_spelled(theirs.type) == _spelled(ours.type) or not set(generics).isdisjoint(_referenced_names(theirs.type))
+                            for theirs, ours in zip(d.parameters, m.parameters))]
+
+
+# A lookup of _Defaults that asks for others as it goes: it yields `(m, owner)` for the defaults the
+# nearest declarations of `m` above `owner` have, is sent them, and returns its own answer (_Defaults._run).
+_Steps = Generator[tuple[RawFunction, _Entry], list[bool] | None, list[bool] | None]
 
 
 class _Defaults:
@@ -126,6 +144,7 @@ class _Defaults:
     def __init__(self, raw_files: list[RawFile], type_index: dict[str, list[_Entry]]) -> None:
         self._type_index = type_index
         self._keys: dict[int, tuple[str, ...]] = {}  # id(RawType) -> its package and enclosing type names
+        self._above: dict[tuple, list[bool] | None] = {}  # _look_above's answers, by type and signature
         # what the `expect` type of that key declares; under the package alone, the `expect` functions
         self._expected: dict[tuple[str, ...], list[RawFunction]] = defaultdict(list)
         for rf in raw_files:
@@ -140,15 +159,41 @@ class _Defaults:
         for nested in rt.nested_types:  # only the outermost type of an `expect` one says so
             self._add(nested, (*key, nested.name), expected)
 
-    def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int:
-        """How many arguments a call of `m` must pass: 0 when the declaration that would say isn't in
+    def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int | None:
+        """How many arguments a call of `m` must pass; None when the declaration that would say isn't in
         the project."""
-        inherited = self._inherited(m, owner, package, frozenset())
+        inherited = self._run(self._inherited(m, owner, package))
         if inherited is None:
-            return 0
+            return None
         return sum(not (p.is_vararg or p.has_default or d) for p, d in zip(m.parameters, inherited))
 
-    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str, seen: frozenset[str]) -> list[bool] | None:
+    def _run(self, steps: _Steps) -> list[bool] | None:
+        """Runs `steps` to its answer, looking up each `(m, owner)` it asks for as _look_above would
+        answer it: once per type and signature, a cycle back to one still being looked up finds None.
+        An explicit stack, not recursion: a hierarchy thousands of levels deep is walked as well."""
+        stack: list[tuple[tuple | None, _Steps]] = [(None, steps)]
+        answer: list[bool] | None = None
+        while True:
+            key, top = stack[-1]
+            try:
+                m, owner = top.send(answer)
+            except StopIteration as done:
+                stack.pop()
+                answer = done.value
+                if key is not None:
+                    self._above[key] = answer
+                if not stack:
+                    return answer
+                continue
+            key = (id(owner.raw_type), m.name, tuple(p.type for p in m.parameters))
+            if key in self._above:
+                answer = self._above[key]
+            else:
+                self._above[key] = None  # what a cycle back here finds
+                stack.append((key, self._look_above(m, owner)))
+                answer = None
+
+    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str) -> _Steps:
         """For each parameter of `m`, whether the declarations it overrides or is the `actual` of give it
         a default; None when one of them isn't in the project."""
         out = [False] * len(m.parameters)
@@ -161,30 +206,29 @@ class _Defaults:
             elif not expected or (m.kind != "CONSTRUCTOR" and not overrides):
                 return None  # (an unmatched constructor is one the `expect` class doesn't have: its own defaults)
         if overrides:
-            bases = self._overridden(m, owner, seen)
+            bases = yield m, owner  # the defaults the nearest declarations of `m` above `owner` have
             if bases is None:
                 return None
             out = [a or b for a, b in zip(out, bases)]
         return out
 
-    def _overridden(self, m: RawFunction, owner: _Entry, seen: frozenset[str]) -> list[bool] | None:
+    def _look_above(self, m: RawFunction, owner: _Entry) -> _Steps:
         """The defaults the nearest declarations of `m` above `owner` have; None when there is none in the
-        project, or it overrides one that isn't."""
+        project, or it overrides one that isn't. Looked up once per type, however many paths lead to it."""
         out: list[bool] | None = None
-        seen = seen | {owner.type_id}  # a cycle (or a base that shares its subtype's name) stops
         for name in (owner.raw_type.superclass, *owner.raw_type.interfaces):
             base = _resolve_target(name, self._type_index, owner.package, owner.module)
-            if base is None or base.type_id in seen:
+            if base is None or base.type_id == owner.type_id:
                 continue
-            matches = _same_signature(m, base.raw_type.methods)
+            matches = _same_signature(m, base.raw_type.methods, base.raw_type.type_parameters)
             if not matches:
-                found = self._overridden(m, base, seen)
+                found = yield m, base
                 if found is None:
                     continue  # this supertype doesn't declare it: another one does
             else:
                 found = _merge_defaults([False] * len(m.parameters), matches)
                 for match in matches:
-                    above = self._inherited(match, base, base.package, seen)
+                    above = yield from self._inherited(match, base, base.package)
                     if above is None:
                         return None
                     found = [a or b for a, b in zip(found, above)]
@@ -538,31 +582,46 @@ def _depends_on(from_label: str, from_id: str, type_texts, type_index, from_pack
 
 def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
     """The candidates a call passing `args` arguments can reach, counting defaults and `vararg`. All of
-    them when the count isn't known."""
+    them when the count isn't known; a spread array only fills a `vararg`."""
     if args is None:
         return candidates
-    if args == SPREAD:
-        return [c for c in candidates if any(p.is_vararg for p in c.raw.parameters)]
-    return [c for c in candidates if c.required <= args
+    if args < 0:
+        return [c for c in candidates if (c.required or 0) <= ~args and any(p.is_vararg for p in c.raw.parameters)]
+    return [c for c in candidates if (c.required or 0) <= args
             and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
 
-def _pick(candidates: list[_Candidate], args: int | None) -> str:
-    """The owner with the smallest id; of its overloads, an exact match before one that needs a default
-    or a `vararg` (Kotlin's own order), then the smallest id. Another owner's exact match means nothing."""
+def _pick(candidates: list[_Candidate], call: RawCall) -> str:
+    """The owner with the smallest id; of its overloads, one without a `vararg` first, then the one that
+    leaves out the fewest defaults (Kotlin's own order), then the smallest id. One that leaves out a
+    parameter not known to have a default comes last. Another owner's exact match means nothing.
+
+    Arguments without a name never fill a parameter after the `vararg`. With a named one or a trailing
+    lambda, which parameters are filled isn't worked out, only how many can be."""
     owner = min(candidates, key=lambda c: c.id).owner_id
-    return min((c for c in candidates if c.owner_id == owner), key=lambda c: (
-        any(p.is_vararg for p in c.raw.parameters), args is not None and len(c.raw.parameters) != args, c.id)).id
+
+    def rank(c: _Candidate):
+        size = len(c.raw.parameters)
+        vararg = next((i for i, p in enumerate(c.raw.parameters) if p.is_vararg), size)
+        after = max(0, size - vararg - 1)
+        given = size if call.args is None else ~call.args if call.args < 0 else call.args
+        if call.named or call.args is None:
+            omitted = max(0, vararg + after - given)
+        else:
+            omitted = max(0, vararg - given) + after
+        return omitted > 0 and c.required is None, vararg < size, omitted, size != call.args, c.id
+
+    return min((c for c in candidates if c.owner_id == owner), key=rank).id
 
 
-def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:
+def _pick_scoped(candidates: list[_Candidate], cal: _Callable, call: RawCall) -> str:
     """Module/package-biased pick for method/function candidates: a candidate from the referrer's own
     module+package wins, then same-package, then same-module, then anywhere -- keeps two modules' same-named, same-package callables from
     cross-binding (the callable analog of _resolve_target's bias)."""
     same_mod_pkg = [c for c in candidates if c.module == cal.module and c.package == cal.package]
     same_pkg = [c for c in candidates if c.package == cal.package]
     same_mod = [c for c in candidates if c.module == cal.module]
-    return _pick(same_mod_pkg or same_pkg or same_mod or candidates, args)
+    return _pick(same_mod_pkg or same_pkg or same_mod or candidates, call)
 
 
 def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
@@ -661,14 +720,14 @@ def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _P
         # `target.name`: a nested class called like an alias is neither the alias's name nor `simple`
         ctors = _constructors(target, _taking(project.method_index.get(target.name, []), call.args))
         if ctors:
-            return "local", _pick(ctors, call.args), "Method", {}
+            return "local", _pick(ctors, call), "Method", {}
     functions = [c for c in _taking(project.function_index.get(simple, []), call.args) if c.package == owner]
     if functions:
-        return "local", _pick_scoped(functions, cal, call.args), "Function", {}
+        return "local", _pick_scoped(functions, cal, call), "Function", {}
     members = [c for c in methods
                if _qualified_name(project.type_by_id[c.owner_id], project.type_by_id) == owner]
     if members:
-        return "local", _pick_scoped(members, cal, call.args), "Method", {}
+        return "local", _pick_scoped(members, cal, call), "Method", {}
     segments = owner.split(".")
     while segments and segments[-1][:1].isupper():  # `p.Obj.member`: the package is `p`
         segments.pop()
@@ -691,7 +750,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     name = call.name
     recv = call.receiver
     function_index = project.function_index
-    methods = _taking(project.method_index.get(name, []), call.args)
+    callables = _taking(project.method_index.get(name, []), call.args)
+    methods = [c for c in callables if c.raw.kind != "CONSTRUCTOR"]
 
     if recv is None:
         if not call.chained:
@@ -700,38 +760,38 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             if _FUNCTION_TYPE_RE.match(member_types.get(name, "")):
                 own = [c for c in methods if c.owner_id == cal.owner_type_id]
                 if own and all(p.name != name for p in cal.raw.parameters):
-                    return "local", _pick(own, call.args), "Method", {}
+                    return "local", _pick(own, call), "Method", {}
                 return None
             # an imported name means the import, unless a member in scope has the name.
             if name in imports:
                 near = _member_in_scope(methods, cal, imports, project)
                 if near:
-                    return "local", _pick(near, call.args), "Method", {}
+                    return "local", _pick(near, call), "Method", {}
                 if _holds_function(name, cal, imports, project):
                     return None
                 return _resolve_imported(call, cal, imports, project)
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
         target = _resolve_target(name, project.type_index, cal.package, cal.module)
         if target is not None:
-            ctors = _constructors(target, methods)
+            ctors = _constructors(target, callables)
             if ctors:
-                return "local", _pick(ctors, call.args), "Method", {}
+                return "local", _pick(ctors, call), "Method", {}
             return None  # only an implicit constructor, or none that fits -> intra-project, drop
         # (2) a top-level function.
         functions = function_index.get(name, [])
         fcands = _taking(functions, call.args)
         if fcands:
             same_scope = [c for c in fcands if c.owner_id == cal.scope_id]  # exact module+package scope
-            return "local", _pick(same_scope, call.args) if same_scope else _pick_scoped(fcands, cal, call.args), "Function", {}
+            return "local", _pick(same_scope, call) if same_scope else _pick_scoped(fcands, cal, call), "Function", {}
         # (3) a member method reached without a receiver (implicit `this`).
         if methods:
             same_type = [c for c in methods if c.owner_id == cal.owner_type_id]  # same-module (type_id is module-scoped)
             if same_type:
-                return "local", _pick(same_type, call.args), "Method", {}
+                return "local", _pick(same_type, call), "Method", {}
             if functions:  # the name is a function's, so another type's member is no better guess
                 methods = _member_in_scope(methods, cal, imports, project)
             if methods:
-                return "local", _pick_scoped(methods, cal, call.args), "Method", {}
+                return "local", _pick_scoped(methods, cal, call), "Method", {}
         if functions:
             return None  # none of the project's functions of that name takes the arguments
         # (4) a capitalized bare call is a constructor of a non-project type -> external.
@@ -742,7 +802,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     if recv == "this":
         mcands = [c for c in methods if c.owner_id == cal.owner_type_id]
         if mcands:
-            return "local", _pick(mcands, call.args), "Method", {}
+            return "local", _pick(mcands, call), "Method", {}
         return None  # a missing/inherited member on our own type -> intra-project, drop
 
     # receiver is a bare identifier: prefer a field/param's declared type, then a type (static/companion).
@@ -757,7 +817,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             resolved_project = True
             matches = [c for c in methods if c.owner_id == target_type.type_id]
             if matches:
-                return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
+                return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
         if resolved_project:
             return None  # receiver is a project type, but missing this member -> intra-project, drop
         head = next(iter(_referenced_names(rtype)), None)
@@ -767,7 +827,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     if target_type is not None:
         matches = [c for c in methods if c.owner_id == target_type.type_id]
         if matches:
-            return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
+            return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
         return None  # static/companion call on a PROJECT type missing the member -> intra-project, drop
     if recv in imports or recv[:1].isupper():
         return _extern_result(recv, name, imports, receiver_type=recv)

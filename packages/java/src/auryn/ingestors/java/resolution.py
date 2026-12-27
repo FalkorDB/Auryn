@@ -569,18 +569,22 @@ _QUOTED_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
 
 def _parameter_count(c: _Candidate) -> int:
     """How many parameters the signature in a candidate's id lists, splitting at the commas outside
-    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2) and outside an annotation's quotes. Read from the id because a graph-seeded method
-    has no parsed parameters."""
+    `<...>` and outside an annotation (`f(map<k,v>,int)` -> 2). Read from the id because a graph-seeded
+    method has no parsed parameters."""
     signature = c.method_id[len(c.owner_id):].partition("(")[2][:-1]
     if not signature:
         return 0
-    depth, count = 0, 1
+    angles, brackets, count = 0, 0, 1
     for ch in _QUOTED_RE.sub("", signature):
-        if ch in "<([{":
-            depth += 1
-        elif ch in ">)]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
+        if ch in "([{":
+            brackets += 1
+        elif ch in ")]}":
+            brackets -= 1
+        elif brackets:  # `@A(1 < 2)`: a comparison, not a type argument
+            continue
+        elif ch in "<>":
+            angles += 1 if ch == "<" else -1
+        elif ch == "," and angles == 0:
             count += 1
     return count
 
@@ -666,7 +670,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
-    candidates = _taking(method_index.get(call.name) or [], call.args)
+    candidates = _taking([c for c in method_index.get(call.name) or () if not c.is_ctor], call.args)
     recv = call.receiver
     if recv is not None and recv != "this":
         if call.receiver_local:  # a local/parameter shadows any same-named field

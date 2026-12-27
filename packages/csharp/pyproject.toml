@@ -10,7 +10,7 @@ dependencies = [
     "auryn-core",
     "click>=8.1",
     "tree-sitter>=0.26.0",
-    "tree-sitter-c-sharp>=0.23.5",
+    "tree-sitter-c-sharp>=0.25.1",
 ]
 
 # `auryn.languages` -> import-light lazy GitLanguage (no tree-sitter/Roslyn at

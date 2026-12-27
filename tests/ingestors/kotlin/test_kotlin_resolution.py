@@ -328,8 +328,11 @@ def test_defaults_varargs_and_a_trailing_lambda_count():
 def test_a_spread_array_reaches_only_a_vararg():
     _, edges = _resolve({"a.kt": (
         "package app\nfun f(a: Array<Int>) {}\nfun f(vararg xs: Int) {}\nfun g(a: Int) {}\n"
-        "fun go(xs: IntArray) { f(*xs)\n g(*xs) }\n")})
-    assert {t for f, t in _edges(edges, "CALLS")} == {"app.fn.f(int)"}
+        "fun h(head: Boolean, vararg xs: Int) {}\n"
+        "fun go(xs: IntArray) { f(*xs)\n g(*xs) }\n"
+        "fun rest(xs: IntArray) { h(*xs) }\nfun head(xs: IntArray) { h(true, *xs) }\n")})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.go(intarray)", "app.fn.f(int)"), ("app.fn.head(intarray)", "app.fn.h(boolean,int)")}
 
 
 def test_a_top_level_function_the_arguments_do_not_fit_hides_other_types_members():
@@ -377,6 +380,48 @@ def test_an_override_needs_the_arguments_its_base_gives_no_default():
         "go1": "class.c.method.f(int)",
         "gog": "class.c.method.g(int,int)",  # the default is Root's, two levels up
     }
+
+
+def test_an_overrides_defaults_are_not_read_from_another_overload():
+    assert _targets_of({"a.kt": (
+        "package app\ninterface I<T> {\n    fun f(x: String = \"\")\n    fun g(x: T, y: Int = 0)\n}\n"
+        "interface J {\n    fun f(x: Int)\n}\n"
+        "class C : I<Long>, J {\n    override fun f(x: String) {}\n    override fun f(x: Int) {}\n"
+        "    override fun g(x: Long, y: Int) {}\n}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g(1) }\nfun goNone(c: C) { c.g() }\n"
+    )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(long,int)"}
+
+
+def test_defaults_are_read_once_through_a_shared_ancestor():
+    """Two interfaces a level, each extending both above it: 2^40 paths lead to Root."""
+    text = "package app\ninterface A0 {\n    fun f(x: Int = 0)\n    fun g(x: Int)\n}\ninterface B0 : A0\n"
+    for i in range(1, 41):
+        text += f"interface A{i} : A{i - 1}, B{i - 1}\ninterface B{i} : B{i - 1}, A{i - 1}\n"
+    text += ("class C : A40, B40 {\n    override fun f(x: Int) {}\n    override fun g(x: Int) {}\n}\n"
+             "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\n")
+    assert _targets_of({"a.kt": text}) == {"gof": "class.c.method.f(int)"}
+
+
+def test_defaults_are_read_through_a_hierarchy_thousands_of_levels_deep():
+    """A 1,500-level interface chain and class chain, the subtype written first so nothing is looked up
+    ahead of it: the walk up to the defaults doesn't run out of stack."""
+    depth = 1500
+    text = (f"package app\nclass C : K{depth}(), I{depth} {{\n    override fun f(x: Int) {{}}\n"
+            f"    override fun g(y: Int) {{}}\n}}\nfun goF(c: C) {{ c.f() }}\nfun goG(c: C) {{ c.g() }}\n")
+    for i in range(depth, 0, -1):
+        text += (f"interface I{i} : I{i - 1} {{\n    override fun f(x: Int)\n}}\n"
+                 f"interface J{i} : J{i - 1}\nopen class K{i} : K{i - 1}() {{\n    override fun g(y: Int) {{}}\n}}\n")
+    text += ("interface I0 {\n    fun f(x: Int = 0)\n}\ninterface J0 {\n    fun h(z: Int = 0)\n}\n"
+             f"open class K0 {{\n    open fun g(y: Int = 1) {{}}\n}}\nclass D : J{depth} {{\n    override fun h(z: Int) {{}}\n}}\n"
+             "fun goH(d: D) { d.h() }\n")
+    assert _targets_of({"a.kt": text}) == {
+        "gof": "class.c.method.f(int)", "gog": "class.c.method.g(int)", "goh": "class.d.method.h(int)"}
+
+
+def test_a_method_named_like_its_class_is_not_the_constructor():
+    assert _targets_of({"a.kt": (
+        "package app\nclass Foo(a: Int) {\n    fun Foo(x: Int, y: Int = 0) {}\n}\nfun go(f: Foo) { f.Foo(1) }\nfun goNew() { Foo(1) }\n"
+    )}) == {"go": "class.foo.method.foo(int,int)", "gonew": "class.foo.method.foo(int)"}
 
 
 def test_an_override_of_a_base_outside_the_project_may_need_no_argument():
@@ -631,3 +676,58 @@ def test_calling_an_inherited_or_enclosing_property_is_no_call_of_an_import():
         "    inner class In {\n        fun inside() { build() }\n    }\n}\n"
     )})
     assert set(_edges(edges, "CALLS")) == {("app.class.child.method.run()", "extern://kotlin/org.lib.done")}
+
+
+def test_the_overload_that_leaves_out_the_fewest_defaults_is_called():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\n"
+        "fun f(a: Int, b: Int = 0, c: Int = 0) {}\nfun f(a: Int, b: String = \"\") {}\n"
+        "fun g(a: Int, b: Int = 0) {}\nfun g(a: Int, vararg b: Int) {}\n"
+        "fun v(a: Int = 0, b: Int = 0, vararg s: String) {}\nfun v(a: Int = 0, vararg s: String) {}\n"
+        "class C {\n    fun h(a: Int, b: Int = 0, c: Int = 0) {}\n    fun h(a: Int, b: String = \"\") {}\n}\n"
+        "fun t(vararg xs: Int, tail: Int = 0) {}\nfun t(vararg xs: Int) {}\n"
+        "fun l(vararg xs: Int, done: () -> Unit) {}\nfun l(vararg xs: Int) {}\n"
+        "fun run(c: C) { f(1); g(1); v(); c.h(1) }\n"
+        "fun plain(a: IntArray) { t(1, 2); t(1, *a); l(1, 2) }\n"
+        "fun named() { t(1, tail = 2); l(1) { } }\n"
+    )})
+    calls = _edges(edges, "CALLS")  # checked with Kotlin 2.1.0
+    assert {t for f, t in calls if f.startswith("app.fn.run(")} == {
+        "app.fn.f(int,string)", "app.fn.g(int,int)", "app.fn.v(int,string)", "app.class.c.method.h(int,string)"}
+    # only a name or a trailing lambda reaches a parameter after a `vararg`
+    assert {t for f, t in calls if f.startswith("app.fn.plain(")} == {"app.fn.t(int)", "app.fn.l(int)"}
+    assert {t for f, t in calls if f.startswith("app.fn.named(")} == {"app.fn.t(int,int)", "app.fn.l(int,() -> unit)"}
+
+
+def test_an_override_with_unknown_defaults_comes_after_an_overload_that_fits():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport org.lib.Base\n"
+        "class S : Base() {\n    override fun f(a: Int, b: Int) {}\n    fun f(a: Int, b: String = \"\", c: Int = 0) {}\n"
+        "    override fun g(a: Int, b: Int) {}\n}\n"
+        "fun one(s: S) { s.f(1); s.g(1) }\nfun two(s: S) { s.f(1, 2) }\n"
+    )})
+    calls, s = _edges(edges, "CALLS"), "app.class.s.method."
+    assert {t for f, t in calls if f == "app.fn.one(s)"} == {s + "f(int,string,int)", s + "g(int,int)"}  # g may have a default
+    assert {t for f, t in calls if f == "app.fn.two(s)"} == {s + "f(int,int)"}
+
+
+def test_an_override_matches_a_base_type_that_is_spelled_differently():
+    other = "    fun {0}(x: Int = 0, y: Int = 0) {{}}\n"
+    assert _targets_of({"a.kt": (
+        "package app\ninterface Base {\n    fun f(x: kotlin.String = \"\")\n"
+        "    fun g(x: Map<out kotlin.String,Int> = emptyMap())\n    fun h(x: my.kotlin.String = z)\n}\n"
+        "class C : Base {\n    override fun f(x: String) {}\n    override fun g(x: Map<out String, Int>) {}\n"
+        "    override fun h(x: my.String) {}\n" + "".join(other.format(n) for n in "fgh") + "}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\nfun goH(c: C) { c.h() }\n"
+    )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(map<out string, int>)",
+            "goh": "class.c.method.h(int,int)"}  # `my.kotlin.String` is another type
+
+
+def test_an_override_takes_its_exact_bases_defaults_and_a_collection_is_spelled_either_way():
+    assert _targets_of({"a.kt": (
+        "package app\ninterface I<T> {\n    fun f(x: T? = null)\n    fun f(x: Int)\n"
+        "    fun g(x: kotlin.collections.List<Int> = emptyList())\n}\nclass Z\n"
+        "class C : I<String> {\n    override fun f(x: String?) {}\n    override fun f(x: Int) {}\n"
+        "    override fun g(x: List<Int>) {}\n    fun g(x: Z? = null, y: Z? = null) {}\n}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\n"
+    )}) == {"gof": "class.c.method.f(string?)", "gog": "class.c.method.g(list<int>)"}

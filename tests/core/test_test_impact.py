@@ -3995,3 +3995,43 @@ def test_microsoft_xml_detection_needs_xml_and_ranges_stay_bounded(tmp_path):
                     f'</functions><source_files><source_file id="1" path="{(tmp_path / "src" / "a.js").as_posix()}" />'
                     f'</source_files></module></modules></results>')
     assert test_impact.read_coverage_file(str(huge), paths) == {"src/a.js": {1}}
+
+
+def test_coverage_of_unchanged_files_survives_a_csharp_commit_resync(graph, tmp_path, monkeypatch):
+    """C# recomputes the whole project on a resync and diffs it against the graph: COVERS, which
+    test impact writes, is not the ingestor's to diff, so the edges of files the commit didn't touch
+    stay as they are (the snapshot reads back only the changed files')."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = tmp_path / "cs"
+    (root / "Lib").mkdir(parents=True)
+    (root / "Tests").mkdir()
+    (root / "Lib" / "Lib.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>\n')
+    (root / "Lib" / "Calc.cs").write_text(
+        "namespace Demo;\npublic static class Calc\n{\n    public static int Add(int a, int b)\n    {\n"
+        "        return a + b;\n    }\n}\n")
+    (root / "Lib" / "Other.cs").write_text(
+        "namespace Demo;\npublic static class Other\n{\n    public static int One()\n    {\n        return 1;\n"
+        "    }\n}\n")
+    (root / "Tests" / "CalcTest.cs").write_text(
+        "namespace Demo.Tests;\npublic class CalcTest\n{\n    [Fact]\n    public void Adds() { }\n}\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    writer, cache = GraphWriter(graph), tmp_path / "cache"
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    test_impact.ingest_coverage(graph, {"Tests/CalcTest.cs::CalcTest": {"Lib/Calc.cs": {6}, "Lib/Other.cs": {6}}})
+    before = _covers(graph)
+    assert before == [["CalcTest", "Add"], ["CalcTest", "One"]]
+    (root / "Lib" / "Calc.cs").write_text((root / "Lib" / "Calc.cs").read_text().replace("a + b", "b + a"))
+    _commit(repo, "edit")
+    seen, deleted = [], []
+    real = coverage_graph.snapshot_coverage
+    monkeypatch.setattr(coverage_graph, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    real_delete = GraphWriter.delete_edges
+    monkeypatch.setattr(GraphWriter, "delete_edges",
+                        lambda self, edges, *a, **k: deleted.extend(e[0] for e in edges) or real_delete(self, edges, *a, **k))
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert seen == [{"Lib/Calc.cs"}]
+    assert "COVERS" not in deleted  # not deleted for the snapshot to write back
+    assert _covers(graph) == before
