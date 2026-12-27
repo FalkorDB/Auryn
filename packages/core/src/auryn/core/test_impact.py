@@ -1522,6 +1522,7 @@ class _RepoPaths:
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo
+            bases = tuple(os.path.join(self.root, b[m.end():]) if (m := _MAPPED_ROOT.match(b)) else b for b in bases)
             cands = [os.path.join(b if os.path.isabs(b) else os.path.join(self.root, b), name) for b in bases]
             cands.append(os.path.join(self.root, name))
         for c in cands:
@@ -1667,9 +1668,12 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
+        kind = _sniff(fh.read(4096))
+        if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
+            return _cobertura_lines(path, paths)
+        fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
-    kind = _sniff(text)
     if kind == "istanbul":
         return istanbul_lines(json.loads(text), paths)
     if kind == "go":
@@ -1693,21 +1697,32 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                         pass
             elif line.startswith("end_of_record"):
                 rel = None
-    else:
-        import xml.etree.ElementTree as ET
+    return {k: v for k, v in out.items() if v}
 
-        tree = ET.fromstring(text)
-        bases = tuple((s.text or "").strip() for s in tree.iter("source") if (s.text or "").strip())
-        for cls in tree.iter("class"):
-            rel = paths.rel(cls.get("filename") or "", bases)
-            if not rel:
-                continue
-            for ln in cls.iter("line"):
-                try:
-                    if int(ln.get("hits") or 0) > 0:
-                        out[rel].add(int(ln.get("number")))
-                except ValueError:  # a malformed <line>: skip it, the class's other lines still count
-                    pass
+
+def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """A Cobertura report's executed lines by repo-relative path, read as a stream: each `<class>` is
+    dropped once read, so a report of any size takes little memory."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, set[int]] = defaultdict(set)
+    bases: list[str] = []
+    for _, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "source":
+            if (el.text or "").strip():
+                bases.append(el.text.strip())
+        elif el.tag == "class":
+            rel = paths.rel(el.get("filename") or "", tuple(bases))
+            if rel:
+                for ln in el.iter("line"):
+                    try:
+                        if int(ln.get("hits") or 0) > 0:
+                            out[rel].add(int(ln.get("number")))
+                    except ValueError:  # a malformed <line>: skip it, the class's other lines still count
+                        pass
+            el.clear()
+        elif el.tag == "package":
+            el.clear()
     return {k: v for k, v in out.items() if v}
 
 

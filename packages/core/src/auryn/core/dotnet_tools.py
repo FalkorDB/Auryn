@@ -62,19 +62,23 @@ def _digest(path: str) -> str:
 
 
 def instrument(tool: str, files: list[str], backups: str, env: dict[str, str]) -> None:
-    """Instruments each assembly in place with `dotnet-coverage instrument`, a copy of the original
-    kept in `backups` (listed in its backups.txt for `restore`). Identical copies (one library in
-    several test applications' folders) are instrumented once."""
-    done: dict[str, str] = {}  # the original's digest -> an instrumented copy of it
+    """Instruments each assembly in place with `dotnet-coverage instrument`, which rewrites its .pdb
+    too; copies of the originals of both are kept in `backups` (listed in its backups.txt for
+    `restore`). Identical copies (one library in several test applications' folders) are
+    instrumented once, and the result copied."""
+    done: dict[str, str] = {}  # the original assembly's digest -> an instrumented copy of it
     with open(os.path.join(backups, "backups.txt"), "a", encoding="utf-8") as index:
         for n, f in enumerate(files):
-            keep = os.path.join(backups, f"{n}-{os.path.basename(f)}")
-            shutil.copyfile(f, keep)
-            index.write(f"{keep}\t{f}\n")
+            pair = [f] + [p for p in [os.path.splitext(f)[0] + ".pdb"] if os.path.exists(p)]
+            for g in pair:
+                keep = os.path.join(backups, f"{n}-{os.path.basename(g)}")
+                shutil.copyfile(g, keep)
+                index.write(f"{keep}\t{g}\n")
             index.flush()
-            key = _digest(f)
+            key = _digest(f) + "".join(_digest(g) for g in pair[1:])
             if key in done:
-                shutil.copyfile(done[key], f)
+                for src, dst in zip([done[key], os.path.splitext(done[key])[0] + ".pdb"], pair):
+                    shutil.copyfile(src, dst)
                 continue
             res = subprocess.run([tool, "instrument", "--nologo", f], capture_output=True, text=True,
                                  env={**env, **COVERAGE_ENV}, timeout=900)

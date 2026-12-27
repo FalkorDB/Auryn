@@ -3913,3 +3913,7 @@ def test_coverage_paths_of_a_deterministic_build_map_to_the_checkout(tmp_path):
                       f'<class filename="{tmp_path / "src" / "B.cs"}"><lines><line number="1" hits="1"/></lines></class>'
                       '</classes></package></packages></coverage>')
     assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}, "src/B.cs": {1}}
+    report.write_text('<?xml version="1.0"?><coverage><sources><source>/_/src</source></sources><packages><package>'
+                      '<classes><class filename="A.cs"><lines><line number="1" hits="1"/></lines></class>'
+                      '</classes></package></packages></coverage>')  # a mapped source root
+    assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}}

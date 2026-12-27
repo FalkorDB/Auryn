@@ -2502,12 +2502,14 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     for f, data in ((a, b"lib"), (b, b"lib"), (c, b"other")):
         f.parent.mkdir(exist_ok=True)
         f.write_bytes(data)
+        f.with_suffix(".pdb").write_bytes(data + b".pdb")
     calls = []
 
-    def fake(cmd, **kw):  # dotnet-coverage instrument <file>: rewrites it in place
+    def fake(cmd, **kw):  # dotnet-coverage instrument <file>: rewrites it and its symbols in place
         calls.append(cmd)
-        with open(cmd[-1], "ab") as fh:
-            fh.write(b"+probes")
+        for f in (cmd[-1], cmd[-1][:-4] + ".pdb"):
+            with open(f, "ab") as fh:
+                fh.write(b"+probes")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(dotnet_tools.subprocess, "run", fake)
@@ -2516,8 +2518,10 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     dotnet_tools.instrument("dotnet-coverage", [str(a), str(b), str(c)], str(backups), {})
     assert [cmd[-1] for cmd in calls] == [str(a), str(c)]  # b is a's copy: copied, not rewritten
     assert a.read_bytes() == b.read_bytes() == b"lib+probes" and c.read_bytes() == b"other+probes"
+    assert b.with_suffix(".pdb").read_bytes() == b"lib.pdb+probes"  # the symbols match the copy
     dotnet_tools.restore(str(backups))
     assert (a.read_bytes(), b.read_bytes(), c.read_bytes()) == (b"lib", b"lib", b"other")
+    assert [f.with_suffix(".pdb").read_bytes() for f in (a, b, c)] == [b"lib.pdb", b"lib.pdb", b"other.pdb"]
 
 
 def test_dotnet_coverage_tool_on_path_wins(tmp_path):
