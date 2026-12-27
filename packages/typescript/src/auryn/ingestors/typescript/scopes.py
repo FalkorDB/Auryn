@@ -46,17 +46,17 @@ class FileScopes:
         self._text = text
         # function or namespace body node id (0: the module) -> the names of the `var`s hoisted to it
         self._vars: dict[int, dict] = {}
-        script, exports = self._scan(tree, on_declarator)
+        script, commonjs = self._scan(tree, on_declarator)
         self.module_names = {**self._block(tree.root_node, holds_nodes=True), **self._vars.get(0, {})}
-        self.is_script = script and not any(self._is_global(tree, *at) for at in exports.values())
+        self.is_script = script and not any(self._is_global(tree, *at) for at in commonjs.values())
         """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
         level is global and any other file may call it without importing it."""
 
     def _scan(self, tree, on_declarator) -> tuple[bool, dict]:
-        """Bind every `var` in the function it is hoisted to. Returns whether the file has no import, export or
-        `require`, and where each function first uses a member of `module` or `exports`: {(function, name): byte
+        """Bind every `var` in the function it is hoisted to. Returns whether the file has no import or export,
+        and where each scope first uses `require(..)` or a member of `module` or `exports`: {(scope, name): byte
         range}. No nodes: one keeps every node below it in memory."""
-        exports: dict = {}
+        commonjs: dict = {}
         script = not any(c.type in ("import_statement", "export_statement") for c in tree.root_node.children)
         owner = 0
         body = tree.root_node.id  # where a `var` can hold a graph node: directly in the module or a namespace
@@ -69,7 +69,7 @@ class FileScopes:
             kind = node.type
             if kind == "variable_declarator":
                 on_declarator(node)
-            elif kind == "variable_declaration":
+            elif kind == "variable_declaration" and node.parent.type != "ambient_declaration":
                 outer = node.parent if node.parent.type != "export_statement" else node.parent.parent
                 self._variables(node, self._vars.setdefault(owner, {}), holds_nodes=outer.id == body)
             elif kind == "for_in_statement":
@@ -85,11 +85,16 @@ class FileScopes:
             elif script and kind == "member_expression":
                 obj = node.child_by_field_name("object")
                 if (name := self._text(obj)) in ("exports", "module"):
-                    exports.setdefault((owner, name), (obj.start_byte, obj.end_byte, name))
+                    commonjs.setdefault((_scope_node(obj), name), (obj.start_byte, obj.end_byte, name))
             elif script and _required(node, self._text) is not None:
-                script = False
+                callee = node.child_by_field_name("function")
+                if callee.type == "import":
+                    script = False
+                else:
+                    commonjs.setdefault((_scope_node(callee), "require"),
+                                        (callee.start_byte, callee.end_byte, "require"))
             stack.extend(reversed(node.named_children))  # in source order: the last `var` of a name counts
-        return script, exports
+        return script, commonjs
 
     def _is_global(self, tree, start: int, end: int, name: str) -> bool:
         """Whether nothing in the file declares the `name` at these bytes: CommonJS's own `module`, not a
@@ -198,6 +203,7 @@ class FileScopes:
             if value is None and self._text(d.child_by_field_name("name")) in names:
                 continue  # a second `var x;` leaves x as it is
             if holds_nodes and value is not None and value.type in _FUNCTION_VALUES:
+                names.pop(self._text(d.child_by_field_name("name")), None)  # the function, not an earlier `var`
                 continue
             self._pattern(d.child_by_field_name("name"), _module_value(value, self._text), names)
 
@@ -216,7 +222,7 @@ class FileScopes:
             elif kind in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
                 names[self._text(node)] = source or LOCAL
             elif kind == "object_pattern":
-                for c in node.named_children:
+                for c in reversed(node.named_children):  # popped in source order: the last of a name counts
                     target = c.child_by_field_name("left") if c.type == "object_assignment_pattern" else c
                     if target is not None and target.type == "pair_pattern":
                         key = self._text(target.child_by_field_name("key")).strip("\"'")
@@ -246,6 +252,14 @@ class FileScopes:
                         exported = self._text(s.child_by_field_name("name")).strip("\"'")
                         names[self._text(s.child_by_field_name("alias") or s.child_by_field_name("name"))] = (
                             spec, exported)
+
+
+def _scope_node(node) -> int:
+    """The id of the node that opens the scope `node` is in; 0 in the module's own."""
+    node = node.parent
+    while node is not None and node.type not in SCOPE_NODES:
+        node = node.parent
+    return node.id if node is not None else 0
 
 
 def _string(node, text) -> str:

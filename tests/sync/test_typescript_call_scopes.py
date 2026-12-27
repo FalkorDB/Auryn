@@ -158,11 +158,14 @@ def test_a_plain_scripts_functions_are_global(tmp_path, falkordb_connection):
     ("function fill(exports) { exports.x = 1; }\n", True),
     ("define(function (exports, module) { return () => { module.exports = 1; }; });\n", True),
     ('var module = angular.module("app");\nmodule.controller("c", 1);\n', True),
+    ('function run(require) { require("./x"); }\n', True),
     ("function inspect(module) { return module.name; }\nmodule.exports = build;\n", False),
+    ("{ const exports = {}; exports.x = 1; }\nexports.build = build;\n", False),
+    ('function run(require) { require("./x"); }\nfunction load() { return require("./y"); }\n', False),
     ("(function () { exports.build = build; })();\n", False),
     ("var exports = module.exports = {};\nexports.build = build;\n", False),
 ])
-def test_only_an_unbound_module_or_exports_makes_a_script_a_module(tmp_path, falkordb_connection, more, is_script):
+def test_only_an_unbound_commonjs_name_makes_a_script_a_module(tmp_path, falkordb_connection, more, is_script):
     files = {"a.js": "function go() { build(1); }\n", "b.js": "function build(d) { return d; }\n" + more}
     _check(falkordb_connection, tmp_path, files, {("go", "b.js.func.build(d)")} if is_script else set())
 
@@ -177,6 +180,38 @@ def test_the_last_assigned_var_counts(tmp_path, falkordb_connection, module):
         "a.js": module + "function go() { m.build(1); }\n", "b.js": exported, "c.js": exported,
         "d.js": 'var build = require("./b").build;\nvar build = pick();\nfunction other() { build(1); }\n',
     }, {("go", "b.js.func.build(d)")})
+
+
+@pytest.mark.parametrize("module, target", [
+    # the file's own function, after a `require` of the same name
+    ('var run = require("./b").build;\nvar run = () => {};\n', "a.js.func.run()"),
+    ('var { other: run, build: run } = require("./b");\n', "b.js.func.build(d)"),
+])
+def test_the_last_binding_of_a_repeated_name_counts(tmp_path, falkordb_connection, module, target):
+    _check(falkordb_connection, tmp_path, {
+        "a.js": module + "function go() { run(1); }\n",
+        "b.js": "function build(d) {}\nfunction other() {}\nmodule.exports = { build, other };\n"}, {("go", target)})
+
+
+def test_files_with_the_same_content_are_read_by_their_own_suffix(tmp_path, falkordb_connection):
+    # they share one cached parse, whichever is read first
+    code = "function build(d) {}\nclass Store { frob(a, b) {} }\n"
+    repo = GitRepo.init(tmp_path / "repo")
+    caller = "function go(x) { build(1); x.frob(1); }\n"
+    refs = {repo.write({"a.js": caller, "b.mjs": code}).commit("mjs"): {("go", "b.mjs.class.Store.method.frob(a,b)")}}
+    refs[repo.mv("b.mjs", "b.js").commit("js")] = {
+        ("go", "b.js.func.build(d)"), ("go", "b.js.class.Store.method.frob(a,b)")}
+    refs[repo.mv("b.js", "b.ts").commit("ts")] = {("go", "b.ts.func.build(d)")}
+    mjs, js, ts = refs
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [mjs, js, ts, js, mjs], project="app",
+                                label="TS suffix", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))
+
+
+def test_a_declared_variable_is_the_environments(tmp_path, falkordb_connection):
+    # `declare var require` only gives Node's own a type
+    _check(falkordb_connection, tmp_path, {
+        "a.ts": "function go() { build(1); }\n",
+        "b.ts": 'declare var require: any;\nvar x = require("./x");\nfunction build(d: number) {}\n'}, set())
 
 
 def test_a_namespace_hides_a_global_class(tmp_path, falkordb_connection):

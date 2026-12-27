@@ -218,4 +218,10 @@ class RawFile:
     names: dict[str, tuple[str, str]] = field(default_factory=dict)
     """What each module-level name is bound to: a module's export (an import or a `require`), or scopes.LOCAL
     for a value with no node of its own (`const run = wrap(f)`). Functions and classes have nodes: not here."""
-    is_script: bool = False  # no import/export/require: its top-level names are global (scopes.FileScopes)
+    is_script: bool = False  # no import/export/require (scopes.FileScopes): declares_globals, but for the suffix
+
+    @property
+    def declares_globals(self) -> bool:
+        """Whether its top-level names are global: a script, and not in a file that Node always reads as a module.
+        Read from the path when used: files with the same content share one cached RawFile."""
+        return self.is_script and not self.path.endswith((".mjs", ".cjs", ".mts", ".cts"))
