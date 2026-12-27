@@ -335,3 +335,60 @@ def test_a_multiplatform_actual_constructor_is_called_with_the_expect_defaults()
     _, edges = _resolve({"a.kt": "package app\nactual class L actual constructor(a: Int, b: Int)\n",
                          "t.kt": "package app\nfun go() { L(1) }\n"})
     assert [e.to_key["id"].split("package/app.")[1] for e in edges if e.rel_type == "CALLS"] == ["class.l.method.l(int,int)"]
+
+
+def _targets_of(files: dict[str, str]) -> dict[str, str]:
+    """{caller function: the callable it calls} over the `go*` functions, as (lowercased) ids without the package."""
+    _, edges = _resolve(files)
+    return {e.from_key["id"].split(".fn.")[1].split("(")[0]: e.to_key["id"].split("/app.")[-1]
+            for e in edges if e.rel_type == "CALLS" and ".fn.go" in e.from_key["id"]}
+
+
+def test_an_override_needs_the_arguments_its_base_gives_no_default():
+    files = {
+        "b.kt": ("package app\ninterface Root {\n    fun f(a: Int)\n    fun g(a: Int, b: Int = 0)\n}\n"
+                 "open class Mid : Root {\n    override fun f(a: Int) {}\n    override fun g(a: Int, b: Int) {}\n}\n"),
+        "c.kt": ("package app\nclass C : Mid() {\n    override fun f(a: Int) {}\n    fun f(a: Int = 0, b: Int = 0) {}\n"
+                 "    override fun g(a: Int, b: Int) {}\n}\n"),
+        "t.kt": ("package app\nfun go0(c: C) { c.f() }\nfun go1(c: C) { c.f(1) }\n"
+                 "fun goG(c: C) { c.g(1) }\nfun goNone(c: C) { c.g() }\n"),
+    }
+    assert _targets_of(files) == {
+        "go0": "class.c.method.f(int,int)",  # the overload with two defaults, not the override of f(a)
+        "go1": "class.c.method.f(int)",
+        "gog": "class.c.method.g(int,int)",  # the default is Root's, two levels up
+    }
+
+
+def test_an_override_of_a_base_outside_the_project_may_need_no_argument():
+    assert _targets_of({
+        "c.kt": "package app\nclass C : org.lib.Base() {\n    override fun f(a: Int) {}\n}\n",
+        "t.kt": "package app\nfun go(c: C) { c.f() }\n",
+    }) == {"go": "class.c.method.f(int)"}
+
+
+def test_an_actual_needs_the_arguments_its_expect_gives_no_default():
+    files = {
+        "common.kt": (
+            "package app\nexpect class L(a: Int, b: Int = 0) {\n    fun m(a: Int, b: Int = 0)\n"
+            "    companion object {\n        fun of(a: Int, b: Int = 0): L\n    }\n}\n"
+            "expect fun top(a: Int, b: Int = 0)\n"
+        ),
+        "jvm.kt": (
+            "package app\nactual class L actual constructor(a: Int, b: Int) {\n"
+            "    internal constructor(a: Int, b: Int, c: Int) : this(a, b)\n"
+            "    actual fun m(a: Int, b: Int) {}\n"
+            "    actual companion object {\n        actual fun of(a: Int, b: Int): L = L(a, b)\n    }\n}\n"
+            "actual fun top(a: Int, b: Int) {}\n"
+        ),
+    }
+    calls = {
+        "goM1(l: L) { l.m(1) }": "class.l.method.m(int,int)", "goM0(l: L) { l.m() }": None,
+        "goTop1() { top(1) }": "fn.top(int,int)", "goTop0() { top() }": None,
+        "goNew1() { L(1) }": "class.l.method.l(int,int)", "goNew0() { L() }": None,
+    }
+    files["t.kt"] = "package app\n" + "".join(f"fun {c}\n" for c in calls)
+    assert _targets_of(files) == {c.split("(")[0].lower(): t for c, t in calls.items() if t}
+    # the actual side alone in reach of the pick (its file sorts first): the same answers
+    files = {"a_jvm.kt": files["jvm.kt"], "common.kt": files["common.kt"], "t.kt": files["t.kt"]}
+    assert _targets_of(files) == {c.split("(")[0].lower(): t for c, t in calls.items() if t}

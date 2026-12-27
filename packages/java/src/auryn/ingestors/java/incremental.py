@@ -110,6 +110,19 @@ def _java_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
+def _varargs_method_ids(writer: GraphWriter, file_ids: list[str]) -> set[str]:
+    """The methods of these files that take varargs: a method's id doesn't say so, its Parameter node does."""
+    return {
+        str(mid) for (mid,) in ro_rows_chunked(
+            writer,
+            "MATCH (file:File)-[:DEFINES]->(m:Method)-[:HAS_PARAMETER]->(p:Parameter) "
+            "WHERE file.id IN $fids AND p.is_varargs = true RETURN DISTINCT m.id",
+            {"fids": file_ids},
+            "fids",
+        )
+    }
+
+
 def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: list, removed_file_ids: list[str]) -> set[str]:
     """Files defining a method whose typed-receiver calls an edit can re-decide without touching an edge
     they have (the `Type#member` resolution refs resolution._emit_method records): `s.put()` on a `Store`
@@ -120,17 +133,19 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
       change;
     - `Name#m` for a method `m` a surviving type gains or loses -- by method id, so a new overload of an
       existing name (which may now be the one a full resolve picks) counts too -- or whose accessibility
-      changes (a superclass's private method isn't inherited);
-    - `*#m` for a method `m` any type gains, loses or changes the accessibility of, including every
+      changes (a superclass's private method isn't inherited), or that starts or stops taking varargs
+      (`f(T a)` and `f(T... a)` share one id, but not the calls they take);
+    - `*#m` for a method `m` any type gains, loses or changes in one of those ways, including every
       method of a type the edit adds or removes: a call matched by name alone (an inherited-field
       receiver, a bare call) is decided by all project methods of its name.
 
     `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
     touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
-    # type id -> (name, superclass, interfaces, {(method id, method name, accessibility)}) -- accessibility
-    # too: a superclass method turning private / visible changes what a typed receiver inherits
+    # type id -> (name, superclass, interfaces, {(method id, method name, accessibility, varargs)}) --
+    # accessibility too: a superclass method turning private / visible changes what a typed receiver inherits
     before: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
     if touched:
+        varargs = _varargs_method_ids(writer, touched)
         for tid, name, sup, ifaces, methods in ro_rows_chunked(
             writer,
             "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
@@ -139,7 +154,7 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
             {"fids": touched},
             "fids",
         ):
-            ms = {(str(mid), str(mname), acc) for mid, mname, acc in methods if mid is not None}
+            ms = {(str(mid), str(mname), acc, str(mid) in varargs) for mid, mname, acc in methods if mid is not None}
             prev = before.get(str(tid))  # a type defined by files in two chunks comes back once per chunk
             before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()), ms | (prev[3] if prev else set()))
     now: dict[str, tuple[str, str | None, tuple, set[tuple]]] = {}
@@ -147,9 +162,10 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
         if e.type_id in now:
             continue
         methods: dict[str, tuple] = {}
+        varargs_now = resolution._varargs_ids(e)
         for m in e.raw_type.methods:  # one per method id, the first declaration's -- the node's
             mid = resolution._method_id(e.type_id, m)
-            methods.setdefault(mid, (mid, m.name, m.accessibility))
+            methods.setdefault(mid, (mid, m.name, m.accessibility, mid in varargs_now))
         now[e.type_id] = (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces), set(methods.values()))
     prefixes: set[str] = set()
     keys: set[str] = set()
@@ -327,16 +343,8 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
-    # methods from cross-binding). A varargs method's id doesn't say so; its Parameter node does.
-    varargs = {
-        str(mid) for (mid,) in ro_rows_chunked(
-            writer,
-            "MATCH (file:File)-[:DEFINES]->(m:Method)-[:HAS_PARAMETER]->(p:Parameter) "
-            "WHERE file.id IN $fids AND p.is_varargs = true RETURN DISTINCT m.id",
-            {"fids": seed_file_ids},
-            "fids",
-        )
-    }
+    # methods from cross-binding).
+    varargs = _varargs_method_ids(writer, seed_file_ids)
     for mname, owner_id, mid, qn, module, access, kind in ro_rows_chunked(
         writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "

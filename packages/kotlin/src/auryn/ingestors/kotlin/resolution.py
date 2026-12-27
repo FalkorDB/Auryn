@@ -107,14 +107,88 @@ class _Candidate(NamedTuple):
     required: int  # parameters a call can't leave out
 
 
-def _required(m: RawFunction, owner: RawType | None = None) -> int:
-    """How many arguments a call of `m` must pass. An `override` or `actual` (a constructor of an
-    `actual class` too) can't restate the default values its base or `expect` declaration gives, so
-    which of its parameters have one isn't known here: none is required."""
-    if "override" in m.modifiers or "actual" in m.modifiers or (
-            m.kind == "CONSTRUCTOR" and owner is not None and "actual" in owner.modifiers):
-        return 0
-    return sum(not (p.is_vararg or p.has_default) for p in m.parameters)
+def _same_signature(m: RawFunction, declared: list[RawFunction]) -> list[RawFunction]:
+    """The functions of `declared` that `m` can override or be the `actual` of: its name and parameter
+    types; when no types match as written (`T` in a generic base), its name and parameter count."""
+    same = [d for d in declared if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)]
+    return [d for d in same if [p.type for p in d.parameters] == [p.type for p in m.parameters]] or same
+
+
+class _Defaults:
+    """Which parameters have a default value. An `override` or an `actual` can't restate the ones its
+    base or `expect` declaration gives, so they are read there when the project has it."""
+
+    def __init__(self, raw_files: list[RawFile], type_index: dict[str, list[_Entry]]) -> None:
+        self._type_index = type_index
+        self._keys: dict[int, tuple[str, ...]] = {}  # id(RawType) -> its package and enclosing type names
+        # what the `expect` type of that key declares; under the package alone, the `expect` functions
+        self._expected: dict[tuple[str, ...], list[RawFunction]] = defaultdict(list)
+        for rf in raw_files:
+            self._expected[(rf.package,)] += [f for f in rf.functions if "expect" in f.modifiers]
+            for rt in rf.types:
+                self._add(rt, (rf.package, rt.name), "expect" in rt.modifiers)
+
+    def _add(self, rt: RawType, key: tuple[str, ...], expected: bool) -> None:
+        self._keys[id(rt)] = key
+        if expected:
+            self._expected[key] += rt.methods
+        for nested in rt.nested_types:  # only the outermost type of an `expect` one says so
+            self._add(nested, (*key, nested.name), expected)
+
+    def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int:
+        """How many arguments a call of `m` must pass: 0 when the declaration that would say isn't in
+        the project."""
+        inherited = self._inherited(m, owner, package, frozenset())
+        if inherited is None:
+            return 0
+        return sum(not (p.is_vararg or p.has_default or d) for p, d in zip(m.parameters, inherited))
+
+    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str, seen: frozenset[str]) -> list[bool] | None:
+        """For each parameter of `m`, whether the declarations it overrides or is the `actual` of give it
+        a default; None when one of them isn't in the project."""
+        out = [False] * len(m.parameters)
+        overrides = "override" in m.modifiers and owner is not None
+        if "actual" in m.modifiers or (m.kind == "CONSTRUCTOR" and owner is not None and "actual" in owner.raw_type.modifiers):
+            expected = self._expected.get((package,) if owner is None else self._keys[id(owner.raw_type)])
+            matches = _same_signature(m, expected or [])
+            if matches:
+                out = _merge_defaults(out, matches)
+            elif not expected or (m.kind != "CONSTRUCTOR" and not overrides):
+                return None  # (an unmatched constructor is one the `expect` class doesn't have: its own defaults)
+        if overrides:
+            bases = self._overridden(m, owner, seen)
+            if bases is None:
+                return None
+            out = [a or b for a, b in zip(out, bases)]
+        return out
+
+    def _overridden(self, m: RawFunction, owner: _Entry, seen: frozenset[str]) -> list[bool] | None:
+        """The defaults the nearest declarations of `m` above `owner` have; None when there is none in the
+        project, or it overrides one that isn't."""
+        out: list[bool] | None = None
+        seen = seen | {owner.type_id}  # a cycle (or a base that shares its subtype's name) stops
+        for name in (owner.raw_type.superclass, *owner.raw_type.interfaces):
+            base = _resolve_target(name, self._type_index, owner.package, owner.module)
+            if base is None or base.type_id in seen:
+                continue
+            matches = _same_signature(m, base.raw_type.methods)
+            if not matches:
+                found = self._overridden(m, base, seen)
+                if found is None:
+                    continue  # this supertype doesn't declare it: another one does
+            else:
+                found = _merge_defaults([False] * len(m.parameters), matches)
+                for match in matches:
+                    above = self._inherited(match, base, base.package, seen)
+                    if above is None:
+                        return None
+                    found = [a or b for a, b in zip(found, above)]
+            out = [a or b for a, b in zip(out or found, found)]
+        return out
+
+
+def _merge_defaults(out: list[bool], declared: list[RawFunction]) -> list[bool]:
+    return [d or any(f.parameters[i].has_default for f in declared) for i, d in enumerate(out)]
 
 
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -164,17 +238,20 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     callables: list[_Callable] = []
     method_index: dict[str, list[_Candidate]] = defaultdict(list)
     function_index: dict[str, list[_Candidate]] = defaultdict(list)
+    defaults = _Defaults(raw_files, type_index)
 
     for e in entries:
         for m in e.raw_type.methods:
             mid = _method_id(e.type_id, m)
             callables.append(_Callable(mid, "Method", e.type_id, e.kind, e.scope_id, None, e.package,
                                        e.file_id, m, _type_fqcn(e), module=e.module))
-            method_index[m.name].append(_Candidate(e.type_id, mid, e.package, e.module, m, _required(m, e.raw_type)))
+            method_index[m.name].append(_Candidate(e.type_id, mid, e.package, e.module, m,
+                                                   defaults.required(m, e, e.package)))
     for scope_id, scope_label, fn, fid, package, module in top_funcs:
         fnid = ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters])
         callables.append(_Callable(fnid, "Function", None, None, scope_id, scope_label, package, fid, fn, None, module=module))
-        function_index[fn.name].append(_Candidate(scope_id, fnid, package, module, fn, _required(fn)))
+        function_index[fn.name].append(_Candidate(scope_id, fnid, package, module, fn,
+                                                    defaults.required(fn, None, package)))
 
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node).
     for e in entries:

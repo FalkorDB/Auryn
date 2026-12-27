@@ -505,14 +505,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             push_children(n, scope)
         return out
 
-    def build_method(node, kind: str, generics: frozenset, scope_params: list[RawParameter] | None = None) -> RawMethod:
-        """`generics` = the enclosing types' type variables; `scope_params` = extra names in scope in the
-        body that aren't the method's own parameters (a record compact constructor's components)."""
+    def build_method(node, kind: str, generics: frozenset, params: list[RawParameter] | None = None) -> RawMethod:
+        """`generics` = the enclosing types' type variables; `params` = the parameters, when the declaration
+        doesn't write them (a record's compact constructor)."""
         keywords, annotations = modifiers_of(node)
         throws_node = next((c for c in node.children if c.type == "throws"), None)
         throws = [first_type_name(c) for c in throws_node.named_children] if throws_node is not None else []
         body = field(node, "body")
-        params = parameters(field(node, "parameters"))
+        params = parameters(field(node, "parameters")) if params is None else params
         ls, le = lines(node)
         return RawMethod(
             name=txt(field(node, "name")),
@@ -523,7 +523,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             parameters=params,
             throws=[t for t in throws if t],
             annotations=annotations,
-            calls=collect_calls(body, (scope_params or []) + params, generics | set(type_parameters(node))),
+            calls=collect_calls(body, params, generics | set(type_parameters(node))),
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls, line_end=le,
@@ -562,8 +562,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             rt.methods.append(build_method(member, "ORDINARY", generics))
         elif member.type == "constructor_declaration":
             rt.methods.append(build_method(member, "CONSTRUCTOR", generics))
-        elif member.type == "compact_constructor_declaration":  # record compact ctor: components in scope
-            rt.methods.append(build_method(member, "CONSTRUCTOR", generics, rt.record_components))
+        elif member.type == "compact_constructor_declaration":
+            # `record P(int a) { P { ... } }` declares P(int a), so it's not the `P()` a record may also have
+            rt.methods.append(build_method(member, "CONSTRUCTOR", generics, list(rt.record_components)))
         elif member.type in _TYPE_DECL_KINDS:
             rt.nested_types.append(build_type(member, rt.package, generics))
 

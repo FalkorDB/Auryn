@@ -551,13 +551,11 @@ def _depends_on(from_label: str, from_id: str, names: set[str], e: _Entry, type_
 
 def _varargs_ids(e: _Entry) -> set[str]:
     """The ids of `e`'s methods that take varargs, as the graph's Parameter nodes say it: `f(T a)` and
-    `f(T... a)` share one method id (and one Parameter id when the names match, the first one's)."""
-    params: dict[str, tuple[str, bool]] = {}
+    `f(T... a)` share one method id, whose node is the first declaration's (_emit_type_and_members)."""
+    first: dict[str, RawMethod] = {}
     for m in e.raw_type.methods:
-        mid = _method_id(e.type_id, m)
-        for i, p in enumerate(m.parameters):
-            params.setdefault(ids.parameter_id(mid, i, p.name), (mid, p.is_varargs))
-    return {mid for mid, is_varargs in params.values() if is_varargs}
+        first.setdefault(_method_id(e.type_id, m), m)
+    return {mid for mid, m in first.items() if any(p.is_varargs for p in m.parameters)}
 
 
 def _parameter_count(c: _Candidate) -> int:
@@ -646,9 +644,6 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
             refs.add(f"{call.name}#{call.name}")
             ctors = [c for c in method_index.get(call.name) or () if c.owner_id == target.type_id and c.is_ctor]
             fits = _taking(ctors, call.args)
-            if not fits and target.kind == "Record":
-                # a compact constructor (`record P(int a) { P { ... } }`) lists no parameters of its own
-                fits = _taking(ctors, 0)
             # none (an implicit constructor, a record's canonical one) -> intra-project, drop
             return ("local", _pick(fits), {}) if fits else None
         # `new` of a type not in this project -> external constructor (member = the type's name).
