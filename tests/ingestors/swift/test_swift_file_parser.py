@@ -241,7 +241,7 @@ def test_parameter_labels_and_defaults():
         """
         func f(_ a: Int, _: Int, `in` b: Int, c: Int /* one */ = 1, d: () -> Void = {}) {
         }
-        func unreadable(_ a: Int, at: Location = #_sourceLocation) {
+        func unreadable(_ a: Int, at: Location = <#default#>) {
         }
         """
     )
@@ -288,6 +288,32 @@ def test_typealiases_at_every_level():
         """
     )
     assert rf.typealiases == ["A", "B", "C"]
+
+
+def test_call_under_a_prefix_operator():
+    """tree-sitter-swift 0.7.4 puts the call suffix of `!x.m(y)` on the prefix expression; the call
+    must still be found, with its receiver."""
+    rf = _parse(
+        """
+        func check(text: MIMEType, json: MIMEType) -> Bool {
+            if !text.matches(json) { return false }
+            report(.failure(json))
+            return !isEmpty()
+        }
+        """
+    )
+    (check,) = rf.functions
+    calls = {(c.name, c.receiver) for c in check.calls}
+    assert ("matches", "text") in calls
+    assert ("isEmpty", None) in calls
+    assert ("failure", None) not in calls  # an implicit member (enum case), not a call to resolve
+
+
+def test_a_deep_prefix_chain_does_not_overflow():
+    """Thousands of stacked prefix operators are unwrapped in a loop, not by recursion."""
+    rf = _parse("func f() {\n    if " + "! " * 3000 + "x.m() {}\n}\n")
+    (f,) = rf.functions
+    assert ("m", "x") in {(c.name, c.receiver) for c in f.calls}
 
 
 def test_doc_comments():

@@ -23,12 +23,25 @@ from dataclasses import dataclass, field
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.typescript import ids
 from auryn.ingestors.typescript.grammar import dialect_for, is_declaration
 from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
 from auryn.ingestors.typescript.scopes import DEFAULT, LOCAL, NAMESPACE, WHOLE
 
 _NAME = {"resolution": "name"}
+
+# A file's edges can hang on a declaration no edge ties it to: a second `build` makes a unique name ambiguous,
+# a first `frob` method answers an `x.frob()` that had no target. So its Module records the names it looked up
+# in the whole project (core RESOLUTION_REFS), and a resync that adds or drops one re-resolves the file
+# (`declared_keys`, incremental._ts_displaced_caller_files). A key is a bare name for a function or a type, with
+# METHOD_REF before it for a method, and GLOBAL_REF for a name only a plain script's declaration can answer. A
+# name the file itself or a module it imports answers isn't recorded: a change there re-resolves it anyway. One
+# from a `require`d or `import()`ed module is: no IMPORTS edge leads there. VALUE_REF is before a name such a
+# module doesn't declare, which it may bind to a value.
+METHOD_REF = "*."
+GLOBAL_REF = "^"
+VALUE_REF = "="
 
 # The instance methods of the JS built-ins an untyped receiver most often is (Array, String, Map/Set, Promise,
 # RegExp, Number, Date, Function, iterators, Object.prototype), with the argument counts they take:
@@ -100,6 +113,7 @@ class _File:
     path: str
     mid: str  # Module id
     names: dict[str, tuple[str, str]]  # module-level name -> what it is bound to (RawFile.names)
+    imported: frozenset[str] = frozenset()  # the specifiers its IMPORTS edges come from: no `require`, no `import()`
     targets: dict[str, str | None] = field(default_factory=dict)  # specifier -> Module id, answered once
 
 
@@ -129,6 +143,8 @@ class _Scope:
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
     packages: dict[str, bool] = field(default_factory=dict)  # import specifier -> _is_package, answered once
     paths: _ProjectPaths | None = None  # lazily built by _is_package
+    looked_up: set[str] = field(default_factory=set)  # what the file being emitted looked up project-wide: the
+    # keys of its Module's `_resolution_refs` (see METHOD_REF)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
     # entries] (handlers that module WIRES via `addService(desc, {m: fn})`); stamped on the Module node
 
@@ -149,13 +165,24 @@ class GraphIndex:
     values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
 
+    def declared_keys(self) -> set[tuple]:
+        """See `declared_keys` below."""
+        out: set[tuple] = {(name, nid) for name, _label, nid in self.types} | set(self.functions)
+        for kind, decls in (("func", self.functions), ("class", self.classes)):
+            out |= {(GLOBAL_REF + name, nid) for name, nid in decls if _module_of(nid, kind, name) in self.scripts}
+        out |= {(VALUE_REF + name, mid) for mid, names in self.values.items() for name in names}
+        class_names = {cid: name for name, cid in self.classes}
+        for cid, name, nid, is_static in self.methods:
+            out.add((METHOD_REF + name, nid, is_static, self.method_arity.get(nid)))
+            if name in ("constructor", "render") and cid in class_names:  # what `new X()` and `<X />` lead to
+                out |= {(class_names[cid], nid, is_static), (GLOBAL_REF + class_names[cid], nid, is_static)}
+        return out
+
 
 def resolve(files: list[RawFile], proj_id: str) -> list[GraphNode | GraphEdge]:
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in files}
     scope = _build_scope(files, module_ids, proj_id)  # before _emit_modules: it resolves the registrations
-    items = _emit_modules(files, module_ids, proj_id, scope.registrations)
-    _emit_all(files, scope, items)
-    return items
+    return [item for rf in files for item in _emit_file(rf, scope, proj_id)]
 
 
 def resolve_incremental(emit_files: list[RawFile], proj_id: str, seed: GraphIndex) -> list[GraphNode | GraphEdge]:
@@ -165,9 +192,7 @@ def resolve_incremental(emit_files: list[RawFile], proj_id: str, seed: GraphInde
     verified by the equivalence oracle (tests/ingestors/test_typescript_incremental_equivalence)."""
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in emit_files}
     scope = _build_scope(emit_files, module_ids, proj_id, seed)  # before _emit_modules (resolves registrations)
-    items = _emit_modules(emit_files, module_ids, proj_id, scope.registrations)
-    _emit_all(emit_files, scope, items)
-    return items
+    return [item for rf in emit_files for item in _emit_file(rf, scope, proj_id)]
 
 
 def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
@@ -196,7 +221,10 @@ def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
     return items
 
 
-def _emit_all(files, scope, items) -> None:
+def _emit_file(rf: RawFile, scope: _Scope, proj_id: str) -> list:
+    """One file's nodes and edges, resolved against the whole project's `scope`."""
+    files, scope.callables, scope.looked_up = [rf], [], set()
+    items = _emit_modules(files, scope.module_ids, proj_id, scope.registrations)
     _emit_classes(files, scope, items)
     _emit_interfaces(files, scope, items)
     _emit_enums(files, scope, items)
@@ -205,6 +233,10 @@ def _emit_all(files, scope, items) -> None:
     _register_module_calls(files, scope)
     _emit_imports(files, scope, items)
     _emit_calls(scope, items)
+    for _mid, handler, _binding, _target in _collect_raw_registrations(rf, scope.module_ids[rf.path]):
+        scope.looked_up |= {handler, METHOD_REF + handler}
+    items[0].properties[RESOLUTION_REFS] = resolution_refs_value(scope.looked_up)  # the Module node
+    return items
 
 
 # -- indices ------------------------------------------------------------------------------
@@ -268,8 +300,15 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
     cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
-    namespace) instead of the project-wide name tables; its class's methods are indexed as usual."""
+    namespace) instead of the project-wide name tables; its class's methods are indexed as usual. Declarations
+    sharing an id (a merged interface, a function written twice) are one node, so one candidate -- as in the
+    tables a resync reads back from the graph."""
+    seen: set[str] = set()
+
     def add(decl, label, nid, *tables):
+        if nid in seen:
+            return
+        seen.add(nid)
         if decl.namespace:
             ns_syms[(mid, decl.namespace, decl.name)].append((label, nid))
         else:
@@ -291,12 +330,17 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
             # `is_static` is the last declaration's. Key the node by that kind only, as the incremental seed
             # (read back from the graph) does -- else full and incremental would resolve differently.
             kind_of[meth_id] = (m.name, bool(m.is_static))
-            method_index[m.name].append(meth_id)
             arity = _params_arity(dialect_for(rf.path), ((p.name, p.optional, p.is_rest) for p in m.params))
             if arity is not None:
                 method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
+            # a class declared again in the file re-keys a shared method by its last declaration's kind
+            if mmap.get(other := (key[0], not key[1])) == meth_id:
+                del mmap[other]
             mmap[key] = meth_id
+            if meth_id not in seen:  # a class declared twice in the file is one node, its methods one each
+                seen.add(meth_id)
+                method_index[key[0]].append(meth_id)
     for it in rf.interfaces:
         iid = ids.interface_id(mid, ids.qualified(it))
         add(it, "Interface", iid, (type_index, ("Interface", iid)))
@@ -377,12 +421,10 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
 
 def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
     """Phase 2: yield the same nodes/edges as resolve(), loading one file at a time. Reuses the
-    per-file emitters unchanged by giving each a small local buffer (its own file's items), so
-    nothing but the current file and the scope is resident. Safe to iterate repeatedly (each
+    per-file `_emit_file`, so nothing but the current file and the scope is resident. Safe to iterate repeatedly (each
     call reloads; nothing retained) -- stream_apply iterates it twice.
 
-    `scope.callables` is reset per file so _emit_calls emits only that file's calls (resolved
-    against the complete global scope); `scope.emitted_externs` is reset once per call so the
+    `scope.emitted_externs` is reset once per call so the
     placeholder-Module dedup spans files within a pass -- matching resolve()'s single-pass
     behaviour. A cross-file edge (CALLS/EXTENDS/IMPORTS to a symbol in another file) is still
     written only once every node exists, because stream_apply writes all nodes before any edge."""
@@ -391,18 +433,8 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
     for path, sha in plan.file_refs:
         rf = load_fn(sha)
         rf.path = path
-        scope.callables = []
-        buf = _emit_modules([rf], scope.module_ids, proj_id, scope.registrations)
-        _emit_classes([rf], scope, buf)
-        _emit_interfaces([rf], scope, buf)
-        _emit_enums([rf], scope, buf)
-        _emit_type_aliases([rf], scope, buf)
-        _emit_functions([rf], scope, buf)
-        _register_module_calls([rf], scope)
-        _emit_imports([rf], scope, buf)
-        _emit_calls(scope, buf)
-        yield from buf
-        del rf, buf
+        yield from _emit_file(rf, scope, proj_id)
+        del rf
 
 
 def _overlay_name(call) -> str:
@@ -908,7 +940,8 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, file: _Fi
             if m is not None:
                 return ("Method", m, {"receiver_type": rtype})
             typed = True  # the project's own class: an inherited method, never a built-in's
-        elif scope.type_index.get(rtype, ("",))[0] == "Interface" or _from_package(file.names.get(rtype), file, scope):
+        elif _from_package(file.names.get(rtype), file, scope) or (
+                _type_named(rtype, scope) or ("",))[0] == "Interface":
             return None  # an interface's method or a package's, not the class method that shares its name
     elif not typed and (cid := _receiver_class(call, scope, file, ctx)) is not None:
         this_kind = True  # `Store.get(k)`: a static method, its own or an inherited one
@@ -957,10 +990,11 @@ def _guess_method(call, scope: _Scope, typed: bool) -> str | None:
     """The project's only method of the called name, for a receiver whose class isn't known. None when the
     call passes a number of arguments the method can't take, or -- unless the receiver is known to be a
     project class (`typed`) -- a JS built-in has a method of that name that can take them."""
+    if not typed and call.name in _BUILTIN_METHODS and _fits(call.arg_count, _BUILTIN_METHODS[call.name]):
+        return None
+    scope.looked_up.add(METHOD_REF + call.name)
     hits = scope.method_index.get(call.name)
     if not hits or len(hits) != 1:
-        return None
-    if not typed and call.name in _BUILTIN_METHODS and _fits(call.arg_count, _BUILTIN_METHODS[call.name]):
         return None
     return hits[0] if _fits(call.arg_count, scope.method_arity.get(hits[0])) else None
 
@@ -1056,6 +1090,12 @@ def _type_hit(name: str, scope: _Scope, ctx):
     local = _ns_lookup(scope, ctx, name, _TYPE_LABELS)
     if local is not None:
         return local[0] if len(local) == 1 else None
+    return _type_named(name, scope)
+
+
+def _type_named(name: str, scope: _Scope):
+    """The project's only type of that name -> (label, id), else None."""
+    scope.looked_up.add(name)
     return scope.type_index.get(name)
 
 
@@ -1098,6 +1138,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
             if own:
                 return own
         if bound is None:
+            scope.looked_up.add(GLOBAL_REF + name)
             return [(k, i) for k, i in named(name) if _module_of(i, k, name) in scope.scripts]
     if bound == LOCAL:
         return []
@@ -1105,13 +1146,37 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     if exported in (DEFAULT, NAMESPACE, WHOLE):
         exported = name  # the module names its default export as it likes; most often the same
     hits = named(exported)
-    if not hits:
-        return hits
     target = _import_target(spec, file, scope)
     if target is not None:
         own = [(k, i) for k, i in hits if _in_module(i, target)]
-        return own or (hits if exported not in scope.values.get(target, ()) else [])
-    return [] if _is_package(spec, scope) else hits
+        if spec not in file.imported:
+            scope.looked_up |= {exported} if own else {exported, VALUE_REF + exported}
+        if own:
+            return own
+    elif _is_package(spec, scope):
+        return []
+    scope.looked_up.add(exported)
+    return hits if exported not in scope.values.get(target, ()) else []
+
+
+def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
+    """What `files` add to the project-wide tables, as (key, id, ..): `key` as a looked-up name is recorded
+    (METHOD_REF), and the rest changes whenever what a lookup of it answers can. Two versions of a file differ in
+    the keys whose callers a resync has to look at again (`GraphIndex.declared_keys` reads the graph's)."""
+    index = GraphIndex()
+    types, functions, classes = defaultdict(list), defaultdict(list), defaultdict(list)
+    for rf in files:
+        mid = ids.module_id(proj_id, rf.path)
+        _index_file(rf, mid, types, functions, defaultdict(list), classes, {}, defaultdict(list), index.scripts,
+                    index.values, index.method_arity)
+        for c in rf.classes:  # every method: the class's own table keeps one per name
+            cid = ids.class_id(mid, ids.qualified(c))
+            methods = {ids.method_id(cid, m.name, _param_names(m)): (m.name, bool(m.is_static)) for m in c.methods}
+            index.methods += [(cid, name, nid, is_static) for nid, (name, is_static) in methods.items()]
+    index.types = [(name, label, nid) for name, hits in types.items() for label, nid in hits]
+    index.functions = [(name, nid) for name, hits in functions.items() for nid in hits]
+    index.classes = [(name, nid) for name, hits in classes.items() for nid in hits]
+    return index.declared_keys()
 
 
 def _import_target(spec: str, file: _File, scope: _Scope) -> str | None:
@@ -1221,7 +1286,7 @@ class _ProjectPaths:
 
 
 def _file_of(rf, mid: str) -> _File:
-    return _File(rf.path, mid, rf.names)
+    return _File(rf.path, mid, rf.names, frozenset(imp.module for imp in rf.imports))
 
 
 def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | None = None) -> dict[str, str]:
@@ -1276,7 +1341,7 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
             tid = _TYPE_ID_MAKERS[label](m, nm)
             if scope.type_ids.get(tid) == label:
                 return (label, tid)
-    return scope.type_index.get(fallback) if fallback is not None else None
+    return _type_named(fallback, scope) if fallback is not None else None
 
 
 # -- module resolution --------------------------------------------------------------------
