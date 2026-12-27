@@ -490,6 +490,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     scopes = FileScopes(tree, txt, _configured_client_var)
     rf.names = scopes.module_names
     rf.is_script = scopes.is_script
+    rf.default_exports = scopes.default_exports(tree.root_node)
 
     def _arg_count(call_node) -> int | None:
         """How many arguments a call passes; None when a spread or a template string hides it."""

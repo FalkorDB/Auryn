@@ -25,6 +25,7 @@ from auryn.ingestors.typescript.grammar import dialect_for
 from auryn.ingestors.typescript.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
+from auryn.ingestors.typescript.scopes import DEFAULT, GIVEN, WHOLE
 
 __all__ = ["ChangeSet", "TS_SPEC", "read_graph_index"]
 
@@ -88,6 +89,7 @@ def _ts_referenced_names(rf) -> set[str]:
         # seed index too (the local `Base` is seeded where it is used)
         names.update(getattr(imp, "renamed", {}).values())
     names.update(exported for _spec, exported in rf.names.values() if exported)  # `{ a: b } = require(..)` too
+    names.update(name for _spec, name in rf.default_exports.values() if name)
     for fn in rf.functions:
         callable_(fn)
     for cls in rf.classes:
@@ -141,10 +143,11 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     # id, this takes the project name to end at the first "/", so a name can't hold one itself.
     lo, hi = _range(proj_id + "/")
     index = resolution.GraphIndex()
-    name_list = list(names)
+    names = set(names)
 
-    for path, mid, is_script, values in writer.ro_query(
-        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script, m._value_names",
+    for path, mid, is_script, values, defaults in writer.ro_query(
+        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi "
+        "RETURN m.path, m.id, m._is_script, m._value_names, m._default_exports",
         {"lo": lo, "hi": hi},
     ).result_set:
         if not excluded(mid):
@@ -153,7 +156,15 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
                 index.scripts.add(mid)
             if values:
                 index.values[mid] = set(values)
+            if defaults is not None:
+                index.defaults[mid] = resolution.read_defaults(defaults)
 
+    more = names
+    while more:  # what a default they import is called where it is declared, through the modules that pass it on
+        more = {name for defaults in index.defaults.values() for exported, (_spec, name) in defaults.items()
+                if name and (exported.removeprefix(GIVEN) in more or exported == WHOLE and DEFAULT in more)} - names
+        names |= more
+    name_list = list(names)
     if not name_list:
         return index
 
@@ -248,6 +259,13 @@ def _declared_in(writer: GraphWriter, mids: list[str]) -> resolution.GraphIndex:
 
 
 def _ts_relinked_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_ids) -> set[str]:
+    """Modules no edge ties to this change with an import that means something else now: it leads to another
+    file, or to another default export."""
+    moved = _ts_moved_importers(writer, proj_id, emit_raws, removed_ids)
+    return moved | _ts_default_importers(writer, proj_id, emit_raws, removed_ids, moved)
+
+
+def _ts_moved_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_ids) -> set[str]:
     """Modules no edge ties to a file this sync adds or removes, though one of their imports now means something
     else: `./b` written before `b.ts` exists, or `ui` once `packages/ui/` does. No query beyond an id lookup
     unless the set of files changed."""
@@ -265,6 +283,21 @@ def _ts_relinked_importers(writer: GraphWriter, proj_id: str, emit_raws, removed
     return resolution.relinked_importers(
         [(mid, path, specs) for mid, path, specs in modules if specs], before,
         (before - gone) | {emitted[mid] for mid in set(emitted) - known}, proj_id)
+
+
+def _ts_default_importers(writer: GraphWriter, proj_id: str, emit_raws, removed_ids, moved: set[str]) -> set[str]:
+    """Modules that import a default which is another declaration now, by a `require` or through a module that
+    passes it on. `moved`: the modules with an import that leads elsewhere, so what they pass on may differ."""
+    new = {ids.module_id(proj_id, rf.path): resolution.stored_defaults(rf) for rf in emit_raws if not _ts_is_broken(rf)}
+    old = {mid: defaults for mid, defaults in ro_rows_chunked(
+        writer, "MATCH (m:Module) WHERE m.id IN $ids RETURN m.id, m._default_exports", {"ids": list(new)}, "ids")}
+    changed = {mid for mid, defaults in new.items() if defaults != (old.get(mid) or [])} | set(removed_ids) | moved
+    if not changed:
+        return set()
+    lo, hi = _range(proj_id + "/")
+    return resolution.default_importers(writer.ro_query(
+        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.id, m.path, m._import_specs, m._default_exports",
+        {"lo": lo, "hi": hi}).result_set, changed, proj_id)
 
 
 def _ts_is_broken(rf) -> bool:

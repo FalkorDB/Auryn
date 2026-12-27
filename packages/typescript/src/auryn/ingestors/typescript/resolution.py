@@ -27,9 +27,10 @@ from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.typescript import ids
 from auryn.ingestors.typescript.grammar import dialect_for, is_declaration
 from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
-from auryn.ingestors.typescript.scopes import DEFAULT, LOCAL, NAMESPACE, WHOLE
+from auryn.ingestors.typescript.scopes import DEFAULT, GIVEN, LOCAL, NAMESPACE, WHOLE
 
 _NAME = {"resolution": "name"}
+_NO_DEFAULTS: dict = {}
 
 # A file's edges can hang on a declaration no edge ties it to: a second `build` makes a unique name ambiguous,
 # a first `frob` method answers an `x.frob()` that had no target. So its Module records the names it looked up
@@ -37,8 +38,8 @@ _NAME = {"resolution": "name"}
 # (`declared_keys`, incremental._ts_displaced_caller_files). A key is a bare name for a function or a type, with
 # METHOD_REF before it for a method, and GLOBAL_REF for a name only a plain script's declaration can answer. A
 # name the file itself or a module it imports answers isn't recorded: a change there re-resolves it anyway. One
-# from a `require`d or `import()`ed module is: no IMPORTS edge leads there. VALUE_REF is before a name such a
-# module doesn't declare, which it may bind to a value.
+# that no IMPORTS edge leads to is: from a `require`d or `import()`ed module, or a default another module passes
+# on. VALUE_REF is before a name such a module doesn't declare, which it may bind to a value.
 METHOD_REF = "*."
 GLOBAL_REF = "^"
 VALUE_REF = "="
@@ -140,9 +141,11 @@ class _Scope:
     # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
     scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts: their top-level names are global
     values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
+    defaults: dict[str, dict] = field(default_factory=dict)  # Module id -> RawFile.default_exports
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
     packages: dict[str, bool] = field(default_factory=dict)  # import specifier -> _is_package, answered once
     paths: _ProjectPaths | None = None  # lazily built by _is_package
+    path_of: dict[str, str] | None = None  # Module id -> path, lazily built by _follow_default
     looked_up: set[str] = field(default_factory=set)  # what the file being emitted looked up project-wide: the
     # keys of its Module's `_resolution_refs` (see METHOD_REF)
     registrations: dict = field(default_factory=dict)  # registrar Module id -> [encoded handler_registrations
@@ -163,6 +166,7 @@ class GraphIndex:
     methods: list = field(default_factory=list)    # (class_id, method_name, method_id, is_static)
     scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts
     values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
+    defaults: dict[str, dict] = field(default_factory=dict)  # Module id -> RawFile.default_exports
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
 
     def declared_keys(self) -> set[tuple]:
@@ -205,11 +209,13 @@ def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
             "path": norm, "name": posixpath.basename(norm),
             # from the path: a cached `rf` may be another file's, with the same content
             "dialect": dialect_for(rf.path), "is_declaration": is_declaration(rf.path),
-            # For a resync: which modules declare globals, the names each binds to a value (_visible), and the
-            # imports whose meaning a module added or removed elsewhere can change (relinked_importers)
+            # For a resync: which modules declare globals, the names each binds to a value (_visible), the imports
+            # whose meaning a module added or removed elsewhere can change (relinked_importers), and the default
+            # exports ([] when it has none: a graph written before this property has no such key)
             "_is_script": rf.declares_globals,
             "_value_names": _value_names(rf),
             "_import_specs": _import_specs(rf),
+            "_default_exports": stored_defaults(rf),
             # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
             # to the handler's id: `["<label>\x1f<id>\x1f<binding>\x1f<descriptor>"]`. Lives on the registrar
             # (re-emitted) side so an incremental resync re-derives it; a gRPC/HTTP/event seam reads it with
@@ -251,6 +257,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     ns_syms: dict = defaultdict(list)
     scripts: set[str] = set()
     values: dict[str, set[str]] = {}
+    defaults: dict[str, dict] = {}
     method_arity: dict[str, tuple[int, int]] = {}
 
     if seed is not None:  # every OTHER module's symbols, read back from the graph
@@ -266,11 +273,12 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         module_by_key.update(seed.module_by_key)
         scripts |= seed.scripts
         values.update(seed.values)
+        defaults.update(seed.defaults)
         method_arity.update(seed.method_arity)
 
     for rf in files:
         _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_index, methods_of_class,
-                    ns_syms, scripts, values, method_arity)
+                    ns_syms, scripts, values, defaults, method_arity)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
     registrations = _resolve_registrations(
         [reg for rf in files for reg in _collect_raw_registrations(rf, module_ids[rf.path])],
@@ -290,13 +298,14 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         type_ids={nid: label for v in type_index.values() for label, nid in v},
         scripts=scripts,
         values=values,
+        defaults=defaults,
         method_arity=method_arity,
         registrations=registrations,
     )
 
 
 def _index_file(rf, mid, type_index, func_index, method_index, class_index, methods_of_class, ns_syms, scripts,
-                values, method_arity) -> None:
+                values, defaults, method_arity) -> None:
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
     cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
@@ -319,6 +328,7 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
         scripts.add(mid)
     if names := _value_names(rf):
         values[mid] = set(names)
+    defaults[mid] = rf.default_exports or _NO_DEFAULTS
     for c in rf.classes:
         cid = ids.class_id(mid, ids.qualified(c))
         add(c, "Class", cid, (type_index, ("Class", cid)), (class_index, cid))
@@ -390,6 +400,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     ns_syms: dict = defaultdict(list)
     scripts: set[str] = set()
     values: dict[str, set[str]] = {}
+    defaults: dict[str, dict] = {}
     method_arity: dict[str, tuple[int, int]] = {}
     for path, sha in file_refs:
         rf = load_fn(sha)
@@ -397,7 +408,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         if rf.has_error:
             broken.append(path)
         _index_file(rf, module_ids[path], type_index, func_index, method_index, class_index, methods_of_class,
-                    ns_syms, scripts, values, method_arity)
+                    ns_syms, scripts, values, defaults, method_arity)
         raw_regs.extend(_collect_raw_registrations(rf, module_ids[path]))
         del rf
     scope = _Scope(
@@ -413,6 +424,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         type_ids={nid: label for v in type_index.values() for label, nid in v},
         scripts=scripts,
         values=values,
+        defaults=defaults,
         method_arity=method_arity,
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
@@ -1126,6 +1138,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     - imported or `require`d: the module's own declaration, else -- a barrel's re-export, or a module the
       resolver can't locate (a tsconfig alias, a workspace package) -- every project declaration of the name.
       A package's export (`_is_package`), or a value the module binds the name to: none;
+    - a default import: the declaration the module exports as its default (`_follow_default`);
     - declared nowhere in the file: a global, so only what a plain script declares."""
     def named(n: str) -> list[tuple[str, str]]:
         tables = {"func": scope.func_index, "class": scope.class_index}
@@ -1143,13 +1156,25 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     if bound == LOCAL:
         return []
     spec, exported = bound
-    if exported in (DEFAULT, NAMESPACE, WHOLE):
-        exported = name  # the module names its default export as it likes; most often the same
-    hits = named(exported)
     target = _import_target(spec, file, scope)
     if target is not None:
+        found = _follow_default(target, exported, name, scope)
+        if found is None:
+            return []
+        imported = found[0] == target and spec in file.imported  # an IMPORTS edge leads there (METHOD_REF)
+        target, exported, declared = found
+        if declared:  # the module's own, so never another one of the name
+            if not imported:
+                scope.looked_up.add(exported)
+            return [(k, i) for k, i in named(exported) if _in_module(i, target)]
+    elif exported == DEFAULT and spec.startswith("."):
+        return []  # a file that isn't there, or is no TypeScript: the importer's name for it says nothing
+    if exported in (DEFAULT, NAMESPACE, WHOLE):
+        exported = name  # not known which one it is: most often one of the same name
+    hits = named(exported)
+    if target is not None:
         own = [(k, i) for k, i in hits if _in_module(i, target)]
-        if spec not in file.imported:
+        if not imported:
             scope.looked_up |= {exported} if own else {exported, VALUE_REF + exported}
         if own:
             return own
@@ -1168,7 +1193,7 @@ def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
     for rf in files:
         mid = ids.module_id(proj_id, rf.path)
         _index_file(rf, mid, types, functions, defaultdict(list), classes, {}, defaultdict(list), index.scripts,
-                    index.values, index.method_arity)
+                    index.values, {}, index.method_arity)
         for c in rf.classes:  # every method: the class's own table keeps one per name
             cid = ids.class_id(mid, ids.qualified(c))
             methods = {ids.method_id(cid, m.name, _param_names(m)): (m.name, bool(m.is_static)) for m in c.methods}
@@ -1177,6 +1202,44 @@ def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
     index.functions = [(name, nid) for name, hits in functions.items() for nid in hits]
     index.classes = [(name, nid) for name, hits in classes.items() for nid in hits]
     return index.declared_keys()
+
+
+def _follow_default(mid: str, exported: str, name: str, scope: _Scope) -> tuple[str, str, bool] | None:
+    """Where what the module `mid` exports as `exported` comes from, through the modules that pass a default on:
+    (Module id, name there, whether that module declares it). None for a default that is no declaration of the
+    project's, or that isn't there. A name that no default is behind comes back as it is, as does a default in a
+    module the graph has no default exports of (written before they were recorded).
+    A wrapper, `export default connect(state)(Card)`, leads to what it wraps only if the importer calls it `Card`
+    too: `name`, or `exported` if that names it. The name is the only sign that it stands for `Card`, and isn't a
+    hook made from a callback: `export default genStyleHooks("Card", prepareToken)`, imported as `useStyle`."""
+    asked = mid, exported, False
+    wrapped = GIVEN + (name if exported in (DEFAULT, NAMESPACE, WHOLE) else exported)
+    seen: set[tuple[str, str]] = set()
+    while (mid, exported) not in seen:
+        seen.add((mid, exported))
+        defaults = scope.defaults.get(mid)
+        if defaults is None:
+            return mid, exported, False
+        if exported == DEFAULT and DEFAULT not in defaults:
+            exported = WHOLE  # a CommonJS module is its own default
+            if WHOLE not in defaults:
+                return None
+        if exported not in defaults:
+            return mid, exported, False
+        spec, name = defaults[exported]
+        if not name:
+            spec, name = defaults.get(wrapped, LOCAL)
+        if scope.path_of is None:
+            scope.path_of = {m: path for path, m in scope.module_by_key.items()}
+        path = scope.path_of[mid]
+        if not spec:
+            # a `.d.ts` only describes the declaration, which is in another file
+            return (mid, name, not is_declaration(path)) if name else None
+        target = _resolve_import(spec, path, scope.module_by_key)
+        if target is None:  # an alias the resolver can't follow leaves the name asked for
+            return None if spec.startswith(".") or _is_package(spec, scope) else asked
+        mid, exported = target, name
+    return None
 
 
 def _import_target(spec: str, file: _File, scope: _Scope) -> str | None:
@@ -1216,12 +1279,43 @@ def _value_names(rf: RawFile) -> list[str] | None:
     return sorted(name for name, bound in rf.names.items() if bound == LOCAL) or None
 
 
+def stored_defaults(rf: RawFile) -> list[str]:
+    """`rf.default_exports` as its Module node keeps it; `read_defaults` reads it back."""
+    return sorted("\x1f".join((exported, *value)) for exported, value in rf.default_exports.items())
+
+
+def read_defaults(stored: list[str]) -> dict[str, tuple[str, str]]:
+    return {exported: (spec, name) for exported, spec, name in (entry.split("\x1f", 2) for entry in stored)}
+
+
+def default_importers(importers, changed: set[str], proj_id: str) -> set[str]:
+    """The Module ids among `importers` -- (id, path, `_import_specs`, `_default_exports`) -- that import a module
+    in `changed`, whose default is another now, or one that passes its default on."""
+    module_by_key = {_np(path): mid for mid, path, _specs, _defaults in importers}
+    importers_of: dict[str, set[str]] = defaultdict(set)
+    passes_on = {mid: [spec for spec, _name in read_defaults(defaults or ()).values() if spec]
+                 for mid, _path, _specs, defaults in importers}
+    for mid, path, specs, _defaults in importers:
+        for spec in specs or ():
+            target = _resolve_import(spec, path, module_by_key)
+            if target is not None:
+                importers_of[target].add(mid)
+    out: set[str] = set()
+    todo = list(changed)
+    while todo:
+        for mid in importers_of.pop(todo.pop(), ()):
+            out.add(mid)
+            if passes_on[mid]:
+                todo.append(mid)
+    return out
+
+
 def _import_specs(rf: RawFile) -> list[str] | None:
     """The specifiers `rf` imports or requires, but for those only an alias of the project can have, sorted."""
     calls = [*rf.module_calls, *(c for f in rf.functions for c in f.calls),
              *(c for cl in rf.classes for m in cl.methods for c in m.calls)]
     specs = {imp.module for imp in rf.imports} | {spec for spec, _name in rf.names.values()}
-    specs |= {c.bound[0] for c in calls if c.bound}
+    specs |= {c.bound[0] for c in calls if c.bound} | {spec for spec, _name in rf.default_exports.values()}
     return sorted(spec for spec in specs if spec and not spec.startswith(_ALIAS_HEADS)) or None
 
 
@@ -1304,7 +1398,7 @@ def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | No
     return out
 
 
-_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
+_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id, "TypeAlias": ids.type_alias_id}
 
 
 def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface"), ctx=None):
@@ -1325,13 +1419,26 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
         return None
     probes = [(mid, name)]
     fallback: str | None = name
+    binding = rf.names.get(name)
     for imp in rf.imports:
         if name in imp.names and imp.kind in ("named", "default"):
             exported = getattr(imp, "renamed", {}).get(name, name)
             target = _resolve_import(imp.module, rf.path, scope.module_by_key)
             if target is not None:
+                found = _follow_default(target, DEFAULT if binding == (imp.module, DEFAULT) else exported, name, scope)
+                if found is None:
+                    fallback = None
+                    continue
+                imported = found[0] == target  # else no IMPORTS edge leads there (METHOD_REF)
+                target, exported, declared = found
+                exported = name if exported in (DEFAULT, WHOLE) else exported
                 probes.append((target, exported))
                 fallback = exported
+                if declared:  # the module's own, so never another one of the name
+                    fallback = None
+                    labels = (*labels, "TypeAlias")
+                    if not imported:
+                        scope.looked_up.add(exported)
             elif exported != name or _is_package(imp.module, scope):
                 # `{ Base } from "pkg"`, or `{ Real as Base }` from a path the resolver can't follow: the
                 # binding is that module's, so neither a project `Real` nor a project `Base` is it -- no edge.
