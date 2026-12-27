@@ -239,6 +239,8 @@ def test_git_refs_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, fa
 
     assert resp.status_code == 502
     assert "Unreachable" not in resp.get_json()["error"]  # sanity: it's the repo_uri, not the project name, in the message
+    # git's own output (its command line, stderr) stays in the server log
+    assert resp.get_json()["error"] == "couldn't reach the project's remote: the details are in the viewer's log"
 
 
 def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection):
@@ -249,6 +251,7 @@ def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, fa
     resp = client.post(f"/api/graphs/{graph.name}/git-sync", json={"project_id": "csharp://Unreachable"})
 
     assert resp.status_code == 502
+    assert resp.get_json()["error"] == "couldn't reach the project's remote: the details are in the viewer's log"
 
 
 def test_git_sync_endpoint_returns_400_not_500_for_an_unresolvable_ref(origin_repo, graph, falkordb_connection, tmp_path):
@@ -260,7 +263,21 @@ def test_git_sync_endpoint_returns_400_not_500_for_an_unresolvable_ref(origin_re
     )
 
     assert resp.status_code == 400
-    assert "not-a-real-ref" in resp.get_json()["error"]
+    assert resp.get_json()["error"] == "'not-a-real-ref' does not match any branch, tag, or commit in the repository"
+
+
+def test_git_sync_endpoint_keeps_other_failures_to_its_log(origin_repo, graph, falkordb_connection, tmp_path,
+                                                            monkeypatch, caplog):
+    client, graph_name, _ = _seeded_client(origin_repo, graph, falkordb_connection, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise ValueError("bad value at /home/zz_secret/repo")
+
+    monkeypatch.setattr("auryn.ingestors.csharp.git_sync.sync", boom)
+    resp = client.post(f"/api/graphs/{graph_name}/git-sync", json={"project_id": "csharp://Widgets"})
+
+    assert (resp.status_code, resp.get_json()) == (400, {"error": "sync failed: the details are in the viewer's log"})
+    assert any("zz_secret" in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app")
 
 
 def test_git_sync_endpoint_advances_the_graph_to_the_given_ref(origin_repo, graph, falkordb_connection, tmp_path):
