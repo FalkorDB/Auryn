@@ -11,3 +11,195 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  # The uv workspace owns the root and Claude plugin lockfiles.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /claude-plugin
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  # Standalone Python demos that are outside the uv workspace.
+  - package-ecosystem: pip
+    directory: /demo/docker-deploy/sample/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /demo/tutorial-meridian/repos/platform-core
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /deploy/code-graph
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /demo/docker-deploy/sample/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /demo/docker-deploy/sample/worker
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /demo/tutorial-meridian/repos/web-portal
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /tests/ingestors/typescript/fixtures/tsprobe_src
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /demo/go-ingestor/sample
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /tests/ingestors/go/fixtures/goprobe_src
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /demo/tutorial-meridian/repos/api-gateway
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /packages/core/src/auryn/core/dotnet/Instrument
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /packages/core/src/auryn/core/dotnet/Tracker
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /packages/csharp/src/auryn/ingestors/csharp/roslyn_extractor
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /tools/roslyn-extractor
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /tests/fixtures/csharp_di
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: nuget
+    directory: /tests/fixtures/csharp_mvc
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dotnet:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /tests/ingestors/rust/fixtures/raprobe_src
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      rust:
+        patterns: ["*"]
