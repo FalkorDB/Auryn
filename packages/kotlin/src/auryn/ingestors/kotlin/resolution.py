@@ -575,15 +575,24 @@ def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
 
 
 def _call_type(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
-    """The project type `name` means where `cal` is written. An imported name (or its alias) means the
-    type of that qualified name only -- when the project has none it's a library's, however many project
-    types share the simple name."""
+    """The project type `name` means where `cal` is written: a member type in scope before an import."""
+    if name in imports and name in project.type_index:
+        member = next((m for t in _types_in_scope(cal, imports, project) for m in _member_types_of(t, name, project)), None)
+        if member is not None:
+            return member
+    return _imported_type(name, cal, imports, project)
+
+
+def _imported_type(name: str, at: _Callable | _Entry, imports: dict[str, str], project: _Project) -> _Entry | None:
+    """The project type `name` means in the file and package of `at`. An imported name (or its alias)
+    means the type of that qualified name only -- when the project has none it's a library's, however many
+    project types share the simple name."""
     fqcn = imports.get(name)
     if fqcn is None:
-        return _resolve_target(name, project.type_index, cal.package, cal.module)
+        return _resolve_target(name, project.type_index, at.package, at.module)
     simple = fqcn.rsplit(".", 1)[-1]
     named = [t for t in project.type_index.get(simple, ()) if _qualified_name(t, project.type_by_id) == fqcn]
-    return _resolve_target(simple, {simple: named}, cal.package, cal.module)
+    return _resolve_target(simple, {simple: named}, at.package, at.module)
 
 
 def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]:
@@ -593,29 +602,38 @@ def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]
     return [c for c in methods if c.id in declared]
 
 
-def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[str, str], project: _Project) -> list[_Candidate]:
-    """Those of `methods` a bare call in `cal` reaches as a member: of its type, else of the nearest
-    supertype, else of a companion of these; then the same for each enclosing type."""
-    scope = project.type_by_id.get(cal.owner_type_id) if methods and cal.owner_type_id else None
+def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) -> Iterator[_Entry]:
+    """The project types whose members a bare name in `cal` can mean, the nearest first: its type, the
+    supertypes and the companions of these, then the same for each enclosing type."""
+    scope = project.type_by_id.get(cal.owner_type_id) if cal.owner_type_id else None
     while scope is not None:
-        types = {scope.type_id: scope}
-        queue = [scope]
-        for t in queue:
-            hits = [c for c in methods if c.owner_id == t.type_id]
-            if hits:
-                return hits
-            for name in (t.raw_type.superclass, *t.raw_type.interfaces):
+        seen = {scope.type_id}
+        types = [scope]
+        for t in types:
+            yield t
+            for name in filter(None, (t.raw_type.superclass, *t.raw_type.interfaces)):
                 # only the calling file's imports are at hand: another file's supertype is looked up by name
-                sup = (_call_type(name, cal, imports, project) if name in imports and t.file_id == cal.file_id
-                       else _resolve_target(name, project.type_index, t.package, t.module))
-                if sup is not None and sup.type_id not in types:
-                    types[sup.type_id] = sup
-                    queue.append(sup)
-        hits = [c for c in methods if (o := project.type_by_id[c.owner_id]).raw_type.is_companion and o.parent_type_id in types]
-        if hits:
-            return hits
+                sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project)
+                if sup is not None and sup.type_id not in seen:
+                    seen.add(sup.type_id)
+                    types.append(sup)
+        for t in types:
+            for nested in t.raw_type.nested_types:
+                if nested.is_companion:
+                    yield from _member_types_of(t, nested.name, project)
         scope = project.type_by_id.get(scope.parent_type_id) if scope.parent_type_id else None
-    return []
+
+
+def _member_types_of(t: _Entry, name: str, project: _Project) -> list[_Entry]:
+    return [e for e in project.type_index.get(name, ()) if e.parent_type_id == t.type_id]
+
+
+def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[str, str], project: _Project) -> list[_Candidate]:
+    """Those of `methods` on the nearest type in scope that has any."""
+    if not methods:
+        return []
+    return next((hits for t in _types_in_scope(cal, imports, project)
+                 if (hits := [c for c in methods if c.owner_id == t.type_id])), [])
 
 
 def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _Project):

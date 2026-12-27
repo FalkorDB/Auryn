@@ -515,3 +515,20 @@ def test_an_imported_member_is_the_node_a_call_on_its_type_reaches():
         "app/B.kt": "package app\nimport vendor.Registry\nfun b() { Registry.find() }\n",
     })
     assert {t for _f, t in _edges(edges, "CALLS")} == {"extern://kotlin/vendor.Registry#find"}
+
+
+def test_a_member_type_in_scope_comes_before_an_imported_one():
+    _, edges = _resolve({
+        "app/Base.kt": "package app\nopen class Base {\n    class Bar(val n: Int) {\n        fun use() {}\n    }\n}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.Foo\nimport org.lib.Bar\n"
+            "class Outer : Base() {\n    class Foo(val n: Int) {\n        fun use() {}\n    }\n"
+            "    fun run(f: Foo, b: Bar) { Foo(1); Bar(1); f.use(); b.use() }\n}\n"
+            "fun top() { Foo(1) }\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    foo, bar = "app.class.outer.class.foo.method.", "app.class.base.class.bar.method."
+    assert {t for f, t in calls if f.startswith("app.class.outer.method.run")} == {
+        foo + "foo(int)", foo + "use()", bar + "bar(int)", bar + "use()"}
+    assert {t for f, t in calls if f == "app.fn.top()"} == {"extern://kotlin/org.lib.Foo#Foo"}
