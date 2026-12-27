@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -24,10 +23,6 @@ from auryn.ingestors.rust.ids import project_id
 _FIX = Path(__file__).parent / "fixtures"
 _SCIP = _FIX / "raprobe.scip"
 _SRC = _FIX / "raprobe_src"
-
-
-def _posix_only(reason):
-    return pytest.mark.skipif(sys.platform == "win32", reason=reason)
 
 
 def _fixture_locations():
@@ -236,14 +231,14 @@ def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypat
     assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
 
 
-@pytest.mark.parametrize("answer", [
-    "", "relative", "missing", "directory",
-    pytest.param("non-executable", marks=_posix_only("Windows has no execute bit")),
-])
+@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
 def test_scip_unusable_rustup_answer_falls_back_to_path(tmp_path, monkeypatch, answer):
     monkeypatch.chdir(tmp_path)
     Path("relative").touch(mode=0o755)
     Path("non-executable").touch(mode=0o644)
+    # Windows has no execute bit, so the permission is faked: this covers the fallback decision on every OS.
+    real_access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: Path(p).name != "non-executable" and real_access(p, mode))
     path = {"": "", "relative": "relative", "directory": str(tmp_path)}.get(answer, str(tmp_path / answer))
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
@@ -291,17 +286,18 @@ def test_scip_runs_the_relative_override_it_checked(tmp_path, monkeypatch):
     assert Path(ran[0]).is_absolute() and Path(ran[0]).samefile(tmp_path / "rust-analyzer")
 
 
-@_posix_only("Windows PATH lookup needs a PATHEXT extension")
 def test_scip_override_bare_name_is_a_path_lookup(tmp_path, monkeypatch):
-    # `AURYN_RUST_ANALYZER=custom-analyzer` names an executable on PATH, not a file in the cwd.
+    # `AURYN_RUST_ANALYZER=custom-analyzer` names an executable on PATH, not a file in the cwd. On
+    # Windows a PATH lookup appends a PATHEXT extension, so the binary there is `custom-analyzer.exe`.
     tools = tmp_path / "bin"
     tools.mkdir()
-    (tools / "custom-analyzer").touch(mode=0o755)
+    binary = tools / ("custom-analyzer.exe" if os.name == "nt" else "custom-analyzer")
+    binary.touch(mode=0o755)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(tools))
     monkeypatch.setenv("AURYN_RUST_ANALYZER", "custom-analyzer")
     [selected] = rust_analyzer._tool_command(str(tmp_path / "project"))
-    assert Path(selected).samefile(tools / "custom-analyzer")
+    assert Path(selected).samefile(binary)
 
 
 def test_scip_override_bare_name_missing_from_path_is_unavailable(tmp_path, monkeypatch):
@@ -327,19 +323,16 @@ def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
     assert Path(selected).is_absolute() and Path(selected).samefile(analyzer)
 
 
-@_posix_only("Windows resolves `..` lexically, before the symlink")
-def test_scip_preserves_relative_path_across_symlink_and_dotdot(tmp_path, monkeypatch):
+def test_scip_anchors_a_relative_path_hit_verbatim(tmp_path, monkeypatch):
+    # The hit is anchored to the launcher's cwd and otherwise left alone: on POSIX `link/..` after a
+    # directory symlink is the symlink target's parent, so normalizing would change the file; resolving
+    # symlinks would turn a `rust-analyzer -> rustup` proxy into rustup. Either would alter the string.
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "tools" / "subdir").mkdir(parents=True)
-    (tmp_path / "link").symlink_to(tmp_path / "tools" / "subdir", target_is_directory=True)
-    proxy = tmp_path / "tools" / "rust-analyzer"
-    proxy.symlink_to(tmp_path / "tools" / "rustup")
-    proxy.resolve().touch(mode=0o755)
     monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
     monkeypatch.setattr(shutil, "which", {"rust-analyzer": "link/../rust-analyzer"}.get)
-    [selected] = rust_analyzer._tool_command(str(tmp_path / "project"))
-    assert Path(selected).is_absolute() and Path(selected).name == "rust-analyzer"
-    assert Path(selected).samefile(proxy)
+    assert rust_analyzer._tool_command(str(tmp_path / "project")) == [
+        os.path.join(os.getcwd(), "link/../rust-analyzer")
+    ]
 
 
 # -- graceful fallback: deep mode with the tool unavailable yields the fast graph ----------------

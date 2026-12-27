@@ -181,20 +181,22 @@ _DEFAULT_SERVER_RESULTSET_SIZE = 10_000
 """FalkorDB's own RESULTSET_SIZE default: what read_cap assumes when it can read neither way."""
 
 
-def read_cap(graph) -> int | None:
+def read_cap(graph, *, lift: bool = True) -> int | None:
     """The server's RESULTSET_SIZE cap that a read through `graph` runs under: None when there is none.
     Lifts it first (lift_resultset_cap) -- a server restart puts the 10,000 default back, and a reader
     that runs before any ingest would otherwise be cut short without a word. A user who can't lift it
     (a read-only ACL) gets the configured value instead, so the reader can tell a result that hit the
     cap (len(rows) >= the cap) from a whole one; if that can't be read either, the server default is
-    assumed -- a false alarm on a 10,000-row answer beats a silent cut."""
+    assumed -- a false alarm on a 10,000-row answer beats a silent cut. `lift=False` only reads it: a
+    reader serving anyone (a public viewer) must not change a server setting every client shares."""
     target = getattr(graph, "_graph", graph)
-    try:
-        lift_resultset_cap(target)
-    except Exception:  # noqa: BLE001 -- read-only user, a stub graph, an old server: fall back to reading it
-        logger.debug("couldn't lift RESULTSET_SIZE; reading the configured cap", exc_info=True)
-    else:
-        return None
+    if lift:
+        try:
+            lift_resultset_cap(target)
+        except Exception:  # noqa: BLE001 -- read-only user, a stub graph, an old server: fall back to reading it
+            logger.debug("couldn't lift RESULTSET_SIZE; reading the configured cap", exc_info=True)
+        else:
+            return None
     try:
         value = _config_int(target.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE"))
     except Exception:  # noqa: BLE001
@@ -582,13 +584,30 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     While FalkorDB decodes one large graph the server does not answer at all, so a ping with a
     socket timeout fails (redis-py 8 made that timeout 5s by default) and redislite gives up.
     The embedded server is local and ours, so its client waits without a socket timeout; queries
-    still carry their own per-query timeout."""
+    still carry their own per-query timeout.
+
+    The server dies with this process, however it ends (SIGKILL included): a watchdog started
+    beside it stops it once this process is gone (see embedded_watchdog, #1206)."""
+    from auryn.core import embedded_watchdog
     from auryn.core.plugins import ensure_importable
 
     module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
-    return module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    throwaway_dir = ""
+    if db_path is None:  # a throwaway store, in a dir made here so the watchdog knows it before the start
+        import tempfile
+
+        throwaway_dir = tempfile.mkdtemp(prefix="auryn-embedded-")
+        db_path = os.path.join(throwaway_dir, "graph.db")
+    watchdog = embedded_watchdog.watch(db_path, throwaway_dir)  # before the start: covers a long load too
+    try:
+        client = module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    except BaseException:
+        embedded_watchdog.release(watchdog)  # a server that started but never answered is stopped
+        raise
+    embedded_watchdog.arm(watchdog, client.connection)
+    return client
 
 
 def connect(config: FalkorDBConfig) -> Graph:
@@ -1490,10 +1509,10 @@ class GraphWriter:
         written = 0
         member_revisions = member_revisions or {}
         by_label: dict[str, list[tuple[str, list[float], str | None]]] = defaultdict(list)
-        for kind_label, node_id, vector, fingerprint in _skip_nul_keys(
+        for kind_label, node_id, vector, fp in _skip_nul_keys(
             items, lambda item: ({"id": item[1]},), "embeddings"
         ):
-            by_label[kind_label].append((node_id, vector, fingerprint))
+            by_label[kind_label].append((node_id, vector, fp))
         for kind_label, group in by_label.items():
             for chunk in _chunked(group, _WRITE_BATCH_SIZE):
                 # Only the short strings go through _replace_nul (fp is a hex digest in practice, but

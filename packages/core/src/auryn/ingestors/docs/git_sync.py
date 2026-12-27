@@ -31,6 +31,7 @@ from auryn.core.graph_client import SHARED_NODE_LABEL, ro_rows_chunked, write_ch
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import fingerprint, stream_apply, unstamped
 from auryn.core.incremental_scoped import ChangeSet
+from auryn.core.local_source import SnapshotChangedError
 from auryn.core.registry import LanguageIngestResult, match_patterns
 from auryn.ingestors.docs.build import build_graph
 from auryn.ingestors.docs.copies import KEEP_COPIES_ENV, copies, copy_reason, keep_copies
@@ -110,7 +111,7 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     for path, blob_sha in listed:
         try:
             files.append((path, parse_source(source.read_blob(blob_sha))))
-        except ImportError:
+        except (ImportError, SnapshotChangedError):  # saved during the run: readable, so the sync stops
             raise
         except Exception:  # noqa: BLE001
             # KNOWN LIMITATION (as in the deployment tier): a failed read drops the document from the
@@ -252,7 +253,7 @@ def _incremental(writer, source, target_sha: str, current_sha: str, proj_id: str
             continue
         try:
             files.append((path, parse_source(source.read_blob(listed[path]))))
-        except ImportError:
+        except (ImportError, SnapshotChangedError):  # saved during the run: readable, so the sync stops
             raise
         except Exception:  # noqa: BLE001 -- as in sync_at: an unreadable document is dropped, and not stamped
             failed.append(path)

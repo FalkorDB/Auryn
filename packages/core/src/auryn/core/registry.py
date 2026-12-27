@@ -167,6 +167,25 @@ _ALL_GROUPS = (_LANGUAGE_GROUP, _ENRICHMENT_GROUP, _AURYN_GROUP)
 
 _bare_tree_loaded = False
 _GROUP_EPS: dict[str, list] = {}  # entry points each group's last load found (enrichment_plugin_versions)
+_SCANNED_EPS: dict[str, tuple] = {}  # each group's entry points, scanned once per process (_entry_points)
+
+
+def _entry_points(group: str) -> tuple:
+    """The installed entry points of `group`, scanned once per process. `importlib.metadata` reads
+    every installed distribution on each call (a `pathlib.Path` per dist-info file, a parse of each
+    entry_points.txt), and discovery runs on every ingest and resync -- for a set that changes only
+    when a plugin is installed, which calls forget_entry_points()."""
+    if group not in _SCANNED_EPS:
+        from importlib.metadata import entry_points
+
+        _SCANNED_EPS[group] = tuple(entry_points(group=group))
+    return _SCANNED_EPS[group]
+
+
+def forget_entry_points() -> None:
+    """Drop the scanned entry points: the installed plugin set changed (plugins._run_install), so the
+    next discovery reads it again."""
+    _SCANNED_EPS.clear()
 
 
 def _load_group(group: str) -> None:
@@ -178,9 +197,7 @@ def _load_group(group: str) -> None:
     when *no* group has any entry points -- a bare source tree not reinstalled since the
     entry points were declared. When other groups are populated, an empty group is taken at
     face value (a distribution may legitimately ship only enrichments, say)."""
-    from importlib.metadata import entry_points
-
-    eps = list(entry_points(group=group))
+    eps = list(_entry_points(group))
     _GROUP_EPS[group] = eps
     if eps:
         for ep in eps:
@@ -188,7 +205,7 @@ def _load_group(group: str) -> None:
         return
 
     global _bare_tree_loaded
-    if _bare_tree_loaded or any(entry_points(group=g) for g in _ALL_GROUPS):
+    if _bare_tree_loaded or any(_entry_points(g) for g in _ALL_GROUPS):
         return
     _import_ingestor_subpackages()
     _bare_tree_loaded = True

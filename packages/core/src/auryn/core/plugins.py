@@ -153,6 +153,9 @@ def _run_install(package: str, label: str, *options: str, failure_level: int = l
         logger.log(failure_level, "Could not install %r: %s", package, output)
         return False
     importlib.invalidate_caches()
+    from auryn.core.registry import forget_entry_points
+
+    forget_entry_points()  # the new plugin's entry points: discovery scans them again
     logger.info("Installed %s %r", label, package)
     return True
 

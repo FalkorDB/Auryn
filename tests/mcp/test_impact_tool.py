@@ -89,6 +89,38 @@ def test_impact_of_diff_tool_scopes_its_own_git_diff_to_the_repo(falkordb_connec
     assert [s["name"] for s in content["changed_symbols"]] == ["run_alpha"]
 
 
+def test_impact_of_diff_tool_answers_for_a_change_to_a_file_whose_name_is_not_utf8(
+        falkordb_connection, graph, tmp_path, monkeypatch, commit_raw_names):
+    """A committed file named in bytes that aren't UTF-8 comes out of git as lone surrogates, which
+    no graph query can carry: the tool still answers, with the rest of the change mapped."""
+    import subprocess
+
+    repo = tmp_path / "alpha"
+    (repo / "src").mkdir(parents=True)
+    def git(*a): subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    git("init"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("config", "core.quotePath", "false")
+    (repo / "src" / "app.py").write_text("def run():\n    return 1\n")
+    git("add", "."); git("commit", "-m", "init")
+    base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    (repo / "src" / "app.py").write_text("def run():\n    return 2\n")
+    git("add", ".")
+    head = commit_raw_names(repo, {b"src/caf\xe9.py": b"x = 1\n"}, "an edit and a non-UTF-8 name")
+    graph.query(
+        f"CREATE (:Project {{id:'python://alpha', name:'alpha', repo_uri:'{repo.resolve().as_posix()}'}}),"
+        "(ma:Module {id:'python://alpha/module/src.app', file_path:'src/app.py'}),"
+        "(fa:Function {id:'python://alpha/module/src.app.func.run()', name:'run', line_start:1, line_end:2}) "
+        "CREATE (ma)-[:HAS_FUNCTION]->(fa)"
+    )
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    content = _call_tool(server, "impact_of_diff", {"base": base, "head": head}).structured_content
+
+    assert "error" not in content, content
+    assert [s["name"] for s in content["changed_symbols"]] == ["run"]
+
+
 def test_impact_of_diff_tool_caps_measured_coverage_per_symbol(falkordb_connection, graph):
     """A function the whole suite runs: the MCP answer keeps the count, lists at most 20 test ids and
     says how to get every id (`tests_per_symbol=0`, which works for raw diff text too); the Python API

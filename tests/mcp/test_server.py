@@ -1232,8 +1232,28 @@ def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connectio
     assert "ambiguous" not in path
     found = answer("locate", name="config", format="json", limit=5).structured_content
     assert found["results"][0]["id"] == "f"
-    assert "app/billing.py" in answer("locate", name="config", limit=1).content[0].text
+    text = answer("locate", name="config", limit=1).content[0].text
+    assert "app/billing.py" in text and "id=" not in text  # `config` picks the function, whatever the headings
     assert answer("ask", query="who calls Ledger.post").content[0].text.startswith("callers of app.billing.Ledger.post")
     section = "docs://demo/doc/api.md#ledgerpost"
     assert section in answer("get_entities", ids=[section]).content[0].text
     assert "ambiguous" not in answer("related", node_id=section).structured_content
+
+
+@pytest.mark.parametrize(("second", "hint"), [
+    # two candidates the name can't tell apart: only the id settles it
+    ("", "call again with one candidate's id (a qualified_name here names more than one)"),
+    (", qualified_name: 'pkg.b.save'", "call again with one candidate's id or qualified_name"),
+])
+def test_ambiguity_hint_offers_only_a_retry_that_works(falkordb_connection, graph, second, hint):
+    # Regression: the hint always offered qualified_name, which falls back to the bare name.
+    first = ", qualified_name: 'pkg.a.save'" if second else ""
+    graph.query(f"CREATE (:Function:Entity {{id: 'a', name: 'save'{first}}}), "
+                f"(:Function:Entity {{id: 'b', name: 'save'{second}}})")
+    server = create_server(falkordb_connection, graph.name)
+    got = _call_tool(server, "path_between", {"from_id": "save", "to_id": "a"}).structured_content
+    assert got["hint"] == hint
+    retry = "qualified_name" if second else "id"
+    for candidate in got["candidates"]:
+        again = _call_tool(server, "path_between", {"from_id": candidate[retry], "to_id": "a"}).structured_content
+        assert "ambiguous" not in again

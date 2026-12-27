@@ -18,6 +18,9 @@ dependencies = [
     # The docs ingestor's Markdown parser: pulldown-cmark, the CommonMark engine rustdoc uses. Young
     # binding: pin the minor.
     "pyromark>=0.10.9,<0.11",
+    # `coverage collect --save/--merge` (#1232): a shard's coverage is a coverage.py data file, and
+    # shards combine with coverage.py's own API. Imported lazily, only there
+    "coverage>=7.4",
 ]
 
 [project.optional-dependencies]

@@ -326,3 +326,27 @@ def test_junit_failures_are_named_as_auryn_names_them(tmp_path):
         "src/test/java/org/ex/FooTest.java::FooTest::Inner::param",
         "src/test/java/org/ex/FooTest.java::FooTest::broken",
     ]
+
+
+def test_a_run_of_some_stages_stops_after_the_last_one(corpus, tmp_path):
+    """run.py --stages: the native pass runs every stage up to the last one measured, no further."""
+    stages = _run(corpus, tmp_path, "until", BENCH_LAST_STAGE="resync_noop")["stages"]
+    assert sorted(stages) == ["ingest_cold", "resync_noop"]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="the recorder needs sys.monitoring")
+def test_a_stage_records_the_auryn_code_its_window_runs(corpus, tmp_path):
+    """stage_cov.py: a stage's coverage of packages/*/src, in its own process (and its children's)."""
+    env = dict(os.environ, BENCH_CORPUS=str(corpus), BENCH_COV_CACHE=str(tmp_path / "cache"))
+    env.pop("PYTEST_ADDOPTS", None)
+    files = {}
+    for stage in ("ingest_cold", "startup"):
+        out = tmp_path / f"{stage}.lcov"
+        res = subprocess.run([sys.executable, str(ROOT / "benchmarks" / "ci" / "stage_cov.py"),
+                              f"benchmarks/ci/stage_cov.py::{stage}", str(out)], env=env, capture_output=True,
+                             text=True, timeout=300, check=False)
+        assert res.returncode == 0, res.stderr[-3000:]
+        files[stage] = {ln[3:] for ln in out.read_text().splitlines() if ln.startswith("SF:")}
+    assert "packages/core/src/auryn/core/ingest.py" in files["ingest_cold"]
+    assert "packages/core/src/auryn/cli.py" in files["startup"]
+    assert all(f.startswith("packages/") and "/src/" in f for fs in files.values() for f in fs)
