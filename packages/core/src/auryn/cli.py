@@ -1319,9 +1319,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     from pathlib import Path
 
     from auryn.core import session_hook
-    from auryn.core.home import index_log_path
 
-    log = index_log_path()
     try:
         indexed = session_hook.registered_graph(repo) is not None
     except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
@@ -1333,14 +1331,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     if code and empty:  # every language's pass failed: no graph was built
         indexed = False
     if not indexed:
-        # A run that printed its report names every failed language's error there, ahead of the totals
-        # and of a last line that only points up to them. One that died before it ends with its error.
-        errors = [line for line in lines if _REPORT_LANGUAGE_ERROR.match(line)]
-        _say(f"Indexing {folder} failed (exit code {code}). "
-             f"{'What failed, from' if errors else 'The end of'} its log ({log}):", err=True)
-        for line in errors or lines[-3:]:
-            click.echo(f"  {line}", err=True)
-        _say(again, err=True)
+        _echo_index_failure(f"Indexing {folder}", code, lines, again)
         return "failed"
     # By the folder that was indexed: from a linked worktree that is its main checkout (see
     # lifecycle.index_command), the folder the line before the wait named.
@@ -1361,8 +1352,24 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         if line.startswith(("Resync on ", "(")):
             click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
-        _say(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
+        _echo_index_failure("Part of the index", code, lines, again)
     return "failed" if missing else "empty" if empty else "ready"
+
+
+def _echo_index_failure(what: str, code: int, lines: list[str], again: str) -> None:
+    """Say that `what` failed and why, from the index's output in `lines`, and the command to run again.
+
+    A run that printed its report names every language that failed there, or whose deep pass did,
+    ahead of the totals and of last lines that only point up to them. One that died before its
+    report ends with its error."""
+    from auryn.core.home import index_log_path
+
+    failed = [line for line in lines if _REPORT_LANGUAGE_FAILED.match(line)]
+    _say(f"{what} failed (exit code {code}). {'What failed, from' if failed else 'The end of'} its log "
+         f"({index_log_path()}):", err=True)
+    for line in failed or lines[-3:]:
+        click.echo(f"  {line}", err=True)
+    _say(again, err=True)
 
 
 def _at_core_version(package: str) -> str:
@@ -3200,7 +3207,7 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
 
 
 _REPORT_LANGUAGE_FILES = re.compile(r"^  (\S+): nodes \+.*\((\d+) parsed, (\d+) cached\)")
-_REPORT_LANGUAGE_ERROR = re.compile(r"^  \S+: ERROR ")
+_REPORT_LANGUAGE_FAILED = re.compile(r"^  \S+: (ERROR |nodes \+.*\[deep: FAILED)")
 
 
 def _files_in_report(lines) -> dict[str, int]:

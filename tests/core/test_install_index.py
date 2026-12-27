@@ -724,16 +724,20 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     """The agents are registered by the time the index runs, so an index that fails leaves the
     install done: exit code 0, the agent on record, the end of the index's log and the command to
     run again. An index that registered the repo before it failed (one language of several, or its
-    deep pass) left a graph a session will find: that is said, with the failure."""
+    deep pass) left a graph a session will find: that is said, and then each language that failed,
+    by its line in the report. What the last lines of the log say of it is to see the error above."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
 
     def fails(seconds, progress):
-        if registered_anyway:  # one language of two got through: its report, then the registration
+        if registered_anyway:  # one language of three got through: the report, then the registration
             progress(["Ingested 'shop' (0123456789ab) in 0.40s",
                       "  python: nodes +21/-0/~0, edges +30/-0/~0 (3 parsed, 0 cached)",
                       "  go: ERROR scip-go exited with status 2",
-                      "Totals: nodes +21/-0/~0, edges +30/-0/~0", f"--- {_MARK} failed (exit code 1)"])
+                      "  java: nodes +9/-0/~0, edges +4/-0/~0 (2 parsed, 0 cached)  [deep: FAILED -> shallow]",
+                      "Totals: nodes +30/-0/~0, edges +34/-0/~0",
+                      "ERROR: ingestion FAILED for go -- the graph is missing or stale for that language. See the "
+                      "error above, fix it, then re-ingest.", f"--- {_MARK} failed (exit code 1)"])
             register_repo(RepoRegistration(local_dir=str(repo)))
         else:
             progress(["Traceback (most recent call last):", "  ...", "ConnectionError: Connection refused",
@@ -748,9 +752,13 @@ def test_a_failed_index_does_not_fail_the_install(tmp_path, monkeypatch, registe
     assert [a.name for a in load_config().agents] == ["fake"]
     assert f"Run it again with:  {_shown('ingest', 'dir', str(repo))}" in result.output
     if registered_anyway:
-        assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
+        assert re.search(r"^Indexed shop in \d+ s: 3 python files, 2 java files\.$", result.output, re.M), result.output
         assert _HAS_A_GRAPH in result.output
-        assert f"Part of the index failed (exit code 1): see {index_log_path()}." in result.output
+        assert (f"\nPart of the index failed (exit code 1). What failed, from its log ({index_log_path()}):\n"
+                "    go: ERROR scip-go exited with status 2\n"
+                "    java: nodes +9/-0/~0, edges +4/-0/~0 (2 parsed, 0 cached)  [deep: FAILED -> shallow]\n"
+                "Run it again with:  ") in result.output
+        assert "Totals:" not in result.output and "See the error above" not in result.output
     else:
         assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
         assert "  Traceback (most recent call last):\n    ...\n  ConnectionError: Connection refused\n" in result.output
