@@ -1315,8 +1315,12 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     if code and empty:  # every language's pass failed: no graph was built
         indexed = False
     if not indexed:
-        click.echo(f"Indexing {folder} failed (exit code {code}). The end of its log ({log}):", err=True)
-        for line in lines[-3:]:
+        # A run that printed its report names every failed language's error there, ahead of the totals
+        # and of a last line that only points up to them. One that died before it ends with its error.
+        errors = [line for line in lines if _REPORT_LANGUAGE_ERROR.match(line)]
+        click.echo(f"Indexing {folder} failed (exit code {code}). "
+                   f"{'What failed, from' if errors else 'The end of'} its log ({log}):", err=True)
+        for line in errors or lines[-3:]:
             click.echo(f"  {line}", err=True)
         click.echo(again, err=True)
         return None
@@ -3148,6 +3152,7 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
 
 
 _REPORT_LANGUAGE_FILES = re.compile(r"^  (\S+): nodes \+.*\((\d+) parsed, (\d+) cached\)")
+_REPORT_LANGUAGE_ERROR = re.compile(r"^  \S+: ERROR ")
 
 
 def _files_in_report(lines) -> dict[str, int]:

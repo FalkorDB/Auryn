@@ -67,8 +67,8 @@ so the first agent session there starts with a graph.
   for), which changes nothing when the code hasn't changed. Its resync trigger is set up again (with
   `commit`, the git hooks, which `auryn uninstall` takes out). Outside a git repository, and in a
   home directory that is itself one, nothing is indexed and one line says how to index later. A
-  failed index never fails the install: `install` shows the end of the log and the command to
-  run again. For another repo, run `auryn ingest dir .` in it.
+  failed index never fails the install: `install` shows each language's error (or the end of the
+  log, when the index ended before its report) and the command to run again. For another repo, run `auryn ingest dir .` in it.
   When this install changes the backend, a registered repo's graph is still in the database used
   before: `install` builds it in the new one with `auryn sync --deep inline` (a plain `sync` is
   the fast pass alone), follows that run and sums it up like a first index.

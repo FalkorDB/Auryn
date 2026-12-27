@@ -702,19 +702,21 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
     """A run in which every language's pass failed still prints its report, totals included, and a
     first index registers the repo all the same: neither says that a graph was built. With no
     language that got through, or only one that had no file of its own, the run is a failed index:
-    the end of its log and the command to run again, and no word that the repo is indexed or that
-    an agent can ask about it."""
+    each language's error and the command to run again, and no word that the repo is indexed or
+    that an agent can ask about it. The errors come from the report, not from the last lines of the
+    log: those are the totals, a line that says to see the error above, and the git hooks."""
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     monkeypatch.setattr(cli_module, "_count_in_graph", lambda repo, match: 0)  # the graph is there, and empty
     if registered_before:
         _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
-    failed = ("ERROR: ingestion FAILED for python -- the graph is missing or stale for that language. See the error "
-              "above, fix it, then re-ingest.")
+    failed = ("ERROR: ingestion FAILED for python, go -- the graph is missing or stale for that language. See the "
+              "error above, fix it, then re-ingest.")
 
     def fails(seconds, progress):
         progress(["Ingested 'shop' (0123456789ab) in 0.40s",
-                  "  python: ERROR Query timed out", *others,
+                  "  python: ERROR ValueError: Reference at 'refs/heads/main' does not exist",
+                  "  go: ERROR Query timed out", *others,
                   "Totals: nodes +0/-0/~0, edges +0/-0/~0", failed])
         if not registered_before:  # `ingest dir` sets the resync trigger up, and registers the repo, before it exits
             progress(["Resync on commit: git hooks installed."])
@@ -727,8 +729,10 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
     result = _install("-y")
 
     assert result.exit_code == 0, result.output
-    assert f"Indexing {repo} failed (exit code 1). The end of its log ({index_log_path()}):" in result.output
-    assert f"  Totals: nodes +0/-0/~0, edges +0/-0/~0\n  {failed}\n" in result.output
+    assert (f"Indexing {repo} failed (exit code 1). What failed, from its log ({index_log_path()}):\n"
+            "    python: ERROR ValueError: Reference at 'refs/heads/main' does not exist\n"
+            "    go: ERROR Query timed out\nRun it again with:  ") in result.output
+    assert "Totals:" not in result.output and "See the error above" not in result.output
     command = ("sync", "--deep", "inline", str(repo)) if registered_before else ("ingest", "dir", str(repo))
     assert f"Run it again with:  {_shown(*command)}\n" in result.output
     assert _NOTHING_INDEXED in result.output and "Indexed shop" not in result.output
