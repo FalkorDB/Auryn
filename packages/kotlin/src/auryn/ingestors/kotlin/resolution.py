@@ -31,12 +31,13 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
 from auryn.ingestors.kotlin.raw_model import RawCall, RawFile, RawFunction, RawType
 
-# `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
-_FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
+# `(A) -> B`, `suspend () -> Unit`, `@A () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
+_FUNCTION_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\([^()]*\))?\s+)*(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
 # the packages every Kotlin file imports: `kotlin.collections.List` is `List`
 _KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?:(?:annotation|collections|comparisons|io|ranges|sequences|text)\.)?(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_QUALIFIED_RE = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)")
+# The outer type of a type as written: `Map.Entry` of `@A Map.Entry<K, V>?`, past annotations and parentheses.
+_OUTER_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\([^()]*\))?\s*|\(\s*)*([\w.]+)")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset({"out", "in", "reified", "vararg", "dynamic"})
@@ -784,20 +785,18 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     # receiver is a bare identifier: prefer a field/param's declared type, then a type (static/companion).
     rtype = member_types.get(recv)
     if rtype is not None:
-        resolved_project = False
-        qualified = set(_QUALIFIED_RE.findall(rtype))  # `model.Client` isn't the `Client` the file imports
-        for type_name in _referenced_names(rtype):
-            target_type = _call_type(type_name, cal, {} if type_name in qualified else imports, project)
-            if target_type is None:
-                continue
-            resolved_project = True
-            matches = [c for c in methods if c.owner_id == target_type.type_id]
-            if matches:
-                return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
-        if resolved_project:
-            return None  # receiver is a project type, but missing this member -> intra-project, drop
-        head = next(iter(_referenced_names(rtype)), None)
-        return _extern_result(head, name, imports, receiver_type=head) if head else None
+        outer = _OUTER_TYPE_RE.match(rtype)
+        if outer is None or _FUNCTION_TYPE_RE.match(rtype) or outer[1] in _NON_TYPE_TOKENS:
+            return None  # a function's type has no name
+        qualifier, _, simple = outer[1].rpartition(".")
+        # `model.Client` isn't the `Client` the file imports
+        target_type = _call_type(simple, cal, {} if qualifier else imports, project)
+        if target_type is None:
+            return _extern_result(outer[1], name, imports, receiver_type=simple)
+        matches = [c for c in methods if c.owner_id == target_type.type_id]
+        if matches:
+            return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
+        return None  # receiver is a project type, but missing this member -> intra-project, drop
 
     target_type = _call_type(recv, cal, imports, project)  # a `Type.method()` / companion call
     if target_type is not None:
@@ -901,14 +900,11 @@ def _import_index(rf: RawFile) -> dict[str, str]:
     return idx
 
 
-def _fqcn(simple: str, imports: dict[str, str]) -> str:
-    """Resolve a simple type name to its fully-qualified name via this file's imports, falling back to
-    the Kotlin auto-imported builtins, else the bare simple name (still a stable linkage key)."""
-    if simple in imports:
-        return imports[simple]
-    if simple in _KOTLIN_BUILTINS:
-        return _KOTLIN_BUILTINS[simple]
-    return simple
+def _fqcn(written: str, imports: dict[str, str]) -> str:
+    """Resolve a type name (`Map`, `Map.Entry`) to its fully-qualified name via this file's imports,
+    falling back to the Kotlin auto-imported builtins, else the name as written (still a stable linkage key)."""
+    first, dot, nested = written.partition(".")
+    return imports.get(first, _KOTLIN_BUILTINS.get(first, first)) + dot + nested
 
 
 def _type_fqcn(e: _Entry) -> str:

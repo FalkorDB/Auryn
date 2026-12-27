@@ -715,3 +715,30 @@ def test_an_override_takes_its_exact_bases_defaults_and_a_collection_is_spelled_
         "    override fun g(x: List<Int>) {}\n    fun g(x: Z? = null, y: Z? = null) {}\n}\n"
         "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g() }\n"
     )}) == {"gof": "class.c.method.f(string?)", "gog": "class.c.method.g(list<int>)"}
+
+
+def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
+    _, edges = _resolve({
+        "model/Client.kt": "package model\nclass Client {\n    fun clear() {}\n    fun flush() {}\n    fun getValue() {}\n}\n",
+        "app/Main.kt": (
+            "package app\nimport model.Client\n"
+            "class Box<T> {\n    fun clear() {}\n    class Lid {\n        fun clear() {}\n    }\n}\n"
+            "class Holder(val xs: MutableList<Client>) {\n    fun field() { xs.clear() }\n}\n"
+            "fun list(c: MutableList<Client>) { c.clear() }\nfun map(c: Map<String, Client>?) { c?.clear() }\n"
+            "fun entry(c: Map.Entry<String, Client>) { c.getValue() }\nfun written(c: java.util.Vector<Client>) { c.clear() }\n"
+            "fun callback(c: (Client) -> Unit) { c.clear() }\nfun later(c: (suspend (Client) -> Unit)?) { c?.clear() }\n"
+            "fun screen(c: @Composable (Client) -> Unit) { c.clear() }\n"
+            "fun own(c: Box<Client>) { c.clear(); c.flush() }\nfun nested(c: Box.Lid) { c.clear() }\n"
+            "fun plain(c: @Suppress(\"x\") Client?) { c?.clear() }\nfun qualified(c: model.Client) { c.clear() }\n"
+        ),
+    })
+    calls = {f.split("(")[0].split(".")[-1]: t for f, t in _edges(edges, "CALLS")}
+    x, client = "extern://kotlin/", "model.class.client.method.clear()"
+    assert calls == {
+        "field": x + "kotlin.collections.MutableList#clear", "list": x + "kotlin.collections.MutableList#clear",
+        "map": x + "kotlin.collections.Map#clear", "entry": x + "kotlin.collections.Map.Entry#getValue",
+        "written": x + "java.util.Vector#clear",  # none for a function type: it has no name
+        "own": "app.class.box`1.method.clear()",  # and Box has no `flush`
+        "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "qualified": client,
+    }
+    assert ("app.fn.list(mutablelist<client>)", "model.class.client") in _edges(edges, "DEPENDS_ON")
