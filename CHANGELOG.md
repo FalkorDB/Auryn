@@ -7,6 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- **Python (deep pass): text that isn't ASCII no longer hides the names after it on its line (#1201).** Jedi was asked about each name at its column in UTF-8 bytes, but it counts characters. After a string such as `"café"` or an emoji on the same line, the position could fall past the name: `self.close()` lost its edge, or got one to something else. The same went for a function used as a value, and for the inferred type of an attribute or a parameter, which came out `Unknown`. A name typed with combining accents now binds too. An existing graph picks this up as its files change, or on a full re-ingest. A file with a lone `\r` as a line ending no longer stops the ingest with an `IndexError`.
 - **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
 
 ### Added
