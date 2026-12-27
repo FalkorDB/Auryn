@@ -346,7 +346,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # -- top-level walk (tracks the current namespace and its imports) ---------------------
 
     def walk_top(nodes, current_ns: str) -> None:
-        uses: list[RawUse] = []  # shared by the declarations of one namespace declaration
+        uses: list[RawUse] = []  # those of the current namespace declaration written so far
         for child in nodes:
             if child.type == "namespace_definition":
                 ns = txt(field(child, "name"))
@@ -361,9 +361,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 uses.extend(uses_of(child))
                 rf.uses.extend(uses_of(child))
             elif child.type in _TYPE_DECL_KINDS:
-                rf.types.append(build_type(child, current_ns, uses))
+                rf.types.append(build_type(child, current_ns, list(uses)))
             elif child.type == "function_definition":
-                rf.functions.append(build_function(child, current_ns, uses))
+                rf.functions.append(build_function(child, current_ns, list(uses)))
 
     walk_top(tree.root_node.children, "")
     return rf

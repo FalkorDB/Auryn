@@ -58,16 +58,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # after it remains a flat sibling at the compilation_unit level, so its namespace
     # has to be tracked as loop state instead of via recursion.
     current_namespace = ""
+    statics = raw_file.using_statics  # after a file-scoped namespace: that namespace's own
     for child in tree.root_node.children:
         if child.type == "using_directive":
-            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases, raw_file.using_statics)
+            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases, statics)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
+            statics = []
         elif child.type == "namespace_declaration":
             _walk_namespace(child, "", raw_file, source, [], {}, [])
         elif child.type in _TYPE_DECL_KINDS:
-            raw_file.types.append(_build_type(child, current_namespace, source))
+            raw_type = _build_type(child, current_namespace, source)
+            raw_type.using_statics = list(statics) if current_namespace else []
+            raw_file.types.append(raw_type)
 
     return raw_file
 

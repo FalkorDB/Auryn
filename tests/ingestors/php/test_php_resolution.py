@@ -327,3 +327,18 @@ def test_class_and_function_names_match_in_any_case_and_keep_their_spelling():
         "app.function.build()", client + "__construct()", client + "make()", client + "send()",
         "extern://php/Lib\\Remote::__construct"}
     assert {"Build", "Client"} <= {p.get("name") for _label, p in _nodes_by_id(nodes).values()}
+
+
+def test_an_import_holds_only_from_where_it_is_written():
+    _, edges = _resolve({
+        "util.php": "<?php namespace App; function build() {}",
+        "lib.php": "<?php namespace Lib; function build() {}",
+        "main.php": (
+            "<?php namespace App; function before() { build(); } class K { function run() { build(); } }"
+            " use function Lib\\build; function after() { build(); }"
+        ),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.function.before()", "app.function.build()"), ("app.class.k.method.run()", "app.function.build()"),
+        ("app.function.after()", "lib.function.build()"),
+    }

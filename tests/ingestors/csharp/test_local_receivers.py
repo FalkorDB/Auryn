@@ -1194,3 +1194,18 @@ def test_a_using_static_is_read_where_it_is_written():
     inner = "namespace App { public static class ZTools { public static void Ping() { } } }"
     main = "using static Tools; namespace App { using static ZTools; public class Main { public void Run() { Ping(); } } }"
     assert _calls_from(_resolve(tools, inner, main), "Run") == ["csharp://demo/ns/app.class.ztools.method.ping()"]
+
+
+def test_a_using_static_after_a_file_scoped_namespace_is_read_inside_it():
+    tools = "public static class Tools { public static void Ping() { } }"
+    main = "namespace App;\nusing static Tools;\npublic class Main { public void Run() { Ping(); } }"
+    assert _calls_from(_resolve(tools, "namespace App { " + tools + " }", main), "Run") == [
+        "csharp://demo/ns/app.class.tools.method.ping()"]
+
+
+def test_a_using_static_gives_no_protected_method():
+    tools = "namespace %s { public class Tools { %s static void Ping() { } } }"
+    main = "using static A.Tools; using static B.Tools; namespace B { public class Main { public void Run() { Ping(); } } }"
+    for access in ("protected", "private protected"):
+        assert _calls_from(_resolve(tools % ("A", access), tools % ("B", "public"), main), "Run") == [
+            "csharp://demo/ns/b.class.tools.method.ping()"]

@@ -805,7 +805,7 @@ def _bare_call_target(
         found = [
             c for c in candidates
             if c[0] in imported and ((shape := method_shapes.get(c[1])) is None or (
-                _fits(shape, call.arg_count, static_call=True) and not shape.is_extension and shape.accessibility != "private"))
+                _fits(shape, call.arg_count, static_call=True) and not shape.is_extension and shape.accessibility in _CALLABLE_FROM_ANYWHERE))
         ]
         if found:
             return _pick(found)
