@@ -108,6 +108,15 @@ def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
     assert session_hook.graph_name_for(_repo(tmp_path / "other")) is None
 
 
+@pytest.mark.parametrize("hooks", [{"SessionStart": {"hooks": [{"command": "my-check"}]}}, ["my-check"]])
+def test_settings_merge_refuses_hooks_of_another_shape(hooks):
+    settings = {"hooks": hooks}
+    before = json.dumps(settings)
+    with pytest.raises(ValueError):
+        session_hook.add_to_settings(settings, session_hook.hook_entries(["/py", "-m", "auryn", "mcp"]))
+    assert json.dumps(settings) == before
+
+
 def test_settings_merge_is_idempotent_and_keeps_other_hooks():
     other = {"hooks": [{"type": "command", "command": "python3 other.py hook-session-start"}]}
     settings = {"model": "x", "hooks": {"SessionStart": [other], "PreToolUse": [{"hooks": []}]}}
@@ -209,6 +218,9 @@ def test_both_generated_forms_are_recognized_as_ours():
     assert session_hook._is_our_command("/opt/venv/bin/auryn hook session-start")  # path'd console-script
     assert not session_hook._is_our_command("echo auryn hook session-start")  # mention
     assert not session_hook._is_our_command("python -m auryn mcp && echo auryn hook session-start")
+    assert session_hook._is_our_command("/py -P -m auryn hook session-start --agent codex")
+    assert not session_hook._is_our_command("echo python -m auryn hook session-start")
+    assert not session_hook._is_our_command("/py -P -m auryn hook")
 
 
 def test_add_replaces_our_command_but_keeps_the_user_one():
@@ -290,3 +302,106 @@ def test_a_folder_registered_on_its_own_keeps_its_graph_and_its_paths(tmp_path):
     register_repo(RepoRegistration(local_dir=str(ws.resolve()), graph_name="own"))
     assert session_hook.graph_name_for(ws) == "own"
     assert session_hook.search_roots(ws) == session_hook.repo_roots(ws)
+
+
+def test_codex_gets_the_note_without_claudes_tool_loading_step(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"cwd": str(repo)})
+    text = session_hook.session_start(event, agent="codex")
+    # one tool per kind of question: `ask` misreads "what extends X" and questions naming no symbol
+    for tool in ("ask", "related", "search_code"):
+        assert f"mcp__auryn__{tool}" in text
+    assert "get_entities" not in text and len(text) <= 700
+    assert "ToolSearch" not in text and "Grep, Glob" not in text
+    assert "ToolSearch" in session_hook.session_start(event)
+
+    env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
+    proc = subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "codex"],
+                          input=event, capture_output=True, text=True, env=env, timeout=30)
+    # JSON, not plain text: Codex drops plain output that starts with "[", as the note does.
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout) == {
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+
+
+def test_the_codex_commands_are_recognized_as_ours():
+    entries = session_hook.hook_entries(["/py", "-m", "auryn", "mcp"], agent="codex")
+    settings = session_hook.add_to_settings({}, entries)
+    assert session_hook.remove_from_settings(settings) and settings == {}
+
+
+@pytest.mark.parametrize("agent", sorted(session_hook.ASK_AGENTS))
+def test_every_tool_the_ask_note_names_is_one_its_server_offers(agent):
+    import re
+
+    from auryn.core.agents import ASK_TOOLS
+    from auryn.mcp.server import AGENT_TOOLS, tool_profile
+
+    named = set(re.findall(rf"{session_hook.ASK_AGENTS[agent]}(\w+)", session_hook.note(Path("/x/repo"), agent)))
+    assert {"ask", "related", "search_code"} <= named
+    assert named <= tool_profile(ASK_TOOLS)
+    assert tool_profile(ASK_TOOLS) == AGENT_TOOLS | {"ask"}  # everything other agents get, and `ask`
+
+
+def test_copilot_gets_its_own_tool_names_and_json(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"hook_event_name": "SessionStart", "cwd": str(repo)})
+    text = session_hook.session_start(event, agent="copilot")
+    assert "auryn-ask" in text and "tool_search_tool" in text and "mcp__" not in text
+
+    env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
+    proc = subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "copilot"],
+                          input=event, capture_output=True, text=True, env=env, timeout=30)
+    assert proc.returncode == 0 and json.loads(proc.stdout) == {"additionalContext": text}
+
+
+def _powershell(command, **kw):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True,
+                          timeout=60, **kw)
+
+
+@pytest.mark.parametrize("folder, quoted", [("such dir", "such dir"), ("O\u2019Brien", "O\u2019\u2019Brien")])
+def test_copilots_hooks_succeed_even_when_auryn_is_gone(folder, quoted):
+    # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
+    hooks = session_hook.copilot_hooks([f"/no/{folder}/python", "-P", "-m", "auryn", "mcp"])
+    for (entry,) in hooks.values():
+        proc = (_powershell(entry["powershell"]) if os.name == "nt" else
+                subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30))
+        assert proc.returncode == 0
+        assert f"& '/no/{quoted}/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs PowerShell")
+def test_copilots_powershell_hook_prints_the_note(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    (entry,) = session_hook.copilot_hooks([sys.executable, "-P", "-m", "auryn", "mcp"])["SessionStart"]
+    proc = _powershell(entry["powershell"], input=json.dumps({"cwd": str(repo)}))
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["additionalContext"], proc.stderr
+
+
+@pytest.mark.parametrize("python, starts", [
+    ("C:\\Users\\me\\.venv\\Scripts\\python.exe", "C:\\Users\\me\\.venv\\Scripts\\python.exe -P -m auryn hook "),
+    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook "),
+    ("C:\\O\u2019Brien\\python.exe", "& 'C:\\O\u2019\u2019Brien\\python.exe' -P -m auryn hook ")])
+def test_codexs_windows_commands_run_in_powershell_and_are_ours(monkeypatch, python, starts):
+    monkeypatch.setattr(session_hook.sys, "platform", "win32")
+    entries = session_hook.hook_entries([python, "-P", "-m", "auryn", "mcp"], agent="codex")
+    assert all(e["hooks"][0]["command"].startswith(starts) for e in entries.values())
+    settings = session_hook.add_to_settings({}, entries)
+    assert session_hook.remove_from_settings(settings) and not settings
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the Windows shells")
+@pytest.mark.parametrize("shell", ["powershell -NoProfile -Command ", "cmd /C "])
+def test_codexs_commands_start_in_the_windows_shells(tmp_path, shell):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    entry = session_hook.hook_entries([sys.executable, "-P", "-m", "auryn", "mcp"], agent="codex")["SessionStart"]
+    if shell.startswith("cmd") and entry["hooks"][0]["command"].startswith("& "):
+        pytest.skip("this Python's path needs PowerShell's form")
+    proc = subprocess.run(shell + entry["hooks"][0]["command"], input=json.dumps({"cwd": str(repo)}),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"], proc.stderr
