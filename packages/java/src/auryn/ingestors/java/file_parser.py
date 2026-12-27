@@ -232,8 +232,27 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 pos += 1
         return out
 
+    def argument_count(args_node) -> int | None:
+        """How many arguments an `argument_list` holds; None when it's missing or doesn't parse."""
+        if args_node is None or args_node.has_error:
+            return None
+        return sum(c.type not in ("line_comment", "block_comment") for c in args_node.named_children)
+
     def _type_text(node) -> str:
-        return " ".join(txt(node).split()) if node is not None else ""
+        """A type as written, on one line and without the comments inside it (it goes into method ids)."""
+        if node is None:
+            return ""
+        text = txt(node)
+        if "/*" in text or "//" in text:
+            parts, at, stack = [], node.start_byte, [node]
+            while stack:
+                n = stack.pop()
+                if n.type in ("line_comment", "block_comment"):
+                    parts.append(source[at : n.start_byte])
+                    at = n.end_byte
+                stack.extend(reversed(n.children))
+            text = b" ".join([*parts, source[at : node.end_byte]]).decode("utf-8", "replace")
+        return " ".join(text.split())
 
     def declared_type(type_node, declarator=None, generics: frozenset = frozenset()) -> str | None:
         """A local's static type as written, for receiver typing. `var` takes the initializer's type
@@ -384,11 +403,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # the line is part of the dedup key: the deep pass's line-precise gate needs EVERY call
                 # site's line, so `store.put()` on two lines keeps both (a name-only key would drop one).
                 # So is the receiver's binding: `{ Cache s; s.put(); } s.put();` on one line is two calls.
-                key = (nm, recv, False, line, local, rtype)
+                # And the argument count: `f(1); f(1, 2);` on one line calls two overloads.
+                nargs = argument_count(field(n, "arguments"))
+                key = (nm, recv, False, line, local, rtype, nargs)
                 if nm and key not in seen:
                     seen.add(key)
                     out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line,
-                                       receiver_local=local, receiver_type=rtype))
+                                       receiver_local=local, receiver_type=rtype, args=nargs))
             elif t == "object_creation_expression":
                 name_node = first_type_name_node(field(n, "type"))  # the FINAL type identifier, not the
                 nm = txt(name_node) if name_node is not None else None  # scoped type's start -- SCIP anchors
@@ -397,10 +418,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # can tell the nested / packaged type from a same-named other one
                 written = _type_text(field(n, "type"))
                 written = written if "." in written else None
-                key = (nm, written, True, line)
+                nargs = argument_count(field(n, "arguments"))
+                key = (nm, written, True, line, nargs)
                 if nm and key not in seen:
                     seen.add(key)
-                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line, receiver_type=written))
+                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line, receiver_type=written, args=nargs))
             # -- declarations: bind into the CURRENT scope, visible to the later siblings / subtree --
             elif t == "class_body":  # an anonymous/local class: its fields are visible in all its methods
                 for member in n.children:
@@ -496,14 +518,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             push_children(n, scope)
         return out
 
-    def build_method(node, kind: str, generics: frozenset, scope_params: list[RawParameter] | None = None) -> RawMethod:
-        """`generics` = the enclosing types' type variables; `scope_params` = extra names in scope in the
-        body that aren't the method's own parameters (a record compact constructor's components)."""
+    def build_method(node, kind: str, generics: frozenset, params: list[RawParameter] | None = None) -> RawMethod:
+        """`generics` = the enclosing types' type variables; `params` = the parameters, when the declaration
+        doesn't write them (a record's compact constructor)."""
         keywords, annotations = modifiers_of(node)
         throws_node = next((c for c in node.children if c.type == "throws"), None)
         throws = [first_type_name(c) for c in throws_node.named_children] if throws_node is not None else []
         body = field(node, "body")
-        params = parameters(field(node, "parameters"))
+        params = parameters(field(node, "parameters")) if params is None else params
         ls, le = lines(node)
         return RawMethod(
             name=txt(field(node, "name")),
@@ -514,7 +536,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             parameters=params,
             throws=[t for t in throws if t],
             annotations=annotations,
-            calls=collect_calls(body, (scope_params or []) + params, generics | set(type_parameters(node))),
+            calls=collect_calls(body, params, generics | set(type_parameters(node))),
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls, line_end=le,
@@ -553,8 +575,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             rt.methods.append(build_method(member, "ORDINARY", generics))
         elif member.type == "constructor_declaration":
             rt.methods.append(build_method(member, "CONSTRUCTOR", generics))
-        elif member.type == "compact_constructor_declaration":  # record compact ctor: components in scope
-            rt.methods.append(build_method(member, "CONSTRUCTOR", generics, rt.record_components))
+        elif member.type == "compact_constructor_declaration":
+            # `record P(int a) { P { ... } }` declares P(int a), so it's not the `P()` a record may also have
+            rt.methods.append(build_method(member, "CONSTRUCTOR", generics, list(rt.record_components)))
         elif member.type in _TYPE_DECL_KINDS:
             rt.nested_types.append(build_type(member, rt.package, generics))
 

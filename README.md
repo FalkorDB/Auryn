@@ -78,7 +78,7 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 - whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
 - whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).
 
-It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex and GitHub Copilot also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
+It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex, GitHub Copilot and Cursor also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
 Aider is different: it can't query the graph itself. It gets a conventions file with advice instead: load it with `aider --read ~/CONVENTIONS.md`.
 

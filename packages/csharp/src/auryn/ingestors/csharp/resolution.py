@@ -415,6 +415,8 @@ def _final_label(entry: _TypeEntry, definitive_dto_names: set[str], dto_name_suf
 
 def _type_properties(raw_type: RawType, label: str) -> dict[str, object]:
     props: dict[str, object] = {"name": raw_type.name, "accessibility": raw_type.accessibility, "doc": raw_type.doc}
+    if raw_type.line_start:
+        props.update(line_start=raw_type.line_start, line_end=raw_type.line_end)
     modifiers = raw_type.modifiers
 
     if label == "DTO":
@@ -477,8 +479,10 @@ def _emit_type_and_members(entry: _TypeEntry, final_label_by_type_id: dict[str, 
 
     yield GraphEdge("DEFINED_IN", label, {"id": entry.type_id}, "File", {"id": entry.file_id})
 
+    # the file a method is in, which a type declared in several (partial) files can't tell
+    file_path = entry.file_id.split("/file/", 1)[1] if "/file/" in entry.file_id else None
     for method in entry.raw_type.methods:
-        yield from _emit_method(entry.type_id, label, method, entry.qualified_name)
+        yield from _emit_method(entry.type_id, label, method, entry.qualified_name, file_path)
     for prop in entry.raw_type.properties:
         yield from _emit_property(entry.type_id, label, prop)
     for raw_field in entry.raw_type.fields:
@@ -497,7 +501,7 @@ def _method_id(type_id: str, method: RawMethod) -> str:
 
 
 def _emit_method(
-    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str
+    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str, file_path: str | None = None
 ) -> Iterator[GraphNode | GraphEdge]:
     method_id = _method_id(type_id, method)
     props: dict[str, object] = {
@@ -513,11 +517,17 @@ def _emit_method(
         "source": method.source,
         "doc": method.doc,
     }
+    if method.line_start and file_path:
+        props.update(file_path=file_path, line_start=method.line_start, line_end=method.line_end)
     # MVC `[ActionName("X")]` renames the routable action -- record it so the view tier can bind a
     # Url.Action/grid transport that targets "X" onto this method (whose C# name differs). Additive.
     action_name = _action_name(method.attributes)
     if action_name:
         props["action_name"] = action_name
+    # its attributes by simple name, as the JVM ingestors keep their annotations: test impact finds a
+    # test method by them (`[Fact]`, `[Test]`, `[TestMethod]`)
+    if method.attributes:
+        props["annotations"] = [a.name for a in method.attributes]
     # ADR 0004: an externally-visible method carries a project-independent linkage key (its
     # fully-qualified consumer name), so a placeholder emitted by a *consumer* repo for the same
     # call heals onto this real definition when both share a graph. Private/internal methods can't
