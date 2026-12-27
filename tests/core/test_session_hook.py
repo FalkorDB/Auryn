@@ -363,3 +363,25 @@ def test_copilots_hooks_succeed_even_when_auryn_is_gone():
     for (entry,) in hooks.values():
         assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
         assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+
+
+@pytest.mark.parametrize("python, starts", [
+    ("C:\\Users\\me\\.venv\\Scripts\\python.exe", "C:\\Users\\me\\.venv\\Scripts\\python.exe -P -m auryn hook "),
+    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook ")])
+def test_codexs_windows_commands_run_in_powershell_and_are_ours(monkeypatch, python, starts):
+    monkeypatch.setattr(session_hook.sys, "platform", "win32")
+    entries = session_hook.hook_entries([python, "-P", "-m", "auryn", "mcp"], agent="codex")
+    assert all(e["hooks"][0]["command"].startswith(starts) for e in entries.values())
+    settings = session_hook.add_to_settings({}, entries)
+    assert session_hook.remove_from_settings(settings) and not settings
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the Windows shells")
+@pytest.mark.parametrize("shell", ["powershell -NoProfile -Command ", "cmd /C "])
+def test_codexs_commands_start_in_the_windows_shells(tmp_path, shell):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    entry = session_hook.hook_entries([sys.executable, "-P", "-m", "auryn", "mcp"], agent="codex")["SessionStart"]
+    proc = subprocess.run(shell + entry["hooks"][0]["command"], input=json.dumps({"cwd": str(repo)}),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"], proc.stderr
