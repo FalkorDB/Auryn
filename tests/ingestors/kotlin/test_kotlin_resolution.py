@@ -509,6 +509,32 @@ def test_calling_a_parameter_property_or_local_is_no_call_of_a_namesake():
     }
 
 
+def test_a_method_comes_before_a_property_of_its_name_that_holds_a_function():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\n"
+        "class C(val build: () -> Unit) {\n    fun build(n: Int) {}\n"
+        "    fun method() { build(1) }\n    fun property() { build() }\n}\n"
+        "class D(val build: () -> Unit) {\n    fun build() {}\n"
+        "    fun both() { build() }\n    fun parameter(build: () -> Unit) { build() }\n}\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.class.c.method.method()", "app.class.c.method.build(int)"),
+        ("app.class.d.method.both()", "app.class.d.method.build()"),
+    }
+
+
+def test_a_qualified_type_is_not_the_import_of_its_last_name():
+    _, edges = _resolve({
+        "model/Client.kt": "package model\nclass Client {\n    fun send() {}\n}\n",
+        "app/Main.kt": ("package app\nimport vendor.Client\n"
+                        "fun own(c: model.Client) { c.send() }\nfun library(c: Client) { c.send() }\n"),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.own(model.client)", "model.class.client.method.send()"),
+        ("app.fn.library(client)", "extern://kotlin/vendor.Client#send"),
+    }
+
+
 def test_an_imported_member_is_the_node_a_call_on_its_type_reaches():
     _, edges = _resolve({
         "app/A.kt": "package app\nimport vendor.Registry.find\nfun a() { find() }\n",

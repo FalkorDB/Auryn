@@ -34,6 +34,7 @@ from auryn.ingestors.kotlin.raw_model import SPREAD, RawFile, RawFunction, RawTy
 # `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
 _FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_QUALIFIED_RE = re.compile(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset({"out", "in", "reified", "vararg", "dynamic"})
@@ -690,8 +691,12 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
 
     if recv is None:
         if not call.chained:
-            # (0) a parameter or property that holds a function: what it runs isn't known.
+            # (0) a parameter or property that holds a function: what it runs isn't known. A method of the
+            # property's own type comes before it.
             if _FUNCTION_TYPE_RE.match(member_types.get(name, "")):
+                own = [c for c in methods if c.owner_id == cal.owner_type_id]
+                if own and all(p.name != name for p in cal.raw.parameters):
+                    return "local", _pick(own, call.args), "Method", {}
                 return None
             # an imported name means the import, unless a member in scope has the name.
             if name in imports:
@@ -740,8 +745,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     rtype = member_types.get(recv)
     if rtype is not None:
         resolved_project = False
+        qualified = set(_QUALIFIED_RE.findall(rtype))  # `model.Client` isn't the `Client` the file imports
         for type_name in _referenced_names(rtype):
-            target_type = _call_type(type_name, cal, imports, project)
+            target_type = _call_type(type_name, cal, {} if type_name in qualified else imports, project)
             if target_type is None:
                 continue
             resolved_project = True
