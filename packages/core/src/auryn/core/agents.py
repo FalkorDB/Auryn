@@ -245,7 +245,10 @@ def _install_shared_skill(skills_dir: Path) -> str | None:
     recorded = any(a.skill_path == str(dest) for a in load_config().agents)
     fresh = False
     try:
-        fresh = not mine.exists() and not dest.is_symlink()
+        try:
+            mine.stat()  # not exists(): from Python 3.14 that calls a folder we can't open missing
+        except FileNotFoundError:
+            fresh = not dest.is_symlink()
         if mine.is_symlink() or (mine.exists() and not recorded
                                  and mine.read_bytes() != (_skill_source() / "SKILL.md").read_bytes()):
             logger.warning("Kept your own skill at %s; the bundled one was not copied", dest)
@@ -370,10 +373,10 @@ def _read_config(path: Path) -> dict:
     isn't valid JSON, or isn't a JSON object -- so we refuse to clobber a config we can't safely
     round-trip (e.g. a JSONC file with comments) rather than silently wiping the user's other
     servers."""
-    if not path.exists():
-        return {}
     try:
         text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:  # not exists(): from Python 3.14 that calls a file we can't reach missing
+        return {}
     except UnicodeDecodeError as e:
         # not valid UTF-8 -> can't round-trip; same "refuse to clobber" contract as bad JSON. A
         # RuntimeError (not the raw ValueError-subclass) so best-effort callers catch it uniformly.
