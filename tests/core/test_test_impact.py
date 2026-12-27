@@ -2462,6 +2462,89 @@ def test_xunit_kinds_of_fact_are_test_attributes():
     assert not test_impact._jvm_test_annotated(["Obsolete", "InlineData"])
 
 
+CS_UNIT_TESTS = """\
+namespace Ex.Unit;
+
+public class UnitTest
+{
+    [Fact]
+    public void Plain()
+    {
+        Lib.Other(1);
+    }
+}
+
+public class Derived : Ex.Tests.LibTest
+{
+}
+
+public abstract class AbstractUnitTest
+{
+    [Fact]
+    public void Never()
+    {
+    }
+}
+"""
+
+
+def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_path, capsys):
+    """#1334: a test project no runner records (an `exclude` glob caught it) has no coverage, yet
+    CI runs it. A whole recording finds its classes in the graph, warns, and `tests-for` selects
+    them on every change -- even when the runner's own list, which lacks them, is given."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    from auryn import cli
+    from auryn.core import test_collect
+
+    root = _cs_repo(tmp_path)
+    (root / "unit").mkdir()
+    (root / "unit/Unit.Tests.csproj").write_text("<Project />\n")
+    (root / "unit/UnitTest.cs").write_text(CS_UNIT_TESTS)
+    _ingest(graph, root)
+    res = test_collect.Collected(coverage={k: {p: set(v) for p, v in f.items()} for k, f in CS_IDS.items()},
+                                 listed=sorted(CS_IDS))
+    cli._ingest_collected(graph, root, None, res, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    never = ["unit/UnitTest.cs::Derived", "unit/UnitTest.cs::UnitTest"]  # not the abstract class
+    assert test_impact.never_listed_tests(graph) == never
+    err = capsys.readouterr().err
+    assert "2 tests in 1 test project(s) no runner lists" in err and "unit: 2 (e.g. unit/UnitTest.cs::Derived)" in err
+    # any change, one no recorded test reaches included, selects them, with the reason
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root))
+    assert {r: sel.tests[r] for r in never} == {r: [test_impact.NEVER_LISTED] for r in never}
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(7, 7)]}, str(root), test_list=sorted(CS_IDS))
+    assert set(never) <= set(sel.tests) and not sel.not_listed
+    # a recording that lists them (the project added to a runner) clears them
+    res.listed = sorted([*CS_IDS, *never])
+    cli._ingest_collected(graph, root, None, res, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    assert test_impact.never_listed_tests(graph) == []
+    assert not test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root)).tests
+
+
+def test_no_runner_of_a_language_lists_none_of_its_test_classes(graph, tmp_path):
+    """A repository whose runners list no C# test gets no C# ids: it has no runner to name them."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    assert test_impact.update_never_listed_tests(graph, ["pkg/tests/test_lib.py::test_area"]) == []
+    assert test_impact.update_never_listed_tests(graph, ["tests/LibTest.cs::LibTest::Inner"]) == [
+        "tests/LibTest.cs::LibTest"]
+
+
+def test_a_junit_class_no_runner_lists_is_named_by_its_methods(graph, tmp_path):
+    """The JVM's ids name methods: a class none of whose methods the runners list is never recorded,
+    each of its tests (inherited ones too) by id; an abstract class runs none of its own."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    ids = test_impact.class_test_ids(graph)
+    assert sorted(i for v in ids.values() for i in v) == sorted(JAVA_IDS)
+    assert test_impact.update_never_listed_tests(graph, ["src/test/java/org/ex/LibTest.java::LibTest::doubles"]) == [
+        "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"]
+    assert test_impact.update_never_listed_tests(graph, sorted(JAVA_IDS)) == []
+
+
 JAVA_INIT = """\
 package org.ex;
 

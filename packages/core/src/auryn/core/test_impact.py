@@ -1384,6 +1384,114 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
     return _project_tests(graph, project, "_unrecorded_children")
 
 
+NEVER_LISTED = "never recorded (no runner lists it)"
+
+
+def never_listed_tests(graph, project: str | None = None) -> list[str]:
+    """The runner ids of the test classes the graph knows that the last whole recording's runners
+    did not list (`update_never_listed_tests`): a test project no runner covers (an `exclude` glob
+    that caught it, a folder no runner is rooted at). No coverage of theirs is stored, so no change
+    can be traced to them: `tests-for` selects each on every change (NEVER_LISTED) until a runner
+    lists it."""
+    return _project_tests(graph, project, "_never_listed_tests")
+
+
+def _class_lang(path: str) -> str | None:
+    """The language family of a class-based test file: one runner lists a family's tests (a JUnit
+    runner Java's and Kotlin's alike)."""
+    return "jvm" if path.endswith(JVM_SOURCES) else ".cs" if path.endswith(_CLASS_LEVEL) else None
+
+
+def _subtypes(graph, ids: Iterable[str], depth: int = 8) -> set[str]:
+    """The classes and records extending or implementing any of `ids`, up to `depth` levels: walked
+    a level at a time, each type once (see _supertypes)."""
+    seen: set[str] = set()
+    frontier = set(ids)
+    for _ in range(depth):
+        nxt = {s for (s,) in _rows(graph, "UNWIND $ids AS id MATCH (k)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
+                                          "WHERE k:Class OR k:Record RETURN DISTINCT k.id", sorted(frontier))
+               if s} - seen
+        if not nxt:
+            break
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
+def class_test_ids(graph, project: str | None = None) -> dict[str, list[str]]:
+    """{class node id: runner ids} for every concrete test class of the class-based languages
+    (CLASS_SOURCES) the graph knows: a class or record, not abstract, with a test method of its own
+    or inherited (`_jvm_test_annotated`, not disabled). Its ids are the ones its language's runner
+    lists: `path::Outer::Inner` for C#, a method's `path::Class::method` for the JVM's (see
+    jvm_test_ids). A class defined in several files (C# `partial`) has an id per file."""
+    tests: dict[str, set[str]] = defaultdict(set)  # declaring type -> its test methods' names
+    rows = [(mid, kid, name) for mid, kid, name, ann in graph.ro_query(
+        "MATCH (k)-[:HAS_METHOD]->(m) WHERE m.annotations IS NOT NULL AND (k:Class OR k:Record OR k:Interface) "
+        "RETURN m.id, k.id, m.name, m.annotations").result_set
+        if _jvm_test_annotated(ann) and in_project(mid, project)]
+    disabled = _disabled_tests(graph, [mid for mid, _, _ in rows])
+    for mid, kid, name in rows:
+        if mid not in disabled:
+            tests[kid].add(name)
+    if not tests:
+        return {}
+    classes = set(tests) | _subtypes(graph, tests)
+    supers = _supertypes(graph, sorted(classes))
+    out: dict[str, set[str]] = defaultdict(set)
+    for kid, path, chain in _rows(
+            graph, "UNWIND $ids AS id MATCH (k:Entity {id: id}) WHERE (k:Class OR k:Record) "
+                   "AND NOT coalesce(k.is_abstract, false) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
+                   "WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH " + _FILE_OF_TOP + " "
+                   "RETURN DISTINCT k.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name]", sorted(classes)):
+        if not (path and path.endswith(CLASS_SOURCES) and in_project(kid, project)):
+            continue
+        names = set(tests.get(kid, ())).union(*(tests.get(s, ()) for s in supers.get(kid, ())))
+        out[kid].update(_test_id(path, chain, n) for n in names)
+    return {k: sorted(v) for k, v in out.items() if v}
+
+
+def _class_key(rid: str) -> str:
+    """The class a class-based test's runner id names: a C# id is its class's, a JVM id its method's."""
+    return rid if _class_lang(rid.split("::", 1)[0]) == ".cs" else rid.rsplit("::", 1)[0]
+
+
+def unlisted_class_tests(graph, listed: Iterable[str], project: str | None = None) -> list[str]:
+    """The runner ids of the concrete test classes (`class_test_ids`) no id of which `listed` (every
+    runner's whole list) has -- a C# class by its id, a JVM class by any of its methods' -- in the
+    languages `listed` has a test of: a repository with no runner for a language gets none of it."""
+    listed_classes: set[str] = set()
+    langs: set[str] = set()
+    for rid in listed:
+        rid = _PARAMS.sub("", rid)
+        where = rid.split("::", 1)[0]
+        lang = _class_lang(where)
+        if lang is None:
+            continue
+        langs.add(lang)
+        listed_classes.add(_class_key(rid))
+    if not langs:
+        return []
+    out: set[str] = set()
+    for ids in class_test_ids(graph, project).values():
+        if _class_lang(ids[0].split("::", 1)[0]) not in langs:
+            continue
+        if not {_class_key(i) for i in ids} & listed_classes:  # (a partial class one file of which the runner names is listed)
+            out.update(ids)
+    return sorted(out)
+
+
+def update_never_listed_tests(graph, listed: Iterable[str], project: str | None = None) -> list[str]:
+    """After a recording whose `listed` is every runner's whole list: keep `never_listed_tests`, the
+    concrete test classes the graph knows and no runner listed (`unlisted_class_tests`), in place of
+    those before. Returns them."""
+    found = unlisted_class_tests(graph, listed, project)
+    ids = _project_ids(graph, project)
+    if ids and set(found) != set(never_listed_tests(graph, project)):
+        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._never_listed_tests = $tests",
+               {"ids": ids, "tests": found or None})
+    return found
+
+
 def untested_files(graph, project: str | None = None) -> set[str]:
     """The files the last whole recording's runners all measured and ran no line of
     (`ingest_coverage`'s `untested_files`): code no test runs."""
@@ -4718,6 +4826,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                   if os.path.splitext(f)[1] in file_suffixes and source_root is not None
                   and _read(source_root, f) is None}
     sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
+    # nor has a test class no runner lists (a test project no runner covers): what it runs is unknown.
+    # Its runner id goes on even when the runner's list lacks it -- that runner leaves it out, which
+    # is the point: another job runs it (see _drop_unlisted)
+    sel.add([r for r in never_listed_tests(graph, project) if live(r)], NEVER_LISTED)
     # nor has one that started a process whose coverage wasn't recorded: what it ran there is unknown
     sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
              and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
@@ -5062,7 +5174,8 @@ def _runnable(rid: str, listed: TestList | None) -> bool:
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
     """An id the runner's own list does not have (a test since renamed or deleted, a class the
     runner does not collect) is not passed on: the runner would refuse it. Only in the languages the
-    list speaks for; such ids are reported. A Python file selected as a whole (its tests' ids
+    list speaks for; such ids are reported. Not one selected because no runner lists it
+    (NEVER_LISTED): the runner of the job given the list leaves it out, another job runs it. A Python file selected as a whole (its tests' ids
     unclear, see _guessed_test_ids) stands for the tests the list has in it."""
     if listed is None:
         return sel
@@ -5073,7 +5186,8 @@ def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
             for why in sel.tests.pop(rid):
                 sel.add(sorted(listed.by_file[rid]), why)
             continue
-        if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where):
+        if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where) \
+                and NEVER_LISTED not in sel.tests[rid]:  # no runner listing it is why it was selected
             sel.not_listed.append(rid)
             del sel.tests[rid]
     return sel

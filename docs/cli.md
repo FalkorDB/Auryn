@@ -599,6 +599,18 @@ coverage ties them to it, and a change that only touches docstrings or comments 
 otherwise. `tests-for` adds them whenever a changed line that is not blank is a docstring or a
 whole-line comment, with code beside it or not. Read like `always`.
 
+**Tests no runner lists.** After a recording of every runner (no `--runner`), Auryn looks in the
+graph for test classes of the class-based languages (C#, and the JVM's) that no runner listed, in the
+languages a runner listed tests for: a concrete class with a test method of its own or inherited
+(`[Fact]`, `@Test`, ...). A test project no runner covers (an `exclude` glob that caught it, a
+folder no runner is rooted at) has no coverage, so no change can be traced to it. `coverage collect`
+warns, with a count per test project (the folder of the nearest `.csproj`, `pom.xml`, ... file) and
+an example, and `tests-for` selects each of them on every change (`never recorded (no runner lists
+it)`; also with `--test-list`), until a recording's runners list it. `tests-for --json` lists them in
+`unrecorded_tests`. A top-level `unrecorded = ["test/Functional.Tests/*"]` in `.auryn/tests.toml`
+(patterns on a test's id or its file) acknowledges the ones only another job runs: it silences the
+warning, and they are still selected.
+
 `tests` is for a runner whose test ids are files (a Tcl suite run one file at a time): the files that
 are its tests, as patterns from the repository's root. No name marks such a file as a test, so a
 pull request's new one would be unknown until a recording saw it, and only the tests near it would
