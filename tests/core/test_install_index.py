@@ -1392,7 +1392,7 @@ def test_a_plain_uv_tool_gets_the_database_added_to_the_tool_itself(tmp_path, mo
     pytest.param(_receipt('{ name = "falkordb-auryn", url = "https://example.com/falkordb_auryn-1.1.1.tar.gz" }'),
                  id="a url"),
     pytest.param(_receipt('{ name = "falkordb-auryn", extras = ["all"] }'), id="an extra of its own"),
-    pytest.param(_receipt('{ name = "falkordb-auryn" }, { name = "falkordblite", specifier = ">=0.13.1" }'),
+    pytest.param(_receipt('{ name = "falkordb-auryn" }, { name = "falkordblite", specifier = ">=1.0.0" }'),
                  id="two requirements"),
     pytest.param(_receipt('{ name = "another-tool" }'), id="another tool"),
     pytest.param(_receipt(lines='python = "3.9"\n'), id="another Python request"),
@@ -1737,11 +1737,11 @@ def test_stopping_uv_stops_the_fetch_and_not_the_install(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("code, said, named, error", [
-    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", False,
-     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+    (1, "error: Failed to download `falkordblite==1.0.0`\n  hint: it was included because\n", False,
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==1.0.0`). "
      "Install it again:  " + plugins._shell_command(_UV_ADDS)),
-    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", True,
-     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+    (1, "error: Failed to download `falkordblite==1.0.0`\n  hint: it was included because\n", True,
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==1.0.0`). "
      "Install it again:  " + plugins._shell_command(_UV_ADDS_NAMED)),
     (0, "Installed 103 packages in 2s\nInstalled 1 executable: auryn\n", False,
      "uv built the Auryn tool anew, and this run is of the one it replaced. Run `auryn install` again, so that "

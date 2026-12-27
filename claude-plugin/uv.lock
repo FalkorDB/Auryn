@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'darwin'",
@@ -767,7 +767,7 @@ embedded = [
 
 [[package]]
 name = "falkordblite"
-version = "0.13.1"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "falkordb", extra = ["hiredis"] },
@@ -775,11 +775,11 @@ dependencies = [
     { name = "redis" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f9/a5/ba6dec48e979a53221406c39ea0b88a44c24cfbd91fd188bc257ad9df9fe/falkordblite-0.13.1.tar.gz", hash = "sha256:84e559a2701f79667cb142313a261d0891f79fdccbdce2a99c3427cd20bcda9a", size = 4907375, upload-time = "2026-12-05T09:35:58.499Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/76/cde4515a978a2f497d847368ed90ec83ae19c5e65e8feac5760f8f81e70f/falkordblite-1.0.0.tar.gz", hash = "sha256:a7ce57af3088136d96d0ed7355b163d1a7b5c3dc24512cc11473340ad9e8b25c", size = 5381419, upload-time = "2026-12-26T20:43:33.04Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1f/a7/a23c19ae0cea56f981646ee5fab21964fc113cacffdcd057b878f3e690ca/falkordblite-0.13.1-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:758d441875c6292e6d4e14d6fa7ba327032597a48247517ad88edac273c8882b", size = 23644232, upload-time = "2026-12-05T09:35:23.265Z" },
-    { url = "https://files.pythonhosted.org/packages/31/d7/d281c70a4c319b3aade60b40a3e20df311dafb875999225679df19bef893/falkordblite-0.13.1-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:5dddaca4f7321260f572950689f9167d1a7314c2d01a6c64cedf19724d41b627", size = 38705106, upload-time = "2026-12-05T09:35:26.46Z" },
-    { url = "https://files.pythonhosted.org/packages/75/0e/619f3dc2f47d7b1f96292e7f7a8b9eb314e8702666affed03676b9156b87/falkordblite-0.13.1-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:d0dc7cb5b3bc60b8a850d6e53f479e0e008580fa64c642b5e1bb22a5f1e666e6", size = 40442606, upload-time = "2026-12-05T09:35:29.527Z" },
+    { url = "https://files.pythonhosted.org/packages/85/bd/41322dbd5d034181c1be90dedc1d818c7c22872d02021a53b2379d802851/falkordblite-1.0.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:d79960e3654f52c96305db2d8a21195f6867ea26e16c773c0864b32eb991c182", size = 25502312, upload-time = "2026-12-26T20:42:45.15Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/71/98824f741dd61b7c2c61af7f3c8c3e4e8c59bf7e48035c21a64062499912/falkordblite-1.0.0-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:79da5e4b74026d3a5de5da7daa106168d06cd86f5a995b47cf982e44a57cd869", size = 41434048, upload-time = "2026-12-26T20:42:48.789Z" },
+    { url = "https://files.pythonhosted.org/packages/03/29/4449ac4c91ef1ac6bbedb711528d5e95498c8d7c8e84d6ce356c2b8ce6c7/falkordblite-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:a74cdd3c0ea4d61f7555d855747bcfee145b38b6deea5aa546b1bb1ff736dddd", size = 43231144, upload-time = "2026-12-26T20:42:52.801Z" },
 ]
 
 [[package]]

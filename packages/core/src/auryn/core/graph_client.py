@@ -601,7 +601,7 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
 # provides it. Named here because two places ask for it: open_embedded on first use, and `install`,
 # which fetches it up front (cli._install_local_database).
 EMBEDDED_MODULE = "redislite.falkordb_client"
-EMBEDDED_PACKAGE = "falkordblite>=0.13.1"
+EMBEDDED_PACKAGE = "falkordblite>=1.0.0"
 
 # How long redislite may wait for its redis-server to answer once started. Loading the store is
 # what takes the time, and it grows with the graphs in it (a 400 MB store loads in ~18s).
