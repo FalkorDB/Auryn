@@ -26,6 +26,9 @@ this ADR decides what the action sends to feed it, and the promise we make about
   see its page, and it counts in the public totals. The collector honours this input only when the
   token's `repository_visibility` claim is `public`.
 
+The unlisted line counts `counts` repositories only. A `dashboard` repository that isn't listed
+(private, or public without `telemetry-public`) is in neither the line nor the public totals.
+
 **v1 has exactly two aggregations:** (a) all listed public repositories, the public page; (b) per org,
 over that org's own repositories, visible only to its members ("all FalkorDB private repos"). No
 team dimension and no cross-org views. A team input can come later.
@@ -35,6 +38,8 @@ messages, people's names, logins or emails. Test names are sent only for misses 
 (section 7). For anything else a page links to the GitHub run or PR, so GitHub enforces access and
 we store no further detail. The payload is printed in the job log before sending, so anyone can see
 exactly what left. No ids are hashed: a hash means nothing on a page and only looks anonymous.
+One exception the data-use page states: a repository owned by a personal account has the owner's
+login in its display name (`owner/repo`). That name is public on GitHub, and the owner opted in.
 
 **2. Keys.** The collector reads identity from the OIDC token's claims and ignores any identity the
 payload claims. At `dashboard`, records are keyed by `repository_id` and `repository_owner_id`. These
@@ -43,6 +48,11 @@ are numeric, so renames and transfers don't split history. At `counts`, the coll
 `repository_id`, in a mapping table that is never displayed or exported. The key is needed for two
 things only: counting distinct unlisted repositories, and deleting a repository's records on request.
 We still see the repository while verifying the token, and the data-use page says so.
+
+A **run** is keyed by the token's `run_id` plus `run_attempt`, and the steps of one job by
+`run_nonce`. A re-run replaces the earlier attempt: the latest attempt wins, so a run counts once
+however often it is retried. At `counts` the collector applies the rule while ingesting and keeps
+no run id.
 
 **3. Transport: OpenTelemetry (OTLP/HTTP, JSON).** Each step sends one OTLP **log record (event)**,
 not metrics: a run carries high-cardinality values (PR number) that would break a metrics backend.
@@ -58,6 +68,12 @@ sent, with one log line and no unauthenticated fallback. GitLab later, via its `
 **5. Never harm CI.** There is one attempt with a 2-second budget that includes the token request,
 and no retries. The steps use `continue-on-error`, and nothing in telemetry can change the selection,
 the exit code or the outputs. The steps run only when `telemetry` is not `off`.
+
+**The collector's own rules.** It rejects an event whose `time` is more than 2 days from its own
+clock (no backdated or future data). A `run_url` inside a miss record is accepted only when it is a
+run of the token's own repository; otherwise it becomes this run's URL. A repository page answers
+403 both when the repository is unknown and when the viewer may not see it, so a page never reveals
+that a repository reports.
 
 **6. Events.** Three events, one per step:
 
@@ -83,15 +99,20 @@ The two steps of one job are joined by a random `run_nonce`, which the main step
   is already in the graph as `last_failed`), or the report step's JUnit on a push. R counts as full
   only if it covers at least 90% of the graph's known tests. Otherwise no check runs.
 - *PRs to check:* those merged between the last checked commit and C. They come from
-  `git log --first-parent` plus GitHub's commit→PR API. The last checked commit is kept in the graph.
+  `git log --first-parent` plus GitHub's commit→PR API. The last checked commit, and the candidates
+  waiting for the next full result, are kept in a cache entry of the check's own,
+  `auryn-tia-check-<sha>-<run>` (restored by its prefix). Not in the graph's entry, which the main step
+  saves before the report step runs.
   For each PR, the action takes the artifact whose head SHA is the PR's merged head (or its merge
   queue run). A PR without one is reported as **unchecked**, never as safe. A run-all PR is checked,
   with no possible miss.
 - *Candidate miss:* a test T that fails in R, was known to the PR's selection but not selected,
   wasn't failing then, and whose PR wasn't run-all. It is **confirmed** when T fails again in the next
-  full result, or when the runner's own rerun failed too (JUnit `rerunFailure`). If T passes next
-  time with no fix, it was flaky and isn't counted. When one full run covers several merges (a
-  nightly run), the miss is counted once and linked to every PR in the window that skipped T.
+  full result, or when the runner's own rerun failed too (JUnit `rerunFailure`). If T passes in the
+  next full result, it is **flaky**: the check that sees it pass sends the record again with status
+  `flaky`, and it isn't counted as a miss. Until either happens it is a `candidate`. When one full run
+  covers several merges (a nightly run), the miss is counted once and linked to every PR in the
+  window that skipped T.
 - *What is sent:* at `dashboard`, a miss record holds the PR number, the URL of the post-merge run
   that found it, the number of missed tests, and the **missed test ids themselves**, shown only on
   the repository page (org members only, or public if listed). A miss is rare and has to be
@@ -111,6 +132,9 @@ aggregations. Sign-in to the UI uses a **GitHub App** with read-only `metadata` 
 permissions, not an OAuth app, whose private-repository scope also grants write. An org installs the
 app to open its pages: its consent on the viewing side, as `telemetry: dashboard` is on the sending
 side. Each page load checks repository access or org membership with the viewer's token.
+
+**Savings** are counted net of Auryn's own time: each run's `selection_s`, and the `recording_s`
+of the default branch's push recordings, which are subtracted from the repository's total.
 
 **10. Data handling.** A public data-use page lists every field below and what we do with it. We
 keep records 13 months, so a year can be compared with the previous one. Deletion: an org admin
@@ -137,6 +161,7 @@ C = sent at `counts`, D = only at `dashboard`. Token = taken from verified OIDC 
 | `repository_id`, `repository_owner_id` | int | `1029384756`, `140045` | D, token |
 | `repository`, `visibility` | string, display only | `falkordb/auryn`, `private` | D, token |
 | `run_url` | URL built from the `run_id` claim, the link-out for detail | `https://github.com/…/actions/runs/123` | D, token |
+| `run_id`, `run_attempt` | int, the run's key (latest attempt wins); not stored at `counts` | `123`, `2` | D, token |
 | `listed` | bool (`telemetry-public`, public repos only) | `false` | D |
 | **`auryn.tia.selection`** | | | |
 | `tests_known`, `tests_selected` | int | `1240`, `186` | C |
@@ -153,9 +178,9 @@ C = sent at `counts`, D = only at `dashboard`. Token = taken from verified OIDC 
 | `test_step_s`, `job_wall_s`, `setup_s` | float | `290.1`, `512.0`, `180.0` | C |
 | `workers` | int (input, default 1) | `2` | C |
 | **`auryn.tia.check`** | | | |
-| `prs_checked`, `prs_unchecked`, `misses`, `misses_confirmed` | int | `3`, `0`, `1`, `0` | C |
+| `prs_checked`, `prs_unchecked`, `misses`, `misses_confirmed`, `misses_flaky` | int | `3`, `0`, `1`, `0`, `0` | C |
 | `checked_prs`, `unchecked_prs` | int[] | `[1241, 1242, 1243]`, `[]` | D |
-| `miss_records` | `{pr, run_url, missed, test_ids, confirmed}`[] | `[{1243, "…/runs/456", 1, ["tests/test_rank.py::test_tie_break"], false}]` | D |
+| `miss_records` | `{pr, run_url, missed, test_ids, status}`[], status enum `candidate` `confirmed` `flaky` | `[{1243, "…/runs/456", 1, ["tests/test_rank.py::test_tie_break"], "candidate"}]` | D |
 
 "Failures caught" on a PR is `tests_failed` of its `tests` event. "Merged" is a PR's appearance in a
 check, whether checked or unchecked.
