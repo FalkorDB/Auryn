@@ -30,6 +30,10 @@ _VARIABLES = {"lexical_declaration", "variable_declaration"}
 _NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "import_alias"}
 # Expressions that wrap a value without changing it: `(x)`, `x as T`, `x satisfies T`, `x!`
 _WRAPPERS = {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"}
+# Before the name of something a default export is made from, in `FileScopes.default_exports`
+GIVEN = "()"
+# What CommonJS code assigns its exports object, or its default for an ES module, to
+_COMMONJS_EXPORTS = {"module.exports": WHOLE, "exports.default": DEFAULT, "module.exports.default": DEFAULT}
 _CLASSES = {"class_declaration", "abstract_class_declaration"}
 SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_body", "for_statement", "for_in_statement",
                             "catch_clause", "class"}
@@ -51,6 +55,134 @@ class FileScopes:
         self.is_script = script and not any(self._is_global(tree, *at) for at in commonjs.values())
         """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
         level is global and any other file may call it without importing it."""
+
+    def default_exports(self, root) -> dict[str, tuple[str, str]]:
+        """What the module exports as its default (`DEFAULT`) and as a whole (`WHOLE`: `module.exports = start`),
+        and each name under which it passes on another module's default (`export { default as Btn } from "./b"`).
+        A value is `("", name)` for the module's own declaration, a binding for what another module exports, or
+        LOCAL for anything else: a function without a name, `export default connect(state)(Card)`. What such a
+        call is given has an entry of its own, GIVEN and its name here."""
+        out: dict[str, tuple[str, str]] = {}
+        constants: dict = {}
+        if self.is_script:
+            return out
+        detached = False  # `exports` no longer is the object `module.exports` is: it was set to another one
+        for child in root.children:
+            if child.type == "export_statement":
+                self._default_of(child, root, constants, out)
+            elif child.type == "expression_statement":
+                value, lefts = next(iter(child.named_children), None), []
+                while value is not None and value.type == "assignment_expression":  # `exports = module.exports = f`
+                    lefts.append(self._text(value.child_by_field_name("left")))
+                    value = value.child_by_field_name("right")
+                if "module.exports" in lefts or "exports" in lefts:
+                    detached = "module.exports" not in lefts or "exports" not in lefts
+                for left in lefts:
+                    target = _COMMONJS_EXPORTS.get(left)
+                    if target is not None and not (detached and left == "exports.default"):
+                        self._add_default(target, value, root, constants, out)
+        # a name with the separator `resolution.stored_defaults` puts between them couldn't be read back
+        return {exported: value for exported, value in out.items() if "\x1f" not in exported + "".join(value)}
+
+    def _default_of(self, node, root, constants: dict, out: dict) -> None:
+        """Add what one `export` statement says to `default_exports`."""
+        clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+        if clause is not None:
+            spec = _string(node.child_by_field_name("source"), self._text)
+            for c in clause.named_children:
+                name = c.child_by_field_name("name")
+                if c.type == "export_specifier" and name is not None:
+                    exported = self._text(c.child_by_field_name("alias") or name).strip("\"'")
+                    if exported == DEFAULT and not spec:
+                        self._add_default(DEFAULT, name, root, constants, out)
+                        continue
+                    value = (spec, self._text(name).strip("\"'")) if spec else self._exported(name, root, constants)
+                    if DEFAULT in (exported, value[1]):
+                        out[exported] = value
+        elif any(c.type == "default" for c in node.children):
+            declaration = node.child_by_field_name("declaration")
+            if declaration is None:
+                self._add_default(DEFAULT, node.child_by_field_name("value"), root, constants, out)
+            elif declaration.type == "interface_declaration":  # it can stand next to the default value
+                out.setdefault(DEFAULT, ("", self._text(declaration.child_by_field_name("name"))))
+            else:
+                self._add_default(DEFAULT, declaration.child_by_field_name("name"), root, constants, out)
+        elif any(c.type == "=" for c in node.children):  # `export = start`
+            self._add_default(WHOLE, next(reversed(node.named_children), None), root, constants, out)
+
+    def _add_default(self, exported: str, node, root, constants: dict, out: dict) -> None:
+        if exported == WHOLE:
+            out.clear()  # `module.exports = ..` replaces the object the ones before it were set on
+        out[exported] = self._exported(node, root, constants)
+        if out[exported] == LOCAL:
+            out.update(self._given(node, root, constants))
+
+    def _exported(self, node, root, constants: dict) -> tuple[str, str]:
+        """What an exported expression is (see `default_exports`), through the constants that only give something
+        another name, `const Modal = Origin as ModalType`, and React's own wrappers (`_component`). `constants`
+        is filled when first needed."""
+        seen: set[str] = set()
+        while True:
+            node = self._component(_unwrapped(node))
+            if node is None or node.type not in ("identifier", "type_identifier"):
+                return _module_value(node, self._text) or LOCAL
+            name = self._text(node)
+            bound = self.module_names.get(name, ("", name))
+            if bound != LOCAL or name in seen:
+                return bound
+            seen.add(name)
+            node = self._constant(name, root, constants)
+
+    def _given(self, node, root, constants: dict) -> dict[str, tuple[str, str]]:
+        """What a call wraps: `Card` in `withRouter(connect(state)(Card))` and in styled(Card)`..`, not `state`."""
+        out: dict[str, tuple[str, str]] = {}
+        seen: set[str] = set()
+        todo = [node]
+        while todo:
+            node = _unwrapped(todo.pop())
+            if node is None:
+                continue
+            if node.type == "call_expression":
+                arguments = node.child_by_field_name("arguments")
+                template = arguments.type == "template_string"
+                todo += [node.child_by_field_name("function")] if template else arguments.named_children
+            elif node.type == "identifier" and (name := self._text(node)) not in seen:
+                seen.add(name)
+                bound = self.module_names.get(name, ("", name))
+                if bound == LOCAL:
+                    todo.append(self._constant(name, root, constants))
+                else:
+                    out[GIVEN + name] = bound
+        return out
+
+    def _component(self, node):
+        """The component inside `memo(Card)` or `React.forwardRef(Card)`: React renders it for the wrapper."""
+        while node is not None and node.type == "call_expression":
+            react, _, wrapper = self._text(node.child_by_field_name("function")).rpartition(".")
+            source, exported = self.module_names.get(react or wrapper, LOCAL)
+            if source != "react" or (wrapper if react else exported) not in ("memo", "forwardRef"):
+                return node
+            arguments = node.child_by_field_name("arguments").named_children
+            node = _unwrapped(next((a for a in arguments if a.type != "comment"), None))
+        return node
+
+    def _constant(self, name: str, root, constants: dict):
+        """The value of the module's `const name = ..`, if it has one."""
+        if not constants:
+            constants.update(self._constants(root), **{"": None})  # never empty again: read once
+        return constants.get(name)
+
+    def _constants(self, root) -> dict:
+        """The value of each `const name = ..` of the module."""
+        out = {}
+        for child in root.children:
+            if child.type == "export_statement":
+                child = child.child_by_field_name("declaration")
+            if child is not None and child.type == "lexical_declaration" and child.children[0].type == "const":
+                for d in child.named_children:
+                    if d.type == "variable_declarator":
+                        out[self._text(d.child_by_field_name("name"))] = d.child_by_field_name("value")
+        return out
 
     def _scan(self, tree, on_declarator) -> tuple[bool, dict]:
         """Bind every `var` in the function it is hoisted to. Returns whether the file has no import or export,
