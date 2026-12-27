@@ -186,7 +186,8 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # HAS_NESTED_TYPE/DEFINED_IN/HAS_METHOD/etc.) -- so pass 2's cross-references
     # always have somewhere to land, same two-pass reasoning as the SQL/PL/SQL
     # ingestors' FK/DEPENDS_ON ordering fixes.
-    for entry in entries:
+    # A node written twice keeps the later properties: a file's first reading comes after its other branches.
+    for entry in sorted(entries, key=lambda e: not (e.outermost or e.raw_type).other_branch):
         yield from _emit_type_and_members(entry, final_label_by_type_id)
 
     # Pass 2: cross-references (EXTENDS/IMPLEMENTS, DEPENDS_ON, API endpoints). `emitted_externs`
@@ -1080,7 +1081,7 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
         if current.type_id in seen:
             continue
         seen.add(current.type_id)
-        for part in _parts(current, type_index):
+        for part in (current, *_parts(current, type_index)):  # its own fields first: an `#else` can type one otherwise
             raw_type = part.raw_type
             for name, type_text in (
                 *((f.name, f.type) for f in raw_type.fields),

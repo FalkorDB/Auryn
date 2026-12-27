@@ -1212,3 +1212,77 @@ def test_a_using_static_gives_no_protected_method():
     for access in ("protected", "private protected"):
         assert _calls_from(_resolve(tools % ("A", access), tools % ("B", "public"), main), "Run") == [
             "csharp://demo/ns/b.class.tools.method.ping()"]
+
+
+# -- `#else` branches: read as further parts of their types (#1321) ------------------------------
+
+SERVICES = """
+namespace Alpha { public class Service { public void Go() { } public static void Run() { } } }
+namespace Beta { public class Service { public void Go() { } public static void Run() { } } }
+"""
+ALPHA, BETA = "csharp://demo/ns/alpha.class.service.method.", "csharp://demo/ns/beta.class.service.method."
+
+
+def test_a_call_in_an_else_branch_is_read_with_that_branchs_fields_and_usings():
+    items = _resolve(SERVICES, """
+#if A
+using R = Alpha.Service;
+using Alpha;
+#else
+using R = Beta.Service;
+using Beta;
+#endif
+class S {
+#if A
+    R svc;
+    void First() { svc.Go(); R.Run(); Service.Run(); }
+#else
+    Beta.Service svc;
+    void Second() { svc.Go(); R.Run(); }
+    void Unclear() { Service.Run(); }
+#endif
+}""")
+    assert _calls_from(items, "First") == [ALPHA + "go()", ALPHA + "run()"]
+    assert _calls_from(items, "Second") == [BETA + "go()", BETA + "run()"]
+    assert _calls_from(items, "Unclear") == []  # both imports are seen there: no guess
+
+
+def test_a_member_of_an_else_branch_stays_in_its_own_part_of_a_partial_type():
+    items = _resolve(SERVICES, """
+namespace N { using R = Alpha.Service; partial class C { void A() { R.Run(); } } }
+namespace N { using R = Beta.Service; partial class C {
+#if A
+#else
+    void B() { R.Run(); }
+#endif
+} }""")
+    assert _calls_from(items, "A") == [ALPHA + "run()"]
+    assert _calls_from(items, "B") == [BETA + "run()"]
+
+
+def test_a_method_of_two_branches_keeps_each_ones_type_parameters_and_the_first_ones_lines():
+    items = _resolve("""class T { public static void Go() { } }
+class S {
+#if A
+    void M<T>() { T x = default; x.ToString(); T.Go(); }
+#else
+    void M<U>() { U x = default; x.ToString(); }
+#endif
+    void M() { }
+}""")
+    assert _calls_from(items, "M") == []
+    items = _resolve("class S {\n#if A\n  void M() { }\n#else\n  static void M() { }\n#endif\n}\n")
+    assert [(i.properties["line_start"], i.properties["is_static"]) for i in items
+            if isinstance(i, GraphNode) and i.label == "Method"][-1] == (3, False)
+
+
+def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
+    items = _resolve("""namespace N {
+#if A
+    public class C { public void F() { } }
+#else
+    public struct C { public void F() { } public void G() { } }
+#endif
+    class U { void M(C c) { c.F(); c.G(); } }
+}""")
+    assert _calls_from(items, "M") == ["csharp://demo/ns/n.class.c.method.f()", "csharp://demo/ns/n.class.c.method.g()"]

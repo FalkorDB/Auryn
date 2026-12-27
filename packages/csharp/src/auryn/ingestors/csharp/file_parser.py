@@ -53,17 +53,44 @@ def parse_file(path: str) -> RawFile:
 
 def parse_source(source: bytes, path_label: str) -> RawFile:
     """What the file declares in every branch of its `#if`s. The grammar reads a group's first branch and
-    skips the others, so a file with an `#else` or `#elif` is read again for them."""
+    skips the others, so a file with an `#else` or `#elif` is read again for them. A later reading gives only
+    the declarations whose text wasn't at that place before, as further parts of their types (as a `partial`
+    type has several): each keeps the usings, type parameters and field types of its own branch."""
     root = new_parser().parse(source).root_node
-    raw_file = _read_file(root, source, path_label)
+    if not _OTHER_BRANCH_RE.search(source):
+        return _read_file(root, source, path_label, None)
+    seen: set[tuple[int, bytes]] = set()
+    raw_file = _read_file(root, source, path_label, seen)
+    kinds = {_type_key(t): t.kind for t in raw_file.types}
     while (next_branches := _with_next_branches(source, root)) is not None:
         source = next_branches
         root = new_parser().parse(source).root_node
-        raw_file.types.extend(_add_types(raw_file.types, _read_file(root, source, path_label).types))
+        branch = _read_file(root, source, path_label, seen)
+        for raw_type in branch.types:
+            raw_type.other_branch = True
+            raw_type.kind = kinds.setdefault(_type_key(raw_type), raw_type.kind)  # `class C` or `struct C`: one type
+            raw_type.using_namespaces = branch.using_namespaces + raw_type.using_namespaces
+            raw_type.using_aliases = branch.using_aliases | raw_type.using_aliases
+        raw_file.types.extend(branch.types)
     return raw_file
 
 
-_OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n]*(?:(elif)\b|else\b[^\r\n]*)")
+def _type_key(raw_type: RawType) -> tuple[str, str, int]:
+    return raw_type.namespace, raw_type.name, len(raw_type.type_parameters)
+
+
+def _is_new(node, seen: set[tuple[int, bytes]] | None) -> bool:
+    """Whether no earlier reading of the file had this declaration, with this text, at this place."""
+    if seen is None:
+        return True
+    key = (node.start_byte, node.text)
+    if key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
+_OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n#]*(?:(elif)\b|else\b[^\r\n]*)")
 
 
 def _blank(text: bytes) -> bytes:
@@ -106,40 +133,7 @@ def _with_next_branches(source: bytes, root) -> bytes | None:
     return bytes(text) if text != source else None
 
 
-def _add_types(ours: list[RawType], theirs: list[RawType]) -> list[RawType]:
-    """Add to `ours` the members, bases and calls that only `theirs`, another reading of the same file, has.
-    Returns the types only it has."""
-    parts: dict[tuple, list[RawType]] = {}  # a `partial` type can have several in one file
-    for t in ours:
-        parts.setdefault((t.namespace, t.name, len(t.type_parameters)), []).append(t)
-    new = []
-    for more in theirs:
-        mine = parts.get((more.namespace, more.name, len(more.type_parameters)))
-        if mine is None:
-            new.append(more)
-            continue
-        for kind in ("base_list", "base_refs"):
-            known = [x for t in mine for x in getattr(t, kind)]
-            getattr(mine[0], kind).extend(x for x in getattr(more, kind) if x not in known)
-        for kind in ("fields", "properties", "events", "enum_members"):
-            names = {x.name for t in mine for x in getattr(t, kind)}
-            getattr(mine[0], kind).extend(x for x in getattr(more, kind) if x.name not in names)
-        methods = {_signature(m): m for t in mine for m in t.methods}
-        for method in more.methods:
-            same = methods.get(_signature(method))
-            if same is None:
-                mine[0].methods.append(method)
-            elif same.calls != method.calls:  # one method, with the calls of every branch
-                same.calls.extend(c for c in method.calls if c not in same.calls)
-        mine[0].nested_types.extend(_add_types([n for t in mine for n in t.nested_types], more.nested_types))
-    return new
-
-
-def _signature(method: RawMethod) -> tuple[str, ...]:
-    return method.name, *(p.type for p in method.parameters)
-
-
-def _read_file(root, source: bytes, path_label: str) -> RawFile:
+def _read_file(root, source: bytes, path_label: str, seen: set[tuple[int, bytes]] | None) -> RawFile:
     raw_file = RawFile(path=path_label)
 
     # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
@@ -159,9 +153,9 @@ def _read_file(root, source: bytes, path_label: str) -> RawFile:
             statics = []
             pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, "", raw_file, source, [], {}, [])
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_type = _build_type(child, current_namespace, source)
+            _walk_namespace(child, "", raw_file, source, seen, [], {}, [])
+        elif child.type in _TYPE_DECL_KINDS and _is_new(child, seen):
+            raw_type = _build_type(child, current_namespace, source, seen)
             raw_type.using_statics = list(statics) if current_namespace else []
             raw_file.types.append(raw_type)
 
@@ -169,8 +163,8 @@ def _read_file(root, source: bytes, path_label: str) -> RawFile:
 
 
 def _walk_namespace(
-    node, parent_namespace: str, raw_file: RawFile, source: bytes, usings: list[str], aliases: dict[str, str],
-    statics: list[str],
+    node, parent_namespace: str, raw_file: RawFile, source: bytes, seen: set[tuple[int, bytes]] | None,
+    usings: list[str], aliases: dict[str, str], statics: list[str],
 ) -> None:
     """`usings`/`aliases`/`statics` are the enclosing namespace blocks' own using directives: a block's
     directives are visible only inside it (and its nested blocks), so they are attached to the
@@ -191,9 +185,9 @@ def _walk_namespace(
         if child.type == "using_directive":
             _record_using(child, raw_file, usings, aliases, statics)
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, full_namespace, raw_file, source, usings, aliases, statics)
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_type = _build_type(child, full_namespace, source)
+            _walk_namespace(child, full_namespace, raw_file, source, seen, usings, aliases, statics)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(child, seen):
+            raw_type = _build_type(child, full_namespace, source, seen)
             raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
             raw_type.using_statics = list(statics)
             raw_file.types.append(raw_type)
@@ -230,7 +224,7 @@ def _record_using(
         raw_file.global_usings.append(target)
 
 
-def _build_type(node, namespace: str, source: bytes) -> RawType:
+def _build_type(node, namespace: str, source: bytes, seen: set[tuple[int, bytes]] | None) -> RawType:
     kind = _TYPE_DECL_KINDS[node.type]
     name_node = node.child_by_field_name("name")
     modifiers = _modifiers(node)
@@ -280,12 +274,13 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         return raw_type
 
     for member in body.children:
-        _dispatch_member(member, raw_type, source)
+        if _is_new(member, seen):
+            _dispatch_member(member, raw_type, source, seen)
 
     return raw_type
 
 
-def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
+def _dispatch_member(node, raw_type: RawType, source: bytes, seen: set[tuple[int, bytes]] | None) -> None:
     if node.type == "field_declaration":
         raw_type.fields.extend(_build_fields(node))
     elif node.type == "event_field_declaration":
@@ -303,7 +298,7 @@ def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
     elif node.type == "conversion_operator_declaration":
         raw_type.methods.append(_build_conversion_operator_method(node, source))
     elif node.type in _TYPE_DECL_KINDS:
-        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source))
+        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source, seen))
     # Anything else (indexer_declaration, custom-accessor event_declaration, static
     # constructors, etc.) is silently skipped -- best-effort, same philosophy as the
     # PL/SQL ingestor's unrecognized ALL_DEPENDENCIES object types.

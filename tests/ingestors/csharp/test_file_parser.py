@@ -447,16 +447,14 @@ def test_httpclient_interpolated_url_becomes_route_param(tmp_path):
 
 
 def _declared(source: str) -> dict:
-    """{type: {member: the (callee, line) of its calls, None for a field}} of a source."""
-    raw_file = parse_source(source.encode(), "a.cs")
-    assert len({(t.name, t.line_start) for t in raw_file.types}) == len(raw_file.types)
+    """{type: {member: the (callee, line) of its calls, None for a field}}, a type's parts taken together."""
     out: dict = {}
-    for t in raw_file.types:
+    for t in parse_source(source.encode(), "a.cs").types:
+        members = out.setdefault(t.name, {})
         for m in t.methods:
-            key = f"{m.name}({','.join(p.type for p in m.parameters)})"
-            assert key not in out.get(t.name, {})
-            out.setdefault(t.name, {})[key] = [(c.name, c.line) for c in m.calls]
-        out.setdefault(t.name, {}).update({f.name: None for f in t.fields})
+            calls = members.setdefault(f"{m.name}({','.join(p.type for p in m.parameters)})", [])
+            calls.extend(c for c in ((c.name, c.line) for c in m.calls) if c not in calls)
+        members.update({f.name: None for f in t.fields})
     return out
 
 
@@ -487,10 +485,12 @@ def test_a_branch_may_cut_through_a_declaration():
     ) == {"S": {"M(int)": [("N", 11)], "M(string)": [("N", 11)]}}
 
 
-def test_a_partial_types_parts_and_an_else_in_a_string_are_read_once():
-    assert _declared(
-        "partial class S { void M() { X(); } }\npartial class S2 { }\n#if A\nclass T { }\n#else\nclass T { int t; }\n#endif\n"
-        "class V { string s = @\"\n#if A\n#else\n#endif\n\"; }\n"
-    ) == {"S": {"M()": [("X", 1)]}, "S2": {}, "T": {"t": None}, "V": {"s": None}}
-    raw_file = parse_source(b"partial class S { void M() { } }\npartial class S { int f; void N() { } }\n#if A\n#else\n#endif\n", "a.cs")
-    assert [[m.name for m in t.methods] + [f.name for f in t.fields] for t in raw_file.types] == [["M"], ["N", "f"]]
+def test_a_later_reading_gives_only_what_was_not_there_before():
+    source = (
+        "partial class S { void M() { } }\npartial class S { int f;\n#if A\n#\u00a0else\nint g;\n#endif\nvoid N() { } }\n"
+        "class V { string s = @\"\n#if A\n#else\n#endif\n\"; }\n#if A\n#else\n#endif\n"
+    )
+    types = parse_source(source.encode(), "a.cs").types
+    assert [(t.name, t.other_branch, [m.name for m in t.methods] + [f.name for f in t.fields]) for t in types] == [
+        ("S", False, ["M"]), ("S", False, ["N", "f"]), ("V", False, ["s"]), ("S", True, ["g"]),
+    ]
