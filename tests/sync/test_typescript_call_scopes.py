@@ -65,6 +65,8 @@ def test_a_name_that_means_something_else_is_not_linked(tmp_path, falkordb_conne
     'function go() { const { build } = require("esbuild"); build({}); }\nmodule.exports = go;\n',
     # the `var` is assigned after the hoisted function
     'function build() {}\nvar build = require("esbuild").build;\nfunction go() { build({}); }\nmodule.exports = go;\n',
+    'function build() {}\nvar build;\nvar build = require("esbuild").build;\nfunction go() { build({}); }\nmodule.exports = go;\n',
+    'const { build } = (require("esbuild"));\nfunction go() { build({}); }\nmodule.exports = go;\n',
 ])
 def test_a_required_package_is_not_linked(tmp_path, falkordb_connection, caller):
     _check(falkordb_connection, tmp_path, {"a.js": caller, "b.js": _JS_BUILD}, set())
@@ -80,6 +82,18 @@ def test_a_required_package_is_not_linked(tmp_path, falkordb_connection, caller)
     ({"a.ts": 'import tools = require("./b");\nexport function go() { tools.build(1); }\n'}, "b.ts"),
     ({"a.ts": 'import { build } from "./all";\nexport function go() { build(1); }\n',
       "all.ts": 'export * from "./b";\n'}, "b.ts"),  # through a barrel
+    ({"a.ts": 'export async function go() { const tools = await import("./all"); tools.build(1); }\n',
+      "all.ts": 'export * from "./b";\n'}, "b.ts"),
+    ({"a.ts": 'export async function go() { const { build: f } = await import("./all"); f(1); }\n',
+      "all.ts": 'export * from "./b";\n'}, "b.ts"),
+    # a module in parentheses or with a type
+    ({"a.js": 'const { build } = (require("./b"));\nfunction go() { build(1); }\nmodule.exports = go;\n'}, "b.ts"),
+    ({"a.ts": 'const { build } = require("./b") as typeof import("./b");\nexport function go() { build(1); }\n'}, "b.ts"),
+    ({"a.ts": 'export async function go() { const { build } = (await import("./b")) as any; build(1); }\n'}, "b.ts"),
+    ({"a.ts": 'const f = (require("./b") as any).build;\nexport function go() { f(1); }\n'}, "b.ts"),
+    # a class static block keeps its `var`
+    ({"a.ts": 'import { build } from "./b";\nclass C { static { var build = pick(); build(2); } }\n'
+              'export function go() { build(1); }\n'}, "b.ts"),
     # its own function, though another module has one of that name
     ({"a.ts": "export function go() { build(1); }\nfunction build(d: number) {}\n"}, "a.ts"),
     ({"a.js": "function build(d) {}\nvar build;\nfunction go() { build(1); }\nmodule.exports = go;\n"}, "a.js"),
@@ -107,6 +121,25 @@ def test_an_alias_or_a_workspace_package_is_linked(tmp_path, falkordb_connection
            {("go", f"{path}.func.build(d)")})
 
 
+@pytest.mark.parametrize("module", [
+    "export const build = makeBuilder();\n", "const build = memo(other);\nexport default build;\n",
+])
+def test_a_value_the_module_exports_is_not_another_modules_function(tmp_path, falkordb_connection, module):
+    imported = "build" if "default" in module else "{ build }"
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = {repo.write({"a.ts": f'import {imported} from "./b";\nexport function go() {{ build(1); }}\n',
+                        "b.ts": module, "c.ts": _BUILD}).commit("value"): set()}
+    refs[repo.write({"b.ts": 'export { build, build as default } from "./c";\n'}).commit("barrel")] = {
+        ("go", "c.ts.func.build(d)")}
+    value, barrel = refs
+    refs[repo.write({"b.ts": module, "a.ts": f'import {imported} from "./b";\nexport function go() {{ build(2); }}\n'}
+                    ).commit("value again")] = set()
+    refs[repo.write({"a.ts": f'import {imported} from "./b";\nexport function go() {{ build(3); }}\n'}
+                    ).commit("only the caller")] = set()
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, barrel, value], project="app",
+                                label="TS value", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))
+
+
 def test_a_package_is_not_a_folder_of_its_name(tmp_path, falkordb_connection):
     # Regression: Prometheus's `useLocalStorage` from @mantine/hooks was linked to its own hooks/useLocalStorage.
     files = {"src/a.ts": 'import { build } from "@mantine/hooks";\nexport function go() { build(1); }\n',
@@ -117,6 +150,8 @@ def test_a_package_is_not_a_folder_of_its_name(tmp_path, falkordb_connection):
 def test_a_plain_scripts_functions_are_global(tmp_path, falkordb_connection):
     files = {"a.js": "function go() { build(1); }\n", "b.js": "function build(d) { return d; }\n",
              "m.js": 'export function other() { build(2); }\n'}
+    for not_commonjs in ("function f(module) { return module.name; }\n", 'var module = x("app");\nmodule.add("c");\n'):
+        files["b.js"] += not_commonjs
     _check(falkordb_connection, tmp_path, files, {("go", "b.js.func.build(d)"), ("other", "b.js.func.build(d)")})
 
 
@@ -176,7 +211,7 @@ def test_an_interface_receiver_is_not_linked_to_another_class(tmp_path, falkordb
 
 def test_a_callbacks_parameter_has_not_the_outer_ones_type(tmp_path, falkordb_connection):
     caller = ("export function go(x: Store, y: Store) {\n  all.map((x: Item) => { x.trim(); y.make(); });\n"
-              "  { const y = 1; y.frob(1, 2, 3); }\n}\nexport function own(x: Store) { all.map(() => x.trim()); }\n")
+              "  { const y = 1; y.frob(1, 2, 3); } { const x = require('external'); x.has('k'); x.frob(1); }\n}\nexport function own(x: Store) { all.map(() => x.trim()); }\n")
     _check(falkordb_connection, tmp_path, {"a.ts": 'import { Store } from "./s";\n' + caller, "s.ts": _STORE},
            {("go", "s.ts.class.Store.method.make()"), ("own", "s.ts.class.Store.method.trim()")})
 

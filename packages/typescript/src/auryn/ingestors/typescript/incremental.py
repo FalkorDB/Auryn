@@ -143,13 +143,16 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     index = resolution.GraphIndex()
     name_list = list(names)
 
-    for path, mid, is_script in writer.ro_query(
-        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script", {"lo": lo, "hi": hi}
+    for path, mid, is_script, values in writer.ro_query(
+        "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.path, m.id, m._is_script, m._value_names",
+        {"lo": lo, "hi": hi},
     ).result_set:
         if not excluded(mid):
             index.module_by_key[posixpath.normpath(path)] = mid
             if is_script is not False:  # None: written before this property, so a file that may be one
                 index.scripts.add(mid)
+            if values:
+                index.values[mid] = set(values)
 
     if not name_list:
         return index
@@ -224,8 +227,12 @@ def _declared_in(writer: GraphWriter, mids: list[str]) -> resolution.GraphIndex:
     index = resolution.GraphIndex()
     module = "MATCH (o:Module) WHERE o.id IN $ids "
     params = {"ids": mids}
-    index.scripts = {mid for (mid,) in ro_rows_chunked(
-        writer, module + "AND coalesce(o._is_script, true) RETURN o.id", params, "ids")}
+    for mid, is_script, values in ro_rows_chunked(
+            writer, module + "RETURN o.id, coalesce(o._is_script, true), o._value_names", params, "ids"):
+        if is_script:
+            index.scripts.add(mid)
+        if values:
+            index.values[mid] = set(values)
     for name, nid, label in ro_rows_chunked(
             writer, module + "MATCH (o)-[:HAS_TYPE]->(t) WHERE t.namespace IS NULL "
             "RETURN t.name, t.id, CASE WHEN t:Class THEN 'Class' ELSE 'Type' END", params, "ids"):

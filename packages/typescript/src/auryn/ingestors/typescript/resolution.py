@@ -134,6 +134,7 @@ class _Scope:
     static_method_ids: set | None = None  # lazily built by _is_static_method
     # (type_index keeps only unambiguous names; _resolve_type finds an imported / same-file type by its id)
     scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts: their top-level names are global
+    values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
     packages: dict[str, bool] = field(default_factory=dict)  # import specifier -> _is_package, answered once
     paths: _ProjectPaths | None = None  # lazily built by _is_package
@@ -156,6 +157,7 @@ class GraphIndex:
     classes: list = field(default_factory=list)    # (name, class_id)
     methods: list = field(default_factory=list)    # (class_id, method_name, method_id, is_static)
     scripts: set[str] = field(default_factory=set)  # Module ids of plain scripts
+    values: dict[str, set[str]] = field(default_factory=dict)  # Module id -> its names that are no function or class
     method_arity: dict[str, tuple[int, int]] = field(default_factory=dict)  # Method id -> (fewest, most) arguments
 
     def declared_keys(self) -> set[tuple]:
@@ -163,6 +165,7 @@ class GraphIndex:
         out: set[tuple] = {(name, nid) for name, _label, nid in self.types} | set(self.functions)
         for kind, decls in (("func", self.functions), ("class", self.classes)):
             out |= {(GLOBAL_REF + name, nid) for name, nid in decls if _module_of(nid, kind, name) in self.scripts}
+        out |= {(name, mid) for mid, names in self.values.items() for name in names}  # they stop a lookup: _visible
         class_names = {cid: name for name, cid in self.classes}
         for cid, name, nid, is_static in self.methods:
             out.add((METHOD_REF + name, nid, is_static, self.method_arity.get(nid)))
@@ -196,9 +199,10 @@ def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
         items.append(GraphNode("Module", {"id": mid}, {
             "path": norm, "name": posixpath.basename(norm),
             "dialect": rf.dialect, "is_declaration": rf.is_declaration,
-            # For a resync: which modules declare globals (_visible), and the imports whose meaning a module
-            # added or removed elsewhere can change (relinked_importers)
+            # For a resync: which modules declare globals, the names each binds to a value (_visible), and the
+            # imports whose meaning a module added or removed elsewhere can change (relinked_importers)
             "_is_script": rf.is_script,
+            "_value_names": _value_names(rf),
             "_import_specs": _import_specs(rf),
             # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
             # to the handler's id: `["<label>\x1f<id>\x1f<binding>\x1f<descriptor>"]`. Lives on the registrar
@@ -240,6 +244,7 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
     module_by_key: dict[str, str] = {}
     ns_syms: dict = defaultdict(list)
     scripts: set[str] = set()
+    values: dict[str, set[str]] = {}
     method_arity: dict[str, tuple[int, int]] = {}
 
     if seed is not None:  # every OTHER module's symbols, read back from the graph
@@ -254,11 +259,12 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
             method_index[mname].append(mid)
         module_by_key.update(seed.module_by_key)
         scripts |= seed.scripts
+        values.update(seed.values)
         method_arity.update(seed.method_arity)
 
     for rf in files:
         _index_file(rf, module_ids[rf.path], type_index, func_index, method_index, class_index, methods_of_class,
-                    ns_syms, scripts, method_arity)
+                    ns_syms, scripts, values, method_arity)
     module_by_key.update({_np(rf.path): module_ids[rf.path] for rf in files})
     registrations = _resolve_registrations(
         [reg for rf in files for reg in _collect_raw_registrations(rf, module_ids[rf.path])],
@@ -277,13 +283,14 @@ def _build_scope(files, module_ids, proj_id, seed: GraphIndex | None = None) -> 
         ns_syms=dict(ns_syms),
         type_ids={nid: label for v in type_index.values() for label, nid in v},
         scripts=scripts,
+        values=values,
         method_arity=method_arity,
         registrations=registrations,
     )
 
 
 def _index_file(rf, mid, type_index, func_index, method_index, class_index, methods_of_class, ns_syms, scripts,
-                method_arity) -> None:
+                values, method_arity) -> None:
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
     cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
@@ -304,6 +311,8 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
 
     if rf.is_script:
         scripts.add(mid)
+    if names := _value_names(rf):
+        values[mid] = set(names)
     for c in rf.classes:
         cid = ids.class_id(mid, ids.qualified(c))
         add(c, "Class", cid, (type_index, ("Class", cid)), (class_index, cid))
@@ -369,6 +378,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
     raw_regs: list[tuple[str, str, str]] = []
     ns_syms: dict = defaultdict(list)
     scripts: set[str] = set()
+    values: dict[str, set[str]] = {}
     method_arity: dict[str, tuple[int, int]] = {}
     for path, sha in file_refs:
         rf = load_fn(sha)
@@ -376,7 +386,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         if rf.has_error:
             broken.append(path)
         _index_file(rf, module_ids[path], type_index, func_index, method_index, class_index, methods_of_class,
-                    ns_syms, scripts, method_arity)
+                    ns_syms, scripts, values, method_arity)
         raw_regs.extend(_collect_raw_registrations(rf, module_ids[path]))
         del rf
     scope = _Scope(
@@ -391,6 +401,7 @@ def build_plan(file_refs, load_fn, proj_id: str) -> StreamPlan:
         ns_syms=dict(ns_syms),
         type_ids={nid: label for v in type_index.values() for label, nid in v},
         scripts=scripts,
+        values=values,
         method_arity=method_arity,
         registrations=_resolve_registrations(raw_regs, method_index, func_index),
     )
@@ -1103,7 +1114,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     - declared in the file itself: that one (unless `var build = require(..)` assigns the name after it);
     - imported or `require`d: the module's own declaration, else -- a barrel's re-export, or a module the
       resolver can't locate (a tsconfig alias, a workspace package) -- every project declaration of the name.
-      A package's export (`_is_package`): none;
+      A package's export (`_is_package`), or a value the module binds the name to: none;
     - declared nowhere in the file: a global, so only what a plain script declares."""
     def named(n: str) -> list[tuple[str, str]]:
         tables = {"func": scope.func_index, "class": scope.class_index}
@@ -1132,7 +1143,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     elif _is_package(spec, scope):
         return []
     scope.looked_up.add(exported)
-    return hits
+    return hits if exported not in scope.values.get(target, ()) else []
 
 
 def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
@@ -1144,7 +1155,7 @@ def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
     for rf in files:
         mid = ids.module_id(proj_id, rf.path)
         _index_file(rf, mid, types, functions, defaultdict(list), classes, {}, defaultdict(list), index.scripts,
-                    index.method_arity)
+                    index.values, index.method_arity)
         for c in rf.classes:  # every method: the class's own table keeps one per name
             cid = ids.class_id(mid, ids.qualified(c))
             methods = {ids.method_id(cid, m.name, _param_names(m)): (m.name, bool(m.is_static)) for m in c.methods}
@@ -1185,6 +1196,11 @@ def _is_package(spec: str, scope: _Scope) -> bool:
             scope.paths = _ProjectPaths((mid[len(root):] for mid in scope.module_by_key.values()), scope.proj_id)
         scope.packages[spec] = not spec.startswith(".") and not scope.paths.may_name(spec)
     return scope.packages[spec]
+
+
+def _value_names(rf: RawFile) -> list[str] | None:
+    """The module-level names of `rf` bound to a value that is no graph node: `const build = makeBuilder()`."""
+    return sorted(name for name, bound in rf.names.items() if bound == LOCAL) or None
 
 
 def _import_specs(rf: RawFile) -> list[str] | None:

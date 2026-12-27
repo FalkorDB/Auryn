@@ -71,6 +71,10 @@ def _walk_versions(connection, tmp_path, base, versions):
     # a second method of the name in the same class, before the one the class's own table keeps
     ({"a.ts": "server.addService(desc, { put: B.prototype.frob });\n", "b.ts": "export class B { frob(b) {} }\n"},
      [{"b.ts": "export class B { frob(a) {} frob(b) {} }\n"}]),
+    # a `require`d module's name turns from another module's function into a value
+    ({"a.js": 'const { build } = require("./b");\nfunction go() { build(1); }\nmodule.exports = go;\n',
+      "b.js": 'module.exports = require("./c");\n', "c.js": "function build(d) {}\nmodule.exports = { build };\n"},
+     [{"b.js": "const build = memo(1);\nmodule.exports = { build };\n"}]),
     # a global function appears
     ({"a.js": "function go() { build(1); }\n"}, [{"b.js": "function build(d) {}\n"}]),
     # the constructor of a class a barrel exports

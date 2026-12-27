@@ -4,8 +4,9 @@ or `require`s, one the module declares, or none of these (a global). Calls resol
 
 A name's meaning (a "binding") is a pair:
 - `(specifier, exported name)` for one that comes from a module: `import { a as b } from "m"` binds b to
-  `("m", "a")`. The exported name is DEFAULT for a default import, NAMESPACE for `import * as ns`, and WHOLE
-  for a CommonJS `const m = require("m")` (the exports object, which may itself be the function or class);
+  `("m", "a")`. The exported name is DEFAULT for a default import, NAMESPACE for `import * as ns` and
+  `await import("m")`, and WHOLE for a CommonJS `const m = require("m")` (the exports object, which may itself
+  be the function or class);
 - `LOCAL` for any other value: a parameter, a variable, a function or class nested in another function.
 
 A module-level function, or one directly in a namespace, is a graph node resolution finds by its id, so it
@@ -20,13 +21,15 @@ LOCAL = ("", "")
 DEFAULT, NAMESPACE, WHOLE = "default", "*", "="
 
 _FUNCTIONS = {"function_declaration", "generator_function_declaration", "function_expression", "generator_function",
-              "arrow_function", "method_definition"}
+              "arrow_function", "method_definition", "class_static_block"}
 _FUNCTION_VALUES = {"function_expression", "arrow_function"}
 _NAMESPACES = {"internal_module", "module"}
 _VARIABLES = {"lexical_declaration", "variable_declaration"}
 # Declarations of one named value (`function_declaration` and classes are handled apart: they can be nodes; a
 # namespace can't be called, and one merged with a function or a class shares its name)
 _NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "import_alias"}
+# Expressions that wrap a value without changing it: `(x)`, `x as T`, `x satisfies T`, `x!`
+_WRAPPERS = {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"}
 _CLASSES = {"class_declaration", "abstract_class_declaration"}
 SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_body", "for_statement", "for_in_statement",
                             "catch_clause", "class"}
@@ -64,7 +67,12 @@ class FileScopes:
                 on_declarator(node)
             elif kind == "variable_declaration":
                 outer = node.parent if node.parent.type != "export_statement" else node.parent.parent
-                self._variables(node, self._vars.setdefault(owner, {}), holds_nodes=outer.id == body)
+                found: dict = {}
+                self._variables(node, found, holds_nodes=outer.id == body)
+                hoisted = self._vars.setdefault(owner, {})
+                for name, binding in found.items():  # the walk is backwards; a `var x;` doesn't undo a `require`
+                    if hoisted.get(name, LOCAL) == LOCAL:
+                        hoisted[name] = binding
             elif kind == "for_in_statement":
                 keyword = node.child_by_field_name("kind")
                 if keyword is not None and keyword.type == "var":
@@ -75,11 +83,17 @@ class FileScopes:
             elif kind == "statement_block" and node.parent.type in _NAMESPACES:
                 stack.append((owner, body))
                 owner = body = node.id
-            elif script and (_required(node, self._text) is not None or (kind == "member_expression" and self._text(
-                    node.child_by_field_name("object")) in ("exports", "module"))):
+            elif script and (_required(node, self._text) is not None or (
+                    kind == "member_expression" and self._is_exports(node))):
                 script = False
             stack.extend(node.named_children)
         return script
+
+    def _is_exports(self, member) -> bool:
+        """`module.exports` or `exports.x`; not `module.x`, a member of a variable (`angular.module("app")`)."""
+        name = self._text(member.child_by_field_name("object"))
+        return name == "exports" or (
+            name == "module" and self._text(member.child_by_field_name("property")) == "exports")
 
     @staticmethod
     def enter(node, scope) -> list:
@@ -178,7 +192,7 @@ class FileScopes:
             if node is None:
                 continue
             kind = node.type
-            whole = source if source is not None and source[1] == WHOLE else None
+            whole = source if source is not None and source[1] in (WHOLE, NAMESPACE) else None
             if kind == "shorthand_property_identifier_pattern" and whole is not None:
                 names[self._text(node)] = (whole[0], self._text(node))
             elif kind in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
@@ -235,17 +249,27 @@ def _required(node, text) -> str | None:
 
 def _module_value(node, text) -> tuple[str, str] | None:
     """The module value an initializer reads: `require("m")`, `await import("m")`, `require("m").part`."""
-    if node is not None and node.type == "await_expression" and node.named_children:
-        node = node.named_children[0]
-    elif node is not None and node.type == "call_expression" and node.child_by_field_name("function").type == "import":
-        return None  # not awaited: a promise
-    if node is None:
+    node = _unwrapped(node)
+    if node is None or node.type != "member_expression":
+        return _module(node, text)
+    module = _module(_unwrapped(node.child_by_field_name("object")), text)
+    return (module[0], text(node.child_by_field_name("property"))) if module else None
+
+
+def _module(node, text) -> tuple[str, str] | None:
+    """`require("m")` or `await import("m")`; an `import("m")` not awaited is a promise."""
+    awaited = node is not None and node.type == "await_expression"
+    if awaited:
+        node = _unwrapped(next(iter(node.named_children), None))
+    spec = _required(node, text) if node is not None else None
+    if not spec:
         return None
-    if node.type == "member_expression":
-        inner = node.child_by_field_name("object")
-        while inner is not None and inner.type in ("parenthesized_expression", "await_expression"):
-            inner = next(iter(inner.named_children), None)
-        spec = _required(inner, text) if inner is not None else None
-        return (spec, text(node.child_by_field_name("property"))) if spec else None
-    spec = _required(node, text)
-    return (spec, WHOLE) if spec else None
+    if node.child_by_field_name("function").type == "import":
+        return (spec, NAMESPACE) if awaited else None
+    return spec, WHOLE
+
+
+def _unwrapped(node):
+    while node is not None and node.type in _WRAPPERS:
+        node = next((c for c in node.named_children if c.type != "comment"), None)
+    return node

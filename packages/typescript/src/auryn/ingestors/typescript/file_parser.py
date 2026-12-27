@@ -56,7 +56,7 @@ from auryn.ingestors.typescript.raw_model import (
     RawProperty,
     RawTypeAlias,
 )
-from auryn.ingestors.typescript.scopes import LOCAL, SCOPE_NODES, FileScopes
+from auryn.ingestors.typescript.scopes import SCOPE_NODES, FileScopes
 
 # Callee wrappers that are transparent to a call's target -- unwrapped so the inner identifier is the
 # recorded call site (what SCIP anchors its occurrence to): `(f)()`, `f!()`, `(f as T)()`,
@@ -573,7 +573,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                                            member_callee=callee is not None and callee.type == "member_expression",
                                            handler_args=handler_args, register_target=register_target,
                                            arg_count=_arg_count(n), bound=bound,
-                                           receiver_rebound=recv is not None and bound == LOCAL
+                                           receiver_rebound=recv is not None and bound is not None
                                            and scopes.is_inner(scope, outer, recv)))
             elif node_type in _JSX_ELEMENTS:
                 tag = field(n, "name")
