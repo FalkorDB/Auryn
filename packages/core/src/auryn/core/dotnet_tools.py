@@ -138,10 +138,12 @@ class App:
     args: list[str]       # the project's own Microsoft.Testing.Platform arguments
 
 
-def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str]) -> App:
-    """The test application a project builds and the arguments `dotnet test` gives it
-    (`TestingPlatformCommandLineArguments`: a filter of the project's, an exit code it ignores)."""
-    res = subprocess.run([dotnet, "msbuild", project, "-nologo", "-getProperty:TargetPath",
+def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str], framework: str | None = None) -> App:
+    """The test application a project builds (for `framework`, of a project that builds for several)
+    and the arguments `dotnet test` gives it (`TestingPlatformCommandLineArguments`: a filter of the
+    project's, an exit code it ignores)."""
+    res = subprocess.run([dotnet, "msbuild", project, "-nologo", *([f"-property:TargetFramework={framework}"] if framework else []),
+                          "-getProperty:TargetPath",
                           "-getProperty:TestingPlatformCommandLineArguments", "-getProperty:IsTestingPlatformApplication",
                           "-getProperty:TargetFrameworks", "-getProperty:TargetFramework"],
                          capture_output=True, text=True, env=env, cwd=cwd, timeout=600)
@@ -153,7 +155,7 @@ def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str]) -> App:
         raise ValueError(f"couldn't read {project}'s properties from msbuild: {res.stdout.strip()[-500:]}") from e
     if not props.get("TargetPath"):
         several = props.get("TargetFrameworks") or "several target frameworks"
-        raise ValueError(f"{project} builds for {several}: a test project with one target framework is supported")
+        raise ValueError(f"{project} builds for {several}: name the one to run with the runner's `framework`")
     if (props.get("IsTestingPlatformApplication") or "").lower() != "true":
         raise ValueError(f"{project} is not a Microsoft.Testing.Platform test application (VSTest projects "
                          "aren't supported yet)")

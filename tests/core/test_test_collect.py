@@ -2936,11 +2936,15 @@ namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check()
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
 def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_path):
     """A runner with `query` (an xUnit query filter's traits) lists and runs what a CI job filtering
-    by those traits would: a test it filters out isn't this runner's, so its class is whole here."""
+    by those traits would: a test it filters out isn't this runner's, so its class is whole here. With
+    `framework`, a project that builds for several frameworks is built and run for that one."""
     proj = tmp_path / "proj"
     files = dict(_DOTNET)
     files[".auryn/tests.toml"] = ('[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n'
-                                  'query = "[(category!=failing)]"\n')
+                                  'query = "[(category!=failing)]"\nframework = "net8.0"\n')
+    # ...and a project that builds for two frameworks runs the one the runner names
+    files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace(
+        "<TargetFramework>net8.0</TargetFramework>", "<TargetFrameworks>net8.0;net9.0</TargetFrameworks>")
     # the query replaces the project's own trait filter (xUnit takes one or the other)
     files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace("--filter-not-trait category=failing ", "")
     _write(proj, files)

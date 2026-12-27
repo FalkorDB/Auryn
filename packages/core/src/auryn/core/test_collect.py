@@ -98,6 +98,9 @@ class Runner:
     # dotnet runners: the trait part of an xUnit v3 query filter (`[(Suite=BVT)&(Provider=None)]`): the
     # runner lists and runs only the tests it matches, as a CI job filtering by trait does
     query: str | None = None
+    # dotnet runners: the target framework to build and run, for test projects that build for several
+    # (`<TargetFrameworks>net10.0;net11.0</TargetFrameworks>`): `dotnet build -f` / `dotnet test -f`
+    framework: str | None = None
 
     def describe(self) -> str:
         where = self.root or "."
@@ -316,7 +319,9 @@ def runners(repo_root: str) -> list[Runner]:
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
                               args=r.get("args"), build=bool(r.get("build", True)),
-                              query=_query(r.get("query"), i), why=CONFIG))
+                              query=_query(r.get("query"), i),
+                              framework=str(r["framework"]).strip() if r.get("framework") else None,
+                              why=CONFIG))
         return out
     return detect(repo_root)
 
@@ -2382,7 +2387,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     projects = _dotnet_projects(cwd, r)
     extra = shlex.split(r.args or "")
     if r.build:
-        out.commands += [f"dotnet build {p}" for p in projects]
+        out.commands += [f"dotnet build {p}" + (f" -f {r.framework}" if r.framework else "") for p in projects]
     out.commands += ["dotnet-coverage instrument <each assembly with symbols>",
                      "dotnet-coverage collect -f coverage -- dotnet exec <test application> --filter-class <class>"
                      "  # each test class alone",
@@ -2393,10 +2398,11 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         raise ValueError(f"no project file matches {r.projects}" + (f" (less {r.exclude})" if r.exclude else ""))
     dotnet = dotnet_tools.find_dotnet(env)
     for p in projects if r.build else ():
-        res = _sh([dotnet, "build", p, "-nologo", "-v:q", "-nr:false"], cwd, env, None)
+        res = _sh([dotnet, "build", p, "-nologo", "-v:q", "-nr:false", *(["-f", r.framework] if r.framework else [])],
+                  cwd, env, None)
         if res.returncode != 0:
             raise ValueError(f"dotnet build {p} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
-    apps = [dotnet_tools.evaluate(dotnet, p, cwd, env) for p in projects]
+    apps = [dotnet_tools.evaluate(dotnet, p, cwd, env, r.framework) for p in projects]
     tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
     listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting
