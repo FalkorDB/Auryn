@@ -328,8 +328,11 @@ def test_defaults_varargs_and_a_trailing_lambda_count():
 def test_a_spread_array_reaches_only_a_vararg():
     _, edges = _resolve({"a.kt": (
         "package app\nfun f(a: Array<Int>) {}\nfun f(vararg xs: Int) {}\nfun g(a: Int) {}\n"
-        "fun go(xs: IntArray) { f(*xs)\n g(*xs) }\n")})
-    assert {t for f, t in _edges(edges, "CALLS")} == {"app.fn.f(int)"}
+        "fun h(head: Boolean, vararg xs: Int) {}\n"
+        "fun go(xs: IntArray) { f(*xs)\n g(*xs) }\n"
+        "fun rest(xs: IntArray) { h(*xs) }\nfun head(xs: IntArray) { h(true, *xs) }\n")})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.go(intarray)", "app.fn.f(int)"), ("app.fn.head(intarray)", "app.fn.h(boolean,int)")}
 
 
 def test_a_top_level_function_the_arguments_do_not_fit_hides_other_types_members():
@@ -377,6 +380,16 @@ def test_an_override_needs_the_arguments_its_base_gives_no_default():
         "go1": "class.c.method.f(int)",
         "gog": "class.c.method.g(int,int)",  # the default is Root's, two levels up
     }
+
+
+def test_an_overrides_defaults_are_not_read_from_another_overload():
+    assert _targets_of({"a.kt": (
+        "package app\ninterface I<T> {\n    fun f(x: String = \"\")\n    fun g(x: T, y: Int = 0)\n}\n"
+        "interface J {\n    fun f(x: Int)\n}\n"
+        "class C : I<Long>, J {\n    override fun f(x: String) {}\n    override fun f(x: Int) {}\n"
+        "    override fun g(x: Long, y: Int) {}\n}\n"
+        "fun goF(c: C) { c.f() }\nfun goG(c: C) { c.g(1) }\nfun goNone(c: C) { c.g() }\n"
+    )}) == {"gof": "class.c.method.f(string)", "gog": "class.c.method.g(long,int)"}
 
 
 def test_an_override_of_a_base_outside_the_project_may_need_no_argument():

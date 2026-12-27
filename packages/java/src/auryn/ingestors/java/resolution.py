@@ -569,18 +569,22 @@ _QUOTED_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
 
 def _parameter_count(c: _Candidate) -> int:
     """How many parameters the signature in a candidate's id lists, splitting at the commas outside
-    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2) and outside an annotation's quotes. Read from the id because a graph-seeded method
-    has no parsed parameters."""
+    `<...>` and outside an annotation (`f(map<k,v>,int)` -> 2). Read from the id because a graph-seeded
+    method has no parsed parameters."""
     signature = c.method_id[len(c.owner_id):].partition("(")[2][:-1]
     if not signature:
         return 0
-    depth, count = 0, 1
+    angles, brackets, count = 0, 0, 1
     for ch in _QUOTED_RE.sub("", signature):
-        if ch in "<([{":
-            depth += 1
-        elif ch in ">)]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
+        if ch in "([{":
+            brackets += 1
+        elif ch in ")]}":
+            brackets -= 1
+        elif brackets:  # `@A(1 < 2)`: a comparison, not a type argument
+            continue
+        elif ch in "<>":
+            angles += 1 if ch == "<" else -1
+        elif ch == "," and angles == 0:
             count += 1
     return count
 

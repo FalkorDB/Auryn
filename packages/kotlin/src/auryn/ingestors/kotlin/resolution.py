@@ -23,13 +23,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
-from auryn.ingestors.kotlin.raw_model import SPREAD, RawFile, RawFunction, RawType
+from auryn.ingestors.kotlin.raw_model import RawFile, RawFunction, RawType
 
 # `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
 _FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
@@ -111,11 +111,13 @@ class _Candidate(NamedTuple):
     required: int  # parameters a call can't leave out
 
 
-def _same_signature(m: RawFunction, declared: list[RawFunction]) -> list[RawFunction]:
-    """The functions of `declared` that `m` can override or be the `actual` of: its name and parameter
-    types; when no types match as written (`T` in a generic base), its name and parameter count."""
-    same = [d for d in declared if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)]
-    return [d for d in same if [p.type for p in d.parameters] == [p.type for p in m.parameters]] or same
+def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Iterable[str] = ()) -> list[RawFunction]:
+    """The functions of `declared` that `m` can override or be the `actual` of: its name and its parameter
+    types as written, where one that mentions a type variable of the base (`generics`) matches any."""
+    return [d for d in declared
+            if d.name == m.name and d.kind == m.kind and len(d.parameters) == len(m.parameters)
+            and all(theirs.type == ours.type or not set(generics).isdisjoint(_referenced_names(theirs.type))
+                    for theirs, ours in zip(d.parameters, m.parameters))]
 
 
 class _Defaults:
@@ -175,7 +177,7 @@ class _Defaults:
             base = _resolve_target(name, self._type_index, owner.package, owner.module)
             if base is None or base.type_id in seen:
                 continue
-            matches = _same_signature(m, base.raw_type.methods)
+            matches = _same_signature(m, base.raw_type.methods, base.raw_type.type_parameters)
             if not matches:
                 found = self._overridden(m, base, seen)
                 if found is None:
@@ -537,11 +539,11 @@ def _depends_on(from_label: str, from_id: str, type_texts, type_index, from_pack
 
 def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
     """The candidates a call passing `args` arguments can reach, counting defaults and `vararg`. All of
-    them when the count isn't known."""
+    them when the count isn't known; a spread array only fills a `vararg`."""
     if args is None:
         return candidates
-    if args == SPREAD:
-        return [c for c in candidates if any(p.is_vararg for p in c.raw.parameters)]
+    if args < 0:
+        return [c for c in candidates if c.required <= ~args and any(p.is_vararg for p in c.raw.parameters)]
     return [c for c in candidates if c.required <= args
             and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
