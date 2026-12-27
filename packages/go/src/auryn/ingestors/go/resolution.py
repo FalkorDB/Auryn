@@ -30,7 +30,9 @@ from dataclasses import dataclass, field
 
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.go import gomod, ids
+from auryn.ingestors.go.file_parser import _BUILTIN_TYPES
 from auryn.ingestors.go.raw_model import RawCall, RawFile, RawFunction, RawType
 
 # ADR 0004: a best-effort Go standard-library root set. An unresolved call into an imported
@@ -219,11 +221,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         # foo`; `_pkg_key` gives it a distinct key (and the import path a `#test` marker) so the two
         # compilation units -- and their same-named symbols -- never merge.
         pkey = _pkg_key(pdir, rf.package)
-        ip = gomod.import_path_for_dir(pdir, module_map)
-        if not ip:  # a repo-ROOT package with no go.mod -> the clause name is the best import proxy
-            ip = rf.package  # (matches what a GOPATH-style `import "<name>"` consumer writes)
-        if rf.package.endswith("_test"):
-            ip = f"{ip}#test"
+        ip = package_import_path(pdir, rf.package, module_map)
         pkg_key_of[rf.path] = pkey
         import_path_of[pkey] = ip
         pkg_name_of.setdefault(pkey, rf.package)
@@ -347,6 +345,25 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         for name, entries in seed.method_by_name.items():
             method_by_name[name].extend(entries)
 
+    # A qualifier (clause name or import-path last segment) -> import path, when UNIQUE -- the
+    # fallback for a field/embed type ref that has no import-block context (an ambiguous name resolves
+    # to nothing, per the golden rule). A call site WITH import context resolves via its written paths.
+    qualifier_ips: dict[str, set] = defaultdict(set)
+    for pdir, ip in import_path_of.items():
+        qualifier_ips[pkg_name_of[pdir]].add(ip)
+        qualifier_ips[ip.rsplit("/", 1)[-1]].add(ip)
+    if seed is not None:
+        for (ip, _n), t in seed.type_by_import_path.items():
+            qualifier_ips[t.pkg_name].add(ip)
+            qualifier_ips[ip.rsplit("/", 1)[-1]].add(ip)
+    qualifier_to_ip = {q: next(iter(s)) for q, s in qualifier_ips.items() if len(s) == 1}
+
+    resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
+                         func_by_name, method_by_name, qualifier_to_ip, module_map.values())
+    funcs_by_id: dict[str, list[_Func]] = defaultdict(list)
+    for f in funcs:
+        funcs_by_id[f.func_id].append(f)
+
     # -- pass 1: nodes + structural edges (landing nodes for pass 2) ------------------------
     # Dedup NODES by id (keep first; files are sorted, so the winner is order-INDEPENDENT). A symbol
     # DEFINED in several files (multi-program dirs: two `func main` in package main) thus yields ONE
@@ -364,11 +381,15 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         return True
 
     for t in types:
-        for it in _emit_type(t, project_id):
+        for it in _emit_type(t, project_id, _type_unresolved_refs(t, resolver)):
             if _once(it):
                 yield it
     for f in funcs:
-        for it in _emit_func(f, project_id):
+        refs: set[str] = set()
+        if (f.label, f.func_id) not in seen_nodes:  # one node for all its definitions: the refs of each
+            for definition in funcs_by_id[f.func_id]:
+                refs |= _func_unresolved_refs(definition, resolver)
+        for it in _emit_func(f, project_id, refs):
             if _once(it):
                 yield it
     for rf in raw_files:
@@ -387,26 +408,8 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
             yield GraphEdge("DEFINES", "File", {"id": file_ids[rf.path]}, "Const", {"id": cid})  # provenance
 
     # -- pass 2: EMBEDS, DEPENDS_ON, CALLS (over the EMIT types/funcs only) ------------------
-    # A qualifier (clause name or import-path last segment) -> import path, when UNIQUE -- the
-    # fallback for a field/embed type ref that has no import-block context (an ambiguous name resolves
-    # to nothing, per the golden rule). A call site WITH import context resolves via its written paths.
-    qualifier_ips: dict[str, set] = defaultdict(set)
-    for pdir, ip in import_path_of.items():
-        qualifier_ips[pkg_name_of[pdir]].add(ip)
-        qualifier_ips[ip.rsplit("/", 1)[-1]].add(ip)
-    if seed is not None:
-        for (ip, _n), t in seed.type_by_import_path.items():
-            qualifier_ips[t.pkg_name].add(ip)
-            qualifier_ips[ip.rsplit("/", 1)[-1]].add(ip)
-    qualifier_to_ip = {q: next(iter(s)) for q, s in qualifier_ips.items() if len(s) == 1}
-
-    resolver = _Resolver(project_import_paths, type_by_import_path, type_by_name,
-                         func_by_name, method_by_name, qualifier_to_ip)
     # An id several files define merges the definers' CALLS onto one edge, and a line means nothing
     # without its file. Repeated declarations in a single file (valid for init) can keep their lines.
-    funcs_by_id: dict[str, list[_Func]] = defaultdict(list)
-    for f in funcs:
-        funcs_by_id[f.func_id].append(f)
     conflated = {
         fid for fid, group in funcs_by_id.items()
         if len(group) > 1 and any(f.file_id != group[0].file_id for f in group)
@@ -438,13 +441,14 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
 
 class _Resolver:
     def __init__(self, project_import_paths, type_by_import_path, type_by_name,
-                 func_by_name, method_by_name, qualifier_to_ip):
+                 func_by_name, method_by_name, qualifier_to_ip, module_paths=()):
         self.project_import_paths = project_import_paths
         self.type_by_import_path = type_by_import_path
         self.type_by_name = type_by_name
         self.func_by_name = func_by_name
         self.method_by_name = method_by_name
         self.qualifier_to_ip = qualifier_to_ip  # unique clause-name/last-segment -> import path
+        self.module_paths = frozenset(module_paths)  # this project's go.mod module paths
         self.conflated: frozenset = frozenset()  # callable ids defined by >1 file: their CALLS carry no `lines`
         self.emitted_externs: set[str] = set()  # placeholder ids emitted this pass (dedup, ADR 0004)
 
@@ -464,6 +468,15 @@ class _Resolver:
             return written if written in self.project_import_paths else None
         return self.qualifier_to_ip.get(qualifier)
 
+    def expected_import_path(self, qualifier: str, import_paths: dict) -> str | None:
+        """The import path of the project package a qualifier names, or WOULD name: an imported path
+        inside one of the project's modules counts though no file of that package exists yet."""
+        ip = self.ip_for_qualifier(qualifier, import_paths)
+        written = import_paths.get(qualifier)
+        if ip is None and written and any(written == m or written.startswith(m + "/") for m in self.module_paths):
+            return written
+        return ip
+
     def resolve_type_ref(self, ref: str, from_import_path: str, import_paths: dict) -> _Type | None:
         """A "Name" (same-package only) or "pkg.Name" (cross-package via the import block) ref -> a
         project type, or None. Bare names never resolve across packages (Go forbids unqualified
@@ -478,11 +491,68 @@ class _Resolver:
         return self.type_by_import_path.get((from_import_path, ref))
 
 
+# -- unresolved references (core RESOLUTION_REFS) -------------------------------------------
+
+def ref_key(import_path: str, *names: str) -> str:
+    """The resync handle of a package member: `<import path>#Name`, or `<import path>#Type.method`."""
+    return f"{import_path}#{'.'.join(names)}"
+
+
+def _type_ref_key(ref: str, from_import_path: str, import_paths: dict, r: _Resolver) -> str | None:
+    """The key of the project type `ref` would name if it existed; None for a predeclared type, a
+    composite one (`[]T`), or one of a package outside the project."""
+    qualifier, _, name = ref.lstrip("*").strip().rpartition(".")
+    if not name.isidentifier() or (not qualifier and name in _BUILTIN_TYPES):
+        return None
+    ip = r.expected_import_path(qualifier, import_paths) if qualifier else from_import_path
+    return ref_key(ip, name) if ip else None
+
+
+def _type_unresolved_refs(t: _Type, r: _Resolver) -> set[str]:
+    refs = [*t.raw.embeds, *(ref for f in t.raw.fields for ref in f.type_refs)]
+    keys = {_type_ref_key(ref, t.import_path, t.import_paths, r) for ref in refs
+            if ref not in t.raw.type_parameters and r.resolve_type_ref(ref, t.import_path, t.import_paths) is None}
+    return keys - {None}
+
+
+def _func_unresolved_refs(f: _Func, r: _Resolver) -> set[str]:
+    """The project names this function writes that nothing in the project defines: a function, a type,
+    or a method of a known type. Such a reference leaves no edge, so when a file elsewhere adds the
+    definition, these keys are all that points an incremental resync back here
+    (incremental._go_displaced_caller_files). Code that compiles has few: a call written before its
+    callee, a generated or build-tagged file that comes later, a method promoted from an embedded type."""
+    keys: set[str | None] = {
+        _type_ref_key(ref, f.import_path, f.import_paths, r) for ref in f.raw.type_refs
+        if r.resolve_type_ref(ref, f.import_path, f.import_paths) is None
+    }
+    member_types = _member_types(f)
+    calls = [(c.receiver, c.name) for c in f.raw.calls if _resolve_call(c, f, member_types, r) is None]
+    # A route's handler is recorded though it resolves: the edge between them runs handler -> endpoint,
+    # so removing the handler doesn't lead the resync back here to record it again.
+    calls += [(route.handler_receiver, route.handler_name) for route in f.raw.routes
+              if route.handler_name and (route.handler_receiver is None or route.handler_receiver in member_types)]
+    for receiver, name in calls:
+        if receiver is None:
+            ip = None if name in _BUILTIN_TYPES else f.import_path  # `string(b)` is a conversion
+        elif receiver in member_types:
+            target = r.resolve_type_ref(member_types[receiver], f.import_path, f.import_paths)
+            keys.add(ref_key(target.import_path, target.name, name) if target is not None
+                     else _type_ref_key(member_types[receiver], f.import_path, f.import_paths, r))
+            continue
+        elif receiver in f.raw.local_values:
+            continue
+        else:
+            ip = r.expected_import_path(receiver, f.import_paths)
+        if ip and (ip, name) not in r.type_by_import_path:  # `T(x)` on a known type is a conversion
+            keys.add(ref_key(ip, name))
+    return keys - {None}
+
+
 # -- pass 1 emitters -----------------------------------------------------------------------
 
-def _emit_type(t: _Type, project_id: str) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type(t: _Type, project_id: str, unresolved: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     pid = ids.package_id(project_id, t.pkg_dir)
-    yield GraphNode(t.kind, {"id": t.type_id}, _type_props(t))
+    yield GraphNode(t.kind, {"id": t.type_id}, {**_type_props(t), RESOLUTION_REFS: resolution_refs_value(unresolved)})
     yield GraphEdge("HAS_TYPE", "Package", {"id": pid}, t.kind, {"id": t.type_id})
     yield GraphEdge("DEFINED_IN", t.kind, {"id": t.type_id}, "File", {"id": t.file_id})
     # File→entity provenance (ADR 0005): the per-file ownership handle the delta-sync engine scopes
@@ -539,7 +609,7 @@ def _type_props(t: _Type) -> dict:
     return props
 
 
-def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
+def _emit_func(f: _Func, project_id: str, unresolved: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     rfn = f.raw
     if f.label == "Function":
         pid = ids.package_id(project_id, f.pkg_dir)
@@ -551,6 +621,7 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         }
         if _exported(rfn.name):  # cross-repo key (ADR 0004): a consumer names it `<import-path>.Func`
             props["linkage_key"] = ids.extern_function_key(f"{f.import_path}.{rfn.name}")
+        props[RESOLUTION_REFS] = resolution_refs_value(unresolved)
         yield GraphNode("Function", {"id": f.func_id}, props)
         yield GraphEdge("HAS_FUNCTION", "Package", {"id": pid}, "Function", {"id": f.func_id})
     else:
@@ -565,6 +636,7 @@ def _emit_func(f: _Func, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         }
         if _exported(rfn.name):  # cross-repo key (ADR 0004): `<import-path>.Type.Method`
             props["linkage_key"] = ids.extern_function_key(f"{f.owner.import_path}.{f.owner.name}.{rfn.name}")
+        props[RESOLUTION_REFS] = resolution_refs_value(unresolved)
         yield GraphNode("Method", {"id": f.func_id}, props)
         yield GraphEdge("HAS_METHOD", f.owner.kind, {"id": f.owner.type_id}, "Method", {"id": f.func_id})
     yield GraphEdge("DEFINES", "File", {"id": f.file_id}, f.label, {"id": f.func_id})  # provenance (ADR 0005)
@@ -996,6 +1068,14 @@ def _dir_of(path: str) -> str:
     Go, so the dir is (almost) the package identity -- see `_pkg_key` for the one exception."""
     norm = _norm(path)
     return norm.rsplit("/", 1)[0] if "/" in norm else ""
+
+
+def package_import_path(pkg_dir: str, clause: str, module_map: dict) -> str:
+    """The import path a package is keyed by (see _pkg_key on the external test package's `#test`)."""
+    ip = gomod.import_path_for_dir(pkg_dir, module_map)
+    if not ip:  # a repo-ROOT package with no go.mod -> the clause name is the best import proxy
+        ip = clause  # (matches what a GOPATH-style `import "<name>"` consumer writes)
+    return f"{ip}#test" if clause.endswith("_test") else ip
 
 
 def _pkg_key(pkg_dir: str, clause: str) -> str:

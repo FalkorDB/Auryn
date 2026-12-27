@@ -28,6 +28,7 @@ from auryn.core.incremental_scoped import (
     ChangeSet,
     ScopedSpec,
     incremental_sync_authored,
+    resolution_ref_caller_files,
 )
 from auryn.core.local_source import read_blob_or_skip
 from auryn.ingestors.go import ids, resolution
@@ -125,11 +126,135 @@ def _go_method_candidate_ids(raw, proj_id: str) -> list[str]:
         if fn.receiver is None:
             continue
         ptypes = [p.type for p in fn.parameters]
-        for arity in range(max(fn.receiver.type_arity, _CANDIDATE_MAX_ARITY) + 1):
-            tparams = [""] * arity  # only the arity reaches the id
-            for kind in ids.TYPE_KINDS:
-                out.append(ids.method_id(ids.type_id(pid, kind, fn.receiver.type_name, tparams), fn.name, ptypes))
+        out.extend(ids.method_id(tid, fn.name, ptypes) for tid in _go_receiver_type_ids(pid, fn.receiver))
     return out
+
+
+def _go_receiver_type_ids(pid: str, receiver) -> list[str]:
+    """Every id a method's owner type could have, by kind and arity (see _go_method_candidate_ids)."""
+    return [ids.type_id(pid, kind, receiver.type_name, [""] * arity)  # only the arity reaches the id
+            for arity in range(max(receiver.type_arity, _CANDIDATE_MAX_ARITY) + 1) for kind in ids.TYPE_KINDS]
+
+
+def _go_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_file_ids: list[str]) -> set[str]:
+    """Untouched files whose references the emit set's NEW definitions (or packages) decide anew:
+
+    * a reference nothing defined until now left no edge: its writer recorded the name it looked for
+      (resolution._func_unresolved_refs, core RESOLUTION_REFS);
+    * a call takes the first of a package's same-named definitions in id order (build-tagged twins with
+      different signatures: `open(fd int)`, `open(fd uintptr)`), so a new one ahead of the one in use
+      takes over its callers, and the calls that definition makes to its own name;
+    * a package that comes or goes turns every unresolved reference to it from external to dropped, or
+      back. (What it defined and was used is the standard closure's: those callers have an edge.)
+
+    An edit that defines nothing new costs the two id seeks below."""
+    file_ids = {ids.file_id(proj_id, _scope_key(rf.path)) for rf in raws}
+    known = {str(n) for (n,) in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(n) WHERE f.id IN $fids RETURN DISTINCT n.id",
+        {"fids": sorted(file_ids)}, "fids")}
+
+    # (owner prefix, name) of each new callable -> its own id(s); see _go_method_candidate_ids on a method's
+    new_funcs: dict[tuple[str, str], str] = {}
+    new_methods: dict[tuple[str, str], str] = {}  # (type id, name) -> method id, one per type id it could have
+    new_names: dict[str, set[str]] = defaultdict(set)  # package id -> `Name` / `Type.method`
+    packages: set[str] = set()
+    for rf in raws:
+        if not rf.package:
+            continue
+        pid = ids.package_id(proj_id, resolution._pkg_key(resolution._dir_of(rf.path), rf.package))
+        packages.add(pid)
+        for fn in rf.functions:
+            ptypes = [p.type for p in fn.parameters]
+            if fn.receiver is None:
+                fid = ids.function_id(pid, fn.name, ptypes)
+                if fid not in known:
+                    new_names[pid].add(fn.name)
+                    new_funcs[(pid, fn.name)] = min(fid, new_funcs.get((pid, fn.name), fid))
+                continue
+            candidates = {tid: ids.method_id(tid, fn.name, ptypes) for tid in _go_receiver_type_ids(pid, fn.receiver)}
+            if known.isdisjoint(candidates.values()):
+                new_names[pid].add(f"{fn.receiver.type_name}.{fn.name}")
+                for tid, mid in candidates.items():
+                    new_methods[(tid, fn.name)] = min(mid, new_methods.get((tid, fn.name), mid))
+        for t in rf.types:
+            tid = ids.type_id(pid, t.kind, t.name, t.type_parameters)
+            if tid not in known:
+                new_names[pid].add(t.name)
+            for m in t.methods:
+                if ids.method_id(tid, m.name, [p.type for p in m.parameters]) not in known:
+                    new_names[pid].add(f"{t.name}.{m.name}")
+
+    # Packages that come or go.
+    import_paths = {str(p): str(ip) for p, ip in ro_rows_chunked(
+        writer, "MATCH (p:Package) WHERE p.id IN $ids RETURN p.id, p.import_path", {"ids": sorted(packages)}, "ids")}
+    gone = {pid: ip for pid, ip in _packages_only_in(writer, removed_file_ids).items() if pid not in packages}
+    changed_packages = set(gone.values())
+    new_packages = {pid for pid in packages if pid not in import_paths}
+    if new_packages:
+        module_map = _module_map(writer, proj_id)
+        for rf in raws:
+            pdir = resolution._dir_of(rf.path)
+            pid = ids.package_id(proj_id, resolution._pkg_key(pdir, rf.package or ""))
+            if rf.package and pid in new_packages:
+                import_paths[pid] = resolution.package_import_path(pdir, rf.package, module_map)
+        changed_packages |= {import_paths[pid] for pid in new_packages}
+    if not new_names and not changed_packages:
+        return set()
+
+    keys = {resolution.ref_key(import_paths[pid], name) for pid, names in new_names.items() for name in names}
+    out = resolution_ref_caller_files(writer, proj_id, keys, {resolution.ref_key(ip, "") for ip in changed_packages},
+                                      labels=("Function", "Method", "Struct", "Interface", "TypeAlias"))
+    return out | _go_displaced_by_twin_files(writer, proj_id, new_funcs, new_methods)
+
+
+def _packages_only_in(writer: GraphWriter, file_ids) -> dict[str, str]:
+    """{package id: import path} of the packages no file outside `file_ids` defines."""
+    if not file_ids:
+        return {}
+    definers: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for pid, ip, fid in ro_rows_chunked(
+            writer, "MATCH (r:File)-[:DEFINES]->(p:Package) WHERE r.id IN $fids WITH DISTINCT p "
+            "MATCH (f:File)-[:DEFINES]->(p) RETURN p.id, p.import_path, f.id", {"fids": sorted(file_ids)}, "fids"):
+        definers[(str(pid), str(ip))].add(str(fid))
+    return {pid: ip for (pid, ip), fids in definers.items() if fids <= set(file_ids)}
+
+
+def _go_displaced_by_twin_files(writer: GraphWriter, proj_id: str, new_funcs, new_methods) -> set[str]:
+    """Files that define, or call, a function or method a new same-named one of its package or type now
+    comes before (see _go_displaced_caller_files)."""
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    first: dict[tuple[str, str, str], str] = {}  # (label, owner id, name) -> the definition in use
+    for label, rel, new in (("Function", "HAS_FUNCTION", new_funcs), ("Method", "HAS_METHOD", new_methods)):
+        if not new:
+            continue
+        for owner, name, nid in ro_rows_chunked(
+                writer, f"MATCH (n:{label}) WHERE n.name IN $names AND n.id >= $lo AND n.id < $hi "
+                f"MATCH (o)-[:{rel}]->(n) RETURN o.id, n.name, n.id",
+                {"names": sorted({name for _, name in new}), "lo": lo, "hi": hi}, "names"):
+            key = (str(owner), str(name))
+            if key in new:
+                first[(label, *key)] = min(str(nid), first.get((label, *key), str(nid)))
+    out: set[str] = set()
+    for label, new in (("Function", new_funcs), ("Method", new_methods)):
+        displaced = sorted(nid for (lb, owner, name), nid in first.items() if lb == label and new[(owner, name)] < nid)
+        if displaced:
+            out |= {str(f) for (f,) in ro_rows_chunked(
+                writer, f"MATCH (n:{label}) WHERE n.id IN $ids MATCH (f:File)-[:DEFINES]->(n) RETURN DISTINCT f.id",
+                {"ids": displaced}, "ids")}
+            out |= {str(f) for (f,) in ro_rows_chunked(
+                writer, f"MATCH (x)-[:CALLS]->(n:{label}) WHERE n.id IN $ids "
+                "MATCH (f:File)-[:DEFINES]->(x) RETURN DISTINCT f.id", {"ids": displaced}, "ids")}
+    return {f for f in out if f.startswith(lo)}  # a caller in another project isn't this sync's
+
+
+def _module_map(writer: GraphWriter, proj_id: str) -> dict[str, str]:
+    """The go.mod module map (module_dir -> module_path) the graph's Module nodes hold."""
+    return {
+        str(mdir): str(mpath) for mdir, mpath in writer.ro_query(
+            "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dir, m.name",
+            {"lo": proj_id + "/", "hi": proj_id + "/" + chr(0xFFFF)}
+        ).result_set
+    }
 
 
 def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.GoGraphIndex:
@@ -150,17 +275,15 @@ def read_go_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], nam
     # The go.mod module map (module_dir -> module_path), so an emit file's import path is computed
     # exactly as a full ingest would. Current because git_sync forces a full recompute on any go.mod
     # structural change (so the graph's Module nodes never lag the manifests during an incremental).
-    idx.module_map = {
-        str(mdir): str(mpath) for mdir, mpath in writer.ro_query(
-            "MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.dir, m.name", {"lo": lo, "hi": hi}
-        ).result_set
-    }
-    # Every project package's import path (a package spans files, so this is the full match-key set).
+    idx.module_map = _module_map(writer, proj_id)
+    # Every project package's import path (a package spans files, so this is the full match-key set),
+    # but for one only the excluded files define: the emit set brings it back if a file of it is left.
     # Its clause name too: what a non-aliased import of it binds (resolution._import_paths).
-    for ip, pname in writer.ro_query(
-        "MATCH (p:Package) WHERE p.id >= $lo AND p.id < $hi RETURN p.import_path, p.name", {"lo": lo, "hi": hi}
+    excluded_packages = _packages_only_in(writer, exclude_file_ids)
+    for pid, ip, pname in writer.ro_query(
+        "MATCH (p:Package) WHERE p.id >= $lo AND p.id < $hi RETURN p.id, p.import_path, p.name", {"lo": lo, "hi": hi}
     ).result_set:
-        if ip is None:
+        if ip is None or pid in excluded_packages:
             continue
         idx.project_import_paths.add(str(ip))
         if pname:
@@ -316,6 +439,7 @@ GO_SPEC = ScopedSpec(
     linkable_labels=("Function", "Method"),
     defined_symbol_ids=_go_defined_symbol_ids,
     co_definer_candidate_ids=_go_method_candidate_ids,
+    displaced_caller_files=_go_displaced_caller_files,
     # Module (go.mod) and Package (dir) are aggregation tiers co-authored by every member file; their
     # props are id-derived, so they're excluded from the co-DEFINER winner closure (editing one file
     # must not pull its siblings). Both stay provenance-owned (File-DEFINES-*) for refcount GC + in the
