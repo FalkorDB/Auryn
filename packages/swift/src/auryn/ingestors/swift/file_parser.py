@@ -23,15 +23,20 @@ Every node type / field name below was confirmed empirically against tree-sitter
 - calls: `call_expression` whose callee is a `simple_identifier` (bare `foo()` / construction
   `Foo(...)`) or a `navigation_expression` (`x.m()` / `self.m()` / `Type.m()`), the latter split
   into a `target` and a `suffix` (`navigation_suffix` -> the member `simple_identifier`).
+- arguments: a call's `call_suffix` holds the `value_arguments` and the trailing `lambda_literal`s, whose
+  labels (after the first) are `name` siblings. A parameter's default value is a sibling, not a child.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
 from auryn.ingestors.swift.grammar import new_parser
 from auryn.ingestors.swift.raw_model import (
+    FUNCTION_TYPE,
+    RawArgument,
     RawCall,
     RawEnumMember,
     RawExtension,
@@ -172,6 +177,42 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 return txt(sid) if sid is not None else None
         return None
 
+    def _label(written: str) -> str:
+        """An argument label as a caller means it: `_` is no label, and `` `in` `` is `in`."""
+        label = written.strip("`")
+        return "" if label == "_" else label
+
+    def _arguments(call_node) -> tuple[RawArgument, ...] | None:
+        """RawCall.arguments of a call."""
+        suffix = next((c for c in call_node.children if c.type == "call_suffix"), None)
+        if suffix is None:
+            return None
+        out: list[RawArgument] = []
+        trailing_label = None  # of the next trailing closure; the first one has none
+        for c in suffix.children:
+            if c.type == "value_arguments":
+                if c.children[0].type == "[" or any(a.type == "ERROR" for a in c.children):
+                    return None
+                for argument in c.children:
+                    if argument.type == "value_argument":
+                        # `f(a:b:)` names a function: one node holds all its labels.
+                        reference = field_children(argument, "reference_specifier")
+                        out.extend(RawArgument(_label(txt(r))) for r in reference or [argument.child_by_field_name("name")])
+            elif c.type == "simple_identifier":
+                trailing_label = _label(txt(c))
+            elif c.type == "lambda_literal":
+                out.append(RawArgument(trailing_label, is_trailing_closure=True))
+        # `await f(x) { ... }` and `a + f(x) { ... }` parse as a call of `await f(x)` or `a + f(x)`: the
+        # closures of a call around an expression that ends with this one are this one's.
+        inner, outer = call_node, call_node.parent
+        while outer is not None and outer.type != "call_expression" and outer.end_byte == call_node.end_byte:
+            inner, outer = outer, outer.parent
+        if outer is not None and outer.type == "call_expression" and outer.children[0] == inner:
+            closures = _arguments(outer)
+            if closures and closures[0].is_trailing_closure:
+                out.extend(closures)
+        return tuple(out)
+
     def _extract_callee(call_node) -> tuple[RawCall, int] | None:
         """The call's RawCall and the 1-based line of its callee identifier (`b` in `a\n  .b()`)."""
         callee = next((c for c in call_node.named_children if c.type != "call_suffix"), None)
@@ -189,7 +230,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             else:
                 break
         if callee.type == "simple_identifier":  # bare `foo()` or construction `Foo(...)`
-            return RawCall(name=txt(callee), receiver=None), callee.start_point[0] + 1
+            return RawCall(name=txt(callee), receiver=None, arguments=_arguments(call_node)), callee.start_point[0] + 1
         if callee.type == "navigation_expression":
             suffix = callee.child_by_field_name("suffix")
             if suffix is None:
@@ -197,7 +238,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             member = next((c for c in suffix.children if c.type == "simple_identifier"), None)
             if member is None:
                 return None
-            return (RawCall(name=txt(member), receiver=_receiver_key(callee.child_by_field_name("target"))),
+            return (RawCall(name=txt(member), receiver=_receiver_key(callee.child_by_field_name("target")),
+                            arguments=_arguments(call_node)),
                     member.start_point[0] + 1)
         return None
 
@@ -205,7 +247,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: dict = {}  # (name, receiver) -> its RawCall, which collects every site's line
+        seen: dict = {}  # (name, receiver, arguments) -> its RawCall, which collects every site's line
         stack = [body]
         while stack:
             n = stack.pop()
@@ -213,13 +255,38 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 found = _extract_callee(n)
                 if found is not None and found[0].name:
                     call, line = found
-                    key = (call.name, call.receiver)
+                    key = (call.name, call.receiver, call.arguments)
                     if key not in seen:
                         seen[key] = call
                         out.append(call)
                     seen[key].lines.append(line)
             stack.extend(n.children)
         return out
+
+    def _closure_type(node) -> str | None:
+        """RawParameter.closure_type of a type node."""
+        while node is not None:
+            if node.type == "optional_type":
+                node = node.child_by_field_name("wrapped")
+            elif node.type == "user_type" and re.match(r"(?:Swift\.)?Optional\s*<", txt(node)):
+                node = next(c for c in node.children if c.type == "type_arguments").child_by_field_name("name")
+            elif node.type == "tuple_type" and len(node.named_children) == 1:  # parentheses
+                node = next((c for c in field_children(node.named_children[0], "name") if c.type != "simple_identifier"), None)
+            else:
+                break
+        if node is None or node.type != "user_type":
+            return FUNCTION_TYPE if node is not None and node.type == "function_type" else None
+        # The grammar reads `sending Result<T>` as a type `sending` and an ERROR `Result`.
+        names = [txt(c) for c in node.children if c.type in ("type_identifier", "ERROR")]
+        if len(names) > 1 and names[0] in ("sending", "Swift"):
+            names = names[1:]
+        return None if names[-1] in ("Type", "Protocol") else ".".join(names)
+
+    def _has_default(parameter) -> bool:
+        after = parameter.next_sibling
+        while after is not None and after.type in ("comment", "multiline_comment"):
+            after = after.next_sibling
+        return after is not None and after.type == "="
 
     def parameters(node) -> list[RawParameter]:
         out: list[RawParameter] = []
@@ -231,11 +298,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             internal = next((txt(n) for n in name_children if n.type == "simple_identifier"), "")
             type_node = next((n for n in name_children if n.type != "simple_identifier"), None)
             ext = c.child_by_field_name("external_name")
-            if ext is not None:
-                ext_t = txt(ext)
-                label = "" if ext_t == "_" else ext_t  # `_ name` suppresses the argument label
-            else:
-                label = internal  # no external label -> the label IS the parameter name (Swift rule)
+            # `_ name` suppresses the argument label; no external label -> the label IS the parameter name
+            label = _label(txt(ext) if ext is not None else internal)
             out.append(
                 RawParameter(
                     name=internal,
@@ -243,6 +307,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     position=pos,
                     label=label,
                     is_variadic=any(g.type == "..." for g in c.children),
+                    has_default=_has_default(c),
+                    closure_type=_closure_type(type_node),
                 )
             )
             pos += 1
@@ -266,6 +332,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             attributes=attributes,
             return_type=None if kind == "INITIALIZER" else _return_type(node),
             parameters=parameters(node),
+            parameters_known=not any(c.type == "ERROR" for c in node.children),
             calls=collect_calls(node.child_by_field_name("body")),
             is_static=is_static,
             has_body=has_body,
@@ -344,6 +411,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             add_type(rt.nested_types, member)
         elif t == "protocol_declaration":
             add_type(rt.nested_types, member)
+        elif t == "typealias_declaration":
+            add_typealias(member)
+
+    def add_typealias(node) -> None:
+        rf.typealiases.append(txt(next((c for c in node.children if c.type == "type_identifier"), None)))
 
     def _decl_kind(node) -> str:
         dk = node.child_by_field_name("declaration_kind")
@@ -401,6 +473,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     ext.methods.append(build_function(member, "METHOD", has_body=member.child_by_field_name("body") is not None))
                 elif t == "init_declaration":
                     ext.methods.append(build_function(member, "INITIALIZER", has_body=True))
+                elif t == "typealias_declaration":
+                    add_typealias(member)
         return ext
 
     rf = RawFile(path=path_label)
@@ -419,6 +493,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             add_type(rf.types, child)
         elif t == "function_declaration":
             rf.functions.append(build_function(child, "FUNCTION", has_body=True))
+        elif t == "typealias_declaration":
+            add_typealias(child)
         # top-level `let`/`var` globals (property_declaration at file scope) are intentionally not
         # modelled -- Swift has no source module tier to hang them off, and they're rare.
     return rf

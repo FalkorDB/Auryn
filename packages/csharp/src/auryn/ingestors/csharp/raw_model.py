@@ -147,6 +147,9 @@ class RawType:
     """base_list as written (namespace/alias qualifier and generic arguments kept), same order --
     so a receiver lookup can resolve `Alpha.Base<int>` in the declaring file's scope, by arity."""
     is_value_type: bool = False  # "record struct" / "readonly record struct"
+    reading: int = 0
+    """Which reading of the file this is from: above 0, what an `#else` or `#elif` adds to the earlier ones,
+    whose properties the graph keeps. Set on top-level types only."""
     line_start: int = 0  # the declaration's lines, 1-based (0: unknown)
     line_end: int = 0
     underlying_type: str | None = None  # Enum only

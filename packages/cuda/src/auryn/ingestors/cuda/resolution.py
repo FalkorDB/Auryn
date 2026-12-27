@@ -69,25 +69,21 @@ def resolve(raw_files: list, project_id: str) -> Iterator[GraphNode | GraphEdge]
         if caller is None:
             continue
         caller_id, caller_label = caller
-        # Prefer the kernel the C++ resolver already picked for this launch's CALLS edge (scope-aware).
-        target = next(
-            (cid for cid in calls_by_caller.get(caller_id, ())
-             if node_info.get(cid) == (callee_name, "global")),
-            None,
-        )
-        if target is None:
+        # Prefer the kernels the C++ resolver already picked for this caller's CALLS edges (scope-aware): several
+        # when it launches overloads that take a different number of arguments.
+        targets = sorted(cid for cid in calls_by_caller.get(caller_id, ())
+                         if node_info.get(cid) == (callee_name, "global"))
+        if not targets:
             # Fall back to a simple-name __global__ lookup only when there was no CALLS (templated
             # callee cpp didn't resolve) AND the name is UNAMBIGUOUS -- emit no edge rather than a
             # wrong one when two namespaces hold a same-named kernel (the launch's scope was lost).
             candidates = kernel_ids_by_name.get(callee_name, ())
-            target = next(iter(candidates)) if len(candidates) == 1 else None
-        if target is None:
-            continue
-        dedup = (caller_id, target)
-        if dedup in seen:
-            continue
-        seen.add(dedup)
-        yield GraphEdge(
-            "LAUNCHES", caller_label, {"id": caller_id}, "Function", {"id": target},
-            {"resolution": "name"},
-        )
+            targets = list(candidates) if len(candidates) == 1 else []
+        for target in targets:
+            if (caller_id, target) in seen:
+                continue
+            seen.add((caller_id, target))
+            yield GraphEdge(
+                "LAUNCHES", caller_label, {"id": caller_id}, "Function", {"id": target},
+                {"resolution": "name"},
+            )
