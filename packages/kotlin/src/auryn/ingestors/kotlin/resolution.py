@@ -25,6 +25,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -692,7 +693,7 @@ def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) 
         seen = {scope.type_id}
         types = [scope]
         for t in types:
-            yield t, t is scope, instance or t.raw_type.is_object
+            yield t, t is scope, instance or scope.raw_type.is_object
             for name in filter(None, (t.raw_type.superclass, *t.raw_type.interfaces)):
                 # only the calling file's imports are at hand: another file's supertype is looked up by name
                 sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project)
@@ -717,6 +718,14 @@ def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[st
     if not methods:
         return []
     return next((hits for t, own, instance in _types_in_scope(cal, imports, project) if instance
+                 if (hits := [c for c in methods if c.owner_id == t.type_id and (own or c.raw.accessibility != "private")])), [])
+
+
+def _own_or_inherited(methods: list[_Candidate], cal: _Callable, imports: dict[str, str], project: _Project) -> list[_Candidate]:
+    """Those of `methods` on the calling type, else on its nearest supertype that has any."""
+    types = takewhile(lambda found: found[0].type_id == cal.owner_type_id
+                      or not found[1] and not found[0].raw_type.is_companion, _types_in_scope(cal, imports, project))
+    return next((hits for t, own, _ in types
                  if (hits := [c for c in methods if c.owner_id == t.type_id and (own or c.raw.accessibility != "private")])), [])
 
 
@@ -773,13 +782,13 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
 
     if recv is None:
         if not call.chained:
-            # (0) a parameter or property that holds a function: what it runs isn't known. A method of the
-            # property's own type comes before it.
+            # (0) a parameter or property that holds a function: what it runs isn't known. A method the
+            # property's type has or inherits comes before it.
             if _FUNCTION_TYPE_RE.match(member_types.get(name, "")):
-                own = [c for c in methods if c.owner_id == cal.owner_type_id]
-                if own and all(p.name != name for p in cal.raw.parameters):
-                    return "local", _pick(own, call), "Method", {}
-                return None
+                if any(p.name == name for p in cal.raw.parameters):
+                    return None
+                near = _own_or_inherited(methods, cal, imports, project)
+                return ("local", _pick(near, call), "Method", {}) if near else None
             # an imported name means the import, unless a member in scope has the name.
             if name in imports:
                 near = _member_in_scope(methods, cal, imports, project)
