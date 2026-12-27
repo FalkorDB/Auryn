@@ -2141,6 +2141,10 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "each runner; languages no list covers are still guessed from names.")
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
+@click.option("--known", "with_known", is_flag=True, default=False,
+              help="With --json, also: known_ids (every test id the recorded coverage knows), failing_ids "
+                   "(those whose last recorded run failed) and graph_nodes / graph_edges (the graph's size). "
+                   "For a post-merge check that compares a full run with this selection.")
 @click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
               help="Also write, into DIR, a pytest plugin (auryn_select.py, standard library only) with the "
                    "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
@@ -2153,7 +2157,7 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, pytest_plugin, project, host, port, username, password, ssl) -> None:
+              test_list_format, with_known, pytest_plugin, project, host, port, username, password, ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
@@ -2165,6 +2169,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     from auryn.core import impact as impact_mod
     from auryn.core import test_impact
 
+    if with_known and not as_json:
+        raise click.UsageError("--known adds to --json's output: give --json too")
     try:
         root, graph, project = _repo_graph(path, graph_name, host, port, username, password, ssl, project)
         if merge_base:
@@ -2343,23 +2349,31 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                              [] if sel.run_all else sorted(c for ids in sel.measured_cases.values() for c in ids))
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
-        rows, units = [], {}
-        for tid, ids, secs, kept in graph.ro_query(
-                "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, t.test_ids, t.test_secs, t._cases").result_set:
+        rows, units, failing = [], {}, set()
+        for tid, ids, secs, kept, failed in graph.ro_query(
+                "MATCH (t:Entity) WHERE t.is_test = true "
+                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed").result_set:
             if test_impact.in_project(tid, project):
                 rows.append((ids, secs))
+                if failed:
+                    failing.update(ids or ())
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())
         selected = known if sel.run_all else len(_selected_units(sel.tests, units))
-        click.echo(_json.dumps({"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
-                                "known_tests": known, "selected_tests": selected,
-                                "time": _selection_time(rows, sel, listed),
-                                "durations": _selection_durations(rows, sel, listed),
-                                "run_all_reason": run_all_reason,
-                                "diffed_from": _commit(root, old_rev) if old_rev else None,
-                                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
-                                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}, indent=2))
+        doc = {"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
+               "known_tests": known, "selected_tests": selected,
+               "time": _selection_time(rows, sel, listed),
+               "durations": _selection_durations(rows, sel, listed),
+               "run_all_reason": run_all_reason,
+               "diffed_from": _commit(root, old_rev) if old_rev else None,
+               "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
+               "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}
+        if with_known:  # the runner ids (not their cases), and the whole graph's size
+            doc.update(known_ids=sorted(units), failing_ids=sorted(failing),
+                       graph_nodes=graph.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
+                       graph_edges=graph.ro_query("MATCH ()-[r]->() RETURN count(r)").result_set[0][0])
+        click.echo(_json.dumps(doc, indent=2))
     else:
         ids = sorted(sel.tests)
         if sel.run_all:  # never a list: empty reads as "no test needed", one runner's as the whole suite
