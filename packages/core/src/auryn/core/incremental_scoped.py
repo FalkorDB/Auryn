@@ -29,8 +29,8 @@ from pathlib import Path
 
 from auryn.core import progress
 from auryn.core.graph_client import (
-    SHARED_NODE_LABEL, GraphWriter, detach_delete, ingestor_owns_edge, ro_rows_chunked, semantic_label,
-    write_chunked,
+    SHARED_NODE_LABEL, GraphWriter, _owned_by, detach_delete, ingestor_owns_edge, ro_rows_chunked,
+    semantic_label, write_chunked,
 )
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import compute_delta, edge_key, node_key, unstamped
@@ -938,7 +938,7 @@ def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, fi
     a forward-declared type whose definition isn't in the project, a class's method with no body. Their
     declarations own them, as a definition owns any other node. A declaration folded onto another repo's
     symbol (ADR 0004) points at that repo's node or at an `extern://` placeholder: never this project's.
-    That repo's name may begin with this one's (`app`, `app.copy`), so its project id is ruled out by name.
+    That repo's name may continue this one's (`app.copy` or `app/lib` next to `app`): see _nested_projects.
     Nor is a file-scoped node (a static prototype, `foo.c.func.f`) listed: its file's own read-back covers it
     and tells it from a file named `foo.c.func.f.test.c`, which a delete by the node's id would not."""
     decl = _declaration_rels(spec)
@@ -955,12 +955,8 @@ def _declared_only_nodes(writer: GraphWriter, spec: ScopedSpec, proj_id: str, fi
     rows = [(str(nid), str(lbl)) for nid, lbl, fid in rows if not str(nid).startswith(f"{fid}{spec.child_sep}")]
     if not rows:
         return []
-    # `<proj>.class.x` at global scope, `<proj>/namespace/..` below it
-    own = (proj_id + "/", proj_id + ".")
-    longer = writer.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $dotted RETURN p.id",
-                             {"dotted": proj_id + "."}).result_set
-    others = tuple(str(pid) + sep for (pid,) in longer for sep in "/.")
-    return list(dict.fromkeys(r for r in rows if r[0].startswith(own) and not r[0].startswith(others)))
+    theirs = writer._nested_projects(proj_id)
+    return list(dict.fromkeys(r for r in rows if _owned_by(r[0], (proj_id,)) and not _owned_by(r[0], theirs)))
 
 
 def _declarer_file_ids(writer: GraphWriter, spec: ScopedSpec, node_ids) -> set[str]:

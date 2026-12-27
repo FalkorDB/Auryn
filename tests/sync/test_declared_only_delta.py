@@ -83,7 +83,8 @@ def test_resync_of_a_static_prototype_leaves_a_file_named_like_its_children(tmp_
 
 
 @pytest.mark.parametrize("ext", ["c", "cpp"])
-@pytest.mark.parametrize("ours, theirs", [("aaa", "bbb"), ("app", "app.copy"), ("app.copy", "app")])
+@pytest.mark.parametrize("ours, theirs", [
+    ("aaa", "bbb"), ("app", "app.copy"), ("app.copy", "app"), ("app", "app/lib"), ("app/lib", "app")])
 def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connection, ours, theirs, ext):
     """Repo A's prototype folds onto repo B's definition (ADR 0004). When B keeps only a prototype, its
     node is declared-only but B's: a resync of A must not take it for one of A's, also when one project's
@@ -103,7 +104,7 @@ def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connec
         ingest_repo(GraphWriter(graph), repo, ref, tmp_path / "cache", name)
 
     def of_b():  # file and callable ids: `c://app/func/f`, `cpp://app.func.f(int)`
-        own = tuple(f"{ext}://{theirs}{rest}" for rest in ("/", ".func."))
+        own = tuple(f"{ext}://{theirs}{rest}" for rest in ("/file/", "/func/", ".func."))
         return {k: v for k, v in dump(graph)[0].items() if k[1].startswith(own)}
 
     before = of_b()
