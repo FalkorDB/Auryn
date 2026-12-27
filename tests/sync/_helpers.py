@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -80,10 +80,10 @@ class GitRepo:
 
 
 # ── ingest wrappers (the two production entry points, fast/ast path) ─────────────────
-def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str):
+def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str, **kwargs):
     """Ingest a git repo at `ref` (branch / tag / sha) -- the git-commit/checkout path."""
     return ingest_repository(writer, str(repo.root), ref=ref, project_name=project,
-                             cache_root=cache_root, deep="off", auto_install=False)
+                             cache_root=cache_root, deep="off", auto_install=False, **kwargs)
 
 
 def ingest_dir(writer: GraphWriter, path: Path, project: str):
@@ -119,7 +119,7 @@ def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     nodes = {
         (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            f"MATCH (n) {node_where}RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }

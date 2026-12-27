@@ -47,9 +47,10 @@ structural answer with ids and file paths, without pulling whole files into cont
 **Heading:** Install once. Your agent does the rest.
 
 1. **Install & register** — `auryn install` sets up a backend (a bundled local database, or your
-   own) and registers Auryn with your coding agent, user-scoped. Nothing is written into your repo.
-2. **Index on demand** — the first time you ask a structural question, the agent builds the graph for
-   that repo (`index_repository`). One-time cost; every query after is cheap.
+   own), registers Auryn with your coding agent, user-scoped, and builds the graph of the repo you
+   run it in.
+2. **Index on demand** — in any other repo, the agent builds the graph the first time you ask a
+   structural question (`index_repository`). One-time cost; every query after is cheap.
 3. **Trace & cite** — the agent uses graph tools — *locate → related → path_between* — and answers
    with evidence: node ids, file paths, and a confidence tag on every edge.
 

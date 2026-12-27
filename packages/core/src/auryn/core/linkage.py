@@ -759,17 +759,34 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                     )
 
 
+def _outside(proj_prefix: str, child_sep: str, nested: tuple[str, ...]) -> tuple[str, dict]:
+    """(Cypher test, its parameters): the caller `c` isn't this project's. Most languages key every entity
+    under `<proj>/…`, so the `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout)
+    hangs crate-root items directly off the Project node -- `rust://p.fn.x` -- where the char after the
+    project id is the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE
+    `[lo, hi)`. Such an intra-crate caller would be misclassified as cross-repo and its removed callee
+    spuriously demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH
+    proj+child_sep` catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't
+    match a sibling project (`rust://p2` does not start with `rust://p.`). `nested` is the other projects
+    whose ids continue this one's (GraphWriter._nested_projects): theirs are outside all the same."""
+    test = "NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)"
+    params: dict = {"proj": proj_prefix, "lo": proj_prefix + "/", "hi": proj_prefix + "/" + chr(0xFFFF),
+                    "projsep": proj_prefix + child_sep}
+    if nested:
+        return f"({test} OR {in_projects('c', 'nested')})", {**params, "nested": list(nested)}
+    return test, params
+
+
 def referenced_from_outside(writer: GraphWriter, proj_prefix: str, label: str, node_ids: list[str],
-                            child_sep: str = ".") -> set[str]:
+                            child_sep: str = ".", nested: tuple[str, ...] = ()) -> set[str]:
     """Those of `node_ids` (one `label`) that demote_node would keep a placeholder for: they have a linkage
     key and an inbound reference edge from another project (its test, over a whole list at once)."""
+    outside, scope = _outside(proj_prefix, child_sep, nested)
     return {str(nid) for (nid,) in ro_rows_chunked(
         writer,
         f"MATCH (n:{label}) WHERE n.id IN $ids AND n.linkage_key IS NOT NULL WITH n MATCH (n)<-[e]-(c) "
-        "WHERE type(e) IN $rels AND NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep) "
-        "RETURN DISTINCT n.id",
-        {"ids": list(node_ids), "rels": list(_REF_RELS), "proj": proj_prefix, "lo": proj_prefix + "/",
-         "hi": proj_prefix + "/" + chr(0xFFFF), "projsep": proj_prefix + child_sep}, "ids")}
+        f"WHERE type(e) IN $rels AND {outside} RETURN DISTINCT n.id",
+        {"ids": list(node_ids), "rels": list(_REF_RELS), **scope}, "ids")}
 
 
 # The label a language gives the placeholder of ANY callable another project defines, where the
@@ -835,21 +852,7 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
     ph_label = label
     if label in ("Function", "Method"):
         ph_label = _CALL_PLACEHOLDER_LABEL.get(linkage_key.removeprefix("extern://").split("/", 1)[0], label)
-    lo, hi = proj_prefix + "/", proj_prefix + "/" + chr(0xFFFF)
-    # Intra-project test for the caller `c`. Most languages key every entity under `<proj>/…`, so the
-    # `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout) hangs crate-root
-    # items directly off the Project node -- `rust://p.fn.x` -- where the char after the project id is
-    # the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE `[lo, hi)`.
-    # Such an intra-crate caller would be misclassified as cross-repo and its removed callee spuriously
-    # demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH proj+child_sep`
-    # catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't match a
-    # sibling project (`rust://p2` does not start with `rust://p.`). Same class of fix as Go's demote.
-    projsep = proj_prefix + child_sep
-    outside = "NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)"
-    scope: dict = {"proj": proj_prefix, "lo": lo, "hi": hi, "projsep": projsep}
-    if nested:
-        outside = f"({outside} OR {in_projects('c', 'nested')})"
-        scope["nested"] = list(nested)
+    outside, scope = _outside(proj_prefix, child_sep, nested)
     # Seed on the id-bound node's index then expand INBOUND to the caller `c`: the two-stage
     # `MATCH (n {id}) WITH n MATCH (n)<-[e]-(c)` form plans as Node By Index Scan(n) + Conditional
     # Traverse (verified via GRAPH.EXPLAIN); a single combined pattern all-node-scans the unlabeled c.

@@ -336,6 +336,59 @@ def test_multi_repo_isolated(cross_repo, falkordb_connection):
     _walk_multi(falkordb_connection, cache, projects, steps, label=f"{lang} multi-repo")
 
 
+def test_a_project_whose_name_continues_this_ones_keeps_its_calls(cross_repo, falkordb_connection):
+    """Repo B's ids continue `app`'s (`c://app.copy/..`), yet its calls are another project's: when `app`
+    deletes what they reach, they go back to a placeholder, not with the symbol."""
+    lang, a, a_shas, b, b_sha, cache, order = cross_repo
+    if lang == "rust":  # a Rust call names the crate it goes to
+        b_sha = b.write({"b.rs": (b.root / "b.rs").read_text().replace("rust_repo_a::", "app::")}).commit("call app")
+    steps = [{"app": a_shas[i], "app.copy": b_sha} for i in order]
+    _walk_multi(falkordb_connection, cache, [(a, "app"), (b, "app.copy")], steps, label=f"{lang} app + app.copy")
+
+
+@pytest.mark.parametrize("neighbour", ["app.copy", "app/lib"])
+def test_a_deleted_functions_callers_in_a_nested_project_stay(neighbour, tmp_path, falkordb_connection):
+    a, b = GitRepo.init(tmp_path / "a"), GitRepo.init(tmp_path / "b")
+    b_sha = b.write({"b.c": "int go(void) { return pay(); }\n"}).commit("b")
+    kept = {"a.c": "int other(void) { return 1; }\n"}
+    both = a.write({"a.c": "int pay(void) { return 2; }\n" + kept["a.c"]}).commit("pay")
+    gone = a.write(kept).commit("no pay")
+    _walk_multi(falkordb_connection, tmp_path / "cache", [(a, "app"), (b, neighbour)],
+                [{"app": sha, neighbour: b_sha} for sha in (both, gone, both)], label=f"C app + {neighbour}")
+
+
+# ── a local definition takes over a link folded onto another repo's ──────────────────────
+_FOLDED = {  # lang -> (B's definitions, A's untouched declaration + caller, A's own definitions)
+    "c": ({"b.c": "int f(void) { return 1; }\nvoid proto_fn(void) {}\n"},
+          {"proto.h": "void proto_fn(void);\n",
+           "caller.c": '#include "proto.h"\nint f(void);\nint caller(void) { proto_fn(); return f(); }\n'},
+          {"defs.c": "int f(void) { return 10; }\nvoid proto_fn(void) {}\n"}),
+    "cpp": ({"b.cc": "int f() { return 1; }\nvoid proto_fn() {}\n"},
+            {"proto.hpp": "#pragma once\nvoid proto_fn();\n",
+             "caller.cc": '#include "proto.hpp"\nint caller() { proto_fn(); return f(); }\n'},
+            {"defs.cc": "int f() { return 10; }\nvoid proto_fn() {}\n"}),
+}
+
+
+@pytest.mark.parametrize("lang", sorted(_FOLDED))
+def test_local_definition_takes_over_a_folded_link(lang, falkordb_connection, tmp_path):
+    """A's call and prototype are first folded onto B's definitions (ADR 0004). When A gains its own
+    definitions -- in a new file, the caller and the header untouched -- a full ingest binds both to
+    A's; so must the resync. Removing A's definitions again folds them back onto B's."""
+    b_files, a_files, a_defs = _FOLDED[lang]
+    b = GitRepo.init(tmp_path / "b")
+    b.write(b_files)
+    b_sha = b.commit("b1")
+    a = GitRepo.init(tmp_path / "a")
+    a.write(a_files)
+    a_shas = [a.commit("a1: links folded onto B")]
+    a.write(a_defs)
+    a_shas.append(a.commit("a2: A defines them itself"))
+    pa, pb = f"{lang}_fold_a", f"{lang}_fold_b"
+    steps = [{pb: b_sha, pa: a_shas[i]} for i in (0, 1, 0, 1)]
+    _walk_multi(falkordb_connection, tmp_path / "cache", [(b, pb), (a, pa)], steps, label=f"{lang} folded link")
+
+
 # ── placeholder reclamation is one conditional write (no read-then-delete window) ────────
 def test_reclaim_orphans_checks_and_deletes_in_one_statement(graph):
     """`_reclaim_orphans` deletes exactly the candidates nothing points at -- an orphan of either label

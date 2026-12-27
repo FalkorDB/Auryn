@@ -50,6 +50,15 @@ def test_a_language_whose_whole_pass_failed_is_surfaced_and_returned(capsys):
     assert "ingestion FAILED for python" in combined
 
 
+def test_a_failed_deep_pass_is_reported_with_its_reason_on_the_languages_own_line(capsys):
+    # `auryn install` shows that line alone; the error is on one line however many it had, and without
+    # control characters: it can name a file, and a file's name can hold an escape sequence.
+    error = "ResponseError: Query\n  timed\x1b out"
+    _echo_ingest_report(_Report([{**_lang("python", "error"), "deep_error": error}]))
+    line = next(at for at in capsys.readouterr().out.splitlines() if at.startswith("  python: "))
+    assert line.endswith("(50 parsed, 0 cached)  [deep: FAILED -> shallow]  ResponseError: Query timed out")
+
+
 def test_deep_success_is_quiet_and_returns_empty(capsys):
     assert _echo_ingest_report(_Report([_lang("python", "inline")])) == []
     assert "FAILED" not in "".join(capsys.readouterr())

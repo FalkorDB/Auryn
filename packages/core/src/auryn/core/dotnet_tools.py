@@ -1,10 +1,10 @@
-"""The .NET side of the `dotnet` runner (test_collect): two small programs, built here from the
-sources in `dotnet/` with the SDK that builds the tests, and cached in `~/.auryn/cache/dotnet`:
-
-  * the instrumenter -- rewrites the project's assemblies (Mono.Cecil, from NuGet) so that each
-    method notes, when it starts, that it ran; it writes which source lines each method has;
-  * the tracker -- a startup hook (`DOTNET_STARTUP_HOOKS`) the instrumented methods call, which
-    writes the methods that ran when the process exits.
+"""The .NET side of the `dotnet` runner (test_collect). Coverage comes from Microsoft's own
+`dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`,
+which needs no profiler, so it works on every platform the SDK runs on), each test class runs under
+`dotnet-coverage collect`, and each class's report is
+converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, which Visual Studio
+exports too), read by test_impact like any other runner's report. The tool is the one on PATH, else a pinned
+version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-coverage`.
 """
 
 from __future__ import annotations
@@ -16,23 +16,26 @@ import posixpath
 import re
 import shlex
 import shutil
-import struct
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
 
 from auryn.core.home import home_dir
 
-_SOURCES = Path(__file__).with_name("dotnet")
-
-
-@dataclass
-class Tools:
-    dotnet: str          # the SDK's `dotnet`
-    instrument: str      # the instrumenter's .dll, run with `dotnet exec`
-    tracker: str         # the startup hook's .dll
+COVERAGE_VERSION = "18.12.0"  # dotnet-coverage, when none is on PATH
+COVERAGE_ENV = {"DOTNET_COVERAGE_NOLOGO": "1", "DOTNET_COVERAGE_TELEMETRY_OPTOUT": "1"}
+# Settings for `instrument` and `collect`: no attribute is excluded. The tool's defaults leave out
+# methods marked [ExcludeFromCodeCoverage], [DebuggerNonUserCode], [GeneratedCode] and the like, and
+# a change to one would then select none of the tests that run it.
+COVERAGE_SETTINGS = """<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <CodeCoverage>
+    <Attributes mergeDefaults="False">
+      <Exclude />
+    </Attributes>
+  </CodeCoverage>
+</Configuration>
+"""
 
 
 def find_dotnet(env: dict[str, str]) -> str:
@@ -46,48 +49,83 @@ def find_dotnet(env: dict[str, str]) -> str:
     return found
 
 
-def tools(env: dict[str, str], log=lambda msg: None) -> Tools:
-    """Both programs, built once per version of their sources and per SDK, then cached."""
-    dotnet = find_dotnet(env)
-    sdk = subprocess.run([dotnet, "--version"], capture_output=True, text=True, env=env, timeout=120)
-    if sdk.returncode != 0:
-        raise ValueError(f"`{dotnet} --version` failed: {(sdk.stderr or sdk.stdout).strip()[-1000:]}")
-    sources = sorted(p for p in _SOURCES.rglob("*") if p.suffix in (".cs", ".csproj"))
-    digest = hashlib.sha256(sdk.stdout.strip().encode())
-    for f in sources:
-        digest.update(f.relative_to(_SOURCES).as_posix().encode() + b"\0" + f.read_bytes())
-    built = home_dir() / "cache" / "dotnet" / f"build-{digest.hexdigest()[:16]}"
-    instrument = built / "instrument" / "Auryn.Coverage.Instrument.dll"
-    tracker = built / "tracker" / "Auryn.Coverage.Tracker.dll"
-    if not (instrument.exists() and tracker.exists()):
-        log(f"  building Auryn's .NET instrumenter with {dotnet} (SDK {sdk.stdout.strip()})")
-        _build(built, dotnet, env)
-    return Tools(dotnet=dotnet, instrument=str(instrument), tracker=str(tracker))
+def coverage_tool(dotnet: str, env: dict[str, str], log=lambda msg: None) -> str:
+    """`dotnet-coverage`: the one on PATH, else version COVERAGE_VERSION, installed once."""
+    found = shutil.which("dotnet-coverage", path=env.get("PATH"))
+    if found:  # absolute: it runs from each test application's folder
+        return os.path.abspath(found)
+    where = home_dir() / "cache" / "dotnet-coverage" / COVERAGE_VERSION
+    exe = where / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
+    if not exe.exists():
+        log(f"  installing dotnet-coverage {COVERAGE_VERSION} (dotnet tool install)")
+        res = subprocess.run([dotnet, "tool", "install", "dotnet-coverage", "--version", COVERAGE_VERSION,
+                              "--tool-path", str(where)], capture_output=True, text=True, env=env, timeout=900)
+        if res.returncode != 0 and not exe.exists():  # another run may have installed it first
+            raise ValueError(f"couldn't install dotnet-coverage {COVERAGE_VERSION}: "
+                             f"{(res.stdout + res.stderr).strip()[-1500:]}")
+    return str(exe)
 
 
-def _build(dest: Path, dotnet: str, env: dict[str, str]) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        src = Path(tmp) / "src"
-        shutil.copytree(_SOURCES, src, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-        # outside the repository: none of its Directory.Build.props, global.json or NuGet.config applies
-        (src / "Directory.Build.props").write_text("<Project />\n")
-        (src / "Directory.Build.targets").write_text("<Project />\n")
-        out = Path(tmp) / "out"
-        build_env = {**env, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
-                     "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"}
-        for name, project in (("tracker", "Tracker/Auryn.Coverage.Tracker.csproj"),
-                              ("instrument", "Instrument/Auryn.Coverage.Instrument.csproj")):
-            res = subprocess.run([dotnet, "build", str(src / project), "-c", "Release", "-o", str(out / name),
-                                  "-nologo", "-v:q"], capture_output=True, text=True, env=build_env, cwd=src,
-                                 timeout=900)
+def _digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_settings(folder: str) -> str:
+    path = os.path.join(folder, "auryn.coverage.config")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(COVERAGE_SETTINGS)
+    return path
+
+
+def instrument(tool: str, files: list[str], backups: str, env: dict[str, str], settings: str | None = None) -> None:
+    """Instruments each assembly in place with `dotnet-coverage instrument`, which rewrites its .pdb
+    too; copies of the originals of both are kept in `backups` (listed in its backups.txt for
+    `restore`). Identical copies (one library in several test applications' folders) are
+    instrumented once, and the result copied."""
+    left = [f + ".orig" for f in files if os.path.exists(f + ".orig")]
+    if left:  # an earlier recording was stopped before it put them back: these may be instrumented
+        raise ValueError(f"{left[0]} is left from an interrupted recording: rebuild the test projects "
+                         "(or put the .orig files back) first")
+    done: dict[str, str] = {}  # the original assembly's digest -> an instrumented copy of it
+    with open(os.path.join(backups, "backups.txt"), "a", encoding="utf-8") as index:
+        for n, f in enumerate(files):
+            pair = [f] + [p for p in [os.path.splitext(f)[0] + ".pdb"] if os.path.exists(p)]
+            for g in pair:
+                keep = os.path.join(backups, f"{n}-{os.path.basename(g)}")
+                shutil.copyfile(g, keep)
+                index.write(f"{keep}\t{g}\n")
+            index.flush()
+            key = _digest(f) + "".join(_digest(g) for g in pair[1:])
+            if key in done:
+                for src, dst in zip([done[key], os.path.splitext(done[key])[0] + ".pdb"], pair):
+                    shutil.copyfile(src, dst)
+                continue
+            res = subprocess.run([tool, "instrument", "--nologo", *(["-s", settings] if settings else []), f],
+                                 capture_output=True, text=True,
+                                 env={**env, **COVERAGE_ENV}, timeout=900)
             if res.returncode != 0:
-                raise ValueError(f"couldn't build Auryn's .NET {name}: {(res.stdout + res.stderr).strip()[-2000:]}")
-        try:
-            os.replace(out, dest)  # another run may have built it first: theirs is the same
-        except OSError:
-            if not (dest / "instrument" / "Auryn.Coverage.Instrument.dll").exists():
-                raise
+                raise ValueError(f"dotnet-coverage instrument {os.path.basename(f)} exited with code "
+                                 f"{res.returncode}: {(res.stdout + res.stderr).strip()[-1500:]}")
+            done[key] = f
+
+
+def restore(backups: str) -> None:
+    """Puts back every assembly `instrument` replaced (its backups.txt), last first, and removes the
+    `.orig` copies `dotnet-coverage instrument` leaves beside them."""
+    index = os.path.join(backups, "backups.txt")
+    if not os.path.exists(index):
+        return
+    with open(index, encoding="utf-8") as fh:
+        pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
+    for backup, original in reversed(pairs):
+        shutil.copyfile(backup, original)
+    for _, original in pairs:  # once every original is back
+        if os.path.exists(original + ".orig"):
+            os.remove(original + ".orig")
 
 
 # -- the test applications ------------------------------------------------------------------------
@@ -206,44 +244,6 @@ def project_assemblies(app_path: str) -> set[str]:
             if key in projects:
                 out |= {posixpath.basename(f) for f in ((lib or {}).get("runtime") or {})}
     return out
-
-
-def load_manifest(path: str) -> tuple[list[str], list[list[int]]]:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    return data["docs"], data["probes"]
-
-
-def read_hits(folder: str) -> set[int] | None:
-    """The probe ids the processes that wrote to `folder` ran; None when none wrote."""
-    files = [f for f in os.listdir(folder) if f.endswith(".hits")] if os.path.isdir(folder) else []
-    if not files:
-        return None
-    ids: set[int] = set()
-    for f in files:
-        data = Path(folder, f).read_bytes()
-        ids.update(struct.unpack(f"<{len(data) // 4}i", data[:len(data) // 4 * 4]))
-    return ids
-
-
-def lines_of(ids: set[int], docs: list[str], probes: list[list[int]]) -> dict[str, set[int]]:
-    out: dict[str, set[int]] = {}
-    for i in ids:
-        if 0 <= i < len(probes):
-            p = probes[i]
-            out.setdefault(docs[p[0]], set()).update(p[1:])
-    return out
-
-
-def restore(backups: str) -> None:
-    """Puts back every file the instrumenter replaced (its backups.txt), last first."""
-    index = os.path.join(backups, "backups.txt")
-    if not os.path.exists(index):
-        return
-    with open(index, encoding="utf-8") as fh:
-        pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
-    for backup, original in reversed(pairs):
-        shutil.copyfile(backup, original)
 
 
 # -- test classes in the sources ------------------------------------------------------------------

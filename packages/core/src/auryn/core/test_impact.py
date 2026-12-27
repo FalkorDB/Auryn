@@ -394,20 +394,61 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
     return {mid: sorted(set(ids)) for mid, ids in out.items()}
 
 
+def _supertypes(graph, ids: list[str], depth: int = 8) -> dict[str, set[str]]:
+    """{type id: the types it extends or implements, up to `depth` levels}: walked a level at a time,
+    each type once. A variable-length match enumerates every path instead, which a hierarchy of
+    interfaces (diamonds, generic bases) multiplies into the millions."""
+    up: dict[str, set[str]] = {}
+    frontier = set(ids)
+    for _ in range(depth):
+        todo = [i for i in frontier if i not in up]
+        if not todo:
+            break
+        for i in todo:
+            up[i] = set()
+        for i, sup in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:EXTENDS|IMPLEMENTS]->(s) "
+                                   "RETURN DISTINCT id, s.id", todo):
+            if sup:
+                up[i].add(sup)
+        frontier = {s for i in todo for s in up[i]}
+    out: dict[str, set[str]] = {}
+    for start in ids:
+        seen: set[str] = set()
+        level = up.get(start, set())
+        for _ in range(depth):
+            level = level - seen
+            if not level:
+                break
+            seen |= level
+            level = {s for x in level for s in up.get(x, ())}
+        out[start] = seen
+    return out
+
+
 def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
     """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
     BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
     files = [f for f in files if is_storable_path(f)]  # one no graph can hold: no class there
-    out = []
-    for path, chain, name, ann, kid, abstract in _rows(
+    classes: dict[str, list[tuple[str, list[str], bool]]] = defaultdict(list)
+    for path, chain, kid, abstract in _rows(
             graph, "UNWIND $ids AS path MATCH " + _FILE_OF_TOP + " WHERE coalesce(f.path, f.file_path) = path "
                    "AND NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
-                   "WHERE k:Class OR k:Record MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->()-[:HAS_METHOD]->(m) "
-                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id, "
+                   "WHERE k:Class OR k:Record RETURN DISTINCT path, [n IN nodes(p) | n.name], k.id, "
                    "coalesce(k.is_abstract, false)", files):
-        if _jvm_test_annotated(ann) and in_project(kid, project) and not (abstract and path.endswith(_CLASS_LEVEL)):
-            out.append(_test_id(path, chain, name))
-    return sorted(set(out))
+        if in_project(kid, project) and not (abstract and path.endswith(_CLASS_LEVEL)):
+            classes[kid].append((path, chain, abstract))
+    if not classes:
+        return []
+    supers = _supertypes(graph, list(classes))
+    tests: dict[str, set[str]] = defaultdict(set)  # supertype -> the names of its test methods
+    for sid, name, ann in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) "
+                                       "WHERE m.annotations IS NOT NULL RETURN id, m.name, m.annotations",
+                                sorted(set().union(*supers.values()))):
+        if _jvm_test_annotated(ann):
+            tests[sid].add(name)
+    out = {_test_id(path, chain, name) for kid, places in classes.items() for path, chain, _ in places
+           for sid in supers[kid] for name in tests.get(sid, ())}
+    return sorted(out)
 
 
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.
@@ -1451,6 +1492,9 @@ def _go_module(repo_root: str) -> str:
     return ""
 
 
+_MAPPED_ROOT = re.compile(r"^[/\\]_\d*[/\\]")  # `/_/src/A.cs`, `/_1/...`: PathMap's deterministic roots
+
+
 class _RepoPaths:
     """Coverage tools name files absolutely, relative to where they ran, or (Go) by import path:
     each name becomes the repo-relative path the graph uses, or None for a file outside the repo
@@ -1470,9 +1514,15 @@ class _RepoPaths:
     def _rel(self, name: str, bases: tuple[str, ...]) -> str | None:
         if self.module and name.startswith(self.module + "/"):
             return name[len(self.module) + 1:]
+        mapped = _MAPPED_ROOT.match(name)
+        if mapped:  # a deterministic build's path (.NET's `/_/`): the rest is from the checkout's root
+            real = os.path.realpath(os.path.join(self.root, name[mapped.end():]))
+            if real.startswith(self.root + os.sep) and os.path.exists(real):
+                return os.path.relpath(real, self.root).replace(os.sep, "/")
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo
+            bases = tuple(os.path.join(self.root, b[m.end():]) if (m := _MAPPED_ROOT.match(b)) else b for b in bases)
             cands = [os.path.join(b if os.path.isabs(b) else os.path.join(self.root, b), name) for b in bases]
             cands.append(os.path.join(self.root, name))
         for c in cands:
@@ -1486,13 +1536,16 @@ def _sniff(text: str) -> str:
     head = text.lstrip()[:4096]
     if head.startswith("mode:"):
         return "go"
+    if head.lstrip("\ufeff").startswith("<") and "<results" in head and "<coverage" not in head:
+        return "msxml"  # Microsoft's XML coverage format: `dotnet-coverage merge -f xml`
     if head.startswith("<?xml") or "<coverage" in head:
         return "cobertura"
     if re.search(r"^(TN|SF):", head, re.M):
         return "lcov"
     if head.startswith("{") and ('"statementMap"' in head or head.rstrip() == "{}"):
         return "istanbul"
-    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, istanbul JSON or a Go coverprofile)")
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, Microsoft's XML coverage, "
+                     "istanbul JSON or a Go coverprofile)")
 
 
 def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -1614,13 +1667,24 @@ def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
-    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), istanbul JSON
-    or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), Microsoft's XML
+    coverage (`<range covered>`), istanbul JSON or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
+        head = fh.read(4096)
+        while head and not head.strip():  # leading blank space: the format shows after it
+            more = fh.read(4096)
+            if not more:
+                break
+            head = more
+        kind = _sniff(head + fh.read(4096))
+        if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
+            return _cobertura_lines(path, paths)
+        if kind == "msxml":
+            return _msxml_lines(path, paths)
+        fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
-    kind = _sniff(text)
     if kind == "istanbul":
         return istanbul_lines(json.loads(text), paths)
     if kind == "go":
@@ -1644,21 +1708,73 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                         pass
             elif line.startswith("end_of_record"):
                 rel = None
-    else:
-        import xml.etree.ElementTree as ET
+    return {k: v for k, v in out.items() if v}
 
-        tree = ET.fromstring(text)
-        bases = tuple((s.text or "").strip() for s in tree.iter("source") if (s.text or "").strip())
-        for cls in tree.iter("class"):
-            rel = paths.rel(cls.get("filename") or "", bases)
-            if not rel:
+
+def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """A Cobertura report's executed lines by repo-relative path, read as a stream: each `<class>` is
+    dropped once read, so a report of any size takes little memory."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, set[int]] = defaultdict(set)
+    bases: list[str] = []
+    for _, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "source":
+            if (el.text or "").strip():
+                bases.append(el.text.strip())
+        elif el.tag == "class":
+            rel = paths.rel(el.get("filename") or "", tuple(bases))
+            if rel:
+                for ln in el.iter("line"):
+                    try:
+                        if int(ln.get("hits") or 0) > 0:
+                            out[rel].add(int(ln.get("number")))
+                    except ValueError:  # a malformed <line>: skip it, the class's other lines still count
+                        pass
+            el.clear()
+        elif el.tag == "package":
+            el.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+_MSXML_TAG = re.compile(r"<(range|source_file|module)\b([^>]*)>")
+_XML_ATTR = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
+    Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
+    (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
+    `<source_file id path>` table. Only those three elements matter, so they are scanned for rather
+    than parsed as a tree: a .NET report runs to tens of MB, and a tree takes several times longer."""
+    import html
+
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
+    out: dict[str, set[int]] = defaultdict(set)
+    hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
+    for m in _MSXML_TAG.finditer(text):
+        tag, attrs = m.group(1), m.group(2)
+        if tag == "range":
+            if 'covered="no"' in attrs:
                 continue
-            for ln in cls.iter("line"):
-                try:
-                    if int(ln.get("hits") or 0) > 0:
-                        out[rel].add(int(ln.get("number")))
-                except ValueError:  # a malformed <line>: skip it, the class's other lines still count
-                    pass
+            a = dict(_XML_ATTR.findall(attrs))
+            if a.get("covered") not in ("yes", "partial"):
+                continue
+            try:
+                lo, hi = int(a["start_line"]), int(a["end_line"])
+            except (KeyError, ValueError):  # a malformed range: the function's others still count
+                continue
+            if 0 < lo <= hi < lo + 100_000:  # one statement's lines; never a span no source has
+                hit[a.get("source_id", "")].update(range(lo, hi + 1))
+        elif tag == "source_file":
+            a = dict(_XML_ATTR.findall(attrs))
+            lines = hit.pop(a.get("id", ""), None)
+            rel = paths.rel(html.unescape(a.get("path", ""))) if lines else None
+            if rel:
+                out[rel] |= lines
+        else:  # a new module: its source ids start over
+            hit.clear()
     return {k: v for k, v in out.items() if v}
 
 
