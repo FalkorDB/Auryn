@@ -1084,12 +1084,15 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     # not a test now disabled outright, which runs nowhere.
     failed_by_id: dict[str, list[str] | None] = {}
     for n in ids_of:
-        ran_now = (ids_of[n] | (ran_ids & set(known.get(n) or ()))) - skipped_ids
-        fids = (ids_of[n] & failed_ids) | (set() if n in disabled else old_failed_ids.get(n, set()) - ran_now)
+        ids_now = ids_of[n] | set(known.get(n) or ())  # (a sibling that failed before its coverage began has none)
+        ran_now = (ids_of[n] | (ran_ids & ids_now)) - skipped_ids
+        fids = (ids_now & failed_ids) | (set() if n in disabled else old_failed_ids.get(n, set()) - ran_now)
         if fids:
             failing.add(n)
-        elif n in failing:  # by its cases: its one id
-            fids = ids_of[n] | set(known.get(n) or ())
+        elif n in failing:  # a case that failed before, of its one id -- if the runner still lists that id
+            fids = old_failed_ids.get(n, set()) & ids_now
+            if not fids:
+                failing.discard(n)
         failed_by_id[n] = sorted(fids) if n in failing else None
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
              "failed_ids": failed_by_id[n],

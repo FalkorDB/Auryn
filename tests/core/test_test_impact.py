@@ -4121,6 +4121,23 @@ def test_an_inherited_test_disabled_outright_is_no_longer_failing(graph, tmp_pat
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
+def test_a_sibling_that_failed_with_no_coverage_of_its_own_is_failing(graph, tmp_path):
+    """Both classes failed, one before any code ran (no coverage context): both rerun."""
+    _, circle, square, ran = _abstract(graph, tmp_path)
+    test_impact.ingest_coverage(graph, {circle: ran}, failed=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {circle: ["failed last run"], square: ["failed last run"]}
+
+
+def test_a_failed_case_of_a_class_the_runner_no_longer_lists_is_not_its_replacements(graph, tmp_path):
+    _, circle, square, ran = _abstract(graph, tmp_path)
+    # the node now stands for TestCircle only (the runner's list replaced TestSquare's id), with a
+    # case of TestSquare's still recorded as failed
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_contract' SET t.test_ids = [$c], t._failed_ids = [$s], "
+                "t.last_failed = true, t._cases = ['a', 'b'], t._failed_cases = ['b']", {"c": circle, "s": square})
+    test_impact.ingest_coverage(graph, {circle + "[a]": ran})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
 def test_a_graph_without_per_id_outcomes_reruns_every_id_of_a_failed_test(graph, tmp_path):
     """A graph recorded before the outcome was kept per id has `last_failed` alone: every id reruns."""
     root, _ = _repo(tmp_path)
