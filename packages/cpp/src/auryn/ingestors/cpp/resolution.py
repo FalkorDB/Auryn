@@ -38,6 +38,7 @@ from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.cpp import ids
 from auryn.ingestors.cpp.raw_model import (
     ANCHOR,
+    ANY_ARGS,
     ArgRange,
     RawCall,
     RawFile,
@@ -47,6 +48,7 @@ from auryn.ingestors.cpp.raw_model import (
     RawUsings,
 )
 
+_LIST_PARAMETER_RE = re.compile(r"\binitializer_list\s*<")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Type tokens that are never a project type -- C++ primitives/keywords appearing in type text.
 _NON_TYPE_TOKENS = frozenset(
@@ -1273,7 +1275,7 @@ def _constructor(target, call: RawCall, ctx: _CallCtx, method_index, deps: dict 
              if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
     fits = _taking(ctors, call, ctx)
     if call.is_braced and (call.args or not fits):  # (`Foo{}` is the default constructor, if there is one)
-        fits = fits + _taking([c for c in ctors if "initializer_list<" in c.method_id], replace(call, args=1), ctx)
+        fits = fits + _taking([c for c in ctors if _LIST_PARAMETER_RE.search(c.method_id)], replace(call, args=1), ctx)
     return ("Method", _pick_method(fits), {}) if fits else _NO_TARGET
 
 
@@ -1470,9 +1472,12 @@ def _note(prov: _Provenance, entity_id: str, label: str, file_id: str, is_def: b
 
 def widest(a: ArgRange | None, b: ArgRange) -> ArgRange:
     """The arguments a callable takes when two declarations of it say `a` (None: no other yet) and `b`. Their
-    parameters are the same, so both ranges hold that count and there is no gap between them."""
+    parameters are the same, so both ranges hold that count and there is no gap between them. One that couldn't be
+    read may have any default, so then nothing is known."""
     if a is None:
         return b
+    if ANY_ARGS in (a, b):
+        return ANY_ARGS
     fewest = [n for n in (a[0], b[0]) if n is not None]
     return min(fewest, default=None), None if a[1] is None or b[1] is None else max(a[1], b[1])
 

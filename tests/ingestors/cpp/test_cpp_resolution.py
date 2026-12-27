@@ -928,7 +928,7 @@ def test_a_construction_binds_the_constructor_that_takes_its_arguments():
         struct N { N(int a, int b) {} N(int a) {} N() {} };
         struct L { L(std::initializer_list<int> xs) {} L(int a, int b, int c) {} L() {} };
         struct P { P(int a, int b) {} };
-        struct Q { Q(std::initializer_list<int> xs) {} };
+        struct Q { Q(std::initializer_list <int> xs) {} };
         struct R { R(std::initializer_list<int> xs, int a, int b) {} R(std::string a, std::string b) {} };
         void parens() { N n(1, 2); }
         void braces() { N n{1, 2}; }
@@ -942,8 +942,15 @@ def test_a_construction_binds_the_constructor_that_takes_its_arguments():
         void copy(P& p) { P q(p); }"""}) == {
         "parens": "n(int,int)", "braces": "n(int,int)", "heap": "n(int,int)", "heap0": "n()",
         "temporary": "extern://cpp/use, n(int,int)", "list": "l(std::initializer_list<int>)", "empty": "l()",
-        "empty_list": "q(std::initializer_list<int>)", "not_a_list": "r(std::string,std::string)",
+        "empty_list": "q(std::initializer_list <int>)", "not_a_list": "r(std::string,std::string)",
     }  # (`P q(p)` is the implicit copy constructor)
+
+
+def test_a_declaration_that_cannot_be_read_may_have_any_default():
+    assert _callees({
+        "a.hpp": "#pragma once\nclass K;\nvoid f(int a, int b = 2 MACRO);\n",
+        "b.hpp": "#pragma once\nclass K;\nvoid f(int a, int b);\n",
+        "a.cpp": "void f(int a, int b) {}\nvoid one() { f(1); }\n"}) == {"one": "f(int,int)"}
 
 
 def test_a_namespace_whose_function_does_not_fit_still_hides_the_outer_one():
