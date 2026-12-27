@@ -112,6 +112,34 @@ def test_depends_on_param_return_and_field_types():
     assert any(f.endswith("method.make(store)") and t == "p.struct.store" for f, t in dep)
 
 
+def test_depends_on_reads_no_parameter_name_as_a_type():
+    _, edges = _resolve({
+        "a.cpp": (
+            "struct Wide {};\n"
+            "void wrap(const Wide& value) {}\n"
+            "void visit(void (*cb)(int count, Wide& value)) {}\n"
+            "class Main { void put(Wide&& value); Wide& count(int /* value */ n); };\n"
+        ),
+        "b.hpp": "namespace q { struct value { int x; }; struct count { int y; }; }",
+    })
+    assert set(_edges(edges, "DEPENDS_ON")) == {
+        ("~.func.wrap(const wide&)", "~.struct.wide"),
+        ("~.func.visit(void (*)(int, wide&))", "~.struct.wide"),
+        ("~.class.main.method.put(wide&&)", "~.struct.wide"),
+        ("~.class.main.method.count(int)", "~.struct.wide"),
+    }
+
+
+def test_declaration_and_definition_naming_a_reference_differently_are_one_node():
+    nodes, _ = _resolve({
+        "s.hpp": "struct Wide {}; class S { void put(const Wide& w); }; void run(const Wide& w);",
+        "s.cpp": '#include "s.hpp"\nvoid S::put(const Wide& value) {}\nvoid run(const Wide& value) {}\n',
+    })
+    assert [n.properties["defined"] for n in _nodes(nodes, "Method")] == [True]
+    assert len(_nodes(nodes, "Function")) == 1
+    assert {n.properties["name"] for n in _nodes(nodes, "Parameter")} == {"value"}
+
+
 def test_calls_receiver_scope_new_and_bare_free_function():
     _, edges = _resolve({
         "h.hpp": (
