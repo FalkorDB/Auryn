@@ -187,7 +187,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # always have somewhere to land, same two-pass reasoning as the SQL/PL/SQL
     # ingestors' FK/DEPENDS_ON ordering fixes.
     # A node written twice keeps the later properties, so a file's first reading comes last.
-    for entry in sorted(entries, key=lambda e: -(e.outermost or e.raw_type).reading):
+    for entry in sorted(entries, key=lambda e: -_reading(e)):
         yield from _emit_type_and_members(entry, final_label_by_type_id)
 
     # Pass 2: cross-references (EXTENDS/IMPLEMENTS, DEPENDS_ON, API endpoints). `emitted_externs`
@@ -979,6 +979,10 @@ def _parts(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_
     return [m for m in type_index.get(entry.name, ()) if m.type_id == entry.type_id] or [entry]
 
 
+def _reading(entry: _TypeEntry) -> int:
+    return (entry.outermost or entry.raw_type).reading
+
+
 def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
     """The project base types/interfaces of `entry`'s type (all parts), each base reference resolved
     as written (`Alpha.Base<int>`, or `Base` through its declaring part's namespace and usings, by
@@ -1072,7 +1076,8 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
     bare receiver inside `entry`'s methods: its own (from every partial part) first, then those
     inherited from project base classes (nearest wins), so `_repo.Get()` in a subclass types `_repo`
     from the base -- read in the namespace and usings of the part that declares it. A `dynamic`
-    member is kept with an empty type (it still shadows an inherited one; its calls are untyped)."""
+    member is kept with an empty type (it still shadows an inherited one; its calls are untyped).
+    A name an `#if` and its `#else` type differently is read as in `entry`'s own branch, else as in the first."""
     member_types: dict[str, _MemberType] = {}
     seen: set[str] = set()
     queue = [entry]
@@ -1081,7 +1086,8 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
         if current.type_id in seen:
             continue
         seen.add(current.type_id)
-        for part in (current, *_parts(current, type_index)):  # its own fields first: an `#else` can type one otherwise
+        for part in sorted(_parts(current, type_index),
+                           key=lambda p: (p is not entry, _reading(p) != _reading(entry), _reading(p))):
             raw_type = part.raw_type
             for name, type_text in (
                 *((f.name, f.type) for f in raw_type.fields),
@@ -1102,7 +1108,8 @@ def _type_params_in_scope(
     names: set[str] = set()
     current: _TypeEntry | None = entry
     while current is not None:
-        names.update(name for part in _parts(current, type_index) for name in part.raw_type.type_parameters)
+        names.update(name for part in _parts(current, type_index) if _reading(part) == _reading(entry)
+                     for name in part.raw_type.type_parameters)
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
     return frozenset(names)
 

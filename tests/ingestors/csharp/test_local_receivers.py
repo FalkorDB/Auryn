@@ -1293,6 +1293,36 @@ class C<U> { class N { void Q(U x) { x.ToString(); } } }
     assert _calls_from(items, "M") == _calls_from(items, "Q") == []
 
 
+def test_another_branchs_type_parameter_hides_no_class():
+    items = _resolve("""class U { public static void Go() { } }
+#if A
+class C<T> { void M() { U.Go(); } }
+#else
+class C<U> { void N() { U.Go(); } }
+#endif""")
+    assert _calls_from(items, "M") == ["csharp://demo.class.u.method.go()"]
+    assert _calls_from(items, "N") == []
+
+
+def test_an_inherited_field_is_read_in_the_callers_branch():
+    items = _resolve(SERVICES, """class Base {
+#if A
+    protected Alpha.Service svc;
+#else
+    protected Beta.Service svc;
+#endif
+}""", """class Derived : Base {
+    void Plain() { svc.Go(); }
+#if A
+    void First() { svc.Go(); }
+#else
+    void Second() { svc.Go(); }
+#endif
+}""")
+    assert _calls_from(items, "Plain") == _calls_from(items, "First") == [ALPHA + "go()"]
+    assert _calls_from(items, "Second") == [BETA + "go()"]
+
+
 def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
     items = _resolve("""namespace N {
 #if A
