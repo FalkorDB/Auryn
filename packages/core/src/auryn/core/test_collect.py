@@ -95,6 +95,9 @@ class Runner:
     exclude: list[str] = field(default_factory=lambda: [])   # ... and those left out (globs)
     args: str | None = None         # dotnet runners: more arguments for each test application
     build: bool = True              # dotnet runners: build the projects first
+    # dotnet runners: the trait part of an xUnit v3 query filter (`[(Suite=BVT)&(Provider=None)]`): the
+    # runner lists and runs only the tests it matches, as a CI job filtering by trait does
+    query: str | None = None
 
     def describe(self) -> str:
         where = self.root or "."
@@ -312,9 +315,28 @@ def runners(repo_root: str) -> list[Runner]:
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
-                              args=r.get("args"), build=bool(r.get("build", True)), why=CONFIG))
+                              args=r.get("args"), build=bool(r.get("build", True)),
+                              query=_query(r.get("query"), i), why=CONFIG))
         return out
     return detect(repo_root)
+
+
+def _query(value, i: int) -> str | None:
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        raise ValueError(f"{CONFIG}: runner {i}: `query` is the trait part of an xUnit query filter, in "
+                         f"brackets: [(Suite=BVT)&(Provider=None)]")
+    return value
+
+
+def _class_query(cls: str, traits: str) -> str:
+    """An xUnit v3 query filter for one class (`Ns.Outer+Inner`) and `traits`:
+    /assembly/namespace/class/<traits>."""
+    outer, plus, nested = cls.partition("+")
+    ns, _, name = outer.rpartition(".")
+    return f"/*/{ns or '*'}/{name}{plus}{nested}/{traits}"
 
 
 def _walk(repo_root: str):
@@ -2439,7 +2461,12 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
     for k, app in enumerate(apps):
         # every test the project has, its own filter aside: one it filters out here (a platform's)
         # may run in another job, so its class is marked to run on every change
-        res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
+        query = ["--filter-query", f"/{r.query}"] if r.query else []
+        simple = [a for a in app.args if a.startswith("--filter-") and a != "--filter-query"]
+        if r.query and simple:  # xUnit refuses a query filter next to them
+            raise ValueError(f"{app.project}: its own test arguments filter with {simple[0]}, which xUnit can't "
+                             f"combine with the runner's `query`: put that filter in the query instead")
+        res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
         if res.returncode != 0:
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
@@ -2479,7 +2506,9 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         # the binary report, converted after to Microsoft's XML format (`merge -f xml`): Cobertura holds
         # the same lines but takes ~3.5 times as long to write (`collect -f cobertura` far longer still)
         cmd = [tool, "collect", "--nologo", "-s", settings, "-f", "coverage", "-o", report, "--",
-               dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
+               dotnet, "exec", app.path, *app.args,
+               *(["--filter-query", _class_query(cls, r.query)] if r.query else ["--filter-class", cls]),
+               "--report-xunit-junit",
                "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
         start = time.monotonic()
         try:

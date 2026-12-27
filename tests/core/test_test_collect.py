@@ -2931,3 +2931,29 @@ namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check()
     assert static.excused("P/A.cs::A", out) == set()
     assert static.excused("P/A.cs::B", out) == set()
     assert static.excused("P/A.cs::C", out) == set()  # its base is in an `#if` region: maybe not compiled
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_path):
+    """A runner with `query` (an xUnit query filter's traits) lists and runs what a CI job filtering
+    by those traits would: a test it filters out isn't this runner's, so its class is whole here."""
+    proj = tmp_path / "proj"
+    files = dict(_DOTNET)
+    files[".auryn/tests.toml"] = ('[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n'
+                                  'query = "[(category!=failing)]"\n')
+    # the query replaces the project's own trait filter (xUnit takes one or the other)
+    files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace("--filter-not-trait category=failing ", "")
+    _write(proj, files)
+    build = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+    if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
+        pytest.skip("NuGet is unreachable")
+    assert build.returncode == 0, build.stdout + build.stderr
+    t = "Tests/CalcTest.cs::"
+    res = test_collect.collect(str(proj), tests={t + "SubTest", t + "Outer::Inner"})
+    assert res.errors == []
+    assert t + "SubTest" in res.measured  # OnlyElsewhere (category=failing) isn't this runner's
+    assert {11, 12, 13} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
+    assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]  # a nested class, by its query
+    with pytest.raises(ValueError, match="query"):
+        _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
+        test_collect.runners(str(proj))
