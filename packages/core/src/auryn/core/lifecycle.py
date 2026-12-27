@@ -15,8 +15,10 @@ has two shapes:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -126,9 +128,21 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
     if plan.mode == "drop_graph":
         g.delete()
         return
+    prefixes = [f"{lang}://{plan.project_name}" for lang in plan.languages]
+    seams = delete_owned(g, prefixes)
+    for prefix in prefixes:
+        for label in _labels(g):
+            g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
+    _reclaim_unreferenced(g, seams)
+    _rerun_post_hooks(g, source_roots)
+
+
+def delete_owned(g, prefixes: list[str]) -> list[str]:
+    """Delete everything these `<lang>://<name>` projects own, but not their Project nodes: the caller
+    deletes those last, so a failure half-way leaves the project there to be deleted again. Returns the
+    seams (_seam_neighbours), for a second _reclaim_unreferenced once the Project nodes are gone."""
     from auryn.core.linkage import demote_cross_repo, in_projects, owned_ranges
 
-    prefixes = [f"{lang}://{plan.project_name}" for lang in plan.languages]
     nested = _nested_projects(g, prefixes)
     # Preserve cross-repo references INTO this project before deleting it: demote each of its
     # still-referenced externally-visible nodes back to a placeholder (ADR 0004), so a consumer
@@ -139,8 +153,8 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
     seams = _seam_neighbours(g, prefixes, labels)  # before the delete: DETACH drops the edges that find them
     for prefix in prefixes:
         for label in labels:
-            # Index-backed deletes per label -- the subtree by id range (one per separator), the
-            # Project root by exact id. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR
+            # Index-backed deletes per label -- the subtree by id range (one per separator); the
+            # Project root goes by exact id, apart. NOT a single `id = exact OR (id >= lo AND id < hi)`: that OR
             # form makes FalkorDB drop the range's upper bound and delete sibling projects sorting
             # after this one (a shared-graph data-loss bug). DETACH also clears inbound cross-repo
             # edges left after demote_cross_repo has preserved the ones worth keeping.
@@ -150,9 +164,8 @@ def execute_forget(client, plan: ForgetPlan, source_roots=()) -> None:
                     f"AND NOT {in_projects('n', 'nested')} DETACH DELETE n",
                     {"lo": lo, "hi": hi, "nested": nested},
                 )
-            g.query(f"MATCH (n:{label} {{id: $exact}}) DETACH DELETE n", {"exact": prefix})
     _reclaim_unreferenced(g, seams)
-    _rerun_post_hooks(g, source_roots)
+    return seams
 
 
 def _nested_projects(g, prefixes: list[str]) -> list[str]:
@@ -299,7 +312,6 @@ def wire_trigger(
     registry/trigger are skipped. `filters` are the file filters the ingest just ran with (the
     `ingest_directory` keywords; None = none): they are recorded with the dependency policy in force, so
     a rebuild indexes the same files. Returns a status dict describing what was wired."""
-    from auryn.core import hooks
     from auryn.core.app_config import RepoRegistration, get_repo, load_config, recorded_filters, register_repo
     from auryn.core.dep_policy import ingest_deps_enabled
     from auryn.core.project import pinned_graph
@@ -336,6 +348,23 @@ def wire_trigger(
                 include_deps=ingest_deps_enabled(),
             )
         )
+    return set_up_trigger(local_dir, trigger)
+
+
+def set_up_trigger(local_dir, trigger: str | None = None) -> dict:
+    """Set up the resync trigger of the repo registered at `local_dir`, and nothing else: its
+    registration (graph and project name, file filters, dependency policy, trigger) stays as it is.
+    `trigger` None is the repo's own, else the install-wide one, as the hooks and the watcher read
+    it. It is wire_trigger's second half; `auryn install` runs it alone for a repo that is registered
+    already, which it resyncs: a `sync` sets up no trigger, and the hooks may be gone (`auryn
+    uninstall`) or never installed (the trigger was another one). Returns wire_trigger's status dict."""
+    from auryn.core import hooks
+    from auryn.core.app_config import get_repo, load_config
+
+    local_dir = str(local_dir)
+    if trigger is None:
+        reg = get_repo(local_dir)
+        trigger = (reg.trigger if reg else None) or load_config().resync_trigger
     status: dict = {"registered": True, "trigger": trigger}
 
     if trigger == "commit":
@@ -362,6 +391,114 @@ def wire_trigger(
 
         status["watcher_running"] = bool(watcher.ensure_watcher())
     return status
+
+
+def index_command(work_tree) -> tuple[str, str, list[str]]:
+    """The `auryn` command that brings the graph of the repo at `work_tree` (the top folder of a git
+    work tree) up to date, as ("index" | "resync", the folder it runs on, the arguments).
+
+    A repo no agent session would find a graph for gets `ingest dir`: the CLI twin of the MCP
+    `index_repository` tool, so the graph name, project name, trigger and registration are the ones
+    an agent indexing it would have made. One a session would find a graph for -- registered
+    itself, or a linked worktree whose main checkout is (the SessionStart hook's own lookup, see
+    session_hook.registered_graph) -- gets `sync` on the registered folder: what the commit hook
+    runs. It keeps the registered graph and project name, and writes nothing when the code hasn't
+    changed."""
+    from auryn.core.session_hook import registered_graph
+
+    found = registered_graph(Path(work_tree))
+    if found is None:
+        return "index", str(work_tree), ["ingest", "dir", str(work_tree)]
+    folder = found[1].local_dir
+    return "resync", folder, ["sync", folder]
+
+
+# What the detached process of an index runs (see index_in_background): the command it is given,
+# and then one last line under that run's mark. The log is shared by every run and the command
+# says nothing once it has died, so without this line its reader can't tell this run's end from an
+# earlier run's, or a failed run from one still running. A command that can't be started is a
+# failed run like any other: the line is written for it too, after one that says why.
+_RUN_AND_MARK = (
+    "import subprocess, sys\n"
+    "try:\n"
+    "    code = subprocess.call(sys.argv[2:])\n"
+    "except OSError as e:\n"
+    "    print(f'Could not start the index: {e}', flush=True)\n"
+    "    code = 1\n"
+    "print(f'--- {sys.argv[1]} ' + ('done' if code == 0 else f'failed (exit code {code})'), flush=True)\n"
+    "sys.exit(code if 0 <= code <= 255 else 1)\n"
+)
+
+
+@dataclass(frozen=True)
+class BackgroundIndex:
+    """An index that index_in_background started: its process, the log it writes to, where in
+    that log its own output begins, and the mark of this run there. The run's last line in the log
+    is `--- MARK done`, or `--- MARK failed (exit code N)`."""
+
+    process: Any  # the subprocess.Popen
+    log_path: Path
+    log_start: int
+    mark: str = "index"
+
+    def follow(self, seconds: float, progress: Callable[[list[str]], None] = lambda lines: None) -> int | None:
+        """Watch the index for up to `seconds`. A few times a second `progress` gets the lines it has
+        written since the last call (an empty list when it wrote none). Returns its exit code, or
+        None when it is still running then. The index is a process of its own: one that is left
+        early, by the time running out or by Ctrl-C (the KeyboardInterrupt passes through), runs on."""
+        import time
+
+        deadline = time.monotonic() + seconds
+        position, pending = self.log_start, b""
+        while True:
+            code = self.process.poll()  # asked before the read, so the last read holds all it wrote
+            try:
+                with open(self.log_path, "rb") as log:
+                    log.seek(position)
+                    chunk = log.read()
+            except OSError:  # the log was removed under us: nothing more to show
+                chunk = b""
+            position += len(chunk)
+            *whole, pending = (pending + chunk).split(b"\n")
+            if code is not None and pending:  # a last line with no line end
+                whole, pending = [*whole, pending], b""
+            progress([line.decode("utf-8", "replace").rstrip("\r") for line in whole])
+            if code is not None or time.monotonic() >= deadline:
+                return code
+            time.sleep(0.2)
+
+
+def index_in_background(args: list[str]) -> BackgroundIndex:
+    """Start `auryn ARGS` -- the arguments index_command gave -- in a detached process and return
+    at once: how `auryn install` builds the graph of the repo it runs in, so the first agent session
+    there starts with one. The caller can watch it for a while (BackgroundIndex.follow) or leave.
+
+    The command is the CLI itself, started the way the save watcher starts a resync (see
+    watcher.run_watcher), and it outlives the caller. Its output is appended to the index log
+    (home.index_log_path) between a line naming the command and a line saying how it ended, both
+    under a mark that is this run's own (see _RUN_AND_MARK). Raises OSError when it can't be started."""
+    import secrets
+    import shlex
+    import subprocess
+    import sys
+    import time
+
+    from auryn.core.home import index_log_path
+
+    log_path = index_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    mark = f"index {secrets.token_hex(3)}"
+    # Opened in a `with` so this process always releases its copy of the fd; the detached child
+    # keeps its own for stdout/stderr.
+    with open(log_path, "ab") as log:
+        log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {mark}: auryn {shlex.join(args)}\n".encode())
+        log.flush()
+        log_start = log.tell()
+        process = subprocess.Popen(
+            [sys.executable, "-P", "-c", _RUN_AND_MARK, mark, sys.executable, "-P", "-m", "auryn", *args],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
+        )
+    return BackgroundIndex(process, log_path, log_start, mark)
 
 
 def commit_hook_command() -> list[str]:

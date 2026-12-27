@@ -394,20 +394,61 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
     return {mid: sorted(set(ids)) for mid, ids in out.items()}
 
 
+def _supertypes(graph, ids: list[str], depth: int = 8) -> dict[str, set[str]]:
+    """{type id: the types it extends or implements, up to `depth` levels}: walked a level at a time,
+    each type once. A variable-length match enumerates every path instead, which a hierarchy of
+    interfaces (diamonds, generic bases) multiplies into the millions."""
+    up: dict[str, set[str]] = {}
+    frontier = set(ids)
+    for _ in range(depth):
+        todo = [i for i in frontier if i not in up]
+        if not todo:
+            break
+        for i in todo:
+            up[i] = set()
+        for i, sup in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:EXTENDS|IMPLEMENTS]->(s) "
+                                   "RETURN DISTINCT id, s.id", todo):
+            if sup:
+                up[i].add(sup)
+        frontier = {s for i in todo for s in up[i]}
+    out: dict[str, set[str]] = {}
+    for start in ids:
+        seen: set[str] = set()
+        level = up.get(start, set())
+        for _ in range(depth):
+            level = level - seen
+            if not level:
+                break
+            seen |= level
+            level = {s for x in level for s in up.get(x, ())}
+        out[start] = seen
+    return out
+
+
 def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) -> list[str]:
     """Runner ids of the tests the classes defined in `files` inherit (`class ExtraTest extends
     BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
     files = [f for f in files if is_storable_path(f)]  # one no graph can hold: no class there
-    out = []
-    for path, chain, name, ann, kid, abstract in _rows(
+    classes: dict[str, list[tuple[str, list[str], bool]]] = defaultdict(list)
+    for path, chain, kid, abstract in _rows(
             graph, "UNWIND $ids AS path MATCH " + _FILE_OF_TOP + " WHERE coalesce(f.path, f.file_path) = path "
                    "AND NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
-                   "WHERE k:Class OR k:Record MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->()-[:HAS_METHOD]->(m) "
-                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id, "
+                   "WHERE k:Class OR k:Record RETURN DISTINCT path, [n IN nodes(p) | n.name], k.id, "
                    "coalesce(k.is_abstract, false)", files):
-        if _jvm_test_annotated(ann) and in_project(kid, project) and not (abstract and path.endswith(_CLASS_LEVEL)):
-            out.append(_test_id(path, chain, name))
-    return sorted(set(out))
+        if in_project(kid, project) and not (abstract and path.endswith(_CLASS_LEVEL)):
+            classes[kid].append((path, chain, abstract))
+    if not classes:
+        return []
+    supers = _supertypes(graph, list(classes))
+    tests: dict[str, set[str]] = defaultdict(set)  # supertype -> the names of its test methods
+    for sid, name, ann in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) "
+                                       "WHERE m.annotations IS NOT NULL RETURN id, m.name, m.annotations",
+                                sorted(set().union(*supers.values()))):
+        if _jvm_test_annotated(ann):
+            tests[sid].add(name)
+    out = {_test_id(path, chain, name) for kid, places in classes.items() for path, chain, _ in places
+           for sid in supers[kid] for name in tests.get(sid, ())}
+    return sorted(out)
 
 
 # A Rust test function: `#[test]`, `#[tokio::test]` and the like, `#[rstest]`, `#[test_case(..)]`.

@@ -803,18 +803,23 @@ def _enrich_edit(event: dict, ctx: GraphContext, cfg: HookConfig) -> EnrichResul
         diff = impact_mod.git_diff(str(repo))
         changed, _deleted = impact_mod.parse_unified_diff(diff)
         report = impact_mod.impact_of_diff(ctx.graph, changed, max_depth=4, limit=500,
-                                           repo=impact_mod.git_toplevel(str(repo)))
+                                           repo=impact_mod.git_toplevel(str(repo)),
+                                           sides=impact_mod.DiffSides(diff))
     except Exception:
         return EnrichResult(reason="no-diff")
     changed_syms = report.get("changed_symbols") or []
+    # first, so the token budget never cuts it: without it the names below read as certain
+    lines = [f"⚠ {impact_mod.stale_warning(report['stale_files'])}"] if report.get("stale_files") else []
     if not changed_syms:
-        return EnrichResult(reason="no-changed-symbols")
+        if not lines:
+            return EnrichResult(reason="no-changed-symbols")
+        return EnrichResult(context=_envelope(ctx, cfg, "Edit (working-tree diff)", lines[0]), reason="ok", symbols=[])
     imp = report.get("impact") or {}
     if imp.get("total_affected", 0) == 0 and not report.get("flags"):
         return EnrichResult(reason="no-impact")
 
     names = [s["name"] for s in changed_syms][:5]
-    lines = [f"changed: {' · '.join(names)}"]
+    lines.append(f"changed: {' · '.join(names)}")
     direct = imp.get("direct_callers") or []
     if direct:
         lines.append(f"  direct callers ({len(direct)}): {_fmt_list(direct[:cfg.max_callers], len(direct))}")
