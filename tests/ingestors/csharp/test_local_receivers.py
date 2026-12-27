@@ -1374,3 +1374,13 @@ def test_a_call_that_fits_an_overload_of_each_branch_goes_to_the_first_branchs()
     void M(object o) { Check(o); }
 }""")
     assert _calls_from(items, "M") == ["csharp://demo.class.s.method.check(zed)"]
+
+
+def test_a_method_of_two_branches_has_the_first_ones_parameters_and_shape():
+    items = _resolve("class S {\n#if A\n  void M(int first) { }\n#else\n  void M(int later) { }\n#endif\n}\n")
+    assert [i.to_key["id"].rsplit(".", 1)[-1] for i in items if isinstance(i, GraphEdge) and i.rel_type == "HAS_PARAMETER"] == [
+        "first"]
+    # an earlier file's `#else` doesn't replace how the first branch's declaration is called
+    items = _resolve("partial class S {\n#if A\n#else\n  public static void Ping(int x) { }\n#endif\n}\n",
+                     "partial class S { public static void Ping(int x = 0) { } }\nclass U { void M() { S.Ping(); } }\n")
+    assert _calls_from(items, "M") == ["csharp://demo.class.s.method.ping(int)"]

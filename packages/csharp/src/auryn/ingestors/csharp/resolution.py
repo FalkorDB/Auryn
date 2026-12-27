@@ -174,14 +174,16 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     method_shapes: dict[str, _MethodShape] = {}
     extensions: dict[str, list[tuple[str, _MethodShape]]] = defaultdict(list)
     first_reading: dict[str, int] = {}
-    for entry in sorted(entries, key=_reading):
+    for entry in sorted(entries, key=_reading):  # a method declared in two branches is called as in the first
         for method in entry.raw_type.methods:
-            first_reading.setdefault(_method_id(entry.type_id, method), _reading(entry))
+            method_id = _method_id(entry.type_id, method)
+            first_reading.setdefault(method_id, _reading(entry))
+            method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
     for entry in entries:
         for method in entry.raw_type.methods:
             method_id = _method_id(entry.type_id, method)
             method_index[method.name].append((entry.type_id, method_id, entry.namespace, first_reading[method_id]))
-            shape = method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
+            shape = method_shapes[method_id]
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
 
@@ -197,7 +199,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # ingestors' FK/DEPENDS_ON ordering fixes.
     # A node written twice keeps the later properties, so a file's first reading comes last.
     for entry in sorted(entries, key=lambda e: -_reading(e)):
-        yield from _emit_type_and_members(entry, final_label_by_type_id)
+        yield from _emit_type_and_members(entry, final_label_by_type_id, first_reading)
 
     # Pass 2: cross-references (EXTENDS/IMPLEMENTS, DEPENDS_ON, API endpoints). `emitted_externs`
     # dedups ADR 0004 placeholder Method nodes across the whole project (many callers can share
@@ -483,7 +485,9 @@ def _type_properties(raw_type: RawType, label: str) -> dict[str, object]:
     return props
 
 
-def _emit_type_and_members(entry: _TypeEntry, final_label_by_type_id: dict[str, str]) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type_and_members(
+    entry: _TypeEntry, final_label_by_type_id: dict[str, str], first_reading: dict[str, int]
+) -> Iterator[GraphNode | GraphEdge]:
     label = final_label_by_type_id[entry.type_id]
     yield GraphNode(label, {"id": entry.type_id}, _type_properties(entry.raw_type, label))
 
@@ -498,7 +502,9 @@ def _emit_type_and_members(entry: _TypeEntry, final_label_by_type_id: dict[str, 
     # the file a method is in, which a type declared in several (partial) files can't tell
     file_path = entry.file_id.split("/file/", 1)[1] if "/file/" in entry.file_id else None
     for method in entry.raw_type.methods:
-        yield from _emit_method(entry.type_id, label, method, entry.qualified_name, file_path)
+        # a method of two branches has the parameters of the first: another one may name them otherwise
+        parameters = first_reading[_method_id(entry.type_id, method)] == _reading(entry)
+        yield from _emit_method(entry.type_id, label, method, entry.qualified_name, file_path, parameters)
     for prop in entry.raw_type.properties:
         yield from _emit_property(entry.type_id, label, prop)
     for raw_field in entry.raw_type.fields:
@@ -517,7 +523,8 @@ def _method_id(type_id: str, method: RawMethod) -> str:
 
 
 def _emit_method(
-    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str, file_path: str | None = None
+    type_id: str, type_label: str, method: RawMethod, type_qualified_name: str, file_path: str | None = None,
+    parameters: bool = True,
 ) -> Iterator[GraphNode | GraphEdge]:
     method_id = _method_id(type_id, method)
     props: dict[str, object] = {
@@ -552,7 +559,7 @@ def _emit_method(
         props["linkage_key"] = ids.extern_method_key(f"{type_qualified_name}.{method.name}")
     yield GraphNode("Method", {"id": method_id}, props)
     yield GraphEdge("HAS_METHOD", type_label, {"id": type_id}, "Method", {"id": method_id})
-    for i, param in enumerate(method.parameters):
+    for i, param in enumerate(method.parameters if parameters else ()):
         yield from _emit_parameter(method_id, "Method", param, i)
 
 
