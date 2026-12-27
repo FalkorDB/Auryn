@@ -460,10 +460,10 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
 
 def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook pre-tool-use`: prints at most one JSON line, always exits 0."""
-    from auryn.core.session_hook import no_context, parse_event
+    from auryn.core.session_hook import no_context, parse_event, read_stdin
 
     try:
-        payload = parse_event(sys.stdin.read() if not sys.stdin.isatty() else "")
+        payload = parse_event(read_stdin())
     except Exception:
         payload = None
 

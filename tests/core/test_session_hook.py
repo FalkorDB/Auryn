@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,13 +47,18 @@ def _repo(path: Path) -> Path:
     return path
 
 
-def _run_hook(stdin: str, env_home: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    env = {"AURYN_HOME": str(env_home), "PATH": "/usr/bin:/bin", "HOME": str(env_home)}
-    env.update({k: os.environ[k] for k in _OS_ESSENTIAL_ENV if k in os.environ})
-    return subprocess.run(
+def _run_hook(stdin: str | bytes, env_home: Path, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """The hook as an agent runs it: the event sent in UTF-8 (what the agents send on every OS, not
+    Windows' code page), and git on the PATH, which the hook asks where the repo is (on Windows it
+    isn't in /usr/bin)."""
+    git_dir = os.path.dirname(shutil.which("git") or "/usr/bin/git")
+    env = {"AURYN_HOME": str(env_home), "PATH": os.pathsep.join([git_dir, "/usr/bin", "/bin"]), "HOME": str(env_home)}
+    env.update({k: os.environ[k] for k in (*_OS_ESSENTIAL_ENV, "PYTHONPATH") if k in os.environ})  # the code under test
+    proc = subprocess.run(
         [sys.executable, "-m", "auryn", "hook", "session-start"],
-        input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=30,
+        input=stdin.encode() if isinstance(stdin, str) else stdin, capture_output=True, env=env, cwd=cwd, timeout=30,
     )
+    return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout.decode(), proc.stderr.decode(errors="replace"))
 
 
 def test_a_repo_with_no_graph_gets_a_note_that_asks_for_it(tmp_path):
@@ -76,6 +82,51 @@ def test_a_repo_with_no_graph_gets_a_note_that_asks_for_it(tmp_path):
 
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))  # what an index does last
     assert "has an Auryn code graph" in session_hook.session_start(json.dumps({"cwd": str(repo)}))
+
+
+@pytest.mark.parametrize("auryn_home", [True, False])
+def test_a_home_folder_that_cannot_be_told_does_not_silence_the_note(tmp_path, monkeypatch, auryn_home):
+    """On Windows Path.home raises when USERPROFILE isn't set, as in a hook run with a bare environment.
+    HOME then names the home folder, where the note stays silent; with no HOME either, it may be any
+    repo, so the note stays silent everywhere."""
+    repo = _repo(tmp_path / "plain")
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    if not auryn_home:
+        monkeypatch.delenv("AURYN_HOME")
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})).startswith("[auryn] This repository has no Auryn code graph yet.")
+    monkeypatch.setenv("HOME", str(repo))
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
+    monkeypatch.delenv("HOME")
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="their file systems hold only names that are text")
+def test_a_repo_whose_folder_name_is_not_text_is_its_own_repo(tmp_path):
+    """Git prints such a folder's name in its own bytes: read strictly as UTF-8 it was no repo at all, and a
+    registered repo around it took the session."""
+    outer = _repo(tmp_path / "outer")
+    register_repo(RepoRegistration(local_dir=str(outer.resolve()), graph_name="outer"))
+    inner = _repo(Path(os.fsdecode(bytes(outer) + b"/caf\xe9")))
+
+    assert session_hook.work_tree(inner) == inner.resolve()
+    assert session_hook.graph_name_for(inner) is None and session_hook.graph_name_for(outer) == "outer"
+
+
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+def test_a_folder_named_in_another_script_gets_the_note(tmp_path, bom):
+    """The event comes in UTF-8, a byte order mark first from some agents, and git names the folder in
+    UTF-8 too: on Windows neither is the default encoding, and a garbled path is a folder that isn't there."""
+    repo = _repo(tmp_path / "żółw 日本")
+
+    note = session_hook.session_start(json.dumps({"cwd": str(repo)}, ensure_ascii=False))
+    assert note.startswith("[auryn] This repository has no Auryn code graph yet.")
+    proc = _run_hook(bom + json.dumps({"session_id": "s", "cwd": str(repo)}, ensure_ascii=False).encode(), tmp_path / "auryn-home")
+    assert proc.returncode == 0 and proc.stdout.strip() == note, proc.stderr
 
 
 @pytest.mark.parametrize("why", ["documents only", "infrastructure files only", "no git repo", "the home folder", "a graph is pinned",
