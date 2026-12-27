@@ -2324,8 +2324,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                    repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
     if sel.stale_files:
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
-        click.echo(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
-                   "it holds: every test that runs its code is selected (`auryn sync` first selects fewer)", err=True)
+        click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
+                          "it holds: every test that runs its code is selected (`auryn sync` first selects fewer)"), err=True)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:

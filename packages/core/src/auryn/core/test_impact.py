@@ -4036,7 +4036,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
                          all_decls: dict[str, list[Span]] | None = None, old_root=None,
                          modules: dict[str, str] | None = None,
                          all_spans: dict[str, list[Span]] | None = None,
-                         unplaced: Iterable[str] = ()) -> list[tuple[int, int]]:
+                         changed_ids: Iterable[str] = ()) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
     (see _inert_value): the tests of the functions that read what they declare are selected -- and
     of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
@@ -4044,8 +4044,8 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
     declaration on a line counts (`int A = 1, B = 2;`). Its old value must be inert too (`= register()`
     turned `= 0` stops a side effect), and so must every value computed from it: otherwise its lines
     are returned as well, and the file's own rules run on top of the readers. Without the old side
-    (`old_root`), only the new side is checked: what the old value did, nothing tells. `unplaced`: ids of
-    the declarations that changed and have no line there (_on_new_side)."""
+    (`old_root`), only the new side is checked: what the old value did, nothing tells. `changed_ids`: the
+    declarations known to have changed (_on_new_side), whatever lines they have now."""
     text = _read(source_root, path)
     if not decls or text is None:
         return ranges
@@ -4066,7 +4066,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
     # every declaration a change touches: its readers run, inert or not (javac inlines `6 / 2` too)
     touched = {d.id: d for lo, hi in ranges for d in decls if d.lo <= hi and d.hi >= lo
                and not any(s.lo <= d.lo <= s.hi for s in file_spans)}
-    touched.update((d.id, d) for d in decls if d.id in unplaced)
+    touched.update((d.id, d) for d in decls if d.id in changed_ids)
     for lo, hi in ranges:
         if old_lines is not None and not _old_side_inert(old_lines, lines, lo, hi):
             rest.append((lo, hi))  # what it replaced or deleted ran code: the file's rules
@@ -4183,17 +4183,22 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
     return names, impure
 
 
+_NOWHERE = 10**9  # more than a file's lines
+
+
 def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]],
-                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root) -> tuple[dict[str, Span], set[str]]:
+                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root) -> tuple[set[str], set[str], set[str]]:
     """Give the `spans` and `decls` of the changed files the lines they have on the diff's new side, which
     the changed lines and the text read from `source_root` are of: the graph has those of its last sync,
     so an uncommitted edit shifts every function below it (as impact._as_synced says, which turns the
     diff's lines into the graph's instead).
 
-    Returns the ones the diff changed that have no sure place there (a function deleted, renamed, its
-    header rewritten), by id, and the files the graph holds a version of that isn't known (they had
-    uncommitted edits at the sync, the sync recorded no commit, or this clone lacks it) and isn't the
-    new side: any function of those may have changed, and none has a line."""
+    Returns the ids of those the diff changed (their code, not only a comment or a docstring): lines
+    removed from a function's end are on none of its lines there. Then those of them with no sure
+    place there (a function deleted, renamed, its header rewritten). Then the files the graph holds a
+    version of that isn't known (they had uncommitted edits at the sync, the sync recorded no commit,
+    or this clone lacks it) and isn't the new side: any function of those may have changed, and none
+    has a line."""
     from auryn.core import impact
 
     projects = impact._projects(graph)
@@ -4203,20 +4208,22 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         if owners and ranges != [impact._FULL_SPAN]:
             files[path] = (path, owners)
     asked, renamed = impact._hunks(sides.diff), impact._old_paths(sides.diff)
-    unplaced: dict[str, Span] = {}
+    touched: set[str] = set()
+    unplaced: set[str] = set()
     unknown: set[str] = set()
     for path, pid, known, from_old, from_new in impact._since_sync(files, projects, repo, sides):
         if known and not from_new:
             continue  # the graph holds the new side
-        lines = (_read(source_root, path) or "").split("\n")
+        text, old_text = _read(source_root, path) or "", _read(old_root, renamed.get(path, path)) or ""
+        lines = text.split("\n")
         if not known and impact._in_place(graph, path, pid, projects, lines):
             continue
         new, changes = None, []
         if known:
             starts = {s["lo"] for s in impact._file_symbols(graph, path)} | {d.lo for d in decls.get(path, ())}
-            old_lines = (_read(old_root, renamed.get(path, path)) or "").split("\n")
             new = impact._Side(lines, from_new, path, starts)
-            changes = impact._translate(asked.get(path, []), impact._Side(old_lines, from_old, path, starts), new)
+            changes = impact._translate(asked.get(path, []), impact._Side(old_text.split("\n"), from_old, path, starts),
+                                        new, (inert_lines(path, old_text), inert_lines(path, text)))
         else:
             unknown.add(path)
         for of in (spans, decls):
@@ -4226,14 +4233,16 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
                     at = new.place(s.lo, s.hi) if new else None
                     if not at and new and of is decls:
                         at = _declared_at(s, lines, from_new)
-                    if not new or (s.lo not in new.here
-                                   and any(impact._touches({"lo": s.lo, "hi": s.hi}, c) for c in changes)):
-                        unplaced[s.id] = s
-                    s = replace(s, lo=at[0], hi=at[1]) if at else replace(s, lo=0, hi=-1)  # on no line
+                    if not new or any(impact._touches({"lo": s.lo, "hi": s.hi}, c) for c in changes):
+                        touched.add(s.id)
+                        if not new or s.lo not in new.here:
+                            unplaced.add(s.id)
+                    lo, hi = at or (s.lo - _NOWHERE, s.hi - _NOWHERE)  # on no line, but still one in another
+                    s = replace(s, lo=lo, hi=hi)
                 moved.append(s)
             if moved:
                 of[path] = moved
-    return unplaced, unknown
+    return touched, unplaced, unknown
 
 
 def _declared_at(d: Span, lines: list[str], hunks) -> tuple[int, int] | None:
@@ -4287,9 +4296,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
-    unplaced: dict[str, Span] = {}  # changed, on no line of the new side
+    touched: set[str] = set()  # changed, by the graph's own lines
+    unplaced: set[str] = set()  # those of them with no sure line on the new side
+    on_a_line: set[str] = set()  # the functions a changed line of the new side is in
     if repo and sides:
-        unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
+        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
         sel.stale_files = sorted(unknown)
     measured_paths: set[str] | None = None
 
@@ -4583,7 +4594,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             by_folder(path, _non_code_scope(path))
         if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project, decl_spans, old_root, modules, spans, unplaced)
+                                          source_root, project, decl_spans, old_root, modules, spans, touched)
             if not ranges:
                 continue
         # a function new in a test module, a test or what only new tests use: its header (and,
@@ -4728,6 +4739,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # base commit's graph, a function below it has its old lines, which the new code now holds)
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
+        on_a_line.update(s.id for hit in hits.values() for s in hit)
         if path.endswith(".rs"):
             hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
@@ -4795,7 +4807,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
              and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
             "starts processes whose coverage wasn't recorded")
-    changed_spans.update((s.id, s) for path in changed for s in spans.get(path, ()) if s.id in unplaced)
+    changed_spans.update((s.id, s) for path in changed for s in spans.get(path, ()) if s.id in touched - on_a_line)
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()

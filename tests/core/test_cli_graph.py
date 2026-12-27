@@ -395,6 +395,49 @@ def test_tests_for_a_version_of_the_file_no_commit_has(monkeypatch, graph, tmp_p
     assert tests == {"c"} and "isn't synced" not in err
 
 
+def test_tests_for_the_last_line_of_a_function_removed(monkeypatch, graph, tmp_path):
+    """Below a comment: no line that is left of the function changed, its code did. The comment or
+    the docstring changed instead: nothing did."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    text = (root / "lib.py").read_text() + '\n\ndef e(x):\n    """Doc."""\n    y = x\n    # why\n    return x\n    # end\n'
+    (root / "lib.py").write_text(text)
+    with (root / "tests" / "test_lib.py").open("a") as f:
+        f.write("\n\ndef test_e():\n    assert e(0) == 0\n")
+    _commit_all(git.Repo(root), "e")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_e": {"lib.py": {23, 25}}})
+    cli._advance_coverage_commit(graph, root, None)
+    for old, new, needed in (("    return x\n    # end\n", "    # end\n", {"e"}), ("    return x\n    # end\n", "", {"e"}),
+                             ("    # end\n", "", set()), ("    # why\n", "", set()), ('"""Doc."""', '"""Docs."""', set())):
+        assert text.count(old) == 1
+        (root / "lib.py").write_text("# top\n" * 3 + text.replace(old, new))
+        assert _tests_for(root)[0] == needed, (old, new)
+
+
+def test_tests_for_a_nested_test_of_a_version_no_commit_has(monkeypatch, graph, tmp_path):
+    """The runner knows only the outer test."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    path = root / "tests" / "test_lib.py"
+    text = path.read_text() + "\n\ndef test_outer():\n    def test_inner():\n        pass\n    test_inner()\n"
+    path.write_text("# one\n" + text)
+    _sync(graph, root)
+    path.write_text("# one\n# two\n" + text.replace("        pass", "        x = 1").replace("== 3", "== 1 + 2"))
+    tests, _, err = _tests_for(root)
+    assert "outer" in tests and "inner" not in tests and "isn't synced" in err
+
+
+def test_tests_for_names_a_file_without_its_control_characters(monkeypatch, graph, tmp_path):
+    root = _recorded(graph, tmp_path, monkeypatch)
+    path = root / "a\x1b[31mb.py"
+    for i in range(2):
+        path.write_text("# one\n" * i + f"def f():\n    return {i}\n")
+        if not i:
+            _sync(graph, root)
+    git.Repo(root).index.add([str(path)])
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root)])
+    assert "the graph isn't synced to a[31mb.py" in res.stderr and "\x1b" not in res.stderr, res.stderr
+
+
 def test_tests_for_a_java_constant_below_added_lines(monkeypatch, graph, tmp_path):
     """A constant's readers run, wherever the edit has moved it: javac puts its value in their code,
     so the coverage of the class that declares it doesn't show them."""
@@ -417,6 +460,32 @@ def test_tests_for_a_java_constant_below_added_lines(monkeypatch, graph, tmp_pat
     (root / "Limits.java").write_text("// one\n" * 4 + text.replace("HIGH = 9", "HIGH = 8"))
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
     assert list(out["tests"]) == ["UseTest.java::UseTest::high"], out
+
+
+@pytest.mark.parametrize("old, new, needed", [
+    ("two", "2", {"text"}),  # a line of the text block, at the margin
+    ("        return 1;\n    }\n", "        return 1;\n    }\n\n    {\n        v = 2;\n    }\n", {"one", "two"}),
+])
+def test_tests_for_what_java_has_beside_a_method(monkeypatch, graph, tmp_path, old, new, needed):
+    """A constant's text block, and an initializer block added below a method: it runs with every
+    constructor, it isn't the method's."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "Conf.java").write_text('class Conf {\n    static final String TEXT = """\none\ntwo\nthree\n        """;\n    int v;\n\n'
+                                    "    int one() {\n        return 1;\n    }\n\n    int two() {\n        return v;\n    }\n}\n")
+    (root / "Use.java").write_text("class Use {\n    String text() {\n        return Conf.TEXT;\n    }\n}\n")
+    (root / "ConfTest.java").write_text("import org.junit.jupiter.api.Test;\n\nclass ConfTest {\n" + "\n".join(
+        f"    @Test\n    void {n}() {{\n        run();\n    }}\n" for n in ("text", "one", "two")) + "}\n")
+    _commit_all(_repo(root), "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"ConfTest.java::ConfTest::text": {"Use.java": {3}}, "ConfTest.java::ConfTest::one": {"Conf.java": {10}},
+                                         "ConfTest.java::ConfTest::two": {"Conf.java": {14}}}, complete=True)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    text = (root / "Conf.java").read_text()
+    (root / "Conf.java").write_text("// one\n" * 3 + text.replace(old, new))
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
+    assert needed <= {t.rpartition("::")[2] for t in out["tests"]}, out
 
 
 def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):

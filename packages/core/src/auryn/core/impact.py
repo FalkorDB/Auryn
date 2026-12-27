@@ -581,8 +581,11 @@ class _Side:
         # on through the lines indented under it, and those that were in it (a string's, at the margin)
         last, depth = first, _depth(self.lines[first - 1])
         for i in range(first + 1, len(self.lines) + 1):
-            if not self.no_code.match(self.lines[i - 1]):
-                if _depth(self.lines[i - 1]) <= depth and not lo <= self.held.get(i, 0) <= hi:
+            text = self.lines[i - 1]
+            if not self.no_code.match(text):
+                # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
+                block = text.lstrip().startswith("{") and self.lines[last - 1].lstrip().startswith("}")
+                if (_depth(text) <= depth or block and _depth(text) == depth + 1) and not lo <= self.held.get(i, 0) <= hi:
                     break
                 last = i
         return first, last
@@ -595,11 +598,12 @@ class _Side:
         return _Between(self.held[self._held_lines[at - 1]] if at else 0, self.held[self._held_lines[at]])
 
 
-def _translate(asked: list[_Hunk], old: _Side, new: _Side) -> list:
+def _translate(asked: list[_Hunk], old: _Side, new: _Side, no_code=((), ())) -> list:
     """The `asked` hunks, a diff's own, as changes to the version the graph holds: the lines they
-    remove by the diff's old side, those they add by its new side."""
-    found = {old.change(i) for h in asked for i in range(h.start, h.start + h.count)}
-    found |= {new.change(i) for h in asked for i in range(h.new_start, h.new_start + h.new_count)}
+    remove by the diff's old side, those they add by its new side. `no_code`: the lines of either
+    side whose change doesn't count."""
+    found = {old.change(i) for h in asked for i in range(h.start, h.start + h.count) if i not in no_code[0]}
+    found |= {new.change(i) for h in asked for i in range(h.new_start, h.new_start + h.new_count) if i not in no_code[1]}
     return [c for c in found if c]
 
 
