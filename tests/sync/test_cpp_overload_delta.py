@@ -119,3 +119,19 @@ def test_a_declaration_folded_into_its_definition_keeps_its_own_arguments(tmp_pa
     repo.write({"go.cpp": go + "void again() { f(1); f(); }\n"})
     shas.append(repo.commit("only the callers change"))
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", shas, project="demo")
+
+
+@pytest.mark.parametrize("call, scope", [("Box(1)", ""), ("ns::Box(1)", "ns")])
+def test_a_class_arriving_takes_over_a_call_no_function_takes(tmp_path, falkordb_connection, call, scope):
+    """`Box(1)` names a function `Box()` that can't take it, so it has no edge. A class `Box` added in another file
+    takes it over (its constructor), though the caller's file doesn't change."""
+    def wrap(code: str) -> str:
+        return f"namespace {scope} {{ {code} }}\n" if scope else code + "\n"
+
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({"go.cpp": f"void go() {{ {call}; }}\n", "fn.cpp": "namespace ns { void Box() {} }\n",
+                "box.cpp": "void unrelated() {}\n"})
+    before = repo.commit("a function Box")
+    repo.write({"box.cpp": wrap("struct Box { Box(int v) {} };")})
+    after = repo.commit("a class Box")
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [before, after, before, after], project="demo")

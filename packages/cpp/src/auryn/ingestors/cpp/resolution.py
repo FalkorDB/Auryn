@@ -1158,9 +1158,11 @@ def _ambiguous(name: str, type_index) -> bool:
 
 def _misfit(name: str, deps: dict | None):
     """A call to a project function `name`, none of whose overloads takes its arguments: no edge, and no
-    `extern://` placeholder either -- its key is the function's own, so the linker would link the two."""
+    `extern://` placeholder either -- its key is the function's own, so the linker would link the two. A class
+    `name` entering the project would take the call over (its constructor), so the call depends on that too."""
     if deps is not None:
         deps.setdefault(misfit_name_key(name), "")
+    _depend_type_name(deps, name)
     return _NO_TARGET
 
 
