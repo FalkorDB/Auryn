@@ -141,3 +141,52 @@ def test_arg_without_default_keeps_unresolved_base(graph, tmp_path):
     q = _ingest(graph, tmp_path, {"Dockerfile": "ARG BASE\nFROM ${BASE}\nCOPY . /app\n"})
     assert q("MATCH (:BuildStage)-[:BASED_ON]->(i:Image) RETURN count(i)") == [[1]]
     assert q("MATCH (:BuildStage)-[:BASED_ON]->(i:Image) RETURN i.resolved") == [[False]]
+
+
+def test_dockerfile_edited_mid_sync_then_restored_is_not_lost(graph, falkordb_connection, tmp_path, monkeypatch):
+    """Regression (#1184 follow-up): a Dockerfile that changes on disk between the snapshot walk and
+    its read must ABORT the docker sync -- not be dropped as "unreadable" while the run stamps the
+    snapshot. Otherwise, once the file is restored, the next sync matches the stamp, skips, and the
+    graph has permanently lost the Dockerfile and its base image."""
+    from uuid import uuid4
+
+    from auryn.core import ingest
+
+    dockerfile = "FROM python:3.12\nCOPY . /app\n"
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / "Dockerfile").write_text("FROM alpine:3\n")
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(tmp_path), project_name="app", deep="off", auto_install=False)
+    stamp = "MATCH (p:Project {id: 'docker://app'}) RETURN p.commit_sha"
+    first_sha = graph.query(stamp).result_set
+
+    # An edit elsewhere triggers a resync; while it runs, the root Dockerfile is edited under it.
+    (tmp_path / "svc" / "Dockerfile").write_text("FROM alpine:3.20\n")
+    real_read_blob = LocalDirectorySource.read_blob
+    target = (tmp_path / "Dockerfile").resolve()
+
+    def racing_read_blob(self, content_hash):
+        if self._by_hash.get(content_hash) == target:
+            target.write_text("FROM node:22\n")
+        return real_read_blob(self, content_hash)
+
+    with monkeypatch.context() as m:
+        m.setattr(LocalDirectorySource, "read_blob", racing_read_blob)
+        mid = ingest.ingest_directory(w, str(tmp_path), project_name="app", deep="off", auto_install=False)
+    docker = [r for r in mid.languages if r.language == "docker"]
+    assert docker and docker[0].error and "changed" in docker[0].error
+    assert graph.query(stamp).result_set == first_sha  # nothing stamped on abort
+
+    # Restore the Dockerfile: the next sync must equal a full ingest of the same tree.
+    target.write_text(dockerfile)
+    ingest.ingest_directory(w, str(tmp_path), project_name="app", deep="off", auto_install=False)
+    fresh = falkordb_connection.select_graph(f"ingestor_test_{uuid4().hex}")
+    try:
+        ingest.ingest_directory(GraphWriter(fresh), str(tmp_path), project_name="app", deep="off",
+                                auto_install=False)
+        assert _snapshot(graph) == _snapshot(fresh)
+    finally:
+        fresh.delete()
+    assert graph.query("MATCH (i:Image) RETURN i.ref ORDER BY i.ref").result_set == [
+        ["docker.io/library/alpine:3.20"], ["docker.io/library/python:3.12"]]

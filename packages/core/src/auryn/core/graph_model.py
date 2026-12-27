@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 # finding an older stamp it warns once about each graph holding a changed language (SCHEMA_CHANGES),
 # with the manual forget + ingest steps, rather than silently serving a half-migrated graph. It never
 # deletes or rebuilds a graph itself (see schema_migration).
-GRAPH_SCHEMA_VERSION = 2
+GRAPH_SCHEMA_VERSION = 3
 
 # The languages (Project id prefix: `rust` in `rust://app`) whose already-ingested graphs each bump left
 # incompatible; None = every language. Only a graph holding one of the languages changed since the
@@ -21,6 +21,7 @@ GRAPH_SCHEMA_VERSION = 2
 SCHEMA_CHANGES: dict[int, frozenset[str] | None] = {
     1: None,                  # #849 Typedef -> TypeAlias (and the first stamp: a pre-#851 graph is unknown)
     2: frozenset({"rust"}),   # #860 Rust items re-keyed under their file module
+    3: frozenset({"cpp", "cuda"}),  # a reference parameter's name is no longer in its callable's id
 }
 
 

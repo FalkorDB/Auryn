@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.docker.build import build_graph
 from auryn.ingestors.docker.file_parser import parse_source
@@ -57,8 +58,13 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     files = []
     for path, blob_sha in sorted(seen.items()):
+        # A file that changed under the run aborts the sync (SnapshotChangedError propagates).
+        raw = read_blob_or_skip(source, blob_sha, path, log=logger, what="Dockerfile",
+                                note="its graph nodes are removed this sync")
+        if raw is None:
+            continue
         try:
-            files.append((path, parse_source(source.read_blob(blob_sha))))
+            files.append((path, parse_source(raw)))
         except Exception:
             # A single malformed Dockerfile never fails the whole ingest. KNOWN LIMITATION (tracked
             # follow-up): a parse/read failure drops the file from the recomputed target, so this

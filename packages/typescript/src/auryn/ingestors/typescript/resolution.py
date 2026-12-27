@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from auryn.core import http_seam
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.typescript import ids
-from auryn.ingestors.typescript.raw_model import RawFile, RawMethod
+from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
 
 _NAME = {"resolution": "name"}
 
@@ -340,7 +340,11 @@ def callable_locations(files, proj_id: str):
                 ids.function_id(mid, ids.qualified(fn), _param_names(fn)), "Function", rel,
                 fn.line_start, fn.line_end, fn.name, frozenset(c.name for c in fn.calls),
                 frozenset((c.name, c.line) for c in fn.calls),
-                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls)))
+                frozenset((c.line, c.col, _overlay_name(c)) for c in fn.calls),
+                # `const f = () =>` / `= function`: SCIP names it as a term (`f.`), defined on its name's line
+                is_function_value=fn.kind in FUNCTION_VALUE_KINDS.values()
+                and getattr(fn, "declaration", "") == "const",  # a `let` / `var` can be reassigned
+                name_line=fn.name_line))
         for c in rf.classes:
             cid = ids.class_id(mid, ids.qualified(c))
             for m in c.methods:
@@ -589,6 +593,11 @@ def _emit_calls(scope: _Scope, items: list) -> None:
     # (caller id, target label, target id) -> True while every call site reaching it is a `super(...)`, False
     # once any other constructor call (`new X()`) reaches it. Absent: no constructor call reaches it.
     edge_blind: dict[tuple, bool] = {}
+    # Edges a JSX tag for a class component reaches (the class's `render`). scip-typescript reports the tag as
+    # the class symbol, never as a call to `render`, so the deep pass can't replace these whatever else reaches
+    # them: they stay blind. (A real deep edge for the same pair still wins: the writer keys edges by their
+    # endpoints and the deep edges come after the fast ones, so it replaces the kept fast edge.)
+    edge_jsx_class: set[tuple] = set()
     edges: list[tuple[tuple, GraphEdge]] = []
     for call_owner in scope.callables:
         emitted: set[tuple] = set()
@@ -608,6 +617,9 @@ def _emit_calls(scope: _Scope, items: list) -> None:
             is_super_ctor = call.receiver == "super" and call.name == "constructor"
             if is_super_ctor or call.is_new:
                 edge_blind[lines_key] = edge_blind.get(lines_key, True) and is_super_ctor
+            # `_resolve_jsx` returns a Method only for a class component's `render`.
+            if getattr(call, "is_jsx", False) and label == "Method":
+                edge_jsx_class.add(lines_key)
             if key in emitted:
                 continue
             emitted.add(key)
@@ -620,14 +632,17 @@ def _emit_calls(scope: _Scope, items: list) -> None:
         # (edges merge with `SET r += props`, which never removes an absent key).
         recorded = edge_lines.get(lines_key)
         edge.properties["lines"] = sorted(recorded)[:_MAX_CALL_LINES] if recorded else None
-        if lines_key in edge_blind:
+        if lines_key in edge_blind or lines_key in edge_jsx_class:
             # scip-typescript records no occurrence for `super(...)`, so the deep pass can never identify or
             # replace that call: `_deep_blind` (core.deep_sync.DEEP_BLIND_PROP) tells its overlay to keep the
             # edge -- else a `new X()` in the same constructor, which SCIP identifies as a `constructor` call,
             # would retire it with nothing in its place. Set on every constructor-call edge (None unless only
             # `super(...)` reaches it), so a resync clears a stale flag as `lines` does. `super.m()` is not
-            # blind: scip-typescript records it, and its deep edge replaces the fast one.
-            edge.properties["_deep_blind"] = True if edge_blind[lines_key] else None
+            # blind: scip-typescript records it, and its deep edge replaces the fast one. A class component's
+            # JSX edge is always blind: its `render` edge would otherwise go when another call named `render`
+            # in the caller is identified (a local `render()`, or a guessed `root.render(...)`).
+            blind = lines_key in edge_jsx_class or edge_blind[lines_key]
+            edge.properties["_deep_blind"] = True if blind else None
 
 
 # -- shared member emission ---------------------------------------------------------------
@@ -808,9 +823,10 @@ def _resolve_jsx(call, scope: _Scope, ctx=None):
     class component is the class symbol (`Card#`), which the overlay's callable gate skips, so a
     wrong fast edge would survive. A member tag (`<Tabs.Panel>`) names a property of a value, not a
     class method, so the fast pass leaves it to the deep pass rather than guess a same-named method.
-    Three JSX shapes get no edge from either pass (known gaps): module-scope sites (Modules are not
-    deep-pass callers), arrow-const components (SCIP gives them a term descriptor), and class
-    components (the class-symbol reference above)."""
+    An arrow-const component (`const Card = () => ...`) the name pass can't pin is resolved by the deep
+    pass (its location is flagged `is_function_value`, so SCIP's term reference maps to it). A module-scope
+    site gets no deep edge (Modules are not deep-pass callers). A class component keeps only its fast edge to
+    `render`: SCIP reports the tag as the class symbol (above), so `_emit_calls` flags that edge deep-blind."""
     if call.receiver is not None:
         return None
     local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))

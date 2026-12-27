@@ -121,3 +121,100 @@ def test_go_member_removed_from_the_types_file(tmp_path, falkordb_connection):
         assert after["Other"] == before["Other"]
     finally:
         drop(g)
+
+
+def test_python_module_container_embedding_refreshes_on_member_change(tmp_path, falkordb_connection):
+    """Adding or removing a function in a Python module changes the Module's symbol inventory,
+    so the Module's vector must be cleared while an untouched module keeps its vector (#863)."""
+    repo = GitRepo.init(tmp_path / "repo").write({
+        "alpha.py": "def existing_one():\n    return 1\n",
+        "beta.py": "def stable_func():\n    return 2\n",
+    })
+    cache = tmp_path / "cache"
+    g = fresh_graph(falkordb_connection, "container_python")
+    writer = GraphWriter(g)
+
+    def _module_vectors():
+        rows = writer.ro_query(
+            "MATCH (m:Module) RETURN m.name, m.embedding"
+        ).result_set
+        return dict(rows)
+
+    try:
+        ingest_repo(writer, repo, repo.commit("v1"), cache, project="containers")
+        embed_graph(writer, FakeEmbedder())
+        before = _module_vectors()
+        alpha_key = next(k for k in before if "alpha" in k)
+        beta_key = next(k for k in before if "beta" in k)
+        assert before[alpha_key] is not None and before[beta_key] is not None
+
+        # Add a function to alpha.py
+        repo.write({
+            "alpha.py": "def existing_one():\n    return 1\n\ndef newly_added_function_name():\n    return 3\n",
+        })
+        ingest_repo(writer, repo, repo.commit("add func"), cache, project="containers")
+        after_add = _module_vectors()
+        assert after_add[alpha_key] is None, "module kept the vector built without the new function"
+        assert after_add[beta_key] == before[beta_key]
+        embed_graph(writer, FakeEmbedder())
+        with_func = _module_vectors()[alpha_key]
+        assert with_func is not None and with_func != before[alpha_key]
+
+        # Remove the function from alpha.py
+        repo.write({"alpha.py": "def existing_one():\n    return 1\n"})
+        ingest_repo(writer, repo, repo.commit("remove func"), cache, project="containers")
+        after_remove = _module_vectors()
+        assert after_remove[alpha_key] is None, "module kept the vector listing the removed function"
+        assert after_remove[beta_key] == before[beta_key]
+        embed_graph(writer, FakeEmbedder())
+        assert _module_vectors()[alpha_key] == before[alpha_key]
+    finally:
+        drop(g)
+
+
+def test_go_package_container_embedding_refreshes_on_member_change(tmp_path, falkordb_connection):
+    """Adding or removing a file with a function in a Go package changes the Package's symbol
+    inventory even though the Package node's own properties did not change (#863)."""
+    repo = GitRepo.init(tmp_path / "repo").write({
+        "go.mod": GO_MOD,
+        "pkg/a.go": "package pkg\n\nfunc Alpha() int { return 1 }\n",
+        "other/b.go": "package other\n\nfunc Beta() int { return 2 }\n",
+    })
+    cache = tmp_path / "cache"
+    g = fresh_graph(falkordb_connection, "container_go")
+    writer = GraphWriter(g)
+
+    def _package_vectors():
+        rows = writer.ro_query(
+            "MATCH (p:Package) RETURN p.name, p.embedding"
+        ).result_set
+        return dict(rows)
+
+    try:
+        ingest_repo(writer, repo, repo.commit("v1"), cache, project="containers")
+        embed_graph(writer, FakeEmbedder())
+        before = _package_vectors()
+        pkg_key = next(k for k in before if k.endswith("pkg"))
+        other_key = next(k for k in before if k.endswith("other"))
+        assert before[pkg_key] is not None and before[other_key] is not None
+
+        # Add a second file defining a new function in package pkg
+        repo.write({"pkg/extra.go": "package pkg\n\nfunc ExtraBrandNewFunction() int { return 3 }\n"})
+        ingest_repo(writer, repo, repo.commit("add file"), cache, project="containers")
+        after_add = _package_vectors()
+        assert after_add[pkg_key] is None, "package kept the vector built without the new member file"
+        assert after_add[other_key] == before[other_key]
+        embed_graph(writer, FakeEmbedder())
+        with_extra = _package_vectors()[pkg_key]
+        assert with_extra is not None and with_extra != before[pkg_key]
+
+        # Remove that file again
+        repo.rm("pkg/extra.go")
+        ingest_repo(writer, repo, repo.commit("remove file"), cache, project="containers")
+        after_remove = _package_vectors()
+        assert after_remove[pkg_key] is None, "package kept the vector listing the removed member"
+        assert after_remove[other_key] == before[other_key]
+        embed_graph(writer, FakeEmbedder())
+        assert _package_vectors()[pkg_key] == before[pkg_key]
+    finally:
+        drop(g)

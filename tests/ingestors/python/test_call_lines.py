@@ -83,3 +83,12 @@ def test_calls_inside_a_def_store_no_site_code():
     items = _resolve({"pkg/m.py": "def b():\n    pass\n\n\ndef a():\n    b()\n"})
     edge = [e for e in _calls_from(items, "a") if ".b(" in e.to_key["id"]][0]
     assert "site_code" not in edge.properties  # the caller's own `source` gives the sites
+
+
+def test_module_scope_site_code_not_shifted_by_form_feed_or_line_separator():
+    items = _resolve({
+        "pkg/m.py": '# page 1\n\x0c\ndef b():\n    pass\n\ns = "\u2028"\nb()\n',
+    })
+    edge = [e for e in _calls(items) if e.from_key["id"].endswith("pkg.m") and ".b(" in e.to_key["id"]][0]
+    assert edge.properties["lines"] == [7]
+    assert edge.properties["site_code"] == ["7:b()"]

@@ -14,7 +14,7 @@ uses as its baseline -- see [`benchmarks/README.md`](../../benchmarks/README.md#
 for why this repo was picked (verified large and real, not assumed, before being
 chosen). The benchmark suite exists to catch a performance regression with an
 assertion; this demo exists to let you actually look at the result -- same
-operation, framed for the [viewer](../../README.md#viewing-ingested-graphs)
+operation, framed for the [viewer](../../README.md#see-the-graph-yourself)
 instead of `pytest`.
 
 ## What it does
@@ -48,7 +48,7 @@ That last line is the actual point of this demo: moving the graph forward one
 real release took **13 seconds and 9 re-parsed files**, not another couple of
 minutes and another 9803 -- even on a repo this size, `git_sync` only ever pays
 for what actually changed. A few things worth looking at directly in the
-[viewer](../../README.md#viewing-ingested-graphs) or via Cypher once it's open
+[viewer](../../README.md#see-the-graph-yourself) or via Cypher once it's open
 (pick the `csharp_large_demo` graph):
 
 - **Scale, at a glance**: `MATCH (n) RETURN labels(n)[0] AS label, count(*) ORDER BY

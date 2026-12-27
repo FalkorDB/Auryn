@@ -7,6 +7,7 @@ gated on the tool actually being available."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -186,6 +187,154 @@ fn outer() {
     }
 
 
+# -- rustup chooses the toolchain from the indexed workspace ------------------------------------
+
+def test_scip_uses_each_workspace_toolchain(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: name)  # relative PATH entry
+    rustup_commands = []
+
+    def run(argv, *, cwd=None, **kwargs):
+        if argv[1:] == ["which", "rust-analyzer"]:
+            rustup_commands.append(argv[0])
+            pin = Path(cwd or ".") / "rust-toolchain"
+            channel = pin.read_text() if pin.exists() else "default"
+            return subprocess.CompletedProcess(argv, 0, str(tmp_path / channel))
+        # Make the fake index identify the binary that actually received the SCIP command.
+        Path(argv[-1]).write_bytes(Path(argv[0]).name.encode())
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    (tmp_path / "default").touch()
+    for channel in ("stable", "nightly"):
+        (tmp_path / channel).touch(mode=0o755)
+        root = tmp_path / f"project-{channel}"
+        root.mkdir()
+        (root / "rust-toolchain").write_text(channel)
+        assert rust_analyzer.run_scip(str(root)) == channel.encode()
+        assert Path.cwd() == tmp_path
+    assert rustup_commands == [str(tmp_path / "rustup")] * 2
+
+
+@pytest.mark.parametrize("has_rustup", [False, True])
+def test_scip_discovery_preserves_override_and_path_fallback(tmp_path, monkeypatch, has_rustup):
+    root = str(tmp_path / "project")
+    tools = {"rust-analyzer": str(tmp_path / "rust-analyzer")}
+    if has_rustup:
+        tools["rustup"] = str(tmp_path / "rustup")
+    monkeypatch.setattr(shutil, "which", tools.get)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, ""))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", str(tmp_path / "override"))
+    assert rust_analyzer._tool_command(root) == [str(tmp_path / "override")]
+    monkeypatch.delenv("AURYN_RUST_ANALYZER")
+    assert rust_analyzer._tool_command(root) == [str(tmp_path / "rust-analyzer")]
+
+
+@pytest.mark.parametrize("answer", ["", "relative", "missing", "directory", "non-executable"])
+def test_scip_unusable_rustup_answer_falls_back_to_path(tmp_path, monkeypatch, answer):
+    monkeypatch.chdir(tmp_path)
+    Path("relative").touch(mode=0o755)
+    Path("non-executable").touch(mode=0o644)
+    # Windows has no execute bit, so the permission is faked: this covers the fallback decision on every OS.
+    real_access = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode: Path(p).name != "non-executable" and real_access(p, mode))
+    path = {"": "", "relative": "relative", "directory": str(tmp_path)}.get(answer, str(tmp_path / answer))
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / name))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, path))
+    assert rust_analyzer._tool_command(str(tmp_path / "project")) == [str(tmp_path / "rust-analyzer")]
+
+
+@pytest.mark.parametrize("source", ["override", "rustup", "path"])
+def test_scip_refuses_an_analyzer_inside_the_indexed_tree(tmp_path, monkeypatch, source):
+    root = tmp_path / "project"
+    analyzer = root / "bin" / "rust-analyzer"
+    analyzer.parent.mkdir(parents=True)
+    analyzer.touch(mode=0o755)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    if source == "override":
+        monkeypatch.setenv("AURYN_RUST_ANALYZER", str(analyzer))
+    tools = {"rustup": str(tmp_path / "rustup")} if source == "rustup" else {"rust-analyzer": str(analyzer)}
+    monkeypatch.setattr(shutil, "which", tools.get)
+    ran = []
+    monkeypatch.setattr(subprocess, "run",
+                        lambda argv, **kw: ran.append(argv) or subprocess.CompletedProcess(argv, 0, str(analyzer)))
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable, match="inside the indexed tree"):
+        rust_analyzer.run_scip(str(root))
+    assert all(argv[1:2] != ["scip"] for argv in ran)
+
+
+def test_scip_runs_the_relative_override_it_checked(tmp_path, monkeypatch):
+    # `./rust-analyzer` names the launcher's (outside) binary; run unanchored with cwd=root it would
+    # pick up the indexed tree's copy instead, after the containment check had passed.
+    root = tmp_path / "project"
+    root.mkdir()
+    for binary in (tmp_path / "rust-analyzer", root / "rust-analyzer"):
+        binary.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "./rust-analyzer")
+    ran = []
+
+    def run(argv, **kwargs):
+        ran.append(argv[0])
+        Path(argv[-1]).write_bytes(b"index")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert rust_analyzer.run_scip(str(root)) == b"index"
+    assert Path(ran[0]).is_absolute() and Path(ran[0]).samefile(tmp_path / "rust-analyzer")
+
+
+def test_scip_override_bare_name_is_a_path_lookup(tmp_path, monkeypatch):
+    # `AURYN_RUST_ANALYZER=custom-analyzer` names an executable on PATH, not a file in the cwd. On
+    # Windows a PATH lookup appends a PATHEXT extension, so the binary there is `custom-analyzer.exe`.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    binary = tools / ("custom-analyzer.exe" if os.name == "nt" else "custom-analyzer")
+    binary.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "custom-analyzer")
+    [selected] = rust_analyzer._tool_command(str(tmp_path / "project"))
+    assert Path(selected).samefile(binary)
+
+
+def test_scip_override_bare_name_missing_from_path_is_unavailable(tmp_path, monkeypatch):
+    # A shell never runs a bare name from the cwd; neither do we, even when a file of that name is there.
+    (tmp_path / "custom-analyzer").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setenv("AURYN_RUST_ANALYZER", "custom-analyzer")
+    with pytest.raises(rust_analyzer.RustAnalyzerUnavailable):
+        rust_analyzer._tool_command(str(tmp_path / "project"))
+
+
+def test_scip_allows_relative_path_leaving_checkout(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    (root / ".git").mkdir(parents=True)
+    analyzer = tmp_path / "tools" / "rust-analyzer"
+    analyzer.parent.mkdir()
+    analyzer.touch(mode=0o755)
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", {"rust-analyzer": "../tools/rust-analyzer"}.get)
+    [selected] = rust_analyzer._tool_command(str(root))
+    assert Path(selected).is_absolute() and Path(selected).samefile(analyzer)
+
+
+def test_scip_anchors_a_relative_path_hit_verbatim(tmp_path, monkeypatch):
+    # The hit is anchored to the launcher's cwd and otherwise left alone: on POSIX `link/..` after a
+    # directory symlink is the symlink target's parent, so normalizing would change the file; resolving
+    # symlinks would turn a `rust-analyzer -> rustup` proxy into rustup. Either would alter the string.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AURYN_RUST_ANALYZER", raising=False)
+    monkeypatch.setattr(shutil, "which", {"rust-analyzer": "link/../rust-analyzer"}.get)
+    assert rust_analyzer._tool_command(str(tmp_path / "project")) == [
+        os.path.join(os.getcwd(), "link/../rust-analyzer")
+    ]
+
+
 # -- graceful fallback: deep mode with the tool unavailable yields the fast graph ----------------
 
 def _depth(graph, name):
@@ -224,7 +373,7 @@ def _rust_analyzer_available() -> bool:
     # Must actually RUN: a `rustup` proxy (`~/.cargo/bin/rust-analyzer`) resolves on PATH even when the
     # component isn't installed, and only fails when invoked (CI hits exactly this). Probe `--version`.
     try:
-        cmd = rust_analyzer._tool_command()
+        cmd = rust_analyzer._tool_command(str(_SRC))
     except rust_analyzer.RustAnalyzerUnavailable:
         return False
     try:

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.terraform.build import build_graph
 from auryn.ingestors.terraform.file_parser import parse_source
@@ -55,8 +56,12 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     files = []
     for path, blob_sha in sorted(seen.items()):
+        raw = read_blob_or_skip(source, blob_sha, path, log=logger,
+                                note="its nodes are removed this sync")
+        if raw is None:
+            continue
         try:
-            parsed = parse_source(source.read_blob(blob_sha))
+            parsed = parse_source(raw)
         except Exception:
             logger.warning("failed to parse %s (its nodes are removed this sync)", path, exc_info=True)
             continue
@@ -73,7 +78,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
     )
 
     def make_target():
-        return itertools.chain(build_graph(files, proj_id), [project_node])
+        # The last manifest went: no Project either, as in a first ingest (stream_apply deletes it last).
+        return itertools.chain(build_graph(files, proj_id), [project_node] if files else [])
 
     stats, _r, _p = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
     elapsed = time.monotonic() - started

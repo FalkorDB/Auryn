@@ -17,6 +17,7 @@ import logging
 import multiprocessing
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import TIMEOUT_MAX
@@ -25,7 +26,8 @@ import jedi
 import parso.cache
 
 from auryn.core.parallel import make_process_pool, resolve_workers
-from auryn.ingestors.python.raw_model import RawFunction, RawModule
+from auryn.ingestors.python.raw_model import RawCall, RawFunction, RawModule
+from auryn.ingestors.python.resolution import _Index, may_hand_on
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +80,12 @@ def _callee_name(full_name: str, module_name: str, module_path: str, dotted_by_f
     relative-import callee in a `src/` layout misses the index and degrades to an
     `extern://` placeholder. A callee defined outside the project keeps Jedi's name, and so
     does one Jedi names as an importer spelled it rather than under its module (it stopped at
-    an import inside a project file) -- there is no module prefix to swap."""
+    an import inside a project file) -- there is no module prefix to swap. Jedi spells a name as
+    the source does (an `é` typed as two characters), and `ast` as Python does, normalized (NFKC)."""
     dotted = dotted_by_file.get(module_path)
     if dotted is None or not (full_name + ".").startswith(module_name + "."):
-        return full_name
-    return dotted + full_name[len(module_name):]
+        return unicodedata.normalize("NFKC", full_name)
+    return dotted + unicodedata.normalize("NFKC", full_name[len(module_name):])
 
 
 def _new_query(script: "jedi.Script") -> "jedi.Script":
@@ -190,20 +193,24 @@ class PrecomputedOracle:
         return self._calls.get((module_path, line, col))
 
 
-def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+def _collect_queries(module: RawModule, names: frozenset[str] | set[str] = frozenset()) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """The exact positions resolution.py will query the oracle at for this module -- must
     mirror resolution's oracle calls: infer_type at each *unannotated* attribute/param name,
-    resolve_call at each call. (Querying a superset of attributes is harmless -- dedup on the
-    resolution side just reads back the ones it needs.)"""
+    resolve_call at each call and at each name used as a value that may be a function (`names`: the
+    `value_names` of the project's index). (Querying a superset of attributes is harmless -- dedup on
+    the resolution side just reads back the ones it needs.)"""
     type_positions: list[tuple[int, int]] = []
     call_positions: list[tuple[int, int]] = []
+
+    def do_calls(calls: list[RawCall]) -> None:
+        call_positions.extend((c.line, c.col) for c in calls
+                              if not c.reference or may_hand_on(c, module.value_rebound, names))
 
     def do_func(fn: RawFunction) -> None:
         for p in fn.params:
             if p.annotation is None:
                 type_positions.append((p.name_line, p.name_col))
-        for c in fn.calls:
-            call_positions.append((c.line, c.col))
+        do_calls(fn.calls)
         for nested in fn.nested:  # nested defs are their own nodes -- query Jedi at their positions too
             do_func(nested)
 
@@ -223,8 +230,7 @@ def _collect_queries(module: RawModule) -> tuple[list[tuple[int, int]], list[tup
         do_func(fn)
     for cls in module.classes:
         do_class(cls)
-    for c in module.calls:  # module-scope (top-level) calls -- resolved like a function body (#785)
-        call_positions.append((c.line, c.col))
+    do_calls(module.calls)  # module-scope (top-level) calls -- resolved like a function body (#785)
     return type_positions, call_positions
 
 
@@ -528,7 +534,8 @@ def build_precomputed_oracle(source_dir: str, modules: list[RawModule], workers:
     """Fan per-file Jedi inference across a process pool, then return a lookup-only oracle.
     `workers=1` (or a single file) runs inline, skipping pool overhead."""
     workers = resolve_workers(workers)
-    per_file = [(m.path, *_collect_queries(m)) for m in modules]
+    names = _Index("", modules).value_names
+    per_file = [(m.path, *_collect_queries(m, names)) for m in modules]
 
     results: list = []
     if workers <= 1 or len(per_file) <= 1:

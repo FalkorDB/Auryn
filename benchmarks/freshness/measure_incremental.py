@@ -89,7 +89,6 @@ def _incr(writer: GraphWriter, ws: Path, cfg, changes: ChangeSet) -> tuple[float
 
 
 def _row(total: float, ph: dict) -> dict:
-    apply_s = ph.get("read_fingerprints", 0) + ph.get("diff", 0) + ph.get("write", 0)
     return {
         "total_s": round(total, 3),
         "parse_s": round(ph.get("parse", 0), 3),
