@@ -835,10 +835,15 @@ def test_a_second_declaration_under_one_id_adds_no_varargs():
 def test_comments_and_quotes_in_a_parameter_type_do_not_change_its_count():
     _, edges = _resolve({"A.java": (
         "class N { void f(java.util.List</* > */ String> xs, int n) {}\n"
-        "  void g(java.util.List<@A(\">\") String> xs, int n) {} }\n"
-        "class T { void go(N n) { n.f(null, 1); n.g(null, 1); } }\n")})
+        "  void g(java.util.List<@A(\">\") String> xs, int n) {} void h(java.util.List<@A(1 < 2) String> xs, int n) {} }\n"
+        "class T { void go(N n) { n.f(null, 1); n.g(null, 1); n.h(null, 1); } }\n")})
     assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go(n)")} == {
-        "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)'}
+        "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)', "h(java.util.list<@a(1 < 2) string>,int)"}
+
+
+def test_a_method_named_like_its_class_is_not_the_constructor():
+    _, edges = _resolve({"A.java": "class N { N(String a, String b) {} void N(int... xs) {} void go() { N(1, 2); new N(null, null); } }\n"})
+    assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go()")} == {"n(int)", "n(string,string)"}
 
 
 _UTIL = "package app; public class Util { public static void build(int n) {} public static void own() {} }"
