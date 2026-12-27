@@ -16,6 +16,11 @@ from sync._helpers import (
 _T = "def t():\n    pass\n"
 _USE = "from u.e import t\n\ndef go():\n    t()\n"
 
+_LEFT, _RIGHT = "def left():\n    pass\n", "def right():\n    pass\n"
+_CALLS = "from lib import f\nf()\n"
+_USES_V = "from v.m import t\nt()\n"
+_TWO = {"a/u/__init__.py": "", "a/u/e.py": _LEFT, "b/u/__init__.py": "", "b/u/e.py": _RIGHT}
+
 _CASES = {
     # click's tests/test_utils/ -> tests/test_utils.py: `tests` has no __init__.py
     "package becomes a module": [
@@ -39,13 +44,27 @@ _CASES = {
     "one of two same-named packages removed": [
         {"a/u/__init__.py": "", "a/u/e.py": _T, "b/u/__init__.py": "", "b/u/e.py": _T, "use.py": _USE},
         {"b/u/__init__.py": "", "b/u/e.py": _T, "use.py": _USE}],
+    # the two write one Module, which stores one file path: whichever it is, both files' functions follow
+    **{f"one of two same-named packages loses its __init__.py ({x})": [
+        {"a/u/__init__.py": "", "a/u/e.py": _LEFT, "b/u/__init__.py": "", "b/u/e.py": _RIGHT, "use.py": "import u.e\n"},
+        {f"{x}/u/__init__.py": "", "a/u/e.py": _LEFT, "b/u/e.py": _RIGHT, "use.py": "import u.e\n"}] for x in "ab"},
+    # k.py is `p.k` either way, but in no package without the __init__.py
+    "the package holding a module of unchanged name": [
+        {"p/__init__.py": "", "p/k.py": _T, "use.py": "from p.k import t\nt()\n"},
+        {"p/k.py": _T, "use.py": "from p.k import t\nt()\n"}],
+    # two files of one dotted name and no __init__.py that changes: every stage has to take both
+    "one of two same-named modules edited": [
+        {**_TWO, "use.py": "import u.e\n"}, {**_TWO, "a/u/e.py": _LEFT + "x = 1\n", "use.py": "import u.e\n"}],
+    "what two same-named modules call changed": [
+        {**_TWO, "a/u/e.py": _CALLS + _LEFT, "b/u/e.py": _CALLS + _RIGHT, "lib.py": "def f():\n    pass\n"},
+        {**_TWO, "a/u/e.py": _CALLS + _LEFT, "b/u/e.py": _CALLS + _RIGHT, "lib.py": "def f(a):\n    pass\n"}],
+    "a package renamed under two same-named modules calling it": [
+        {**_TWO, "a/u/e.py": _USES_V + _LEFT, "b/u/e.py": _USES_V + _RIGHT, "s/v/__init__.py": "", "s/v/m.py": _T},
+        {**_TWO, "a/u/e.py": _USES_V + _LEFT, "b/u/e.py": _USES_V + _RIGHT, "s/v/m.py": _T}],
     "module beside a removed package of its name": [
         {"u.py": _T, "src/u/__init__.py": "def g():\n    pass\n", "use.py": "from u import t\nt()\n"},
         {"u.py": _T, "use.py": "from u import t\nt()\n"}],
 }
-
-# Back again, the package takes `from u import t` over from the module, which nothing tells use.py yet.
-_ONE_WAY = {"module beside a removed package of its name"}
 
 
 @pytest.mark.parametrize("name", sorted(_CASES))
@@ -56,9 +75,92 @@ def test_resync_matches_a_full_ingest(name, falkordb_connection, tmp_path):
         for old in [p for p in repo.root.rglob("*.py")]:
             old.unlink()
         refs.append(repo.write(files).commit())
-    if name not in _ONE_WAY:
-        refs.append(refs[0])
-    walk_and_assert(falkordb_connection, repo, tmp_path / "c", refs, project="app", label=name)
+    walk_and_assert(falkordb_connection, repo, tmp_path / "c", [*refs, refs[0]], project="app", label=name)
+
+
+_BROKEN = "def t(:\n"
+_PKG = {"src/u/__init__.py": "", "src/u/e.py": _T, "src/u/k.py": _T, "use.py": _USE}
+_GONE = {p: t for p, t in _PKG.items() if p != "src/u/__init__.py"}
+_SUB = {**_PKG, "src/u/w/__init__.py": _T}
+
+# (before, a file that moves doesn't parse, what must still be there, then)
+_BROKEN_MOVES = {
+    "repaired": (_PKG, {**_GONE, "src/u/e.py": _BROKEN}, "u.e.t", {**_GONE, "src/u/e.py": _T + "x = 1\n"}),
+    "edited elsewhere, then repaired": (
+        _PKG, {**_GONE, "src/u/e.py": _BROKEN}, "u.e.t", {**_GONE, "src/u/e.py": _BROKEN, "src/u/k.py": "x = 1\n"}, _GONE),
+    "deleted": (_PKG, {**_GONE, "src/u/e.py": _BROKEN}, "u.e.t", {p: t for p, t in _GONE.items() if p != "src/u/e.py"}),
+    "package restored": (_PKG, {**_GONE, "src/u/e.py": _BROKEN}, "u.e.t", _PKG),
+    "package added": (_GONE, {**_PKG, "src/u/e.py": _BROKEN}, "src.u.e.t", _PKG),
+    # its old id `u.w` continues `u`'s, which goes
+    "a subpackage": (_SUB, {**_GONE, "src/u/w/__init__.py": _BROKEN}, "u.w.t", {**_GONE, "src/u/w/__init__.py": _T}),
+    # no move: `u.e` keeps what both files wrote, though the other one parses
+    "one of two same-named modules": (
+        _TWO, {**_TWO, "a/u/e.py": _BROKEN}, "u.e.left", {**_TWO, "a/u/e.py": _BROKEN, "b/u/e.py": _RIGHT + "x = 1\n"}, _TWO),
+}
+
+
+@pytest.mark.parametrize("route", ["commit", "save"])
+@pytest.mark.parametrize("name", sorted(_BROKEN_MOVES))
+def test_a_file_that_moves_unparsed_keeps_its_last_good_graph(name, route, falkordb_connection, tmp_path):
+    before, broken, kept, *later = _BROKEN_MOVES[name]
+    g = _walk(falkordb_connection, tmp_path, route, before, broken)
+    try:
+        names = _functions(g)
+        assert kept in names, names
+        _walk(falkordb_connection, tmp_path, route, *later, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, route), dump(g), name)
+    finally:
+        drop(g)
+
+
+def test_a_file_that_leaves_a_shared_scope_unparsed_loses_its_symbols_until_it_parses(falkordb_connection, tmp_path):
+    """`u.e` stays b/u/e.py's, so it can't keep a/u/e.py's last-good symbols: nothing would say, once a/u/e.py
+    parses as `a.u.e`, which of them to remove."""
+    moved = {p: t for p, t in _TWO.items() if p != "a/u/__init__.py"}
+    g = _walk(falkordb_connection, tmp_path, "commit", _TWO, {**moved, "a/u/e.py": _BROKEN})
+    try:
+        names = _functions(g)
+        assert names == {"u.e.right"}
+        _walk(falkordb_connection, tmp_path, "commit", moved, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, "commit"), dump(g), "repaired")
+    finally:
+        drop(g)
+
+
+def _functions(g) -> set[str]:
+    """The project's own: `use.py` leaves an extern:// placeholder of the same name when one goes."""
+    return {r[0] for r in g.ro_query("MATCH (f:Function) WHERE f.id STARTS WITH 'python://' "
+                                     "RETURN f.qualified_name").result_set}
+
+
+def _walk(conn, tmp_path, route, *states, graph=None):
+    """Move one graph through these trees, by commits or by saves."""
+    root = tmp_path / "app"
+    g = graph if graph is not None else fresh_graph(conn)
+    repo = GitRepo(root) if root.exists() else GitRepo.init(root)
+    for i, files in enumerate(states):
+        for old in root.rglob("*.py"):
+            old.unlink()
+        repo.write(files)
+        if route == "commit" or (graph is None and i == 0):
+            repo.commit()
+        if route == "commit":
+            ingest_repo(GraphWriter(g), repo, "HEAD", tmp_path / "c", "app")
+        else:
+            ingest_dir(GraphWriter(g), root, "app")
+    return g
+
+
+def _full(conn, tmp_path, route):
+    root, g = tmp_path / "app", fresh_graph(conn)
+    try:
+        if route == "commit":
+            ingest_repo(GraphWriter(g), GitRepo(root), "HEAD", tmp_path / "c", "app")
+        else:
+            ingest_dir(GraphWriter(g), root, "app")
+        return dump(g)
+    finally:
+        drop(g)
 
 
 def test_working_tree_resync_matches_a_full_ingest(falkordb_connection, tmp_path):
@@ -99,13 +201,43 @@ def test_another_projects_modules_are_not_touched(falkordb_connection, tmp_path)
         drop(g)
 
 
-def test_an_edit_that_moves_nothing_parses_one_file(falkordb_connection, tmp_path):
-    repo = GitRepo.init(tmp_path / "app").write(_CASES["package removed"][0])
+_KEPT = {"src/u/__init__.py": "", "src/u/e.py": _T, "src/u/k.py": _T, "use.py": _USE}
+
+
+@pytest.mark.parametrize("ingest", ["commit", "save"])
+@pytest.mark.parametrize("change", [
+    {"src/u/__init__.py": "X = 1\n"},
+    {"src/v/__init__.py": "", "src/v/n.py": _T},  # a new package in a new folder
+    {"src/u/w/__init__.py": "", "src/u/w/n.py": _T},
+], ids=["edited", "new", "new-nested"])
+def test_a_change_that_moves_no_file_stays_incremental(change, ingest, falkordb_connection, tmp_path):
+    repo = GitRepo.init(tmp_path / "app").write(_KEPT)
+    first = repo.commit()
+    g = fresh_graph(falkordb_connection)
+
+    def sync(ref):
+        if ingest == "save":
+            return ingest_dir(GraphWriter(g), repo.root, "app")
+        return ingest_repo(GraphWriter(g), repo, ref or repo.commit(), tmp_path / "c", "app")
+
+    try:
+        sync(first)
+        repo.write(change)
+        assert python_report(sync(None)).result.files_parsed == len(change)
+    finally:
+        drop(g)
+
+
+def test_a_save_after_a_boundary_moved_is_incremental_again(falkordb_connection, tmp_path):
+    """The diff against the last commit reports the deleted `__init__.py` on every save until the next one."""
+    repo = GitRepo.init(tmp_path / "app").write(_KEPT)
+    repo.commit()
     g = fresh_graph(falkordb_connection)
     try:
-        ingest_repo(GraphWriter(g), repo, repo.commit(), tmp_path / "c", "app")
-        repo.write({"src/u/__init__.py": "X = 1\n"})
-        report = ingest_repo(GraphWriter(g), repo, repo.commit(), tmp_path / "c", "app")
-        assert python_report(report).result.files_parsed == 1
+        ingest_dir(GraphWriter(g), repo.root, "app")
+        repo.rm("src/u/__init__.py")
+        assert python_report(ingest_dir(GraphWriter(g), repo.root, "app")).result.files_parsed == 3
+        repo.write({"use.py": _USE + "\nx = 1\n"})
+        assert python_report(ingest_dir(GraphWriter(g), repo.root, "app")).result.files_parsed == 1
     finally:
         drop(g)

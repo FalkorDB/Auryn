@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -108,12 +108,12 @@ class ScopedSpec:
     # scope_key_for_path / parse -- so all three, and the full-recompute engine (which builds the
     # same context from the same complete list), map a path to an identical scope key/id.
     build_path_context: Callable[[list[str]], object] | None = None
-    # Optional, with `build_path_context`: the scopes the graph holds, as (path, scope id, scope key), when
-    # `changes` can alter the context itself -- and so the scope of files that didn't change -- else nothing.
-    # Ids computed from the context at target_sha can't name what an earlier context wrote: with
-    # `tests/u/__init__.py` deleted, `tests/u/e.py` maps to `tests.u.e`, but the graph has it as `u.e`. The
-    # engine removes every held scope its file no longer has, and re-emits the files that moved.
-    held_scopes: Callable[[GraphWriter, str, "ChangeSet"], list[tuple[str, str, str]]] | None = None
+    # Optional, with `build_path_context`: (path, scope id, scope key) for each file the graph has under a
+    # scope that `changes` move it from, given the present paths. Ids computed from the context at target_sha
+    # can't name what an earlier context wrote: with `tests/u/__init__.py` deleted, `tests/u/e.py` maps to
+    # `tests.u.e`, but the graph has it as `u.e`. The engine retires that scope and re-emits the file, also
+    # one that didn't change. A file listed with the scope it keeps is just re-emitted.
+    held_scopes: Callable[[GraphWriter, str, "ChangeSet", Collection[str]], list[tuple[str, str, str]]] | None = None
     child_sep: str = "."  # what separates a scope id from a child entity segment in an id
     # Optional: among the files matching `file_suffixes`, keep only those this language actually OWNS,
     # by (path, lazy-blob-reader). The sole user is C: `.h` is in its suffixes but a C++-content `.h`
@@ -365,7 +365,15 @@ def incremental_sync(
         parse_file = lambda b, p: spec.parse(b, p, ctx)                      # noqa: E731
 
     scope_id_to_key = {scope_id_for(proj_id, p): scope_key_for(p) for p in path_to_hash}
-    key_to_path = {scope_key_for(p): p for p in path_to_hash}
+    paths_by_key: dict[str, list[str]] = {}
+    for p in path_to_hash:
+        paths_by_key.setdefault(scope_key_for(p), []).append(p)
+
+    def files_of(keys) -> list[str]:
+        """Every present file of these scope keys. Files can share one (Python: `a/u/e.py` and `b/u/e.py`
+        are both `u.e`), and a scope holds what each of them wrote: re-emit one and it takes the others too,
+        in the full ingest's order."""
+        return [p for k in dict.fromkeys(keys) for p in paths_by_key.get(k, ())]
 
     # A present file this language no longer owns (disowned by `claims_path`) is folded into the removal
     # set so its stale nodes don't survive alongside the new owner's graph. Empty unless a spec sets
@@ -373,23 +381,29 @@ def incremental_sync(
     disowned = [p for p in changes.present_paths() if p not in path_to_hash]
     removed_paths = changes.removed_paths() + disowned
     changed_present = [p for p in changes.present_paths() if p in path_to_hash]
-    held = spec.held_scopes(writer, proj_id, changes) if spec.held_scopes else []
+    held = spec.held_scopes(writer, proj_id, changes, path_to_hash) if spec.held_scopes else []
     held_paths = {p for p, _, _ in held}
-    removed_scopes = {scope_id_for(proj_id, p): scope_key_for(p) for p in removed_paths if p not in held_paths}
+    gone_scopes = {scope_id_for(proj_id, p): scope_key_for(p) for p in removed_paths if p not in held_paths}
+    # A file that moved to another scope: its old one goes only if the file parses, else it keeps its
+    # last-good graph where that is. The next sync that finds it changed (repaired, or deleted) finds the old
+    # scope again. Not if the old scope is another file's too: nothing would tell the two apart later.
+    unparsed_moves: dict[str, str] = {}
+    early = {}  # path -> its parse
     for p, scope_id, key in held:
-        if p not in path_to_hash:
-            removed_scopes[scope_id] = key
-        elif scope_id_for(proj_id, p) != scope_id:  # unchanged, but its scope moved
-            removed_scopes[scope_id] = key
+        if p in path_to_hash:
             changed_present.append(p)
-    removed_scope_ids = list(removed_scopes)
-    removed_keys = set(removed_scopes.values())
-    if not removed_keys.isdisjoint(key_to_path) or len(key_to_path) < len(path_to_hash):
-        # Files can share a scope (Python: `a/u/e.py` and `b/u/e.py` are both `u.e`), which holds what each
-        # of them wrote. One changed or removed: write the others again too, in the full ingest's order.
-        changed = set(changed_present)
-        touched = removed_keys | {scope_key_for(p) for p in changed}
-        changed_present = [p for p in path_to_hash if p in changed or scope_key_for(p) in touched]
+            if scope_id == scope_id_for(proj_id, p):
+                continue
+            early[p] = early.get(p) or parse_file(source.read_blob(path_to_hash[p]), p)
+            if spec.is_broken(early[p]):
+                unparsed_moves[scope_id] = key
+                continue
+        gone_scopes[scope_id] = key
+    kept_scopes = {sid for sid in unparsed_moves if sid not in gone_scopes and sid not in scope_id_to_key}
+    gone_scopes |= {sid: key for sid, key in unparsed_moves.items() if sid not in kept_scopes}
+    removed_keys = set(gone_scopes.values())
+    removed_scope_ids = [sid for sid in gone_scopes if sid not in scope_id_to_key]  # else a present file's too
+    changed_present = files_of([*map(scope_key_for, changed_present), *removed_keys])
     reemit_all = bool(spec.reemit_all_on_changes and spec.reemit_all_on_changes(changes))
     if reemit_all:
         changed_present = list(path_to_hash)
@@ -405,10 +419,7 @@ def incremental_sync(
             symbols_by_label = _symbols_under(writer, spec, changed_scope_ids + removed_scope_ids)
             affected_keys = _affected_by_symbol_ref(writer, spec, symbols_by_label, scope_id_to_key)
             affected_keys |= _affected_by_import(writer, spec, changed_scope_ids + removed_scope_ids, scope_id_to_key)
-    affected_paths = [
-        key_to_path[k] for k in affected_keys
-        if k in key_to_path and k not in changed_keys and k not in removed_keys
-    ]
+    affected_paths = files_of(k for k in affected_keys if k not in changed_keys)
 
     # 2. Parse ONLY the emit set (changed + affected present files). A file that fails to parse
     #    (broken/mid-edit code) is DROPPED here rather than emitted: leaving it out of the emit
@@ -420,7 +431,7 @@ def incremental_sync(
         parsed = []
         for i, p in enumerate(all_emit_paths, 1):
             progress.log_file(logger, p, i, len(all_emit_paths))
-            parsed.append((p, parse_file(source.read_blob(path_to_hash[p]), p)))
+            parsed.append((p, early.get(p) or parse_file(source.read_blob(path_to_hash[p]), p)))
 
     # Placeholder-satisfaction closure (bare-name languages only, e.g. Bash): a file we just parsed
     # may DEFINE a name that an untouched file already calls via an `extern://` placeholder. Those
@@ -432,10 +443,7 @@ def incremental_sync(
         satisfied = spec.satisfied_linkage_keys([r for _, r in parsed])
         emit_keys_so_far = {scope_key_for(p) for p in all_emit_paths}
         extra_keys = _affected_by_placeholder_callers(writer, spec, satisfied, scope_id_to_key)
-        extra_paths = [
-            key_to_path[k] for k in extra_keys
-            if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
-        ]
+        extra_paths = files_of(k for k in extra_keys if k not in emit_keys_so_far)
         with phase("parse"):
             for i, p in enumerate(extra_paths, 1):
                 progress.log_file(logger, p, len(all_emit_paths) + i, len(all_emit_paths) + len(extra_paths))
@@ -451,16 +459,14 @@ def incremental_sync(
         disp = spec.displaced_caller_files(writer, proj_id, [r for _, r in parsed], removed_scope_ids)
         extra_keys = {k for k in (_owning_key(str(x), scope_id_to_key, spec.child_sep) for x in disp)
                       if k is not None}  # "" is a real key: Python's root `__init__.py`
-        extra_paths = [
-            key_to_path[k] for k in sorted(extra_keys)
-            if k in key_to_path and k not in changed_keys and k not in removed_keys and k not in emit_keys_so_far
-        ]
+        extra_paths = files_of(k for k in sorted(extra_keys) if k not in emit_keys_so_far)
         with phase("parse"):
             parsed.extend((p, parse_file(source.read_blob(path_to_hash[p]), p)) for p in extra_paths)
         all_emit_paths = all_emit_paths + extra_paths
 
     broken_files = sorted(p for p, r in parsed if spec.is_broken(r))
-    ok = [(p, r) for p, r in parsed if not spec.is_broken(r)]
+    broken_keys = {scope_key_for(p) for p in broken_files}  # emitting the scope's other files would drop its symbols
+    ok = [(p, r) for p, r in parsed if scope_key_for(p) not in broken_keys]
     emit_paths = [p for p, _ in ok]
     emit_raws = [r for _, r in ok]
 
@@ -488,7 +494,7 @@ def incremental_sync(
     orphan_candidates: set[tuple[str, str]] = set()
     present_scope_ids = _established_scopes(writer, scope_id_to_key, removed_scope_ids, spec.child_sep,
                                             [scope_id_for(proj_id, p) for p in emit_paths],
-                                            lambda p: scope_id_for(proj_id, p))
+                                            lambda p: scope_id_for(proj_id, p)) | kept_scopes
     with phase("write"):
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
