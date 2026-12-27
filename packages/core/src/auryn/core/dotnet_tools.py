@@ -39,8 +39,8 @@ def find_dotnet(env: dict[str, str]) -> str:
 def coverage_tool(dotnet: str, env: dict[str, str], log=lambda msg: None) -> str:
     """`dotnet-coverage`: the one on PATH, else version COVERAGE_VERSION, installed once."""
     found = shutil.which("dotnet-coverage", path=env.get("PATH"))
-    if found:
-        return found
+    if found:  # absolute: it runs from each test application's folder
+        return os.path.abspath(found)
     where = home_dir() / "cache" / "dotnet-coverage" / COVERAGE_VERSION
     exe = where / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
     if not exe.exists():

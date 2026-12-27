@@ -1516,9 +1516,9 @@ class _RepoPaths:
             return name[len(self.module) + 1:]
         mapped = _MAPPED_ROOT.match(name)
         if mapped:  # a deterministic build's path (.NET's `/_/`): the rest is from the checkout's root
-            rest = os.path.join(self.root, name[mapped.end():])
-            if os.path.exists(rest):
-                return os.path.relpath(os.path.realpath(rest), self.root).replace(os.sep, "/")
+            real = os.path.realpath(os.path.join(self.root, name[mapped.end():]))
+            if real.startswith(self.root + os.sep) and os.path.exists(real):
+                return os.path.relpath(real, self.root).replace(os.sep, "/")
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo
@@ -1668,7 +1668,13 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
-        kind = _sniff(fh.read(4096))
+        head = fh.read(4096)
+        while head and not head.strip():  # leading blank space: the format shows after it
+            more = fh.read(4096)
+            if not more:
+                break
+            head = more
+        kind = _sniff(head + fh.read(4096))
         if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
             return _cobertura_lines(path, paths)
         fh.seek(0)

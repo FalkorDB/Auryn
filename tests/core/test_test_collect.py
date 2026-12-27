@@ -2530,3 +2530,5 @@ def test_dotnet_coverage_tool_on_path_wins(tmp_path):
     exe.write_text("")
     exe.chmod(0o755)
     assert dotnet_tools.coverage_tool("dotnet", {"PATH": str(tmp_path)}) == str(exe)
+    rel = os.path.relpath(tmp_path)  # a relative PATH entry: still absolute, for other working folders
+    assert dotnet_tools.coverage_tool("dotnet", {"PATH": rel}) == os.path.abspath(os.path.join(rel, exe.name))

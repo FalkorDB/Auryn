@@ -3917,3 +3917,14 @@ def test_coverage_paths_of_a_deterministic_build_map_to_the_checkout(tmp_path):
                       '<classes><class filename="A.cs"><lines><line number="1" hits="1"/></lines></class>'
                       '</classes></package></packages></coverage>')  # a mapped source root
     assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}}
+
+
+def test_mapped_coverage_paths_stay_inside_the_checkout_and_reports_may_start_blank(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "Outside.cs").write_text("class O {}\n")
+    paths = test_impact._RepoPaths(str(repo))
+    assert paths.rel("/_/../Outside.cs") is None
+    blank = tmp_path / "cov.json"
+    blank.write_text(" " * 5000 + "{}")
+    assert test_impact.read_coverage_file(str(blank), paths) == {}

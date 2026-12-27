@@ -2254,11 +2254,18 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
     listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting
-    # every assembly a test project builds, in each application's folder; each needs its symbols
-    files = sorted({os.path.join(os.path.dirname(a.path), f) for a in apps
-                    for f in dotnet_tools.project_assemblies(a.path)
-                    if os.path.exists(os.path.join(os.path.dirname(a.path), f))})
-    missing = sorted({os.path.basename(f) for f in files if not os.path.exists(os.path.splitext(f)[0] + ".pdb")})
+    # every assembly a test project builds, in each application's folder (each needs its symbols),
+    # and any other there with symbols beside it: a library referenced as a file may be built from
+    # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
+    files, missing = set(), set()
+    for a in apps:
+        folder = os.path.dirname(a.path)
+        built = {f for f in dotnet_tools.project_assemblies(a.path) if os.path.exists(os.path.join(folder, f))}
+        missing |= {f for f in built if not os.path.exists(os.path.join(folder, os.path.splitext(f)[0] + ".pdb"))}
+        files |= {os.path.join(folder, f) for f in built - missing}
+        files |= {os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".dll")
+                  and os.path.exists(os.path.join(folder, f[:-4] + ".pdb"))}
+    files, missing = sorted(files), sorted(missing)
     if missing:  # a library with no symbols gets no coverage: no change to it would select its tests
         raise ValueError(f"no debug symbols (.pdb) beside {', '.join(missing[:5])}{' and more' if len(missing) > 5 else ''}: "
                          "build the projects with portable symbols (not DebugType=none or embedded)")
