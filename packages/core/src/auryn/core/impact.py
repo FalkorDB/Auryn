@@ -418,6 +418,26 @@ def _hunks(diff: str) -> dict[str, list[_Hunk]]:
     return out
 
 
+def _old_paths(diff: str) -> dict[str, str]:
+    """{new path: old path} of the files a `git diff -U0` renames or copies."""
+    out: dict[str, str] = {}
+    old, removed, added = None, 0, 0
+    for line in diff.split("\n"):
+        if removed and line.startswith("-"):  # a removed `-- x` reads `--- x`: not a header
+            removed -= 1
+        elif added and line.startswith("+"):
+            added -= 1
+        elif line.startswith("--- "):
+            old = diff_header_path(line[4:])
+        elif line.startswith("+++ "):
+            new = diff_header_path(line[4:])
+            if old and new and old != new:
+                out[new] = old
+        elif m := _HUNK.match(line):
+            removed, added = (1 if v is None else int(v) for v in (m[2], m[4]))
+    return out
+
+
 class _Between(NamedTuple):
     """A change between two lines of the version the graph holds."""
 
@@ -607,7 +627,7 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
     path is unsure unless the graph's symbols are still where it has them."""
     out: dict[tuple[str, str], list] = {}
     unsure: set[str] = set()
-    asked = _hunks(sides.diff)
+    asked, renamed = _hunks(sides.diff), _old_paths(sides.diff)
     by_commit: dict[str | None, list[tuple[str, str]]] = {}
     for path, (graph_path, owners) in resolved.items():
         if changed[path] == [_FULL_SPAN]:  # deleted: every symbol, wherever it was
@@ -634,7 +654,8 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
             # not in `from_new`: the graph holds the new side
             to_old = from_old.get(path, []) if path in from_new else [h.reversed() for h in hunks]
             starts = {s["lo"] for s in symbols(resolved[path][0])}
-            out[path, pid] = _translate(hunks, _Side(_file_lines(repo, sides.old, path), to_old, path, starts),
+            old_lines = _file_lines(repo, sides.old, renamed.get(path, path))  # a renamed file's old side
+            out[path, pid] = _translate(hunks, _Side(old_lines, to_old, path, starts),
                                         _Side(lines, from_new.get(path, []), path, starts))
     return out, unsure
 

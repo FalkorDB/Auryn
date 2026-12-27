@@ -1489,3 +1489,15 @@ def test_a_source_file_that_became_a_pipe_is_not_read(tmp_path):
     assert impact_mod._file_lines(str(tmp_path), None, "pipe.py") == []
     assert impact_mod._file_lines(str(tmp_path), None, "link.py") == []
     assert impact_mod._file_lines(str(tmp_path), None, "a.py") == ["x = 1", ""]
+
+
+def test_impact_of_diff_reads_a_removal_in_a_renamed_file(tmp_path, monkeypatch):
+    """CodeRabbit (#1258): the old side of a renamed file was read at its new path, where it isn't,
+    so a line removed inside a function that stayed named nothing once the graph held the new side."""
+    synced = _SYNCED.replace("    return one()\n", "    x = 1\n    return one()\n")
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").unlink()
+    (r / "n.py").write_text(_SYNCED)
+    commit()
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == ["two"]
