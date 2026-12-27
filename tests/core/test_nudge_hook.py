@@ -307,3 +307,12 @@ def test_cursor_that_used_the_graph_is_not_nudged(indexed):
     nudge_hook.pre_tool_use(_cursor_event(repo, "MCP:ask", {}), graph_provider=provider, agent="cursor")
     assert nudge_hook.pre_tool_use(
         _cursor_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="cursor") == ""
+
+
+def test_the_nudge_works_without_fcntl(indexed, monkeypatch):
+    # Native Windows has no fcntl; the hint used to vanish there.
+    repo, provider = indexed
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    event = _event(repo, "Grep", {"pattern": "sanitize_label"})
+    assert nudge_hook.pre_tool_use(event, graph_provider=provider)
+    assert nudge_hook.pre_tool_use(event, graph_provider=provider) == ""  # the state was still saved

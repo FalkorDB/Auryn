@@ -108,6 +108,14 @@ def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
     assert session_hook.graph_name_for(_repo(tmp_path / "other")) is None
 
 
+@pytest.mark.parametrize("hooks", [{"SessionStart": {"hooks": [{"command": "my-check"}]}}, ["my-check"]])
+def test_settings_merge_refuses_hooks_of_another_shape(hooks):
+    settings = {"hooks": hooks}
+    with pytest.raises(ValueError):
+        session_hook.add_to_settings(settings, session_hook.hook_entries(["/py", "-m", "auryn", "mcp"]))
+    assert settings == {"hooks": hooks}
+
+
 def test_settings_merge_is_idempotent_and_keeps_other_hooks():
     other = {"hooks": [{"type": "command", "command": "python3 other.py hook-session-start"}]}
     settings = {"model": "x", "hooks": {"SessionStart": [other], "PreToolUse": [{"hooks": []}]}}

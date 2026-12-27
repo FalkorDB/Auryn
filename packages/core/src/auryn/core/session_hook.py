@@ -405,12 +405,14 @@ def _strip_ours(entry):
 def add_to_settings(settings: dict, entries: dict[str, dict]) -> dict:
     """Merge our hook entries ({event: entry}) into a Claude Code settings or Codex hooks dict.
     Idempotent: an earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
-    sharing the same group -- is kept."""
-    hooks = settings.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = settings["hooks"] = {}
+    sharing the same group -- is kept. Raises ValueError, touching nothing, when `hooks` or one of our
+    events isn't the shape we know: writing our entry would replace what the user has there."""
+    hooks = settings.get("hooks") or {}
+    if not isinstance(hooks, dict) or not all(isinstance(hooks.get(e) or [], list) for e in entries):
+        raise ValueError("its hooks aren't in the expected shape")
+    settings["hooks"] = hooks
     for event, entry in entries.items():
-        current = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        current = hooks.get(event) or []
         kept = [s for s in (_strip_ours(e) for e in current) if s is not None]
         hooks[event] = kept + [entry]
     return settings

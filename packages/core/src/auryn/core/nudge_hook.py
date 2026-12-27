@@ -160,7 +160,10 @@ def _state_dir() -> Path:
 @contextlib.contextmanager
 def _session_state(session_id: str):
     """Read-modify-write the session's state under an exclusive lock (subagents run in parallel)."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:  # native Windows: unlocked, so at worst two parallel searches both get a hint
+        fcntl = None
 
     d = _state_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -169,7 +172,8 @@ def _session_state(session_id: str):
     if not path.exists():
         _prune(d)
     with open(path, "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX)
         f.seek(0)
         try:
             state = json.loads(f.read() or "{}")
