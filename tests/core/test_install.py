@@ -842,14 +842,33 @@ def test_copilot_register_adds_the_skill_and_hooks_and_deregister_removes_them(t
     assert set(json.loads((home / "mcp-config.json").read_text())["mcpServers"]) == {"other"}
 
 
-def test_copilot_keeps_a_hooks_file_of_the_users_with_our_name(tmp_path, monkeypatch):
+def test_copilot_keeps_the_users_hooks_in_our_file(tmp_path, monkeypatch):
+    # Theirs may even mention our command: only an entry that runs it is ours.
     cp = _copilot(tmp_path, monkeypatch)
-    mine = tmp_path / ".copilot" / "hooks" / "auryn.json"
-    mine.parent.mkdir(parents=True)
-    mine.write_text('{"version": 1, "hooks": {}}')
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    theirs = {"version": 1, "hooks": {"PreToolUse": [
+        {"type": "command", "bash": "echo auryn hook session-start --agent copilot"}]}}
+    path.write_text(json.dumps(theirs))
+    cp.register(["/py", "-m", "auryn", "mcp"])
     reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    hooks = json.loads(path.read_text())["hooks"]
+    assert len(hooks["PreToolUse"]) == 2 and len(hooks["SessionStart"]) == 1
     cp.deregister(reg)
-    assert mine.read_text() == '{"version": 1, "hooks": {}}'
+    assert json.loads(path.read_text()) == theirs
+
+
+def test_copilot_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.write_text(path.read_text() + "// broken")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        cp.deregister(reg)
+    broken = "{ // my own notes"
+    path.write_text(broken)
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))  # not ours: left alone, and no failure
+    assert path.read_text() == broken
 
 
 def test_copilot_home_moves_everything(tmp_path, monkeypatch):

@@ -351,7 +351,7 @@ def test_copilot_gets_its_own_tool_names_and_json(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="runs the bash form")
 def test_copilots_hooks_succeed_even_when_auryn_is_gone():
     # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
-    hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])["hooks"]
+    hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
         assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
         assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]

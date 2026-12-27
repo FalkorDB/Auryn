@@ -278,7 +278,7 @@ def hook_entries(server_command: list[str], agent: str | None = None) -> dict[st
 
 
 def copilot_hooks(server_command: list[str]) -> dict:
-    """The whole ~/.copilot/hooks/auryn.json `auryn install` writes. The events have Claude Code's names,
+    """The entries `auryn install` puts in ~/.copilot/hooks/auryn.json, by event. The events have Claude Code's names,
     which makes Copilot send Claude Code's fields and tool names. Copilot DENIES a tool call whose
     PreToolUse command fails, so both commands end in success: one left behind when Auryn's
     environment is deleted must not block every search."""
@@ -292,10 +292,28 @@ def copilot_hooks(server_command: list[str]) -> dict:
         return {"type": "command", "timeoutSec": timeout, "bash": shlex.join(cmd) + " || true",
                 "powershell": f"try {{ & {quoted} }} catch {{ }}; exit 0"}
 
-    return {"version": 1, "hooks": {
+    return {
         HOOK_EVENT: [entry(HOOK_ARGS, 10)],
         nudge_hook.HOOK_EVENT: [{"matcher": nudge_hook.COPILOT_MATCHER, **entry(nudge_hook.HOOK_ARGS, 5)}],
-    }}
+    }
+
+
+def remove_from_copilot(data: dict) -> bool:
+    """Drop our entries from a Copilot hooks file, whose events list the commands directly, keeping
+    every other one; True if anything changed."""
+    hooks = data.get("hooks")
+    changed = False
+    for event, entries in list(hooks.items()) if isinstance(hooks, dict) else []:
+        if not isinstance(entries, list):
+            continue
+        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_command(e.get("bash", "")))]
+        if len(kept) != len(entries):
+            changed = True
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+    return changed
 
 
 def _is_our_command(command) -> bool:

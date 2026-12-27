@@ -485,9 +485,26 @@ class CopilotAgent(McpConfigAgent):
     def _hooks_file(self, config_path: Path) -> Path:
         return config_path.parent / "hooks" / "auryn.json"
 
-    @staticmethod
-    def _is_ours(path: Path) -> bool:
-        return b" hook session-start --agent copilot" in path.read_bytes()
+    def _remove_hooks(self, path: Path) -> None:
+        """Take our hooks out, and the file with them unless it holds others. Failing is an error when
+        ours are in there, so uninstall keeps Copilot on record to retry."""
+        from auryn.core import session_hook
+
+        try:
+            data = _read_config(path)
+            if not session_hook.remove_from_copilot(data):
+                return
+            if data.get("hooks"):
+                _write_config(path, data)
+            else:
+                path.unlink()
+        except (RuntimeError, OSError) as e:
+            ours = False
+            with contextlib.suppress(OSError):
+                ours = b"-m auryn hook " in path.read_bytes()
+            if ours:
+                raise
+            logger.warning("Skipped removing the Copilot session hooks (%s): %s", path, e)
 
     def _skills_dir(self) -> Path:
         # With COPILOT_HOME set, Copilot doesn't scan ~/.agents/skills.
@@ -499,20 +516,19 @@ class CopilotAgent(McpConfigAgent):
 
         path = self._hooks_file(self.config_path)
         try:
-            if path.exists() and not self._is_ours(path):
-                logger.warning("Kept your own %s; the Copilot session hooks were not added", path)
-            else:
-                _write_config(path, session_hook.copilot_hooks(server_command))
-        except OSError as e:  # the MCP server is registered: it must still get recorded
+            data = _read_config(path)
+            session_hook.remove_from_copilot(data)
+            for event, entries in session_hook.copilot_hooks(server_command).items():
+                data.setdefault("hooks", {}).setdefault(event, []).extend(entries)
+            _write_config(path, {"version": 1, **data})
+        except Exception as e:  # noqa: BLE001  # the MCP server is registered: it must still get recorded
             logger.warning("Skipped the Copilot session hooks (%s): %s", path, e)
         return replace(reg, skill_path=_install_shared_skill(self._skills_dir()))
 
     def deregister(self, reg: AgentRegistration) -> None:
         if reg.skill_path:
             _remove_skill(Path(reg.skill_path))
-        path = self._hooks_file(Path(reg.config_path) if reg.config_path else self.config_path)
-        if path.exists() and self._is_ours(path):
-            path.unlink()  # raises when we can't, so uninstall keeps Copilot on record to retry
+        self._remove_hooks(self._hooks_file(Path(reg.config_path) if reg.config_path else self.config_path))
         super().deregister(reg)
 
 
