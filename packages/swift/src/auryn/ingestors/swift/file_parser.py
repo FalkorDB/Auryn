@@ -34,7 +34,8 @@ from pathlib import Path
 from auryn.core.docstrings import leading_comment
 from auryn.ingestors.swift.grammar import new_parser
 from auryn.ingestors.swift.raw_model import (
-    TRAILING_CLOSURE,
+    FUNCTION_TYPE,
+    RawArgument,
     RawCall,
     RawEnumMember,
     RawExtension,
@@ -170,12 +171,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         label = written.strip("`")
         return "" if label == "_" else label
 
-    def _arguments(call_node) -> tuple[str, ...] | None:
+    def _arguments(call_node) -> tuple[RawArgument, ...] | None:
         """RawCall.arguments of a call."""
         suffix = next((c for c in call_node.children if c.type == "call_suffix"), None)
         if suffix is None:
             return None
-        out: list[str] = []
+        out: list[RawArgument] = []
         trailing_label = None  # of the next trailing closure; the first one has none
         for c in suffix.children:
             if c.type == "value_arguments":
@@ -185,11 +186,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if argument.type == "value_argument":
                         # `f(a:b:)` names a function: one node holds all its labels.
                         reference = field_children(argument, "reference_specifier")
-                        out.extend(_label(txt(r)) for r in reference or [argument.child_by_field_name("name")])
+                        out.extend(RawArgument(_label(txt(r))) for r in reference or [argument.child_by_field_name("name")])
             elif c.type == "simple_identifier":
                 trailing_label = _label(txt(c))
             elif c.type == "lambda_literal":
-                out.append(TRAILING_CLOSURE if trailing_label is None else trailing_label)
+                out.append(RawArgument(trailing_label, is_trailing_closure=True))
         # `await f(x) { ... }` and `a + f(x) { ... }` parse as a call of `await f(x)` or `a + f(x)`: the
         # closures of a call around an expression that ends with this one are this one's.
         inner, outer = call_node, call_node.parent
@@ -197,7 +198,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             inner, outer = outer, outer.parent
         if outer is not None and outer.type == "call_expression" and outer.children[0] == inner:
             closures = _arguments(outer)
-            if closures and closures[0] == TRAILING_CLOSURE:
+            if closures and closures[0].is_trailing_closure:
                 out.extend(closures)
         return tuple(out)
 
@@ -244,6 +245,29 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             stack.extend(n.children)
         return out
 
+    def _closure_type(node) -> str | None:
+        """RawParameter.closure_type of a type node."""
+        while node is not None:
+            if node.type == "optional_type":
+                node = node.child_by_field_name("wrapped")
+            elif node.type == "tuple_type" and len(node.named_children) == 1:  # parentheses
+                node = next((c for c in field_children(node.named_children[0], "name") if c.type != "simple_identifier"), None)
+            else:
+                break
+        if node is None or node.type != "user_type":
+            return FUNCTION_TYPE if node is not None and node.type == "function_type" else None
+        # The grammar reads `sending Result<T>` as a type `sending` and an ERROR `Result`.
+        names = [txt(c) for c in node.children if c.type in ("type_identifier", "ERROR")]
+        if len(names) > 1 and names[0] in ("sending", "Swift"):
+            names = names[1:]
+        return None if names[-1:] == ["Type"] else ".".join(names)
+
+    def _has_default(parameter) -> bool:
+        after = parameter.next_sibling
+        while after is not None and after.type in ("comment", "multiline_comment"):
+            after = after.next_sibling
+        return after is not None and after.type == "="
+
     def parameters(node) -> list[RawParameter]:
         out: list[RawParameter] = []
         pos = 0
@@ -263,7 +287,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     position=pos,
                     label=label,
                     is_variadic=any(g.type == "..." for g in c.children),
-                    has_default=c.next_sibling is not None and c.next_sibling.type == "=",
+                    has_default=_has_default(c),
+                    closure_type=_closure_type(type_node),
                 )
             )
             pos += 1
@@ -366,6 +391,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             add_type(rt.nested_types, member)
         elif t == "protocol_declaration":
             add_type(rt.nested_types, member)
+        elif t == "typealias_declaration":
+            add_typealias(member)
+
+    def add_typealias(node) -> None:
+        rf.typealiases.append(txt(next((c for c in node.children if c.type == "type_identifier"), None)))
 
     def _decl_kind(node) -> str:
         dk = node.child_by_field_name("declaration_kind")
@@ -423,6 +453,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     ext.methods.append(build_function(member, "METHOD", has_body=member.child_by_field_name("body") is not None))
                 elif t == "init_declaration":
                     ext.methods.append(build_function(member, "INITIALIZER", has_body=True))
+                elif t == "typealias_declaration":
+                    add_typealias(member)
         return ext
 
     rf = RawFile(path=path_label)
@@ -441,6 +473,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             add_type(rf.types, child)
         elif t == "function_declaration":
             rf.functions.append(build_function(child, "FUNCTION", has_body=True))
+        elif t == "typealias_declaration":
+            add_typealias(child)
         # top-level `let`/`var` globals (property_declaration at file scope) are intentionally not
         # modelled -- Swift has no source module tier to hang them off, and they're rare.
     return rf

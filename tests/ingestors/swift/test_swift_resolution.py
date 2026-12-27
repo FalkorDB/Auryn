@@ -302,6 +302,23 @@ struct Mode {
     assert _picked(overloads, "n.f(1) { }") == ["class.n.method.f(int,(int) -> void)"]
 
 
+@pytest.mark.parametrize("overloads, call, signature", [
+    ("func f(done: Handler<Int>) {}", "f { }", "handler<int>"),
+    ("func f(_ a: Int /* none */ = 0) {}", "f()", "int"),
+    ("func f(a: Swift.Int) {}", "f { }", None),
+    ("func f(body: [() -> Void]) {}\nfunc f(body: Handler) {}", "f { }", "handler"),
+    ("func f(start: Handler, end: Bool) {}\nfunc f(start: Handler, end: Handler) {}", "f { } end: { }",
+     "handler,handler"),
+    # `Handler` is a project type too, but the parameter may mean the typealias
+    ("struct Handler {}\nenum Callbacks {\n    typealias Handler = () -> Void\n}\nfunc f(_ a: Callbacks.Handler) {}",
+     "f { }", "callbacks.handler"),
+    ("struct Handler {}\nfunc f(_ a: Library.Handler) {}", "f { }", "library.handler"),
+    ("struct S {\n    struct Mode {}\n}\nfunc f(_ a: S.Mode) {}", "f { }", None),
+])
+def test_what_a_parameter_takes(overloads, call, signature):
+    assert _picked(overloads, call) == ([f"func.f({signature})"] if signature else [])
+
+
 def test_an_overload_with_unreadable_parameters_is_the_fallback():
     # the grammar can't read `= #_sourceLocation`, so nothing is known of what that `check` takes
     overloads = "func check(_ a: Int, at: Location = #_sourceLocation) {\n}\nfunc check(x: Int) {\n}"

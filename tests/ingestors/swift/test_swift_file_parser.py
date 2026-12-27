@@ -217,18 +217,21 @@ def test_call_arguments():
         """
     )
     (run,) = rf.functions
-    assert {c.name: c.arguments for c in run.calls} == {
+    # {}: a trailing closure, whose label is None when it's the first
+    shown = {c.name: c.arguments and [f"{a.label}{{}}" if a.is_trailing_closure else a.label for a in c.arguments]
+             for c in run.calls}
+    assert shown == {
         "none": (),
-        "labels": ("", "x", "in"),
-        "trailing": ("", "{}"),
-        "onlyClosure": ("{}",),
-        "several": ("x", "{}", "then", ""),
-        "awaited": ("x", "{}"),  # the grammar hangs these closures on the whole `await ...` or `1 + ...`
-        "added": ("", "{}"),
-        "outer": ("", "{}"),
-        "inner": ("",),
-        "condition": ("",),
-        "reference": ("x", ""),
+        "labels": ["", "x", "in"],
+        "trailing": ["", "None{}"],
+        "onlyClosure": ["None{}"],
+        "several": ["x", "None{}", "then{}", "{}"],
+        "awaited": ["x", "None{}"],  # the grammar hangs these closures on the whole `await ...` or `1 + ...`
+        "added": ["", "None{}"],
+        "outer": ["", "None{}"],
+        "inner": [""],
+        "condition": [""],
+        "reference": ["x", ""],
         "subscripted": None,
     }
 
@@ -236,7 +239,7 @@ def test_call_arguments():
 def test_parameter_labels_and_defaults():
     rf = _parse(
         """
-        func f(_ a: Int, _: Int, `in` b: Int, c: Int = 1, d: () -> Void = {}) {
+        func f(_ a: Int, _: Int, `in` b: Int, c: Int /* one */ = 1, d: () -> Void = {}) {
         }
         func unreadable(_ a: Int, at: Location = #_sourceLocation) {
         }
@@ -247,6 +250,44 @@ def test_parameter_labels_and_defaults():
         ("", False), ("", False), ("in", False), ("c", True), ("d", True)]
     assert f.parameters_known
     assert not unreadable.parameters_known
+
+
+def test_which_types_may_hold_a_closure():
+    types = {
+        "() -> Void": "->",
+        "((Int) -> Void)?": "->",
+        "(@Sendable () -> Void)!": "->",
+        "@escaping @MainActor () async throws -> Void": "->",
+        "Handler": "Handler",  # each may be a typealias of a function type
+        "(Handler)?": "Handler",
+        "Handler<Int>": "Handler",
+        "Callbacks.Handler": "Callbacks.Handler",
+        "Swift.Int": "Int",
+        "sending Result<A, B>": "Result",
+        "[() -> Void]": None,
+        "[Int: () -> Void]": None,
+        "(Int, () -> Void)": None,
+        "(() -> Void).Type": None,
+        "T.Type": None,
+        "any P": None,
+    }
+    rf = _parse("\n".join(f"func f(a: {t}) {{\n}}" for t in types))
+    assert {t: f.parameters[0].closure_type for t, f in zip(types, rf.functions, strict=True)} == types
+
+
+def test_typealiases_at_every_level():
+    rf = _parse(
+        """
+        typealias A = () -> Void
+        struct S {
+            typealias B<T> = (T) -> Void
+        }
+        extension S {
+            typealias C = Int
+        }
+        """
+    )
+    assert rf.typealiases == ["A", "B", "C"]
 
 
 def test_doc_comments():

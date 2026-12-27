@@ -25,15 +25,22 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Container, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.swift import ids, swiftpm
-from auryn.ingestors.swift.raw_model import TRAILING_CLOSURE, RawCall, RawFunction, RawParameter, RawProperty, RawType
+from auryn.ingestors.swift.raw_model import (
+    FUNCTION_TYPE,
+    RawArgument,
+    RawCall,
+    RawFunction,
+    RawParameter,
+    RawProperty,
+    RawType,
+)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_TYPE_NAME_RE = re.compile(r"\w+(\.(?!Type\b)\w+)*")  # `Handler`, `Session.Handler`; not `T.Type`, `[Int]`
 # Tokens that appear in type text but never name a project type (Swift type keywords/sugar). A
 # name that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset(
@@ -107,7 +114,7 @@ class _Overloads:
     """Picks the overload a call's arguments fit, by their number and labels. The arguments' types aren't
     known, so overloads that differ only in those stay ambiguous."""
 
-    type_names: Container[str]  # of the project's types
+    type_names: set[str]  # types of the project, which can't hold a closure (see _type_names)
     definitions: dict[str, list[RawFunction]] = field(default_factory=lambda: defaultdict(list))
     """Every definition of a callable id: two that differ only in a label or a default share the id."""
 
@@ -121,7 +128,7 @@ class _Overloads:
         unknown = [c for c in candidates if not all(d.parameters_known for d in self.definitions[c])]
         return min(fitting or unknown, default=None)
 
-    def _fits(self, arguments: tuple[str, ...], parameters: list[RawParameter]) -> bool:
+    def _fits(self, arguments: tuple[RawArgument, ...], parameters: list[RawParameter]) -> bool:
         """Whether a call may write `arguments` for `parameters`: in order, leaving out only defaults and
         variadics. After its first argument, a variadic takes any without a label."""
         passed = {0}  # how many arguments the parameters so far may have taken
@@ -131,19 +138,20 @@ class _Overloads:
                 if n < len(arguments) and self._takes(p, arguments[n]):
                     n += 1
                     after.add(n)
-                    while p.is_variadic and n < len(arguments) and arguments[n] == "":
+                    while p.is_variadic and n < len(arguments) and arguments[n] == RawArgument(""):
                         n += 1
                         after.add(n)
             passed = after
         return len(arguments) in passed
 
-    def _takes(self, p: RawParameter, argument: str) -> bool:
-        if argument != TRAILING_CLOSURE:
-            return argument == p.label
-        # A trailing closure goes to a function type, or to a plain name that may be a typealias of one.
-        name = p.type.rstrip("?!")
-        return "->" in p.type or (_TYPE_NAME_RE.fullmatch(name) is not None and name not in _STDLIB_TYPES
-                                  and name.rsplit(".", 1)[-1] not in self.type_names)
+    def _takes(self, p: RawParameter, argument: RawArgument) -> bool:
+        if argument.label is not None and argument.label != p.label:
+            return False
+        if not argument.is_trailing_closure or p.closure_type == FUNCTION_TYPE:
+            return True
+        # A name that isn't known to be another type may be a typealias of a function type.
+        return (p.closure_type is not None and p.closure_type not in _STDLIB_TYPES
+                and ".".join(p.closure_type.split(".")[-2:]) not in self.type_names)
 
 
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -201,7 +209,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     seen_callables: set[str] = set()
     method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, method_id, owner_name)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
-    overloads = _Overloads(type_index)
+    overloads = _Overloads(_type_names(entries, modules, {a for rf in raw_files for a in rf.typealiases}))
 
     # Every file defining each callable id. The id is emitted once (first definition wins), but a line
     # means nothing without its file, so an id defined in more than one file gets `lines: None`.
@@ -304,6 +312,21 @@ def _flatten(rt: RawType, file_id: str, root_id: str, parent_type_id: str | None
     entries.append(_Entry(tid, rt.kind, rt.name, rt, file_id, parent_type_id, scope_id, label, module_id=root_id))
     for nested in rt.nested_types:
         _flatten(nested, file_id, root_id, tid, None, entries)
+
+
+def _type_names(entries: list[_Entry], modules: dict[str, str], typealiases: set[str]) -> set[str]:
+    """What a parameter may write to mean a type of the project: `Outer.Inner`, or for a top-level type
+    `Name` and `Module.Name`. Without the names a typealias has too, since those may mean the typealias."""
+    name_of = {e.type_id: e.name for e in entries}
+    names: set[str] = set()
+    for e in entries:
+        if e.name in typealiases:
+            continue
+        if e.parent_type_id is not None:
+            names.add(f"{name_of[e.parent_type_id]}.{e.name}")
+        else:
+            names.update((e.name, f"{modules[e.module_id]}.{e.name}"))
+    return names
 
 
 # -- pass 1 emitters -----------------------------------------------------------------------
@@ -485,7 +508,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
             # another module). `cal.decl_module` is the file the callable is written in -- for an
             # extension member, the extension's module, not the owner type's.
             same = [c for c in cands if c[1] == cal.decl_module]
-            fid = overloads.pick(call, [c[0] for c in same]) or overloads.pick(call, [c[0] for c in cands])
+            fid = overloads.pick(call, [c[0] for c in same or cands])
             return (fid, "Function", {}) if fid else None
         tgt = _resolve_target(call.name, type_index, cal.decl_module)  # a project type -> its initializer
         if tgt is not None:
