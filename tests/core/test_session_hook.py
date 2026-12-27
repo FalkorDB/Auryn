@@ -386,7 +386,7 @@ def test_cursor_gets_its_own_wording_and_json(tmp_path):
         env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
         env.pop("CLAUDE_PROJECT_DIR", None)
         return subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "cursor"],
-                              input=stdin, capture_output=True, text=True, env=env, timeout=30, cwd=tmp_path).stdout
+                              input=stdin, capture_output=True, text=True, encoding="utf-8", env=env, timeout=30, cwd=tmp_path).stdout
 
     assert json.loads(run(event)) == {"additional_context": text}
     assert json.loads(run("\ufeff" + event)) == {"additional_context": text}
