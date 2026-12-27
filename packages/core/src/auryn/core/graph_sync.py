@@ -299,9 +299,10 @@ def stream_apply(
 
         # A Project the target leaves out (the last manifest of a language went) is what tells the next sync
         # there is something to clean up: cleared of its stamp before the first removal, deleted after the last.
+        # Its fingerprint goes too, so a sync back to a commit that has the files writes and stamps it again.
         projects = [k for k in node_fps if k[0] == "Project"]
         if projects:
-            writer.query("MATCH (p:Project) WHERE p.id IN $ids SET p.commit_sha = null",
+            writer.query("MATCH (p:Project) WHERE p.id IN $ids SET p.commit_sha = null, p._fingerprint = null",
                          {"ids": [dict(k)["id"] for _, k in projects]})
 
         # Removals: keys the live graph still holds that the target never re-emitted.

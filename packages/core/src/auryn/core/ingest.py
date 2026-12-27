@@ -1155,6 +1155,9 @@ def _remove_project(writer: GraphWriter, project_id: str) -> bool:
 
     if not writer.node_exists("Project", project_id):
         return False
+    # Unstamped first: a cleanup the language's own sync skipped (it was already at this commit, its files
+    # filtered out since) must not leave a stamped Project over a half-deleted graph if it fails.
+    writer.query("MATCH (p:Project {id: $id}) SET p.commit_sha = null, p._fingerprint = null", {"id": project_id})
     nested = _nested_projects(writer, [project_id])  # `app/library` under `app` isn't this project's
     if any(writer.ro_query(f"MATCH (n:Entity) WHERE n.id >= $lo AND n.id < $hi AND NOT {in_projects('n', 'nested')} "
                            "RETURN 1 LIMIT 1", {"lo": lo, "hi": hi, "nested": nested}).result_set

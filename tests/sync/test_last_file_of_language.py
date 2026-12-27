@@ -121,8 +121,11 @@ _NOTHING = {"other.yaml": "x: 1\n", "empty.tf": "# nothing\n"}  # read for k8s a
     pytest.param("k8s", _NOTHING, id="k8s-others-stay"), pytest.param("terraform", _NOTHING, id="terraform-others-stay"),
     pytest.param("go", {"go.mod": "module x.y/p\n"}, id="go-manifest-stays"),
 ])
-def test_a_cleanup_that_fails_is_done_by_the_next_resync(language, left, falkordb_connection, tmp_path, monkeypatch):
-    """Whichever delete fails: the Project goes last, so the next resync still knows there is work left."""
+@pytest.mark.parametrize("then", [1, 0], ids=["forward", "back"])
+def test_a_cleanup_that_fails_is_done_by_the_next_resync(language, left, then, falkordb_connection, tmp_path,
+                                                         monkeypatch):
+    """Whichever delete fails: the Project goes last, so the next resync still knows there is work left --
+    also one back to the commit that still had the files, which must write and stamp the Project again."""
     repo = GitRepo.init(tmp_path / "app").write({**_FILES[language], **_other(language), **left})
     refs = [repo.commit(), repo.rm(*(_FILES[language].keys() - left.keys())).commit()]
     synced, full = fresh_graph(falkordb_connection), fresh_graph(falkordb_connection)
@@ -138,7 +141,7 @@ def test_a_cleanup_that_fails_is_done_by_the_next_resync(language, left, falkord
         return real(self, cypher, *a, **k)
 
     try:
-        ingest_repo(GraphWriter(full), repo, refs[1], tmp_path / "c", "app", **kw)
+        ingest_repo(GraphWriter(full), repo, refs[then], tmp_path / "c", "app", **kw)
         for n in range(60):  # let n deletes through, fail the next one, and resync
             ingest_repo(GraphWriter(synced), repo, refs[0], tmp_path / "c", "app", **kw)
             allowed[0], failed[:] = n, []
@@ -150,7 +153,7 @@ def test_a_cleanup_that_fails_is_done_by_the_next_resync(language, left, falkord
                     pass
             if not failed:
                 break
-            ingest_repo(GraphWriter(synced), repo, refs[1], tmp_path / "c", "app", **kw)
+            ingest_repo(GraphWriter(synced), repo, refs[then], tmp_path / "c", "app", **kw)
             # A sync that fails between dropping the last edge to a shared placeholder and the placeholder
             # itself leaves it, whatever the sync was for: not what this is about.
             synced.query("MATCH (n) WHERE n.id STARTS WITH 'extern://' AND NOT (n)--() DELETE n")
