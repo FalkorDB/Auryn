@@ -108,7 +108,7 @@ class _Candidate(NamedTuple):
     package: str
     module: str
     raw: RawFunction
-    required: int  # parameters a call can't leave out
+    required: int | None  # parameters a call can't leave out; None = not known
 
 
 def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Iterable[str] = ()) -> list[RawFunction]:
@@ -142,12 +142,12 @@ class _Defaults:
         for nested in rt.nested_types:  # only the outermost type of an `expect` one says so
             self._add(nested, (*key, nested.name), expected)
 
-    def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int:
-        """How many arguments a call of `m` must pass: 0 when the declaration that would say isn't in
+    def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int | None:
+        """How many arguments a call of `m` must pass; None when the declaration that would say isn't in
         the project."""
         inherited = self._inherited(m, owner, package)
         if inherited is None:
-            return 0
+            return None
         return sum(not (p.is_vararg or p.has_default or d) for p, d in zip(m.parameters, inherited))
 
     def _inherited(self, m: RawFunction, owner: _Entry | None, package: str) -> list[bool] | None:
@@ -550,17 +550,24 @@ def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
     if args is None:
         return candidates
     if args < 0:
-        return [c for c in candidates if c.required <= ~args and any(p.is_vararg for p in c.raw.parameters)]
-    return [c for c in candidates if c.required <= args
+        return [c for c in candidates if (c.required or 0) <= ~args and any(p.is_vararg for p in c.raw.parameters)]
+    return [c for c in candidates if (c.required or 0) <= args
             and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
 
 def _pick(candidates: list[_Candidate], args: int | None) -> str:
-    """The owner with the smallest id; of its overloads, an exact match before one that needs a default
-    or a `vararg` (Kotlin's own order), then the smallest id. Another owner's exact match means nothing."""
+    """The owner with the smallest id; of its overloads, one without a `vararg` first, then the one that
+    leaves out the fewest defaults (Kotlin's own order), then the smallest id. One that leaves out a
+    parameter not known to have a default comes last. Another owner's exact match means nothing."""
     owner = min(candidates, key=lambda c: c.id).owner_id
-    return min((c for c in candidates if c.owner_id == owner), key=lambda c: (
-        any(p.is_vararg for p in c.raw.parameters), args is not None and len(c.raw.parameters) != args, c.id)).id
+
+    def rank(c: _Candidate):
+        varargs = sum(p.is_vararg for p in c.raw.parameters)
+        given = len(c.raw.parameters) if args is None else ~args if args < 0 else args
+        omitted = max(0, len(c.raw.parameters) - varargs - given)
+        return omitted > 0 and c.required is None, varargs, omitted, len(c.raw.parameters) != args, c.id
+
+    return min((c for c in candidates if c.owner_id == owner), key=rank).id
 
 
 def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:

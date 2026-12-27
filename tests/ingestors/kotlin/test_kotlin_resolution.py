@@ -614,3 +614,28 @@ def test_calling_an_inherited_or_enclosing_property_is_no_call_of_an_import():
         "    inner class In {\n        fun inside() { build() }\n    }\n}\n"
     )})
     assert set(_edges(edges, "CALLS")) == {("app.class.child.method.run()", "extern://kotlin/org.lib.done")}
+
+
+def test_the_overload_that_leaves_out_the_fewest_defaults_is_called():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\n"
+        "fun f(a: Int, b: Int = 0, c: Int = 0) {}\nfun f(a: Int, b: String = \"\") {}\n"
+        "fun g(a: Int, b: Int = 0) {}\nfun g(a: Int, vararg b: Int) {}\n"
+        "fun v(a: Int = 0, b: Int = 0, vararg s: String) {}\nfun v(a: Int = 0, vararg s: String) {}\n"
+        "class C {\n    fun h(a: Int, b: Int = 0, c: Int = 0) {}\n    fun h(a: Int, b: String = \"\") {}\n}\n"
+        "fun run(c: C) { f(1); g(1); v(); c.h(1) }\n"
+    )})
+    assert {t for _f, t in _edges(edges, "CALLS")} == {  # checked with Kotlin 2.1.0
+        "app.fn.f(int,string)", "app.fn.g(int,int)", "app.fn.v(int,string)", "app.class.c.method.h(int,string)"}
+
+
+def test_an_override_with_unknown_defaults_comes_after_an_overload_that_fits():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport org.lib.Base\n"
+        "class S : Base() {\n    override fun f(a: Int, b: Int) {}\n    fun f(a: Int, b: String = \"\", c: Int = 0) {}\n"
+        "    override fun g(a: Int, b: Int) {}\n}\n"
+        "fun one(s: S) { s.f(1); s.g(1) }\nfun two(s: S) { s.f(1, 2) }\n"
+    )})
+    calls, s = _edges(edges, "CALLS"), "app.class.s.method."
+    assert {t for f, t in calls if f == "app.fn.one(s)"} == {s + "f(int,string,int)", s + "g(int,int)"}  # g may have a default
+    assert {t for f, t in calls if f == "app.fn.two(s)"} == {s + "f(int,int)"}
