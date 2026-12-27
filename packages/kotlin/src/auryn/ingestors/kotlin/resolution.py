@@ -626,9 +626,10 @@ def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _P
                if _qualified_name(project.type_by_id[c.owner_id], project.type_by_id) == owner]
     if members:
         return "local", _pick_scoped(members, cal, call.args), "Method", {}
-    package = owner
-    while package.rpartition(".")[2][:1].isupper():  # `p.Obj.member`: the package is `p`
-        package = package.rpartition(".")[0]
+    segments = owner.split(".")
+    while segments and segments[-1][:1].isupper():  # `p.Obj.member`: the package is `p`
+        segments.pop()
+    package = ".".join(segments)
     if target is not None or package in project.packages:
         return None  # the project's own, but no callable that fits (a property, an implicit constructor)
     if simple[:1].isupper():
