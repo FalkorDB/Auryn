@@ -178,7 +178,8 @@ def sync_at(
 
     unavailable: str | None = None
     if engine == "roslyn":
-        is_upgrade = current_sha == target_sha and current_depth == "fast"
+        # a stale fast graph (another parser's) is no fast pass to layer on: Roslyn's diff is authoritative
+        is_upgrade = current_sha == target_sha and current_depth == "fast" and not stale_fast
         _clear_deep_unavailable(writer, proj_id, target_sha)
         try:
             # A genuine same-commit fast->deep UPGRADE (tree-sitter just ran at this commit) must PRESERVE
@@ -193,7 +194,7 @@ def sync_at(
             # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
             unavailable = str(e)
             _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
-            if is_upgrade and not stale_fast:
+            if is_upgrade:
                 # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
                 # recompute -- so leave it rather than redo the whole pass on every resync.
                 return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
