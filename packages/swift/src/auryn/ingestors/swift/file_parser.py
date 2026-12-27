@@ -156,6 +156,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return prefix.child_by_field_name("target")
 
     def _receiver_key(target) -> str | None:
+        while target is not None and target.type == "prefix_expression":  # tree-sitter-swift < 0.7.4: `!x.m()`
+            target = _operator_operand(target)  # None for an implicit member (`.x`)
         if target is None:
             return None
         t = target.type
@@ -163,8 +165,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return "self"
         if t == "simple_identifier":
             return txt(target)
-        if t == "prefix_expression" and _operator_operand(target) is not None:  # tree-sitter-swift < 0.7.4: `!x.m()`
-            return _receiver_key(_operator_operand(target))
         if t == "navigation_expression":
             suffix = target.child_by_field_name("suffix")
             if suffix is not None:

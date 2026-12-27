@@ -217,6 +217,13 @@ def test_call_under_a_prefix_operator():
     assert ("failure", None) not in calls  # an implicit member (enum case), not a call to resolve
 
 
+def test_a_deep_prefix_chain_does_not_overflow():
+    """Thousands of stacked prefix operators are unwrapped in a loop, not by recursion."""
+    rf = _parse("func f() {\n    if " + "! " * 3000 + "x.m() {}\n}\n")
+    (f,) = rf.functions
+    assert ("m", "x") in {(c.name, c.receiver) for c in f.calls}
+
+
 def test_doc_comments():
     rf = _parse(
         """
