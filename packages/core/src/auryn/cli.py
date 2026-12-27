@@ -238,9 +238,11 @@ def mcp_serve(
     import threading
 
     from auryn.core import lifecycle
-    from auryn.core.project import default_graph_name, resolve_project_root
+    from auryn.core.project import default_graph_name, enter_editor_workspace, resolve_project_root
     from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
+
+    enter_editor_workspace()
 
     def refresh_hooks() -> None:
         with contextlib.suppress(Exception):  # best effort: it must never take the server down
@@ -350,6 +352,9 @@ def _render_impact(report: dict) -> None:
         click.echo("No graph symbols overlap the changed lines.")
         if report.get("unmapped_files"):
             click.echo("  unmapped files: " + ", ".join(report["unmapped_files"]))
+        _render_no_symbol_files(report)
+        for flag in report.get("flags", [])[1:]:  # the first says what the line above does
+            click.echo(click.style(f"  ⚠ {flag}", fg="yellow"))
         return
     imp = report["impact"]
     click.echo(f"Changed symbols: {', '.join(s['name'] for s in syms)}")
@@ -380,6 +385,12 @@ def _render_impact(report: dict) -> None:
         click.echo(click.style(f"  ⚠ {flag}", fg="yellow"))
     if report.get("unmapped_files"):
         click.echo("  unmapped files: " + ", ".join(report["unmapped_files"]))
+    _render_no_symbol_files(report)
+
+
+def _render_no_symbol_files(report: dict) -> None:
+    if report.get("no_symbol_files"):
+        click.echo("  only imports, comments or new code changed in: " + ", ".join(report["no_symbol_files"]))
 
 
 def _graph_of(folder) -> str:
@@ -457,7 +468,7 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offs
             f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
     graph = client.select_graph(graph_name)
     report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset,
-                                       repo=str(root))
+                                       repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
 
     if as_json:
         click.echo(_json.dumps(report, indent=2))
@@ -475,6 +486,11 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offs
     if fail_on != "none" and report.get("server_capped"):  # a gate can't pass on a partial blast radius
         click.echo("--fail-on: the server's result cap cut the impact reads, so the blast radius is "
                    "incomplete -- failing rather than passing on it.", err=True)
+        raise SystemExit(2)
+    if fail_on != "none" and report.get("stale_files"):  # nor on lines it couldn't match to the graph's
+        click.echo("--fail-on: the graph's version of " + ", ".join(report["stale_files"]) + " is unknown, so "
+                   "the blast radius may be incomplete -- failing rather than passing on it. Run `auryn sync`.",
+                   err=True)
         raise SystemExit(2)
 
 
@@ -672,7 +688,8 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
 
 @cli.command("install")
 @click.option("--backend", type=click.Choice(["local", "remote"]), default=None,
-              help="FalkorDB backend. Prompted for if omitted.")
+              help="FalkorDB backend. Prompted for if omitted. With local, falkordb-lite (its database) is "
+                   "installed now when it is missing.")
 @click.option("--host", default=None, help="Remote FalkorDB host (with --backend remote).")
 @click.option("--port", default=None, type=int, help="Remote FalkorDB port.")
 @click.option("--username", default=None, help="Remote FalkorDB username.")
@@ -692,17 +709,29 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--agents/--no-agents", "agents", default=True,
-              help="Register the MCP server (and the Claude Code and Codex hooks) with every detected agent, in each "
+              help="Register the MCP server (and the Claude Code, Codex, Copilot and Cursor hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
+@click.option("--index/--no-index", "index", default=None,
+              help="Index the git repository this command runs in, so the first agent session there starts "
+                   "with a graph (a repo that is already indexed is resynced). Prompted for if omitted "
+                   "(default: yes; no with --no-agents, and where there is no terminal to ask on).")
+@click.option("--wait/--no-wait", "wait", default=True,
+              help="Follow that index for up to a minute and show its progress, so the agent is opened "
+                   "once the repo has a graph. The index is a process of its own and runs on either way; "
+                   "--no-wait returns at once (for scripts).")
 @click.option("--yes", "-y", is_flag=True, default=False,
-              help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all prompts.")
+              help="Non-interactive: auto-select the backend (local unless --backend is given) and skip all "
+                   "prompts. Indexes the repository it runs in unless --no-index or --no-agents is given.")
 def install(backend, host, port, username, password, ssl, trigger, git_info, include_deps_global, agents_md, agents,
-            yes) -> None:
+            index, wait, yes) -> None:
     """Set up Auryn on this machine: choose a FalkorDB backend and register the MCP server
     with every detected agent (Claude Code, OpenAI Codex, Antigravity, GitHub Copilot, Cursor,
-    Windsurf, Gemini CLI), user-scoped. Writes only to ~/.auryn and the agent's own config —
-    never your repo. Re-runnable."""
+    Windsurf, Gemini CLI), user-scoped. Run inside a git repository, it also indexes that repo, so
+    the first agent session there starts with a graph (--no-index to skip): the index is a process
+    of its own, which install follows for up to a minute (--no-wait to return at once).
+    Writes only to ~/.auryn and the agent's own config; indexing a repo with the `commit` trigger
+    adds Auryn's resync block to that repo's git hooks. Re-runnable."""
     import tomllib
 
     from auryn.core import watcher
@@ -735,6 +764,19 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             "Collect full Git history and public GitHub issues, pull requests, releases, and tags?",
             default=saved.git_info_enabled,
         ) else "off")
+    repo = None if index is False else _repo_to_index()
+    plan = None if repo is None else _index_plan(repo)
+    unasked = False
+    if index is None:
+        # An install that leaves the agents alone (--no-agents: CI, a scratch home) indexes only
+        # when asked to: no agent session is being set up for the graph to be ready for. A repo
+        # that has a graph is resynced without a question, as a commit there would resync it.
+        index = agents and (plan is None or plan[0] == "resync" or yes)  # -y is a yes to the question
+        if agents and not index:  # a repo with no graph, and neither a yes nor a no so far
+            if _can_ask():
+                index = click.confirm(_index_question(repo, trigger), default=True)
+            else:  # options answered every other question: the install goes on as it did before
+                unasked = True
     was_git_info_enabled = load_config().git_info_enabled
     if agents and os.environ.get("AURYN_HOME"):
         # the agents' entries start `auryn mcp` without this AURYN_HOME: they'd read the default home
@@ -744,8 +786,6 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
     set_resync_trigger(trigger)
     watcher.ensure_watcher()  # `uninstall` stopped it, and kept the save-triggered repos on record
     set_git_info_enabled(git_info == "on")
-    if was_git_info_enabled and git_info == "off":
-        _purge_git_info_backend()
     if include_deps_global is not None:  # omitted -> keep the saved machine-wide default
         set_ingest_deps(include_deps_global == "on")
     # Semantic embeddings are always on (built in the background, off the ingest critical path) --
@@ -770,10 +810,686 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
         if any(a.name == "codex" and a.config_path for a in config.agents):  # its hooks were written
             click.echo("Codex skips new hooks until you approve them: open /hooks in Codex once and trust Auryn's two.")
-        click.echo("Restart your agent, then ask a structural question — it indexes the repo on first use.")
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
         click.echo(f"  claude mcp add -s user auryn -- {' '.join(default_server_command())}")
+    # Every answer is saved and every agent registered by now, so a download that fails or is
+    # stopped loses none of it.
+    has_database = chosen.mode != "local" or _install_local_database()
+    if was_git_info_enabled and git_info == "off" and has_database:
+        # The first thing in an install to open the database, so it comes after the fetch.
+        _purge_git_info_backend()
+    elif was_git_info_enabled and git_info == "off":
+        # Without the database nothing is purged now, and the setting is saved as off: a later
+        # install sees no change to act on. What stays, and what removes it, is said here. The
+        # next ingest of a graph removes what that graph still holds (ingest.py, where the
+        # setting is off).
+        click.echo("Git information is off from now on. What the local database's graphs already hold was not "
+                   "removed, as that needs the database: each graph loses it the next time it is indexed or "
+                   "resynced, and `auryn git-info disable` removes it from all of them at once.", err=True)
+    # Last, once every setting the index reads is saved (backend, trigger, Git information, deps).
+    state = None
+    new_backend = not _same_database(saved.backend, chosen)
+    if plan is not None and plan[0] == "resync" and new_backend:
+        # The repo's graph is in the database used before: this run builds it here from nothing,
+        # so it runs the deep pass too, as a first index leaves a graph. A plain `sync` is the
+        # freshness path: the fast pass alone, and no deep pass follows it.
+        plan = (plan[0], plan[1], ["sync", "--deep", "inline", plan[1]])
+    if index and plan is not None and plan[0] == "resync":
+        _set_up_trigger(plan[1])  # a first index does this itself, a `sync` doesn't
+    if index and plan is not None and not has_database:  # the run would only fail on the same package
+        from auryn.core.plugins import _shell_command
+
+        # A registered repo has its graph, in the database's file: what can't run is its resync.
+        # Unless this install changed the backend: that graph is in the database used before.
+        done = "resynced" if plan[0] == "resync" and not new_backend else "indexed"
+        _say(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
+             f"{_shell_command(['auryn', *plan[2]])}")
+    elif index and plan is not None:
+        state = _index_repo(repo, plan, wait, new_backend=new_backend)
+    elif index:
+        click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
+                   "`auryn ingest dir PATH`, or let your agent do it on first use.")
+    elif unasked:
+        _say(f"{repo} was not indexed: there is no terminal to ask on. Add --index to index it, "
+             "or let your agent do it on first use.")
+    if agents and config.agents:
+        click.echo({
+            None: "Open your agent in your repo and ask a structural question — it indexes the repo on first use.",
+            # The agent may not index it: a failed index can have registered the repo, and the
+            # session note then says that it has a graph.
+            "failed": "Index this repo first, as shown above. Then open your agent in it and ask a structural "
+                      "question.",
+            "building": "Once the index is done, open your agent in this repo and ask a structural question.",
+            "ready": "Open your agent in this repo and ask a structural question, for example: "
+                     '"Which functions in this repo are called from the most places?"',
+            "empty": "Open your agent in another repo and ask a structural question.",
+            # No question is answered before the database is there (see _install_local_database).
+            "no database": "Once the local database is installed, open your agent and ask a structural question.",
+        }[state if has_database else "no database"])
+        # An agent connects to its MCP servers when it starts: one that is open now has no Auryn yet.
+        keeps = " (Claude Code: `claude --continue` keeps the conversation)"
+        click.echo("If it is already open, close it and open it again"
+                   f"{keeps if any(a.name == 'claude-code' for a in config.agents) else ''}.")
+        if state and state != "failed":
+            click.echo("Another repo: run `auryn ingest dir .` in it, or let your agent index it on first use.")
+
+
+# How long `install` follows the index it started before leaving it to finish in the background (see
+# _index_repo): time for the first pass over a mid-size repo, and short enough that an `install -y`
+# run by a script or an agent ends well inside a two-minute command limit.
+_INDEX_WAIT_SECONDS = 60
+
+
+def _repo_to_index():
+    """The folder `install` offers to index, or None (see session_hook.work_tree)."""
+    from pathlib import Path
+
+    from auryn.core.session_hook import work_tree
+
+    try:
+        return work_tree(Path.cwd())
+    except Exception:  # noqa: BLE001 -- which repo to offer must never fail the install
+        return None  # no git here, a working directory that is gone, a path that can't be read
+
+
+def _can_ask() -> bool:
+    """Whether a question can be put to the user: the input is a terminal. A script, CI or an
+    agent's shell has none, and a prompt there would end the command (the end of the input reads
+    as an abort)."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):  # no input at all, or a closed one
+        return False
+
+
+def _index_plan(repo) -> tuple[str, str, list[str]]:
+    """What `install` runs to index `repo` (see lifecycle.index_command). A registry that can't
+    say whether the repo has a graph counts as "it has none": the index then makes one."""
+    from auryn.core import lifecycle
+
+    try:
+        return lifecycle.index_command(repo)
+    except Exception:  # noqa: BLE001 -- the install goes on; the index reports what is wrong
+        return "index", str(repo), ["ingest", "dir", str(repo)]
+
+
+def _same_database(one, other) -> bool:
+    """Whether two backends (app_config.Backend) are one database: both the local one, or the same
+    remote server by host and port. Credentials and TLS are how it is reached, not which it is."""
+    if one.mode != other.mode:
+        return False
+    return one.mode != "remote" or (one.host, one.port) == (other.host, other.port)
+
+
+_UV_TOOL = "falkordb-auryn"
+"""The name `uv tool install` keeps Auryn under: its tool folder's name, and the one requirement in
+the receipt of a plain install by name."""
+
+_UV_VERIFIED = (0, 12, 14)
+"""The oldest uv that the command of _uv_tool_command has been run on. An older uv is not asked
+to run it."""
+
+_UV_SETTINGS_ALLOWED = frozenset({"UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR",
+                                  "UV_OFFLINE", "UV_PYTHON_DOWNLOADS", "UV_NO_PROGRESS"})
+"""uv's environment variables that leave what a command installs as it is: where uv keeps its
+tools, launchers, cache and Pythons, and whether it may download or show progress. With any other
+UV_ variable set, uv is not asked (see _uv_tool_command)."""
+
+_UV_MACHINE_SETTINGS = ("/etc/xdg/uv/uv.toml", "/etc/uv/uv.toml")
+"""The files the machine's own settings for uv may be in, besides the folders XDG_CONFIG_DIRS
+names: under the folder that variable stands for when it is not set, and uv's own (see
+_uv_has_settings)."""
+
+
+def _database_extra_applies() -> bool:
+    """Whether the `embedded` extra installs falkordb-lite on this platform: the extra's own marker
+    (packages/core/pyproject.toml). Anywhere else the extra installs nothing."""
+    import platform
+
+    return sys.platform == "linux" or (sys.platform == "darwin" and platform.machine() == "arm64")
+
+
+def _auryn_version() -> str | None:
+    """The version of Auryn's own package as it is installed now, or None where there is none to
+    read: a source tree on PYTHONPATH, or a package that is gone."""
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(_UV_TOOL)
+    except Exception:  # noqa: BLE001 -- not installed, or metadata that cannot be read: no version either way
+        return None
+
+
+def _uv_runs_in() -> str:
+    """The folder uv is run in for the tool Auryn runs from: the root of its file system. `uv python
+    find` answers for the folder it runs in: a version file or a uv setting there, or in a folder
+    above it, changes its answer, and a `uv tool` command goes by neither. At the root no
+    project's file is in the way, whatever the project `install` was run in, or the user's home
+    above the tool's folder, holds. A version the user pinned for every project still counts
+    there: with one that is not the tool's, uv is not asked."""
+    from pathlib import Path
+
+    return Path(sys.prefix).anchor
+
+
+def _uv_has_settings() -> bool:
+    """Whether uv has settings of the user's or the machine's that a `uv tool` command goes by: an
+    environment variable of uv's that may change what a command installs (any but
+    _UV_SETTINGS_ALLOWED: UV_PYTHON, UV_CONSTRAINT, an index), or a uv.toml for the user or the
+    machine. A command run under them may do more than the same command does without.
+
+    A file that can't be told to be absent counts as there: one in a folder that can't be
+    searched, and one under a folder named by a relative path, which uv may look for in another
+    place than this does, or nowhere."""
+    if any(name.startswith("UV_") and name not in _UV_SETTINGS_ALLOWED for name in os.environ):
+        return True
+    user = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    machine = [folder for folder in os.environ.get("XDG_CONFIG_DIRS", "").split(os.pathsep) if folder]
+    for file in (*(os.path.join(folder, "uv", "uv.toml") for folder in (user, *machine)), *_UV_MACHINE_SETTINGS):
+        if not os.path.isabs(file):
+            return True
+        try:
+            os.stat(file)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # it is not there
+        except OSError:
+            pass  # a folder that can't be searched: nothing says the file is not there
+        return True
+    return False
+
+
+def _uv_says(*args: str) -> str | None:
+    """The one line uv answers a question about itself with (`uv tool dir`, `uv python find`), or
+    None when it fails. Asked where the command that follows is run too (_uv_runs_in)."""
+    import subprocess
+
+    # uv answers these at once; one that hangs is not waited for
+    result = subprocess.run(["uv", *args], cwd=_uv_runs_in(), capture_output=True, text=True, errors="replace",
+                            stdin=subprocess.DEVNULL, timeout=30)
+    answer = result.stdout.strip()
+    return answer if result.returncode == 0 and answer and "\n" not in answer else None
+
+
+def _uv_tool_command() -> list[str] | None:
+    """The uv command that adds the local database to the tool Auryn runs from, where Auryn is a
+    plain `uv tool install falkordb-auryn`; None anywhere else. It installs the same tool with its
+    `embedded` extra, which puts falkordb-lite on the tool's own list of requirements (its receipt):
+    `uv tool upgrade` then keeps it, where it removes a package that is in the tool's environment
+    and not on that list.
+
+    The command is one that changes nothing else about this install. The tool's folder must be the
+    one `uv tool dir` names, and its launchers must be in the one folder uv writes launchers to
+    now (`uv tool dir --bin`): uv writes them anew on every install. The receipt must hold the one
+    requirement by name and nothing a second `uv tool install` would drop or replace: a version, a
+    source, an extra, a constraint, an option, or a key or table that is not known here (a newer
+    uv's). The command names the Python the receipt names, and none where the receipt names none:
+    uv writes the one a command names into the receipt, and drops the one a command leaves out.
+
+    uv removes a tool's environment and builds it anew when the Python a command asks for is not
+    the one the environment was built on, and a build that fails then leaves no tool at all. So the
+    Python uv finds, asked in the command's own words, must be the environment's. UV_PYTHON asks
+    for a Python on a `uv tool install` that names none, and `uv python find` does not tell: it is
+    one of the settings under which uv is not asked at all (_uv_has_settings). Neither is a uv
+    older than the oldest this was run on (_UV_VERIFIED). A receipt that can't be read, or an
+    answer uv does not give, is no match."""
+    import shutil
+    import subprocess
+    import tomllib
+    from pathlib import Path
+
+    if not shutil.which("uv") or not _database_extra_applies():
+        return None
+    folder, python = Path(sys.prefix), f"{sys.version_info.major}.{sys.version_info.minor}"
+    try:
+        if _uv_has_settings():
+            return None
+        with open(folder / "uv-receipt.toml", "rb") as file:
+            receipt = tomllib.load(file)
+        tool = receipt["tool"]
+        named = tool.get("python")  # the Python the tool was installed with, where the command named one
+        launchers = {Path(entry["install-path"]).parent.resolve() for entry in tool["entrypoints"]}
+        if (tool["requirements"] != [{"name": _UV_TOOL}] or named not in (None, python) or len(launchers) != 1
+                or set(receipt) != {"tool"} or set(tool) - {"requirements", "python", "entrypoints"}):
+            return None
+        version = re.match(r"uv (\d+)\.(\d+)\.(\d+)", _uv_says("--version") or "")
+        if version is None or tuple(map(int, version.groups())) < _UV_VERIFIED:
+            return None
+        tools = _uv_says("tool", "dir")
+        if tools is None or Path(tools).resolve() / _UV_TOOL != folder.resolve():
+            return None
+        writes_to = _uv_says("tool", "dir", "--bin")
+        if writes_to is None or Path(writes_to).resolve() not in launchers:
+            return None
+        found = _uv_says("python", "find", "--system", *([python] if named else []))
+        if found is None or not os.path.samefile(found, sys.executable):
+            return None
+    except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None  # RuntimeError: a path that links back to itself (Path.resolve)
+    return ["uv", "tool", "install", *(["--python", python] if named else []), f"{_UV_TOOL}[embedded]"]
+
+
+def _uv_failure(result) -> str:
+    """Why a uv command failed, in a few words: its exit code and what it named as the error (its
+    last line, where it named none)."""
+    said = [line.strip() for line in (result.stderr or result.stdout).strip().splitlines()]
+    error = next((line.removeprefix("error:").strip() for line in said if line.startswith("error:")),
+                 said[-1] if said else "")
+    return f"exit code {result.returncode}" + (f": {error[:200]}" if error else "")
+
+
+def _add_database_to_uv_tool(command: list[str], module: str) -> str | None:
+    """Run `command` (_uv_tool_command's) and import `module`, the database's, in this process.
+    Returns None once it is importable, else why it is not, in a few words.
+
+    uv keeps what the environment holds at its version, Auryn included. Should Auryn's own version
+    have changed all the same, this process is the old one: a line asks for `install` to be run
+    again. Should Auryn's package be gone from where this process loads it, nothing here can go on:
+    the command ends with an error. Where uv failed, that names the command that installs Auryn
+    again, which is `command` itself; where it did not, uv built the tool anew, and `install` is
+    to be run again."""
+    import importlib
+    import subprocess
+
+    from auryn.core.plugins import _shell_command
+
+    before = _auryn_version()
+    try:
+        result = subprocess.run(command, cwd=_uv_runs_in(), capture_output=True, text=True, errors="replace",
+                                stdin=subprocess.DEVNULL)
+    except OSError as e:  # uv itself could not be run
+        return str(e)
+    importlib.invalidate_caches()
+    after = _auryn_version()
+    if before and not after and result.returncode == 0:
+        raise click.ClickException("uv built the Auryn tool anew, and this run is of the one it replaced. Run "
+                                   "`auryn install` again, so that the new one finishes the setup.")
+    if before and not after:
+        raise click.ClickException(f"uv removed Auryn itself from its tool ({_uv_failure(result)}). "
+                                   f"Install it again:  {_shell_command(command)}")
+    if before and after != before:
+        click.echo(f"uv also changed Auryn itself, from version {before} to {after}. Run `auryn install` again, so "
+                   "that the new version finishes the setup.", err=True)
+    if result.returncode != 0:
+        return _uv_failure(result)
+    try:
+        importlib.import_module(module)
+    except ImportError:
+        return "it still cannot be imported"
+    return None
+
+
+def _uv_added_database(module: str) -> bool:
+    """Whether uv added the local database to the tool Auryn runs from (_uv_tool_command), with the
+    lines that say what is done. False where uv is not asked, or could not add it: the installer's
+    own fetch is what is left."""
+    command = _uv_tool_command()
+    if command is None:
+        return False
+    click.echo("Adding the local database (falkordb-lite) to the Auryn tool, so that `uv tool upgrade` keeps it ...")
+    failed = _add_database_to_uv_tool(command, module)
+    if failed is None:
+        click.echo("Installed the local database.")
+        return True
+    click.echo(f"uv could not add it to the tool ({failed}).", err=True)
+    return False
+
+
+def _install_by_hand(*packages: str) -> tuple[str, bool]:
+    """The command that installs `packages` into the environment Auryn runs from, for the user to run,
+    and whether Auryn has nothing to run it with itself."""
+    import importlib.util
+
+    from auryn.core import plugins
+
+    command = plugins._install_command(*packages)  # the installer's own
+    # With no uv on PATH that command is pip's, and an environment uv made (`uv tool install`) has no
+    # pip: nothing here can install the packages, and by hand only uv's command can.
+    no_installer = command[0] == sys.executable and importlib.util.find_spec("pip") is None
+    if no_installer:
+        command = ["uv", "pip", "install", "--python", sys.executable,
+                   *(["--system"] if sys.prefix == sys.base_prefix else []), *packages]  # as _install_command's
+    return plugins._shell_command(command), no_installer
+
+
+def _install_local_database() -> bool:
+    """Install falkordb-lite, the local backend's database, when it is missing, for `install`. It is
+    a package of its own, otherwise fetched on first use (graph_client.open_embedded) by the
+    detached local server, which the index or an agent's first question starts: a download that
+    shows nowhere. Here the same installer fetches it in front of the user.
+
+    Where Auryn is a plain uv tool, uv adds it to the tool instead (_uv_added_database), so that an
+    upgrade of the tool keeps it. The installer's own fetch is what is left where uv is not asked,
+    or fails.
+
+    Returns False when the package is still missing afterwards: the fetch failed, was stopped, is
+    turned off (AURYN_AUTO_INSTALL=0), or has nothing to run with. The command that installs it by
+    hand has been printed by then. None of these fails the install, which has saved every answer
+    by now."""
+    import importlib
+
+    from auryn.core import graph_client, plugins
+
+    module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
+    try:
+        importlib.import_module(module)
+        return True
+    except ImportError:  # not installed (the same test as plugins.ensure_importable's)
+        pass
+    command, no_installer = _install_by_hand(package)
+    by_hand = f"Install it yourself:  {command}"
+    if not plugins.auto_install_enabled(None):
+        click.echo("The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn "
+                   f"from installing it. {by_hand}", err=True)
+        return False
+    if no_installer:
+        click.echo("The local database (falkordb-lite) is not installed, and Auryn has nothing to install it "
+                   f"with: uv was not found on PATH, and this Python has no pip. {by_hand}", err=True)
+        return False
+
+    def stopped() -> bool:
+        _show_progress(None)  # clears the ^C a terminal has shown
+        click.echo(f"Stopped: the local database (falkordb-lite) is not installed. {by_hand}", err=True)
+        return False
+
+    try:
+        if _uv_added_database(module):
+            return True
+    except KeyboardInterrupt:  # uv was stopped with it
+        return stopped()
+    click.echo("Installing the local database (falkordb-lite): a download ...")
+    try:
+        plugins.ensure_importable(module, package)
+    except KeyboardInterrupt:  # the installer was stopped with it
+        return stopped()
+    except ImportError:  # the installer failed, and has logged its own error (plugins._run_install)
+        click.echo(f"Could not install the local database (falkordb-lite). {by_hand}", err=True)
+        return False
+    except OSError as e:  # the installer itself could not be run (e.g. a broken uv launcher)
+        click.echo(f"Could not run the installer for the local database (falkordb-lite): {e}. {by_hand}", err=True)
+        return False
+    click.echo("Installed the local database.")
+    return True
+
+
+def _index_question(repo, trigger: str) -> str:
+    """The yes/no question `install` asks before it indexes `repo`: what a yes does there, which
+    depends on the resync trigger the index will wire."""
+    also = {
+        "commit": " and adds Auryn's resync block to the repo's git hooks",
+        "save": "; a background watcher then resyncs it when its files change",
+        "manual": "",
+    }[trigger]
+    return _plain(f"Index this repo now ({repo})? It builds the repo's code graph{also}.")
+
+
+def _set_up_trigger(folder: str) -> None:
+    """Set up the resync trigger of the repo registered at `folder` for `install`, and say what was
+    done, in the words its first index used. A hook that can't be written doesn't fail the install."""
+    from auryn.core import lifecycle
+    from auryn.core.plugins import _shell_command
+
+    try:
+        _echo_trigger(lifecycle.set_up_trigger(folder))
+    except Exception as e:  # noqa: BLE001 -- the agents are registered, and the resync can still run
+        _say(f"Could not set up the resync trigger of {folder} ({type(e).__name__}: {e}). "
+             f"Resync it by hand:  {_shell_command(['auryn', 'sync', folder])}", err=True)
+
+
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+"""The characters a terminal acts on rather than shows: the C0 and C1 control characters and DEL.
+ESC, which opens an escape sequence, is one of them."""
+
+
+def _plain(text: str) -> str:
+    """`text` with nothing in it that a terminal acts on: its control characters removed, a tab
+    made a space. What `install` echoes from an index's log goes through this, and so does each line
+    of its own that names the repo (_say): a file's or a folder's name can hold an escape sequence."""
+    return _CONTROL_CHARACTERS.sub("", text.replace("\t", " "))
+
+
+def _say(line: str, err: bool = False) -> None:
+    """Echo a `line` of `install`'s own that names the repo, or a command to run on it (see _plain)."""
+    click.echo(_plain(line), err=err)
+
+
+def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str:
+    """Start the index `plan` (see _index_plan) of `repo` for `install`, follow it when `wait`, and
+    say how it went. Returns "ready" when an agent session started now finds the repo's graph,
+    "empty" when the index found nothing to put in one, "building" when it was left before its end
+    was seen, and "failed" when an index failed or couldn't be started, with the command to run by
+    hand: the install itself has succeeded by now, so this never raises.
+
+    `new_backend` says this install changed the backend. The registry is the machine's and a graph
+    is the database's, so a registered repo's graph is then in the database used before: its resync
+    builds the graph in this one (with its deep pass: `install` asks for that in the plan), and is
+    followed and summed up like a first index."""
+    import time
+
+    from auryn.core import lifecycle
+    from auryn.core.home import index_log_path
+    from auryn.core.plugins import _shell_command
+
+    what, folder, args = plan
+    resync = what == "resync" and not new_backend  # of a graph that is in this database
+    command = _shell_command(["auryn", *args])
+    again = f"Run it again with:  {command}"
+    try:
+        started = lifecycle.index_in_background(args)
+    except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
+        _say(f"Could not start {'resyncing' if resync else 'indexing'} {folder} "
+             f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
+        return "ready" if resync else "failed"  # a repo whose graph is here has it, resynced or not
+    log = index_log_path()
+    if resync:
+        _say(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
+        return "ready"
+    # The run's own last line in the log (see lifecycle.index_in_background): an earlier run's end
+    # is in the same log, and a run that died says nothing more itself.
+    watch = (f"It is done when the log ({log}) shows `{started.mark} done`; "
+             f"if it shows `{started.mark} failed`, run it again with:  {command}")
+    if not wait:
+        _say(f"Indexing {folder} in the background. {watch}")
+        return "building"
+    _say(f"Indexing {folder} ...")
+    lines: list[str] = []
+    began = time.monotonic()
+
+    def progress(new: list[str]) -> None:
+        plain = [_plain(line) for line in new]  # every line that is echoed, live or at the end, is one of these
+        lines.extend(line for line in plain if line.strip() and not line.startswith("--- "))  # not the run's marks
+        # A log line is "TIME LEVEL [logger] message" (see logging_config): the message is the news.
+        _show_progress(f"  {time.monotonic() - began:.0f} s  " + (lines[-1].split("] ", 1)[-1] if lines else ""))
+
+    code = None
+    try:
+        code = started.follow(_INDEX_WAIT_SECONDS, progress)
+        _show_progress(None)
+        if code is not None:
+            return _index_ended(repo, folder, lines, code, time.monotonic() - began, again,
+                                registered_before=what == "resync")
+    except KeyboardInterrupt:  # in the wait, or in the summary after it: the install is done either way
+        _show_progress(None)
+        _say(("Stopped waiting: the index goes on in the background. " if code is None
+              else "Stopped before the summary: the index has ended. ") + watch)
+        return "building"
+    _say(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {watch}")
+    return "building"
+
+
+def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float, again: str,
+                 registered_before: bool = False) -> str:
+    """Say how the index of `repo` that `install` followed to its end went, from its output in
+    `lines`. Returns "ready" when it left the repo with a graph, "empty" when it found nothing to
+    index, "failed" when it failed before that or had no plugin for any of the repo's files.
+
+    An index registers the repo as its last step, so the registration says it got there. A repo
+    that was registered before the run (`registered_before`: its graph is being built in another
+    database) has that sign already: there the sign is the run's report, printed once the graph
+    is written.
+
+    Neither sign says that anything was indexed. A run that found no file to index, or in which
+    every language's pass failed, still prints its report and registers the repo (`ingest dir`
+    wires the trigger before it exits): a failed run that left the graph empty is a failed index.
+    A first index that left it empty doesn't leave the repo registered (_unregister_empty)."""
+    from pathlib import Path
+
+    from auryn.core import session_hook
+
+    try:
+        indexed = session_hook.registered_graph(repo) is not None
+    except Exception:  # noqa: BLE001 -- as unreadable as when the plan was made
+        indexed = False
+    reported = any(line.startswith("Totals:") for line in lines)
+    if registered_before:
+        indexed = indexed and reported
+    empty = (reported or code) and _left_graph_empty(Path(folder), lines)
+    unregistered = empty and not registered_before and _unregister_empty(folder)
+    if code and empty:  # every language's pass failed: no graph was built
+        indexed = False
+    if not indexed:
+        _echo_index_failure(f"Indexing {folder}", code, lines, again)
+        return "failed"
+    # By the folder that was indexed: from a linked worktree that is its main checkout (see
+    # lifecycle.index_command), the folder the line before the wait named.
+    name = Path(folder).name
+    missing = _missing_plugins(folder) if empty else []
+    if missing:  # not installed by the index: auto-install is off, or it failed, or the run was a `sync`
+        by_hand, _ = _install_by_hand(*map(_at_core_version, missing))
+        _say(f"Nothing was indexed in {name}: its files need a plugin that is not installed "
+             f"({', '.join(missing)}). Install it yourself:  {by_hand}", err=True)
+        _say(again, err=True)
+    else:
+        _say(f"Nothing to index in {name}: no files in a language Auryn can read." if empty
+             else _indexed_line(Path(folder), lines, seconds))
+    # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
+    # to), which it prints after its totals. An install that asked no question has not said it yet.
+    totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
+    for line in [] if unregistered else lines[totals + 1:]:
+        if line.startswith(("Resync on ", "(")):
+            click.echo(line)
+    if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
+        _echo_index_failure("Part of the index", code, lines, again)
+    return "failed" if missing else "empty" if empty else "ready"
+
+
+def _unregister_empty(folder: str) -> bool:
+    """Take back what a first index that left the graph empty did to the repo at `folder`: its registration,
+    which tells every new session that the repo has a graph, and the resync block in its git hooks. Once
+    the repo has code, a session is asked to build its graph. Returns whether that was done."""
+    from auryn.core import lifecycle
+    from auryn.core.app_config import unregister_repo
+
+    try:
+        lifecycle.unwire_commit_hooks(folder)
+        unregister_repo(folder)
+        return True
+    except Exception:  # noqa: BLE001 -- registered as `ingest dir` leaves it; the install must not fail
+        return False
+
+
+def _echo_index_failure(what: str, code: int, lines: list[str], again: str) -> None:
+    """Say that `what` failed and why, from the index's output in `lines`, and the command to run again.
+
+    A run that printed its report names every language that failed there, or whose deep pass did,
+    ahead of the totals and of last lines that only point up to them. One that died before its
+    report ends with its error."""
+    from auryn.core.home import index_log_path
+
+    failed = [line for line in lines if _REPORT_LANGUAGE_FAILED.match(line)]
+    _say(f"{what} failed (exit code {code}). {'What failed, from' if failed else 'The end of'} its log "
+         f"({index_log_path()}):", err=True)
+    for line in failed or lines[-3:]:
+        click.echo(f"  {line}", err=True)
+    _say(again, err=True)
+
+
+def _at_core_version(package: str) -> str:
+    """The requirement for the plugin `package` at the installed core's version, which a release ships
+    every plugin at: a plugin doesn't say itself which core it needs (see plugins.install_plugin)."""
+    import importlib.metadata
+
+    try:
+        return f"{package}=={importlib.metadata.version('auryn-core')}"
+    except Exception:  # noqa: BLE001 -- a source tree on PYTHONPATH: there is no version to name
+        return package
+
+
+def _missing_plugins(folder: str) -> list[str]:
+    """The language plugins an index of `folder` went without (ingest.missing_plugins): an empty list
+    also when that can't be told."""
+    from auryn.core.ingest import missing_plugins
+
+    try:
+        return missing_plugins(folder)
+    except Exception:  # noqa: BLE001 -- a detail of the closing lines must never fail the install
+        return []
+
+
+def _left_graph_empty(repo, lines: list[str]) -> bool:
+    """Whether the index of `repo` that ended with the output `lines` left nothing to ask about: a
+    repo of documents, or of a language Auryn doesn't know. Its report then has no language, or
+    only ones without a file of theirs (a YAML file that is no Kubernetes manifest, say). An index
+    that found its graph up to date reports no file either: there the graph itself says whether it
+    is empty, and one that can't be read is not called so."""
+    if _files_in_report(lines):
+        return False
+    return not _report_has_language(lines) or _count_in_graph(repo, "MATCH (n)") == 0
+
+
+def _show_progress(text: str | None) -> None:
+    """Rewrite the terminal's current line with `text`, or clear it (None): the live line of a wait
+    that shows what it is waiting on. Does nothing when the output is not a terminal, so a pipe or a
+    captured log gets whole lines only."""
+    import shutil
+
+    if not sys.stdout.isatty():
+        return
+    width = shutil.get_terminal_size().columns - 1
+    click.echo("\r" + (text or "")[:width].ljust(width) + ("\r" if text is None else ""), nl=False)
+
+
+def _indexed_line(repo, lines: list[str], seconds: float) -> str:
+    """The line `install` ends a finished index of `repo` with: what was indexed, in numbers that
+    are the repo's own. The files per language come from the ingest's report in `lines` (its
+    output), the functions and methods from the graph an agent session will read. A number that
+    can't be had is left out, never guessed."""
+    from pathlib import Path
+
+    files = sorted(_files_in_report(lines).items(), key=lambda item: -item[1])
+    parts = [f"{count:,} {language} file{'' if count == 1 else 's'}" for language, count in files[:3]]
+    if len(files) > 3:
+        parts.append(f"{len(files) - 3} more kind{'' if len(files) == 4 else 's'} of file")
+    functions = _functions_in_graph(repo)
+    if functions:
+        parts.append("1 function" if functions == 1 else f"{functions:,} functions and methods")
+    return f"Indexed {Path(repo).name} in {seconds:.0f} s" + (": " + ", ".join(parts) if parts else "") + "."
+
+
+def _functions_in_graph(repo) -> int | None:
+    """How many functions and methods the code of the indexed repo at `repo` defines, by its graph
+    (see _count_in_graph). The placeholders the graph keeps for symbols defined outside it
+    (graph_queries.is_external) are Function and Method nodes too, and are not counted."""
+    return _count_in_graph(repo, "MATCH (n) WHERE (n:Function OR n:Method) AND coalesce(n.resolved, true) "
+                                 "AND NOT n.id STARTS WITH 'extern://'")
+
+
+def _count_in_graph(repo, match: str) -> int | None:
+    """How many nodes `match`, a Cypher clause that names them `n`, finds in the graph of the
+    indexed repo at `repo`. None when the graph can't be read, or holds other repos too (the count
+    would be theirs as well)."""
+    from auryn.core import graph_queries, session_hook
+
+    try:
+        name = session_hook.graph_name_for(repo)
+        if name is None:
+            return None
+        graph = connect(dataclasses.replace(_resolve_connection(None, None, None, None, False), graph_name=name))
+        if len({r["repo_uri"] for r in graph_queries.repositories(graph)}) > 1:
+            return None
+        return graph.ro_query(f"{match} RETURN count(n)").result_set[0][0]
+    except Exception:  # noqa: BLE001 -- a detail of the closing line must never fail the install
+        return None
 
 
 @cli.command("uninstall")
@@ -2249,12 +2965,18 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
-    from auryn.core.home import resync_log_path
 
     status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger, filters=filters)
     if not status["registered"]:
         click.echo(f"({status['note']})")
         return
+    _echo_trigger(status)
+
+
+def _echo_trigger(status: dict) -> None:
+    """Say what lifecycle.set_up_trigger did, from the status dict it returned."""
+    from auryn.core.home import resync_log_path
+
     if status["trigger"] == "commit":
         if status.get("hooks_installed"):
             click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
@@ -2479,6 +3201,8 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
         if ds == "error" or lang["language"] in bg_failed:
             deep_failed.append(lang["language"])
             line += "  [deep: FAILED -> shallow]"
+            if lang.get("deep_error"):  # not known here for a background pass
+                line += "  " + _plain(" ".join(lang["deep_error"].split()))
         elif ds and ds != "inline":  # inline success is the norm; surface async/background/off/skipped
             line += f"  [deep: {ds}]"
         click.echo(line)
@@ -2514,6 +3238,27 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
             fg="red", err=True,
         )
     return errored + deep_failed
+
+
+_REPORT_LANGUAGE_FILES = re.compile(r"^  (\S+): nodes \+.*\((\d+) parsed, (\d+) cached\)")
+_REPORT_LANGUAGE_FAILED = re.compile(r"^  \S+: (ERROR |nodes \+.*\[deep: FAILED)")
+
+
+def _files_in_report(lines) -> dict[str, int]:
+    """Each language's file count (parsed plus cached) in the lines _echo_ingest_report printed, for
+    a reader that has only an ingest's output: `install`, following the index it started."""
+    files: dict[str, int] = {}
+    for line in lines:
+        found = _REPORT_LANGUAGE_FILES.match(line)
+        if found and int(found[2]) + int(found[3]):
+            files[found[1]] = int(found[2]) + int(found[3])
+    return files
+
+
+def _report_has_language(lines) -> bool:
+    """Whether the report in `lines` (see _files_in_report) holds a language whose pass got
+    through: a line of counts, where a pass that failed has a line with its error."""
+    return any(_REPORT_LANGUAGE_FILES.match(line) for line in lines)
 
 
 # Repeatable allow/deny filters (folders + file types), shared by `dir` and `repo`. Directory
@@ -2943,10 +3688,10 @@ def hook_group() -> None:
 
 
 @hook_group.command("session-start")
-@click.option("--agent", type=click.Choice(["codex"]), default=None,
+@click.option("--agent", type=click.Choice(["codex", "copilot", "cursor"]), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_session_start(agent) -> None:
-    """Claude Code and Codex SessionStart hook: print a short rule naming the `ask` tool when this repo has
+    """SessionStart hook of Claude Code, Codex, Copilot and Cursor: print a short rule naming the `ask` tool when this repo has
     a code graph; print nothing otherwise. Always exits 0."""
     from auryn.core.session_hook import main
 
@@ -2954,10 +3699,10 @@ def hook_session_start(agent) -> None:
 
 
 @hook_group.command("pre-tool-use")
-@click.option("--agent", type=click.Choice(["codex"]), default=None,
+@click.option("--agent", type=click.Choice(["codex", "copilot", "cursor"]), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_pre_tool_use(agent) -> None:
-    """Claude Code and Codex PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+    """PreToolUse hook of Claude Code, Codex, Copilot and Cursor: on an agent's first Grep/Glob/grep/rg/find that names a symbol
     or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
     from auryn.core.nudge_hook import main
 

@@ -407,7 +407,52 @@ def test_an_unnamed_array_parameter_keeps_its_size_and_has_no_name():
 
 
 def test_each_declarator_of_a_field_declaration_is_a_field_of_its_own_type():
-    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; };")
+    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; "
+                "int d = /* why */ 4; int e /* why */ = /* a */ /* b */ 5; };")
     assert [(f.name, f.type) for f in rf.types[0].fields] == [
         ("first", "Wide&"), ("second", "Wide&"), ("p", "Wide*"), ("q", "Wide*"),
-        ("a", "const int"), ("b", "const int"), ("c", "int")]
+        ("a", "const int"), ("b", "const int"), ("c", "int"), ("d", "int"), ("e", "int")]
+
+
+def test_an_array_parameter_has_one_type_however_it_is_spaced_or_named():
+    rf = _parse(
+        """
+        void f(void (*cb)(int [3], Wide *[2], Box<int>[2]), int [4], int (&)[5], int [2][3]);
+        void f(void (*cb)(int[3], Wide *[2], Box<int> [2]), int[4], int (&)[5], int[2][3]);
+        void f(void (*cb)(int values[3], Wide *w[2], Box<int> b[2]), int v[4], int (&r)[5], int m[2][3]) {}
+        """
+    )
+    assert {tuple(p.type for p in f.params) for f in rf.functions} == {
+        ("void (*)(int [3], Wide *[2], Box<int> [2])", "int [4]", "int (&)[5]", "int [2][3]")}
+
+
+def test_a_member_that_points_to_a_function_is_a_field_not_a_method():
+    rf = _parse(
+        """
+        struct S {
+            void (*cp)(int count);
+            void (&cb)(int);
+            int (*done)(Wide& w) = nullptr, *raw;
+            void (*table[3])(int);
+            int (Owner::*pm)(int);
+            int (*(*nested)(int))(char);
+            int value, size() const;
+            void plain(int);
+            void (f)(int);
+            void (*getFn())(int);
+            Wide& ref(int (*cmp)(int));
+        };
+        """
+    )
+    (s,) = rf.types
+    assert [(f.name, f.type) for f in s.fields] == [
+        ("cp", "void (*)(int)"), ("cb", "void (&)(int)"), ("done", "int (*)(Wide&)"), ("raw", "int *"),
+        ("table", "void (*[3])(int)"), ("pm", "int (Owner::*)(int)"), ("nested", "int (*(*)(int))(char)"),
+        ("value", "int")]
+    assert [m.name for m in s.methods] == ["size", "plain", "f", "getFn", "ref"]
+
+
+def test_a_bit_fields_width_is_no_type_and_no_name():
+    rf = _parse("struct S { int a : N, : N, b; unsigned : N; std::uint8_t c : N, d : 2; ns::Kind e : 3; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("a", "int"), ("b", "int"), ("c", "std::uint8_t"), ("d", "std::uint8_t"), ("e", "ns::Kind")]
