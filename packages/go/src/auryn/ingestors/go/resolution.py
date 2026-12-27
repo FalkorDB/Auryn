@@ -363,6 +363,11 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
     funcs_by_id: dict[str, list[_Func]] = defaultdict(list)
     for f in funcs:
         funcs_by_id[f.func_id].append(f)
+    refs: dict[str, set[str]] = defaultdict(set)  # one node for all definitions of an id: the refs of each
+    for t in types:
+        refs[t.type_id] |= _type_refs(t, resolver)
+    for f in funcs:
+        refs[f.func_id] |= _func_unresolved_refs(f, resolver)
 
     # -- pass 1: nodes + structural edges (landing nodes for pass 2) ------------------------
     # Dedup NODES by id (keep first; files are sorted, so the winner is order-INDEPENDENT). A symbol
@@ -381,15 +386,11 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "GoGraphIndex | No
         return True
 
     for t in types:
-        for it in _emit_type(t, project_id, _type_unresolved_refs(t, resolver)):
+        for it in _emit_type(t, project_id, refs[t.type_id]):
             if _once(it):
                 yield it
     for f in funcs:
-        refs: set[str] = set()
-        if (f.label, f.func_id) not in seen_nodes:  # one node for all its definitions: the refs of each
-            for definition in funcs_by_id[f.func_id]:
-                refs |= _func_unresolved_refs(definition, resolver)
-        for it in _emit_func(f, project_id, refs):
+        for it in _emit_func(f, project_id, refs[f.func_id]):
             if _once(it):
                 yield it
     for rf in raw_files:
@@ -508,10 +509,12 @@ def _type_ref_key(ref: str, from_import_path: str, import_paths: dict, r: _Resol
     return ref_key(ip, name) if ip else None
 
 
-def _type_unresolved_refs(t: _Type, r: _Resolver) -> set[str]:
+def _type_refs(t: _Type, r: _Resolver) -> set[str]:
+    """The project types this type embeds or its fields name, defined or not: the dependency edge starts
+    at the Field, which no file DEFINES, so removing the type it names doesn't lead the resync back here
+    to record it then."""
     refs = [*t.raw.embeds, *(ref for f in t.raw.fields for ref in f.type_refs)]
-    keys = {_type_ref_key(ref, t.import_path, t.import_paths, r) for ref in refs
-            if ref not in t.raw.type_parameters and r.resolve_type_ref(ref, t.import_path, t.import_paths) is None}
+    keys = {_type_ref_key(ref, t.import_path, t.import_paths, r) for ref in refs if ref not in t.raw.type_parameters}
     return keys - {None}
 
 
@@ -532,7 +535,7 @@ def _func_unresolved_refs(f: _Func, r: _Resolver) -> set[str]:
     calls += [(route.handler_receiver, route.handler_name) for route in f.raw.routes
               if route.handler_name and (route.handler_receiver is None or route.handler_receiver in member_types)]
     for receiver, name in calls:
-        if receiver is None:
+        if receiver is None:  # a local's name too (`cb()` on a parameter): _resolve_call binds it alike
             ip = None if name in _BUILTIN_TYPES else f.import_path  # `string(b)` is a conversion
         elif receiver in member_types:
             target = r.resolve_type_ref(member_types[receiver], f.import_path, f.import_paths)
@@ -550,9 +553,9 @@ def _func_unresolved_refs(f: _Func, r: _Resolver) -> set[str]:
 
 # -- pass 1 emitters -----------------------------------------------------------------------
 
-def _emit_type(t: _Type, project_id: str, unresolved: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
+def _emit_type(t: _Type, project_id: str, refs: set[str] = frozenset()) -> Iterator[GraphNode | GraphEdge]:
     pid = ids.package_id(project_id, t.pkg_dir)
-    yield GraphNode(t.kind, {"id": t.type_id}, {**_type_props(t), RESOLUTION_REFS: resolution_refs_value(unresolved)})
+    yield GraphNode(t.kind, {"id": t.type_id}, {**_type_props(t), RESOLUTION_REFS: resolution_refs_value(refs)})
     yield GraphEdge("HAS_TYPE", "Package", {"id": pid}, t.kind, {"id": t.type_id})
     yield GraphEdge("DEFINED_IN", t.kind, {"id": t.type_id}, "File", {"id": t.file_id})
     # File→entity provenance (ADR 0005): the per-file ownership handle the delta-sync engine scopes
