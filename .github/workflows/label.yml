@@ -91,10 +91,21 @@ jobs:
               const docsOnly = files.length > 0 && files.length < 3000 && paths.every(p => /\.(md|markdown|mdx|rst)$|^docs\//i.test(p));
               if (docsOnly) labels.add("documentation");
 
-              // `external`: an author outside FalkorDB
+              // `external`: an author outside FalkorDB. This workflow's token sees a member whose
+              // FalkorDB membership is private as CONTRIBUTOR, so an author with write access to the
+              // repository counts as inside too. If that can't be read, no `external`.
               if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(pr.author_association)
-                  && pr.user.type !== "Bot")
-                labels.add("external");
+                  && pr.user.type !== "Bot") {
+                let inside = true;
+                try {
+                  const { data } = await github.rest.repos.getCollaboratorPermissionLevel(
+                    { owner, repo, username: pr.user.login });
+                  inside = ["admin", "maintain", "write"].includes(data.permission);
+                } catch (e) {
+                  inside = e.status !== 404;  // 404: not a collaborator at all
+                }
+                if (!inside) labels.add("external");
+              }
 
               const current = new Set(pr.labels.map(l => l.name));
               const add = [...labels].filter(l => have.has(l) && !current.has(l));

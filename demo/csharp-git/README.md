@@ -49,7 +49,7 @@ Syncing to commit 3/3 (Introduce dedicated request/response DTOs)...
   Widget is currently labeled: Class
 ```
 
-A few things worth poking at directly in the [viewer](../../README.md#viewing-ingested-graphs)
+A few things worth poking at directly in the [viewer](../../README.md#see-the-graph-yourself)
 or via Cypher once it's open:
 
 - **The `Widget` node keeps the same id across all three commits** -- it's the

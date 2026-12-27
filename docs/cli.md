@@ -563,11 +563,19 @@ timeout = 1800                           # seconds per test class
 It builds each project (`dotnet build`, with the `dotnet` on `PATH`), lists its tests
 (`--list-tests`), then runs **each test class alone**, in a process of its own (`dotnet exec` of the
 built application with `--filter-class`, the project's own `TestingPlatformCommandLineArguments` and
-`args`), with a JUnit report (`--report-xunit-junit`). Before the runs, a small instrumenter of
-Auryn's (Mono.Cecil, built once with the project's SDK into `~/.auryn/cache/dotnet`) rewrites the
-project's assemblies that have symbols (a `.pdb`) and sources in the repository so that each method
-notes that it ran; a startup hook (`DOTNET_STARTUP_HOOKS`) writes which, when the process ends, its
-child processes too. The assemblies are put back afterwards. A test is a **class**, by its file:
+`args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
+[`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
+the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
+symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS) and covers
+optimized builds too. Each class
+then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
+is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
+same lines, but writing it took a recording 3.5 times as long as Auryn's former instrumenter, against
+1.6 times with XML: each report lists every method of every assembly instrumented. No attribute
+excludes a method (the tool's defaults leave out `[ExcludeFromCodeCoverage]`, `[DebuggerNonUserCode]`
+and generated code). The tool is the `dotnet-coverage` on
+`PATH`, else a pinned version that `dotnet tool install` puts in `~/.auryn/cache/dotnet-coverage` once.
+The assemblies are put back afterwards. A test is a **class**, by its file:
 `test/Foo.Tests/BarTest.cs::BarTest` (`::Outer::Inner` for a nested class; a partial class by the
 file named after it). Its coverage is everything its process ran: its fixtures, and what the process
 sets up once (a cache, a singleton), so no other class's order matters. A test method an abstract

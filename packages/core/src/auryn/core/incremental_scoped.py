@@ -860,10 +860,11 @@ def incremental_sync_authored(
         for nid, lbl in gone:
             if lbl in spec.linkable_labels:
                 linkable.setdefault(lbl, []).append(nid)
+        nested = writer._nested_projects(proj_id) if linkable else ()
         demoted = [
             lk for lbl, nids in linkable.items()
-            for nid in sorted(referenced_from_outside(writer, proj_id, lbl, nids, spec.child_sep))
-            for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep)] if lk
+            for nid in sorted(referenced_from_outside(writer, proj_id, lbl, nids, spec.child_sep, nested))
+            for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep, nested)] if lk
         ]
         demoted += release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         _delete_by_id(writer, [nid for nid, _ in gone] + gone_children)
