@@ -858,6 +858,18 @@ def test_copilot_keeps_the_users_hooks_in_our_file(tmp_path, monkeypatch):
     assert json.loads(path.read_text()) == theirs
 
 
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_copilot_uninstall_cleans_the_file_a_linked_hooks_file_points_to(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    target = tmp_path / "dotfiles.json"
+    target.write_text("{}")
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(target)
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))
+    assert path.is_symlink() and "auryn" not in target.read_text()
+
+
 def test_copilot_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch):
     cp = _copilot(tmp_path, monkeypatch)
     reg = cp.register(["/py", "-m", "auryn", "mcp"])
