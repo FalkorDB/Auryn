@@ -277,6 +277,7 @@ def _emit_type(e: _Entry) -> Iterator[GraphNode | GraphEdge]:
         "attributes": list(rt.attributes),
         "type_parameters": list(rt.type_parameters),
         "is_final": "final" in rt.modifiers,
+        "is_actor": rt.is_actor,
         "source": rt.source,
         "doc": rt.doc,
         "line_start": rt.line_start,

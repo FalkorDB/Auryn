@@ -11,7 +11,7 @@ import textwrap
 import git
 import pytest
 
-from auryn.core import ingest, test_impact
+from auryn.core import coverage_graph, ingest, test_impact
 from auryn.core.graph_client import GraphWriter
 
 LIB = '''\
@@ -193,6 +193,25 @@ def test_a_function_reached_only_as_a_handed_on_value_selects_but_stays_flagged(
     sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::test_area"]
     assert "handed on as a value" in sel.tests["pkg/tests/test_lib.py::test_area"][0]
+    assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
+
+
+def test_a_python_callback_selects_the_tests_of_the_function_handing_it_on(graph, tmp_path):
+    """`area` passes new `twice` to `apply`: the Python ingestor's own reference edge selects
+    test_area, and `twice` stays flagged."""
+    root, repo = _repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE)
+    new = (LIB.replace("return helper(w) * h", "return apply(twice, helper(w)) * h")
+           + "\n\ndef twice(x):\n    return 2 * x\n\n\ndef apply(fn, x):\n    return fn(x)\n")
+    (root / "pkg" / "lib.py").write_text(new)
+    repo.git.add(A=True)
+    repo.index.commit("hand twice on", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    n = len(LIB.splitlines())
+    sel = test_impact.select_tests(graph, {"pkg/lib.py": [(n + 1, n + 4)]})  # twice only
+    assert {t: set(why) for t, why in sel.tests.items()} == {
+        "pkg/tests/test_lib.py::test_area": {"may reach twice (handed on as a value)"}}
     assert [u.rsplit(".", 1)[-1] for u in sel.uncovered] == ["twice(x)"]
 
 
@@ -531,6 +550,230 @@ def test_inert_lines_follow_each_languages_syntax():
     assert sorted(inert_lines("a.c", c)) == [2, 3, 4, 5, 7]
     java = '@SuppressWarnings("unchecked")\n@Override\n@SuppressWarnings({"a",\n   "b"})\nvoid f() {}\n'
     assert sorted(inert_lines("A.java", java)) == [1, 3, 4, 6]
+    pyx = (
+        "# cython: boundscheck=False\n"
+        '"""Module\n'
+        'doc."""\n'
+        "# a comment\n"
+        'cdef extern from "x.h":\n'
+        '    """\n'
+        "    #define X 1\n"
+        '    """\n'
+        "cdef class A:\n"
+        '    """doc"""\n'
+        "    cdef double[:] f(self, double[:] x) except *:\n"
+        "        # a comment\n"
+        '        r"""doc\n'
+        "\n"
+        '        more"""\n'
+        '        s = """\n'
+        "        # not a comment\n"
+        '        """\n'
+        '        """not a docstring"""\n'
+        "cpdef g(a,\n"
+        "        b):\n"
+        '    "doc"; h()\n'
+        "def k():\n"
+        '    f"{h()}"\n'
+    )
+    assert sorted(inert_lines("a.pyx", pyx)) == [2, 3, 4, 10, 12, 13, 14, 15, 25]
+    pxd = '# distutils: language = c++\n# comment\n"""doc"""\ncdef inline int f(int x):\n    """doc"""\n    return x\n'
+    assert sorted(inert_lines("a.pxd", pxd)) == [2, 3, 5, 7]
+    tcl = (
+        "# a comment\n"
+        "proc f {a} {\n"
+        "    # a comment\n"
+        "    if {$a} {\n"
+        "        # a comment\n"
+        "    } elseif {\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "    foo a \\\n"
+        "        # an argument\n"
+        "}\n"
+        "set colors {\n"
+        "    #fff white\n"
+        "}\n"
+        "switch $x {\n"
+        "    # a pattern\n"
+        "}\n"
+        'puts "[f "a"]\n'
+        "# text\n"
+        '"\n'
+        "# continued \\\n"
+        "still the comment\n"
+        "# a brace } counts\n"
+        "set y 1 ;# code beside it\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 3, 5, 25]
+    tcl = (
+        "namespace eval n {\n"
+        "    # a comment\n"
+        "    foreach x [list {a} \"b\" \\] ] {\n"
+        "        # a comment\n"
+        "    }\n"
+        "    foreach x {*}{\n"
+        "        # not a comment\n"
+        "    } {}\n"
+        "}\n"
+        "proc f {} {\n"
+        "    # never closed\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [2, 4, 12]
+    tcl = (
+        "# a comment\n"
+        "set x [\n"
+        '    # say "hi\n'
+        "    list a]\n"
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [1, 8]
+    tcl = (
+        "foreach a {1} b {\n"
+        "    # a list\n"
+        "} {\n"
+        "    # a comment\n"
+        "}\n"
+        "namespace eval n {list a} {\n"
+        "    # joined to the word before: an argument\n"
+        "}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+    tcl = (
+        'set x [string trim {"a} \\ "]\n'
+        'puts "]\n'
+        "# text\n"
+        '"\n'
+        "# a comment\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [5, 6]
+    tcl = (
+        "foreach a 1 {b\n"
+        "    # a variable\n"
+        "} {1 2} {\n"
+        "    # a comment\n"
+        "} ;# the last word\n"
+        "namespace eval n {\n"
+        "    # joined to the next word\n"
+        "} {list a}\n"
+    )
+    assert sorted(inert_lines("a.tcl", tcl)) == [4, 9]
+
+
+def test_a_tcl_variable_name_holding_blanks_leaves_the_rest_as_code():
+    """`${...}` names any text: read as words, one with a `#` line or a space in it would make a
+    comment of a line that is not."""
+    from auryn.core.test_impact import inert_lines
+
+    lines = "set {\n# one\n} 1\nset {\n# two\n} 2\nputs ${\n# one\n}\n"
+    spaced = "set {my list} {1 2}\nforeach p ${my list} color {\n#fff\n} {\nputs $color\n}\n"
+    assert [sorted(inert_lines("a.tcl", tcl)) for tcl in (lines, spaced)] == [[10], [7]]
+
+
+def test_a_cython_docstring_or_tcl_comment_edit_is_documentation_not_code():
+    from auryn.core.test_impact import code_changes
+
+    def changes(path, old, new):
+        docs = set()
+        n = next(k for k, (a, b) in enumerate(zip(old, new)) if a != b)
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n + 1} +{n + 1} @@\n-{old[n]}\n+{new[n]}\n"
+        return code_changes(diff, lambda p: "\n".join(old), lambda p: "\n".join(new), docs), docs
+
+    for path in ("a.pyx", "a.pxd"):
+        head, body = "cdef inline int f(int x):", "    return x"
+        assert changes(path, [head, '    """a"""', body], [head, '    """b"""', body]) == ({}, {path})
+        # a directive is code, also without the file's text
+        old, new = ["# cython: cdivision=True"], ["# cython: cdivision=False"]
+        assert changes(path, old, new) == ({path: [(1, 1)]}, set())
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old[0]}\n+{new[0]}\n"
+        assert code_changes(diff, lambda p: None, lambda p: None) == {path: [(1, 1)]}
+    assert changes("a.tcl", ["proc f {} {", "    # a", "}"], ["proc f {} {", "    # b", "}"]) == ({}, {"a.tcl"})
+    assert changes("a.tcl", ["set l {", "    # a", "}"], ["set l {", "    # b", "}"]) == ({"a.tcl": [(2, 2)]}, set())
+
+
+def test_an_encoding_line_is_code_where_python_reads_one():
+    from auryn.core.test_impact import code_changes, inert_lines
+
+    for line in ("# coding: utf-8", "# -*- coding: latin-1 -*-", "# vim: set fileencoding=utf-8 :"):
+        for path in ("a.py", "a.pyx", "a.pxd"):
+            assert sorted(inert_lines(path, f"{line}\n# a comment\n{line}\n")) == [2, 3, 4], path
+            assert sorted(inert_lines(path, f"# a comment\n{line}\n{line}\n")) == [1, 3, 4], path
+            assert sorted(inert_lines(path, f"{line}\n{line}\n")) == [3], path
+            assert sorted(inert_lines(path, "# a coding style\n")) == [1, 2], path
+    # also without the file's text
+    for path, n, changed in ((p, n, n <= 2) for p in ("a.py", "a.pyx", "a.pxd") for n in (1, 2, 3)):
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -{n} +{n} @@\n-# coding: utf-8\n+# coding: latin-1\n"
+        docs = set()
+        assert code_changes(diff, lambda p: None, lambda p: None, docs) == ({path: [(n, n)]} if changed else {})
+        assert docs == (set() if changed else {path})
+
+
+def test_a_comment_that_moves_an_encoding_line_is_code():
+    from auryn.core.test_impact import code_changes
+
+    # a comment inserted above a line-2 declaration pushes it to line 3, where Python and Cython no longer read it
+    for path in ("a.py", "a.pyx", "a.pxd"):
+        old = "#!/usr/bin/env python\n# -*- coding: latin-1 -*-\nx = 1\n"
+        new = "# a comment\n" + old
+        diff = f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+# a comment\n"
+        assert code_changes(diff, {path: old}.get, {path: new}.get) == {path: [(1, 1)]}, path
+        # the declaration stays where it is read: still only a comment
+        old2 = "# -*- coding: latin-1 -*-\n#\nx = 1\n"
+        new2 = "# -*- coding: latin-1 -*-\n# a comment\nx = 1\n"
+        diff2 = f"--- a/{path}\n+++ b/{path}\n@@ -2 +2 @@\n-#\n+# a comment\n"
+        assert code_changes(diff2, {path: old2}.get, {path: new2}.get) == {}, path
+
+
+def test_a_tcl_builtin_the_file_redefines_takes_data():
+    from auryn.core.test_impact import inert_lines
+
+    calls = {"catch": "catch {", "try": "try {", "if": "if {$a} {", "while": "while {$a} {",
+             "for": "for {} {$a} {} {", "foreach": "foreach a $b {", "lmap": "lmap a $b {",
+             "namespace": "namespace eval n {"}
+    for name, call in calls.items():
+        use = f"{call}\n    # one\n}}\n"
+        for definition in (name, f"::n::{name}", f"ns::{name}", f"{{{name}}}", f'"::{name}"'):
+            tcl = f"proc {definition} args {{\n    # a comment\n}}\n{use}"
+            assert sorted(inert_lines("a.tcl", tcl)) == [2, 7], definition
+        for other in (f"{name}_all", f"{name}-all", f"{name}::all", f"my{name}"):
+            tcl = f"proc {other} args {{\n    # a comment\n}}\n{use}"
+            assert sorted(inert_lines("a.tcl", tcl)) == [2, 5, 7], other
+
+
+def test_a_tcl_builtin_an_alias_or_rename_redefines_takes_data():
+    from auryn.core.test_impact import inert_lines
+
+    use = "catch {\n    # one\n}\n"
+    for name in ("catch", "::catch", "{catch}", "{::catch}", '"catch"'):
+        for definition in (f"interp alias {{}} {name} {{}} sink", f"interp alias {{}} \\\n    {name} {{}} sink",
+                           f"interp alias {{ }} {name} {{}} sink", f'interp alias " " {name} {{}} sink',
+                           f"rename sink {name}", f"rename ::sink {name}", f"rename {{sink}} {name}",
+                           f"rename sink \\\n    {name}", f"rename sink {name};"):
+            at = definition.count("\n") + 3  # the `#` line
+            assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [at + 2], definition
+    for definition in ("interp alias {} other {} sink", "interp alias {} catch_all {} sink",
+                       "interp alias {} other {} catch", "rename sink other", "rename sink ::other",
+                       "rename sink catch-all"):
+        assert sorted(inert_lines("a.tcl", f"{definition}\n{use}")) == [3, 5], definition
+
+
+def test_a_parenthesized_cython_docstring_is_documentation():
+    from auryn.core.test_impact import inert_lines
+
+    docstrings = ('("doc")', '(("doc"))', '(r"doc" "more")', '(\n    "doc"  # a note\n    "more"\n    )')
+    code = ('f("doc")', '("a")("b")', '"a"("b")', '"a"()', 's = ("doc")', '("doc",)', '("a", "b")', '(f"{h()}")',
+            '(b"doc")', '("a" b"b")', "()", '("doc"); h()', '("doc") + s', '("doc").strip()')
+    for path in ("a.pyx", "a.pxd"):
+        for body in docstrings:
+            end = 2 + body.count("\n")
+            text = f"cdef inline int f(int x):\n    {body}\n    return x\n"
+            assert sorted(inert_lines(path, text)) == [*range(2, end + 1), end + 2], body
+            assert sorted(inert_lines(path, f"{body}\n")) == list(range(1, end + 1)), body
+        for body in code:
+            assert sorted(inert_lines(path, f"def f():\n    {body}\n")) == [3], body
+        assert sorted(inert_lines(path, 'cdef extern from "x.h":\n    ("int x;")\n')) == [3]
 
 
 def test_lint_attribute_change_is_not_code_but_derive_is():
@@ -1124,8 +1367,8 @@ def test_a_commit_resync_snapshots_only_the_changed_files_coverage(graph, tmp_pa
     (root / "pkg" / "lib.py").write_text(LIB + "\n\ndef extra():\n    return 3\n")
     repo.git.commit("-am", "extra", author="T <t@example.com>")
     seen = []
-    real = test_impact.snapshot_coverage
-    monkeypatch.setattr(test_impact, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    real = coverage_graph.snapshot_coverage
+    monkeypatch.setattr(coverage_graph, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
     ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
     assert seen == [{"pkg/lib.py"}]
     assert _covers(graph) == before
@@ -1246,7 +1489,7 @@ def test_the_snapshot_lifts_the_result_size_cap_first(graph, tmp_path, monkeypat
     _ingest(graph, root)
     test_impact.ingest_coverage(graph, COVERAGE)
     calls = []
-    monkeypatch.setattr(test_impact, "lift_resultset_cap", lambda g: calls.append(g))
+    monkeypatch.setattr(coverage_graph, "lift_resultset_cap", lambda g: calls.append(g))
     test_impact.snapshot_coverage(graph, set())
     assert calls == []
     assert test_impact.snapshot_coverage(graph, {"pkg/lib.py"}).edges and calls == [graph]
@@ -1999,6 +2242,226 @@ def test_a_fully_qualified_junit_annotation_marks_a_test():
     assert not test_impact._jvm_test_annotated(["Override"]) and not test_impact._jvm_test_annotated(None)
 
 
+# -- C# (the dotnet runner): a test is its class, `path::Class` ------------------------------------
+CS_LIB = """\
+namespace Ex;
+
+public static class Lib
+{
+    public static int Twice(int x)
+    {
+        return x * 2;
+    }
+
+    public static int Other(int x)
+    {
+        return x;
+    }
+}
+"""
+CS_BASE = """\
+namespace Ex.Tests;
+
+public abstract class BaseTest
+{
+    [Fact]
+    public void Inherited()
+    {
+        Lib.Twice(1);
+    }
+
+    [ConditionalFact]
+    public void OnWindows()
+    {
+        Lib.Other(1);
+    }
+}
+"""
+CS_TESTS = """\
+namespace Ex.Tests;
+
+public class LibTest : BaseTest
+{
+    [Fact]
+    public void Doubles()
+    {
+        Lib.Twice(2);
+    }
+
+    void Helper()
+    {
+    }
+
+    public class Inner
+    {
+        [Theory]
+        public void Deep(int x)
+        {
+            Lib.Twice(x);
+        }
+    }
+}
+"""
+CS_IDS = {
+    "tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}, "tests/BaseTest.cs": {8}},
+    "tests/LibTest.cs::LibTest::Inner": {"src/Lib.cs": {7}, "tests/LibTest.cs": {20}},
+}
+
+
+def _cs_repo(tmp_path, base=CS_BASE, tests=CS_TESTS):
+    root = tmp_path / "csproj"
+    for rel, text in {"src/Lib.cs": CS_LIB, "tests/BaseTest.cs": base, "tests/LibTest.cs": tests}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def _lines_of(text: str, *words: str) -> tuple[int, int]:
+    at = [i + 1 for i, ln in enumerate(text.splitlines()) if any(w in ln for w in words)]
+    return at[0] - 1, at[-1] + 1
+
+
+def test_csharp_ids_resolve_to_test_classes(graph, tmp_path):
+    """A C# test is recorded per class: its id is the class's, nested ones by their chain, and the
+    class node is the test."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    rep = test_impact.ingest_coverage(graph, CS_IDS)
+    assert rep.unresolved == []
+    tests = dict(graph.query("MATCH (t {is_test: true}) RETURN t.name, t.test_ids").result_set)
+    assert tests == {"LibTest": ["tests/LibTest.cs::LibTest"], "Inner": ["tests/LibTest.cs::LibTest::Inner"]}
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(7, 7)]}, str(root))
+    assert sorted(sel.tests) == sorted(CS_IDS)
+    assert not test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root)).tests  # Other: no test ran it
+    # any edit to a test class runs it, a helper of its included
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [(11, 12)]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_new_csharp_test_selects_its_class_and_a_base_class_test_its_subclasses(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    added = CS_TESTS.replace("    void Helper()\n    {\n    }\n",
+                             "    void Helper()\n    {\n    }\n\n    [Fact]\n    public void Triples()\n    {\n"
+                             "        Lib.Other(3);\n    }\n")
+    base = CS_BASE.replace("    [ConditionalFact]", "    [SkippableTheory]\n    public void Added(int x)\n    {\n"
+                           "        Lib.Other(x);\n    }\n\n    [ConditionalFact]")
+    (root / "tests/LibTest.cs").write_text(added)
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [_lines_of(added, "Triples")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+    # a test the abstract base adds runs under each subclass, never as the base's own (it runs none)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "Added")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_csharp_base_test_the_recording_never_ran_still_selects_its_subclasses(graph, tmp_path):
+    """A test filtered out where the recording ran (a platform's) has no coverage, yet may run in
+    another job: an edit to it selects the classes that run it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [(_lines_of(CS_BASE, "Lib.Other")[0] + 1,) * 2]},
+                                   str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest"]
+
+
+def test_a_new_constructor_of_a_csharp_base_test_class_sets_up_its_subclasses(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, CS_IDS)
+    base = CS_BASE.replace("{\n    [Fact]", "{\n    protected BaseTest()\n    {\n        Lib.Other(0);\n    }\n\n    [Fact]", 1)
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "protected BaseTest", "Lib.Other(0)")]},
+                                   str(root))
+    assert "tests/LibTest.cs::LibTest" in sel.tests
+
+
+CS_SETUP_BASE = """\
+namespace Ex.Tests;
+
+public abstract class BaseTest
+{
+}
+"""
+CS_CONCRETE = """\
+namespace Ex.Tests;
+
+public class LibTest : BaseTest
+{
+    [Fact]
+    public void Doubles()
+    {
+        Lib.Twice(2);
+    }
+}
+
+public class MoreTest : LibTest
+{
+}
+"""
+
+
+def test_a_new_constructor_of_a_setup_only_csharp_base_class_sets_up_its_subclasses(graph, tmp_path):
+    """A base class with no test of its own, so no coverage edge: its new constructor still runs
+    before every test of each class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = CS_SETUP_BASE.replace("{\n}", "{\n    protected BaseTest()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "protected BaseTest", "Lib.Other(0)")]},
+                                   str(root))
+    assert "tests/LibTest.cs::LibTest" in sel.tests  # (with the file's other tests)
+
+
+def test_a_csharp_constructor_named_like_a_test_is_setup_not_a_test(graph, tmp_path):
+    pytest.importorskip("auryn.ingestors.csharp")
+    base_src = CS_SETUP_BASE.replace("BaseTest", "TestBase")
+    root = _cs_repo(tmp_path, base=base_src, tests=CS_CONCRETE.replace(": BaseTest", ": TestBase"))
+    (root / "tests/BaseTest.cs").unlink()
+    (root / "tests/TestBase.cs").write_text(base_src)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = base_src.replace("{\n}", "{\n    protected TestBase()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/TestBase.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/TestBase.cs": [_lines_of(base, "protected TestBase", "Lib.Other(0)")]},
+                                   str(root))
+    assert {"tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"} <= set(sel.tests)
+
+
+def test_a_new_test_of_a_csharp_test_class_another_extends_selects_both(graph, tmp_path):
+    """A concrete test class is also a base class: a test it adds runs under the class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE, tests=CS_CONCRETE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    added = CS_CONCRETE.replace("        Lib.Twice(2);\n    }\n", "        Lib.Twice(2);\n    }\n\n    [Fact]\n"
+                                "    public void Triples()\n    {\n        Lib.Other(3);\n    }\n", 1)
+    (root / "tests/LibTest.cs").write_text(added)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [_lines_of(added, "Triples", "Lib.Other(3)")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"]
+
+
+def test_xunit_kinds_of_fact_are_test_attributes():
+    assert test_impact._jvm_test_annotated(["Fact"]) and test_impact._jvm_test_annotated(["Xunit.TheoryAttribute"])
+    assert test_impact._jvm_test_annotated(["ConditionalFact"]) and test_impact._jvm_test_annotated(["TestMethod"])
+    assert not test_impact._jvm_test_annotated(["Obsolete", "InlineData"])
+
+
 JAVA_INIT = """\
 package org.ex;
 
@@ -2588,6 +3051,33 @@ def test_a_deleted_fixture_under_tests_still_selects_its_folder(graph, tmp_path)
         return None if path.endswith("graph.csv") or not f.is_file() else f.read_text()
     sel = test_impact.select_tests(graph, {"pkg/tests/data/graph.csv": [(1, 1)]}, source_root=head)
     assert sorted(sel.tests) == ["pkg/tests/test_lib.py::TestShapes::test_perimeter", "pkg/tests/test_lib.py::test_area"]
+
+
+def test_a_deleted_test_module_the_resync_took_runs_nothing_for_it(graph, tmp_path):
+    """The pytest analogue of a deleted declared test file: the resync took the module's nodes and
+    marked its tests lost. Its path is no test by name once its code is gone from the graph, but
+    the mark says it was one: nothing runs for it -- not its folder's other tests."""
+    root, repo = _repo(tmp_path)
+    other = root / "pkg" / "tests" / "test_other.py"
+    other.write_text("from pkg.lib import area\n\n\ndef test_other():\n    assert area(1, 1) == 2\n\n\n"
+                     "def test_unmeasured():\n    assert True\n")
+    _commit(repo, "another test module")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {**COVERAGE, "pkg/tests/test_other.py::test_other": {"pkg/lib.py": {2}}})
+    other.unlink()
+    _commit(repo, "delete it")
+    _ingest(graph, root)
+
+    def head(path):  # the change's new side: the module is gone
+        f = root / path
+        return f.read_text() if f.is_file() else None
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head)
+    assert sel.tests == {} and sel.run_all == []
+    assert list(sel.removed_tests) == ["pkg/tests/test_other.py::test_other"]
+    # the mark names only the test coverage saw; a stale list names the other too: neither runs
+    stale = [*COVERAGE, "pkg/tests/test_other.py::test_other", "pkg/tests/test_other.py::test_unmeasured"]
+    sel = test_impact.select_tests(graph, {"pkg/tests/test_other.py": [(1, 9)]}, source_root=head, test_list=stale)
+    assert sel.tests == {} and sel.run_all == []
 
 
 def test_a_deleted_test_named_fixture_with_no_code_still_selects_its_folder(graph, tmp_path):
@@ -3382,3 +3872,26 @@ def test_test_files_named_in_bytes_that_are_not_utf8_never_reach_a_query(graph):
     names = ["tests/test_caf\udce9.py", "src/Caf\udce9Test.java"]
     assert test_impact._tests_in_files(graph, {}, names) == []
     assert test_impact.jvm_inherited_test_ids(graph, names[1:]) == []
+
+
+def test_supertypes_walk_a_diamond_once_and_stop_at_the_depth(graph, monkeypatch):
+    """Each type once, by level: a variable-length match enumerates every path through a hierarchy
+    of interfaces, which diamonds multiply (seen on a C# repository: minutes per changed file)."""
+    graph.query("CREATE (:Entity:Class {id: 'K'}), (:Entity:Interface {id: 'A'}), (:Entity:Interface {id: 'B'}), "
+                "(:Entity:Interface {id: 'C'}), (:Entity:Class {id: 'D'})")
+    for a, b in [("K", "A"), ("K", "B"), ("A", "C"), ("B", "C"), ("K", "D"), ("D", "A")]:
+        rel = "EXTENDS" if b == "D" else "IMPLEMENTS"
+        graph.query(f"MATCH (x {{id: '{a}'}}), (y {{id: '{b}'}}) CREATE (x)-[:{rel}]->(y)")
+    asked = []
+    real = test_impact._rows
+
+    def rows(g, query, ids, *a, **k):
+        asked.append((query, list(ids)))
+        return real(g, query, ids, *a, **k)
+
+    monkeypatch.setattr(test_impact, "_rows", rows)
+    assert test_impact._supertypes(graph, ["K", "A"]) == {"K": {"A", "B", "C", "D"}, "A": {"C"}}
+    assert all("*" not in q for q, _ in asked)  # one hop per query
+    expanded = [i for _, ids in asked for i in ids]
+    assert sorted(expanded) == sorted(set(expanded)) == ["A", "B", "C", "D", "K"]  # each type once
+    assert test_impact._supertypes(graph, ["K"], depth=1) == {"K": {"A", "B", "D"}}

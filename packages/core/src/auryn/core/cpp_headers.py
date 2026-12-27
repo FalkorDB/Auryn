@@ -18,7 +18,10 @@ and an incremental resync.
 
 from __future__ import annotations
 
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 
 # Comments and string/char literals are stripped BEFORE sniffing -- otherwise `::` in a doc comment
 # (`transport.c::foo()`), a `printf("%s::%s")`, or the word "namespace"/"operator" in prose all
@@ -82,11 +85,12 @@ def cpp_header_paths(source, target_sha: str, excluded_dir_names: set[str]) -> f
     """The `.h` paths at `target_sha` whose content is C++ (so they belong to the C++ ingestor, not C).
     Reads each header blob once; used by the ingestion orchestrator's language detection. Each ingestor's
     own walk re-applies `is_cpp_header_blob` to the blob it already reads, so no shared state is needed."""
+    from auryn.core.local_source import read_blob_or_skip  # local: keep this module import-light
+
     out: set[str] = set()
     for path, blob_sha in source.list_files(target_sha, HEADER_SUFFIX, excluded_dir_names):
-        try:
-            if is_cpp_header_blob(source.read_blob(blob_sha)):
-                out.add(path)
-        except Exception:
-            continue  # unreadable blob -> leave with C (the conservative default)
+        # unreadable blob -> leave with C (the conservative default); a changed one aborts the run
+        raw = read_blob_or_skip(source, blob_sha, path, log=logger, what="header", note="left with C")
+        if raw is not None and is_cpp_header_blob(raw):
+            out.add(path)
     return frozenset(out)

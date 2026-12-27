@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.k8s.build import build_graph
 from auryn.ingestors.k8s.file_parser import parse_source
@@ -56,12 +57,11 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     files = []
     for path, blob_sha in sorted(seen.items()):
-        try:
-            blob = source.read_blob(blob_sha)
-        except Exception:
-            # KNOWN LIMITATION (tier-wide): a failed read drops the file from the target, so the
-            # recompute REMOVES its prior nodes -- no keep-last-good like the tree-sitter ingestors.
-            logger.warning("failed to read manifest %s (its nodes are removed this sync)", path, exc_info=True)
+        # KNOWN LIMITATION (tier-wide): a failed read drops the file from the target, so the
+        # recompute REMOVES its prior nodes -- no keep-last-good like the tree-sitter ingestors.
+        blob = read_blob_or_skip(source, blob_sha, path, log=logger, what="manifest",
+                                 note="its nodes are removed this sync")
+        if blob is None:
             continue
         # Cheap byte pre-check: a k8s manifest has both `apiVersion` and `kind`. Skips the YAML parse
         # for the many non-manifest `*.yaml` files in a repo (CI configs, OpenAPI specs, ...).
@@ -84,7 +84,8 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
 
     def make_target():
         # Project node LAST, so commit_sha isn't stamped on a partial graph (see compose git_sync).
-        return itertools.chain(build_graph(files, proj_id), [project_node])
+        # The last manifest went: no Project either, as in a first ingest (stream_apply deletes it last).
+        return itertools.chain(build_graph(files, proj_id), [project_node] if files else [])
 
     stats, _r, _p = stream_apply(writer, proj_id, OWNED_LABELS, make_target)
     elapsed = time.monotonic() - started

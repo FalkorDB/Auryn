@@ -123,3 +123,48 @@ def test_typescript_has_error_but_recoverable_updates_on_resync(falkordb_connect
     finally:
         drop(g)
         drop(f)
+
+
+def test_python_broken_root_initializer_preserves_last_good(falkordb_connection, tmp_path):
+    # The checkout root is itself a package. Any change to its `__init__.py` re-emits every file;
+    # a save that breaks the root initializer itself must still keep its last-good subgraph.
+    repo = GitRepo.init(tmp_path / "pyroot").write({
+        "__init__.py": "def exported():\n    return 1\n",
+        "caller.py": "from . import exported\n\n\ndef call_root():\n    return exported()\n",
+    })
+    repo.commit("v1")
+    _roundtrip(falkordb_connection, repo, "__init__.py", "def exported()\n    return 1\n",
+               "def exported():\n    return 2\n\n\ndef added():\n    return 3\n", "brk_pyroot", "python")
+
+
+def test_python_root_initializer_edit_keeps_a_broken_siblings_last_good(falkordb_connection, tmp_path):
+    # A valid edit to the root `__init__.py` re-emits every file -- but a sibling that is broken at
+    # the time keeps its last-good subgraph, and the save that fixes it equals a full recompute.
+    repo = GitRepo.init(tmp_path / "pysib").write({
+        "__init__.py": "def exported():\n    return 1\n",
+        "util.py": "def helper(x):\n    return x + 1\n",
+        "caller.py": "from . import exported\nfrom .util import helper\n\n\ndef run():\n    return exported() + helper(1)\n",
+    })
+    repo.commit("v1")
+    g = fresh_graph(falkordb_connection, "brk_sib")
+    try:
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        (repo.root / "util.py").write_text(PY_BROKEN)
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        (repo.root / "__init__.py").write_text("def exported():\n    return 2\n")
+        report = ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        assert "util.py" in _lang(report, "python").result.broken_files
+        assert g.ro_query(
+            "MATCH (:Function {name: 'run'})-[:CALLS]->(t:Function) RETURN t.name ORDER BY t.name"
+        ).result_set == [["exported"], ["helper"]]
+
+        (repo.root / "util.py").write_text(PY_FIXED)
+        ingest_dir(GraphWriter(g), repo.root, project="brk_sib")
+        f = fresh_graph(falkordb_connection, "brk_sib_full")
+        try:
+            ingest_dir(GraphWriter(f), repo.root, project="brk_sib")
+            assert_graphs_equal(dump(f), dump(g), "python broken sibling -> fixed")
+        finally:
+            drop(f)
+    finally:
+        drop(g)

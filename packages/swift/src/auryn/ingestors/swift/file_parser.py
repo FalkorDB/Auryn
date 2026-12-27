@@ -6,10 +6,10 @@ takes raw bytes, so a git blob can be parsed without touching disk.
 Every node type / field name below was confirmed empirically against tree-sitter-swift 0.7.3
 (see this package's grammar probe), not assumed. The grammar has a few traps worth stating:
 
-- class/struct/enum/extension are ALL `class_declaration`, discriminated by a `declaration_kind`
-  field ("class"/"struct"/"enum"/"extension"); `protocol` is its own `protocol_declaration`.
-  A class/struct/enum/protocol names its type via the `name` field (a `type_identifier`); an
-  `extension`'s `name` field is a `user_type` (the type it extends).
+- class/struct/enum/actor/extension are ALL `class_declaration`, discriminated by a
+  `declaration_kind` field ("class"/"struct"/"enum"/"actor"/"extension"); `protocol` is its own
+  `protocol_declaration`. A class/struct/enum/actor/protocol names its type via the `name` field (a
+  `type_identifier`); an `extension`'s `name` field is a `user_type` (the type it extends).
 - inheritance (`: A, B, C`) is a run of `inheritance_specifier` children (NOT a field), each with
   an `inherits_from` field = `user_type`. The class-vs-protocol split is deferred to resolution.
 - `function_declaration` / `parameter` REUSE the field name `name`: it tags both the identifier
@@ -43,7 +43,9 @@ from auryn.ingestors.swift.raw_model import (
     RawType,
 )
 
-_TYPE_KIND = {"class": "Class", "struct": "Struct", "enum": "Enum"}
+_TYPE_KIND = {"class": "Class", "struct": "Struct", "enum": "Enum", "actor": "Class"}
+"""Swift keyword -> node label. An actor is a reference type with members and conformances, so it is a
+`Class`, marked `is_actor`. A keyword missing here is skipped (see build_type)."""
 _ACCESS_LEVELS = frozenset({"open", "public", "internal", "fileprivate", "private"})
 
 
@@ -322,19 +324,26 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         elif t == "enum_entry":
             rt.enum_members.extend(build_enum_entry(member))
         elif t == "class_declaration" and _decl_kind(member) != "extension":
-            rt.nested_types.append(build_type(member))
+            add_type(rt.nested_types, member)
         elif t == "protocol_declaration":
-            rt.nested_types.append(build_type(member))
+            add_type(rt.nested_types, member)
 
     def _decl_kind(node) -> str:
         dk = node.child_by_field_name("declaration_kind")
         return txt(dk) if dk is not None else "protocol"
 
-    def build_type(node) -> RawType:
-        if node.type == "protocol_declaration":
-            kind = "Interface"
-        else:
-            kind = _TYPE_KIND[_decl_kind(node)]
+    def add_type(types: list[RawType], node) -> None:
+        rt = build_type(node)
+        if rt is not None:
+            types.append(rt)
+
+    def build_type(node) -> RawType | None:
+        """The type a declaration names, or None for a kind of type this parser doesn't know: that
+        one declaration is left out, never the whole project's Swift."""
+        decl_kind = _decl_kind(node)
+        kind = "Interface" if node.type == "protocol_declaration" else _TYPE_KIND.get(decl_kind)
+        if kind is None:
+            return None
         keywords, attributes, access, _is_static = modifiers_of(node)
         ls, le = lines(node)
         rt = RawType(
@@ -345,6 +354,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             attributes=attributes,
             type_parameters=type_parameters(node),
             inherits=inherited_names(node),
+            is_actor=decl_kind == "actor",
             source=txt(node),
             doc=leading_comment(node, source),
             line_start=ls,
@@ -387,9 +397,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if _decl_kind(child) == "extension":
                 rf.extensions.append(build_extension(child))
             else:
-                rf.types.append(build_type(child))
+                add_type(rf.types, child)
         elif t == "protocol_declaration":
-            rf.types.append(build_type(child))
+            add_type(rf.types, child)
         elif t == "function_declaration":
             rf.functions.append(build_function(child, "FUNCTION", has_body=True))
         # top-level `let`/`var` globals (property_declaration at file scope) are intentionally not

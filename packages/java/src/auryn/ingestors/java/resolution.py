@@ -19,6 +19,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
@@ -73,33 +74,43 @@ class _Entry:
     scope_id: str
     scope_label: str | None  # "Package" | "Module" (top-level only; None if nested)
     module: str = ""  # the declaring file's Maven/Gradle module -- biases same-module resolution
-    seed_ctor_id: str | None = None  # a NON-emit (seed) type's constructor id, for `new` resolution
     outer_type_parameters: tuple = ()  # the enclosing types' type variables (an inner class's `K`)
     qualified: str = ""  # the canonical name a consumer writes: `p.Outer.Inner` for a nested type
+
+
+class _Candidate(NamedTuple):
+    """One project method or constructor a call of its name can bind to. Built only from what the graph
+    also holds, so a parsed definer and a graph-seeded one give the same candidate."""
+    owner_id: str
+    method_id: str
+    package: str
+    module: str
+    is_private: bool
+    is_ctor: bool
+    is_varargs: bool
 
 
 @dataclass
 class JavaGraphIndex:
     """Java resolution tables seeded from the GRAPH for the NON-emit files (ADR 0005), so
     `resolve_incremental` can resolve an emit file's cross-file/cross-package refs without re-parsing
-    the project. type_index carries lightweight `_Entry` stubs (empty raw_type; `seed_ctor_id` lets a
-    `new` target resolve its constructor); method_index/packages mirror what the full resolve builds
-    from entries. Reconstructed by `java.incremental.read_java_index`."""
+    the project. type_index carries lightweight `_Entry` stubs (empty raw_type); method_index (constructors
+    included, under their type's name) and packages mirror what the full resolve builds from entries.
+    Reconstructed by `java.incremental.read_java_index`."""
 
     packages: set = field(default_factory=set)
     type_index: dict = field(default_factory=dict)     # name -> [_Entry stub]
-    method_index: dict = field(default_factory=dict)   # name -> [(type_id, method_id, package, module)]
+    method_index: dict = field(default_factory=dict)   # name -> [_Candidate]
 
 
-def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str, ctor_id: str | None,
+def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str,
                    superclass: str | None = None, interfaces: list[str] | None = None) -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
-    are needed to point a resolved edge at it (module biases same-module resolution); `ctor_id` (its
-    graph constructor, if any) lets an emit file's `new` resolve without the raw type body; the
-    supertype names let a typed receiver find a method the type inherits."""
+    are needed to point a resolved edge at it (module biases same-module resolution); the supertype
+    names let a typed receiver find a method the type inherits."""
     raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []))
     return _Entry(type_id, kind, name, package, raw,
-                  file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module, seed_ctor_id=ctor_id)
+                  file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module)
 
 
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -206,9 +217,10 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
     type_index: dict[str, list[_Entry]] = defaultdict(list)
     for e in emit_entries:
         type_index[e.name].append(e)
-    method_index: dict[str, list[tuple[str, str, str, str, bool]]] = defaultdict(list)
+    method_index: dict[str, list[_Candidate]] = defaultdict(list)
     for e in emit_entries:
         indexed: set[str] = set()
+        varargs = _varargs_ids(e)
         for m in e.raw_type.methods:
             mid = _method_id(e.type_id, m)
             if mid in indexed:
@@ -216,7 +228,8 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
                 # the first declaration's name only, so a call spelled `Run` must not find it here either
                 continue
             indexed.add(mid)
-            method_index[m.name].append((e.type_id, mid, e.package, e.module, m.accessibility == "private"))
+            method_index[m.name].append(_Candidate(e.type_id, mid, e.package, e.module, m.accessibility == "private",
+                                                   m.kind == "CONSTRUCTOR", mid in varargs))
     if seed is not None:
         for name, stubs in seed.type_index.items():
             type_index[name].extend(stubs)
@@ -433,8 +446,8 @@ def _emit_method(type_id: str, type_label: str, m: RawMethod, owner_fqcn: str, f
         "line_end": m.line_end,
         # `Type#member` for every type a typed receiver's call was looked up on (the declared type, the
         # supertypes searched, the supertype names that aren't project types), `Type#Type` for a
-        # `new Type()` dropped because the project type declares no constructor, and `*#member` for a
-        # call matched by name alone (an untypeable receiver, a bare call to another type's method). Such
+        # `new Type()` of a project type, and `*#member` for a call matched by name alone (an untypeable
+        # receiver, a bare call to another type's method). Such
         # a call can be dropped (the type lacks the member) or bound through a supertype or by name,
         # leaving no edge that changes when a type of that name is added, removed or re-parented, or
         # gains or loses that member (any type, for `*#member`) -- yet a full resolve would decide it anew. This is the handle an incremental resync pulls the caller by
@@ -536,22 +549,64 @@ def _depends_on(from_label: str, from_id: str, names: set[str], e: _Entry, type_
         yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, target.kind, {"id": target.type_id})
 
 
-def _pick(candidates: list[tuple[str, str, str, str, bool]]) -> str:
-    return sorted(candidates, key=lambda c: c[1])[0][1]
+def _varargs_ids(e: _Entry) -> set[str]:
+    """The ids of `e`'s methods that take varargs, as the graph's Parameter nodes say it: `f(T a)` and
+    `f(T... a)` share one method id, whose node is the first declaration's (_emit_type_and_members)."""
+    first: dict[str, RawMethod] = {}
+    for m in e.raw_type.methods:
+        first.setdefault(_method_id(e.type_id, m), m)
+    return {mid for mid, m in first.items() if any(p.is_varargs for p in m.parameters)}
 
 
-def _pick_method(candidates: list[tuple[str, str, str, str, bool]], e: _Entry) -> str:
-    """Method analog of _resolve_target's module/package bias: a `(owner_id, method_id, package,
-    module)` candidate from the referrer's own module+package wins, then same-package, then
-    same-module, then anywhere -- keeps two modules' same-named, same-package methods from cross-binding."""
-    same_mod_pkg = [c for c in candidates if c[3] == e.module and c[2] == e.package]
-    same_pkg = [c for c in candidates if c[2] == e.package]
-    same_mod = [c for c in candidates if c[3] == e.module]
+_QUOTED_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
+
+
+def _parameter_count(c: _Candidate) -> int:
+    """How many parameters the signature in a candidate's id lists, splitting at the commas outside
+    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2) and outside an annotation's quotes. Read from the id because a graph-seeded method
+    has no parsed parameters."""
+    signature = c.method_id[len(c.owner_id):].partition("(")[2][:-1]
+    if not signature:
+        return 0
+    depth, count = 0, 1
+    for ch in _QUOTED_RE.sub("", signature):
+        if ch in "<([{":
+            depth += 1
+        elif ch in ">)]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            count += 1
+    return count
+
+
+def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
+    """The candidates a call passing `args` arguments can reach: as many parameters, or varargs that
+    absorb the difference. All of them when the count isn't known."""
+    if args is None:
+        return candidates
+    return [c for c in candidates
+            if args == (n := _parameter_count(c)) or (c.is_varargs and args >= n - 1)]
+
+
+def _pick(candidates: list[_Candidate]) -> str:
+    """The owner with the smallest id; of its overloads, a fixed-arity one before a varargs one (Java's
+    own order), then the smallest id."""
+    owner = min(candidates, key=lambda c: c.method_id).owner_id
+    return min((c for c in candidates if c.owner_id == owner), key=lambda c: (c.is_varargs, c.method_id)).method_id
+
+
+def _pick_method(candidates: list[_Candidate], e: _Entry) -> str:
+    """Method analog of _resolve_target's module/package bias: a candidate from the referrer's own
+    module+package wins, then same-package, then same-module, then anywhere -- keeps two modules'
+    same-named, same-package methods from cross-binding."""
+    same_mod_pkg = [c for c in candidates if c.module == e.module and c.package == e.package]
+    same_pkg = [c for c in candidates if c.package == e.package]
+    same_mod = [c for c in candidates if c.module == e.module]
     return _pick(same_mod_pkg or same_pkg or same_mod or candidates)
 
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
-                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str, bool]]],
+                  type_index: dict[str, list[_Entry]], method_index: dict[str, list[_Candidate]],
                   refs: set[str] | None = None, by_id: dict[str, _Entry] | None = None):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
@@ -561,9 +616,10 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         or an intra-project dangling reference (a missing member of a *project* type -- deliberately
         left dropped, so an incremental resync leaves no stale `extern://` behind).
 
-    `new X()` -> X's constructor. An identifier receiver is typed, in Java's own lookup order: a local
-    variable / parameter in scope (its declared type -- an untyped one binds NOTHING rather than a
-    same-named guess), else a field declared on the calling type (its declared type), else a type name
+    A call binds only to a method or constructor its argument count fits (_taking); of several, _pick
+    decides (their parameter types aren't compared). `new X()` -> X's constructor. An identifier
+    receiver is typed, in Java's own lookup order: a local variable / parameter in scope (its
+    declared type -- an untyped one binds NOTHING rather than a same-named guess), else a field declared on the calling type (its declared type), else a type name
     (a static `Type.m()`); the call then resolves on that type or the nearest project supertype that
     declares the member. A bare / `this` call prefers the same type, then same package, then anywhere;
     an identifier receiver none of the above can type (an inherited field) keeps that best-effort name
@@ -586,19 +642,17 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         else:
             target = _resolve_target(call.name, type_index, e.package, e.module)
         if target is not None:
-            ctor = next((m for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"), None)
-            if ctor is not None:
-                return "local", _method_id(target.type_id, ctor), {}
-            if target.seed_ctor_id:  # a NON-emit target: its constructor id came from the graph seed
-                return "local", target.seed_ctor_id, {}
-            # a project type's implicit/absent constructor -> intra-project, drop. No edge then ties the
-            # caller to the type, so the type's removal (a placeholder again) pulls it by this key.
+            # Any constructor the type gains or loses can re-decide which one this binds to, and with no
+            # edge nothing else ties the caller to the type: this key pulls it.
             refs.add(f"{call.name}#{call.name}")
-            return None
+            ctors = [c for c in method_index.get(call.name) or () if c.owner_id == target.type_id and c.is_ctor]
+            fits = _taking(ctors, call.args)
+            # none (an implicit constructor, a record's canonical one) -> intra-project, drop
+            return ("local", _pick(fits), {}) if fits else None
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
-    candidates = method_index.get(call.name) or []
+    candidates = _taking(method_index.get(call.name) or [], call.args)
     recv = call.receiver
     if recv is not None and recv != "this":
         if call.receiver_local:  # a local/parameter shadows any same-named field
@@ -622,7 +676,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         refs.update((f"{recv}#{call.name}", f"*#{call.name}"))
         return ("local", _pick_method(candidates, e), {}) if candidates else None
 
-    same_type = [c for c in candidates if c[0] == e.type_id]  # same-module already (type_id is module-scoped)
+    same_type = [c for c in candidates if c.owner_id == e.type_id]  # same-module already (type_id is module-scoped)
     if same_type:
         return "local", _pick(same_type), {}
     # Not the calling type's own method: decided by every project method of the name (`*#name`).
@@ -817,7 +871,7 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
     return ("project", target) if target is not None else ("extern", None)
 
 
-def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tuple[str, str, str, str, bool]],
+def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[_Candidate],
                      imports: dict[str, str], type_index: dict[str, list[_Entry]], refs: set[str],
                      by_id: dict[str, _Entry]):
     """Resolve `member` called on a receiver of static type `type_text` (a local's, a parameter's or a
@@ -845,12 +899,12 @@ def _resolve_on_type(type_text: str, member: str, e: _Entry, candidates: list[tu
         iface_hits: list[tuple[_Entry, list]] = []
         for owner, on_class_chain in _supertypes(target_type, type_index, consulted):
             consulted.add(owner.name)
-            matches = [c for c in candidates if c[0] == owner.type_id]
+            matches = [c for c in candidates if c.owner_id == owner.type_id]
             if matches and on_class_chain:
                 # a private method of a SUPERclass isn't inherited: only its visible overloads are
                 # candidates; none -> Java would look further (an interface default); rather than model
                 # that, no edge
-                eligible = matches if owner is target_type else [c for c in matches if not c[4]]
+                eligible = matches if owner is target_type else [c for c in matches if not c.is_private]
                 if eligible:
                     hit = "local", _pick(eligible), {"receiver_type": target_type.name}
                 break
@@ -885,7 +939,7 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
     )
 
 
-def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[tuple[str, str, str, str, bool]]],
+def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[_Candidate]],
                    imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str], list[int]]]:
     """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
     were decided by; each call's line, parallel to the resolutions)."""

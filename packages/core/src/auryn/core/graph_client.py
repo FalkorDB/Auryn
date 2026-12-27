@@ -572,6 +572,12 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
     return open_embedded(db_path)
 
 
+# falkordb-lite, the local backend's database: the module its client is in, and the package that
+# provides it. Named here because two places ask for it: open_embedded on first use, and `install`,
+# which fetches it up front (cli._install_local_database).
+EMBEDDED_MODULE = "redislite.falkordb_client"
+EMBEDDED_PACKAGE = "falkordblite>=0.13.1"
+
 # How long redislite may wait for its redis-server to answer once started. Loading the store is
 # what takes the time, and it grows with the graphs in it (a 400 MB store loads in ~18s).
 _EMBEDDED_START_TIMEOUT_S = 600
@@ -584,13 +590,30 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     While FalkorDB decodes one large graph the server does not answer at all, so a ping with a
     socket timeout fails (redis-py 8 made that timeout 5s by default) and redislite gives up.
     The embedded server is local and ours, so its client waits without a socket timeout; queries
-    still carry their own per-query timeout."""
+    still carry their own per-query timeout.
+
+    The server dies with this process, however it ends (SIGKILL included): a watchdog started
+    beside it stops it once this process is gone (see embedded_watchdog, #1206)."""
+    from auryn.core import embedded_watchdog
     from auryn.core.plugins import ensure_importable
 
-    module = ensure_importable("redislite.falkordb_client", "falkordblite>=0.13.1")
+    module = ensure_importable(EMBEDDED_MODULE, EMBEDDED_PACKAGE)
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
-    return module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    throwaway_dir = ""
+    if db_path is None:  # a throwaway store, in a dir made here so the watchdog knows it before the start
+        import tempfile
+
+        throwaway_dir = tempfile.mkdtemp(prefix="auryn-embedded-")
+        db_path = os.path.join(throwaway_dir, "graph.db")
+    watchdog = embedded_watchdog.watch(db_path, throwaway_dir)  # before the start: covers a long load too
+    try:
+        client = module.FalkorDB(db_path, serverconfig=serverconfig or {}, socket_timeout=None)
+    except BaseException:
+        embedded_watchdog.release(watchdog)  # a server that started but never answered is stopped
+        raise
+    embedded_watchdog.arm(watchdog, client.connection)
+    return client
 
 
 def connect(config: FalkorDBConfig) -> Graph:
