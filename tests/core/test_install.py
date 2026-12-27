@@ -973,6 +973,7 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     from auryn.core import agents
 
     monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(agents.sys, "platform", "darwin")
     adapter = agents.vscode_adapter()
     user = tmp_path / "Library" / "Application Support" / "Code" / "User"
     cfg = user / "mcp.json"
@@ -988,7 +989,8 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     reg = adapter.register(["cairn", "mcp"])
     data = json.loads(cfg.read_text())
     assert "mcpServers" not in data  # VS Code uses `servers`, not `mcpServers`
-    assert data["servers"]["auryn"] == {"type": "stdio", "command": "cairn", "args": ["mcp"]}
+    assert data["servers"]["auryn"] == {
+        "type": "stdio", "command": "cairn", "args": ["mcp"], "env": {"AURYN_MCP_TOOLS": "ask"}}
     assert set(data["servers"]) == {"other", "auryn"}  # ours added, other kept
     assert data["inputs"] == [{"id": "k"}]  # unrelated top-level key untouched
     assert reg.name == "vscode" and reg.config_path == str(cfg)
@@ -996,6 +998,37 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     adapter.deregister(reg)
     data = json.loads(cfg.read_text())
     assert set(data["servers"]) == {"other"} and data["inputs"] == [{"id": "k"}]  # only ours removed
+
+
+@pytest.mark.parametrize("platform, env, parts", [
+    ("linux", {}, (".config",)),
+    ("linux", {"XDG_CONFIG_HOME": "xdg"}, ("xdg",)),
+    ("win32", {}, ("AppData", "Roaming")),
+    ("win32", {"APPDATA": "roaming"}, ("roaming",)),
+])
+def test_vscode_adapter_finds_the_profile_on_linux_and_windows(tmp_path, monkeypatch, platform, env, parts):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(agents.sys, "platform", platform)
+    for name in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(tmp_path / value))
+    assert agents.vscode_adapter().config_path == tmp_path.joinpath(*parts, "Code", "User", "mcp.json")
+
+
+def test_vscode_alone_gets_the_copilot_setup(tmp_path, monkeypatch):
+    # VS Code's Copilot sessions read ~/.copilot, which doesn't exist before the first one.
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents.sys, "platform", "darwin")
+    cp = _copilot(tmp_path, monkeypatch)
+    assert cp.detect() is False
+    agents.vscode_adapter().app_dir.mkdir(parents=True)
+    assert cp.detect() is True
+    cp.register(["/py", "-m", "auryn", "mcp"])
+    assert (tmp_path / ".copilot" / "hooks" / "auryn.json").exists()
 
 
 def test_agents_md_adapter_merges_idempotently_and_preserves_text(tmp_path, monkeypatch):
