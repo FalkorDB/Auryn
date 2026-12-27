@@ -27,7 +27,7 @@ from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
-from auryn.ingestors.kotlin.raw_model import RawFile, RawFunction, RawType
+from auryn.ingestors.kotlin.raw_model import SPREAD, RawFile, RawFunction, RawType
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
@@ -525,6 +525,8 @@ def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
     them when the count isn't known."""
     if args is None:
         return candidates
+    if args == SPREAD:
+        return [c for c in candidates if any(p.is_vararg for p in c.raw.parameters)]
     return [c for c in candidates if c.required <= args
             and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
@@ -535,6 +537,22 @@ def _pick(candidates: list[_Candidate], args: int | None) -> str:
     owner = min(candidates, key=lambda c: c.id).owner_id
     return min((c for c in candidates if c.owner_id == owner), key=lambda c: (
         any(p.is_vararg for p in c.raw.parameters), args is not None and len(c.raw.parameters) != args, c.id)).id
+
+
+def _types_in_scope(type_id: str, type_index, type_by_id: dict[str, _Entry]) -> set[str]:
+    """The project types whose members a bare call in `type_id` can name: the type, the ones around it,
+    all their supertypes, and the companions of each."""
+    found: set[str] = set()
+    todo = [type_id]
+    while todo:
+        e = type_by_id.get(todo.pop())
+        if e is None or e.type_id in found:
+            continue
+        found.add(e.type_id)
+        supers = (_resolve_target(s, type_index, e.package, e.module)
+                  for s in (e.raw_type.superclass, *e.raw_type.interfaces))
+        todo += [s.type_id for s in supers if s is not None] + ([e.parent_type_id] if e.parent_type_id else [])
+    return found | {t for t, e in type_by_id.items() if e.raw_type.is_companion and e.parent_type_id in found}
 
 
 def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:
@@ -548,7 +566,7 @@ def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None)
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: dict[str, str],
-                  type_index, method_index, function_index):
+                  type_index, method_index, function_index, type_by_id):
     """Resolve one call to `("local", target_id, target_label, extra)`, `("extern", _Extern)`, or
     None (an unnameable call, or an intra-project dangling reference deliberately left dropped so an
     incremental resync leaves no stale `extern://` behind). A call binds only to a callable its
@@ -567,7 +585,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
                 return "local", _pick(ctors, call.args), "Method", {}
             return None  # only an implicit constructor, or none that fits -> intra-project, drop
         # (2) a top-level function.
-        fcands = _taking(function_index.get(name, []), call.args)
+        functions = function_index.get(name, [])
+        fcands = _taking(functions, call.args)
         if fcands:
             same_scope = [c for c in fcands if c.owner_id == cal.scope_id]  # exact module+package scope
             return "local", _pick(same_scope, call.args) if same_scope else _pick_scoped(fcands, cal, call.args), "Function", {}
@@ -576,7 +595,13 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             same_type = [c for c in methods if c.owner_id == cal.owner_type_id]  # same-module (type_id is module-scoped)
             if same_type:
                 return "local", _pick(same_type, call.args), "Method", {}
-            return "local", _pick_scoped(methods, cal, call.args), "Method", {}
+            if functions:  # the name is a function's, so another type's member is no better guess
+                scope = _types_in_scope(cal.owner_type_id, type_index, type_by_id) if cal.owner_type_id else ()
+                methods = [c for c in methods if c.owner_id in scope]
+            if methods:
+                return "local", _pick_scoped(methods, cal, call.args), "Method", {}
+        if functions:
+            return None  # none of the project's functions of that name takes the arguments
         # (4) a capitalized bare call is a constructor of a non-project type -> external.
         if name[:1].isupper():
             return _extern_result(name, name, imports, receiver_type=None)
@@ -639,7 +664,7 @@ def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str,
     several files define the caller's id. Materialized so the lines land before any edge is consumed."""
     edge_lines: dict[str, set[int]] = {}
     items = list(_emit_call_items(cal, member_types, imports, type_index, method_index, function_index,
-                                  emitted_externs, edge_lines))
+                                  type_by_id, emitted_externs, edge_lines))
     for it in items:
         if isinstance(it, GraphEdge):
             # None (not omitted) when conflated: the writer's `SET r += props` never removes an omitted key, so a
@@ -649,10 +674,10 @@ def _emit_calls(cal: _Callable, member_types: dict[str, str], imports: dict[str,
 
 
 def _emit_call_items(cal: _Callable, member_types, imports, type_index, method_index, function_index,
-                     emitted_externs, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
+                     type_by_id, emitted_externs, edge_lines: dict[str, set[int]]) -> Iterator[GraphNode | GraphEdge]:
     emitted: set[str] = set()  # dedup CALLS targets from this callable (project id or placeholder id)
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, imports, type_index, method_index, function_index)
+        hit = _resolve_call(call, cal, member_types, imports, type_index, method_index, function_index, type_by_id)
         if hit is None:
             continue
         if hit[0] == "local":

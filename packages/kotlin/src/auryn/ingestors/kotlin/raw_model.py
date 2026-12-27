@@ -35,6 +35,9 @@ class RawParameter:
     has_default: bool = False  # `b: String = "x"`
 
 
+SPREAD = -1  # RawCall.args of a call that spreads an array (`f(*xs)`): any number, to a `vararg` only
+
+
 @dataclass
 class RawCall:
     name: str  # the callee's simple name (call/navigation member, or a constructor's type name)
@@ -48,7 +51,7 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
     all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
-    args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown
+    args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown, SPREAD
 
 
 @dataclass

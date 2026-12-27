@@ -323,7 +323,26 @@ def test_defaults_varargs_and_a_trailing_lambda_count():
     assert _overload_targets("w(1) { }") == ["fn.w(int,() -> unit)"]
     assert _overload_targets("w { }") == ["fn.w(() -> unit)"]
     assert _overload_targets("v()\nv(1, 2, 3)") == ["fn.v(int)"]
-    assert _overload_targets("h(*xs)") == ["fn.h(int)"]  # a spread array: the count isn't known
+
+
+def test_a_spread_array_reaches_only_a_vararg():
+    _, edges = _resolve({"a.kt": (
+        "package app\nfun f(a: Array<Int>) {}\nfun f(vararg xs: Int) {}\nfun g(a: Int) {}\n"
+        "fun go(xs: IntArray) { f(*xs)\n g(*xs) }\n")})
+    assert {t for f, t in _edges(edges, "CALLS")} == {"app.fn.f(int)"}
+
+
+def test_a_top_level_function_the_arguments_do_not_fit_hides_other_types_members():
+    """`log(1)` is no call of `Other.log`, which isn't in scope, nor `Build()` one of a library class."""
+    _, edges = _resolve({"a.kt": (
+        "package app\nfun log(a: Int, b: Int) {}\nfun Build(x: Int) {}\nclass Other {\n    fun log(x: Int) {}\n}\n"
+        "fun go() { log(1)\n Build() }\n"
+        "class Own {\n    fun log(x: Int) {}\n    fun run() { log(1) }\n}\n"
+        "open class Base {\n    fun log(x: Int) {}\n}\nclass Sub : Base() {\n    fun run() { log(1) }\n}\n")})
+    calls = _edges(edges, "CALLS")
+    assert {(f, t) for f, t in calls if ".base" not in t or "sub" not in f} == {
+        ("app.class.own.method.run()", "app.class.own.method.log(int)")}
+    assert ("app.class.sub.method.run()", "app.class.base.method.log(int)") in calls  # inherited: in scope
 
 
 def test_an_override_is_called_with_its_bases_defaults():

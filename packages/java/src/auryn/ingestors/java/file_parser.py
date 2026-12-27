@@ -239,7 +239,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return sum(c.type not in ("line_comment", "block_comment") for c in args_node.named_children)
 
     def _type_text(node) -> str:
-        return " ".join(txt(node).split()) if node is not None else ""
+        """A type as written, on one line and without the comments inside it (it goes into method ids)."""
+        if node is None:
+            return ""
+        text = txt(node)
+        if "/*" in text or "//" in text:
+            parts, at, stack = [], node.start_byte, [node]
+            while stack:
+                n = stack.pop()
+                if n.type in ("line_comment", "block_comment"):
+                    parts.append(source[at : n.start_byte])
+                    at = n.end_byte
+                stack.extend(reversed(n.children))
+            text = b" ".join([*parts, source[at : node.end_byte]]).decode("utf-8", "replace")
+        return " ".join(text.split())
 
     def declared_type(type_node, declarator=None, generics: frozenset = frozenset()) -> str | None:
         """A local's static type as written, for receiver typing. `var` takes the initializer's type

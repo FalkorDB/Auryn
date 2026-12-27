@@ -558,15 +558,18 @@ def _varargs_ids(e: _Entry) -> set[str]:
     return {mid for mid, m in first.items() if any(p.is_varargs for p in m.parameters)}
 
 
+_QUOTED_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
+
+
 def _parameter_count(c: _Candidate) -> int:
     """How many parameters the signature in a candidate's id lists, splitting at the commas outside
-    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2). Read from the id because a graph-seeded method
+    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2) and outside an annotation's quotes. Read from the id because a graph-seeded method
     has no parsed parameters."""
     signature = c.method_id[len(c.owner_id):].partition("(")[2][:-1]
     if not signature:
         return 0
     depth, count = 0, 1
-    for ch in signature:
+    for ch in _QUOTED_RE.sub("", signature):
         if ch in "<([{":
             depth += 1
         elif ch in ">)]}":
