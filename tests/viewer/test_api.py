@@ -503,6 +503,9 @@ def test_an_unreachable_remote_is_named_without_its_credentials():
         ("https://user:tok_zz@[broken/repo.git", "the project's remote"),  # doesn't parse: not shown
         ("https:/alice:tok_zz@example.com/repo.git", "the project's remote"),  # no authority
         ("https::https://user:tok_zz@example.com/a.git", "the project's remote"),  # helper-qualified
+        ("https:/example.com/a.git?access_token=tok_zz", "the project's remote"),
+        ("example.com:repos/a.git?access_token=tok_zz", "the remote at example.com"),
+        ("relative/repo?token=tok_zz", "the project's remote"),
         ("/srv/repo", "'/srv/repo'"),
         ("C:\\repos\\a", "'C:\\repos\\a'"),
     ]:
@@ -512,7 +515,9 @@ def test_an_unreachable_remote_is_named_without_its_credentials():
 def test_a_logged_error_carries_no_credentials():
     for message in ("git fetch https://user:tok_zz@example.com/a.git?access_token=tok_zz&x=1 failed",
                     "git fetch https://alice:p'tok_zz@example.com/a.git failed",
-                    "401 invalid x-api-key sk-ant-tok_zz_abcdef", "Authorization: Bearer tok_zz"):
+                    "401 invalid x-api-key sk-ant-tok_zz_abcdef", "Authorization: Bearer tok_zz",
+                    "fetch https://example.com/a.git?access_token='tok_zz' failed",
+                    "x" * 1990 + " https://user:tok_zz@example.com/a.git"):  # a cut mid-URL
         logged = viewer_app._redacted(repr(RuntimeError(message)))
         assert "tok_zz" not in logged, message
     assert "example.com/a.git" in viewer_app._redacted("https://u:p@example.com/a.git")

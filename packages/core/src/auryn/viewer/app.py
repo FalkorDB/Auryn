@@ -75,9 +75,9 @@ def _remote_name(repo_uri: object) -> str:
     uri = str(repo_uri)
     if m := _URL_HOST.match(uri) or _SCP_REMOTE.match(uri):
         return f"the remote at {m.group('host')}"
-    if "://" in uri or "@" in uri or "::" in uri:  # a URL that doesn't parse, a helper-qualified one
-        return "the project's remote"
-    return f"'{uri}'"  # a local path
+    if _PLAIN_PATH.match(uri):
+        return f"'{uri}'"  # a local path
+    return "the project's remote"  # fail closed: a URL that doesn't parse, a helper-qualified one, ...
 
 
 def _unreachable(repo_uri: object) -> str:
@@ -90,10 +90,13 @@ def _redacted(text: str) -> str:
     """`text` (an exception, for the server log) without the credentials it can carry: a URL's user
     information, a `token=`-style parameter, an API key. Cut to _LOG_CHARS first, so a huge value
     (a long ref) costs the log line nothing."""
-    text = text[:_LOG_CHARS]
+    text = text[:_LOG_CHARS * 10]  # redacted whole, then cut: a cut can't split a credential from its marker
     text = _URL_USERINFO.sub("://***@", text)
     text = _SECRET_PARAM.sub(r"\1=***", text)
-    return _API_KEY.sub("***", text)
+    text = _API_KEY.sub("***", text)
+    if len(text) > _LOG_CHARS:
+        text = _PARTIAL_URL.sub("", text[:_LOG_CHARS])  # nor can a URL cut short at the end
+    return text
 
 
 def _sync_blocker(project: dict) -> str | None:
@@ -157,9 +160,12 @@ logger = logging.getLogger(__name__)
 
 _LOG_CHARS = 2000
 _URL_HOST = re.compile(r"^(?:https?|ssh|git|file)://(?:[^/@\s]*@)?(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?(?:/|$)")
-_SCP_REMOTE = re.compile(r"^[^@/:\s]+@(?P<host>[A-Za-z0-9.-]+):(?!//)")
+# scp-style `user@host:path`, or `host.domain:path` without a user (a dotless `name:` is a URL's scheme)
+_SCP_REMOTE = re.compile(r"^(?:[^@/:\s]+@(?=[A-Za-z0-9.-]+:)|(?=[A-Za-z0-9-]+\.[A-Za-z0-9.-]*:))(?P<host>[A-Za-z0-9.-]+):(?!//)")
+_PLAIN_PATH = re.compile(r"^(?:/|~|[A-Za-z]:[\\/])[^?#@:]*$|^[A-Za-z]:[\\/][^?#@]*$")
+_PARTIAL_URL = re.compile(r"\S*://\S*$")
 _URL_USERINFO = re.compile(r"://[^/\s]*@")
-_SECRET_PARAM = re.compile(r"((?:access_|private_|auth_)?token|password|passwd|secret|key|sig|signature)=[^&\s'\"#]+",
+_SECRET_PARAM = re.compile(r"((?:access_|private_|auth_)?token|password|passwd|secret|key|sig|signature)=[^&\s#]+",
                            re.IGNORECASE)
 _API_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}|(?i:bearer\s+)\S+")
 _QUOTED = re.compile(r"'[^']*'|`[^`]*`")
