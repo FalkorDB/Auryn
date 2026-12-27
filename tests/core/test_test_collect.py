@@ -2467,16 +2467,10 @@ public class PartlyTest
 
 
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
-def test_dotnet_collect_records_each_test_class_alone(tmp_path, monkeypatch, request):
+def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
     with a test filtered out or skipped here runs on every change, a failing one is marked; the build
     is left as it was."""
-    if os.name == "nt":  # the profiler loads from where dotnet-coverage is: a pytest folder is past MAX_PATH
-        import tempfile
-
-        home = tempfile.mkdtemp(prefix="ah")
-        monkeypatch.setenv("AURYN_HOME", home)
-        request.addfinalizer(lambda: shutil.rmtree(home, ignore_errors=True))
     proj = tmp_path / "proj"
     _write(proj, _DOTNET)
     restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)

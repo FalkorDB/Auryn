@@ -2276,6 +2276,9 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     # the originals of the assemblies it rewrites, kept apart: removed only once they are back
     backups = tempfile.mkdtemp(prefix="auryn-dotnet-originals-")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
+        # its long form: given a Windows 8.3 short name (C:\Users\RUNNER~1\...), `dotnet-coverage merge`
+        # writes an empty report
+        tmp = os.path.realpath(tmp)
         try:
             if dotnet_tools.static_instrumentation():
                 dotnet_tools.instrument(tool, files, backups, env)
@@ -2424,8 +2427,5 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     _record_times(out, r.name, sorted(by_id), measured)
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
-                          "(dotnet-coverage wrote no report, or the assemblies' symbols name other sources"
-                          + ("; on Windows its profiler can't load from a path past 260 characters: put "
-                             "dotnet-coverage on PATH, or use a shorter AURYN_HOME" if os.name == "nt" else "")
-                          + f"):{hint}")
+                          f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")
     _check_runs(r, len(by_id), failed, out)
