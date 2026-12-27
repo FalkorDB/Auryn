@@ -29,6 +29,7 @@ from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.bash.git_sync import sync_at
 from auryn.ingestors.bash.incremental import ChangeSet, incremental_bash_sync
+from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "equiv_bash"
 
@@ -72,20 +73,6 @@ def _incremental(graph, root: Path, changes: ChangeSet):
     return incremental_bash_sync(
         GraphWriter(graph), src, src.tree_sha(), changes, project_name=_PROJECT, repo_uri="test://bash"
     )
-
-
-def _dump(graph) -> tuple[dict, dict]:
-    nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for label, nid, props in graph.ro_query("MATCH (n) RETURN labels(n)[0], n.id, properties(n)").result_set
-    }
-    edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, properties(r)"
-        ).result_set
-    }
-    return nodes, edges
 
 
 def _diff(full: dict, inc: dict, kind: str) -> list[str]:
@@ -152,6 +139,40 @@ CASES: list[Case] = [
     Case("add_newly_satisfied_no_source",  # PLACEHOLDER-SAT: define zeta in lib; orphan.sh (no source) must re-bind
          lambda r: (r / _LIB).write_text((r / _LIB).read_text() + "\nzeta() {\n    printf z\n}\n"),
          ChangeSet(modified=[_LIB])),
+    # A call takes the first definition in id order: one added ahead takes over the callers (util).
+    Case("add_file_with_earlier_definition",
+         lambda r: _write(r, {"src/a.sh": "helper() {\n    printf a\n}\n"}),
+         ChangeSet(added=["src/a.sh"])),
+    Case("add_earlier_definition_to_a_file",
+         lambda r: (r / "src/a.sh").write_text("helper() {\n    printf a\n}\n"),
+         ChangeSet(modified=["src/a.sh"]), {"src/a.sh": "other() {\n    printf a\n}\n"}),
+    Case("remove_earlier_definition",
+         lambda r: (r / "src/a.sh").unlink(),
+         ChangeSet(deleted=["src/a.sh"]), {"src/a.sh": "helper() {\n    printf a\n}\n"}),
+    Case("add_later_definition",  # changes nothing for the callers
+         lambda r: _write(r, {"src/z.sh": "helper() {\n    printf z\n}\n"}),
+         ChangeSet(added=["src/z.sh"])),
+    Case("wrapper_named_as_its_callee",  # `ls` in `ls()` is a self-call (no edge) until a.sh defines ls
+         lambda r: _write(r, {"src/a.sh": "ls() {\n    printf a\n}\n"}),
+         ChangeSet(added=["src/a.sh"]), {"src/wrap.sh": "ls() {\n    ls -G\n}\n"}),
+    # `source` is matched against the file list: a file that comes or goes can change what it means.
+    Case("add_sourced_file",
+         lambda r: _write(r, {"src/late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["src/late.sh"]), {"src/user.sh": "source ./late.sh\n"}),
+    Case("add_better_match_for_a_source",
+         lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["late.sh"]), {"src/user.sh": "source ./late.sh\n", "src/late.sh": "one() {\n    printf 1\n}\n"}),
+    Case("better_match_for_a_source_that_was_its_own_file",  # sourcing itself left no edge
+         lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["late.sh"]), {"src/late.sh": "source ./late.sh\n"}),
+    Case("second_file_makes_a_basename_ambiguous",
+         lambda r: _write(r, {"b/late.sh": "two() {\n    printf 2\n}\n"}),
+         ChangeSet(added=["b/late.sh"]), {"src/user.sh": "source /opt/late.sh\n", "a/late.sh": "one() {\n    printf 1\n}\n"}),
+    Case("removed_file_makes_a_basename_unique",
+         lambda r: (r / "b/late.sh").unlink(),
+         ChangeSet(deleted=["b/late.sh"]),
+         {"src/user.sh": "source /opt/late.sh\n", "a/late.sh": "one() {\n    printf 1\n}\n",
+          "b/late.sh": "two() {\n    printf 2\n}\n"}),
 ]
 
 
@@ -168,8 +189,8 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
         _incremental(g_inc, root, case.changeset)
         _full(g_full, root)         # full recompute of the mutated tree
 
-        nf, ef = _dump(g_full)
-        ni, ei = _dump(g_inc)
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
         assert not problems, f"incremental != full for {case.id!r}:\n" + "\n".join(problems)
     finally:
@@ -202,3 +223,33 @@ def test_incremental_is_not_full_reparse(falkordb_connection, tmp_path):
             g.delete()
         except Exception:
             pass
+
+
+def test_incremental_ignores_a_project_whose_id_starts_with_this_one(falkordb_connection, tmp_path):
+    """Two copies of a repo in one graph, one project id a prefix of the other: a changed file still
+    binds to its own project's functions, not to the same-named ones of the copy. Its id continues
+    with a "-", which sorts before "/": the copy's functions would win the bare-name pick."""
+    root, other_root = tmp_path / "app", tmp_path / "app2"
+    _write(root, _BASELINE)
+    _write(other_root, _BASELINE)
+    g_inc = falkordb_connection.select_graph(f"equiv_bash_prefix_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_bash_prefix_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        src = LocalDirectorySource(other_root)
+        sync_at(GraphWriter(g_inc), src, src.tree_sha(), project_name=_PROJECT + "-copy", repo_uri="test://bash", ref=None)
+        _edit(root, _MAIN, "kubectl apply", "kubectl delete")
+        _incremental(g_inc, root, ChangeSet(modified=[_MAIN]))
+        _full(g_full, root)
+
+        prefix = f"bash://{_PROJECT}/"
+        nf, ef = dump(g_full, prefix)
+        ni, ei = dump(g_inc, prefix)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full beside a project with a longer id:\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass

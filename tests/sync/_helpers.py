@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -80,10 +80,10 @@ class GitRepo:
 
 
 # ── ingest wrappers (the two production entry points, fast/ast path) ─────────────────
-def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str):
+def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str, **kwargs):
     """Ingest a git repo at `ref` (branch / tag / sha) -- the git-commit/checkout path."""
     return ingest_repository(writer, str(repo.root), ref=ref, project_name=project,
-                             cache_root=cache_root, deep="off", auto_install=False)
+                             cache_root=cache_root, deep="off", auto_install=False, **kwargs)
 
 
 def ingest_dir(writer: GraphWriter, path: Path, project: str):
@@ -102,23 +102,31 @@ def lang_report(report, lang: str):
 
 
 # ── graph dump + comparison ──────────────────────────────────────────────────────────
+# Bookkeeping whose value depends on write history, not on the graph at the target state: the
+# resync fingerprint, and the membership revision a type/container bumps each time a member edge
+# changes. Equivalence checks (incremental == full recompute) leave them out.
+NODE_CACHE_FIELDS = frozenset({"_fingerprint", "_embedding_member_rev"})
+EDGE_CACHE_FIELDS = frozenset({"_fingerprint"})
+
+
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
     """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
-    type+endpoints)."""
-    # Membership revisions track write history, not the graph at the target commit.
-    node_cache_fields = {"_fingerprint", "_embedding_member_rev"}
+    type+endpoints). Shared by every incremental == full equivalence test, so a new piece of
+    write-history bookkeeping is excluded in one place."""
+    node_where = "WHERE n.id STARTS WITH $p " if id_prefix else ""
+    edge_where = "WHERE a.id STARTS WITH $p " if id_prefix else ""
     nodes = {
-        (label, nid): {k: v for k, v in props.items() if k not in node_cache_fields}
+        (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            "MATCH (n) WHERE n.id STARTS WITH $p RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }
     edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (rel, aid, bid): {k: v for k, v in props.items() if k not in EDGE_CACHE_FIELDS}
         for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) WHERE a.id STARTS WITH $p RETURN type(r), a.id, b.id, properties(r)",
+            f"MATCH (a)-[r]->(b) {edge_where}RETURN type(r), a.id, b.id, properties(r)",
             {"p": id_prefix},
         ).result_set
     }

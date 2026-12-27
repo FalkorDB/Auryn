@@ -18,6 +18,7 @@ import pytest
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.ingest import ingest_repository
+from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "e2e_incr"
 
@@ -39,20 +40,6 @@ def _write(root: Path, files: dict[str, str]) -> None:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
-
-
-def _dump(graph) -> tuple[dict, dict]:
-    nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for label, nid, props in graph.ro_query("MATCH (n) RETURN labels(n)[0], n.id, properties(n)").result_set
-    }
-    edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, properties(r)"
-        ).result_set
-    }
-    return nodes, edges
 
 
 @pytest.fixture
@@ -95,8 +82,8 @@ def test_second_ingest_is_incremental_and_matches_full(_repo, falkordb_connectio
         ingest_repository(GraphWriter(g_full), str(_repo), project_name=_PROJECT,
                           cache_root=cache, deep="off", auto_install=False)
 
-        nf, ef = _dump(g_full)
-        ni, ei = _dump(g_incr)
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_incr)
         assert nf == ni, f"nodes differ: only-full={nf.keys() - ni.keys()}, only-incr={ni.keys() - nf.keys()}"
         assert ef == ei, f"edges differ: only-full={ef.keys() - ei.keys()}, only-incr={ei.keys() - ef.keys()}"
     finally:

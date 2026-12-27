@@ -21,6 +21,7 @@ from auryn.core.graph_client import GraphWriter
 from auryn.core.local_source import LocalDirectorySource
 from auryn.ingestors.typescript.git_sync import sync_at
 from auryn.ingestors.typescript.incremental import ChangeSet, incremental_ts_sync
+from sync._helpers import dump  # tests/ is on sys.path (rootdir conftest); shared with tests/sync
 
 _PROJECT = "equiv_ts"
 _UTIL = "src/util.ts"
@@ -93,20 +94,6 @@ def _full(graph, root: Path) -> None:
 def _incremental(graph, root: Path, changes: ChangeSet) -> None:
     src = LocalDirectorySource(root)
     incremental_ts_sync(GraphWriter(graph), src, src.tree_sha(), changes, project_name=_PROJECT, repo_uri="test://ts")
-
-
-def _dump(graph) -> tuple[dict, dict]:
-    nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for label, nid, props in graph.ro_query("MATCH (n) RETURN labels(n)[0], n.id, properties(n)").result_set
-    }
-    edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
-        for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) RETURN type(r), a.id, b.id, properties(r)"
-        ).result_set
-    }
-    return nodes, edges
 
 
 def _diff(full: dict, inc: dict, kind: str) -> list[str]:
@@ -260,10 +247,39 @@ def test_incremental_matches_full_recompute(case: Case, falkordb_connection, tmp
         _incremental(g_inc, root, case.changeset)
         _full(g_full, root)         # full recompute of the mutated tree
 
-        nf, ef = _dump(g_full)
-        ni, ei = _dump(g_inc)
+        nf, ef = dump(g_full)
+        ni, ei = dump(g_inc)
         problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
         assert not problems, f"incremental != full for {case.id!r}:\n" + "\n".join(problems)
+    finally:
+        for g in (g_inc, g_full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_incremental_ignores_a_project_whose_id_starts_with_this_one(falkordb_connection, tmp_path):
+    """Two copies of a repo in one graph, one project id a prefix of the other: a changed file still
+    binds to its own project's symbols, not to the same-named ones of the copy."""
+    root, other_root = tmp_path / "app", tmp_path / "app2"
+    _write(root, _BASELINE)
+    _write(other_root, _BASELINE)
+    g_inc = falkordb_connection.select_graph(f"equiv_ts_prefix_inc_{uuid4().hex}")
+    g_full = falkordb_connection.select_graph(f"equiv_ts_prefix_full_{uuid4().hex}")
+    try:
+        _full(g_inc, root)
+        src = LocalDirectorySource(other_root)
+        sync_at(GraphWriter(g_inc), src, src.tree_sha(), project_name=_PROJECT + "2", repo_uri="test://ts", ref=None)
+        _edit(root, "src/main.ts", "greet(1) + helper(2)", "greet(3) + helper(4)")
+        _incremental(g_inc, root, ChangeSet(modified=["src/main.ts"]))
+        _full(g_full, root)
+
+        prefix = f"ts://{_PROJECT}/"
+        nf, ef = dump(g_full, prefix)
+        ni, ei = dump(g_inc, prefix)
+        problems = _diff(nf, ni, "node") + _diff(ef, ei, "edge")
+        assert not problems, "incremental != full beside a project with a longer id:\n" + "\n".join(problems)
     finally:
         for g in (g_inc, g_full):
             try:

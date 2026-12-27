@@ -3,13 +3,14 @@ tiny interface -- ``detect`` / ``register`` / ``deregister`` -- so adding an age
 adapter, not new orchestration (see core/install.py).
 
 Three shapes:
-- **Claude Code / OpenAI Codex** register via their own ``<cli> mcp`` command (Claude also
-  installs the skill). A CLI lets the agent own its config file format -- notably Codex keeps MCP
+- **Claude Code / OpenAI Codex** register via their own ``<cli> mcp`` command, and also get the
+  skill and the two session hooks. A CLI lets the agent own its config file format -- notably Codex keeps MCP
   servers in TOML (``~/.codex/config.toml``), which ``codex mcp add`` writes and preserves.
 - **Antigravity, GitHub Copilot, Cursor, Windsurf, Gemini CLI, VS Code Copilot Chat** register by
   merging an entry into a JSON config file (:class:`McpConfigAgent`). Most use the standard
   ``mcpServers`` map, but VS Code uses a ``servers`` map with a ``type: stdio`` entry -- both are
-  the same adapter parameterised by ``servers_key`` / ``entry_extra``.
+  the same adapter parameterised by ``servers_key`` / ``entry_extra``. Copilot and Cursor also get
+  the skill and the session hooks (:class:`HookedMcpAgent`).
 - **Generic AGENTS.md / Aider** register by merging a delimited markdown section into an
   instructions file (:class:`AgentsMdAgent`) -- for agents that read repo/user guidance from
   Markdown rather than an MCP config. Aider has no stable native MCP config, so it is served this
@@ -28,12 +29,13 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from auryn.core.app_config import AgentRegistration
+from auryn.core.app_config import AgentRegistration, load_config
 
 logger = logging.getLogger("auryn.agents")
 
@@ -42,6 +44,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 _SKILL_NAME = "auryn"
 _SERVER_NAME = "auryn"
 _MCP_SERVERS_KEY = "mcpServers"
+ASK_TOOLS = "ask"  # the tool profile (mcp/server.py) of the server registered with Codex, Copilot and Cursor
 
 
 def _default_run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -73,6 +76,18 @@ def _remove_skill(dest: Path) -> None:
                 target.unlink()  # a file -- or a link the user put in its place: the link, never its target
     with contextlib.suppress(OSError):
         dest.rmdir()
+
+
+def _install_skill(dest: Path) -> str | None:
+    """Copy the bundled skill to `dest` and return that path, or None when `dest` is a symlink: the
+    user pointed the skill at a folder of their own (see _remove_skill), and a copy would go through
+    the link and replace their files."""
+    if dest.is_symlink():
+        logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
+    return str(dest)
 
 
 # ── Claude Code (CLI-based) ───────────────────────────────────────────────────
@@ -202,18 +217,9 @@ class ClaudeCode:
             raise RuntimeError(f"`claude mcp add` failed: {(added.stderr or added.stdout).strip()}")
         self._enable_always_load()  # surface the tools upfront, don't let them hide behind tool-search
 
-        dest = self._skills_root() / _SKILL_NAME
-        if dest.is_symlink():
-            # The user pointed the skill at a folder of their own (see _remove_skill): a copy would
-            # go through the link and replace their files. The MCP server is registered regardless,
-            # and the hooks still install -- they're independent of the skill (install on both paths).
-            logger.warning("Kept your own skill at %s (a symlink); the bundled one was not copied", dest)
-            self._install_hook(server_command)
-            return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(_skill_source(), dest, dirs_exist_ok=True)
-        self._install_hook(server_command)
-        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=str(dest))
+        skill_path = _install_skill(self._skills_root() / _SKILL_NAME)
+        self._install_hook(server_command)  # independent of the skill: installed even when it was kept
+        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path)
 
     def deregister(self, reg: AgentRegistration) -> None:
         """Reverse a register(): remove the MCP server, the installed skill and the session hooks.
@@ -224,34 +230,162 @@ class ClaudeCode:
         self._remove_hook()
 
 
+def _shared_skills_dir() -> Path:
+    """~/.agents/skills, the user-level folder several agents scan (Codex, GitHub Copilot, Cursor)."""
+    env = os.environ.get("AURYN_AGENTS_SKILLS")  # test/override hook
+    return Path(env).expanduser() if env else Path.home() / ".agents" / "skills"
+
+
+def _install_shared_skill(skills_dir: Path) -> str | None:
+    """Copy the skill and return its folder. A SKILL.md that no install of ours recorded, or that
+    is a link, is the user's own: it stays, and None keeps uninstall away from it too. Best-effort:
+    a folder we can't write must not lose the record of the MCP server registered just before."""
+    dest = skills_dir / _SKILL_NAME
+    mine = dest / "SKILL.md"
+    recorded = any(a.skill_path == str(dest) for a in load_config().agents)
+    fresh = False
+    try:
+        try:
+            mine.stat()  # not exists(): from Python 3.14 that calls a folder we can't open missing
+        except FileNotFoundError:
+            fresh = not dest.is_symlink()
+        if mine.is_symlink() or (mine.exists() and not recorded
+                                 and mine.read_bytes() != (_skill_source() / "SKILL.md").read_bytes()):
+            logger.warning("Kept your own skill at %s; the bundled one was not copied", dest)
+            return None
+        return _install_skill(dest)
+    except OSError as e:
+        logger.warning("Skipped the skill (%s): %s", dest, e)
+        if fresh and not recorded:  # half a copy would pass for the user's own skill next time
+            with contextlib.suppress(OSError):
+                _remove_skill(dest)
+        return str(dest) if recorded else None
+
+
 # ── OpenAI Codex (CLI-based) ──────────────────────────────────────────────────
+def _codex_app_binaries() -> list[Path]:
+    """Where the macOS desktop app keeps the Codex CLI it ships. It puts no `codex` on PATH."""
+    if sys.platform != "darwin":
+        return []
+    inside = Path("ChatGPT.app") / "Contents" / "Resources" / "codex-cli" / "bin" / "codex"
+    return [apps / inside for apps in (Path("/Applications"), Path.home() / "Applications")]
+
+
+@contextlib.contextmanager
+def _codex_home(hooks_file: str | None):
+    """Point the `codex` CLI at the profile whose hooks file install recorded, if any: CODEX_HOME may
+    name another one by the time of the uninstall."""
+    before = os.environ.get("CODEX_HOME")
+    if hooks_file:
+        os.environ["CODEX_HOME"] = str(Path(hooks_file).parent)
+    try:
+        yield
+    finally:
+        if before is not None:
+            os.environ["CODEX_HOME"] = before
+        elif hooks_file:
+            del os.environ["CODEX_HOME"]
+
+
 class CodexCli:
-    """OpenAI Codex integration via its `codex mcp` CLI. Codex keeps MCP servers in TOML
-    (~/.codex/config.toml); delegating to `codex mcp add` lets Codex own that format rather than
-    us hand-editing TOML and risking clobbering the user's other config. No skill dir: Codex has
-    no skills mechanism, so this registers the MCP server only (agents read it over MCP)."""
+    """OpenAI Codex integration, shared by the Codex CLI and the desktop app (both read ~/.codex).
+    The MCP server goes through `codex mcp`: Codex keeps servers in TOML (~/.codex/config.toml), and
+    delegating lets it own that format rather than us hand-editing TOML and risking clobbering the
+    user's other config. The skill goes to ~/.agents/skills, the user-level folder Codex scans, and
+    the SessionStart and PreToolUse hooks to ~/.codex/hooks.json, which has the shape of Claude
+    Code's settings `hooks`. Codex skips a new or changed hook until the user trusts it in /hooks."""
 
     name = "codex"
 
-    def __init__(self, run: Runner = _default_run) -> None:
+    def __init__(self, run: Runner = _default_run, binary: str | None = None) -> None:
         self._run = run
+        self._binary = binary
+
+    def _bin(self) -> str | None:
+        """The `codex` to run: the one on PATH, else the desktop app's; None if neither is there."""
+        if self._binary is not None:
+            return self._binary
+        if shutil.which("codex") is not None:
+            return "codex"
+        return next((str(p) for p in _codex_app_binaries() if p.is_file()), None)
+
+    def _hooks_file(self) -> Path:
+        home = os.environ.get("CODEX_HOME")  # Codex's own variable
+        return (Path(home).expanduser() if home else Path.home() / ".codex") / "hooks.json"
+
+    def _install_hooks(self, server_command: list[str]) -> str | None:
+        """Merge our hooks into hooks.json and return its path. Best-effort, like Claude Code's: a file
+        we can't parse is left alone, and the MCP registration still stands. The path is returned even then
+        if an earlier install recorded it: our hooks are still in there for uninstall to find."""
+        from auryn.core import session_hook
+
+        path = self._hooks_file()
+        try:
+            data = _read_config(path)
+            _write_config(path, session_hook.add_to_settings(
+                data, session_hook.hook_entries(server_command, agent="codex")))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipped the Codex session hooks (%s): %s", path, e)
+            recorded = any(a.name == self.name and a.config_path == str(path) for a in load_config().agents)
+            return str(path) if recorded else None
+        return str(path)
+
+    def _remove_hooks(self, recorded: str | None) -> None:
+        """Take our hooks out of the file install recorded. Failing is an error when they are in there, so
+        uninstall keeps the agent on record to retry. With no file recorded, the last install wrote none,
+        but an earlier one may have: the file's text tells."""
+        from auryn.core import session_hook
+
+        path = Path(recorded) if recorded else self._hooks_file()
+        try:
+            data = _read_config(path)
+            if not session_hook.remove_from_settings(data):
+                return
+            if data or path.is_symlink():
+                _write_config(path, data)
+            else:  # it held only our hooks
+                path.unlink()
+        except (RuntimeError, OSError) as e:
+            ours = bool(recorded)
+            with contextlib.suppress(OSError):
+                ours = ours or b"-m auryn hook " in path.read_bytes()  # as hook_command writes it
+            if ours:
+                raise
+            logger.warning("Skipped removing the Codex session hooks (%s): %s", path, e)
 
     def detect(self) -> bool:
-        """Present iff the `codex` CLI is on PATH."""
-        return shutil.which("codex") is not None
+        """Present iff the `codex` CLI is on PATH or the desktop app that ships it is installed."""
+        return self._bin() is not None
 
     def register(self, server_command: list[str]) -> AgentRegistration:
-        """Register the MCP server. Idempotent: clear any prior entry of the same name first, so
-        re-running install is safe (mirrors the Claude Code adapter)."""
-        self._run(["codex", "mcp", "remove", _SERVER_NAME])  # best-effort clear
-        added = self._run(["codex", "mcp", "add", _SERVER_NAME, "--", *server_command])
+        """Register the MCP server, then install the skill and the hooks. Idempotent: clear any
+        prior entry of the same name first, so re-running install is safe (mirrors the Claude Code
+        adapter). A re-run writes the same hooks, so the user's approval of them stands."""
+        codex = self._bin() or "codex"
+        self._run([codex, "mcp", "remove", _SERVER_NAME])  # best-effort clear
+        added = self._run([codex, "mcp", "add", _SERVER_NAME, "--env", f"AURYN_MCP_TOOLS={ASK_TOOLS}",
+                           "--", *server_command])
         if added.returncode != 0:
             raise RuntimeError(f"`codex mcp add` failed: {(added.stderr or added.stdout).strip()}")
-        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME)
+        skill_path = _install_shared_skill(_shared_skills_dir())
+        # The hooks file is recorded: at uninstall, CODEX_HOME may name another profile.
+        return AgentRegistration(name=self.name, scope="user", server_name=_SERVER_NAME, skill_path=skill_path,
+                                 config_path=self._install_hooks(server_command))
 
     def deregister(self, reg: AgentRegistration) -> None:
-        """Reverse a register(): remove the MCP server. Best-effort and idempotent."""
-        self._run(["codex", "mcp", "remove", reg.server_name])
+        """Reverse a register(): remove the MCP server, the skill and the hooks. Idempotent.
+        The files need no CLI, so they go even when Codex itself is gone. A removal Codex reports as
+        failed (its config.toml is broken, say) is an error, so uninstall keeps it on record to retry."""
+        try:
+            with _codex_home(reg.config_path):
+                removed = self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+        finally:
+            if reg.skill_path:
+                _remove_skill(Path(reg.skill_path))
+            self._remove_hooks(reg.config_path)
+        profile_gone = reg.config_path and not Path(reg.config_path).parent.is_dir()
+        if removed.returncode != 0 and not profile_gone:  # having no such server is a success to Codex
+            raise RuntimeError(f"`codex mcp remove` failed: {(removed.stderr or removed.stdout).strip()}")
 
 
 # ── File-config agents (Antigravity / Copilot / Cursor / Windsurf / Gemini CLI) ─
@@ -260,10 +394,10 @@ def _read_config(path: Path) -> dict:
     isn't valid JSON, or isn't a JSON object -- so we refuse to clobber a config we can't safely
     round-trip (e.g. a JSONC file with comments) rather than silently wiping the user's other
     servers."""
-    if not path.exists():
-        return {}
     try:
         text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:  # not exists(): from Python 3.14 that calls a file we can't reach missing
+        return {}
     except UnicodeDecodeError as e:
         # not valid UTF-8 -> can't round-trip; same "refuse to clobber" contract as bad JSON. A
         # RuntimeError (not the raw ValueError-subclass) so best-effort callers catch it uniformly.
@@ -374,14 +508,107 @@ def antigravity_adapter() -> McpConfigAgent:
     return McpConfigAgent("antigravity", h / ".gemini", h / ".gemini" / "config" / "mcp_config.json")
 
 
-def github_copilot_adapter() -> McpConfigAgent:
-    h = _home()
-    return McpConfigAgent("github-copilot", h / ".copilot", h / ".copilot" / "mcp-config.json")
+class HookedMcpAgent(McpConfigAgent):
+    """An McpConfigAgent that also gets the skill and the two session hooks, in a JSON file whose events
+    list the commands directly. A subclass names that file and its entries."""
+
+    def _hooks_file(self, config_path: Path) -> Path:
+        raise NotImplementedError
+
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        raise NotImplementedError
+
+    def _skills_dir(self) -> Path:
+        return _shared_skills_dir()
+
+    def register(self, server_command: list[str]) -> AgentRegistration:
+        reg = super().register(server_command)
+        from auryn.core import session_hook
+
+        path = self._hooks_file(self.config_path)
+        try:
+            data = _read_config(path)
+            session_hook.remove_flat(data)
+            for event, entries in self._hook_entries(server_command).items():
+                data.setdefault("hooks", {}).setdefault(event, []).extend(entries)
+            _write_config(path, {"version": 1, **data})
+        except Exception as e:  # noqa: BLE001  # the MCP server is registered: it must still get recorded
+            logger.warning("Skipped the %s session hooks (%s): %s", self.name, path, e)
+        return replace(reg, skill_path=_install_shared_skill(self._skills_dir()))
+
+    def _remove_hooks(self, path: Path) -> None:
+        """Take our hooks out, and the file with them unless it holds others. Failing is an error when
+        ours are in there, or may be (the file can't be read), so uninstall keeps the agent on record to retry."""
+        from auryn.core import session_hook
+
+        try:
+            data = _read_config(path)
+            if not session_hook.remove_flat(data):
+                return
+            # The user's own settings keep the file. So does a link: clean the file it points to, keep both.
+            if data.get("hooks") or data.keys() - {"version", "hooks"} or path.is_symlink():
+                _write_config(path, data)
+            else:
+                path.unlink()
+        except (RuntimeError, OSError) as e:
+            # The PowerShell form quotes each word. Raises too when the file can't be read.
+            if b"-m auryn hook " in path.read_bytes().replace(b"'", b""):
+                raise
+            logger.warning("Skipped removing the %s session hooks (%s): %s", self.name, path, e)
+
+    def deregister(self, reg: AgentRegistration) -> None:
+        if reg.skill_path:
+            _remove_skill(Path(reg.skill_path))
+        try:
+            self._remove_hooks(self._hooks_file(Path(reg.config_path) if reg.config_path else self.config_path))
+        finally:  # hooks we can't clean must not keep the server registered
+            super().deregister(reg)
 
 
-def cursor_adapter() -> McpConfigAgent:
+class CopilotAgent(HookedMcpAgent):
+    """GitHub Copilot: the CLI, the desktop app and VS Code's Copilot sessions all read ~/.copilot. The
+    hooks go to a file of their own, hooks/auryn.json."""
+
+    def detect(self) -> bool:
+        """Copilot has run here, or VS Code has: its Copilot sessions create ~/.copilot only on first use."""
+        return super().detect() or _vscode_user_dir().exists()
+
+    def _hooks_file(self, config_path: Path) -> Path:
+        return config_path.parent / "hooks" / "auryn.json"
+
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        from auryn.core import session_hook
+
+        return session_hook.copilot_hooks(server_command)
+
+    def _skills_dir(self) -> Path:
+        # With COPILOT_HOME set, Copilot doesn't scan ~/.agents/skills.
+        return self.app_dir / "skills" if os.environ.get("COPILOT_HOME") else _shared_skills_dir()
+
+
+class CursorAgent(HookedMcpAgent):
+    """Cursor (named Grok Build since late 2026; it still reads ~/.cursor)."""
+
+    def _hooks_file(self, config_path: Path) -> Path:
+        return config_path.parent / "hooks.json"
+
+    def _hook_entries(self, server_command: list[str]) -> dict:
+        from auryn.core import session_hook
+
+        return session_hook.cursor_hooks(server_command)
+
+
+def github_copilot_adapter() -> CopilotAgent:
+    home = os.environ.get("COPILOT_HOME")  # Copilot's own variable
+    h = Path(home).expanduser() if home else _home() / ".copilot"
+    return CopilotAgent("github-copilot", h, h / "mcp-config.json",
+                        entry_extra={"env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
+
+
+def cursor_adapter() -> CursorAgent:
     h = _home()
-    return McpConfigAgent("cursor", h / ".cursor", h / ".cursor" / "mcp.json")
+    return CursorAgent("cursor", h / ".cursor", h / ".cursor" / "mcp.json",
+                       entry_extra={"env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
 
 
 def windsurf_adapter() -> McpConfigAgent:
@@ -399,16 +626,26 @@ def gemini_cli_adapter() -> McpConfigAgent:
     return McpConfigAgent("gemini-cli", h / ".gemini", h / ".gemini" / "settings.json")
 
 
+def _vscode_user_dir() -> Path:
+    """VS Code's user profile folder; it exists iff VS Code has run on this machine."""
+    if sys.platform == "darwin":
+        base = _home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or _home() / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or _home() / ".config")
+    return base / "Code" / "User"
+
+
 def vscode_adapter() -> McpConfigAgent:
-    # VS Code Copilot Chat reads a USER-scoped mcp.json in the user profile folder (Command Palette
-    # -> "MCP: Open User Configuration"). VS Code's schema differs from Cursor/Copilot: the map key
-    # is `servers` (not `mcpServers`) and a local server carries `type: "stdio"` alongside
-    # {command, args} -- verified against VS Code's MCP configuration reference + "Add and manage MCP
-    # servers in VS Code" docs (2026). We target the macOS profile path (matching this module's
-    # other macOS-rooted adapters); `_home` is monkeypatchable and the fields are injectable so
-    # tests point at a temp dir. Detection = the VS Code User dir exists (i.e. VS Code is installed).
-    user = _home() / "Library" / "Application Support" / "Code" / "User"
-    return McpConfigAgent("vscode", user, user / "mcp.json", servers_key="servers", entry_extra={"type": "stdio"})
+    # VS Code's own USER-scoped mcp.json (Command Palette -> "MCP: Open User Configuration"): the map
+    # key is `servers` (not `mcpServers`) and a local server carries `type: "stdio"` -- per VS Code's MCP
+    # configuration reference. Its Copilot sessions also read ~/.copilot, where CopilotAgent puts the
+    # skill, the hooks and the same server. With both files, VS Code runs one server and THIS entry wins
+    # (seen in 1.150), so it needs the same tool profile: the session note names `ask`.
+    user = _vscode_user_dir()
+    return McpConfigAgent("vscode", user, user / "mcp.json", servers_key="servers",
+                          entry_extra={"type": "stdio", "env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
 
 
 # ── Markdown-instructions agents (generic AGENTS.md / Aider) ──────────────────

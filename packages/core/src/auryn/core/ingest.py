@@ -41,7 +41,7 @@ from auryn.core.app_config import effective_disabled_hooks
 from auryn.core.cpp_headers import cpp_header_paths
 from auryn.core.git_source import GitRepoCache, repos_cache_dir
 from auryn.core.graph_client import GraphWriter
-from auryn.core.local_source import LocalDirectorySource, WorkingTreeSource
+from auryn.core.local_source import LocalDirectorySource, SnapshotChangedError, WorkingTreeSource
 from auryn.core.registry import (
     GitLanguage,
     GraphEnrichment,
@@ -116,11 +116,6 @@ _KNOWN_UNSUPPORTED: dict[str, str] = {
     ".razor": "blazor",
     ".rb": "ruby",
 }
-# Languages whose prior subgraph is cleaned up when the source drops to zero files of them (their sync
-# runs anyway, recomputing to empty), keyed to their Project id scheme. A language missing here keeps its
-# old nodes when its last file goes (incremental != full).
-_FILELESS_CLEANUP_SCHEMES = {"c": "c://", "cpp": "cpp://", "helm": "helm://", "kustomize": "kustomize://",
-                             "ci": "ci://", "tcl": "tcl://"}
 
 _UNSUPPORTED_SCAN_EXCLUDES = {"node_modules", "bin", "obj", "dist", "build", "packages", "vendor"}
 
@@ -408,6 +403,10 @@ def run_post_hooks(
             skip_pure = False
         try:
             report = enrichment.run(writer, source, target_sha)
+        except SnapshotChangedError as e:  # a file was saved mid-run: the next sync retries it
+            logger.warning("Enrichment %s aborted: %s (the next sync retries it)", enrichment.name, e)
+            reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
+            continue
         except Exception as e:  # one hook failing must not abort ingestion/resync
             logger.exception("Enrichment %s failed", enrichment.name)
             reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
@@ -437,24 +436,25 @@ def _ingest_from_source(
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
-    """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
+    """Ingest, keeping the per-test coverage the graph holds (see core/coverage_graph.py): a resync
     rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
     back on the rebuilt nodes, by id, once the ingest is done."""
-    from auryn.core import schema_migration, test_impact
+    from auryn.core import coverage_graph, schema_migration
 
     # One read of the project's :Project nodes serves both: the schema it was built under, and the
     # commit(s) it is at (which files this sync changes).
     projects = _project_rows(writer, project_name)
     current = schema_migration.check_graph(writer, project_name, rows=projects)
-    coverage = test_impact.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
+    coverage = coverage_graph.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
             solution_name=solution_name, ref=ref, cache_root=cache_root, started=started,
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
-            defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
+            defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip,
+            projects=projects)
     finally:
-        test_impact.restore_coverage(writer, coverage)
+        coverage_graph.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
     # language came through, so a stale or half-built graph is never marked current.
     if current and not any(lr.error for lr in report.languages):
@@ -463,10 +463,11 @@ def _ingest_from_source(
 
 
 def _project_rows(writer, project_name: str) -> list | None:
-    """(id, _schema_version, commit_sha) of each of the project's :Project nodes; None when the graph
-    can't be read (a first ingest has no graph yet)."""
+    """(id, _schema_version, commit_sha, repo_uri) of each of the project's :Project nodes; None when the
+    graph can't be read (a first ingest has no graph yet)."""
     try:
-        return writer.ro_query("MATCH (p:Project) WHERE p.name = $n RETURN p.id, p._schema_version, p.commit_sha",
+        return writer.ro_query("MATCH (p:Project) WHERE p.name = $n "
+                               "RETURN p.id, p._schema_version, p.commit_sha, p.repo_uri",
                                {"n": project_name}).result_set
     except Exception:  # noqa: BLE001 -- no graph yet, or unreadable: nothing to judge
         return None
@@ -479,7 +480,7 @@ def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] |
     snapshot; an empty set (the graph is already at `target_sha`) means nothing to snapshot."""
     if not hasattr(source, "diff_changed_files") or not projects:
         return None
-    shas = {sha for _, _, sha in projects}
+    shas = {sha for _, _, sha, _ in projects}
     if None in shas:
         return None
     paths: set[str] = set()
@@ -510,13 +511,15 @@ def _ingest_from_source_inner(
     defer_embed: bool = False,
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
+    projects: list | None = None,
 ) -> RepoIngestReport:
     """The source-agnostic core shared by ingest_repository (git) and
     ingest_directory (local): dispatch every registered file-based language against an
     already-prepared `source`/`target_sha`, run the enrichment passes over the
     finished graph, and assemble the report. `source` is duck-typed -- it only needs
     the list_files/read_blob/working_tree surface both GitRepoCache and
-    LocalDirectorySource provide.
+    LocalDirectorySource provide. `projects` are the graph's :Project rows for this project
+    (_project_rows), read before anything was written.
 
     When `auto_install` is on (opt-in; see core/plugins.py), a file type present in the
     source that no installed plugin claims but the catalog knows triggers a PyPI install of
@@ -534,12 +537,19 @@ def _ingest_from_source_inner(
     # doesn't spin up the C++ engine for nothing. Computed whenever the C++ ingestor is registered --
     # `auryn-cpp` can be installed without `auryn-c`, and a header-only C++ project must still be found.
     cpp_header_n = 0
+    header_error: str | None = None  # a header changed since the walk: C and C++ abort this run
     if "cpp" in languages or "c" in languages:
         # Compute the C++-content `.h` count whenever EITHER engine is present -- the C ingestor disowns
         # these `.h` in its walk regardless of whether C++ is installed, so its detection count must
         # exclude them either way (otherwise C reports ingesting headers whose classes it actually skips).
         header_excludes = languages["c"].excluded_dir_names if "c" in languages else languages["cpp"].excluded_dir_names
-        cpp_header_n = len(cpp_header_paths(source, target_sha, set(header_excludes)))
+        try:
+            cpp_header_n = len(cpp_header_paths(source, target_sha, set(header_excludes)))
+        except SnapshotChangedError as e:
+            # A header saved since the walk: which language owns it is unknown, so neither C nor C++
+            # syncs (nor runs a fileless cleanup) this run -- both report the error, nothing is stamped.
+            logger.warning("C/C++ ingestion aborted: %s (the next sync retries it)", e)
+            header_error = f"{type(e).__name__}: {e}"
     if cpp_header_n and "cpp" not in languages:
         # C++-content headers exist but the C++ engine isn't installed: the C ingestor skips them (the C
         # grammar would mangle the class), so warn rather than silently drop their classes/namespaces.
@@ -548,7 +558,10 @@ def _ingest_from_source_inner(
 
     # Detect present languages once (a cheap suffix scan; engines are still unimported).
     present: list[tuple[GitLanguage, int]] = []
-    cleaned: set[str] = set()  # languages synced only to clean up a now-fileless subgraph
+    # The Projects an earlier repo sync left. One without a `repo_uri` was written from something other
+    # than a repo's files (`auryn run plsql`), so finding none of its files here means nothing.
+    synced = {str(pid) for pid, _, _, repo_uri in projects or () if repo_uri}
+    cleaned: dict[str, str] = {}  # {language: Project id} synced only to clean up a now-fileless subgraph
     claimed_suffixes: set[str] = set()
     for lang in languages.values():
         claimed_suffixes.update(s.lower() for s in lang.file_suffixes)
@@ -557,22 +570,22 @@ def _ingest_from_source_inner(
             files_detected -= cpp_header_n      # these `.h` are C++; the C ingestor skips them
         elif lang.language == "cpp":
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
+        if header_error and lang.language in ("c", "cpp"):
+            present.append((lang, max(files_detected, 0)))
+            continue
         if files_detected <= 0:
-            # A header that flips C<->C++ can drop its old language to zero files; removing the last
-            # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
-            # nodes (incremental != full). So if it has NO files now but THIS project already has that
-            # language's subgraph, still run its sync -- it recomputes to empty and deletes the stale
-            # subgraph. A fresh or genuinely-absent language has none, so it still skips (no wasted
-            # engine import). Checked by this project's Project node (an index seek), not by scanning
-            # the graph for the scheme: that read every node -- other repos' too -- on every sync, and
-            # let another repo's nodes trigger this one's cleanup (#928).
-            scheme = _FILELESS_CLEANUP_SCHEMES.get(lang.language)
-            has_stale = bool(scheme) and _project_exists(writer, f"{scheme}{project_name}")
-            if not has_stale:
+            # No file of this language now, but an earlier sync of THIS project left its subgraph: the last
+            # file was removed or renamed (or, for a `.h`, went from C to C++). Skipping would keep that
+            # subgraph for good (incremental != full), so its sync still runs, recomputes to empty and
+            # deletes it. A language the project never had is skipped without importing its engine. Decided
+            # from the Project rows already read, not by scanning the graph for the scheme, which would
+            # also let another repo's nodes trigger this one's cleanup (#928).
+            pid = _project_id(lang.language, project_name, solution_name)
+            if pid not in synced:
                 logger.info("No %s files in this source -- skipping", lang.language)
                 continue
-            logger.info("No %s files in this source -- running cleanup (header(s) changed language)", lang.language)
-            cleaned.add(lang.language)
+            logger.info("No %s files left in this source -- removing its nodes", lang.language)
+            cleaned[lang.language] = pid
         else:
             logger.info("Detected %d %s file(s) -- ingesting", files_detected, lang.language)
         present.append((lang, files_detected))
@@ -583,44 +596,30 @@ def _ingest_from_source_inner(
     fast: dict[str, tuple[LanguageIngestResult | None, str | None]] = {}
     ctx = (source_uri, project_name, solution_name, ref, cache_root)
     for lang, _ in present:
+        if header_error and lang.language in ("c", "cpp"):
+            fast[lang.language] = (None, header_error)
+            continue
         fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx)
 
-    # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`.
-    to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None]
+    # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`. A language with no
+    # files left has nothing to analyze.
+    to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None
+                 and lang.language not in cleaned]
     deep_errors: dict[str, str] = {}
     deep_results, deep_status = _run_deep_phase(writer, source, target_sha, to_deepen, deep, *ctx,
                                                 async_eligible=async_eligible, embed=embed,
                                                 deep_errors=deep_errors)
 
-    # A cleanup sync (above) deletes a now-fileless language's symbols but leaves its Project node,
-    # which a full recompute of the same state never creates. Sweep that language's Project when it has NO
-    # id-descendants left (everything it owned is gone). Checked by id-prefix, NOT by out-edges -- a C
-    # Project legitimately has zero outgoing edges (its files are id-descendants, not edge children), so an
-    # edge test would wrongly delete every live C project. Per-project + `/`-bounded, so a real project
-    # (with descendants) and sibling projects in a multi-repo graph are untouched.
-    if cleaned:
-        # Scope to THIS project's own ids (id == scheme+project_name), not every Project of the language
-        # in the graph -- an unrelated repo's project must not be swept while syncing this one.
-        for language in sorted(cleaned):  # only languages that became fileless; the rest synced real files
-            pid = f"{_FILELESS_CLEANUP_SCHEMES[language]}{project_name}"
-            try:
-                exists = writer.ro_query("MATCH (p:Project {id: $id}) RETURN 1", {"id": pid}).result_set
-            except Exception:
-                exists = []  # empty graph (RO_QUERY on an unwritten key) -- nothing to sweep
-            if not exists:
-                continue
-            # Descendant check on the shared :Entity id index (an index seek), not a label-less
-            # `MATCH (n)` all-node scan (confirmed via graph_client's id-range index convention).
-            # ...but another project named beneath this one (`app/library` under `app`) and what it
-            # owns are not this project's descendants
-            theirs = [r[0] for r in writer.ro_query(
-                "MATCH (q:Project) WHERE q.id STARTS WITH $d RETURN q.id", {"d": pid + "/"}).result_set]
-            has_descendant = writer.ro_query(
-                "MATCH (n:Entity) WHERE n.id STARTS WITH $d AND NOT any(q IN $theirs WHERE n.id = q "
-                "OR n.id STARTS WITH q + '/' OR n.id STARTS WITH q + '.') RETURN 1 LIMIT 1",
-                {"d": pid + "/", "theirs": theirs}).result_set
-            if not has_descendant:
-                writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": pid})
+    removed_projects: list[str] = []
+    for language, pid in cleaned.items():
+        if fast[language][1] is not None:
+            continue
+        try:
+            if _remove_project(writer, pid):
+                removed_projects.append(pid)
+        except Exception as e:  # like a failed phase: reported for this language, retried by the next resync
+            logger.exception("removing the %s project %s failed", language, pid)
+            fast[language] = (None, f"{type(e).__name__}: {e}")
 
     reports: list[LanguageReport] = []
     for lang, files_detected in present:
@@ -659,7 +658,7 @@ def _ingest_from_source_inner(
     # (a "background" thread runs after the hooks; the async daemon re-runs the hooks itself).
     code_ok = (all(err is None and res is not None for res, err in fast.values())
                and not {"error", "background"} & set(deep_status.values()))
-    code_unchanged = (code_ok and not cleaned and all(_no_delta(res) for res, _ in fast.values())
+    code_unchanged = (code_ok and not removed_projects and all(_no_delta(res) for res, _ in fast.values())
                       and all(_no_delta(r) for r in deep_results.values()))
     hooks = discover_graph_enrichments()  # once: each discovery rescans the installed entry points
     stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip,
@@ -881,6 +880,10 @@ def _run_phase(
             ref=ref,
             cache_root=cache_root,
         )
+    except SnapshotChangedError as e:  # a file was saved mid-run (an editor, the save watcher):
+        # expected, not a bug -- one line, no traceback; nothing was stamped, so the next sync retries
+        logger.warning("%s-phase ingestion of %s aborted: %s (the next sync retries it)", phase, lang.language, e)
+        return None, f"{type(e).__name__}: {e}"
     except Exception as e:  # one language/phase failing must not abort the others
         logger.exception("%s-phase ingestion of %s failed", phase, lang.language)
         return None, f"{type(e).__name__}: {e}"
@@ -951,8 +954,7 @@ def _run_deep_phase(
     # replay passes here again on its way to inline. Only the languages being deepened: another
     # language of this project (say its fast pass failed this run) keeps a reason that still holds.
     # Only a status hint, so it never blocks the pass.
-    deepened = [pid for lang in to_deepen
-                if (pid := _deep_project_id(lang.language, project_name, solution_name)) is not None]
+    deepened = [_project_id(lang.language, project_name, solution_name) for lang in to_deepen]
     try:
         writer.clear_deep_unavailable(deepened, target_sha)
     except Exception:
@@ -1137,35 +1139,43 @@ def deep_failure_scope():
         holder["failed"] = set(deep_failures(collected))
 
 
-# The Project id scheme of each language whose deep pass records `deep_unavailable` (see
-# GraphWriter.record_deep_unavailable). Core can't import the plugins' own `project_id` helpers (optional,
-# lazily loaded packages), so the schemes are mirrored here, like the cleanup schemes in
-# _ingest_from_source; a language missing here keeps its commit-scoped reason, just without the clear.
-_DEEP_PROJECT_SCHEMES = {"rust": "rust://", "go": "go://", "java": "java://", "cpp": "cpp://",
-                         "typescript": "ts://", "csharp": "csharp://", "python": "python://", "lean": "lean://"}
+# A language's Project id is `<language>://<project>`, but for these schemes. Core can't import the plugins'
+# own `project_id` helpers (optional, lazily loaded packages), so the exceptions are mirrored here.
+_PROJECT_SCHEMES = {"typescript": "ts"}
+_SOLUTION_LANGUAGES = frozenset({"csharp", "plsql"})  # nest a project under its solution
 
 
-def _deep_project_id(language: str, project_name: str, solution_name: str | None) -> str | None:
-    """The Project id `language`'s ingestor gives this project, or None for a language not in
-    _DEEP_PROJECT_SCHEMES. C# nests a project under its solution (csharp.config.project_id)."""
-    scheme = _DEEP_PROJECT_SCHEMES.get(language)
-    if scheme is None:
-        return None
-    if language == "csharp" and solution_name:
-        return f"{scheme}{solution_name}/{project_name}"
-    return f"{scheme}{project_name}"
+def _project_id(language: str, project_name: str, solution_name: str | None) -> str:
+    """The Project id `language`'s ingestor gives this project."""
+    if solution_name and language in _SOLUTION_LANGUAGES:
+        project_name = f"{solution_name}/{project_name}"
+    return f"{_PROJECT_SCHEMES.get(language, language)}://{project_name}"
 
 
-def _project_exists(writer: GraphWriter, project_id: str) -> bool:
-    """Whether this project already has a subgraph for a language (its Project node, by id: an index
-    seek). Used to decide if a now-fileless language still has stale nodes to clean up. Returns False
-    on a graph nothing has been written to yet (FalkorDB RO_QUERY raises against an empty key) -- a
-    fresh ingest has nothing stale."""
-    try:
-        return bool(writer.ro_query(
-            "MATCH (p:Project {id: $id}) RETURN 1 LIMIT 1", {"id": project_id}).result_set)
-    except Exception:
+def _remove_project(writer: GraphWriter, project_id: str) -> bool:
+    """Finish the removal of a language with no files left, after its cleanup sync: a full ingest of the same
+    files skips the language, so nothing of it may stay. That is what the sync keeps without a source file (a
+    `go.mod`'s Module, a C function only a removed header declared), then the Project, with the C# or PL/SQL
+    Solution it was the last project of. The Project goes last and in one query with the Solution: while it is
+    there, the next resync finds it and tries again. Returns whether there was a Project."""
+    from auryn.core.lifecycle import _nested_projects, delete_owned
+    from auryn.core.linkage import in_projects, owned_ranges
+
+    if not writer.node_exists("Project", project_id):
         return False
+    # Unstamped first: a cleanup the language's own sync skipped (it was already at this commit, its files
+    # filtered out since) must not leave a stamped Project over a half-deleted graph if it fails.
+    writer.query("MATCH (p:Project {id: $id}) SET p.commit_sha = null, p._fingerprint = null", {"id": project_id})
+    nested = _nested_projects(writer, [project_id])  # `app/library` under `app` isn't this project's
+    if any(writer.ro_query(f"MATCH (n:Entity) WHERE n.id >= $lo AND n.id < $hi AND NOT {in_projects('n', 'nested')} "
+                           "RETURN 1 LIMIT 1", {"lo": lo, "hi": hi, "nested": nested}).result_set
+           for lo, hi in owned_ranges(project_id)):
+        delete_owned(writer, [project_id])
+    writer.query("MATCH (p:Project {id: $id}) OPTIONAL MATCH (s:Solution)-[:HAS_PROJECT]->(p) "
+                 "OPTIONAL MATCH (s)-[:HAS_PROJECT]->(other) WHERE other.id <> $id WITH p, s, count(other) AS others "
+                 "UNWIND CASE WHEN s IS NOT NULL AND others = 0 THEN [p, s] ELSE [p] END AS gone DETACH DELETE gone",
+                 {"id": project_id})
+    return True
 
 
 def _no_delta(result: LanguageIngestResult) -> bool:
@@ -1339,18 +1349,42 @@ def _autoinstall_missing(
 
     if not plugins.auto_install_enabled(auto_install):
         return languages, []
-    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
-    present_unclaimed = {
-        suffix
-        for suffix in plugins.PLUGIN_PACKAGES
-        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
-    }
+    present_unclaimed = _unclaimed_suffixes(source, target_sha, languages)
     pkgs = plugins.packages_for_suffixes(present_unclaimed)
     if not pkgs:
         return languages, []
     logger.info("Auto-install: source has unclaimed %s; installing %s", sorted(present_unclaimed), sorted(pkgs))
     installed = [pkg for pkg in sorted(pkgs) if plugins.install_plugin(pkg)]
     return (discover_git_languages() if installed else languages), installed
+
+
+def _unclaimed_suffixes(source: Source, target_sha: str, languages: dict[str, GitLanguage]) -> set[str]:
+    """The file types present in `source` that a catalog plugin reads and no installed language claims."""
+    from auryn.core import plugins
+
+    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
+    return {
+        suffix
+        for suffix in plugins.PLUGIN_PACKAGES
+        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
+    }
+
+
+def missing_plugins(root) -> list[str]:
+    """The catalog packages that read files of the git work tree at `root` and are not installed: what
+    the last ingest of it left out, with auto-install off or after a failed one. It covers the files
+    that ingest did: the file filters and the dependency setting are the ones on record for the repo,
+    as in a `sync`. A file kept out on purpose needs no plugin."""
+    from auryn.core import plugins
+    from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
+    from auryn.core.source_filter import SourceFilter
+
+    reg = get_repo(str(root))
+    file_filter = SourceFilter.build(**((reg.ingest_filters() or {}) if reg else {}))
+    with ingest_deps_override(reg.include_deps if reg else None):
+        unclaimed = _unclaimed_suffixes(WorkingTreeSource(root, file_filter=file_filter), "", discover_git_languages())
+    return sorted(plugins.packages_for_suffixes(unclaimed))
 
 
 def _scan_unsupported(source: Source, target_sha: str, claimed_suffixes: set[str]) -> list[dict]:

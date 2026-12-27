@@ -204,7 +204,7 @@ def stream_apply(
     authored, and would otherwise diff them away before reconcile_linkages heals them (the cross-repo
     `consumer_first` heal). The placeholders are owned by the fast pass + the linkage reconciler, not
     the deep upgrade. Only extern:// targets are affected; in-prefix edges diff normally either way."""
-    from auryn.core.linkage import reexport_alias_keys  # local: linkage -> graph_client -> graph_sync
+    from auryn.core.linkage import reexport_alias_keys, release_linkages  # local: linkage -> graph_client -> graph_sync
 
     with phase("read_fingerprints"):
         node_fps, edge_fps = writer.read_fingerprints(id_prefix, node_labels)
@@ -212,12 +212,18 @@ def stream_apply(
     reals: list[str] = []
     placeholders: list[str] = []
 
+    def write_nodes(nodes: list[GraphNode], updated: list[GraphNode]) -> None:
+        # a key another project's reference was linked through, and this version drops, is a placeholder again
+        placeholders.extend(release_linkages(writer, id_prefix, updated))
+        writer.merge_nodes(nodes)
+
     with phase("write"):
         # Pass 1 -- nodes. Pop each target node's key out of node_fps: hit -> compare
         # fingerprints (unchanged/updated), miss -> new. Leftover node_fps = removals.
         marker: GraphNode | None = None  # the node carrying SYNC_MARKER -- written last
         marker_seen = False  # whether the target has yielded that node yet, changed or not
         batch: list[GraphNode] = []
+        batch_updated: list[GraphNode] = []  # those of `batch` the graph already holds
         updated_pairs: list[tuple[str, str]] = []  # (label, id) of content-changed nodes
         try:
             for item in make_target():
@@ -250,6 +256,8 @@ def stream_apply(
                     writer.merge_nodes([unstamped(item)])
                     continue
                 batch.append(item)
+                if prev is not _MISSING:
+                    batch_updated.append(item)
                 if len(batch) >= _STREAM_BATCH_SIZE:
                     if not marker_seen:
                         # A target that yields its Project node later (compose, k8s): fetch it now, so
@@ -261,10 +269,11 @@ def stream_apply(
                         if late is not None and node_key(late) in node_fps:
                             marker = late
                             writer.merge_nodes([unstamped(late)])
-                    writer.merge_nodes(batch)
+                    write_nodes(batch, batch_updated)
                     batch.clear()
+                    batch_updated.clear()
             if batch:
-                writer.merge_nodes(batch)
+                write_nodes(batch, batch_updated)
         except BaseException:
             # A partial (split-retry) write committed some nodes before raising; clear their stale
             # embeddings best-effort (don't mask the original error) so no committed node keeps a new
@@ -297,6 +306,14 @@ def stream_apply(
         if edge_batch:
             writer.merge_edges(edge_batch)
 
+        # A Project the target leaves out (the last manifest of a language went) is what tells the next sync
+        # there is something to clean up: cleared of its stamp before the first removal, deleted after the last.
+        # Its fingerprint goes too, so a sync back to a commit that has the files writes and stamps it again.
+        projects = [k for k in node_fps if k[0] == "Project"]
+        if projects:
+            writer.query("MATCH (p:Project) WHERE p.id IN $ids SET p.commit_sha = null, p._fingerprint = null",
+                         {"ids": [dict(k)["id"] for _, k in projects]})
+
         # Removals: keys the live graph still holds that the target never re-emitted.
         # Edges before nodes (a node's DETACH would also drop edges we'd rather account
         # for explicitly) -- same order apply_delta() uses.
@@ -321,7 +338,8 @@ def stream_apply(
             }
             stats.nodes_removed += _reclaim_orphan_placeholders(writer, extern_candidates)
         if node_fps:
-            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps])
+            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps if label != "Project"])
+            writer.delete_nodes([(label, dict(k)) for (label, k) in projects])
             stats.nodes_removed += len(node_fps)
         if marker is not None:
             writer.merge_nodes([marker])  # every node, edge and removal is in: stamp the commit

@@ -34,6 +34,7 @@ the descent helpers step through the `declarator` field (and the unlabelled chil
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -57,8 +58,12 @@ _TYPE_SPECIFIERS = {"class_specifier": "Class", "struct_specifier": "Struct", "u
 _NAME_LEAVES = {"identifier", "field_identifier", "type_identifier", "destructor_name"}
 _DECL_WRAPPERS = {
     "pointer_declarator", "reference_declarator", "array_declarator",
-    "init_declarator", "parenthesized_declarator",
+    "init_declarator", "parenthesized_declarator", "variadic_declarator",
 }
+# A parameter, also of a function type (`void (*)(int count)`).
+_PARAMETER_NODES = {"parameter_declaration", "optional_parameter_declaration", "variadic_parameter_declaration"}
+# An array's `[` after a type name: `int[3]`, `int [3]` and what a cut name leaves are written `int [3]`.
+_ARRAY_BRACKET_RE = re.compile(r"(?<=[\w>])\[(?!\[)")
 # Wrappers that hold ordinary declarations as children rather than being declarations
 # themselves -- header guards / feature #ifs and `extern "C"` blocks. We flatten them so a
 # guarded header (`#ifndef FOO_HPP ... #endif`, i.e. almost every real header) isn't lost.
@@ -199,26 +204,104 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             seen += 1
         return None
 
-    def written_type(container, name_node, upto=None) -> str:
+    def points_to_function(fdecl) -> bool:
+        """Whether a function declarator declares a variable: the name's own part is a pointer, reference or
+        array (`(*cp)(int)`, `(&cb)(int)`), not a parameter list (`(f)(int)`, `(*getFn())(int)`)."""
+        while (inner := find_function_declarator(fdecl.child_by_field_name("declarator"))) is not None:
+            fdecl = inner
+        node = fdecl.child_by_field_name("declarator")
+        while node is not None and node.type == "parenthesized_declarator":
+            node = next((c for c in reversed(node.named_children) if c.type != "comment"), None)
+        return node is not None and node.type in ("pointer_declarator", "reference_declarator", "array_declarator")
+
+    def value_name_node(decl):
+        """The leaf name a parameter's or field's declarator declares, through every wrapper: `* p`,
+        `& r`, `&&... pack`, `(*fn)(int)`, `(&arr)[3]`, `(Owner::*pm)(int)`. None when it is unnamed."""
+        if decl is None or decl.type.startswith("abstract_"):
+            return None  # unnamed (`int [N]`, `void (*)(int)`): an identifier in it (`N`) is no name
+        node = declarator_shape(decl)[0]
+        while node is not None and node.type in ("qualified_identifier", "pointer_type_declarator"):
+            if node.type == "qualified_identifier":  # `Owner::*pm`: the name is under the `*`
+                node = node.child_by_field_name("name")
+            else:
+                node = declarator_shape(node.child_by_field_name("declarator"))[0]
+        return node
+
+    def not_type_spans(container, end: int) -> list[tuple[int, int, bytes]]:
+        """(start, end, replacement) of the text inside a declaration (up to byte `end`) that is no part of
+        its type: comments, and the names of the parameters a function type in it spells out, with the space
+        before them, comments included (`void (*)(int /* n */ count)` is `void (*)(int)`)."""
+        comments: dict[int, int] = {}  # end byte -> start byte
+        params = []
+        stack = list(container.children)
+        while stack:
+            n = stack.pop()
+            if n.start_byte >= end:
+                continue
+            if n.type == "comment":
+                comments[n.end_byte] = n.start_byte
+                continue
+            if n.type in _PARAMETER_NODES:
+                params.append(n)
+            stack.extend(n.children)
+        out: list[tuple[int, int, bytes]] = [(s, e, b" ") for e, s in comments.items()]
+        for n in params:
+            name = value_name_node(n.child_by_field_name("declarator"))
+            if name is None:
+                continue
+            start = name.start_byte
+            while start > n.start_byte:
+                if source[start - 1 : start].isspace():
+                    start -= 1
+                elif start in comments:
+                    start = comments[start]
+                else:
+                    break
+            out.append((start, name.end_byte, b""))
+        return out
+
+    def written_type(container, name_node, upto=None, skip=()) -> str:
         """The type exactly as written, minus the identifier being declared and any storage-class
         keyword: the container text with the name excised. Keeps `const`, `*`, `&`, `[]`, qualifiers that
-        live in the declarator -- e.g. `const Shape *s` -> `const Shape *`. `upto` bounds the text to
-        `[start, upto)` -- used for a defaulted parameter to cut at the `=` token, so the declaration and
-        its out-of-line definition run the SAME normalization over the SAME type text and thus share an
-        id (the default value never reaches the type), whatever the type contains."""
+        live in the declarator -- e.g. `const Shape *s` -> `const Shape *`. Comments and the parameter
+        names inside a function type go too (`not_type_spans`): the text is part of a callable's id and
+        is searched for the types it names, so an identifier that is no type must not be in it. `upto`
+        bounds the text to `[start, upto)` -- used for a defaulted parameter to cut at the `=` token, so
+        the declaration and its out-of-line definition run the SAME normalization over the SAME type text
+        and thus share an id (the default value never reaches the type), whatever the type contains.
+        `skip` holds more (start, end) byte spans to leave out: a field's sibling declarators."""
         a = container.start_byte
         b = upto if upto is not None else container.end_byte
+        cuts = not_type_spans(container, b) + [(start, end, b"") for start, end in skip]
         if name_node is not None and a <= name_node.start_byte and name_node.end_byte <= b:
-            piece = source[a : name_node.start_byte] + source[name_node.end_byte : b]
-        else:
-            piece = source[a:b]
+            cuts.append((name_node.start_byte, name_node.end_byte, b""))
+        piece, at = b"", a
+        for start, end, replacement in sorted(cuts, key=lambda c: (c[0], -c[1])):
+            if end <= at:
+                continue  # inside a cut already made (a comment before a cut parameter name)
+            piece += source[at:max(start, at)] + replacement
+            at = end
+        piece += source[at:b]
         text = " ".join(piece.decode("utf-8", "replace").split()).strip().rstrip(";").strip()
+        text = _ARRAY_BRACKET_RE.sub(" [", text)
         for kw in ("static ", "mutable ", "inline ", "constexpr "):
             while text.startswith(kw):
                 text = text[len(kw):].strip()
         if ":" in text and "::" not in text:  # bitfield `int x : 3` -- keep type, drop width
             text = text.split(":", 1)[0].strip()
         return text
+
+    def code_before(node):
+        """The sibling before `node`, comments skipped (`= /* why */ 1`)."""
+        node = node.prev_sibling
+        while node.type == "comment":
+            node = node.prev_sibling
+        return node
+
+    def type_end(param) -> int | None:
+        """Where a parameter's type text ends when it has a default value: at the `=` (a direct child -- the
+        `==` inside `decltype(a==b)` is nested). None without one."""
+        return next((c.start_byte for c in param.children if not c.is_named and txt(c) == "="), None)
 
     def signature_of(node, top_declarator) -> str:
         """The header exactly as written -- from the declaration start through the `)` of the
@@ -243,19 +326,12 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             if p.type not in ("parameter_declaration", "optional_parameter_declaration"):
                 continue  # skips '(', ')', ',', and variadic '...'
             d = p.child_by_field_name("declarator")
-            nnode = name_node_of(d) if d is not None else None
-            pname = txt(nnode) if nnode is not None and nnode.type != "qualified_identifier" else ""
-            if p.type == "optional_parameter_declaration":
-                # A defaulted param (`T x = default`): bound written_type at the `=` TOKEN (a direct child --
-                # the `==` inside `decltype(a==b)` is nested, not a child) so the default value and any comment
-                # after `=` are dropped. Running it through the SAME written_type (same normalization) as a
-                # plain param is what makes the decl and its out-of-line def type IDENTICALLY -- whatever the
-                # type contains (ternary, bitfield-looking `:`, etc.) -- so they share an id and merge (else
-                # the decl-only node is a duplicate that goes stale on resync; Catch2 finding).
-                eq = next((c for c in p.children if not c.is_named and txt(c) == "="), None)
-                t_written = written_type(p, nnode, upto=eq.start_byte if eq is not None else None)
-            else:
-                t_written = written_type(p, nnode)
+            nnode = value_name_node(d)
+            pname = txt(nnode)
+            # A defaulted param (`T x = default`) ends at the `=`, so its default value never reaches the type:
+            # the declaration (which has the default) and the out-of-line definition (which hasn't) share an id
+            # and merge, else the decl-only node is a duplicate that goes stale on resync (Catch2 finding).
+            t_written = written_type(p, nnode, upto=type_end(p))
             if t_written == "void" and d is None:
                 continue  # `(void)` is "no parameters"
             out.append(RawParameter(name=pname, type=t_written, position=pos))
@@ -352,19 +428,18 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
 
     def param_bindings(owner, ctx: RawUsings | None = None) -> dict[str, tuple[str, bool, RawUsings | None]]:
         """{name: (declared type, False, ctx)} for the parameters of a function/lambda declarator or a
-        catch clause; `ctx` is the body-`using` context they were written in (None for the callable's own). Found through `declarator_shape`, which also reaches the name under a `&`/`&&` (the
-        RawParameter names miss it there), with the name and any default value cut from the type."""
+        catch clause; `ctx` is the body-`using` context they were written in (None for the callable's own).
+        The name and any default value are cut from the type."""
         out: dict[str, tuple[str, bool, RawUsings | None]] = {}
         plist = owner.child_by_field_name("parameters") if owner is not None else None
         for p in plist.children if plist is not None else ():
             if p.type not in ("parameter_declaration", "optional_parameter_declaration"):
                 continue
             d = p.child_by_field_name("declarator")
-            nnode = declarator_shape(d)[0] if d is not None else None
+            nnode = value_name_node(d)
             if nnode is None or nnode.type != "identifier":
                 continue
-            eq = next((c for c in p.children if not c.is_named and txt(c) == "="), None)
-            out[txt(nnode)] = (written_type(p, nnode, upto=eq.start_byte if eq is not None else None), False, ctx)
+            out[txt(nnode)] = (written_type(p, nnode, upto=type_end(p)), False, ctx)
         return out
 
     def constructs(plist) -> bool:
@@ -609,7 +684,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
     def method_from_declarator(node, fdecl, class_name: str, kind_hint: str | None,
                                is_def: bool, usings: RawUsings = _NO_USINGS) -> RawMethod | None:
         name_node = fdecl.child_by_field_name("declarator")
-        leaf = name_node_of(name_node) if name_node is not None else None
+        leaf = declarator_shape(name_node)[0]  # also of `(f)(int)`
         if leaf is None:
             return None
         if leaf.type == "destructor_name":
@@ -652,19 +727,31 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     if meth is not None:
                         rt.methods.append(meth)
             elif m.type == "field_declaration":
-                decl = m.child_by_field_name("declarator")
-                fdecl = find_function_declarator(decl) if decl is not None else None
-                if fdecl is not None:  # a method declaration (`int f() const;`, `static int g();`)
-                    meth = method_from_declarator(m, fdecl, rt.name, "ORDINARY", is_def=False)
-                    if meth is not None:
-                        rt.methods.append(meth)
-                else:  # a member variable
-                    nnode = name_node_of(decl) if decl is not None else None
-                    fname = txt(nnode) if nnode is not None and nnode.type in _NAME_LEAVES else ""
-                    if fname:
-                        ls, le = lines(m)
-                        rt.fields.append(RawField(name=fname, type=written_type(m, nnode),
-                                                  is_static=is_static(m), line_start=ls, line_end=le))
+                # `Wide& first, &second;` declares two members, each typed by its own declarator
+                decls = m.children_by_field_name("declarator")
+                no_type = [(before.start_byte if before.type == "=" else v.start_byte, v.end_byte)
+                           for v in m.children_by_field_name("default_value")  # `= 1`, `{1}`
+                           for before in [code_before(v)]]
+                no_type += [(c.start_byte, c.end_byte) for c in m.children if c.type == "bitfield_clause"]
+                for i, d in enumerate(decls):
+                    if d.prev_sibling is not None and d.prev_sibling.type == "ERROR" and txt(d.prev_sibling) == ":":
+                        continue  # an unnamed bit-field: the grammar reads the width of `int : N` as a name
+                    fdecl = find_function_declarator(d)
+                    if fdecl is not None and not points_to_function(fdecl):  # `int f() const;`, `static int g();`
+                        meth = method_from_declarator(m, fdecl, rt.name, "ORDINARY", is_def=False)
+                        if meth is not None:
+                            rt.methods.append(meth)
+                        continue
+                    nnode = value_name_node(d)
+                    fname = txt(nnode)
+                    if not fname:
+                        continue
+                    skip = no_type + ([(decls[0].start_byte, d.start_byte)] if i else [])
+                    if i + 1 < len(decls):
+                        skip.append((d.end_byte, decls[-1].end_byte))
+                    ls, le = lines(m)
+                    rt.fields.append(RawField(name=fname, type=written_type(m, nnode, skip=skip),
+                                              is_static=is_static(m), line_start=ls, line_end=le))
             elif m.type == "declaration":  # ctor/dtor prototype (no return type)
                 decl = m.child_by_field_name("declarator")
                 fdecl = find_function_declarator(decl) if decl is not None else None
