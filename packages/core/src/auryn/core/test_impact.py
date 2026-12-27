@@ -1492,6 +1492,9 @@ def _go_module(repo_root: str) -> str:
     return ""
 
 
+_MAPPED_ROOT = re.compile(r"^[/\\]_\d*[/\\]")  # `/_/src/A.cs`, `/_1/...`: PathMap's deterministic roots
+
+
 class _RepoPaths:
     """Coverage tools name files absolutely, relative to where they ran, or (Go) by import path:
     each name becomes the repo-relative path the graph uses, or None for a file outside the repo
@@ -1511,6 +1514,11 @@ class _RepoPaths:
     def _rel(self, name: str, bases: tuple[str, ...]) -> str | None:
         if self.module and name.startswith(self.module + "/"):
             return name[len(self.module) + 1:]
+        mapped = _MAPPED_ROOT.match(name)
+        if mapped:  # a deterministic build's path (.NET's `/_/`): the rest is from the checkout's root
+            rest = os.path.join(self.root, name[mapped.end():])
+            if os.path.exists(rest):
+                return os.path.relpath(os.path.realpath(rest), self.root).replace(os.sep, "/")
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo

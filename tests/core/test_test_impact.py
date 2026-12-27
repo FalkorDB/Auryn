@@ -3895,3 +3895,21 @@ def test_supertypes_walk_a_diamond_once_and_stop_at_the_depth(graph, monkeypatch
     expanded = [i for _, ids in asked for i in ids]
     assert sorted(expanded) == sorted(set(expanded)) == ["A", "B", "C", "D", "K"]  # each type once
     assert test_impact._supertypes(graph, ["K"], depth=1) == {"K": {"A", "B", "D"}}
+
+
+def test_coverage_paths_of_a_deterministic_build_map_to_the_checkout(tmp_path):
+    """.NET's PathMap names sources `/_/src/A.cs` in a CI build: they are the checkout's files,
+    beside sources named by their real paths in the same report."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "A.cs").write_text("class A {}\n")
+    (tmp_path / "src" / "B.cs").write_text("class B {}\n")
+    paths = test_impact._RepoPaths(str(tmp_path))
+    assert paths.rel("/_/src/A.cs") == "src/A.cs"
+    assert paths.rel(str(tmp_path / "src" / "B.cs")) == "src/B.cs"
+    assert paths.rel("/_/src/Gone.cs") is None  # not in the checkout
+    report = tmp_path / "c.xml"
+    report.write_text('<?xml version="1.0"?><coverage><packages><package><classes>'
+                      '<class filename="/_/src/A.cs"><lines><line number="1" hits="2"/></lines></class>'
+                      f'<class filename="{tmp_path / "src" / "B.cs"}"><lines><line number="1" hits="1"/></lines></class>'
+                      '</classes></package></packages></coverage>')
+    assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}, "src/B.cs": {1}}

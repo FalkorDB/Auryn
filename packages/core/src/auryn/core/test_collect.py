@@ -2332,11 +2332,18 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         outcomes = dotnet_tools.read_junit(junit) if os.path.exists(junit) else None
         cov = None
         if os.path.exists(report):
-            conv = _sh([tool, "merge", "--nologo", report, "-f", "cobertura", "-o", cobertura], folder, env, r.timeout)
-            if conv.returncode == 0 and os.path.exists(cobertura):
+            try:
+                conv = _sh([tool, "merge", "--nologo", report, "-f", "cobertura", "-o", cobertura], folder, env,
+                           r.timeout)
+                why = None if conv.returncode == 0 and os.path.exists(cobertura) else \
+                    f"exited with code {conv.returncode}: {_tail(conv.stdout + conv.stderr)}"
+            except subprocess.TimeoutExpired:
+                why = f"timed out after {r.timeout} s"
+            if why is None:
                 cov = test_impact.read_coverage_file(cobertura, paths)
-            else:
-                text += f"\ndotnet-coverage merge exited with code {conv.returncode}: {_tail(conv.stdout + conv.stderr)}"
+            else:  # no coverage: the class counts as failed, the others keep theirs
+                code = None
+                log(f"  {rid}: converting its coverage report to Cobertura (dotnet-coverage merge) {why}")
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
