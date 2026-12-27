@@ -36,6 +36,7 @@ Every node type / field name below was confirmed empirically against tree-sitter
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 from tree_sitter import Range
@@ -65,7 +66,7 @@ _MACRO_NOISE_RE = re.compile(
     re.S,
 )
 # Whether a macro call may hold a function at all: most don't, and their tokens are then never walked.
-_MACRO_FN_RE = re.compile(rb"\bfn\s")
+_MACRO_FN_RE = re.compile(rb"\bfn[\s/]")  # (`fn/* a comment */ name`)
 # Macros whose argument is code to generate or text, not code of the function they are called in.
 _TEMPLATE_MACROS = frozenset({"quote", "quote_spanned", "parse_quote", "parse_quote_spanned", "stringify"})
 _FN_QUALIFIERS = frozenset({"pub", "crate", "async", "const", "unsafe", "extern", "default"})
@@ -688,14 +689,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         pending = [c for c in macro.children if c.type == "token_tree"]
         while pending:
             tokens = pending.pop().children
+            code = [j for j, t in enumerate(tokens) if not t.type.endswith("_comment")]
+            following = {j: tokens[k] for j, k in zip(code, code[1:])}  # the next token, comments aside
             i = 0
             while i < len(tokens):
                 kind = tokens[i].type
-                named = kind == "fn" and i + 1 < len(tokens) and tokens[i + 1].type == "identifier"
+                named = kind == "fn" and i in following and following[i].type == "identifier"
                 if named or kind in ("impl", "trait", "mod"):
-                    # its body: the first `{..}` before the item could have ended
+                    # its body: the first `{..}` before the item could have ended (`fn(` is a type)
                     end = next((j for j in range(i + 1, len(tokens))
-                                if tokens[j].type in (";", "=>", "fn") or first_token(tokens[j]) == "{"), None)
+                                if tokens[j].type in (";", "=>") or first_token(tokens[j]) == "{"
+                                or (tokens[j].type == "fn"
+                                    and not (j in following and first_token(following[j]) == "("))), None)
                     if end is not None and first_token(tokens[end]) == "{":
                         if named:
                             first, last = macro_function_start(tokens, i), tokens[end]
@@ -712,9 +717,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         """(the `function_item` nodes of the functions written inside `body`'s macro calls, their ranges
         by the macro call's start byte). Each is parsed as Rust from its own tokens, in place, so its
         positions are the file's. One that doesn't parse as a plain function (the macro's own syntax in
-        its body, a method) gets no node and stays part of the enclosing function."""
+        its body, a method) gets no node and stays part of the enclosing function. So do two of one
+        name (in two blocks): one id can't tell them apart, nor credit each with its own coverage."""
         by_macro: dict[int, list[Range]] = {}
         nodes = []
+        found = []
         if body is None or not _MACRO_FN_RE.search(source, body.start_byte, body.end_byte):
             return nodes, by_macro
         stack = [body]
@@ -736,8 +743,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 params = fieldn(items[0], "parameters")
                 if inner is None or inner.has_error or params is None or parameters(params)[1] is not None:
                     continue
-                nodes.append(items[0])
-                by_macro.setdefault(n.start_byte, []).append(where)
+                found.append((txt(fieldn(items[0], "name")), n.start_byte, items[0], where))
+        times = Counter(name for name, *_ in found)
+        for name, macro_start, item, where in found:
+            if times[name] == 1:
+                nodes.append(item)
+                by_macro.setdefault(macro_start, []).append(where)
         return nodes, by_macro
 
     def count_macro_calls(body, own_functions: dict[int, list[Range]]) -> tuple[int, tuple[SourceRange, ...]]:
@@ -775,7 +786,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         body = fieldn(node, "body")
         inner_functions, inner_ranges = macro_functions(body)
         macro_count, nested_ranges = count_macro_calls(body, inner_ranges)
-        bindings = parameter_bindings(param_list) | {p.name for p in params if in_macro and not p.type}
+        bindings = parameter_bindings(param_list)
+        if in_macro:  # its own name is local too: a call to itself is not one to the module's `f`
+            bindings |= {p.name for p in params if not p.type} | {txt(fieldn(node, "name")).removeprefix("r#")}
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),

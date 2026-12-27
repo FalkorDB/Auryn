@@ -3,6 +3,8 @@ that ran the function holding the call (#1245)."""
 
 from __future__ import annotations
 
+import difflib
+
 import pytest
 
 from auryn.core import ingest, test_impact
@@ -85,3 +87,86 @@ def test_coverage_older_than_the_node_never_selects_less(graph, repo):
     test_impact.ingest_coverage(graph, _COVERAGE, source_root=str(repo))
     graph.query("MATCH (f {name: 'labels'}) SET f.line_start = f._lo")
     assert _select(graph, repo, 4, 4, _OLD.replace("x = 1", "x = 2")) == _ALL
+
+
+# The graph's line numbers can be the base commit's while the changed lines are the head's: what changed
+# is read from the two texts, not from where the graph says each function is.
+_LONG = """pub fn register(funcs: &mut Functions) {
+    reg!(
+        fn one(rt, args) {
+            a();
+            b();
+            c();
+            d();
+        }
+    );
+    reg!(
+        fn two(rt, args) { e(); },
+        { flag(1); }
+    );
+    done();
+}
+"""
+_LONG_COVERAGE = {
+    "flow/a.py": {_PATH: {1, 2, 10, 13, 14, 4, 5}},
+    "flow/b.py": {_PATH: {1, 2, 10, 13, 14, 11}},
+    "flow/c.py": {_PATH: {1, 2, 10, 13, 14}},
+}
+
+
+@pytest.fixture
+def long_repo(graph, tmp_path):
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    (root / "flow").mkdir()
+    for t in _LONG_COVERAGE:
+        (root / t).write_text("import env\n")
+    (root / _PATH).write_text(_LONG)
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, _LONG_COVERAGE, source_root=str(root))
+    return root
+
+
+def _select_diff(graph, root, new, old=_LONG):
+    """What a diff from `old` to `new` selects, its changed lines as `git diff -U0` gives them."""
+    ranges = []
+    for tag, _, _, lo, hi in difflib.SequenceMatcher(None, old.splitlines(), new.splitlines(), False).get_opcodes():
+        if tag != "equal":
+            ranges.append((lo + 1, hi) if hi > lo else (max(lo, 1), max(lo, 1)))
+    (root / _PATH).write_text(new)
+    sel = test_impact.select_tests(graph, {_PATH: ranges}, source_root=str(root),
+                                   old_root={_PATH: old}.get, test_list=list(_LONG_COVERAGE))
+    return set(sel.tests)
+
+
+def test_an_enclosing_line_moved_into_the_old_lines_of_the_inner_function(graph, long_repo):
+    shorter = _LONG.replace("            a();\n            b();\n            c();\n            d();\n", "")
+    assert _select_diff(graph, long_repo, shorter) == {"flow/a.py"}
+    assert _select_diff(graph, long_repo, shorter.replace("done()", "finish()")) == _ALL
+    assert _select_diff(graph, long_repo, shorter.replace("flag(1)", "flag(2)")) == _ALL
+
+
+def test_an_edit_of_another_inner_function_that_moved_selects_that_ones_tests(graph, long_repo):
+    shorter = _LONG.replace("            b();\n            c();\n            d();\n", "")
+    assert _select_diff(graph, long_repo, shorter.replace("{ e(); }", "{ f(); }")) == {"flow/a.py", "flow/b.py"}
+    longer = _LONG.replace("            d();\n", "            d();\n" * 3)
+    assert _select_diff(graph, long_repo, longer.replace("{ e(); }", "{ f(); }")) == {"flow/a.py", "flow/b.py"}
+
+
+def test_an_argument_after_the_inner_function_is_the_enclosing_functions(graph, long_repo):
+    one_line = _LONG.replace("},\n        { flag(1); }", "}, { flag(1); }")
+    assert _select_diff(graph, long_repo, one_line.replace("flag(1)", "flag(2)"), old=one_line) == _ALL
+
+
+def test_a_removed_registration_is_the_enclosing_functions(graph, long_repo):
+    """One hunk that removes the end of an inner function and the start of the next."""
+    joined = _LONG.replace("            d();\n        }\n    );\n    reg!(\n        fn two(rt, args) { e(); },\n", "        },\n")
+    assert _select_diff(graph, long_repo, joined) == _ALL
+    gone = _LONG.replace("            d();\n        }\n    );\n    reg!(\n        fn two(rt, args) { e(); },\n        { flag(1); }\n", "        }\n")
+    assert _select_diff(graph, long_repo, gone) == _ALL
+
+
+def test_braces_in_text_do_not_end_the_inner_function(graph, long_repo):
+    old = _LONG.replace("b();", """b("}", '}', '\\'', r#"} " }"#, 'life: loop {}); /* } */ // }""")
+    assert _select_diff(graph, long_repo, old.replace("c();", "x();"), old=old) == {"flow/a.py"}
+    assert _select_diff(graph, long_repo, old.replace("done()", "finish()"), old=old) == _ALL

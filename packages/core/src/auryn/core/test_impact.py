@@ -294,49 +294,94 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
                for o in file_spans)
 
 
-def _changed_inside(graph, hit: list[Span], lo: int, hi: int, source_root, old_root) -> list[Span]:
-    """`hit`, the functions the changed lines lo..hi touch, without each Rust function that only holds
-    the one they are in: a registration function every test runs is not changed by an edit to a
-    function written inside it. The enclosing function stays whenever the edit may be its own:
-    - the lines reach the inner function's first or last line, and the old file doesn't show that
-      nothing around it changed (_same_around);
-    - no recorded test ran the inner function. The coverage may be older than its node, and then the
-      tests that ran it are credited to the enclosing function."""
-    inner = [s for s in hit if s.path.endswith(".rs") and s.lo <= lo and hi <= s.hi and _nested(s, hit)]
-    if not inner:
-        return hit
-    found = min(inner, key=lambda s: s.hi - s.lo)
-    if (lo == found.lo or hi == found.hi) and not _same_around(
-            found, hi, _read(source_root, found.path), _read(old_root, found.path)):
-        return hit
-    if not graph.ro_query(f"MATCH ()-[:{COVERS}]->(f:Entity {{id: $id}}) RETURN f.id LIMIT 1",
-                          {"id": found.id}).result_set:
-        return hit
-    return [s for s in hit if not _nested(found, (s,))]
+_RUST_TEXT = re.compile(
+    r"""//[^\n]*|/\*.*?\*/"""
+    r"""|\b(?:b|c)?r(?P<h>\#*)".*?"(?P=h)"""
+    r"""|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^\\'\n])'""", re.S)
 
 
-def _same_around(span: Span, hi: int, new: str | None, old: str | None) -> bool:
-    """Whether a change reaching the first line of the Rust function `span`, down to line `hi`, left
-    what is around the function as it was. The changed lines are the new file's only: lines removed
-    beside the function don't show in them, nor does which part of its first line changed. So the old
-    file must have one such first line, with the same text before `fn name` and the same line above
-    (and for a function on one line, the same text after its body and the same line below). False
-    when that can't be told: a last line of several, a file not given."""
-    if new is None or old is None or (hi == span.hi and span.lo != span.hi):
-        return False
-    head = re.compile(rf"\bfn\s+(r#)?{re.escape(span.name.removeprefix('r#'))}\b")
+def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -> tuple[int, int] | None:
+    """Where `masked` (Rust, its comments and strings blanked) defines the function `name`: from its
+    `fn` to the end of its body. None unless it does so exactly once."""
+    at = [m.start() for m in re.finditer(rf"\bfn\s+(?:r#)?{re.escape(name.removeprefix('r#'))}(?!\w)", masked[lo:hi])]
+    if len(at) != 1:
+        return None
+    start, depth, body = lo + at[0], 0, False
+    for m in re.compile(r"[][(){};]").finditer(masked, start, len(masked) if hi is None else hi):
+        c = m.group()
+        if c == ";":
+            if not depth:
+                return None  # a declaration with no body
+        elif c in "([{":
+            body = body or (c == "{" and not depth)
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return None
+            if body and not depth:
+                return start, m.end()
+    return None
 
-    def around(text: str) -> list[tuple]:
-        lines = ["", *text.split("\n"), ""]
-        found = []
-        for i, line in enumerate(lines):
-            if m := head.search(line):
-                below = (line[line.rfind("}"):], lines[i + 1]) if span.lo == span.hi else ()
-                found.append((i, line[:m.start()], lines[i - 1], *below))
-        return found
 
-    was, now = around(old), [a for a in around(new) if a[0] == span.lo]
-    return len(was) == len(now) == 1 and was[0][1:] == now[0][1:]
+def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
+    """The function `outer` of a Rust file: its text with the functions `inner` cut out, and each one's
+    text, first and last line. None when one of them isn't found exactly once."""
+    comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
+    if any("/*" in c[2:] for c in comments):
+        return None  # nested comments: their end isn't found here
+    masked = _RUST_TEXT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    where = _rust_function(masked, outer)
+    if where is None:
+        return None
+    cuts, parts = [], {}
+    for name in inner:
+        cut = _rust_function(masked, name, *where)
+        if cut is None:
+            return None
+        cuts.append(cut)
+        parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
+    rest, at = [], where[0]
+    for lo, hi in sorted(cuts):
+        if lo < at:
+            return None
+        rest.append(text[at:lo])
+        at = hi
+    return "\0".join([*rest, text[at:where[1]]]), parts
+
+
+def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: list[Span],
+                    new: str | None, old: str | None) -> dict[tuple[int, int], list[Span]]:
+    """`hits` (changed lines -> the functions they touch) without each Rust function that only holds the
+    one they are in: a registration function every test runs is not changed by an edit to a function
+    written inside it (`cypher_fn!(.., fn labels(..) { .. })`).
+
+    The graph's lines may be either side's, and the changed lines are the new side's only, so neither
+    says which function an edit is in. The two texts do: the enclosing function is left out when its
+    text is the same on both sides with its inner functions cut out, and the changed lines are, in the
+    new text, within one inner function whose text changed: that one is what they touch. An inner
+    function no recorded test ran is not cut out: the coverage may be older than its node, and then the
+    tests that ran it are credited to the enclosing function."""
+    if new is None or old is None:
+        return hits
+    out = dict(hits)
+    for outer in {s.id: s for hit in hits.values() for s in hit}.values():
+        inside = [s for s in file_spans if _nested(s, (outer,))]
+        inside = [s for s in inside if not _nested(s, inside)]
+        if not inside:
+            continue
+        ran = {r[0] for r in graph.ro_query(f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                            "RETURN DISTINCT f.id", {"ids": [s.id for s in inside]}).result_set}
+        by_name = {s.name: s for s in inside if s.id in ran}
+        was, now = (_rust_parts(text, outer.name, by_name) for text in (old, new))
+        if was is None or now is None or was[0] != now[0]:
+            continue
+        for (lo, hi), hit in out.items():
+            found = [by_name[name] for name, (text, first, last) in now[1].items()
+                     if first <= lo and hi <= last and text != was[1][name][0]]
+            if len(found) == 1 and any(s.id == outer.id for s in hit):
+                out[(lo, hi)] = [s for s in hit if s.id not in (outer.id, found[0].id)] + found
+    return out
 
 
 def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
@@ -4350,7 +4395,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # base commit's graph, a function below it has its old lines, which the new code now holds)
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
-        hits = {(lo, hi): _changed_inside(graph, hit, lo, hi, source_root, old_root) for (lo, hi), hit in hits.items()}
+        if path.endswith(".rs"):
+            hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path))
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to

@@ -2414,3 +2414,24 @@ def test_a_function_inside_a_macro_call_has_a_location_for_the_deep_pass():
     nodes, _ = _resolve({"src/a.rs": "fn register() {\n    reg!(fn id() { x(); });\n}\n"})
     assert {loc.id for loc in locs.values()} == {n.key["id"] for n in nodes if n.label == "Function"}
     assert locs["id"].called_names == {"x"} and locs["id"].source_range == ((1, 9), (1, 25))
+
+
+def test_a_macro_function_calling_itself_does_not_bind_to_a_module_function():
+    nodes, edges = _resolve({"src/a.rs": "pub fn f() {}\npub fn register() { reg!(fn f() { f(); }); }"})
+    assert not [e for e in edges if e.rel_type == "CALLS"]
+
+
+def test_a_block_use_reads_the_same_inside_and_outside_a_macro_function():
+    def callees(body):
+        nodes, edges = _resolve({
+            "src/lib.rs": f"mod a;\npub fn helper() {{}}\npub fn outer() {{ use crate::a::helper; {body} }}",
+            "src/a.rs": "pub fn helper() {}"})
+        return [e.to_key["id"] for e in edges if e.rel_type == "CALLS"]
+    assert callees("reg!(fn f() { helper(); });") == callees("helper();")
+
+
+def test_the_enclosing_functions_location_leaves_out_its_macro_functions():
+    """Else the deep pass gives a call inside `inner` to `register`, whose own calls name `helper`."""
+    raw = parse_source(b"fn register() {\n    reg!(fn inner() { assert!(helper()); });\n    helper();\n}\n", "src/a.rs")
+    locs = {loc.name: loc for loc in resolution.callable_locations([raw], _PROJ)}
+    assert locs["register"].excluded_reference_ranges == (locs["inner"].source_range,)

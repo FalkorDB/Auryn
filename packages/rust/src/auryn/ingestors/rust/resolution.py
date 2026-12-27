@@ -323,7 +323,9 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
             out.append(CallableLocation(cid, kind, fid_to_path.get(file_id, ""),
                                         fn.line_start, fn.line_end, fn.name,
                                         frozenset(c.name for c in fn.calls), fn.unresolved_macro_calls,
-                                        fn.nested_function_ranges, fn.source_range))
+                                        # a call in an inner function is that function's
+                                        (*fn.nested_function_ranges, *(m.source_range for m in fn.macro_functions)),
+                                        fn.source_range))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":

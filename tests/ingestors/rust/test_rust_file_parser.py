@@ -549,3 +549,19 @@ def test_what_only_looks_like_a_function_in_a_macro_call_gets_no_node():
     ):
         (outer,) = _parse(f"fn outer() {{ {args}; }}").functions
         assert outer.macro_functions == [], args
+
+
+def test_a_macro_functions_signature_may_hold_comments_and_function_types():
+    for item in ("fn/* c */ inner() {}", "fn /* c */ inner() {}", "fn // c\n inner() {}",
+                 "fn inner() -> fn() { f }", "fn inner() -> Box<dyn Fn(fn(u8) -> u8)> { f }"):
+        (outer,) = _parse(f"fn outer() {{ m!({item}); }}").functions
+        assert [f.name for f in outer.macro_functions] == ["inner"], item
+    (outer,) = _parse("fn outer() { m!(fn a(); fn b() {}); }").functions  # `a` has no body: `b`'s is not its
+    assert [f.name for f in outer.macro_functions] == ["b"]
+
+
+def test_macro_functions_of_one_name_in_one_function_get_no_node():
+    """One id could not tell them apart, nor credit each with its own coverage."""
+    (outer,) = _parse("fn outer() { { m!(fn run() { a(); }); } { m!(fn run() { b(); }); } m!(fn c() {}); }").functions
+    assert [f.name for f in outer.macro_functions] == ["c"]
+    assert outer.unresolved_macro_calls == 4  # run(), a(), run(), b(): the enclosing function's, as before
