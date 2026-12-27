@@ -1214,3 +1214,173 @@ def test_a_using_static_gives_no_protected_method():
     for access in ("protected", "private protected"):
         assert _calls_from(_resolve(tools % ("A", access), tools % ("B", "public"), main), "Run") == [
             "csharp://demo/ns/b.class.tools.method.ping()"]
+
+
+# -- `#else` branches: read as further parts of their types (#1321) ------------------------------
+
+SERVICES = """
+namespace Alpha { public class Service { public void Go() { } public static void Run() { } } }
+namespace Beta { public class Service { public void Go() { } public static void Run() { } } }
+"""
+ALPHA, BETA = "csharp://demo/ns/alpha.class.service.method.", "csharp://demo/ns/beta.class.service.method."
+
+
+def test_a_call_in_an_else_branch_is_read_with_that_branchs_fields_and_usings():
+    items = _resolve(SERVICES, """
+#if A
+using R = Alpha.Service;
+using Alpha;
+using static Alpha.Service;
+#else
+using R = Beta.Service;
+using Beta;
+using static Beta.Service;
+#endif
+class S {
+    R shared;
+#if A
+    R svc;
+    void First() { svc.Go(); R.Run(); Service.Run(); }
+#else
+    Beta.Service svc;
+    void Second() { svc.Go(); R.Run(); }
+    void Third() { shared.Go(); Run(); }
+    void Unclear() { Service.Run(); }
+#endif
+}""")
+    assert _calls_from(items, "First") == [ALPHA + "go()", ALPHA + "run()"]
+    assert _calls_from(items, "Second") == [BETA + "go()", BETA + "run()"]
+    assert _calls_from(items, "Third") == [BETA + "go()", BETA + "run()"]
+    assert _calls_from(items, "Unclear") == []  # both imports are seen there: no guess
+
+
+def test_a_member_of_an_else_branch_stays_in_its_own_part_of_a_partial_type():
+    items = _resolve(SERVICES, """
+namespace N { using R = Alpha.Service; partial class C { void A() { R.Run(); } } }
+namespace N { using R = Beta.Service; partial class C {
+#if A
+#else
+    void B() { R.Run(); }
+#endif
+} }""")
+    assert _calls_from(items, "A") == [ALPHA + "run()"]
+    assert _calls_from(items, "B") == [BETA + "run()"]
+
+
+def test_a_method_of_two_branches_keeps_each_ones_type_parameters_and_the_first_ones_lines():
+    items = _resolve("""class T { public static void Go() { } }
+class S {
+#if A
+    void M<T>() { T x = default; x.ToString(); T.Go(); }
+#else
+    void M<U>() { U x = default; x.ToString(); }
+#endif
+    void M() { }
+}""")
+    assert _calls_from(items, "M") == []
+    items = _resolve("class S {\n#if A\n  void M() { }\n#else\n  static void M() { }\n#endif\n}\n")
+    assert [(i.properties["line_start"], i.properties["is_static"]) for i in items
+            if isinstance(i, GraphNode) and i.label == "Method"][-1] == (3, False)
+    items = _resolve("class S {\n#if A\n#elif B\n  void M() { }\n#else\n  void M() {  }\n#endif\n}\n")
+    assert [i.properties["line_start"] for i in items if isinstance(i, GraphNode) and i.label == "Method"][-1] == 4
+
+
+def test_an_outer_types_parameters_are_known_in_every_branch():
+    items = _resolve("""
+#if A
+class C<T> { class N { void M(T x) { x.ToString(); } } }
+#else
+class C<U> { class N { void Q(U x) { x.ToString(); } } }
+#endif""")
+    assert _calls_from(items, "M") == _calls_from(items, "Q") == []
+
+
+def test_another_branchs_type_parameter_hides_no_class():
+    items = _resolve("""class U { public static void Go() { } }
+#if A
+class C<T> { void M() { U.Go(); } }
+#else
+class C<U> { void N() { U.Go(); } }
+#endif""")
+    assert _calls_from(items, "M") == ["csharp://demo.class.u.method.go()"]
+    assert _calls_from(items, "N") == []
+
+
+def test_an_inherited_field_is_read_in_the_callers_branch():
+    items = _resolve(SERVICES, """class Base {
+#if A
+    protected Alpha.Service svc;
+#else
+    protected Beta.Service svc;
+#endif
+}""", """class Derived : Base {
+    void Plain() { svc.Go(); }
+#if A
+    void First() { svc.Go(); }
+#else
+    void Second() { svc.Go(); }
+#endif
+}""")
+    assert _calls_from(items, "Plain") == _calls_from(items, "First") == [ALPHA + "go()"]
+    assert _calls_from(items, "Second") == [BETA + "go()"]
+
+
+def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
+    items = _resolve("""namespace N {
+#if A
+    public class C { public void F() { } }
+#else
+    public struct C { public void F() { } public void G() { } }
+#endif
+    class U {
+        void M(C c) { c.F(); c.G(); }
+#if A
+        class I { public void F() { } }
+#else
+        struct I { public void F() { } }
+#endif
+        void P(I i) { i.F(); }
+    }
+}""")
+    assert _calls_from(items, "M") == ["csharp://demo/ns/n.class.c.method.f()", "csharp://demo/ns/n.class.c.method.g()"]
+    assert _calls_from(items, "P") == ["csharp://demo/ns/n.class.u.class.i.method.f()"]
+
+
+def test_an_inherited_field_of_two_branches_has_its_first_branchs_type():
+    items = _resolve(SERVICES, """
+class Base {
+#if A
+    protected Alpha.Service svc;
+#else
+    protected Beta.Service svc;
+#endif
+}""", """
+class Derived : Base {
+#if A
+    void First() { svc.Go(); }
+#endif
+    void Plain() { svc.Go(); }
+}""")
+    assert _calls_from(items, "First") == _calls_from(items, "Plain") == [ALPHA + "go()"]
+
+
+def test_a_call_that_fits_an_overload_of_each_branch_goes_to_the_first_branchs():
+    items = _resolve("""class S {
+#if A
+    void Check(Zed z) { }
+#else
+    void Check(Any a) { }
+#endif
+    void M(object o) { Check(o); }
+}""")
+    assert _calls_from(items, "M") == ["csharp://demo.class.s.method.check(zed)"]
+
+
+def test_a_method_of_two_branches_has_the_first_ones_parameters_and_shape():
+    items = _resolve("class S {\n#if A\n  void M(int first) { }\n#else\n  void M(int later) { }\n#endif\n}\n")
+    assert [i.to_key["id"].rsplit(".", 1)[-1] for i in items if isinstance(i, GraphEdge) and i.rel_type == "HAS_PARAMETER"] == [
+        "first"]
+    # an earlier file's `#else` doesn't replace how the first branch's declaration is called
+    items = _resolve("partial class S {\n#if A\n#else\n  public static void Ping(int x) { }\n#endif\n}\n",
+                     "partial class S { public static void Ping(int x = 0) { } }\nclass U { void M() { S.Ping(); } }\n")
+    assert _calls_from(items, "M") == ["csharp://demo.class.s.method.ping(int)"]
