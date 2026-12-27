@@ -2071,10 +2071,6 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
     # --runner: the coverage is only part of the suite's
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=unmark, project=project)
     complete = whole_runners and not subset
-    shared = test_collect.credit_state_dependent(res)
-    if shared:
-        click.echo(f"{shared} tests credited code whose coverage depended on what other tests left behind "
-                   f"(a shared database): run in another order, they may run it", err=True)
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,

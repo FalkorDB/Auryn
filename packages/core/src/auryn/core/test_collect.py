@@ -96,8 +96,8 @@ class Runner:
     args: str | None = None         # dotnet runners: more arguments for each test application
     build: bool = True              # dotnet runners: build the projects first
     # dotnet runners: how many times each class runs (each pass after the whole previous one): a class
-    # whose coverage depends on what the suite left behind (a database another class created) is
-    # recorded on both states; what differs is credited by `credit_state_dependent`. 1: once
+    # whose coverage depends on what the suite left behind (a database another class created or not)
+    # is recorded on both states, its coverage their union. 1: once
     repeat: int = 2
 
     def describe(self) -> str:
@@ -145,10 +145,6 @@ class Collected:
     # fixture), not import-time code: in a shard, every test of the shard -- the suite's, only if
     # every shard's tests used it too (#1232)
     fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
-    # runner id -> {path: lines} its runs didn't all cover alike (a dotnet runner's `repeat`): code
-    # that ran or not by what other tests had left behind (a database that existed or not). See
-    # `credit_state_dependent`
-    state_lines: dict[str, dict[str, set[int]]] = field(default_factory=dict)
     # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
     # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
     # whose coverage tells no such file (any but pytest) has an empty set.
@@ -1231,40 +1227,6 @@ def _junit_key(nodeid: str) -> tuple[str, str]:
     names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
     names[-1] += bracket + params
     return ".".join(names[:-1]), names[-1]
-
-
-def credit_state_dependent(c: Collected) -> int:
-    """Credit code whose coverage depended on state the suite leaves behind to every test that
-    reached it. A test class run twice (a dotnet runner's `repeat`) that covered some lines in one
-    run and not the other ran them or not by that state: the first class to touch a shared database
-    created it, the later ones found it and cleaned it, by the order they ran in. In another order
-    (a CI run, in parallel) any of them may take either path. So each test that covered any such
-    line of one class gets all of that class's: a change to the path one of them took selects them
-    all. Returns how many tests were credited lines."""
-    if not c.state_lines:
-        return 0
-    owners: dict[tuple[str, int], list[str]] = defaultdict(list)  # a state-dependent line -> whose
-    for rid, files in c.state_lines.items():
-        for path, lines in files.items():
-            for ln in lines:
-                owners[(path, ln)].append(rid)
-    by_path: dict[str, set[int]] = defaultdict(set)
-    for path, ln in owners:
-        by_path[path].add(ln)
-    credited = 0
-    for rid, files in c.coverage.items():
-        sources = {o for path, lines in files.items() if path in by_path
-                   for ln in lines & by_path[path] for o in owners[(path, ln)]}
-        sources.discard(rid)
-        more = False
-        for src in sources:
-            for path, lines in c.state_lines[src].items():
-                got = files.setdefault(path, set())
-                if not lines <= got:
-                    got |= lines
-                    more = True
-        credited += more
-    return credited
 
 
 def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[str, set[int]]]) -> None:
@@ -2523,6 +2485,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     for k, rid, hits, outcomes, code, text, secs, whole in results:
         by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
     failed = blind = 0
+    differs: set[str] = set()  # classes whose passes covered different lines (by what others left)
     hint = ""  # the first such class's last output lines
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
@@ -2547,15 +2510,13 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
                 excused |= static.excused(rid, outcomes)
-            if (k, rid) in every_pass:  # what one run covered and another didn't depends on the state it ran on
-                first = hits or {}
-                both = {p: ls & first.get(p, set()) for p, ls in every_pass[(k, rid)].items()}
-                for path, ls in [*first.items(), *any_pass.get((k, rid), {}).items()]:
-                    differ = ls - both.get(path, set())
-                    if differ:
-                        out.state_lines.setdefault(rid, {}).setdefault(path, set()).update(differ)
+            if (k, rid) in every_pass:  # its coverage is every pass's lines: the union
+                first, every = hits or {}, every_pass[(k, rid)]
                 for path, ls in any_pass.get((k, rid), {}).items():
                     lines.setdefault(path, set()).update(ls)
+                if any(ls != every.get(path, set()) for path, ls in first.items()) or \
+                        any(ls != first.get(path, set()) for path, ls in any_pass.get((k, rid), {}).items()):
+                    differs.add(rid)
         for outcomes, code in later.get(rid, []):  # a later pass's failure or skip counts as the first's
             if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
                 bad = True
@@ -2577,6 +2538,9 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)
+    if differs:
+        log(f"  {len(differs)} test classes covered different code when run again (what other classes left "
+            f"behind: a shared database or file): their coverage is every run's")
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
                           f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")

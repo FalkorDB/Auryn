@@ -2547,13 +2547,9 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
     assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
     assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
-    # each class ran twice, the second time on what the first pass left: the class that found the
-    # marker another run left took the other path, and both are credited to who reached either
-    state = res.state_lines[t + "StateTest"]["Lib/Calc.cs"]
-    assert {7, 12} <= state and {7, 12} <= res.coverage[t + "StateTest"]["Lib/Calc.cs"]
-    assert t + "AddTest" not in res.state_lines  # the same both times
-    assert test_collect.credit_state_dependent(res) >= 2
-    assert {7, 12} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"] and {7, 12} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
+    # each class ran twice, the second time on what the first pass left: the class that created the
+    # marker and the one that found it took different paths, and its coverage is both
+    assert {7, 12} <= res.coverage[t + "StateTest"]["Lib/Calc.cs"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
@@ -2911,19 +2907,6 @@ namespace N
     assert static.excused("P/A.cs::Aliased", out) == set()
     assert static.excused("P/A.cs::Nested", out) == set()
     assert static.excused("P/A.cs::Directive", out) == set()
-
-def test_state_dependent_lines_are_credited_to_every_test_that_reached_them():
-    """A class whose two runs covered different lines (the first created a shared store, the second
-    found it) has them credited to each test that covered any of them, and only to those."""
-    c = test_collect.Collected(coverage={
-        "first": {"store.cs": {1, 2, 3}, "lib.cs": {10}},       # created the store, then cleaned it
-        "later": {"store.cs": {1, 2}, "scaffold.cs": {5}},      # only found it, both runs
-        "other": {"lib.cs": {10}, "unrelated.cs": {7}},         # never touched the store
-    }, state_lines={"first": {"store.cs": {3}, "scaffold.cs": {5}}})
-    assert test_collect.credit_state_dependent(c) == 1
-    assert c.coverage["later"] == {"store.cs": {1, 2, 3}, "scaffold.cs": {5}}
-    assert c.coverage["other"] == {"lib.cs": {10}, "unrelated.cs": {7}}
-    assert test_collect.credit_state_dependent(test_collect.Collected(coverage={"a": {"x": {1}}})) == 0
 
 
 def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
