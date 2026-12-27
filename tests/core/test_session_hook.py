@@ -102,6 +102,16 @@ def test_silent_where_there_is_no_graph_to_ask_for(tmp_path, monkeypatch, why):
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
 
 
+def test_a_file_name_that_is_not_utf8_does_not_silence_the_note(tmp_path):
+    """The name goes straight into git's index, since macOS can't create such a file."""
+    repo = _repo(tmp_path / "plain")
+    blob = subprocess.run(["git", "rev-parse", "HEAD:a.py"], cwd=repo, capture_output=True, check=True).stdout.strip()
+    subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=repo, check=True, capture_output=True,
+                   input=b"100644 " + blob + b"\tcaf\xe9.txt\0")
+
+    assert "has no Auryn code graph yet" in session_hook.session_start(json.dumps({"cwd": str(repo)}))
+
+
 @pytest.mark.parametrize("inner", ["a linked worktree", "a worktree that is gone", "another repo"])
 def test_a_graph_of_another_checkout_inside_the_repo_does_not_silence_the_note(tmp_path, inner):
     """Agents keep linked worktrees inside the repo (`.claude/worktrees/x`). One that was indexed has a

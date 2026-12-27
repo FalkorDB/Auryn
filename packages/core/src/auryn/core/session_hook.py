@@ -38,12 +38,13 @@ HOOK_EVENT = "SessionStart"
 HOOK_ARGS = ("hook", "session-start")
 
 
-def _git(cwd: Path, *args: str) -> str | None:
-    """What git prints, None for nothing or an error. Only git's own line end is cut off: a folder's name
-    can end in a space, and without it the path is another folder's."""
+def _git(cwd: Path, *args: str, errors: str = "strict") -> str | None:
+    """What git prints, None for nothing or an error. `errors` is for text that isn't UTF-8 (see bytes.decode).
+    Only git's own line end is cut off: a folder's name can end in a space, and without it the path is
+    another folder's."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=3,
+            ["git", *args], cwd=cwd, capture_output=True, text=True, errors=errors, timeout=3,
         )
     except Exception:
         return None
@@ -107,7 +108,8 @@ def _has_code_to_index(cwd: Path) -> bool:
         return False
     if any(root in folder.parents and work_tree(folder) == root for folder in _registrations()):
         return False
-    tracked = (_git(root, "ls-files", "-z") or "").split("\0")
+    # one old file name that isn't UTF-8 must not hide the others
+    tracked = (_git(root, "ls-files", "-z", errors="surrogateescape") or "").split("\0")
     return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)
 
 
