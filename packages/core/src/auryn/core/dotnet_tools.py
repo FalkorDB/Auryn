@@ -177,8 +177,7 @@ def read_junit(path: str) -> Outcomes:
         out.ran.add(method)
         if case.find("failure") is not None or case.find("error") is not None:
             out.failed.add(method)
-    out.skipped -= out.ran
-    return out
+    return out  # (a theory with a case skipped and one run is in both)
 
 
 def load_manifest(path: str) -> tuple[list[str], list[list[int]]]:
@@ -414,11 +413,16 @@ def source_index(repo_root: str) -> dict[str, list[tuple[str, list[str]]]]:
     return index
 
 
-def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str) -> str | None:
-    """A test class's runner id, `path/File.cs::Outer::Inner`: the first file declaring it."""
+def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str, near: str = "") -> str | None:
+    """A test class's runner id, `path/File.cs::Outer::Inner`: of the files declaring it, one in the
+    test project's folder `near` (two projects may each have their own `Tests.UnitTest1`), else one
+    it links from elsewhere (shared sources)."""
     places = index.get(cls)
     if not places:
         return None
-    # the file named after the class (DbContextTest.cs), over its partial parts (DbContextTest.Services.cs)
-    rel, chain = min(places, key=lambda p: (os.path.splitext(os.path.basename(p[0]))[0] != p[1][-1].split("`")[0], p))
+    inside = near.rstrip("/") + "/" if near.strip("/.") else ""
+    # in the project, then the file named after the class (DbContextTest.cs) over its partial parts
+    # (DbContextTest.Services.cs)
+    rel, chain = min(places, key=lambda p: (not p[0].startswith(inside),
+                                            os.path.splitext(os.path.basename(p[0]))[0] != p[1][-1].split("`")[0], p))
     return "::".join([rel, *(c.split("`", 1)[0] for c in chain)])

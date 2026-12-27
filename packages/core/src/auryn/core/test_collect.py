@@ -2259,6 +2259,9 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 raise ValueError(f"instrumenting the test assemblies failed: {_tail(res.stderr or res.stdout)}")
             log(f"  {res.stdout.strip()}")
             docs, probes = dotnet_tools.load_manifest(manifest)
+            if not probes:  # every class would pass with nothing recorded: no test would ever be selected
+                raise ValueError("no method of the test applications has debug symbols with sources in the "
+                                 "repository: build them with symbols (a .pdb; not DebugType=none)")
             _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp)
         finally:
             dotnet_tools.restore(backups)
@@ -2277,8 +2280,9 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
         if res.returncode != 0:
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         classes = dotnet_tools.parse_listing(res.stdout)
+        near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
         for cls, methods in sorted(classes.items()):
-            rid = dotnet_tools.test_id(index, cls)
+            rid = dotnet_tools.test_id(index, cls, near)
             if rid is None:
                 unplaced.append(cls)
                 continue
@@ -2324,13 +2328,15 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
+        skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
         bad = False
         for k, hits, outcomes, code, text, secs in runs:
             if hits is not None:
                 for path, ls in dotnet_tools.lines_of(hits, docs, probes).items():
                     lines.setdefault(path, set()).update(ls)
-            if outcomes is None or code is None or outcomes.failed or (code != 0 and not outcomes.ran):
-                bad = True  # a failing test, or a process that died: its coverage is partial
+            # exit code 8: no test ran (all skipped or filtered out here), which `ran` tells
+            if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
+                bad = True  # a failing test, or a process that died or failed after its tests: partial coverage
                 if outcomes is None:
                     log(f"  {rid} ({apps[k].project}): no test report, exit code {code}:{_tail(text, 8)}")
             elif hits is None and outcomes.ran:
@@ -2338,6 +2344,7 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
                 log(f"  {rid}: tests ran but no coverage was written")
             if outcomes is not None:
                 ran |= outcomes.ran
+                skipped |= outcomes.skipped
         out.coverage[rid] = lines
         if bad:
             out.failed.append(rid)
@@ -2346,7 +2353,7 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
             measured[rid] = sum(s for *_, s in runs)
         if not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran:  # some ran: those that didn't (a platform's, a skip) may elsewhere
+        elif listed[rid] - ran or skipped:  # some ran: those that didn't (a platform's, a skip) may elsewhere
             out.unmeasured.append(rid)
         else:
             out.measured.append(rid)

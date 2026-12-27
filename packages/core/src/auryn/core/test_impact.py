@@ -2475,9 +2475,10 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     jvm_files = [f for f in files if f.endswith(CLASS_SOURCES)]
     out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
     cs = [f for f in jvm_files if f.endswith(_CLASS_LEVEL)]  # a C# test is its class: marked, not its methods
-    out += [r for tids in _rows(graph, "UNWIND $ids AS path MATCH (f:File)-[:DEFINES|DEFINED_IN]-(c) "
-                                       "WHERE coalesce(f.path, f.file_path) = path AND c.is_test = true "
-                                       "RETURN DISTINCT c.test_ids", cs) for r in tids[0] or ()] if cs else []
+    out += [r for cid, tids in _rows(graph, "UNWIND $ids AS path MATCH (f:File)-[:DEFINES|DEFINED_IN]-(c) "
+                                            "WHERE coalesce(f.path, f.file_path) = path AND c.is_test = true "
+                                            "RETURN DISTINCT c.id, c.test_ids", cs)
+            if in_project(cid, project) for r in tids or ()] if cs else []
     py = [f for f in stored if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -4489,7 +4490,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if fid in in_test_class:
             select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
-            continue
+            if not s.path.endswith(_CLASS_LEVEL):
+                continue
+            # C#: a test class may be another's base, whose tests run this method too (below)
         if s.path.endswith(_CLASS_LEVEL) and _jvm_test_annotated(annotations.get(fid)):
             # a C# test method, its own class's or a base class's: the classes that run it, whatever
             # the coverage saw (a test filtered out where the recording ran may run in another job)
@@ -4526,8 +4529,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # its class's, and those of every class that extends or implements it (an abstract base's hook)
             files = [s.path] + [f for (f,) in _rows(
                 graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(:Entity {id: id}) "
-                       "MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..8]->(k) MATCH (f)-[:DEFINES|HAS_NESTED_TYPE*1..6]->(sub) "
-                       "WHERE f.path IS NOT NULL OR f.file_path IS NOT NULL "
+                       "MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..8]->(k) MATCH (top)-[:HAS_NESTED_TYPE*0..6]->(sub) "
+                       f"MATCH {_FILE_OF_TOP} WHERE f.path IS NOT NULL OR f.file_path IS NOT NULL "
                        "RETURN DISTINCT coalesce(f.path, f.file_path)", [fid]) if f]
             sel.add(_tests_in_files(graph, spans, sorted(set(files)), listed, project),
                     f"{s.name} sets up its class's tests")

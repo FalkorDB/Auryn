@@ -2384,6 +2384,61 @@ def test_a_new_constructor_of_a_csharp_base_test_class_sets_up_its_subclasses(gr
     assert "tests/LibTest.cs::LibTest" in sel.tests
 
 
+CS_SETUP_BASE = """\
+namespace Ex.Tests;
+
+public abstract class BaseTest
+{
+}
+"""
+CS_CONCRETE = """\
+namespace Ex.Tests;
+
+public class LibTest : BaseTest
+{
+    [Fact]
+    public void Doubles()
+    {
+        Lib.Twice(2);
+    }
+}
+
+public class MoreTest : LibTest
+{
+}
+"""
+
+
+def test_a_new_constructor_of_a_setup_only_csharp_base_class_sets_up_its_subclasses(graph, tmp_path):
+    """A base class with no test of its own, so no coverage edge: its new constructor still runs
+    before every test of each class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    base = CS_SETUP_BASE.replace("{\n}", "{\n    protected BaseTest()\n    {\n        Lib.Other(0);\n    }\n}")
+    (root / "tests/BaseTest.cs").write_text(base)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/BaseTest.cs": [_lines_of(base, "protected BaseTest", "Lib.Other(0)")]},
+                                   str(root))
+    assert "tests/LibTest.cs::LibTest" in sel.tests  # (with the file's other tests)
+
+
+def test_a_new_test_of_a_csharp_test_class_another_extends_selects_both(graph, tmp_path):
+    """A concrete test class is also a base class: a test it adds runs under the class extending it."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path, base=CS_SETUP_BASE, tests=CS_CONCRETE)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/LibTest.cs::LibTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}},
+                                        "tests/LibTest.cs::MoreTest": {"src/Lib.cs": {7}, "tests/LibTest.cs": {8}}})
+    added = CS_CONCRETE.replace("        Lib.Twice(2);\n    }\n", "        Lib.Twice(2);\n    }\n\n    [Fact]\n"
+                                "    public void Triples()\n    {\n        Lib.Other(3);\n    }\n", 1)
+    (root / "tests/LibTest.cs").write_text(added)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/LibTest.cs": [_lines_of(added, "Triples", "Lib.Other(3)")]}, str(root))
+    assert sorted(sel.tests) == ["tests/LibTest.cs::LibTest", "tests/LibTest.cs::MoreTest"]
+
+
 def test_xunit_kinds_of_fact_are_test_attributes():
     assert test_impact._jvm_test_annotated(["Fact"]) and test_impact._jvm_test_annotated(["Xunit.TheoryAttribute"])
     assert test_impact._jvm_test_annotated(["ConditionalFact"]) and test_impact._jvm_test_annotated(["TestMethod"])

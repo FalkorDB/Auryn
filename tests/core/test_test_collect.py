@@ -2319,6 +2319,13 @@ def test_a_dotnet_test_class_is_named_by_its_file_the_partial_part_named_after_i
     assert dotnet_tools.test_id(index, "N.CtxTest") == "t/CtxTest.cs::CtxTest"
     assert dotnet_tools.test_id(index, "N.CtxTest+Nested") == "t/CtxTest.cs::CtxTest::Nested"
     assert dotnet_tools.test_id(index, "N.Gen") is None  # build output isn't source
+    # two projects with a class of the same name: each its own project's
+    _write(tmp_path, {"a/UnitTest1.cs": "namespace Tests;\nclass UnitTest1 { }\n",
+                      "b/UnitTest1.cs": "namespace Tests;\nclass UnitTest1 { }\n"})
+    index = dotnet_tools.source_index(str(tmp_path))
+    assert dotnet_tools.test_id(index, "Tests.UnitTest1", "b") == "b/UnitTest1.cs::UnitTest1"
+    assert dotnet_tools.test_id(index, "Tests.UnitTest1", "a") == "a/UnitTest1.cs::UnitTest1"
+    assert dotnet_tools.test_id(index, "N.CtxTest", "b") == "t/CtxTest.cs::CtxTest"  # a linked file
 
 
 def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
@@ -2421,6 +2428,14 @@ public class Skipped
     [Fact(Skip = "not here")]
     public void Never() => Calc.Add(1, 1);
 }
+
+public class PartlyTest
+{
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2, Skip = "not here")]
+    public void Some(int x) => Assert.Equal(x, Calc.Add(x, 0));
+}
 """,
     ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
 }
@@ -2442,13 +2457,14 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "Skipped", t + "SubTest"]
+    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
-    assert sorted(res.unmeasured) == [t + "Skipped", t + "SubTest"]  # one filtered out here, one skipped
+    # one filtered out here, one skipped, one with a skipped case
+    assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 4
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
