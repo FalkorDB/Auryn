@@ -22,6 +22,7 @@ quirks documented in ingestors/csharp/file_parser.py). In particular:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import os
@@ -56,6 +57,22 @@ def cache_home() -> Path:
     several processes writing the one shared `~/.cache/auryn`."""
     env = os.environ.get("AURYN_CACHE_HOME")
     return Path(env) if env else DEFAULT_CACHE_ROOT
+
+
+@functools.cache
+def parser_tag(grammar: str) -> str:
+    """The installed versions of a tree-sitter grammar and of the tree-sitter runtime, for a parse
+    cache's folder name: a parse is only as good as the parser that made it, and another version of
+    either can shape the same file differently. A distribution that isn't installed adds nothing."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    tag = ""
+    for prefix, dist in (("ts", grammar), ("rt", "tree-sitter")):
+        try:
+            tag += f"-{prefix}{version(dist)}"
+        except PackageNotFoundError:
+            pass
+    return tag
 
 
 def refuse_option_like(rev: str) -> None:
