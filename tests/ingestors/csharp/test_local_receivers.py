@@ -1186,6 +1186,8 @@ def test_a_member_an_external_base_may_have_is_not_guessed():
     # a struct's bases are interfaces only, whatever their names
     struct = "using static Acme.Text; namespace App { public struct Main : System.Contract { public void Run() { GetBaseException(); Pad(); } } }"
     assert _calls_from(_resolve(text, struct), "Run") == both
+    assert _calls_from(_resolve(text, struct.replace("struct", "record struct")), "Run") == both
+    assert _calls_from(_resolve(text, struct.replace("struct", "record")), "Run") == []
 
 
 def test_a_using_static_is_read_where_it_is_written():
