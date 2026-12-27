@@ -80,7 +80,7 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 
 It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex and GitHub Copilot also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
-Aider is different: it gets a conventions file instead of the server. Load it with `aider --read ~/CONVENTIONS.md`.
+Aider is different: it can't query the graph itself. It gets a conventions file with advice instead: load it with `aider --read ~/CONVENTIONS.md`.
 
 Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn`, and the agents' own config and skill folders. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. Index only repositories you trust: indexing can run a project's own build code, such as a Rust crate's build scripts. `--no-index` skips the index.
 
@@ -105,8 +105,8 @@ Once the index is done, open your agent in this repo (if it is already open, clo
 
 ```text
 ● auryn_status()          → this repo's graph is ready
-● locate(name="charge_card")  → Function  app/billing.py:10  id: python://…charge_card(...)
-● related(node_id="python://…charge_card(...)", direction="both", edge_types=["CALLS"])
+● locate(name="charge_card")  → Function  app/billing.py:10
+● related(node_id="charge_card", direction="both", edge_types=["CALLS"])
     → in:  create_charge  app/api.py:17
     → out: get_account, _guard_limit, connect, execute
 ● related(node_id="create_charge", direction="out", edge_types=["EXPOSES_ENDPOINT"])
@@ -171,7 +171,7 @@ A few questions to start with. Put your own names in:
 | merge a pull request | “What does the diff on this branch reach?” |
 | work on code you don't know yet | “How does `POST /charges` get to the database?” |
 
-One tool answers the diff question in a single call: `impact_of_diff`. It is off by default. Turn it on with `AURYN_MCP_TOOLS=all`, or run [`auryn impact --base … --head …`](docs/cli.md#impact) yourself.
+For the diff question, run [`auryn impact --base … --head …`](docs/cli.md#impact) in a terminal. Your agent can also answer it in one call, with `impact_of_diff`. That tool is off by default: to turn it on, set `AURYN_MCP_TOOLS=all` in the `env` of the agent's `auryn` MCP entry.
 
 ## Is Auryn for you?
 

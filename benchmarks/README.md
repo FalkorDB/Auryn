@@ -116,7 +116,7 @@ Every input is an environment variable, read once at the start of a run (see
 | `BENCHMARK_COLD_REF` | `v9.0.17` | The "before" ref for the cold-ingest and no-op cases |
 | `BENCHMARK_WARM_REF` | `v9.0.18` | The "after" ref for the incremental-resync case |
 | `BENCHMARK_WORKERS` | `os.cpu_count()` | Parse parallelism |
-| `BENCHMARK_KEEP_GRAPH` | unset (cleans up) | Set to any value to leave the benchmark's FalkorDB graph in place afterward, e.g. to explore it in the [viewer](../README.md#see-the-graph-yourself) |
+| `BENCHMARK_KEEP_GRAPH` | unset (cleans up) | Set to any value to leave the benchmark's FalkorDB graph in place afterward, e.g. to explore it with [`uv run auryn view --falkordb-host localhost --falkordb-port 6379`](../docs/cli.md#view). It stays only if your own FalkorDB runs on that port: without one, the run uses a container and removes it at the end |
 
 For a much quicker sanity-check run against a small repo instead of the full
 default, point `BENCHMARK_REPO_URI` at something small and set matching
