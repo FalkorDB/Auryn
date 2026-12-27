@@ -313,24 +313,50 @@ def runner_id_for(span: Span) -> str | None:
 # by `path::Class::method` (`path::Outer::Inner::method` for a nested class), the class chain read
 # from the graph (HAS_NESTED_TYPE), as test_collect's JUnit runner names it.
 JVM_SOURCES = (".java", ".kt", ".groovy", ".scala")
+# Languages whose tests are methods of classes, found by an attribute or annotation, and inherited by
+# subclasses: the JVM's, and C#. A C# test is recorded per class (test_collect's dotnet runner): its
+# runner id names the class, `path/File.cs::Class`, and a test method stands for its class's id.
+CLASS_SOURCES = JVM_SOURCES + (".cs",)
+_CLASS_LEVEL = (".cs",)
 _JVM_TEST_ANNOTATIONS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate",
-                         "Property", "Example"}  # JUnit 5, and jqwik's
+                         "Property", "Example",  # JUnit 5, and jqwik's
+                         "Fact", "Theory", "TestMethod", "DataTestMethod", "TestCase", "TestCaseSource"}  # .NET
 
 
 _JVM_TYPE = "(k:Class OR k:Interface OR k:Record)"
+# the File a top-level type is in: `File -DEFINES-> type` (Java), `type -DEFINED_IN-> File` (C#)
+_FILE_OF_TOP = "(f:File)-[:DEFINES|DEFINED_IN]-(top)"
 
 
-_JVM_LIFECYCLE = {"BeforeEach", "AfterEach", "BeforeAll", "AfterAll", "Before", "After", "BeforeClass", "AfterClass"}
+_JVM_LIFECYCLE = {"BeforeEach", "AfterEach", "BeforeAll", "AfterAll", "Before", "After", "BeforeClass", "AfterClass",
+                  # NUnit, MSTest
+                  "SetUp", "TearDown", "OneTimeSetUp", "OneTimeTearDown", "TestInitialize", "TestCleanup",
+                  "ClassInitialize", "ClassCleanup"}
+# xUnit sets a test up in its class's constructor and tears it down in Dispose / IAsyncLifetime
+_XUNIT_LIFECYCLE = {"InitializeAsync", "DisposeAsync", "Dispose"}
+
+
+def _simple(annotation) -> str:
+    """An annotation's or attribute's simple name: `@org.junit.jupiter.api.Test` -> Test,
+    `Xunit.FactAttribute` -> Fact."""
+    name = str(annotation).lstrip("@").rsplit(".", 1)[-1]
+    return name[:-len("Attribute")] if name.endswith("Attribute") and len(name) > len("Attribute") else name
 
 
 def _jvm_lifecycle(annotations) -> bool:
-    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_LIFECYCLE for a in annotations or ())
+    return any(_simple(a) in _JVM_LIFECYCLE for a in annotations or ())
 
 
 def _jvm_test_annotated(annotations) -> bool:
     """Whether one of a method's annotations is a test annotation, by its simple name or fully
-    qualified (`@org.junit.jupiter.api.Test`)."""
-    return any(str(a).lstrip("@").rsplit(".", 1)[-1] in _JVM_TEST_ANNOTATIONS for a in annotations or ())
+    qualified (`@org.junit.jupiter.api.Test`). xUnit's own kinds of fact derive from FactAttribute
+    and are named after it (`ConditionalFact`, `SkippableTheory`)."""
+    return any((n := _simple(a)) in _JVM_TEST_ANNOTATIONS or n.endswith(("Fact", "Theory")) for a in annotations or ())
+
+
+def _test_id(path: str, chain: list[str], method: str) -> str:
+    """A class-based test's runner id: the method's, or (C#, recorded per class) its class's."""
+    return "::".join([path, *chain] if path.endswith(_CLASS_LEVEL) else [path, *chain, method])
 
 
 def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict[str, list[str]]:
@@ -349,18 +375,22 @@ def jvm_test_ids(graph, node_ids: list[str], project: str | None = None) -> dict
     if not tests:
         return out
     chain_of = ("MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) "
-                "MATCH (f)-[:DEFINES]->(top) ")
-    for mid, path, chain in _rows(
+                "MATCH " + _FILE_OF_TOP + " ")
+    for mid, path, chain, abstract in _rows(
             graph, "UNWIND $ids AS id MATCH (k)-[:HAS_METHOD]->(m:Entity {id: id}) WHERE " + _JVM_TYPE + " WITH k, m "
-                   + chain_of + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name]", list(tests)):
-        if path and path.endswith(JVM_SOURCES):
-            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
-    for mid, path, chain, sid in _rows(
+                   + chain_of + "RETURN DISTINCT m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], "
+                   "coalesce(k.is_abstract, false)", list(tests)):
+        # an abstract C# class runs no test of its own: its subclasses (below) run them
+        if path and path.endswith(CLASS_SOURCES) and not (abstract and path.endswith(_CLASS_LEVEL)):
+            out.setdefault(mid, []).append(_test_id(path, chain, tests[mid]))
+    for mid, path, chain, sid, abstract in _rows(
             graph, "UNWIND $ids AS id MATCH (b)-[:HAS_METHOD]->(m:Entity {id: id}) "
                    "MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->(b) WHERE (k:Class OR k:Record) WITH DISTINCT k, m " + chain_of
-                   + "RETURN m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id", list(tests)):
-        if path and path.endswith(JVM_SOURCES) and in_project(sid, project):
-            out.setdefault(mid, []).append("::".join([path, *chain, tests[mid]]))
+                   + "RETURN DISTINCT m.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.id, "
+                   "coalesce(k.is_abstract, false)", list(tests)):
+        if (path and path.endswith(CLASS_SOURCES) and in_project(sid, project)
+                and not (abstract and path.endswith(_CLASS_LEVEL))):
+            out.setdefault(mid, []).append(_test_id(path, chain, tests[mid]))
     return {mid: sorted(set(ids)) for mid, ids in out.items()}
 
 
@@ -369,13 +399,14 @@ def jvm_inherited_test_ids(graph, files: list[str], project: str | None = None) 
     BaseTest {}` runs every test of BaseTest, and of the interfaces it implements, under its name)."""
     files = [f for f in files if is_storable_path(f)]  # one no graph can hold: no class there
     out = []
-    for path, chain, name, ann, kid in _rows(
-            graph, "UNWIND $ids AS path MATCH (f)-[:DEFINES]->(top) WHERE coalesce(f.path, f.file_path) = path "
+    for path, chain, name, ann, kid, abstract in _rows(
+            graph, "UNWIND $ids AS path MATCH " + _FILE_OF_TOP + " WHERE coalesce(f.path, f.file_path) = path "
                    "AND NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
                    "WHERE k:Class OR k:Record MATCH (k)-[:EXTENDS|IMPLEMENTS*1..8]->()-[:HAS_METHOD]->(m) "
-                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id", files):
-        if _jvm_test_annotated(ann) and in_project(kid, project):
-            out.append("::".join([path, *chain, name]))
+                   "RETURN DISTINCT path, [n IN nodes(p) | n.name], m.name, m.annotations, k.id, "
+                   "coalesce(k.is_abstract, false)", files):
+        if _jvm_test_annotated(ann) and in_project(kid, project) and not (abstract and path.endswith(_CLASS_LEVEL)):
+            out.append(_test_id(path, chain, name))
     return sorted(set(out))
 
 
@@ -463,7 +494,7 @@ class _TestResolver:
         where, names = _split_runner_id(runner_id)
         if not names:  # a test file as a whole (Jest, Vitest): its Module node
             return self.modules.get(where)
-        if where.endswith(JVM_SOURCES):
+        if where.endswith(CLASS_SOURCES):
             return self._jvm(where, names)
         files = [where] if where in self.spans else self.by_dir.get(where, [])
         cands = [s for f in files for s in self.spans[f] if s.name == names[-1]]
@@ -500,20 +531,21 @@ class _TestResolver:
         runs under each subclass). `path::Class` alone is the class (an engine running it as one test).
         Overloads share the id: the one carrying a test annotation stands for them."""
         rows = [r for r in self.graph.ro_query(
-            "MATCH (f)-[:DEFINES]->(c {name: $top}) WHERE (c:Class OR c:Record) AND coalesce(f.path, f.file_path) = $path "
-            "AND NOT ()-[:HAS_NESTED_TYPE]->(c) RETURN c.id", {"top": names[0], "path": path}).result_set
-                if in_project(r[0], self.project)]
+            "MATCH (f:File)-[:DEFINES|DEFINED_IN]-(c {name: $top}) WHERE (c:Class OR c:Record) "
+            "AND coalesce(f.path, f.file_path) = $path AND NOT ()-[:HAS_NESTED_TYPE]->(c) RETURN DISTINCT c.id",
+            {"top": names[0], "path": path}).result_set if in_project(r[0], self.project)]
         if len(rows) != 1:
             return None
         cls = rows[0][0]
-        for inner in names[1:-1] if len(names) > 1 else ():
+        level = path.endswith(_CLASS_LEVEL)  # C#: every name is a type, the last the test class
+        for inner in (names[1:] if level else names[1:-1] if len(names) > 1 else ()):
             rows = self.graph.ro_query("MATCH ({id: $id})-[:HAS_NESTED_TYPE]->(k {name: $name}) "
                                        "WHERE k:Class OR k:Record RETURN k.id",
                                        {"id": cls, "name": inner}).result_set
             if len(rows) != 1:
                 return None
             cls = rows[0][0]
-        if len(names) == 1:
+        if len(names) == 1 or level:
             return cls
         # its own, then a superclass's (the nearest), then an interface's default method: a class's
         # method wins over an interface's whatever their depth, and a test over a same-named helper
@@ -2438,10 +2470,14 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
                if in_project(mid, project) for r in tids or ()] if stored else []
     out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s)
                     for rid in _guessed_test_ids(s, spans[f])]
-    jvm = [s.id for f in files if f.endswith(JVM_SOURCES) for s in spans.get(f, ())]
+    jvm = [s.id for f in files if f.endswith(CLASS_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
-    jvm_files = [f for f in files if f.endswith(JVM_SOURCES)]
+    jvm_files = [f for f in files if f.endswith(CLASS_SOURCES)]
     out += jvm_inherited_test_ids(graph, jvm_files, project) if jvm_files else []
+    cs = [f for f in jvm_files if f.endswith(_CLASS_LEVEL)]  # a C# test is its class: marked, not its methods
+    out += [r for tids in _rows(graph, "UNWIND $ids AS path MATCH (f:File)-[:DEFINES|DEFINED_IN]-(c) "
+                                       "WHERE coalesce(f.path, f.file_path) = path AND c.is_test = true "
+                                       "RETURN DISTINCT c.test_ids", cs) for r in tids[0] or ()] if cs else []
     py = [f for f in stored if f.endswith(".py") and _TEST_FILE.search(f)]
     if py:
         own: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -4291,7 +4327,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
-            if symbols and path.endswith(JVM_SOURCES):  # a class with no method of its own may inherit tests
+            if symbols and path.endswith(CLASS_SOURCES):  # a class with no method of its own may inherit tests
                 sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} changed (inherited tests)")
             if symbols and path in modules and not measured(path):  # an enum, a type: unmeasured
                 importing = live_importers(path)
@@ -4337,7 +4373,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     continue
                 by_folder(path, scope)
             continue
-        if path.endswith(JVM_SOURCES) and old_root is not None and _read(old_root, path) is None:
+        if path.endswith(CLASS_SOURCES) and old_root is not None and _read(old_root, path) is None:
             sel.add(jvm_inherited_test_ids(graph, [path], project), f"{path} is new (inherited tests)")
         # (a range wholly within new definitions of their own touches no existing function: in the
         # base commit's graph, a function below it has its old lines, which the new code now holds)
@@ -4440,7 +4476,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         "RETURN id, k.test_ids", {"ids": ids}).result_set)
     annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
                                     "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
-                                                                  if x.path.endswith(JVM_SOURCES)]))
+                                                                  if x.path.endswith(CLASS_SOURCES)]))
+    # C# (a test is its class): the kind of each changed method, a constructor being xUnit's setup
+    cs_kind = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) RETURN m.id, m.kind",
+                         [f for f, x in changed_spans.items() if x.path.endswith(_CLASS_LEVEL)]))
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
@@ -4451,6 +4490,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if fid in in_test_class:
             select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
             continue
+        if s.path.endswith(_CLASS_LEVEL) and _jvm_test_annotated(annotations.get(fid)):
+            # a C# test method, its own class's or a base class's: the classes that run it, whatever
+            # the coverage saw (a test filtered out where the recording ran may run in another job)
+            rids = jvm_test_ids(graph, [fid], project).get(fid)
+            if rids:
+                select_direct_tests(rids, "changed test")
+                continue
         if listed is not None and fid in listed.by_node:
             select_direct_tests(listed.by_node[fid], "new test")  # every id the runner runs it under
             continue
@@ -4460,7 +4506,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if rid:
                 select_direct_tests([rid], "new test")
                 continue
-        if guess and s.path.endswith(JVM_SOURCES):
+        if guess and s.path.endswith(CLASS_SOURCES):
             rids = jvm_test_ids(graph, [fid], project).get(fid)
             if rids:
                 select_direct_tests(rids, "new test")
@@ -4474,7 +4520,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.uncovered.append(fid)
             select_direct_tests(_inherited_runner_ids(graph, fid, s.name), "new test (inherited)")
             continue
-        if s.path.endswith(JVM_SOURCES) and _jvm_lifecycle(annotations.get(fid)):
+        if s.path.endswith(CLASS_SOURCES) and (_jvm_lifecycle(annotations.get(fid)) or (
+                s.path.endswith(_CLASS_LEVEL) and (s.name in _XUNIT_LIFECYCLE or str(cs_kind.get(fid) or "").upper() == "CONSTRUCTOR"))):
             # setup or teardown, new or with no coverage yet: every test of its class runs it
             # its class's, and those of every class that extends or implements it (an abstract base's hook)
             files = [s.path] + [f for (f,) in _rows(

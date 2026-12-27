@@ -2285,3 +2285,170 @@ def test_wanted_keeps_a_python_class_or_file_whole():
     assert test_collect._wanted({"tests/[unit]"})("tests/[unit]/test_a.py::test_x[1]")   # a folder
     assert test_collect._wanted({"tests\\core\\test_a.py::test_x"})("tests/core/test_a.py::test_x")
     assert not test_collect._wanted({"a/util"})("a/util::TestA")                      # a Go package: as before
+
+
+# -- .NET (xUnit v3 on Microsoft.Testing.Platform): a test is its class ------------------------------
+def test_csharp_types_name_nested_and_generic_classes_the_way_dotnet_does():
+    from auryn.core import dotnet_tools
+    src = textwrap.dedent('''\
+        using X;
+        namespace A.B;
+        // class Commented {
+        public class Outer<T> where T : class
+        {
+            string s = $"{(x ? "a" : "b")} {{ }}";
+            string r = """ class Nope { """;
+            char c = '{';
+            public partial class Inner : Base, IFoo { void M() { if (a) { } } }
+            record Point(int X, int Y);
+        }
+        public sealed class Second : Outer<int>.Inner { }
+        ''')
+    assert dotnet_tools.cs_types(src) == [("A.B.Outer`1", ["Outer`1"]), ("A.B.Outer`1+Inner", ["Outer`1", "Inner"]),
+                                          ("A.B.Outer`1+Point", ["Outer`1", "Point"]), ("A.B.Second", ["Second"])]
+    blocks = "namespace N1 { namespace N2 { class C { class D {} } } class E {} }"
+    assert [n for n, _ in dotnet_tools.cs_types(blocks)] == ["N1.N2.C", "N1.N2.C+D", "N1.E"]
+
+
+def test_a_dotnet_test_class_is_named_by_its_file_the_partial_part_named_after_it_first(tmp_path):
+    from auryn.core import dotnet_tools
+    _write(tmp_path, {"t/CtxTest.Services.cs": "namespace N;\npartial class CtxTest { }\n",
+                      "t/CtxTest.cs": "namespace N;\npublic partial class CtxTest { public class Nested { } }\n",
+                      "t/obj/Gen.cs": "namespace N;\nclass Gen { }\n"})
+    index = dotnet_tools.source_index(str(tmp_path))
+    assert dotnet_tools.test_id(index, "N.CtxTest") == "t/CtxTest.cs::CtxTest"
+    assert dotnet_tools.test_id(index, "N.CtxTest+Nested") == "t/CtxTest.cs::CtxTest::Nested"
+    assert dotnet_tools.test_id(index, "N.Gen") is None  # build output isn't source
+
+
+def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
+    from auryn.core import dotnet_tools
+    listing = ("\n  N.ATest.One\n  N.ATest.Two(x: 1)\n  N.ATest.Two(x: 2)\n  N.Outer+Inner.Deep\n\n"
+               "Test discovery summary: found 4 test(s)\n  duration: 1s\n")
+    assert dotnet_tools.parse_listing(listing) == {"N.ATest": {"One", "Two"}, "N.Outer+Inner": {"Deep"}}
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuites><testsuite name="t">'
+                      '<testcase name="N.ATest.One" classname="N.ATest" time="0.5" />'
+                      '<testcase name="N.ATest.Two(x: 1)" classname="N.ATest" time="0.25"><failure message="no" /></testcase>'
+                      '<testcase name="N.ATest.Two(x: 2)" classname="N.ATest" time="0.25" />'
+                      '<testcase name="N.ATest.Off" classname="N.ATest" time="0"><skipped /></testcase>'
+                      '</testsuite></testsuites>')
+    got = dotnet_tools.read_junit(str(report))
+    assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
+
+
+def test_dotnet_runner_needs_its_projects(tmp_path):
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\n'})
+    with pytest.raises(ValueError, match="needs `projects`"):
+        test_collect.runners(str(tmp_path))
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["test/*"]\nexclude = ["test/Slow"]\n',
+                      "test/A/A.csproj": "<Project />", "test/Slow/Slow.csproj": "<Project />",
+                      "test/B/B.fsproj": "<Project />"})
+    r = test_collect.runners(str(tmp_path))[0]
+    assert test_collect._dotnet_projects(str(tmp_path), r) == ["test/A/A.csproj", "test/B/B.fsproj"]
+
+
+_DOTNET = {
+    "Lib/Calc.cs": """\
+namespace Demo;
+
+public static class Calc
+{
+    public static int Add(int a, int b)
+    {
+        return a + b;
+    }
+
+    public static int Sub(int a, int b)
+    {
+        return a - b;
+    }
+}
+""",
+    "Tests/Tests.csproj": """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformCommandLineArguments>--filter-not-trait category=failing --ignore-exit-code 8</TestingPlatformCommandLineArguments>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Lib/Calc.cs" Link="Calc.cs" />
+    <PackageReference Include="xunit.v3.mtp-v2" Version="4.0.1" />
+  </ItemGroup>
+</Project>
+""",
+    "Tests/CalcTest.cs": """\
+using Xunit;
+
+namespace Demo.Tests;
+
+public class AddTest
+{
+    [Fact]
+    public void Adds() => Assert.Equal(3, Calc.Add(1, 2));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AddsZero(int x) => Assert.Equal(x, Calc.Add(x, 0));
+}
+
+public class SubTest
+{
+    [Fact]
+    public void Subtracts() => Assert.Equal(1, Calc.Sub(3, 2));
+
+    [Fact]
+    [Trait("category", "failing")]
+    public void OnlyElsewhere() => Assert.Equal(0, Calc.Add(0, 0));
+}
+
+public class Outer
+{
+    public class Inner
+    {
+        [Fact]
+        public void Breaks() => Assert.Equal(0, Calc.Sub(1, 2));
+    }
+}
+
+public class Skipped
+{
+    [Fact(Skip = "not here")]
+    public void Never() => Calc.Add(1, 1);
+}
+""",
+    ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
+}
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_collect_records_each_test_class_alone(tmp_path):
+    """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
+    with a test filtered out or skipped here runs on every change, a failing one is marked; the build
+    is left as it was."""
+    proj = tmp_path / "proj"
+    _write(proj, _DOTNET)
+    restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+    if restore.returncode != 0 and "NU1301" in restore.stdout + restore.stderr:
+        pytest.skip("NuGet is unreachable")
+    assert restore.returncode == 0, restore.stdout + restore.stderr
+    dll = next((proj / "Tests" / "bin").rglob("Tests.dll"))
+    before = dll.read_bytes()
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    t = "Tests/CalcTest.cs::"
+    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "Skipped", t + "SubTest"]
+    assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
+    assert res.failed == [t + "Outer::Inner"]
+    assert sorted(res.unmeasured) == [t + "Skipped", t + "SubTest"]  # one filtered out here, one skipped
+    assert dll.read_bytes() == before  # the instrumented assembly was put back
+    # a subset: only the classes asked for run, every class still listed
+    res = test_collect.collect(str(proj), tests={t + "AddTest"})
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 4

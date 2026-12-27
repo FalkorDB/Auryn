@@ -7,6 +7,13 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Test impact for .NET: a `dotnet` runner for xUnit v3 suites on Microsoft.Testing.Platform.** Auryn ingested C# but couldn't record which code a .NET test runs, so no .NET repository could use test impact. A `dotnet` runner in `.auryn/tests.toml` names its test projects; `coverage collect` builds them, lists their tests and runs each test class alone, in a process of its own, against assemblies rewritten by a small instrumenter of Auryn's (Mono.Cecil, built once with the project's SDK) so that each method notes that it ran. A startup hook writes the methods when the process exits. A test is a class (`path/BarTest.cs::BarTest`): its coverage holds its fixtures and whatever the process sets up once, so the order of the other classes can't hide a dependency. On one 4,000-test project, recording took 4.7 times as long as the plain run with 2 classes at a time, and an instrumented run in one process 10% longer. For selection:
+  - a test method that an abstract base class defines selects every class that extends it;
+  - a new or changed test method (`[Fact]`, `[Theory]` and xUnit's own kinds of fact, `[Test]`, `[TestMethod]`) selects its classes, whatever the coverage saw;
+  - so does a new constructor, `Dispose` or `InitializeAsync` of a base class;
+  - a class some of whose tests didn't run where the recording ran (skipped, or filtered out for another platform) runs on every change.
+
+  The C# ingestor now records each method's lines and file, and each method's attributes (`annotations`), without which coverage couldn't be mapped to C# methods. The JVM's class lookups also accept a type's `DEFINED_IN` edge (Kotlin's only link to its file).
 - **Test impact: record a suite in shards and merge them into one graph (#1232).** A suite CI splits across a matrix (pytest markers, files, runners) had to be recorded in one job, which on a large suite takes hours or runs out of memory. Recording each shard into the graph marked every other shard's tests as no longer listed. `coverage ingest --pytest-json` loses what `coverage collect` adds: the import-time pass, fixture users, child processes, skipped and failed tests, and times. Now each shard job runs `coverage collect --save DIR`, which writes its recording to DIR without touching a graph, in standard formats:
   - `coverage.db`: a coverage.py data file with one dynamic context per test, plus the empty context for import-time code;
   - `junit.xml`: each run's outcome and time;

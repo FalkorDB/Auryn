@@ -81,6 +81,9 @@ class RawMethod:
     is_extension: bool = False
     """An extension method (`this` on its first parameter): callable on an instance with one
     argument fewer than it declares."""
+    line_start: int = 0
+    line_end: int = 0
+    """The method's lines, 1-based, its attributes included (0: unknown) -- what maps coverage to it."""
     calls: list[RawCall] = field(default_factory=list)
     """Every call invoked in this method's body -- best-effort structural fact
     gathered while we still have the AST; resolution.py is what turns one into an
@@ -141,6 +144,8 @@ class RawType:
     """base_list as written (namespace/alias qualifier and generic arguments kept), same order --
     so a receiver lookup can resolve `Alpha.Base<int>` in the declaring file's scope, by arity."""
     is_value_type: bool = False  # "record struct" / "readonly record struct"
+    line_start: int = 0  # the declaration's lines, 1-based (0: unknown)
+    line_end: int = 0
     underlying_type: str | None = None  # Enum only
     return_type: str | None = None  # Delegate only
     positional_parameters: list[RawParameter] = field(default_factory=list)  # Record only
