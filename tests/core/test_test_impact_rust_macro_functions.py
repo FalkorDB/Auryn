@@ -176,7 +176,7 @@ def test_braces_in_text_do_not_end_the_inner_function(graph, long_repo):
 def test_what_precedes_the_enclosing_function_is_its_own(graph, long_repo):
     """Its visibility or attributes, changed on the line an inner function starts on."""
     old = _LONG.replace("pub fn register(funcs: &mut Functions) {\n    reg!(\n        fn one(rt, args) {\n            a();",
-                        "#[cfg(a)] pub fn register(funcs: &mut Functions) { reg!(fn one(rt, args) {\n            a();")
+                        "#[cfg(a)] #[doc = stringify!{}] pub fn register(funcs: &mut Functions) { reg!(fn one(rt, args) {\n            a();")
     assert old != _LONG
     for was, now in (("pub fn register", "fn register"), ("cfg(a)", "cfg(b)")):
         assert _select_diff(graph, long_repo, old.replace(was, now).replace("a();", "x();"), old=old) == _ALL

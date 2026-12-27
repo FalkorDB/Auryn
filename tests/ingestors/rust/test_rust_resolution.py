@@ -2433,3 +2433,13 @@ def test_a_macro_functions_call_of_a_name_its_enclosing_block_binds_is_left_unli
         names = {n.key["id"]: n.properties["name"] for n in nodes if n.label == "Function"}
         calls = [(names[e.from_key["id"]], names[e.to_key["id"]]) for e in edges if e.rel_type == "CALLS"]
         assert calls == [("f", "free")], block
+
+
+def test_only_names_visible_at_a_macro_function_keep_its_calls_from_the_module():
+    def calls(body):
+        nodes, edges = _resolve({"src/a.rs": f"fn helper() {{}}\nfn outer() {{ {body} }}"})
+        return [e.to_key["id"].rsplit(".", 1)[-1] for e in edges if e.rel_type == "CALLS"]
+    assert calls("reg!(fn helper() {} fn f() { helper(); });") == []  # one macro call's own two
+    assert calls("fn helper() {} { reg!(fn f() { helper(); }); }") == []
+    assert calls("{ fn helper() {} } reg!(fn f() { helper(); });") == ["helper()"]
+    assert calls("{ reg!(fn helper() {}); } reg!(fn f() { helper(); });") == ["helper()"]

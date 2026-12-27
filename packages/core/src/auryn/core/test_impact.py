@@ -344,7 +344,11 @@ def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[
             return None
         cuts.append(cut)
         parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
-    rest, at = [], max(masked.rfind(c, 0, where[0]) for c in "{};") + 1
+    begin, depth = where[0], 0
+    while begin and (depth or masked[begin - 1] not in "{};"):  # a brace in an attribute ends no item
+        begin -= 1
+        depth += {"]": 1, "[": -1}.get(masked[begin], 0)
+    rest, at = [], begin
     for lo, hi in sorted(cuts):
         if lo < at:
             return None

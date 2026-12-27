@@ -713,9 +713,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 i += 1
         return sorted(found, key=lambda r: r.start_byte)
 
-    def macro_functions(body) -> tuple[list, dict[int, list[Range]]]:
-        """(the `function_item` nodes of the functions written inside `body`'s macro calls, their ranges
-        by the macro call's start byte). Each is parsed as Rust from its own tokens, in place, so its
+    def macro_functions(body) -> tuple[list[tuple], dict[int, list[Range]]]:
+        """(the functions written inside `body`'s macro calls: each one's `function_item` node and the names
+        the blocks around it and the same macro call define; their ranges by the macro call's start byte). Each is parsed as Rust from its own tokens, in place, so its
         positions are the file's. One that doesn't parse as a plain function (the macro's own syntax in
         its body, a method) gets no node and stays part of the enclosing function. So do two of one
         name (in two blocks): one id can't tell them apart, nor credit each with its own coverage."""
@@ -743,27 +743,29 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 params = fieldn(items[0], "parameters")
                 if inner is None or inner.has_error or params is None or parameters(params)[1] is not None:
                     continue
-                found.append((txt(fieldn(items[0], "name")), n.start_byte, items[0], where))
+                found.append((txt(fieldn(items[0], "name")), n, items[0], where))
         times = Counter(name.lower() for name, *_ in found)  # (an id has the name in lower case)
-        for name, macro_start, item, where in found:
+        beside: dict[int, set[str]] = {}
+        for name, macro, *_ in found:
+            beside.setdefault(macro.start_byte, set()).add(name.removeprefix("r#"))
+        for name, macro, item, where in found:
             if times[name.lower()] == 1:
-                nodes.append(item)
-                by_macro.setdefault(macro_start, []).append(where)
+                nodes.append((item, names_around(macro, body) | beside[macro.start_byte]))
+                by_macro.setdefault(macro.start_byte, []).append(where)
         return nodes, by_macro
 
-    def block_names(body) -> frozenset[str]:
-        """The names `body`'s blocks define or import, its nested functions' aside."""
+    def names_around(macro, body) -> frozenset[str]:
+        """The names defined or imported by the blocks of `body` that hold the call `macro`."""
         names = set()
-        stack = [body] if body is not None else []
-        while stack:
-            n = stack.pop()
-            if n.type == "use_declaration":
-                for path in _expand_use(fieldn(n, "argument")):
-                    names.add(re.split(r"\s+as\s+|::", path)[-1].strip().removeprefix("r#"))
-            elif n.type in ("function_item", "const_item", "static_item"):
-                names.add(txt(fieldn(n, "name")).removeprefix("r#"))
-            elif n.type != "macro_invocation":
-                stack.extend(n.children)
+        n = macro
+        while n is not None and n != body:
+            n = n.parent
+            for child in n.children if n is not None and n.type == "block" else ():
+                if child.type == "use_declaration":
+                    for path in _expand_use(fieldn(child, "argument")):
+                        names.add(re.split(r"\s+as\s+|::", path)[-1].strip().removeprefix("r#"))
+                elif child.type in ("function_item", "const_item", "static_item"):
+                    names.add(txt(fieldn(child, "name")).removeprefix("r#"))
         return frozenset(names - {""})
 
     def count_macro_calls(body, own_functions: dict[int, list[Range]]) -> tuple[int, tuple[SourceRange, ...]]:
@@ -797,7 +799,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
 
     def build_function(node, kind: str, has_body: bool, in_test: bool,
                        around: frozenset[str] | None = None) -> RawFunction:
-        """`around`: for a function inside a macro call, the names the blocks around it define or import.
+        """`around`: for a function inside a macro call, the names defined or imported around it, its own too.
         A bare call of one stays unlinked: the module's function of that name may not be the one meant."""
         in_macro = around is not None
         param_list = fieldn(node, "parameters")
@@ -806,10 +808,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         inner_functions, inner_ranges = macro_functions(body)
         macro_count, nested_ranges = count_macro_calls(body, inner_ranges)
         bindings = parameter_bindings(param_list)
-        if in_macro:  # its own name is local too: a call to itself is not one to the module's `f`
-            around |= {txt(fieldn(node, "name")).removeprefix("r#")}
+        if in_macro:
             bindings |= {p.name for p in params if not p.type} | around
-        names_here = block_names(body) | (around or frozenset()) if inner_functions else frozenset()
         ls, le = lines(node)
         return RawFunction(
             name=txt(fieldn(node, "name")),
@@ -832,8 +832,8 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             nested_function_ranges=nested_ranges,
             source_range=(tuple(node.start_point), tuple(node.end_point)),
             macro_functions=[
-                build_function(inner, "FUNCTION", has_body=True, in_test=only_for_tests(node, in_test), around=names_here)
-                for inner in inner_functions
+                build_function(inner, "FUNCTION", has_body=True, in_test=only_for_tests(node, in_test), around=names | (around or frozenset()))
+                for inner, names in inner_functions
             ],
         )
 
