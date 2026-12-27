@@ -1748,8 +1748,9 @@ class GraphWriter:
             named = rows(f"UNWIND $best AS b MATCH (n) WHERE id(n) = b[0] WITH n, b[2] AS score, b[1] AS tier {ret}, tier",
                          {"best": best}) if best else []
         except ResponseError as e:
-            # an engine without `*word*` queries has a syntax error: whole words only
-            if raise_on_error and "syntax error" not in str(e).lower():
+            # an engine without `*word*` queries has a syntax error: whole words only. Any other error is
+            # raised only when there is no whole-word hit to answer with, so it never reads as "no match"
+            if raise_on_error and not hits and "syntax error" not in str(e).lower():
                 raise
             return hits
         found: dict[str, dict] = {}

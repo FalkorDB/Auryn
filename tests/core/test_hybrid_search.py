@@ -195,11 +195,15 @@ def test_fulltext_search_splits_a_name_into_its_parts(graph, query, expected):
     assert [h["id"] for h in writer.fulltext_search(query, 5)] == expected
 
 
-@pytest.mark.parametrize("error, raises", [("Query timed out", True), ("Syntax error at offset 7 near ansi", False)])
-def test_fulltext_search_raises_when_the_name_query_fails(graph, monkeypatch, error, raises):
+@pytest.mark.parametrize("name, error, raises", [
+    ("strip_ansi", "Query timed out", True),
+    ("ansi", "Query timed out", False),  # the whole-word hit still answers
+    ("strip_ansi", "Syntax error at offset 7 near ansi", False),
+])
+def test_fulltext_search_raises_when_the_name_query_fails(graph, monkeypatch, name, error, raises):
     """Review (#1276): it answered "no match". An engine without `*word*` queries has a syntax error."""
     writer = GraphWriter(graph)
-    graph.query("CREATE (:Function:Embeddable {id: 'a', name: 'ansi', doc: ''})")
+    graph.query("CREATE (:Function:Embeddable {id: 'a', name: $name, doc: ''})", {"name": name})
     build_lexical_index(writer)
     original = writer._graph.ro_query
 
@@ -209,12 +213,13 @@ def test_fulltext_search_raises_when_the_name_query_fails(graph, monkeypatch, er
         return original(cypher, params)
 
     monkeypatch.setattr(writer, "_graph", SimpleNamespace(ro_query=ro_query))
-    assert [h["id"] for h in writer.fulltext_search("ansi", 5)] == ["a"]
+    whole_words = ["a"] if name == "ansi" else []
+    assert [h["id"] for h in writer.fulltext_search("ansi", 5)] == whole_words
     if raises:
         with pytest.raises(redis_errors.ResponseError, match=error):
             writer.fulltext_search("ansi", 5, raise_on_error=True)
     else:
-        assert [h["id"] for h in writer.fulltext_search("ansi", 5, raise_on_error=True)] == ["a"]
+        assert [h["id"] for h in writer.fulltext_search("ansi", 5, raise_on_error=True)] == whole_words
 
 
 def test_fulltext_search_reads_the_word_list_no_more_than_it_must(graph, monkeypatch):
