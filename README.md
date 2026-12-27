@@ -28,7 +28,7 @@ Your agent asks the graph and answers with file and line, instead of reading its
 
 Open source, built by [FalkorDB](https://www.falkordb.com/). Runs on your machine: no account, no API key, [no telemetry](#your-code-stays-yours).
 
-<img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/quickstart-viewer.png" alt="The quickstart viewer showing the sample app's call graph: endpoints, the charge_card billing path, and the Account class hierarchy." width="600">
+<img src="https://raw.githubusercontent.com/FalkorDB/Auryn/main/docs/images/quickstart-viewer.png" alt="The quickstart viewer showing the sample app's call graph: the handlers create_charge, create_refund and read_account, the charge_card billing path, and the database Connection class." width="600">
 
 <sub>The payments app that ships with Auryn, as a graph: functions, classes, endpoints, and what calls what.</sub>
 
@@ -80,6 +80,8 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 
 It then registers the `auryn` MCP server with every agent it detects (Claude Code and Codex also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
+Two agents are different. Aider has no stable MCP setting, so it gets a conventions file instead: load it with `aider --read ~/CONVENTIONS.md`. VS Code is detected on macOS only: on another system, add `auryn mcp` to its user `mcp.json` yourself.
+
 Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn`, and the agents' own config and skill folders. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. Index only repositories you trust: indexing can run a project's own build code, such as a Rust crate's build scripts. `--no-index` skips the index.
 
 On Claude Code you can install the plugin instead, with no `pip install` step. It needs [uv](https://docs.astral.sh/uv/) and an installed Python 3.12, and reads the same settings as `auryn install`, so it uses a local FalkorDB unless you configured another backend. The local FalkorDB needs an Apple-silicon Mac or Linux with glibc 2.34 or newer. If you already ran `auryn install`, first remove what it added to Claude Code (the [plugin README](claude-plugin/README.md#your-auryn-settings) lists the steps), or Claude Code loads two servers:
@@ -97,18 +99,21 @@ from **Customizations > Marketplace**. See [the plugin README](antigravity-plugi
 setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
 from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
 
-Restart your agent once the index is done, and ask about your own code. An example from the payments app that ships with Auryn:
+Restart your agent once the index is done, and ask about your own code. An example from the payments app that ships with Auryn, with the tools' output shortened:
 
 > **You:** What breaks if I change the signature of `charge_card`?
 
 ```text
 ● auryn_status()          → this repo's graph is ready
 ● locate(name="charge_card")  → Function  app/billing.py:10  id: python://…charge_card(...)
-● related(node_id="python://…charge_card(...)", direction="in")
-    → create_charge (app/api.py) -[EXPOSES_ENDPOINT]->  POST /charges
+● related(node_id="python://…charge_card(...)", direction="both", edge_types=["CALLS"])
+    → in:  create_charge  app/api.py:17
+    → out: get_account, _guard_limit, connect, execute
+● related(node_id="python://…create_charge(...)", direction="out", edge_types=["EXPOSES_ENDPOINT"])
+    → POST /charges
 ```
 
-> **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
+> **Agent:** One direct caller: `create_charge` in `app/api.py`, which handles **POST /charges**, so the endpoint's contract changes with it. `charge_card` itself calls `get_account`, `_guard_limit`, `connect` and `Connection.execute`. None of them are affected by a signature change. Update `create_charge` and the `/charges` request shape together.
 > *(cites `app/api.py:17`, `app/billing.py:10`)*
 
 No file dumps, no guessing — id-backed answers you can cite. Each repo gets its own graph.
@@ -166,6 +171,8 @@ A few questions to start with. Put your own names in:
 | merge a pull request | “What does the diff on this branch reach?” |
 | work on code you don't know yet | “How does `POST /charges` get to the database?” |
 
+One tool answers the diff question in a single call: `impact_of_diff`. It is off by default. Turn it on with `AURYN_MCP_TOOLS=all`, or run [`auryn impact --base … --head …`](docs/cli.md#impact) yourself.
+
 ## Is Auryn for you?
 
 **It fits when**
@@ -191,6 +198,8 @@ Claude Code on Django, hard structural questions (transitive closure and impact)
 | **Run time** per task | 208s | 70s | **-66%** |
 | **Cost** per task | $0.72 | $0.38 | **-47%** |
 | **Tokens** per task | 466k | 355k | **-24%** |
+
+<sub>Sonnet, 3 questions, published in November 2026 with an earlier set of Auryn's tools. On 4 easy questions, the kind a text search answers, Auryn cost more ($0.28 against $0.19 per task) for the same accuracy. [How it was measured](benchmarks/agent/README.md)</sub>
 
 The agent stops reading its way through the tree. It asks the graph who calls a function, what a change reaches, or how a request gets from a button to a table, and gets an answer it can cite.
 
@@ -235,21 +244,21 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 ## Under the hood
 
 - **Stored in a graph database.** The graph lives in [FalkorDB](https://www.falkordb.com/) and stays loaded, so caller and impact lookups are a query, not a file scan.
-- **Incremental resync.** On a commit or branch switch, Auryn re-parses only the changed files and the code they affect. On Django that is about 150x faster than a full re-ingest. See [ADR 0002](docs/adr/0002-incremental-resync.md).
+- **Incremental resync.** On a commit or branch switch, Auryn re-parses only the changed files and the code they affect. On Django that took about 0.31 seconds, against about 18.8 for a full re-ingest: about 60x faster. See [ADR 0002](docs/adr/0002-incremental-resync.md).
 - **Two levels of analysis.** Every language gets a fast structural pass. Python (Jedi), C# (Roslyn), Rust (rust-analyzer), TypeScript/JavaScript, Go, Java and C++ (SCIP indexers) and Lean 4 (`lake`) also get a deep semantic pass, inline or in the background, so calls land on the code that actually runs.
 - **Search plus structure.** Semantic search is on by default — embeddings build in the background after each ingest, off the critical path, so the graph is queryable immediately while the vector index fills in. Semantic search finds the code; the graph returns what that code calls, imports and depends on.
 - **Cross-repo references.** When code points at a symbol in another repository, Auryn records it and links it once that repo is ingested. See [ADR 0004](docs/adr/0004-cross-repo-symbol-resolution.md).
 - **One vocabulary for every language.** Every ingestor writes the same node and edge types, so a single query follows a request from a TypeScript button, through a C# API, to the PL/SQL procedure and table it writes.
-- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, Jest, Vitest, JUnit on Maven or Gradle, or any runner via LCOV/Cobertura/istanbul) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run; with `--pytest-plugin DIR` it also writes a standalone pytest plugin that runs the selection in a job without Auryn, even where a selected module is skipped at import. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
+- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, Jest, Vitest, JUnit on Maven or Gradle, xUnit v3 on .NET, or any runner via LCOV/Cobertura/istanbul) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run; with `--pytest-plugin DIR` it also writes a standalone pytest plugin that runs the selection in a job without Auryn, even where a selected module is skipped at import. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
 
 ## Your code stays yours
 
 > [!NOTE]
-> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so an agent cannot write to your graph, and `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
+> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so they cannot change your graph: only indexing writes to it. `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
 
 ## What it can read
 
-Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Eighteen languages, infrastructure files, and live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, `auryn-core[docker,compose,k8s,terraform,helm,kustomize,ci]` for infrastructure files, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 <details>
 <summary><b>All sources and engines</b></summary>
@@ -271,6 +280,10 @@ Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `a
 | PL/SQL files | `oracle` | vendored ANTLR |
 | Oracle (live DB) | `oracle-live` | oracledb + ANTLR |
 | SQL schema (live DB) | `sql` `sql-all` | SQLAlchemy, any dialect |
+| Dockerfiles · Docker Compose | `docker` `compose` | built-in parser / PyYAML |
+| Kubernetes · Helm · Kustomize | `k8s` `helm` `kustomize` | PyYAML (charts and overlays are read, not rendered) |
+| Terraform / OpenTofu | `terraform` | python-hcl2 |
+| GitHub Actions workflows | `ci` | PyYAML |
 | Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically. The SCIP engines run when their indexer is found (`scip-typescript`, `scip-go` and `rust-analyzer` on `PATH`, or `AURYN_SCIP_TYPESCRIPT` / `AURYN_SCIP_GO` / `AURYN_RUST_ANALYZER`); deep Java runs the project's build and deep C++ runs Clang with the flags in an existing `compile_commands.json`, so they need `AURYN_SCIP_JAVA` / `AURYN_SCIP_CLANG` set and are never found on `PATH`. Without its engine, a language keeps the fast pass.
@@ -321,7 +334,7 @@ Omit `--host`/`--port` and it uses the backend from `auryn install`. Full refere
 - **Stuck, or just curious?** Ask in [GitHub Discussions](https://github.com/orgs/FalkorDB/discussions) or on the [FalkorDB Discord](https://discord.com/invite/TJ4SaPTptf).
 - **Auryn missed a caller, or named a wrong one?** [Open an issue](https://github.com/FalkorDB/Auryn/issues/new) with the function, the language and the caller you expected.
 - **Your language or your agent is missing?** Tell us in an issue. Or add it yourself: [Adding a language](https://github.com/FalkorDB/Auryn/blob/main/docs/adding-a-language.md) is a worked example, line by line.
-- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of the GitHub page. The [changelog](https://github.com/FalkorDB/Auryn/blob/main/CHANGELOG.md) says what changed.
+- **Want to hear about new versions?** Choose *Watch → Custom → Releases* at the top of the GitHub page. The [release notes](https://github.com/FalkorDB/Auryn/releases) say what changed in each version.
 
 ## Contributing
 
