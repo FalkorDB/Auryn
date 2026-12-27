@@ -59,27 +59,32 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # compilation_unit level; 0.25 and later nest them inside the file_scoped_namespace_declaration.
     # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
+    statics = raw_file.using_statics  # after a file-scoped namespace: that namespace's own
     pending = deque(tree.root_node.children)
     while pending:
         child = pending.popleft()
         if child.type == "using_directive":
-            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases)
+            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases, statics)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
+            statics = []
             pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, "", raw_file, source, [], {})
+            _walk_namespace(child, "", raw_file, source, [], {}, [])
         elif child.type in _TYPE_DECL_KINDS:
-            raw_file.types.append(_build_type(child, current_namespace, source))
+            raw_type = _build_type(child, current_namespace, source)
+            raw_type.using_statics = list(statics) if current_namespace else []
+            raw_file.types.append(raw_type)
 
     return raw_file
 
 
 def _walk_namespace(
-    node, parent_namespace: str, raw_file: RawFile, source: bytes, usings: list[str], aliases: dict[str, str]
+    node, parent_namespace: str, raw_file: RawFile, source: bytes, usings: list[str], aliases: dict[str, str],
+    statics: list[str],
 ) -> None:
-    """`usings`/`aliases` are the enclosing namespace blocks' own using directives: a block's
+    """`usings`/`aliases`/`statics` are the enclosing namespace blocks' own using directives: a block's
     directives are visible only inside it (and its nested blocks), so they are attached to the
     types declared there, never to the file -- two sibling blocks may import different types."""
     name_node = node.child_by_field_name("name")
@@ -93,24 +98,27 @@ def _walk_namespace(
     body = node.child_by_field_name("body")
     if body is None:
         return
-    usings, aliases = list(usings), dict(aliases)  # this block's additions stay in this block
+    usings, aliases, statics = list(usings), dict(aliases), list(statics)  # this block's additions stay in this block
     for child in body.children:
         if child.type == "using_directive":
-            _record_using(child, raw_file, usings, aliases)
+            _record_using(child, raw_file, usings, aliases, statics)
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, full_namespace, raw_file, source, usings, aliases)
+            _walk_namespace(child, full_namespace, raw_file, source, usings, aliases, statics)
         elif child.type in _TYPE_DECL_KINDS:
             raw_type = _build_type(child, full_namespace, source)
             raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
+            raw_type.using_statics = list(statics)
             raw_file.types.append(raw_type)
 
 
-def _record_using(node, raw_file: RawFile, namespaces: list[str], aliases: dict[str, str]) -> None:
-    """Sort one using_directive into the scope that declares it (`namespaces`/`aliases`: the file's
+def _record_using(
+    node, raw_file: RawFile, namespaces: list[str], aliases: dict[str, str], statics: list[str]
+) -> None:
+    """Sort one using_directive into the scope that declares it (`namespaces`/`aliases`/`statics`: the file's
     top-level ones, or a namespace block's): an alias (`using Http = System.Net.Http;` -- the only
     form with a `name` field) into `aliases`, a `using static T;` (imports a type's members, not a
-    namespace) nowhere, and an ordinary namespace import into `namespaces`. A `global using` (alias
-    or namespace) is project-wide, so it is also recorded on the RawFile's global_usings/global_aliases."""
+    namespace) into `statics`, and an ordinary namespace import into `namespaces`. A `global using` is
+    project-wide, so it is also recorded on the RawFile's global_usings/global_aliases/global_statics."""
     named = node.named_children
     if not named:
         return
@@ -125,6 +133,9 @@ def _record_using(node, raw_file: RawFile, namespaces: list[str], aliases: dict[
             raw_file.global_aliases[alias.text.decode()] = target
         return
     if any(c.type == "static" for c in node.children):
+        statics.append(target)
+        if is_global:
+            raw_file.global_statics.append(target)
         return
     namespaces.append(target)
     if is_global:
@@ -873,7 +884,7 @@ def _call_reference(node) -> RawCall:
         # `predefined_type` is a keyword type named as a static receiver: `int.Parse(s)`, `string.Join(...)`.
         if receiver_node is not None and receiver_node.type in ("identifier", "this", "predefined_type"):
             receiver = receiver_node.text.decode()
-        return RawCall(name=name, receiver=receiver)
+        return RawCall(name=name, receiver=receiver, chained=receiver is None)
     if node.type == "generic_name":
         inner = node.children[0]
         return _call_reference(inner) if inner.type == "member_access_expression" else RawCall(name=inner.text.decode())

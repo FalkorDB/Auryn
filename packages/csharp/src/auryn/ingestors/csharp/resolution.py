@@ -126,6 +126,9 @@ class _FileScope:
     external receiver type (see _qualify_type) and to prefer an imported project type."""
     visible_namespaces: frozenset[str]  # file + enclosing namespace blocks + global + SDK-implicit usings
     aliases: dict[str, str]  # `using Alias = Target;` (file, enclosing namespace blocks, `global using`)
+    # `using static T;`: T's static methods are called bare. Those of the namespace block, then the file's and
+    # the global ones, each with the namespace T is looked up from.
+    static_types: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -226,6 +229,7 @@ def _assign_scopes(raw_files: list[RawFile], file_ids: dict[str, str], entries: 
     from any file (project-wide, aliases too) and the SDK's implicit usings."""
     global_usings = frozenset(ns for raw_file in raw_files for ns in raw_file.global_usings)
     global_aliases = {alias: target for raw_file in raw_files for alias, target in raw_file.global_aliases.items()}
+    global_statics = [t for raw_file in raw_files for t in raw_file.global_statics]
     raw_by_file_id = {file_ids[raw_file.path]: raw_file for raw_file in raw_files}
     for entry in entries:
         outermost = entry.outermost or entry.raw_type
@@ -234,6 +238,8 @@ def _assign_scopes(raw_files: list[RawFile], file_ids: dict[str, str], entries: 
             frozenset(raw_file.using_namespaces) | frozenset(outermost.using_namespaces)
             | global_usings | bcl.IMPLICIT_USINGS,
             {**global_aliases, **raw_file.using_aliases, **outermost.using_aliases},
+            ((outermost.namespace, tuple(outermost.using_statics)),
+             ("", tuple(dict.fromkeys([*raw_file.using_statics, *global_statics])))),
         )
 
 
@@ -675,6 +681,7 @@ def _resolve_call(
     type_params: frozenset[str] = frozenset(),
     method_shapes: dict[str, _MethodShape] | None = None,
     scope: _FileScope | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> tuple[str, str] | None:
     """Best-effort call resolution -- no real symbol table, so this is name-based with a few
     tiers, cheapest/most-precise first. No edge beats a wrong edge: whatever needs real C#
@@ -700,10 +707,11 @@ def _resolve_call(
        arguments, and the name isn't a common BCL method the receiver could equally be calling
        (bcl.COMMON_METHOD_NAMES). Anything else is left unresolved rather than guessed; the deep
        pass resolves it.
-    3. A bare call or `this.Y()`: same type as the caller, then same namespace, then
-       anywhere else in the codebase.
+    3. A bare call: the types C# itself searches, see _bare_call_target.
+    4. `this.Y()`, or a receiver too complex to name (`a.B().Y()`): same type as the caller, then
+       same namespace, then anywhere else in the codebase.
 
-    Ambiguous matches within tier 3 pick deterministically rather than guessing --
+    Ambiguous matches within tiers 3 and 4 pick deterministically rather than guessing --
     same trade-off as the PL/SQL ingestor's _resolve_call."""
     candidates = method_index.get(call.name)
     if not candidates:
@@ -752,8 +760,56 @@ def _resolve_call(
     same_type = [c for c in candidates if c[0] == from_type_id]
     if same_type:
         return _pick(same_type)
+    caller = (entries_by_id or {}).get(from_type_id)
+    if call.receiver is None and not call.chained and caller is not None:
+        return _bare_call_target(call, caller, candidates, type_index, method_shapes or {}, scope, entries_by_id or {})
     same_namespace = [c for c in candidates if c[2] == from_namespace]
     return _pick(same_namespace or candidates)
+
+
+def _bare_call_target(
+    call: RawCall,
+    caller: _TypeEntry,
+    candidates: list[tuple[str, str, str]],
+    type_index: dict[str, list[_TypeEntry]],
+    method_shapes: dict[str, _MethodShape],
+    scope: _FileScope | None,
+    entries_by_id: dict[str, _TypeEntry],
+) -> tuple[str, str] | None:
+    """The method a bare `Y()` binds when the caller's own type declares none: one the type inherits,
+    else one of an enclosing type (or inherited by it), else a static one of a `using static` type. C#
+    looks nowhere else, so a `Y` the project declares elsewhere is another method: what's left is a
+    local function, a delegate, or a member of an external base or `using static` type. A type with an
+    external base may inherit its `Y` from there, which comes before a `using static` one: no edge."""
+    current: _TypeEntry | None = caller
+    external_base = False
+    while current is not None:
+        owner_id = current.type_id
+        found = _nearest_fitting(
+            current, candidates, type_index,
+            lambda c, owner_id=owner_id: (shape := method_shapes.get(c[1])) is None
+            or (_fits(shape, call.arg_count, shape.is_static) and (shape.accessibility != "private" or c[0] == owner_id)),
+        )
+        if found:
+            return _pick(found)
+        external_base = external_base or _has_external_base(current, type_index)
+        current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
+    if external_base:
+        return None
+    for namespace, names in scope.static_types if scope is not None else ():
+        imported: set[str] = set()
+        for name in names:
+            _, types = _resolve_type(name, scope, namespace, type_index)
+            if types is not None and len(types) == 1:
+                imported.add(types[0].type_id)
+        found = [
+            c for c in candidates
+            if c[0] in imported and ((shape := method_shapes.get(c[1])) is None or (
+                _fits(shape, call.arg_count, static_call=True) and not shape.is_extension and shape.accessibility in _CALLABLE_FROM_ANYWHERE))
+        ]
+        if found:
+            return _pick(found)
+    return None
 
 
 def _maybe_type_name(receiver: str, scope: _FileScope | None) -> bool:
@@ -933,6 +989,28 @@ def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -
             if matches is not None and len(matches) == 1:
                 bases.append(matches[0])
     return bases
+
+
+def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> bool:
+    """Whether `entry`'s type extends, itself or through its project base classes, a class the project
+    doesn't declare. An external interface (told by its `I...` name, or as any base of a struct) doesn't
+    count: it gives no members."""
+    if entry.kind == "Struct":
+        return False
+    seen: set[str] = set()
+    queue = [entry]
+    while queue:
+        current = queue.pop()
+        if current.type_id in seen:
+            continue
+        seen.add(current.type_id)
+        for part in _parts(current, type_index):
+            for ref in part.raw_type.base_refs or part.raw_type.base_list:
+                name, matches = _resolve_type(ref, part.scope, part.namespace, type_index)
+                if not matches and _classify_base_entry(name.rsplit(".", 1)[-1], {}) == "EXTENDS":
+                    return True
+        queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
+    return False
 
 
 def _method_on_type(
@@ -1300,7 +1378,7 @@ def _emit_calls(
         for call in method.calls:
             target = _resolve_call(
                 call, entry.type_id, entry.namespace, method_index, type_index, member_types, type_params, method_shapes,
-                scope,
+                scope, entries_by_id,
             )
             # An HttpClient-shaped call (`GetAsync("api/x")`) is the route seam -- unless its receiver
             # binds it to a project method (`store.GetAsync<Item>("cache/items")` on a project

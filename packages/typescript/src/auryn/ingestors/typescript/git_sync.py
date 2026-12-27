@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 12
+_PARSE_CACHE_VERSION = 13
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -50,7 +50,9 @@ was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` call
 "super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10. v12: RawFunction
 gained `name_line` (a `const f = () =>` value's name line, where SCIP anchors its definition) -- a v11 pickle
 would deserialize it as 0 and miss every declaration Prettier split across lines. v12 also adds
-`declaration` (const / let / var); a pickle from before it reads the class default, `const`."""
+`declaration` (const / let / var); a pickle from before it reads the class default, `const`. v13: RawCall
+gained `bound` and `arg_count`, RawFile `names` and `is_script` (what a called name means in its file) -- a v12
+pickle would read every name as undeclared and drop the links to imported functions."""
 
 logger = logging.getLogger(__name__)
 
