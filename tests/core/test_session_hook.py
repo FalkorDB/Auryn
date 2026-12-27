@@ -87,19 +87,34 @@ def test_a_repo_with_no_graph_gets_a_note_that_asks_for_it(tmp_path):
 @pytest.mark.parametrize("auryn_home", [True, False])
 def test_a_home_folder_that_cannot_be_told_does_not_silence_the_note(tmp_path, monkeypatch, auryn_home):
     """On Windows Path.home raises when USERPROFILE isn't set, as in a hook run with a bare environment.
-    HOME, when set, still names the home folder, where the note stays silent."""
+    HOME then names the home folder, where the note stays silent; with no HOME either, it may be any
+    repo, so the note stays silent everywhere."""
     repo = _repo(tmp_path / "plain")
 
     def no_home():
         raise RuntimeError("Could not determine home directory.")
 
     monkeypatch.setattr(Path, "home", no_home)
-    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     if not auryn_home:
         monkeypatch.delenv("AURYN_HOME")
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})).startswith("[auryn] This repository has no Auryn code graph yet.")
     monkeypatch.setenv("HOME", str(repo))
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
+    monkeypatch.delenv("HOME")
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
+
+
+@pytest.mark.skipif(sys.platform in ("win32", "darwin"), reason="their file systems hold only names that are text")
+def test_a_repo_whose_folder_name_is_not_text_is_its_own_repo(tmp_path):
+    """Git prints such a folder's name in its own bytes: read strictly as UTF-8 it was no repo at all, and a
+    registered repo around it took the session."""
+    outer = _repo(tmp_path / "outer")
+    register_repo(RepoRegistration(local_dir=str(outer.resolve()), graph_name="outer"))
+    inner = _repo(Path(os.fsdecode(bytes(outer) + b"/caf\xe9")))
+
+    assert session_hook.work_tree(inner) == inner.resolve()
+    assert session_hook.graph_name_for(inner) is None and session_hook.graph_name_for(outer) == "outer"
 
 
 @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])

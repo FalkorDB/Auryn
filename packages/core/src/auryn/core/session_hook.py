@@ -38,13 +38,15 @@ HOOK_EVENT = "SessionStart"
 HOOK_ARGS = ("hook", "session-start")
 
 
-def _git(cwd: Path, *args: str, errors: str = "strict") -> str | None:
-    """What git prints, None for nothing or an error. Git prints paths in UTF-8 on every OS (not in Windows'
-    code page); `errors` is for text that isn't UTF-8 (see bytes.decode). Only git's own line end is cut
-    off: a folder's name can end in a space, and without it the path is another folder's."""
+def _git(cwd: Path, *args: str) -> str | None:
+    """What git prints, None for nothing or an error. It is read as a path is (os.fsdecode): on Windows as
+    UTF-8, which git prints there too (not the code page); elsewhere a name that isn't valid text keeps its
+    bytes. Only git's own line end is cut off: a folder's name can end in a space, and without it the path
+    is another folder's."""
     try:
         out = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, encoding="utf-8", errors=errors, timeout=3,
+            ["git", *args], cwd=cwd, capture_output=True, encoding=sys.getfilesystemencoding(),
+            errors="surrogateescape", timeout=3,
         )
     except Exception:
         return None
@@ -92,7 +94,7 @@ def work_tree(cwd: Path) -> Path | None:
     """The folder to index for someone working in `cwd`: the top of its git work tree, or None outside
     one. Never the home directory: with dotfiles kept in git there, every folder below it that has no
     repository of its own counts as part of that one. On Windows Path.home raises without USERPROFILE;
-    HOME then names it, if set."""
+    HOME then names it, and with neither no work tree is told."""
     top = _git(cwd, "rev-parse", "--show-toplevel")
     if not top:
         return None
@@ -100,7 +102,9 @@ def work_tree(cwd: Path) -> Path | None:
     try:
         home = Path.home().resolve()
     except (RuntimeError, KeyError):
-        home = Path(os.environ["HOME"]).resolve() if os.environ.get("HOME") else None
+        if not os.environ.get("HOME"):
+            return None  # it may be this one
+        home = Path(os.environ["HOME"]).resolve()
     return None if root == home else root
 
 
@@ -118,8 +122,7 @@ def _has_code_to_index(cwd: Path) -> bool:
         return False
     if any(root in folder.parents and work_tree(folder) == root for folder in _registrations()):
         return False
-    # one old file name that isn't UTF-8 must not hide the others
-    tracked = (_git(root, "ls-files", "-z", errors="surrogateescape") or "").split("\0")
+    tracked = (_git(root, "ls-files", "-z") or "").split("\0")
     return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)
 
 
