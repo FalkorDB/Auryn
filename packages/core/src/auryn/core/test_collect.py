@@ -2238,7 +2238,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     extra = shlex.split(r.args or "")
     if r.build:
         out.commands += [f"dotnet build {p}" for p in projects]
-    out.commands += ["dotnet-coverage instrument <each assembly with symbols>  # not on Windows: the profiler does",
+    out.commands += ["dotnet-coverage instrument <each assembly with symbols>",
                      "dotnet-coverage collect -f coverage -- dotnet exec <test application> --filter-class <class>"
                      "  # each test class alone",
                      f"dotnet-coverage merge -f {COVERAGE_FORMAT} <its report>"]
@@ -2270,9 +2270,8 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     if missing:  # a library with no symbols gets no coverage: no change to it would select its tests
         raise ValueError(f"no debug symbols (.pdb) beside {', '.join(missing[:5])}{' and more' if len(missing) > 5 else ''}: "
                          "build the projects with portable symbols (not DebugType=none or embedded)")
-    log(f"  {len(listed)} test classes listed ({len(files)} assemblies with symbols"
-        f"{', instrumented first' if dotnet_tools.static_instrumentation() else ''}); running each class alone, "
-        f"{r.jobs or os.cpu_count()} at a time")
+    log(f"  {len(listed)} test classes listed; instrumenting {len(files)} assemblies, then running each "
+        f"class alone, {r.jobs or os.cpu_count()} at a time")
     # the originals of the assemblies it rewrites, kept apart: removed only once they are back
     backups = tempfile.mkdtemp(prefix="auryn-dotnet-originals-")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
@@ -2280,8 +2279,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # writes an empty report
         tmp = os.path.realpath(tmp)
         try:
-            if dotnet_tools.static_instrumentation():
-                dotnet_tools.instrument(tool, files, backups, env)
+            dotnet_tools.instrument(tool, files, backups, env)
             _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root)
         finally:
             try:

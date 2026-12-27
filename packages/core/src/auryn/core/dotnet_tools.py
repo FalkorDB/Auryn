@@ -1,6 +1,6 @@
 """The .NET side of the `dotnet` runner (test_collect). Coverage comes from Microsoft's own
-`dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`;
-on Windows `collect`'s profiler instruments them as they load instead), each test class runs under
+`dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`,
+which needs no profiler, so it works on every platform the SDK runs on), each test class runs under
 `dotnet-coverage collect`, and each class's report is
 converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, which Visual Studio
 exports too), read by test_impact like any other runner's report. The tool is the one on PATH, else a pinned
@@ -101,14 +101,6 @@ def restore(backups: str) -> None:
         shutil.copyfile(backup, original)
         if os.path.exists(original + ".orig"):
             os.remove(original + ".orig")
-
-
-def static_instrumentation() -> bool:
-    """Whether the assemblies are instrumented beforehand (`dotnet-coverage instrument`): everywhere
-    but Windows. It needs no profiler, which `dotnet-coverage` ships for neither arm64 Linux nor arm64
-    macOS, and it covers optimized builds too. On Windows, statically instrumented assemblies report
-    nothing, so `collect`'s profiler instruments them as they load (an optimized one is skipped)."""
-    return os.name != "nt"
 
 
 # -- the test applications ------------------------------------------------------------------------

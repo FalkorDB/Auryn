@@ -512,9 +512,8 @@ built application with `--filter-class`, the project's own `TestingPlatformComma
 `args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
 [`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
 the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
-symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS). On Windows,
-`collect`'s profiler instruments the assemblies as they load instead, and it skips optimized ones, so
-record a Debug build there. Each class
+symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS) and covers
+optimized builds too. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
 same lines, but writing it made a recording about 3.5 times as long as the plain run, against about
