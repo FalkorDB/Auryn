@@ -817,6 +817,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         # so it runs the deep pass too, as a first index leaves a graph. A plain `sync` is the
         # freshness path: the fast pass alone, and no deep pass follows it.
         plan = (plan[0], plan[1], ["sync", "--deep", "inline", plan[1]])
+    if index and plan is not None and plan[0] == "resync":
+        _set_up_trigger(plan[1])  # a first index does this itself, a `sync` doesn't
     if index and plan is not None and not has_database:  # the run would only fail on the same package
         from auryn.core.plugins import _shell_command
 
@@ -1191,6 +1193,19 @@ def _index_question(repo, trigger: str) -> str:
         "manual": "",
     }[trigger]
     return f"Index this repo now ({repo})? It builds the repo's code graph{also}."
+
+
+def _set_up_trigger(folder: str) -> None:
+    """Set up the resync trigger of the repo registered at `folder` for `install`, and say what was
+    done, in the words its first index used. A hook that can't be written doesn't fail the install."""
+    from auryn.core import lifecycle
+    from auryn.core.plugins import _shell_command
+
+    try:
+        _echo_trigger(lifecycle.set_up_trigger(folder))
+    except Exception as e:  # noqa: BLE001 -- the agents are registered, and the resync can still run
+        click.echo(f"Could not set up the resync trigger of {folder} ({type(e).__name__}: {e}). "
+                   f"Resync it by hand:  {_shell_command(['auryn', 'sync', folder])}", err=True)
 
 
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -2859,12 +2874,18 @@ def _wire_trigger(local_dir, graph_name: str, project_name: str | None, trigger:
     wrapper over `lifecycle.wire_trigger` so the CLI and the MCP index tools share ONE
     implementation -- the MCP can't drift from the CLI (e.g. silently skip hook installation)."""
     from auryn.core import lifecycle
-    from auryn.core.home import resync_log_path
 
     status = lifecycle.wire_trigger(local_dir, graph_name, project_name, trigger, filters=filters)
     if not status["registered"]:
         click.echo(f"({status['note']})")
         return
+    _echo_trigger(status)
+
+
+def _echo_trigger(status: dict) -> None:
+    """Say what lifecycle.set_up_trigger did, from the status dict it returned."""
+    from auryn.core.home import resync_log_path
+
     if status["trigger"] == "commit":
         if status.get("hooks_installed"):
             click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")

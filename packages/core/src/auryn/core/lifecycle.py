@@ -301,7 +301,6 @@ def wire_trigger(
     registry/trigger are skipped. `filters` are the file filters the ingest just ran with (the
     `ingest_directory` keywords; None = none): they are recorded with the dependency policy in force, so
     a rebuild indexes the same files. Returns a status dict describing what was wired."""
-    from auryn.core import hooks
     from auryn.core.app_config import RepoRegistration, get_repo, load_config, recorded_filters, register_repo
     from auryn.core.dep_policy import ingest_deps_enabled
     from auryn.core.project import pinned_graph
@@ -338,6 +337,23 @@ def wire_trigger(
                 include_deps=ingest_deps_enabled(),
             )
         )
+    return set_up_trigger(local_dir, trigger)
+
+
+def set_up_trigger(local_dir, trigger: str | None = None) -> dict:
+    """Set up the resync trigger of the repo registered at `local_dir`, and nothing else: its
+    registration (graph and project name, file filters, dependency policy, trigger) stays as it is.
+    `trigger` None is the repo's own, else the install-wide one, as the hooks and the watcher read
+    it. It is wire_trigger's second half; `auryn install` runs it alone for a repo that is registered
+    already, which it resyncs: a `sync` sets up no trigger, and the hooks may be gone (`auryn
+    uninstall`) or never installed (the trigger was another one). Returns wire_trigger's status dict."""
+    from auryn.core import hooks
+    from auryn.core.app_config import get_repo, load_config
+
+    local_dir = str(local_dir)
+    if trigger is None:
+        reg = get_repo(local_dir)
+        trigger = (reg.trigger if reg else None) or load_config().resync_trigger
     status: dict = {"registered": True, "trigger": trigger}
 
     if trigger == "commit":

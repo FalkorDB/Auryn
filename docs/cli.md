@@ -64,7 +64,8 @@ so the first agent session there starts with a graph.
   a process of its own with its output in `~/.auryn/run/index.log`. It registers the repo as its
   last step, once the graph can be queried; the deep pass and the embeddings go on after that. A
   repo that is already indexed is resynced instead (`auryn sync`, not asked about and not waited
-  for), which changes nothing when the code hasn't changed. Outside a git repository, and in a
+  for), which changes nothing when the code hasn't changed. Its resync trigger is set up again (with
+  `commit`, the git hooks, which `auryn uninstall` takes out). Outside a git repository, and in a
   home directory that is itself one, nothing is indexed and one line says how to index later. A
   failed index never fails the install: `install` shows the end of the log and the command to
   run again. For another repo, run `auryn ingest dir .` in it.

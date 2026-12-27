@@ -297,6 +297,60 @@ def test_a_registered_repo_is_resynced_where_it_is_registered(tmp_path, monkeypa
     assert started == [["sync", str(main)]] * 2 and "Index this repo now" not in result.output
 
 
+@pytest.mark.parametrize("before", [_backend(), Backend(mode="local")],
+                         ids=["a resync", "a rebuild after a change of backend"])
+@pytest.mark.parametrize("own, install_wide, args, wired", [
+    (None, "commit", (), True),
+    ("commit", "manual", (), True),
+    ("manual", "commit", (), False),
+    (None, "manual", (), False),
+    (None, "commit", ("--no-index",), False),
+])
+def test_a_registered_repo_gets_the_git_hooks_its_trigger_asks_for(tmp_path, monkeypatch, background_index_requests,
+                                                                   before, own, install_wide, args, wired):
+    """A registered repo can be without its git hooks: `auryn uninstall` takes them out and keeps the
+    registration, and a repo indexed under another trigger never had them. The `sync` an install
+    runs there sets up no trigger, so the install does, and says so as a first index does: setup
+    has just said that a commit resyncs the graph. The repo's own trigger wins over the install-wide
+    one, the rest of its registration stays as it is, and --no-index writes nothing into the repo."""
+    from auryn.core import hooks
+
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    registration = _registered(RepoRegistration(
+        local_dir=str(repo), graph_name="shared", project_name="shop-api", trigger=own,
+        filters=(("exclude_dirs", ("docs",)),), include_deps=True), before)
+
+    result = _install("-y", "--trigger", install_wide, *args)
+
+    assert result.exit_code == 0, result.output
+    assert hooks.is_installed(repo) == wired
+    assert ("\nResync on commit: git hooks installed (" in result.output) == wired
+    assert load_config().repos == (registration,)
+    assert len(background_index_requests) == (0 if args else 1)
+
+
+def test_git_hooks_that_cannot_be_written_do_not_fail_the_install(tmp_path, monkeypatch, background_index_requests):
+    """Nor do they stop the resync: the install says what failed and how to resync by hand."""
+    from auryn.core import hooks
+
+    repo = _repo(tmp_path / "shop")
+    monkeypatch.chdir(repo)
+    _registered(RepoRegistration(local_dir=str(repo)))
+
+    def read_only(*args, **kwargs):
+        raise PermissionError("the hooks are read-only")
+
+    monkeypatch.setattr(hooks, "install", read_only)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert (f"Could not set up the resync trigger of {repo} (PermissionError: the hooks are read-only). "
+            f"Resync it by hand:  {_shown('sync', str(repo))}\n") in result.output
+    assert background_index_requests == [["sync", str(repo)]] and _HAS_A_GRAPH in result.output
+
+
 def test_after_a_change_of_backend_a_registered_repo_is_indexed_there_and_followed(tmp_path, monkeypatch):
     """The registry is the machine's and a graph is the database's, and an install that changes the
     backend keeps the registry. A registered repo's graph is then in the database used before, and
@@ -923,7 +977,10 @@ def test_a_registered_repo_whose_database_is_missing_is_not_called_unindexed(tmp
                                                                             background_index_requests):
     """A registered repo's graph is in the local database's file. With the package gone and not
     fetched the repo is indexed all the same: what cannot run is its resync, and the line says
-    that. After a change of backend to local there is no graph of it there: that run is an index."""
+    that. After a change of backend to local there is no graph of it there: that run is an index.
+    Its git hooks need no database: they are set up, as the command named here doesn't do that."""
+    from auryn.core import hooks
+
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     monkeypatch.setattr(plugins, "install_plugin", lambda spec, label="plugin": False)
@@ -935,6 +992,7 @@ def test_a_registered_repo_whose_database_is_missing_is_not_called_unindexed(tmp
     assert (f"{repo} was not resynced: the local database is not installed. Once it is, run:  "
             f"{_shown('sync', str(repo))}\n") in result.output
     assert background_index_requests == [] and _NO_DATABASE_YET in result.output
+    assert hooks.is_installed(repo)
 
     save_config(dataclasses.replace(load_config(), backend=_backend()))  # the graph is on a server: local is a change
     result = _local_install("-y", "--index")
