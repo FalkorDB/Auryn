@@ -3146,7 +3146,8 @@ def _replacing_definitions(old_text: str, new_text: str, spans: list[tuple[str, 
     old_lines = [line for line in old_text.splitlines() if line.strip()]
     rest = [(k + 1, line) for k, line in enumerate(new_text.splitlines()) if line.strip() and not inside(k + 1)]
     # gap g: between rest[g - 1] and rest[g]; a definition sits in the gap its first line falls in
-    gaps = [bisect.bisect_left([ln for ln, _ in rest], first) for _, first, _ in spans]
+    rest_lines = [ln for ln, _ in rest]
+    gaps = [bisect.bisect_left(rest_lines, first) for _, first, _ in spans]
     out: set[str] = set()
     matcher = difflib.SequenceMatcher(None, old_lines, [line for _, line in rest], autojunk=False)
     for op, i1, i2, j1, j2 in matcher.get_opcodes():
