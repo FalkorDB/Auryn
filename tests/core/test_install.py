@@ -1402,3 +1402,24 @@ def test_read_config_rejects_invalid_utf8_as_runtime_error(tmp_path):
     import pytest
     with pytest.raises(RuntimeError):
         agents._read_config(bad)
+
+
+@pytest.mark.parametrize("agent", ["codex", "copilot"])
+def test_uninstall_also_cleans_the_profile_an_earlier_install_went_into(tmp_path, monkeypatch, agent):
+    def adapter(profile):
+        if agent == "codex":
+            monkeypatch.setenv("CODEX_HOME", str(tmp_path / profile))
+            return _codex()
+        monkeypatch.setenv("COPILOT_HOME", str(tmp_path / profile))
+        (tmp_path / profile).mkdir(exist_ok=True)
+        return _copilot(tmp_path, monkeypatch)
+
+    command = ["/py", "-m", "auryn", "mcp"]
+    for profile in ("a", "b", "b", "a"):
+        do_install(Backend(), adapters=[adapter(profile)], server_command=command)
+    assert len(load_config().agents) == 2  # one record per profile, however often it was installed
+    name = "hooks.json" if agent == "codex" else "hooks/auryn.json"
+    assert (tmp_path / "a" / name).exists() and (tmp_path / "b" / name).exists()
+    do_uninstall(adapters=[adapter("b")])
+    assert not (tmp_path / "a" / name).exists() and not (tmp_path / "b" / name).exists()
+    assert load_config().agents == ()

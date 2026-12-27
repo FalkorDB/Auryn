@@ -17,6 +17,7 @@ before ``install`` has ever run. Reading uses stdlib ``tomllib``; writing uses `
 from __future__ import annotations
 
 import contextlib
+import locale
 import re
 import tomllib
 from dataclasses import dataclass, field, replace
@@ -228,7 +229,12 @@ def load_config() -> Config:
     path = config_path()
     if not path.exists():
         return Config()
-    data = tomllib.loads(path.read_text())
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:  # saved on Windows by a version that wrote the system's own encoding
+        text = raw.decode(locale.getencoding())
+    data = tomllib.loads(text)
     backend = _parse_backend(data.get("backend", {}))
     agents = tuple(
         AgentRegistration(
@@ -359,7 +365,7 @@ def save_config(config: Config) -> None:
 
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(tomli_w.dumps(doc))
+    path.write_bytes(tomli_w.dumps(doc).encode("utf-8"))  # encoded first: failing must not empty the file
     path.chmod(0o600)
 
 
