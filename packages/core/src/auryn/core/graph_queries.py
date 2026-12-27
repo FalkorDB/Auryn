@@ -1030,7 +1030,10 @@ def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
     """What to say when `graph` has no edge of some of the asked `edge_types` (a misspelled `CALL`,
     or `EXTENDS` in a C project), with the types it has: following none of them finds nothing, which
     reads as "no callers"."""
-    have = sorted(str(r[0]) for r in graph.ro_query("CALL db.relationshipTypes()", timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set)
+    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
+    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
+                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    have = sorted(rows[0][0])
     absent = [t for t in edge_types if t not in have]
     return f"no {' or '.join(absent)} edges in this graph; it has: {', '.join(have) or 'none'}" if absent else None
 

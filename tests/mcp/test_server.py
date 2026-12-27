@@ -518,6 +518,23 @@ def test_an_edge_type_the_graph_does_not_have_is_named(falkordb_connection, grap
     assert path("CALLS")["found"] and "hint" not in path("CALLS")
 
 
+def test_an_edge_type_past_the_servers_result_cap_is_not_called_absent(falkordb_connection, graph):
+    """Review (#1259): RESULTSET_SIZE cuts the list of types too, so one the graph has was called absent."""
+    _seed(graph)
+    types = ["CALLS", *(f"T{i}" for i in range(40))]
+    for t in types[1:]:
+        graph.query(f"MATCH (n {{id: 'b'}}) CREATE (n)-[:{t}]->(n)")
+    server = create_server(falkordb_connection, graph.name)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 20)  # the client reads its labels under it too
+    try:
+        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t]}).structured_content
+               for t in [*types, "CALL"]}
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert [t for t in got if "hint" in got[t]] == ["CALL"]
+    assert set(types) <= set(got["CALL"]["hint"].split("it has: ")[1].split(", "))
+
+
 @pytest.mark.parametrize("limit", [0, -1])
 def test_related_refuses_a_limit_that_lists_nothing(falkordb_connection, graph, limit):
     _seed(graph)
