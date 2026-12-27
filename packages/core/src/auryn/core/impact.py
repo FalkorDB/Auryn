@@ -29,7 +29,7 @@ import json
 import re
 import subprocess
 from functools import cache, partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from auryn.core.graph_client import (
@@ -183,7 +183,7 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     graph was indexed from: paths are then relative to that folder, and the diff is limited to
     it -- a graph indexed from a subfolder stores its paths that way. `paths` limits the diff to
     those files, named from `repo_dir`. Raises CalledProcessError if git fails."""
-    cmd = ["git", "-C", repo_dir, "diff", "-U0", "--no-color", *(["--relative"] if relative else [])]
+    cmd = ["git", "-C", repo_dir, "diff", "-U0", "--inter-hunk-context=0", "--no-color", *(["--relative"] if relative else [])]
     cmd += _diff_revs(base, head, staged)
     # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
     # starts with `-` would run as a git option (`--output=<file>` overwrites that file), so it is
@@ -386,59 +386,6 @@ def _file_symbols(graph, path: str) -> list[dict]:
 
 
 # ── the graph's lines ──────────────────────────────────────────────────────────────────
-class _Added(NamedTuple):
-    """Lines that go between lines `after` and `after + 1` of the version the graph holds."""
-
-    after: int
-    lead: list[str]  # what goes there too, before them, though the change isn't about it
-    lines: list[str]
-    before: list[str]  # that version of the file
-
-
-def _touches(s: dict, change) -> bool:
-    """Whether `change`, a (first, last) line range or an `_Added`, is in the symbol `s`. Lines added
-    after a symbol, with nothing but blank lines between, are its own while they are indented under
-    it (a Python body has no closing line), and so is a decorator or attribute added above it."""
-    lo, hi = s["lo"], s["hi"]
-    if not isinstance(change, _Added):
-        return lo <= change[1] and hi >= change[0]
-    after, lead, lines, before = change
-    if not lo <= len(before):
-        return False
-    indent = _indent(before[lo - 1])
-    if after < lo:
-        return _decorates(lines, before[after:lo - 1], indent)
-    if any(ln.strip() and _indent(ln) <= indent for ln in lead):  # another declaration started before them
-        return False
-    if after < hi:
-        return True
-    return (not any(ln.strip() for ln in before[hi:after])
-            and _indent(next((ln for ln in lines if ln.strip()), "")) > indent)
-
-
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip())
-
-
-def _decorates(lines: list[str], between: list[str], indent: int) -> bool:
-    """Whether `lines` end in a decorator or an attribute (`@x`, `#[x]`, `[X]`) of the declaration
-    `between` lines below them, which starts at `indent`: only decorators stand between the two."""
-    marks = ("@", "#[", "[")
-
-    def part(line: str) -> bool:  # a decorator's first line, or one it goes on with
-        text = line.lstrip()
-        return bool(text) and (_indent(line) > indent or text.startswith((*marks, ")", "]", "}")))
-
-    if not all(part(ln) for ln in between):
-        return False
-    for ln in reversed(lines):
-        if not part(ln):
-            return False
-        if _indent(ln) == indent and ln.lstrip().startswith(marks):
-            return True
-    return False
-
-
 class _Hunk(NamedTuple):
     """`count` lines from `start` of the old side became `new_count` from `new_start` of the new."""
 
@@ -446,83 +393,131 @@ class _Hunk(NamedTuple):
     count: int
     new_start: int
     new_count: int
-    added: list[str]
+    removed: list[str]
+
+    def reversed(self) -> _Hunk:
+        return _Hunk(self.new_start, self.new_count, self.start, self.count, [])
 
 
 def _hunks(diff: str) -> dict[str, list[_Hunk]]:
     """{new path: its hunks} of a `git diff -U0`."""
     out: dict[str, list[_Hunk]] = {}
-    path, removed, hunk = None, 0, None
+    path, hunk, added = None, None, 0
     for line in diff.split("\n"):
-        if removed and line.startswith("-"):
-            removed -= 1
-        elif hunk is not None and len(hunk.added) < hunk.new_count and line.startswith("+"):
-            hunk.added.append(line[1:])
+        if hunk is not None and len(hunk.removed) < hunk.count and line.startswith("-"):
+            hunk.removed.append(line[1:])
+        elif added and line.startswith("+"):
+            added -= 1
         elif line.startswith("+++ "):
             path = diff_header_path(line[4:])
         elif path is not None and (m := _HUNK.match(line)):
             a, b, c, d = (1 if v is None else int(v) for v in m.groups())
-            removed, hunk = b, _Hunk(a, b, c, d, [])
+            hunk, added = _Hunk(a, b, c, d, []), d
             out.setdefault(path, []).append(hunk)
     return out
 
 
-def _place(hunks: list[_Hunk], first: int, count: int, before) -> tuple[list, list]:
-    """Where the `count` lines from `first` of the new side of `hunks` are on its old side, as (the
-    lines that are there too, what stands for the others): the line a changed one replaced, or an
-    `_Added` where there is none. `before()`: the old side's lines."""
-    kept: list = []
-    others: list = []
-    line, end = first, first + count
-    shift = 0
-    for h in [*hunks, None]:
-        start = end if h is None else h.new_start if h.new_count else h.new_start + 1
-        if line < min(start, end):
-            kept.append((line - shift, min(start, end) - 1 - shift))
-            line = min(start, end)
-        if h is None or line >= end:
-            break
-        stop = min(end, start + h.new_count)
-        if line < stop:
-            at, to = line - start, stop - start
-            if at < h.count:
-                others.append((h.start + at, h.start + min(to, h.count) - 1))
-            if to > h.count:
-                own = max(at, h.count)
-                others.append(_Added(_last(h), h.added[h.count:own], h.added[own:to], before()))
-            line = stop
-        shift += h.new_count - h.count
-    return kept, others
+class _Between(NamedTuple):
+    """A change between two lines of the version the graph holds."""
+
+    above: int
+    below: int
 
 
-def _last(h: _Hunk) -> int:
-    """The last old-side line of a hunk, or the line above it when it only adds."""
-    return h.start + h.count - 1 if h.count else h.start
+def _touches(s: dict, change) -> bool:
+    """Whether `change`, a (first, last) line range or a `_Between`, is in the symbol `s`."""
+    if isinstance(change, _Between):
+        return s["lo"] <= change.above and change.below <= s["hi"]
+    return s["lo"] <= change[1] and s["hi"] >= change[0]
 
 
-def _translate(asked: list[_Hunk], from_old: list[_Hunk], from_new: list[_Hunk], before) -> list:
-    """The `asked` hunks, a diff's own, as changes to the version the graph holds (`before()`: its
-    lines), given the hunks from that version to each side of the diff.
+_NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*|--|$)")  # a blank line, a comment, a C preprocessor line
+_CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
+_ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
 
-    Each asked line is looked up through the side it is on: a removed line through the old side, an
-    added one through the new. The version has the removed lines when it is the old side or
-    older, and the added ones when it already holds the change; a line it has under neither is
-    placed by the lines around it. Going by the asked lines alone keeps out what else happened
-    between the version and the diff."""
-    out: list = []
-    for h in asked:
-        removed, removed_near = _place(from_old, h.start, h.count, before)
-        added, added_near = _place(from_new, h.new_start, h.new_count, before)
-        if added:
-            out += removed + added + added_near
-        elif h.count:
-            out += removed + removed_near
-        else:  # only adds, and the version has none of it: after the line it was added under
-            above, near = _place(from_old, h.start, 1, before) if h.start else ([(0, 0)], [])
-            spot = (above or near)[-1]
-            out.append(spot._replace(lead=spot.lead + spot.lines, lines=h.added) if isinstance(spot, _Added)
-                       else _Added(spot[1], [], h.added, before()))
-    return out
+
+def _depth(line: str) -> int:
+    """How deep a line is indented. A `}` or `) -> int:` is deeper than the line it belongs to."""
+    return 2 * (len(line) - len(line.lstrip())) + bool(_CLOSES.match(line))
+
+
+class _Side:
+    """One side of a diff of a file, beside the version the graph holds: `hunks` make this side of it.
+    `starts`: the lines of that version a symbol starts on."""
+
+    def __init__(self, lines: list[str], hunks: list[_Hunk], path: str, starts: set[int]):
+        self.lines, self.mark = lines, _ATTRIBUTE.get(PurePosixPath(path).suffix, "@")
+        self.held: dict[int, int] = {}  # the line of that version each line is
+        # a declaration that moved or whose signature changed is still that declaration
+        gone: dict[str, set[int]] = {}
+        for h in hunks:
+            for i, text in enumerate(h.removed, h.start):
+                if i in starts and "(" in text:
+                    gone.setdefault(text.split("(")[0], set()).add(i)
+        line = at = 1
+        for h in hunks:
+            until = h.new_start if h.new_count else h.new_start + 1
+            self.held.update(zip(range(line, until), range(at, at + until - line)))
+            line, at = until + h.new_count, h.start + h.count if h.count else h.start + 1
+            for i in range(until, min(line, len(lines) + 1)):
+                was = gone.get(lines[i - 1].split("(")[0], set()) if "(" in lines[i - 1] else set()
+                was = {w for w in was if h.start <= w < h.start + h.count} or was
+                if len(was) == 1:
+                    self.held[i] = min(was)
+        self.held.update(zip(range(line, len(lines) + 1), range(at, at + len(lines))))
+        self.parent: dict[int, int | None] = {}  # the line each line is indented under
+        above: list[int] = []
+        for i, text in enumerate(lines, 1):
+            depth = _depth(text)
+            under = [a for a in above if _depth(lines[a - 1]) < depth]
+            self.parent[i] = under[-1] if under else None
+            if not _NO_CODE.match(text):
+                above = [*under, i]
+            # git pairs equal lines, also of two functions: the same line is under the same line
+            if under and under[-1] not in self.held and not _CLOSES.match(text):
+                self.held.pop(i, None)
+
+    def _within(self, line: int) -> list[int]:
+        """`line`, the line it is indented under, the one that is under, ..."""
+        out: list[int] = [line]
+        while (up := self.parent[out[-1]]) is not None:
+            out.append(up)
+        return out
+
+    def _decorates(self, line: int) -> bool:
+        """Whether a decorator or an attribute starts on `line`, and nothing else is there."""
+        text = re.sub(r"\s+(#|//).*", "", self.lines[line - 1]).strip()
+        if not text.startswith(self.mark):
+            return False
+        opens = sum(text.count(c) for c in "([{") > sum(text.count(c) for c in ")]}")
+        return opens or text.endswith("]" if "[" in self.mark else ")") or bool(re.fullmatch(r"@[\w.:]+", text))
+
+    def change(self, line: int):
+        """Where the graph's version has the changed `line` (see _touches); None for nowhere. A line of
+        a decorator is a change of the declaration below it. One that version doesn't have belongs to
+        the closest it does have of the lines it is indented under."""
+        if line > len(self.lines) or not self.lines[line - 1].strip():
+            return None
+        if start := next((i for i in self._within(line) if self._decorates(i)), None):
+            depth = _depth(self.lines[start - 1])
+            line = next((i for i in range(start + 1, len(self.lines) + 1) if not _NO_CODE.match(self.lines[i - 1])
+                         and _depth(self.lines[i - 1]) <= depth and not self._decorates(i)), line)
+        within = self._within(line)
+        if held := next((self.held[i] for i in within if i in self.held), None):
+            return held, held
+        if len(within) > 1:
+            return None  # in a declaration that version doesn't have
+        above = next((self.held[i] for i in range(line, 0, -1) if i in self.held), 0)
+        below = next((self.held[i] for i in range(line, len(self.lines) + 1) if i in self.held), None)
+        return _Between(above, below) if below else None
+
+
+def _translate(asked: list[_Hunk], old: _Side, new: _Side) -> list:
+    """The `asked` hunks, a diff's own, as changes to the version the graph holds: the lines they
+    remove by the diff's old side, those they add by its new side."""
+    found = {old.change(i) for h in asked for i in range(h.start, h.start + h.count)}
+    found |= {new.change(i) for h in asked for i in range(h.new_start, h.new_start + h.new_count)}
+    return [c for c in found if c]
 
 
 class DiffSides(NamedTuple):
@@ -538,6 +533,10 @@ class DiffSides(NamedTuple):
     def new(self) -> str | None:
         """The new side as `git show <rev>:path` takes it; None for the working tree."""
         return self.head if self.base and self.head else ("" if self.staged else None)
+
+    @property
+    def old(self) -> str:
+        return self.base or "HEAD"
 
 
 def _file_lines(repo: str, rev: str | None, path: str) -> list[str]:
@@ -557,10 +556,10 @@ def _file_lines(repo: str, rev: str | None, path: str) -> list[str]:
     return raw.decode("utf-8", "replace").split("\n")
 
 
-def _as_synced(graph, resolved: dict[str, tuple[str, set[str]]], changed, projects: dict[str, _Project],
+def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], changed, projects: dict[str, _Project],
                repo: str, sides: DiffSides) -> tuple[dict[tuple[str, str], list], set[str]]:
     """({(diff path, project id): its changes in the lines of the version that project holds}, the
-    paths whose version isn't known).
+    paths whose version isn't known). `symbols`: the graph's _file_symbols, by path.
 
     A diff's line numbers are those of its new side, while the graph's are those of the last sync --
     by default the last commit, so an uncommitted edit shifts every line below it. git says how
@@ -579,22 +578,25 @@ def _as_synced(graph, resolved: dict[str, tuple[str, set[str]]], changed, projec
             commit = pr.commit if pr and graph_path not in pr.dirty else None
             by_commit.setdefault(commit, []).append((path, pid))
     for commit, pairs in by_commit.items():
-        from_old = from_new = None
+        from_old = from_new = {}
         if commit:
             among = {"relative": True, "paths": sorted({p for p, _ in pairs})}
             try:
                 from_new = _hunks(git_diff(repo, commit, sides.head if sides.base else None, staged=sides.staged, **among))
-                if from_new:  # else the graph is at the new side: nothing to translate
-                    from_old = _hunks(git_diff(repo, commit, sides.base or "HEAD", **among))
+                if from_new:
+                    from_old = _hunks(git_diff(repo, commit, sides.old, **among))
             except (subprocess.CalledProcessError, OSError):
-                from_new = None  # a commit this clone doesn't have
+                commit = None  # a commit this clone doesn't have
         for path, pid in pairs:
-            if from_new is None:
-                if not _in_place(graph, resolved[path][0], pid, projects, _file_lines(repo, sides.new, path)):
-                    unsure.add(path)
-            elif path in from_new:
-                before = cache(partial(_file_lines, repo, commit, path))  # read once, and only for added lines
-                out[path, pid] = _translate(asked.get(path, []), from_old.get(path, []), from_new[path], before)
+            lines = _file_lines(repo, sides.new, path)
+            if not commit and not _in_place(graph, resolved[path][0], pid, projects, lines):
+                unsure.add(path)
+            hunks = asked.get(path, [])
+            # not in `from_new`: the graph holds the new side
+            to_old = from_old.get(path, []) if path in from_new else [h.reversed() for h in hunks]
+            starts = {s["lo"] for s in symbols(resolved[path][0])}
+            out[path, pid] = _translate(hunks, _Side(_file_lines(repo, sides.old, path), to_old, path, starts),
+                                        _Side(lines, from_new.get(path, []), path, starts))
     return out, unsure
 
 
@@ -604,7 +606,13 @@ def _in_place(graph, graph_path: str, pid: str, projects, lines: list[str]) -> b
     rows = graph.ro_query(
         f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids AND n.source IS NOT NULL RETURN n.id, n.source",
         {"ids": list(syms)}).result_set
-    return bool(rows) and all(src.strip() in "\n".join(lines[syms[i]["lo"] - 1:syms[i]["hi"]]) for i, src in rows)
+
+    def grew(s: dict) -> bool:  # goes on below its end
+        below = next((ln for ln in lines[s["hi"]:] if ln.strip()), "")
+        return _depth(below) > _depth(lines[s["lo"] - 1]) + 1
+
+    return bool(rows) and all(src.strip() in "\n".join(lines[syms[i]["lo"] - 1:syms[i]["hi"]])
+                              and not grew(syms[i]) for i, src in rows if src.strip())
 
 
 def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]] | None = None) -> list[dict]:
@@ -624,7 +632,7 @@ def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]
                  and not any(lo <= a and b <= hi for a, b in own)]
 
         def outside(change) -> bool:
-            if isinstance(change, _Added):
+            if isinstance(change, _Between):
                 return not any(_touches({"lo": lo, "hi": hi}, change) for lo, hi in inner)
             return _line_outside(max(change[0], s["lo"]), min(change[1], s["hi"]), inner)
 
@@ -675,10 +683,11 @@ def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[s
     mapped_paths: set[str] = set()
     ambiguous: dict[str, list[str]] = {}
     resolved = _resolve_paths(graph, changed, projects, repo)
-    synced, unsure = _as_synced(graph, resolved, changed, projects, repo, sides) if repo and sides else ({}, set())
+    symbols = cache(partial(_file_symbols, graph))
+    synced, unsure = _as_synced(graph, symbols, resolved, changed, projects, repo, sides) if repo and sides else ({}, set())
     for path, (graph_path, owners) in resolved.items():
         by_project: dict[str, list[dict]] = {}
-        for s in sorted(_file_symbols(graph, graph_path), key=lambda s: (s["lo"], s["id"])):
+        for s in sorted(symbols(graph_path), key=lambda s: (s["lo"], s["id"])):
             owner = _project_of(s["id"], pids)
             if owner in owners or not pids:  # no Project nodes: nothing to scope by
                 if any(_touches(s, c) for c in synced.get((path, owner), changed[path])):

@@ -809,8 +809,8 @@ def last():
 """
 
 
-def _behind(tmp_path, dirty=None, synced=None):
-    """(repo, commit, impact): a git repository with `m.py` committed and ingested -- `dirty`: its
+def _behind(tmp_path, dirty=None, synced=None, file="m.py"):
+    """(repo, commit, impact): a git repository with `file` committed and ingested -- `dirty`: its
     uncommitted text at the time -- and the changed symbols and report of a diff there."""
     from auryn.core import ingest
     from auryn.core.graph_client import GraphWriter
@@ -819,7 +819,7 @@ def _behind(tmp_path, dirty=None, synced=None):
     r.mkdir()
     for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
         subprocess.run(["git", "-C", str(r), *args], check=True)
-    (r / "m.py").write_text(synced or _SYNCED)
+    (r / file).write_text(synced or _SYNCED)
     commit = lambda: [subprocess.run(["git", "-C", str(r), *a], check=True)  # noqa: E731
                       for a in (["add", "-A"], ["commit", "-qm", "x"])]
     commit()
@@ -924,6 +924,29 @@ def test_impact_of_diff_leaves_out_what_changed_between_the_sync_and_the_diff(tm
     assert _names(report("HEAD~1", "HEAD")) == expected
 
 
+@pytest.mark.parametrize("since, edit, expected", [
+    (("def two():", "def two(x):"), ("    return one()\n", "    return one()\n    print(3)\n"), ["two"]),
+    (("def two():\n    return one()\n", "def two(x):\n    y = 1\n"), ("    y = 1\n", "    y = 2\n"), ["two"]),
+], ids=["grows", "rewritten"])
+def test_impact_of_diff_knows_a_function_by_its_name_when_its_signature_changed(tmp_path, monkeypatch, since, edit, expected):
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, since)
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(_edited(base, edit))
+    assert _names(report()) == expected
+
+
+def test_impact_of_diff_tells_a_new_function_from_one_with_the_same_lines(tmp_path, monkeypatch):
+    """git pairs equal lines: the last line of the function added here is the one that was in `one`."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    a = 1\n    b = 2\n")
+    base = "def one():\n    a = 1\n    b = 5\n"
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(base + "\n\ndef new():\n    c = 3\n    b = 2\n")
+    assert _names(report()) == []
+
+
 def test_impact_of_diff_does_not_take_an_edited_line_for_a_removals_place(tmp_path, monkeypatch):
     """A removal is placed at the line above it, which here is the one line the diff edits."""
     r, commit, report = _behind(tmp_path, synced="def one():\n    return 1\ndef gone():\n    return 2\ndef last():\n    return 3\n")
@@ -952,14 +975,88 @@ _DECORATED = _SYNCED.replace("def two():", "@cache\ndef two():")
     (_SYNCED, ("    def put", "    @retry(\n        times=3,\n    )\n    def put"), ["put"]),
     (_DECORATED, ("@cache\n", "@log\n@cache\n"), ["two"]),
     (_DECORATED, ("@cache\n", "@retry(\n    times=3,\n)\n@cache\n"), ["two"]),
+    (_SYNCED, ("def two():", "@cache\n# why\n\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(\n\n    times=3,\n)\ndef two():"), ["two"]),
+    (_SYNCED, ("\n\n\ndef two():", "\n\n@cache\ndef two():"), ["two"]),  # in the place of a blank line
+    (_SYNCED, ("    return one()\n\n", "    return one()\n    print(3)\n"), ["two"]),
+    (_DECORATED, ("@cache\n", "@log\n"), ["two"]),
+    (_SYNCED, ("def two():", "[1, 2]\ndef two():"), []),
     (_SYNCED, ("def two():", "SIZES = [\n    3,\n]\ndef two():"), []),
     (_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"), []),
 ], ids=["multi-line", "multi-line-closed-on-its-last-line", "multi-line-on-a-method", "above-a-decorator",
-        "multi-line-above-a-decorator", "a-list-above", "a-decorated-function-above"])
+        "multi-line-above-a-decorator", "above-a-comment", "multi-line-with-a-blank-line", "for-a-blank-line",
+        "body-for-a-blank-line", "changed", "a-list-expression-above", "a-list-above", "a-decorated-function-above"])
 def test_impact_of_diff_reads_a_decorator_added_above_a_function(tmp_path, monkeypatch, synced, edit, expected):
-    r, _commit, report = _behind(tmp_path, synced=synced)
+    r, commit, report = _behind(tmp_path, synced=synced)
     (r / "m.py").write_text(_edited(synced, edit))
     assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected
+    commit.sync()  # the graph is at the diff's new side, and holds `new` too
+    assert [n for n in _names(report("HEAD~1", "HEAD")) if n != "new"] == expected
+
+
+_RUST = "fn one(\n    x: i32,\n) -> i32 {\n    x\n}\n\nfn two() -> i32 {\n    one(1)\n}\n"
+_CPP = "class Box\n{\n    int One()\n    {\n        return 1;\n    }\n\n    int Two()\n    {\n        return One();\n    }\n};\n"
+
+
+@pytest.mark.parametrize("file, synced, edit, expected", [
+    ("m.rs", _RUST, ("fn two", "#[inline]\n#[allow(\n    dead_code,\n)]\nfn two"), ["two"]),
+    ("m.rs", _RUST, ("    x\n}\n", "    x\n}\n\nfn new() -> i32 {\n    5\n}\n"), []),
+    ("m.rs", _RUST, ("-> i32 {\n    x\n", "-> i32 {\n    let y = 1;\n    x\n"), ["one"]),
+    ("m.rs", _RUST, ("    one(1)\n", "    one(1)\n#[cfg(x)]\n    ;\n"), ["two"]),
+    ("m.cpp", _CPP, ("        return 1;\n", "#if DEBUG\n        Log();\n#endif\n        return 1;\n"), ["One"]),
+    ("m.cpp", _CPP, ("    int Two", "    int New()\n    {\n        return 5;\n    }\n\n    int Two"), ["Box"]),
+], ids=["rust-attribute", "rust-new-function", "rust-body", "rust-unindented", "cpp-directive", "cpp-new-method"])
+def test_impact_of_diff_reads_added_lines_of_a_language_with_braces(tmp_path, monkeypatch, file, synced, edit, expected):
+    r, _commit, report = _behind(tmp_path, synced=synced, file=file)
+    (r / file).write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+
+
+@pytest.mark.parametrize("path, line", [("m.cs", 2), ("m.py", 1)])
+def test_a_bracket_is_an_attribute_only_where_the_language_has_them(path, line):
+    """The line `[Obsolete]` adds above line 2 of the synced version."""
+    side = impact_mod._Side(["int x;", "[Obsolete]", "int Two()"], impact_mod._hunks("+++ b/m\n@@ -1,0 +2 @@\n+[Obsolete]")["m"], path, set())
+    assert side.change(2) == ((2, 2) if line == 2 else impact_mod._Between(1, 2))
+
+
+def test_impact_of_diff_leaves_a_decorator_to_a_function_the_graph_does_not_have(tmp_path, monkeypatch):
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"))
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(base.replace("@cache", "@log"))
+    assert _names(report()) == []
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["committed", "uncommitted"])
+def test_impact_of_diff_with_a_graph_of_the_new_side(tmp_path, monkeypatch, dirty):
+    """Review (#1258): a removed function was read as a change of the one above it."""
+    before = "def one():\n    return 1\ndef gone():\n    return 2\ndef last():\n    return 3\n"
+    r, commit, report = _behind(tmp_path, synced=before,
+                                dirty=_edited(before, ("def gone():\n    return 2\n", ""), ("return 3", "return 4")))
+    if not dirty:
+        commit()
+        commit.sync()
+    got = report() if dirty else report("HEAD~1", "HEAD")
+    assert _names(got) == ["last"]
+    assert not any("auryn sync" in f for f in got["flags"])
+
+
+def test_impact_of_diff_says_when_the_last_function_grew_since_an_uncommitted_sync(tmp_path, monkeypatch):
+    """Review (#1258): what the graph has is still in its place, but the function goes on below it."""
+    r, _commit, report = _behind(tmp_path, dirty="# note\n" + _SYNCED)
+    (r / "m.py").write_text("# note\n" + _SYNCED + "    print(1)\n")
+    assert report()["stale_files"] == ["m.py"]
+
+
+def test_impact_of_diff_reads_a_diff_with_joined_hunks(tmp_path, monkeypatch):
+    """Review (#1258): `diff.interHunkContext` joins hunks, with the lines between them."""
+    r, _commit, report = _behind(tmp_path)
+    subprocess.run(["git", "-C", str(r), "config", "diff.interHunkContext", "50"], check=True)
+    (r / "m.py").write_text(_edited(_SYNCED, ("return 1\n", "return 10\n"), ("return Box()", "return Box")))
+    assert _names(report()) == ["last", "one"]
 
 
 def test_impact_of_diff_reads_the_commit_of_the_last_sync(tmp_path, monkeypatch):
