@@ -332,7 +332,7 @@ def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_conn
     assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200
 
 
-def test_a_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
+def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
     """A visitor gets a fixed message; the database's own goes to the server log. So does a local viewer's user."""
     graph.query("CREATE (:Table {id: 'a'})")
     g = f"/api/graphs/{graph.name}"
