@@ -274,12 +274,10 @@ END ledger_pkg;
 ''', "compute_total_plsql", "ledger_pkg.compute_total_plsql", {})
 
 
-# Ingestor gaps, not stitch gaps -- the symbol has no tie to its file the stitch could follow, so a
-# line link falls back to the file:
-#   - Kotlin top-level functions hang off the package with no DEFINED_IN (Ruby and Swift callables carry
-#     their `file_path`, so a line link reaches them);
-#   - the C# fast pass records no line numbers.
-_LINE_FALLS_BACK_TO_FILE = {"kotlin", "csharp"}
+# An ingestor gap, not a stitch gap -- the symbol has no tie to its file the stitch could follow, so a line
+# link falls back to the file: Kotlin top-level functions hang off the package with no DEFINED_IN (Ruby, Swift
+# and C# callables carry their `file_path`, so a line link reaches them).
+_LINE_FALLS_BACK_TO_FILE = {"kotlin"}
 # The PL/SQL file ingestor writes no File node and no line numbers: only names resolve.
 _NO_FILE = {"plsql"}
 
