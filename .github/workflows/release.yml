@@ -171,7 +171,6 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
-          attestations: false
 
   # Real publish: on a GitHub Release, or manual dispatch with target=pypi.
   publish-pypi:
@@ -189,4 +188,3 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           skip-existing: true
-          attestations: false
