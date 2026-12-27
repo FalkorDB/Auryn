@@ -1664,7 +1664,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 path_refs.add(call.name)
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
         if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
-            for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
+            for scope in _lexical_scopes(call.name, cal.scope_id, call.path, cal.uses):
                 seen = [c for c in cands if c[1] == scope]
                 if seen:
                     return sorted(seen)[0][0], "Function", {}

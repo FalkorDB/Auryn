@@ -60,6 +60,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     _WRITE_BATCH,
     _WRITE_TIMEOUT_MS,
     COVERS,
+    SET_INNER,
     CoverageSnapshot,
     Span,
     _chunks,
@@ -294,6 +295,26 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
                for o in file_spans)
 
 
+def _holders(spans: dict[str, list[Span]]) -> dict[str, list[str]]:
+    """{id: the names of the functions defined inside it}, for the Rust functions that hold any.
+
+    A COVERS edge to such a function keeps them (`_inner`): when the test was recorded, their lines were
+    credited to them. An edge without a name is from before that function had a node, and may stand for
+    a run of it: an edit to it still selects the edge's test (`_changed_inside`)."""
+    out: dict[str, list[str]] = {}
+    for path, file_spans in spans.items():
+        if not path.endswith(".rs"):
+            continue
+        around: list[Span] = []
+        for s in sorted(file_spans, key=lambda s: (s.lo, -s.hi)):
+            around = [o for o in around if o.hi >= s.hi]
+            for o in around:
+                if (o.lo, o.hi) != (s.lo, s.hi):
+                    out.setdefault(o.id, []).append(s.name)
+            around.append(s)
+    return out
+
+
 # Rust's comments, strings and characters. One left open runs to the end of the file, so that no text
 # makes the search start over at each of its quotes.
 _RUST_TEXT = re.compile(
@@ -328,7 +349,8 @@ def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -
 
 def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
     """The function `outer` of a Rust file: its text (from the end of what precedes it, so with its
-    attributes and `pub`) with the functions `inner` cut out, and each one's text, first and last line.
+    attributes and `pub`, and with what else its first and last lines hold) with the functions `inner`
+    cut out, and each one's text, first and last line.
     None when one of them isn't found exactly once."""
     comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
     if any("/*" in c[2:] for c in comments):
@@ -348,17 +370,20 @@ def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[
     while begin and (depth or masked[begin - 1] not in "{};"):  # a brace in an attribute ends no item
         begin -= 1
         depth += {"]": 1, "[": -1}.get(masked[begin], 0)
+    first = begin + len(text[begin:]) - len(text[begin:].lstrip())
+    begin = min(begin, text.rfind("\n", 0, first) + 1)
+    end = text.find("\n", where[1])
     rest, at = [], begin
     for lo, hi in sorted(cuts):
         if lo < at:
             return None
         rest.append(text[at:lo])
         at = hi
-    return "\0".join([*rest, text[at:where[1]]]), parts
+    return "\0".join([*rest, text[at:] if end < 0 else text[at:end]]), parts
 
 
 def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: list[Span],
-                    new: str | None, old: str | None) -> dict[tuple[int, int], list[Span]]:
+                    new: str | None, old: str | None, dropped: set[tuple[Span, Span]]) -> dict[tuple[int, int], list[Span]]:
     """`hits` (changed lines -> the functions they touch) without each Rust function that only holds the
     one they are in: a registration function every test runs is not changed by an edit to a function
     written inside it (`cypher_fn!(.., fn labels(..) { .. })`).
@@ -368,14 +393,20 @@ def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: 
     text is the same on both sides with its inner functions cut out, and the changed lines are, in the
     new text, within one inner function whose text changed: that one is what they touch. An inner
     function no recorded test ran is not cut out: the coverage may be older than its node, and then the
-    tests that ran it are credited to the enclosing function."""
+    tests that ran it are credited to the enclosing function. So may some tests' coverage only: each
+    enclosing function left out goes in `dropped`, with the inner one, for those tests to be selected.
+
+    One flagged as run once per process, or as setup tests share, is never left out: the flag may be
+    from before the inner function had a node, and its own."""
     if new is None or old is None:
         return hits
     out = dict(hits)
     for outer in {s.id: s for hit in hits.values() for s in hit}.values():
         inside = [s for s in file_spans if _nested(s, (outer,))]
         inside = [s for s in inside if not _nested(s, inside)]
-        if not inside:
+        if not inside or graph.ro_query(
+                "MATCH (f:Entity {id: $id}) WHERE f._order_dependent = true OR f._order_scope IS NOT NULL RETURN 1",
+                {"id": outer.id}).result_set:
             continue
         ran = {r[0] for r in graph.ro_query(f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
                                             "RETURN DISTINCT f.id", {"ids": [s.id for s in inside]}).result_set}
@@ -388,6 +419,7 @@ def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: 
                      if first <= lo and hi <= last and text != was[1][name][0]]
             if len(found) == 1 and any(s.id == outer.id for s in hit):
                 out[(lo, hi)] = [s for s in hit if s.id not in (outer.id, found[0].id)] + found
+                dropped.add((outer, found[0]))
     return out
 
 
@@ -1014,6 +1046,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         # it has cases, whose edges were deleted to be rebuilt.
         fresh_ids = replaced | set(rebuilt)
         owners = _Owners(spans, modules)
+        holders = _holders(spans)
+        # an edge that stays, or is rebuilt from what it was, says what it said before
+        kept_inner = {(t, f): inner for t, f, inner in _rows(
+            graph, f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._inner",
+            sorted(holders) if len(replaced) < len(ids_of) else [], 100) if t in ids_of and t not in replaced}
+        marks: list = []
         batch: dict = {True: [], False: [], "cases": []}
 
         def flush(key, query, every=False):
@@ -1049,12 +1087,17 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                 batch[node_id in fresh_ids].extend([node_id, f] for f in sorted(ran))
             covered |= ran
             pairs += len(ran)
+            for f in ran & holders.keys():
+                if inner := kept_inner.get((node_id, f), holders[f]):
+                    marks.append([node_id, f, inner])
             flush(True, _ADD_COVERS[True])
             flush(False, _ADD_COVERS[False])
             flush("cases", _ADD_CASE_COVERS)
         flush(True, _ADD_COVERS[True], True)
         flush(False, _ADD_COVERS[False], True)
         flush("cases", _ADD_CASE_COVERS, True)
+        for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
+            writer.put(SET_INNER, {"pairs": chunk})
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -4196,6 +4239,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if rid in listed.unresolved:
                     select_direct_tests([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
+    dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
     # code no test reaches, in a file no coverage run measured: decided once every new test is
     # selected (a test file's new helper comes before its new tests, which run it already) --
     # (function id or None for the file's top-level code, its file, whether anything imports it)
@@ -4403,7 +4447,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
         if path.endswith(".rs"):
-            hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path))
+            hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
@@ -4475,35 +4519,45 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
+    # what a changed Rust function holds (functions written in its macro calls) depends on it: a test may
+    # have run only one of those, the enclosing function having run before the test was measured (a
+    # registration at start-up)
+    held: dict[str, list[Span]] = defaultdict(list)  # inner function -> the changed ones around it
+    affected = dict(changed_spans)
+    for s in changed_spans.values():
+        for i in spans.get(s.path) or () if s.path.endswith(".rs") else ():
+            if _nested(i, (s,)):
+                held[i.id].append(s)
+                affected[i.id] = i
     # code that runs once per process: its coverage names only the first test to reach it
     for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
-                               "RETURN n.id", ids):
-        if changed_spans[fid].path not in sel.run_all:  # once per file, not per function
-            sel.run_all.append(changed_spans[fid].path)
+                               "RETURN n.id", list(affected)):
+        if affected[fid].path not in sel.run_all:  # once per file, not per function
+            sel.run_all.append(affected[fid].path)
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
-                               "RETURN n.id, n._order_scope", ids))
+                               "RETURN n.id, n._order_scope", list(affected)))
     if scoped:
         all_ids = [tid for tids in _marked(graph, project) for tid in tids]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
-                    f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
+                    f"shares {affected[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
         covered.add(fid)
         sel.add(by_case(tids, kept, only), f"covers {changed_spans[fid].name}")
-    # a Rust function holding others (written in its macro calls): a test may have run only one of those,
-    # the enclosing function having run before the test was measured (a registration at start-up)
-    holder = {}
-    for s in changed_spans.values():
-        if s.path.endswith(".rs"):
-            holder.update({i.id: s for i in spans.get(s.path) or () if i.id not in changed_spans and _nested(i, (s,))})
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
-                                              "RETURN f.id, t.test_ids, t._cases, c._only", list(holder)):
-        covered.add(holder[fid].id)
-        sel.add(by_case(tids, kept, only), f"covers a function inside {holder[fid].name}")
+                                              "RETURN f.id, t.test_ids, t._cases, c._only", list(held)):
+        covered.update(s.id for s in held[fid])
+        if fid not in changed_spans:
+            sel.add(by_case(tids, kept, only), f"covers {affected[fid].name}, inside {held[fid][0].name}")
+    for outer, inner in sorted(dropped, key=lambda pair: (pair[0].id, pair[1].id)):
+        for tids, kept, only in graph.ro_query(
+                f"MATCH (t)-[c:{COVERS}]->(f:Entity {{id: $id}}) WHERE c._inner IS NULL OR NOT $name IN c._inner "
+                "RETURN t.test_ids, t._cases, c._only", {"id": outer.id, "name": inner.name}).result_set:
+            sel.add(by_case(tids, kept, only), f"covers {outer.name}, recorded before {inner.name} was measured apart")
     # a test whose coverage is taken per class (one server or fixture per class): an edit to any
     # of its methods changes that test
     in_test_class = dict(graph.ro_query(

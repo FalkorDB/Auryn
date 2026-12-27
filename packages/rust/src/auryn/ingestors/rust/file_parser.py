@@ -558,9 +558,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         parts = re.split(r"\s+as\s+", imported, maxsplit=1)
                         path = "::".join(part.strip() for part in parts[0].split("::"))
                         name = (parts[1] if len(parts) == 2 else path.rsplit("::", 1)[-1]).removeprefix("r#")
-                        if name in visible:
+                        if isinstance(visible.get(name), str):
                             previous_items.setdefault(name, visible[name])
                             visible[name] = path if not uncertain and proven_import(path) else ""
+                        elif name and name != "*" and not uncertain:
+                            # it says which of several functions of the name is meant; under another
+                            # name (`as`), that none of them is
+                            previous_items.setdefault(name, visible.get(name))
+                            visible[name] = (path,) if path.rsplit("::", 1)[-1] == name else ""
                 elif child.type in ("function_item", "const_item", "static_item"):
                     name = txt(fieldn(child, "name")).removeprefix("r#")
                     if name:
@@ -643,7 +648,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if call is not None and call.name:
                     if call.kind == "free":
                         target = visible.get(call.name.removeprefix("r#"))
-                        if target is not None:
+                        if isinstance(target, tuple):  # imported by a block `use`, with nothing to compete with
+                            call.path = target[0]
+                        elif target is not None:
                             call.kind = "block_import" if target else "indirect"
                             call.path = target or None
                     call.arg_count = _arg_count(fieldn(n, "arguments"))
@@ -680,15 +687,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 break
         return tokens[start]
 
-    def macro_function_ranges(macro) -> list[Range]:
-        """Where a macro call's arguments hold a named function with a body, in source order."""
+    def macro_function_ranges(macro) -> list[tuple[Range, tuple[int, ...]]]:
+        """Where a macro call's arguments hold a named function with a body, in source order, each with
+        the token trees it is in (their start bytes, outermost first)."""
         if (not _MACRO_FN_RE.search(source, macro.start_byte, macro.end_byte)
                 or txt(fieldn(macro, "macro")).rsplit("::", 1)[-1] in _TEMPLATE_MACROS):
             return []
-        found: list[Range] = []
-        pending = [c for c in macro.children if c.type == "token_tree"]
+        found: list[tuple[Range, tuple[int, ...]]] = []
+        pending = [(c, (c.start_byte,)) for c in macro.children if c.type == "token_tree"]
         while pending:
-            tokens = pending.pop().children
+            tree_node, trees = pending.pop()
+            tokens = tree_node.children
             code = [j for j, t in enumerate(tokens) if not t.type.endswith("_comment")]
             following = {j: tokens[k] for j, k in zip(code, code[1:])}  # the next token, comments aside
             called = {k: tokens[i] for i, j, k in zip(code, code[1:], code[2:]) if tokens[j].type == "!"}
@@ -705,18 +714,19 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if end is not None and first_token(tokens[end]) == "{":
                         if named:
                             first, last = macro_function_start(tokens, i), tokens[end]
-                            found.append(Range(first.start_point, last.end_point, first.start_byte, last.end_byte))
+                            found.append((Range(first.start_point, last.end_point, first.start_byte, last.end_byte),
+                                          trees))
                         i = end + 1
                         continue
                 elif kind == "token_tree" and not (i in called and txt(called[i]) in _TEMPLATE_MACROS):
-                    pending.append(tokens[i])
+                    pending.append((tokens[i], (*trees, tokens[i].start_byte)))
                 i += 1
-        return sorted(found, key=lambda r: r.start_byte)
+        return sorted(found, key=lambda f: f[0].start_byte)
 
     def macro_functions(body) -> tuple[list[tuple], dict[int, list[Range]]]:
         """(the functions written inside `body`'s macro calls: each one's `function_item` node and the names
-        the blocks around it and the same macro call define; their ranges by the macro call's start byte). Each is parsed as Rust from its own tokens, in place, so its
-        positions are the file's. One that doesn't parse as a plain function (the macro's own syntax in
+        defined around it; their ranges by the macro call's start byte). Each is parsed as Rust from its
+        own tokens, in place, so its positions are the file's. One that doesn't parse as a plain function (the macro's own syntax in
         its body, a method) gets no node and stays part of the enclosing function. So do two of one
         name (in two blocks): one id can't tell them apart, nor credit each with its own coverage."""
         by_macro: dict[int, list[Range]] = {}
@@ -732,7 +742,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             if n.type != "macro_invocation":
                 stack.extend(reversed(n.children))
                 continue
-            for where in macro_function_ranges(n):
+            for where, trees in macro_function_ranges(n):
                 parser = new_parser()
                 parser.included_ranges = [where]
                 items = [c for c in parser.parse(source).root_node.named_children
@@ -743,30 +753,49 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 params = fieldn(items[0], "parameters")
                 if inner is None or inner.has_error or params is None or parameters(params)[1] is not None:
                     continue
-                found.append((txt(fieldn(items[0], "name")), n, items[0], where))
+                found.append((txt(fieldn(items[0], "name")), n, items[0], where, trees))
         times = Counter(name.lower() for name, *_ in found)  # (an id has the name in lower case)
-        beside: dict[int, set[str]] = {}
-        for name, macro, *_ in found:
-            beside.setdefault(macro.start_byte, set()).add(name.removeprefix("r#"))
-        for name, macro, item, where in found:
+        # The names each token tree and each block defines. A macro called as a statement may leave its
+        # functions in the block, where the ones of its other calls see them; whether it does isn't
+        # known here, so a call of such a name stays unlinked rather than linked to the module's.
+        defined: dict[int, set[str]] = {}
+        blocks: dict[int, list[int]] = {}  # macro call -> the blocks that hold it
+        for name, macro, _item, _where, trees in found:
+            name = name.removeprefix("r#")
+            defined.setdefault(trees[-1], set()).add(name)
+            if macro.start_byte not in blocks:
+                blocks[macro.start_byte] = blocks_around(macro, body, defined)
+            holder = macro.parent.parent if macro.parent.type == "expression_statement" else macro.parent
+            if len(trees) == 1 and holder is not None and holder.type == "block":
+                defined[holder.start_byte].add(name)
+        for name, macro, item, where, trees in found:
             if times[name.lower()] == 1:
-                nodes.append((item, names_around(macro, body) | beside[macro.start_byte]))
+                nodes.append((item, frozenset().union(*(defined.get(at, ()) for at in
+                                                        (*trees, *blocks[macro.start_byte])))))
                 by_macro.setdefault(macro.start_byte, []).append(where)
         return nodes, by_macro
 
-    def names_around(macro, body) -> frozenset[str]:
-        """The names defined or imported by the blocks of `body` that hold the call `macro`."""
-        names = set()
+    def blocks_around(macro, body, defined: dict[int, set[str]]) -> list[int]:
+        """The blocks of `body` that hold the call `macro` (their start bytes); the names each defines or
+        imports go in `defined`, read once per block."""
+        out = []
         n = macro
         while n is not None and n != body:
             n = n.parent
-            for child in n.children if n is not None and n.type == "block" else ():
+            if n is None or n.type != "block":
+                continue
+            out.append(n.start_byte)
+            if n.start_byte in defined:
+                continue
+            names = defined[n.start_byte] = set()
+            for child in n.children:
                 if child.type == "use_declaration":
                     for path in _expand_use(fieldn(child, "argument")):
                         names.add(re.split(r"\s+as\s+|::", path)[-1].strip().removeprefix("r#"))
                 elif child.type in ("function_item", "const_item", "static_item"):
                     names.add(txt(fieldn(child, "name")).removeprefix("r#"))
-        return frozenset(names - {""})
+            names.discard("")
+        return out
 
     def count_macro_calls(body, own_functions: dict[int, list[Range]]) -> tuple[int, tuple[SourceRange, ...]]:
         """Count macro-internal call sites and record the ranges of unindexed nested functions.

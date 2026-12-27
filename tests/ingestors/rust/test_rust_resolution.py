@@ -2443,3 +2443,23 @@ def test_only_names_visible_at_a_macro_function_keep_its_calls_from_the_module()
     assert calls("fn helper() {} { reg!(fn f() { helper(); }); }") == []
     assert calls("{ fn helper() {} } reg!(fn f() { helper(); });") == ["helper()"]
     assert calls("{ reg!(fn helper() {}); } reg!(fn f() { helper(); });") == ["helper()"]
+    # another macro call of the same block, or of one around it, may leave its function there
+    assert calls("reg!(fn helper() {}); reg!(fn f() { helper(); });") == []
+    assert calls("reg!(fn helper() {}); { reg!(fn f() { helper(); }) }") == []
+    # two groups of one macro call are apart; a group sees what is around it
+    assert calls("m!({ fn helper() {} } { fn f() { helper(); } });") == ["helper()"]
+    assert calls("m!(fn helper() {} { fn f() { helper(); } });") == []
+
+
+def test_a_block_use_says_which_of_several_functions_a_bare_call_means():
+    def callee(body):
+        nodes, edges = _resolve({
+            "src/lib.rs": f"mod a;\npub fn helper() {{}}\npub fn outer() {{ {body} }}",
+            "src/a.rs": "pub fn helper() {}\npub fn other() {}"})
+        where = {n.key["id"]: n.properties["qualified_name"] for n in nodes if n.label == "Function"}
+        return [where[e.to_key["id"]].split("::", 1)[1] for e in edges if e.rel_type == "CALLS"]
+    assert callee("use crate::a::helper; helper();") == ["a::helper"]
+    assert callee("use crate::a::helper; { helper(); }") == ["a::helper"]
+    assert callee("{ use crate::a::helper; } helper();") == ["helper"]
+    assert callee("use crate::a::other as helper; helper();") == []
+    assert callee("use crate::a::helper; let helper = || (); helper();") == []

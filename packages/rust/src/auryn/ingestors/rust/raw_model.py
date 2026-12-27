@@ -46,7 +46,8 @@ class RawCall:
     "crate::model" for `crate::model::helper()`, "Store" for `Store::new()`). Lets resolution build
     a cross-repo qualified name and classify an unresolved call's origin (stdlib vs external) from
     the leading segment (ADR 0004) -- `qualifier` keeps only the immediate one. For a `block_import`
-    call, this is the full imported path, including the original name. None otherwise."""
+    call, this is the full imported path, including the original name; so for a `free` call of a name a
+    block's `use` imports. None otherwise."""
     arg_count: int | None = None
     """Number of arguments at the call site (the receiver is NOT counted, matching how method
     parameters exclude `self`). Rust has no overloading, so when the receiver's type is unknown this

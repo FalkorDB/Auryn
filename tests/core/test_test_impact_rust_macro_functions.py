@@ -195,3 +195,82 @@ def test_reading_text_left_open_takes_no_longer_than_its_length():
         started = time.process_time()
         test_impact._rust_parts("fn f() { " + part * 30_000, "f", ["g"])
         assert time.process_time() - started < 2, part
+
+
+def _forget(graph, name="labels"):
+    """As if `name` had no node yet, while coverage is recorded."""
+    graph.query("MATCH (f {name: $n}) SET f._lo = f.line_start, f.line_start = 0", {"n": name})
+
+
+def _known(graph, name="labels"):
+    graph.query("MATCH (f {name: $n}) SET f.line_start = f._lo", {"n": name})
+
+
+def test_a_test_not_recorded_again_since_the_node_exists_is_still_selected(graph, repo):
+    both = {"flow/a.py": _COVERAGE["flow/a.py"], "flow/b.py": _COVERAGE["flow/a.py"]}
+    _forget(graph)
+    test_impact.ingest_coverage(graph, both, source_root=str(repo))
+    _known(graph)
+    edit = _OLD.replace("x = 1", "x = 2")
+    test_impact.ingest_coverage(graph, {"flow/a.py": both["flow/a.py"]}, source_root=str(repo))
+    assert _select(graph, repo, 4, 4, edit) == {"flow/a.py", "flow/b.py"}
+    # a failed run adds to what the test covered before: that is still from before the node
+    test_impact.ingest_coverage(graph, {"flow/b.py": {_PATH: _START_UP}}, source_root=str(repo), failed=["flow/b.py"])
+    graph.query("MATCH (t) WHERE t.last_failed SET t.last_failed = false")
+    assert _select(graph, repo, 4, 4, edit) == {"flow/a.py", "flow/b.py"}
+    test_impact.ingest_coverage(graph, {"flow/b.py": {_PATH: _START_UP}}, source_root=str(repo))
+    assert _select(graph, repo, 4, 4, edit) == {"flow/a.py"}
+
+
+def test_a_resync_keeps_which_functions_were_measured_apart(graph, repo):
+    test_impact.ingest_coverage(graph, _COVERAGE, source_root=str(repo))
+    (repo / _PATH).write_text("// a line above\n" + _OLD)
+    ingest.ingest_directory(GraphWriter(graph), str(repo), project_name="proj", deep="off", embed="off")
+    old, new = "// a line above\n" + _OLD, "// a line above\n" + _OLD.replace("x = 1", "x = 2")
+    assert _select(graph, repo, 5, 5, new, old=old) == {"flow/a.py"}
+
+
+def test_a_shared_setup_flag_counts_for_the_functions_around_and_inside(graph, repo):
+    def run_all(lo, new):
+        (repo / _PATH).write_text(new)
+        return test_impact.select_tests(graph, {_PATH: [(lo, lo)]}, source_root=str(repo),
+                                        old_root={_PATH: _OLD}.get, test_list=list(_COVERAGE)).run_all
+    test_impact.ingest_coverage(graph, _COVERAGE, source_root=str(repo))
+    outside, inside = _OLD.replace("done()", "finish()"), _OLD.replace("x = 1", "x = 2")
+    assert run_all(9, outside) == [] and run_all(4, inside) == []
+    graph.query("MATCH (f {name: 'labels'}) SET f._order_dependent = true")
+    assert run_all(9, outside) == [_PATH]
+    # on the enclosing function, it may be from before the inner one had a node
+    graph.query("MATCH (f {name: 'labels'}) REMOVE f._order_dependent")
+    graph.query("MATCH (f {name: 'register'}) SET f._order_dependent = true")
+    assert run_all(4, inside) == [_PATH]
+
+
+def test_an_enclosing_function_run_only_through_a_changed_inner_one_is_covered(graph, repo):
+    test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {4, 5}}}, source_root=str(repo))
+    (repo / _PATH).write_text(_OLD.replace("x = 1", "x = 2").replace("done()", "finish()"))
+    sel = test_impact.select_tests(graph, {_PATH: [(4, 4), (9, 9)]}, source_root=str(repo),
+                                   old_root={_PATH: _OLD}.get, test_list=list(_COVERAGE))
+    assert set(sel.tests) == {"flow/a.py"} and not sel.uncovered
+
+
+def test_code_sharing_the_enclosing_functions_first_or_last_line_is_not_the_inner_ones(graph, tmp_path):
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True)
+    old = "static Y: u32 = 1; pub fn register() {\n    observe(X);\n    reg!(fn inner() {\n        work(); }); } static X: u32 = 1;\n"
+    (root / _PATH).write_text(old)
+    (root / "flow").mkdir()
+    for t in _COVERAGE:
+        (root / t).write_text("import env\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {1, 2, 4}}, "flow/b.py": {_PATH: {1, 2}}},
+                                source_root=str(root))
+    edit = old.replace("work()", "changed()")
+    assert _select(graph, root, 4, 4, edit, old=old) == {"flow/a.py"}
+    assert _select(graph, root, 4, 4, edit.replace("X: u32 = 1", "X: u32 = 2"), old=old) == {"flow/a.py", "flow/b.py"}
+
+
+def test_a_line_shared_with_an_inner_function_loses_no_test_of_the_enclosing_one(graph, repo):
+    """`cypher_fn!(funcs, "sin", fn sin(_, args) { Ok(1) });`: a run of the line is credited to `sin`."""
+    test_impact.ingest_coverage(graph, {"flow/a.py": {_PATH: {8}}, "flow/b.py": {_PATH: {9}}}, source_root=str(repo))
+    assert _select(graph, repo, 9, 9, _OLD.replace("done()", "finish()")) == {"flow/a.py", "flow/b.py"}
