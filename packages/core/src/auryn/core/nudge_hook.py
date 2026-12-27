@@ -366,7 +366,7 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
     if not used_auryn and (terms is None or not (terms[0] or terms[1])):
         return ""  # not a search, or nothing to look up: touch no state
 
-    session = str(payload.get("session_id") or "unknown")
+    session = str(payload.get("session_id") or payload.get("conversation_id") or "unknown")
     agent = str(payload.get("agent_id") or "main")
     cwd = event_cwd(payload)
     with _session_state(session) as state:

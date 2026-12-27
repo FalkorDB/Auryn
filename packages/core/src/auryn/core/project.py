@@ -33,8 +33,9 @@ def enter_editor_workspace() -> None:
     """Move an MCP server Cursor started into the open project. Cursor starts servers in the user's
     home folder and names the open folders, joined by commas, in ``WORKSPACE_FOLDER_PATHS``. Without
     this, "the current repository" was the whole home folder."""
-    folders = os.environ.get("WORKSPACE_FOLDER_PATHS") or ""
-    for folder in (folders, folders.split(",")[0]):  # one folder's own name may hold a comma
+    parts = (os.environ.get("WORKSPACE_FOLDER_PATHS") or "").split(",")
+    for n in range(len(parts), 0, -1):  # the first folder's own name may hold a comma: longest match first
+        folder = ",".join(parts[:n])
         if folder and os.path.isdir(folder):
             os.chdir(folder)
             os.environ[_CLAUDE_PROJECT_DIR] = folder

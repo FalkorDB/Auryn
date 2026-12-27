@@ -612,6 +612,23 @@ def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path, reins
     assert load_config().agents == () and not hooks_file.exists()
 
 
+@pytest.mark.parametrize("now", [None, "other-profile"])
+def test_codex_uninstall_removes_the_server_from_the_profile_it_installed_into(tmp_path, monkeypatch, now):
+    from auryn.core.agents import CodexCli
+
+    homes = []
+
+    def run(cmd):
+        homes.append(os.environ.get("CODEX_HOME"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    codex = CodexCli(run=run, binary="codex")
+    reg = codex.register(["PY", "-m", "auryn", "mcp"])
+    monkeypatch.setenv("CODEX_HOME", now) if now else monkeypatch.delenv("CODEX_HOME")
+    codex.deregister(reg)
+    assert homes[-1] == str(tmp_path / "codex-home") and os.environ.get("CODEX_HOME") == now
+
+
 def test_codex_keeps_the_recorded_hooks_file_when_a_refresh_fails(tmp_path, monkeypatch):
     from auryn.core.app_config import Config, save_config
 
@@ -967,6 +984,20 @@ def test_cursor_register_adds_the_skill_and_hooks_and_deregister_removes_them(tm
 
     cu.deregister(reg)
     assert json.loads((home / "hooks.json").read_text()) == theirs and not skill.exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_cursor_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch, platform):
+    from auryn.core import agents, session_hook
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(session_hook.sys, "platform", platform)
+    cu = agents.cursor_adapter()
+    reg = cu.register(["/py", "-m", "auryn", "mcp"])
+    path = tmp_path / ".cursor" / "hooks.json"
+    path.write_text(path.read_text() + "// broken")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        cu.deregister(reg)
 
 
 def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):

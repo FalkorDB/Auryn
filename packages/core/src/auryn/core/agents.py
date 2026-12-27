@@ -267,6 +267,22 @@ def _codex_app_binaries() -> list[Path]:
     return [apps / inside for apps in (Path("/Applications"), Path.home() / "Applications")]
 
 
+@contextlib.contextmanager
+def _codex_home(hooks_file: str | None):
+    """Point the `codex` CLI at the profile whose hooks file install recorded, if any: CODEX_HOME may
+    name another one by the time of the uninstall."""
+    before = os.environ.get("CODEX_HOME")
+    if hooks_file:
+        os.environ["CODEX_HOME"] = str(Path(hooks_file).parent)
+    try:
+        yield
+    finally:
+        if before is not None:
+            os.environ["CODEX_HOME"] = before
+        elif hooks_file:
+            del os.environ["CODEX_HOME"]
+
+
 class CodexCli:
     """OpenAI Codex integration, shared by the Codex CLI and the desktop app (both read ~/.codex).
     The MCP server goes through `codex mcp`: Codex keeps servers in TOML (~/.codex/config.toml), and
@@ -356,7 +372,8 @@ class CodexCli:
         """Reverse a register(): remove the MCP server, the skill and the hooks. Best-effort and
         idempotent. The files need no CLI, so they go even when Codex itself is gone."""
         try:
-            self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
+            with _codex_home(reg.config_path):
+                self._run([self._bin() or "codex", "mcp", "remove", reg.server_name])
         finally:
             if reg.skill_path:
                 _remove_skill(Path(reg.skill_path))
@@ -525,7 +542,8 @@ class HookedMcpAgent(McpConfigAgent):
             else:
                 path.unlink()
         except (RuntimeError, OSError) as e:
-            if b"-m auryn hook " in path.read_bytes():  # raises too when the file can't be read
+            # The PowerShell form quotes each word. Raises too when the file can't be read.
+            if b"-m auryn hook " in path.read_bytes().replace(b"'", b""):
                 raise
             logger.warning("Skipped removing the %s session hooks (%s): %s", self.name, path, e)
 

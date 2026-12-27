@@ -40,7 +40,7 @@ def test_graph_name_for_repo_strips_git_and_sanitizes():
 
 
 @pytest.mark.parametrize("folders, expected", [
-    ("{a}", "a"), ("{a},{b}", "a"), ("{c}", "c,d"), ("", None), ("/no/such/folder", None)])
+    ("{a}", "a"), ("{a},{b}", "a"), ("{c}", "c,d"), ("{c},{b}", "c,d"), ("", None), ("/no/such/folder", None)])
 def test_cursors_open_folder_becomes_the_project(tmp_path, monkeypatch, folders, expected):
     # Cursor starts MCP servers in the home folder: "." must not mean the home folder.
     home = tmp_path / "home"

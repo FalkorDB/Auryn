@@ -328,6 +328,9 @@ def copilot_hooks(server_command: list[str]) -> dict:
     }
 
 
+_POWERSHELL = "try { & "  # how our command for Cursor on Windows starts
+
+
 def cursor_hooks(server_command: list[str]) -> dict:
     """The entries `auryn install` puts in ~/.cursor/hooks.json, by event."""
     import shlex
@@ -337,7 +340,9 @@ def cursor_hooks(server_command: list[str]) -> dict:
     def entry(args: tuple[str, ...], timeout: int) -> dict:
         cmd = hook_command(server_command, args + ("--agent", "cursor"))
         if sys.platform == "win32":  # Cursor runs it in PowerShell
-            return {"command": "& " + " ".join("'" + a.replace("'", "''") + "'" for a in cmd), "timeout": timeout}
+            quoted = " ".join("'" + a.replace("'", "''") + "'" for a in cmd)
+            return {"command": f"{_POWERSHELL}{quoted} }} catch {{ }}; if ($LASTEXITCODE -ne 0) {{ '{{}}' }}; exit 0",
+                    "timeout": timeout}
         return {"command": shlex.join(cmd) + " || echo '{}'", "timeout": timeout}
 
     return {
@@ -374,7 +379,7 @@ def _is_our_command(command) -> bool:
     from pathlib import Path
 
     try:
-        toks = shlex.split(str(command).removeprefix("& "))  # PowerShell's call operator
+        toks = shlex.split(str(command).removeprefix(_POWERSHELL))
     except ValueError:
         return False
     # console-script form: `<.../>auryn hook <event>` as the program + its args.

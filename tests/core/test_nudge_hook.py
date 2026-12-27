@@ -309,6 +309,15 @@ def test_cursor_that_used_the_graph_is_not_nudged(indexed):
         _cursor_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="cursor") == ""
 
 
+def test_cursor_chats_are_told_apart_without_a_session_id(indexed):
+    repo, provider = indexed
+    for chat in ("one", "two"):
+        event = {**_cursor_event(repo, "Grep", {"pattern": "sanitize_label"}), "conversation_id": chat}
+        del event["session_id"]
+        assert nudge_hook.pre_tool_use(event, graph_provider=provider, agent="cursor")
+        assert nudge_hook.pre_tool_use(event, graph_provider=provider, agent="cursor") == ""
+
+
 def test_the_nudge_works_without_fcntl(indexed, monkeypatch):
     # Native Windows has no fcntl; the hint used to vanish there.
     repo, provider = indexed

@@ -398,5 +398,8 @@ def test_the_cursor_commands_are_recognized_as_ours(monkeypatch, platform):
     monkeypatch.setattr(session_hook.sys, "platform", platform)
     data = {"version": 1, "hooks": session_hook.cursor_hooks(["C:/it's here/python.exe", "-m", "auryn", "mcp"])}
     data["hooks"]["preToolUse"].insert(0, {"command": "echo auryn hook pre-tool-use"})
+    if platform == "win32":  # whatever happens to Auryn, Cursor gets its JSON
+        assert all(es[-1]["command"].endswith("catch { }; if ($LASTEXITCODE -ne 0) { '{}' }; exit 0")
+                   for es in data["hooks"].values())
     assert session_hook.remove_flat(data)
     assert data["hooks"] == {"preToolUse": [{"command": "echo auryn hook pre-tool-use"}]}
