@@ -23,6 +23,7 @@ gets nothing.
 Codex runs the same hook from ~/.codex/hooks.json, as `hook pre-tool-use --agent codex`: its shell
 calls arrive as `Bash` and its MCP calls as `mcp__auryn__*`, so only the wording differs (see session_hook._ask_note).
 Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`; there our tools are `auryn-*`.
+Cursor runs it from ~/.cursor/hooks.json with `--agent cursor`; there they are `MCP:<tool>`, and the shell is `Shell`.
 """
 
 from __future__ import annotations
@@ -42,6 +43,9 @@ HOOK_ARGS = ("hook", "pre-tool-use")
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
 CODEX_MATCHER = "Bash|mcp__auryn__.*"
 COPILOT_MATCHER = "Grep|Glob|Bash|auryn-.*"
+# Cursor names an MCP tool without its server, so ours are listed: the ones that answer from the graph.
+CURSOR_GRAPH_TOOLS = ("ask", "locate", "related", "search_code", "get_entities", "path_between", "run_cypher")
+CURSOR_MATCHER = f"^(Grep|Shell|MCP:({'|'.join(CURSOR_GRAPH_TOOLS)}))$"
 # The default tool surface: find a node, then explore its connections, then hydrate ids.
 _TOOLS_LOAD = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
 MAX_NUDGES_PER_SESSION = 2
@@ -377,25 +381,48 @@ def pre_tool_use(payload, *, graph_provider=None, budget_s: float = TIME_BUDGET_
         return ""
 
 
+def _registry_stamp() -> int:
+    """When ~/.auryn/config.toml was last written, 0 when there is none. An index writes it as its last
+    step, to register the repo."""
+    from auryn.core.home import config_path
+
+    try:
+        return config_path().stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None) -> str:
     if not isinstance(payload, dict):
         return ""
     tool, tool_input = payload.get("tool_name"), payload.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return ""
-    used_auryn = tool.startswith("auryn-" if product == "copilot" else "mcp__auryn__")
+    from auryn.core.session_hook import event_cwd, meant_for_claude
+
+    if meant_for_claude(payload, product):
+        return ""
+    if product == "cursor":
+        used_auryn = tool.removeprefix("MCP:") in CURSOR_GRAPH_TOOLS
+        tool = "Bash" if tool == "Shell" else tool
+        tool_input = {"path": tool_input.get("file_path"), **tool_input}
+    else:
+        used_auryn = tool.startswith("auryn-" if product == "copilot" else "mcp__auryn__")
     terms = None if used_auryn else search_terms(tool, tool_input)
     if not used_auryn and (terms is None or not (terms[0] or terms[1])):
         return ""  # not a search, or nothing to look up: touch no state
 
-    session = str(payload.get("session_id") or "unknown")
+    session = str(payload.get("session_id") or payload.get("conversation_id") or "unknown")
     agent = str(payload.get("agent_id") or "main")
-    cwd = Path(str(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
+    cwd = event_cwd(payload)
     with _session_state(session) as state:
         me = state["agents"].setdefault(agent, {"nudged": False, "tries": 0, "used": False})
         if used_auryn:
             me["used"] = True
             return ""
+        registry = _registry_stamp()
+        if state.get("graph") == "" and state.get("registry") != registry:
+            del state["graph"]  # there was no graph, and an index has ended since: look again
         if (me["used"] or me["nudged"] or me["tries"] >= MAX_TRIES_PER_AGENT
                 or state["nudges"] >= MAX_NUDGES_PER_SESSION or state.get("graph") == ""):
             return ""
@@ -403,6 +430,7 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
             from auryn.core.session_hook import graph_name_for
 
             state["graph"] = graph_name_for(cwd) or ""
+            state["registry"] = registry
             state["cwd"] = str(cwd)
         if not state["graph"]:
             return ""
@@ -433,12 +461,14 @@ def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None)
 
 def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook pre-tool-use`: prints at most one JSON line, always exits 0."""
+    from auryn.core.session_hook import no_context, parse_event
+
     try:
-        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-        payload = json.loads(raw) if raw.strip() else None
+        payload = parse_event(sys.stdin.read() if not sys.stdin.isatty() else "")
     except Exception:
         payload = None
-    out = pre_tool_use(payload, agent=agent)
+
+    out = pre_tool_use(payload, agent=agent) or no_context(agent)
     if out:
         with contextlib.suppress(Exception):
             sys.stdout.write(out + "\n")
