@@ -503,7 +503,7 @@ class _Progress:
 
 def progress_line(done: int, total: int, elapsed: float, what: str = "tests") -> str:
     left = elapsed / done * (total - done) if done else 0
-    step = "coverage" if what == "tests" else "building"
+    step = "coverage" if what in ("tests", "test classes") else "building"
     return (f"  {step}: {done:,} of {total:,} {what} ({100 * done // max(total, 1)}%), "
             f"{_duration(elapsed)} so far, about {_duration(left)} left")
 
@@ -2259,7 +2259,15 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             res = _sh([dotnet, "exec", tools.instrument, repo_root, manifest, backups, *folders], cwd, env, None)
             if res.returncode != 0:
                 raise ValueError(f"instrumenting the test assemblies failed: {_tail(res.stderr or res.stdout)}")
-            log(f"  {res.stdout.strip()}")
+            summary, _, names = res.stdout.strip().partition("\ninstrumented: ")
+            log(f"  {summary}")
+            done = set(names.split())
+            # a repository library the tests run with no probe in it: no change to it would select them
+            missing = sorted({a for app in apps for a in dotnet_tools.project_assemblies(app.path)} - done)
+            if missing:
+                raise ValueError(f"no debug symbols with sources in the repository in {', '.join(missing[:5])}"
+                                 f"{' and more' if len(missing) > 5 else ''}: build the projects with symbols "
+                                 "(a .pdb; not DebugType=none)")
             docs, probes = dotnet_tools.load_manifest(manifest)
             if not probes:  # every class would pass with nothing recorded: no test would ever be selected
                 raise ValueError("no method of the test applications has debug symbols with sources in the "
@@ -2277,7 +2285,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
     """The test classes of every application, by runner id, and those to run (`want`)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
-    work: list[tuple[int, str, str]] = []      # (app, class, runner id)
+    work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
     unplaced: list[str] = []
     for k, app in enumerate(apps):
         # every test the project has, its own filter aside: one it filters out here (a platform's)
@@ -2295,7 +2303,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
                 continue
             listed.setdefault(rid, set()).update(methods)
             if r.want(rid):
-                work.append((k, cls, rid))
+                work.append((k, cls, rid, frozenset(methods)))
     if unplaced:  # their tests would never be selected
         raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
                          f"e.g. {unplaced[0]}")
@@ -2307,7 +2315,7 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
     hooks = os.pathsep.join(filter(None, [tools.tracker, env.get("DOTNET_STARTUP_HOOKS")]))
 
     def one(item):
-        n, (k, cls, rid) = item
+        n, (k, cls, rid, methods) = item
         app = apps[k]
         folder = os.path.join(tmp, f"c{n}")
         os.makedirs(folder)
@@ -2324,20 +2332,23 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
         secs = time.monotonic() - start
         report = os.path.join(folder, "junit.xml")
         outcomes = dotnet_tools.read_junit(report) if os.path.exists(report) else None
-        return k, rid, dotnet_tools.read_hits(folder), outcomes, code, text, secs
+        # every test this application lists of the class ran here (another application's run of
+        # one doesn't stand for this one's: a linked class may run other code in each)
+        whole = outcomes is not None and not (methods - outcomes.ran) and not outcomes.skipped
+        return k, rid, dotnet_tools.read_hits(folder), outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
     measured: dict[str, float] = {}
     by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
-    for k, rid, hits, outcomes, code, text, secs in results:
-        by_id[rid].append((k, hits, outcomes, code, text, secs))
+    for k, rid, hits, outcomes, code, text, secs, whole in results:
+        by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
     failed = blind = 0
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
         skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
         bad = False
-        for k, hits, outcomes, code, text, secs in runs:
+        for k, hits, outcomes, code, text, secs, _ in runs:
             if hits is not None:
                 for path, ls in dotnet_tools.lines_of(hits, docs, probes).items():
                     lines.setdefault(path, set()).update(ls)
@@ -2356,12 +2367,12 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
         if bad:
             out.failed.append(rid)
             failed += 1
-        elif all(code == 0 for _, _, _, code, _, _ in runs):
+        elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(s for *_, s in runs)
         if not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran or skipped:  # some ran: those that didn't (a platform's, a skip) may elsewhere
-            out.unmeasured.append(rid)
+        elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):
+            out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)

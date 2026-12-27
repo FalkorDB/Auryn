@@ -2344,6 +2344,24 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
                       '</testsuite></testsuites>')
     got = dotnet_tools.read_junit(str(report))
     assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
+    report.write_text('<testsuites><testsuite name="t"><testcase name="N.ATest.One"')  # cut short
+    assert dotnet_tools.read_junit(str(report)) is None
+    # a test named otherwise (a DisplayName) has no class: refused, not dropped
+    with pytest.raises(ValueError, match="DisplayName"):
+        dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n")
+
+
+def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):
+    from auryn.core import dotnet_tools
+    (tmp_path / "App.deps.json").write_text(json.dumps({
+        "targets": {".NETCoreApp,Version=v8.0": {
+            "App/1.0.0": {"runtime": {"App.dll": {}}},
+            "Lib/1.0.0": {"runtime": {"lib/Lib.dll": {}}},
+            "xunit.v3.core/4.0.1": {"runtime": {"lib/net8.0/xunit.v3.core.dll": {}}}}},
+        "libraries": {"App/1.0.0": {"type": "project"}, "Lib/1.0.0": {"type": "project"},
+                      "xunit.v3.core/4.0.1": {"type": "package"}}}))
+    assert dotnet_tools.project_assemblies(str(tmp_path / "App.dll")) == {"App.dll", "Lib.dll"}
+    assert dotnet_tools.project_assemblies(str(tmp_path / "Missing.dll")) == set()
 
 
 def test_dotnet_runner_needs_its_projects(tmp_path):

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -146,8 +147,9 @@ def parse_listing(text: str) -> dict[str, set[str]]:
         if not line.startswith("  ") or line.startswith("   ") or not line.strip():
             continue
         got = test_name(line)
-        if got:
-            out.setdefault(got[0], set()).add(got[1])
+        if not got:  # its class unknown, it could never be selected
+            raise ValueError(f"test `{line.strip()}` isn't named Class.Method (a custom DisplayName?): not supported")
+        out.setdefault(got[0], set()).add(got[1])
     return out
 
 
@@ -159,10 +161,14 @@ class Outcomes:
     secs: float
 
 
-def read_junit(path: str) -> Outcomes:
+def read_junit(path: str) -> Outcomes | None:
     """A JUnit XML report's methods by outcome (xUnit's --report-xunit-junit)."""
     out = Outcomes(set(), set(), set(), 0.0)
-    for case in ET.parse(path).getroot().iter("testcase"):
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:  # cut short (a timeout, a crash): no report
+        return None
+    for case in root.iter("testcase"):
         got = test_name(case.get("name") or "", case.get("classname"))
         if not got:
             continue
@@ -178,6 +184,23 @@ def read_junit(path: str) -> Outcomes:
         if case.find("failure") is not None or case.find("error") is not None:
             out.failed.add(method)
     return out  # (a theory with a case skipped and one run is in both)
+
+
+def project_assemblies(app_path: str) -> set[str]:
+    """The assemblies (file names) a test application's projects build: the application's and those
+    of its project references, by its `.deps.json` (libraries of type `project`)."""
+    try:
+        with open(os.path.splitext(app_path)[0] + ".deps.json", encoding="utf-8-sig") as fh:
+            deps = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    projects = {k for k, v in (deps.get("libraries") or {}).items() if (v or {}).get("type") == "project"}
+    out: set[str] = set()
+    for libs in (deps.get("targets") or {}).values():
+        for key, lib in (libs or {}).items():
+            if key in projects:
+                out |= {posixpath.basename(f) for f in ((lib or {}).get("runtime") or {})}
+    return out
 
 
 def load_manifest(path: str) -> tuple[list[str], list[list[int]]]:

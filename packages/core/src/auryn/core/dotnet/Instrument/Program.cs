@@ -113,6 +113,9 @@ internal static class Program
             w.Write("]}");
         }
         Console.WriteLine($"instrumented {instrumented} assemblies ({copied} copies), {probes.Count} methods");
+        // which, for the caller to check the test applications' own project references against
+        Console.WriteLine("instrumented: " + string.Join(" ", done.Values.Where(f => f != null)
+            .Select(Path.GetFileName).Distinct().OrderBy(f => f, StringComparer.Ordinal)));
         return 0;
     }
 

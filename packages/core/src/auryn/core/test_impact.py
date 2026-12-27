@@ -1872,6 +1872,7 @@ class TestList:
         # a Go id names its package's folder, not a file
         self.go_dirs = {os.path.dirname(p) or "." for p in spans if p.endswith(".go")}
         path_of = {s.id: s.path for ss in spans.values() for s in ss}
+        classes: dict[str, set[str]] = defaultdict(set)  # C# class node -> its runner ids
         for rid in self.ids:
             where = rid.split("::", 1)[0]
             self.by_file[where].add(rid)
@@ -1887,6 +1888,12 @@ class TestList:
                 self.suffixes.add(os.path.splitext(path_of[node])[1])
             elif where.endswith(_CLASS_LEVEL):  # a C# test is its class: no span, nor module
                 self.suffixes.add(os.path.splitext(where)[1])
+                classes[node].add(rid)
+        # a partial class is in each file declaring a part of it, not only the one naming its id
+        for cid, path in _rows(resolver.graph, "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:DEFINED_IN]->(f:File) "
+                                               "RETURN c.id, coalesce(f.path, f.file_path)", list(classes)):
+            if path:
+                self.by_file[path] |= classes[cid]
 
     def covers(self, path: str) -> bool:
         """Whether the list speaks for this file's language: a repository with several runners may
