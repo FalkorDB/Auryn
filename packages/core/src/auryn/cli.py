@@ -2145,8 +2145,8 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
               help="With --json, also: known_ids (every test id the graph knows, whole: "
                    "those a runner's list marked too; known_tests may count a parametrized test by its "
                    "cases, so the two can differ), failing_ids (those whose last recorded run failed; "
-                   "kept per test function, so a test method inherited by several classes is listed under "
-                   "all its ids when one failed, as 'failed last run' selects it) and graph_nodes / "
+                   "kept per test id, so of a test method inherited by several classes only the classes "
+                   "whose run failed) and graph_nodes / "
                    "graph_edges (the graph's size). For a post-merge check that compares a full run with "
                    "this selection.")
 @click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
@@ -2354,13 +2354,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
         rows, units, failing = [], {}, set()
-        for tid, ids, secs, kept, failed in graph.ro_query(
+        for tid, ids, secs, kept, failed, fids in graph.ro_query(
                 "MATCH (t:Entity) WHERE t.is_test = true "
-                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed").result_set:
+                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed, t._failed_ids").result_set:
             if test_impact.in_project(tid, project):
                 rows.append((ids, secs))
-                if failed:
-                    failing.update(ids or ())
+                if failed:  # by id: a sibling class of an inherited test that failed passed
+                    failing.update(test_impact.failing_ids(ids, fids))
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())

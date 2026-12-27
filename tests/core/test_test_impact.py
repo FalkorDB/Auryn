@@ -4035,3 +4035,83 @@ def test_coverage_of_unchanged_files_survives_a_csharp_commit_resync(graph, tmp_
     assert seen == [{"Lib/Calc.cs"}]
     assert "COVERS" not in deleted  # not deleted for the snapshot to write back
     assert _covers(graph) == before
+
+
+# -- the outcome of an inherited test, per class (#1328) -----------------------------------------
+ABSTRACT_TESTS = TESTS + '''
+
+class Contract:
+    def test_contract(self):
+        assert area(1, 1) == 2
+
+
+class TestCircle(Contract):
+    pass
+
+
+class TestSquare(Contract):
+    pass
+'''
+
+
+def test_an_abstract_bases_test_keeps_an_outcome_per_class_that_runs_it(graph, tmp_path):
+    """A test of an abstract base (xUnit, NUnit and MSTest run one under each concrete class, as
+    unittest does) is one node with an id per class. Each id's outcome is its own: a class whose
+    run failed reruns, not its siblings; a sibling that passed then and fails later is failing; an
+    id this run didn't run keeps its last outcome."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(ABSTRACT_TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("abstract", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    circle, square = "pkg/tests/test_lib.py::TestCircle::test_contract", "pkg/tests/test_lib.py::TestSquare::test_contract"
+    ran = {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {17}}
+
+    def failing():
+        return test_impact.select_tests(graph, {}).tests
+
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[square], measured=[circle, square])
+    assert graph.query("MATCH (t {name: 'test_contract'}) RETURN t.test_ids").result_set == [[[circle, square]]]
+    assert failing() == {square: ["failed last run"]}
+    # the sibling fails now, the other passes
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[circle], measured=[circle, square])
+    assert failing() == {circle: ["failed last run"]}
+    # a run of the other class only: the one that failed, not run, still failed
+    test_impact.ingest_coverage(graph, {square: ran}, measured=[square])
+    assert failing() == {circle: ["failed last run"]}
+    # ... and a resync rebuilding the file keeps it so
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_failed, t._failed_ids")
+    test_impact.restore_coverage(graph, snap)
+    assert failing() == {circle: ["failed last run"]}
+    test_impact.ingest_coverage(graph, {circle: ran}, measured=[circle])
+    assert failing() == {}
+
+
+def test_a_graph_without_per_id_outcomes_reruns_every_id_of_a_failed_test(graph, tmp_path):
+    """A graph recorded before the outcome was kept per id has `last_failed` alone: every id reruns."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = [$a, $b], t.last_failed = true",
+                {"a": area, "b": area + "_gpu"})
+    assert test_impact.select_tests(graph, {}).tests == {area: ["failed last run"], area + "_gpu": ["failed last run"]}
+
+
+def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
+    """JUnit runs an abstract base's test under each concrete class: the class whose run failed
+    reruns, and a sibling that passed then and fails later is failing in its turn."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    (root / "src/test/java/org/ex/OtherTest.java").write_text(
+        "package org.ex;\n\nclass OtherTest extends BaseTest {\n}\n")
+    _ingest(graph, root)
+    lib, other = "src/test/java/org/ex/LibTest.java::LibTest::inherited", "src/test/java/org/ex/OtherTest.java::OtherTest::inherited"
+    ids = {**JAVA_IDS, other: JAVA_IDS[lib]}
+    rep = test_impact.ingest_coverage(graph, ids, failed=[lib], measured=list(ids))
+    assert rep.unresolved == []
+    assert sorted(graph.query("MATCH (t {name: 'inherited'}) RETURN t.test_ids").result_set[0][0]) == [lib, other]
+    assert test_impact.select_tests(graph, {}, str(root)).tests == {lib: ["failed last run"]}
+    test_impact.ingest_coverage(graph, ids, failed=[other], measured=list(ids))
+    assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}

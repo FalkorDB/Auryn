@@ -77,6 +77,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     in_project,
     restore_coverage,
     snapshot_coverage,
+    failing_ids,
     test_seconds,
 )
 from auryn.core.impact import symbols_in_ranges
@@ -198,6 +199,9 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
 #     kept. A non-parametrized suite, and code every case runs, carry neither.
 #   * `_failed_cases` on the test node: the cases whose last run failed, when `last_failed` is set
 #     by cases only.
+#   * `_failed_ids` on the test node: its runner ids whose last run failed, when `last_failed` is
+#     set. A test method inherited by several classes is one node with an id per class: each id's
+#     outcome is its own (`failing_ids`).
 #   * `_skipped_cases` on the test node: the cases of `_cases` the recording saw skip after running
 #     code. Each is credited with what it ran, and runs on every selection until a run sees it run.
 #
@@ -965,9 +969,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
     known, known_secs, was_skipped, old_cases, old_failed, old_late = {}, {}, set(), {}, {}, {}
-    for n, tids, secs, skip, kept, was_failed, fcases, late in graph.ro_query(
+    old_failed_ids: dict[str, set[str]] = {}
+    for n, tids, secs, skip, kept, was_failed, fcases, late, fids in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases, "
-            "t.last_failed, t._failed_cases, t._skipped_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
+            "t.last_failed, t._failed_cases, t._skipped_cases, t._failed_ids",
+            {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
@@ -977,6 +983,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             old_late[n] = set(late)
         if was_failed:  # the cases that failed (all of them when the test failed whole)
             old_failed[n] = set(fcases or kept or ())
+            old_failed_ids[n] = set(failing_ids(tids, fids))
 
     disabled = _disabled_tests(graph, [n for n, rids in ids_of.items() if rids & skipped_ids])
 
@@ -1072,7 +1079,19 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if failed_cases.get(n, set()) is not None:
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
+    # Each runner id keeps its own outcome: one that ran now failed or passed now; one that didn't
+    # run (a sibling class of an inherited test not in this run, or skipped) failed if it last did.
+    failed_by_id: dict[str, list[str] | None] = {}
+    for n in ids_of:
+        ran_now = (ids_of[n] | (ran_ids & set(known.get(n) or ()))) - skipped_ids
+        fids = (ids_of[n] & failed_ids) | (old_failed_ids.get(n, set()) - ran_now)
+        if fids:
+            failing.add(n)
+        elif n in failing:  # by its cases: its one id
+            fids = ids_of[n] | set(known.get(n) or ())
+        failed_by_id[n] = sorted(fids) if n in failing else None
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
+             "failed_ids": failed_by_id[n],
              "skipped": whole_skipped(n), "cases": case_list.get(n),
              "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
              "late": late_cases.get(n)}
@@ -1115,7 +1134,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
                        "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases, "
-                       "t._skipped_cases = r.late", {"rows": chunk})
+                       "t._skipped_cases = r.late, t._failed_ids = r.failed_ids", {"rows": chunk})
         for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         for chunk in _chunks(uncased):
@@ -1273,7 +1292,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
                       f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped, n._cases, "
-                      f"n._failed_cases, n._skipped_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"n._failed_cases, n._skipped_cases, n._failed_ids SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
@@ -4686,15 +4705,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                             "RETURN DISTINCT f.id", list(lost_fns))}
         sel.uncovered += sorted(f for f in lost_fns if f not in still)
     # a test whose last run failed runs again until it passes (with `cases`, the cases that failed)
-    for tid, tids, kept, failed_cases in graph.ro_query(
+    for tid, tids, kept, failed_cases, fids in graph.ro_query(
             "MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
-            "RETURN t.id, t.test_ids, t._cases, t._failed_cases").result_set:
+            "RETURN t.id, t.test_ids, t._cases, t._failed_cases, t._failed_ids").result_set:
         if in_project(tid, project):
             if cases and kept and failed_cases and len(tids or ()) == 1:  # the failed cases, by id
                 case_lists[tids[0]] = list(kept)  # (one since removed names nothing the runner has)
                 sel.add([f"{tids[0]}[{c}]" for c in failed_cases], "failed last run")
-            else:
-                sel.add(tids, "failed last run")
+            else:  # the ids that failed, not an inherited test's every class
+                sel.add(failing_ids(tids, fids), "failed last run")
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
