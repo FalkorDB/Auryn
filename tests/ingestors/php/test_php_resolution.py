@@ -233,3 +233,37 @@ def test_real_callables_carry_linkage_key():
     assert fn["linkage_key"] == "extern://php/App\\helper"
     m = next(p for lbl, p in by_id.values() if lbl == "Method" and p.get("name") == "charge")
     assert m["linkage_key"] == "extern://php/App\\Billing::charge"
+
+
+def test_a_name_means_what_the_files_imports_say():
+    _, edges = _resolve({
+        "util.php": (
+            "<?php namespace App\\Util; function build() {} function helper() {}"
+            " class Client { public function __construct() {} public static function make() {} public function send() {} }"
+        ),
+        "near.php": "<?php namespace App; function near() {} class Near { public function __construct() {} }",
+        "global.php": "<?php function everywhere() {}",
+        "main.php": (
+            "<?php namespace App; use Lib\\Client; use function Lib\\build; use function App\\Util\\helper as h;"
+            " use App\\Util; use App\\Util\\Client as Ours;"
+            " function run(Client $c, Ours $o, ?\\App\\Util\\Client $q) {"
+            " build(); h(); near(); everywhere(); \\App\\Util\\build(); Util\\helper(); namespace\\near();"
+            " new Client(); Client::make(); $c->send(); new Near(); new Ours(); $o->send(); $q->send(); Util\\Client::make(); }"
+        ),
+    })
+    x = "extern://php/"
+    client = "app.util.class.client.method."
+    assert {t for f, t in _edges(edges, "CALLS") if f.startswith("app.function.run(")} == {
+        x + "Lib\\build", x + "Lib\\Client::__construct", x + "Lib\\Client::make", x + "Lib\\Client::send",
+        "app.util.function.build()", "app.util.function.helper()", "app.function.near()", "~.function.everywhere()",
+        "app.class.near.method.__construct()", client + "__construct()", client + "send()", client + "make()",
+    }
+
+
+def test_function_of_another_namespace_is_not_called_without_an_import():
+    # PHP looks in the caller's namespace, then in the global one, and nowhere else.
+    _, edges = _resolve({
+        "util.php": "<?php namespace App\\Util; function build() {}",
+        "main.php": "<?php namespace App; function run() { build(); }",
+    })
+    assert {t for _f, t in _edges(edges, "CALLS")} == {"extern://php/App\\build"}

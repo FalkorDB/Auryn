@@ -42,6 +42,9 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands
     for all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
+    written: str = ""
+    """The function or class name as the source writes it, when that is qualified (`\\Lib\\build`,
+    `Models\\Store`); "" for a simple one. With the file's `use`s it decides which name is meant."""
 
 
 @dataclass
@@ -125,6 +128,7 @@ class RawType:
 class RawUse:  # a top-level `use` import
     name: str  # imported fully-qualified name, e.g. "App\\Contracts\\Repository"
     alias: str | None = None  # `use X as Y` -> "Y"
+    kind: str = "class"  # "class" (a class or namespace) | "function" | "const"
 
 
 @dataclass

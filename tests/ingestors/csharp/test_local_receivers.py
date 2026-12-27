@@ -1125,3 +1125,49 @@ def test_this_call_considers_instance_methods_only():
             }
         }""")
     assert _edges_from(items, "CALLS", "Load") == ["csharp://demo/ns/acme.app.class.apiclient.method.getasync(string)"]
+
+
+_BARE = """
+using static Lib.Tools;
+using static Acme.Text;
+namespace Acme {
+    public static class Text { public static void Pad() { } public static void Hidden(int a) { } }
+    public class Util { public static void Build() { } public void Guess() { } }
+    public class Base { protected void Inherited() { } }
+    public class Outer {
+        static void Enclosing() { }
+        public class Main : Base {
+            public void Run() { Build(); Guess(); Pad(); Inherited(); Enclosing(); Mine(); }
+            void Mine() { }
+        }
+    }
+}
+namespace Lib {
+    public static class Tools { %s }
+}
+"""
+
+
+def test_bare_call_binds_only_where_csharp_looks():
+    # `Build` comes from Lib.Tools (outside the project), not from the same namespace's Util.
+    items = _resolve(_BARE % "")
+    ns = "csharp://demo/ns/acme.class."
+    assert _calls_from(items, "Run") == sorted([
+        ns + "text.method.pad()", ns + "base.method.inherited()", ns + "outer.method.enclosing()",
+        ns + "outer.class.main.method.mine()",
+    ])
+
+
+def test_using_static_of_a_project_type_in_every_scope():
+    text = "namespace Acme { public static class Text { public static void Pad() { } } public class Fake { public void Pad() { } } }"
+    main = "namespace App { %s public class Main { public void Run() { Pad(); } } }"
+    pad = ["csharp://demo/ns/acme.class.text.method.pad()"]
+    assert _calls_from(_resolve(text, "using static Acme.Text; " + main % ""), "Run") == pad
+    assert _calls_from(_resolve(text, main % "using static Acme.Text;"), "Run") == pad
+    assert _calls_from(_resolve(text, "global using static Acme.Text;", main % ""), "Run") == pad
+    assert _calls_from(_resolve(text, main % ""), "Run") == []
+
+
+def test_chained_call_keeps_the_name_guess():
+    items = _resolve(REPO, "namespace Acme.App { public class S { public void Run(string s) { s.Trim().Load(1); } } }")
+    assert "csharp://demo/ns/acme.data.class.repo.method.load(int)" in _calls_from(items, "Run")

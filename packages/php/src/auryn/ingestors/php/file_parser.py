@@ -171,17 +171,37 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return txt(nm) if nm is not None and nm.type == "name" else None
         return None
 
+    def uses_of(node) -> list[RawUse]:
+        """`use A\\B as C;`, `use function A\\f;` and the grouped `use A\\{B, function f}`."""
+        def kind_of(n) -> str | None:
+            return next((c.type for c in n.children if c.type in ("function", "const")), None)
+
+        group = next((c for c in node.children if c.type == "namespace_use_group"), None)
+        prefix = next((txt(c) for c in node.children if c.type == "namespace_name"), "") if group is not None else ""
+        out: list[RawUse] = []
+        for clause in (group or node).children:
+            if clause.type != "namespace_use_clause":
+                continue
+            target = next((c for c in clause.children if c.type in (*_NAME_NODES, "namespace_name")), None)
+            alias = field(clause, "alias")
+            if target is not None:
+                name = f"{prefix}\\{txt(target)}" if prefix else txt(target)
+                out.append(RawUse(name=name.lstrip("\\"), alias=txt(alias) if alias is not None else None,
+                                  kind=kind_of(clause) or kind_of(node) or "class"))
+        return out
+
     def collect_calls(body) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
         seen: dict = {}  # call shape -> its RawCall, which collects every site's line
 
-        def add(name, receiver, kind, name_node):
-            key = (name, receiver, kind)
+        def add(name, receiver, kind, name_node, named=None):
+            written = type_text(named) if named is not None and named.type in ("qualified_name", "relative_name") else ""
+            key = (name, receiver, kind, written)
             if name:
                 if key not in seen:
-                    seen[key] = RawCall(name=name, receiver=receiver, kind=kind)
+                    seen[key] = RawCall(name=name, receiver=receiver, kind=kind, written=written)
                     out.append(seen[key])
                 # The line of the callee's LAST token (the name after any namespace or `->`), 1-based.
                 seen[key].lines.append(name_node.end_point[0] + 1)
@@ -190,7 +210,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         while stack:
             n = stack.pop()
             if n.type == "function_call_expression":
-                add(simple_name(field(n, "function")), None, "function", field(n, "function"))
+                add(simple_name(field(n, "function")), None, "function", field(n, "function"), field(n, "function"))
             elif n.type == "member_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
@@ -198,11 +218,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             elif n.type == "scoped_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
-                    add(txt(nm), simple_name(field(n, "scope")), "static", nm)
+                    add(txt(nm), simple_name(field(n, "scope")), "static", nm, field(n, "scope"))
             elif n.type == "object_creation_expression":
                 nm = next((c for c in n.children if c.type in _NAME_NODES), None)
                 if nm is not None:
-                    add(simple_name(nm), None, "new", nm)
+                    add(simple_name(nm), None, "new", nm, nm)
             stack.extend(n.children)
         return out
 
@@ -337,12 +357,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if not rf.namespace:
                         rf.namespace = ns
             elif child.type == "namespace_use_declaration":
-                for clause in child.children:
-                    if clause.type == "namespace_use_clause":
-                        target = next((c for c in clause.children if c.type in _NAME_NODES), None)
-                        alias = field(clause, "alias")
-                        if target is not None:
-                            rf.uses.append(RawUse(name=txt(target), alias=txt(alias) if alias is not None else None))
+                rf.uses.extend(uses_of(child))
             elif child.type in _TYPE_DECL_KINDS:
                 rf.types.append(build_type(child, current_ns))
             elif child.type == "function_definition":

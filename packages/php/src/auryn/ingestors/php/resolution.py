@@ -30,6 +30,7 @@ from auryn.ingestors.php import ids
 from auryn.ingestors.php.raw_model import RawFile, RawFunction, RawMethod, RawType
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CLASS_NAME_RE = re.compile(r"[A-Za-z_\\][A-Za-z0-9_\\]*")  # a class name in a type, its qualifier included
 # Type tokens that never name a project type -- PHP built-in types/keywords in type text.
 _NON_TYPE_TOKENS = frozenset(
     {"int", "integer", "float", "double", "string", "bool", "boolean", "void", "array",
@@ -71,12 +72,51 @@ class _FuncEntry:
     scope_label: str  # "Namespace" | "Project"
 
 
+@dataclass
+class _Names:
+    """How PHP reads a name in one file: the caller's namespace and the file's `use` imports."""
+    namespace: str
+    classes: dict[str, str]    # simple name or alias -> the class (or namespace) `use` names
+    functions: dict[str, str]  # simple name or alias -> the function `use function` names
+
+    def class_name(self, written: str) -> str:
+        """The full name of a class written as `Foo`, `Models\\Foo`, `\\App\\Foo` or `namespace\\Foo`: an
+        imported one, else one of the caller's namespace -- PHP looks nowhere else."""
+        if written.startswith("\\"):
+            return written.lstrip("\\")
+        head, sep, rest = written.partition("\\")
+        if sep and head.lower() == "namespace":
+            return self._local(rest)
+        return self.classes[head] + sep + rest if head in self.classes else self._local(written)
+
+    def function_names(self, call) -> list[str]:
+        """The full names a function call can mean, in PHP's order. Only an unimported simple name has
+        two: the caller's namespace's function, else the global one."""
+        if call.written:
+            return [self.class_name(call.written)]  # a qualifier is resolved the way a class name's is
+        if call.name in self.functions:
+            return [self.functions[call.name]]
+        return [self._local(call.name)] + ([call.name] if self.namespace else [])
+
+    def _local(self, name: str) -> str:
+        return f"{self.namespace}\\{name}" if self.namespace else name
+
+
+def _names(rf: RawFile, namespace: str) -> _Names:
+    def index(kind: str) -> dict[str, str]:
+        return {u.alias or u.name.rpartition("\\")[2]: u.name for u in rf.uses if u.kind == kind}
+
+    return _Names(namespace, index("class"), index("function"))
+
+
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
     file_ids: dict[str, str] = {}
+    file_by_id: dict[str, RawFile] = {}
     namespaces_seen: set[str] = set()
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
+        file_by_id[fid] = rf
         yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         for rt in rf.types:
@@ -136,10 +176,10 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_calls(e, _names(file_by_id[e.file_id], e.namespace), type_index, method_index, function_index, emitted_externs, conflated)
     for fe in func_entries:
         yield from _emit_function_references(fe, type_index)
-        yield from _emit_function_calls(fe, type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_function_calls(fe, _names(file_by_id[fe.file_id], fe.namespace), type_index, method_index, function_index, emitted_externs, conflated)
 
 
 # -- scope / namespaces --------------------------------------------------------------------
@@ -351,15 +391,28 @@ def _same_type_then_ns(cands, from_type_id: str | None, from_namespace: str):
     return "Method", _pick(same_ns or cands), {}
 
 
-def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_types: dict[str, str],
+def _class_named(full_name: str, type_index: dict[str, list[_Entry]]) -> _Entry | None:
+    """The project type of exactly this full name (`App\\Models\\Store`)."""
+    namespace, _, name = full_name.rpartition("\\")
+    return min((t for t in type_index.get(name, ()) if t.namespace == namespace), key=lambda t: t.type_id, default=None)
+
+
+def _class_names(type_text: str, names: _Names) -> list[str]:
+    """The full names of the classes a declared type mentions (`?Store`, `Foo|\\Lib\\Bar`)."""
+    return [names.class_name(n) for n in _CLASS_NAME_RE.findall(type_text) if n not in _NON_TYPE_TOKENS]
+
+
+def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types: dict[str, str],
                   type_index, method_index, function_index):
     """(target_label, target_id, extra_props) or None.
 
-    `new X()` -> X's `__construct`; a bare `foo()` -> a project Function (same-namespace first);
+    A class or function name means what PHP's rules say it does (_Names), so an imported one never
+    matches a project namesake. `new X()` -> X's `__construct`; `foo()` -> a project Function;
     `$this->m()`/`self::m()` -> the same type, then same namespace; a receiver naming a known
     property/param prefers that declared type's method; `Foo::m()` -> Foo's method directly."""
+    from_namespace = names.namespace
     if call.kind == "new":
-        target = _resolve_target(call.name, type_index, from_namespace)
+        target = _class_named(names.class_name(call.written or call.name), type_index)
         if target is not None:
             ctor = next((m for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"), None)
             if ctor is not None:
@@ -367,11 +420,12 @@ def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_
         return None
 
     if call.kind == "function":
-        cands = function_index.get(call.name)
-        if not cands:
-            return None
-        same_ns = [c for c in cands if c[1] == from_namespace]
-        return "Function", sorted(same_ns or cands, key=lambda c: c[0])[0][0], {}
+        for full_name in names.function_names(call):
+            namespace, _, name = full_name.rpartition("\\")
+            hits = [func_id for func_id, func_namespace in function_index.get(name, ()) if func_namespace == namespace]
+            if hits:
+                return "Function", min(hits), {}
+        return None
 
     cands = method_index.get(call.name)
     if not cands:
@@ -381,7 +435,7 @@ def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_
         recv = call.receiver
         if recv in (None, "self", "static", "parent"):
             return _same_type_then_ns(cands, from_type_id, from_namespace)
-        target_type = _resolve_target(recv, type_index, from_namespace)
+        target_type = _class_named(names.class_name(call.written or recv), type_index)
         if target_type is not None:
             matches = [c for c in cands if c[0] == target_type.type_id]
             if matches:
@@ -394,8 +448,8 @@ def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_
         return _same_type_then_ns(cands, from_type_id, from_namespace)
     rtype = receiver_types.get(recv)
     if rtype is not None:
-        for type_name in _referenced_names(rtype):
-            target_type = _resolve_target(type_name, type_index, from_namespace)
+        for class_name in _class_names(rtype, names):
+            target_type = _class_named(class_name, type_index)
             if target_type is None:
                 continue
             matches = [c for c in cands if c[0] == target_type.type_id]
@@ -411,7 +465,7 @@ def _resolve_call(call, from_type_id: str | None, from_namespace: str, receiver_
 _MAX_CALL_LINES = 20
 
 
-def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, calls, receiver_types,
+def _emit_callable_calls(from_label, from_id, from_type_id, names: _Names, calls, receiver_types,
                          type_index, method_index, function_index, emitted_externs,
                          conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     # One CALLS edge per (caller, target), carrying the line of every call site that reached it (`lines`,
@@ -422,7 +476,7 @@ def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, call
     out: list[GraphNode | GraphEdge] = []
     emitted: set[str] = set()
     for call in calls:
-        hit = _resolve_call(call, from_type_id, from_namespace, receiver_types, type_index, method_index, function_index)
+        hit = _resolve_call(call, from_type_id, names, receiver_types, type_index, method_index, function_index)
         if hit is not None:
             target_label, target_id, extra = hit
             edge_lines.setdefault(target_id, set()).update(call.lines)
@@ -436,7 +490,7 @@ def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, call
         # symbol not yet ingested. When it's nameable, surface a placeholder reached by an ordinary
         # CALLS edge so the reference exists in the graph and heals when the definer is ingested;
         # dynamic/unknown-receiver and intra-project-dangling calls stay dropped.
-        ext = _external_placeholder(call, from_namespace, receiver_types, type_index)
+        ext = _external_placeholder(call, names, receiver_types, type_index)
         if ext is None:
             continue
         label, qualified, short, origin = ext
@@ -461,21 +515,17 @@ def _emit_callable_calls(from_label, from_id, from_type_id, from_namespace, call
     yield from out
 
 
-def _qualify_class(name_or_type: str, from_namespace: str) -> str | None:
+def _qualify_class(name_or_type: str, names: _Names) -> str | None:
     """The cross-repo class name a consumer's receiver denotes -- so a placeholder's key lines up
-    with the real class's `linkage_key` (`App\\Billing`). An already-qualified reference
-    (`\\Vendor\\Client`, `App\\Models\\Store`) keeps its path (leading `\\` dropped); a bare name
-    resolves against the caller's namespace (PHP name resolution: `Billing` in `App` -> `App\\Billing`).
-    Union/nullable text is reduced to its first alternative. None if nothing nameable remains."""
-    first = name_or_type.split("|")[0].strip().lstrip("?").strip().lstrip("\\")
-    if not first or first in _NON_TYPE_TOKENS:
+    with the real class's `linkage_key` (`App\\Billing`). Union/nullable text is reduced to its first
+    alternative. None if nothing nameable remains."""
+    first = name_or_type.split("|")[0].strip().lstrip("?").strip()
+    if not first.lstrip("\\") or first in _NON_TYPE_TOKENS:
         return None
-    if "\\" in first:  # already namespace-qualified -> the path IS the FQN
-        return first
-    return f"{from_namespace}\\{first}" if from_namespace else first
+    return names.class_name(first)
 
 
-def _external_placeholder(call, from_namespace: str, receiver_types: dict[str, str], type_index):
+def _external_placeholder(call, names: _Names, receiver_types: dict[str, str], type_index):
     """A call that did NOT resolve to a project node -> (label, qualified_name, short_name, origin)
     for a placeholder (ADR 0004), or None to leave it dropped.
 
@@ -487,24 +537,24 @@ def _external_placeholder(call, from_namespace: str, receiver_types: dict[str, s
     free function not defined here is external, never intra-project dangling. Keys are
     namespace-qualified (matching the real callables' `linkage_key`) so a cross-repo call heals."""
     if call.kind == "function":
-        if call.name in _PHP_BUILTINS:  # global builtin -> terminal external, keyed by bare name
-            return "Function", call.name, call.name, "builtin"
-        qualified = f"{from_namespace}\\{call.name}" if from_namespace else call.name
-        return "Function", qualified, call.name, "external"
+        full_names = names.function_names(call)
+        if full_names[-1] in _PHP_BUILTINS:  # global builtin -> terminal external, keyed by bare name
+            return "Function", full_names[-1], full_names[-1], "builtin"
+        return "Function", full_names[0], full_names[0].rpartition("\\")[2], "external"
 
     if call.kind == "new":
-        if _resolve_target(call.name, type_index, from_namespace) is not None:
+        cls = _qualify_class(call.written or call.name, names)
+        if cls and _class_named(cls, type_index) is not None:
             return None  # project type (ctor not modelled as an edge) -> not external
-        cls = _qualify_class(call.name, from_namespace)
         return ("Method", f"{cls}::__construct", "__construct", "external") if cls else None
 
     if call.kind == "static":
         recv = call.receiver
         if recv in (None, "self", "static", "parent"):
             return None  # relative/self scope -> intra-project (or dynamic)
-        if _resolve_target(recv, type_index, from_namespace) is not None:
+        cls = _qualify_class(call.written or recv, names)
+        if cls and _class_named(cls, type_index) is not None:
             return None  # project class, missing method -> intra-project dangling
-        cls = _qualify_class(recv, from_namespace)
         return ("Method", f"{cls}::{call.name}", call.name, "external") if cls else None
 
     # instance (member) call
@@ -514,30 +564,30 @@ def _external_placeholder(call, from_namespace: str, receiver_types: dict[str, s
     rtype = receiver_types.get(recv)
     if not rtype:
         return None  # untyped/unknown local variable -> dynamic dispatch, unnameable
-    if any(_resolve_target(n, type_index, from_namespace) is not None for n in _referenced_names(rtype)):
+    if any(_class_named(n, type_index) is not None for n in _class_names(rtype, names)):
         return None  # receiver typed to a PROJECT class, missing method -> intra-project dangling
-    cls = _qualify_class(rtype, from_namespace)
+    cls = _qualify_class(rtype, names)
     return ("Method", f"{cls}::{call.name}", call.name, "external") if cls else None
 
 
-def _emit_calls(e: _Entry, type_index, method_index, function_index, emitted_externs,
+def _emit_calls(e: _Entry, names: _Names, type_index, method_index, function_index, emitted_externs,
                 conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     property_types = {p.name: p.type for p in e.raw_type.properties if p.type}
     for m in e.raw_type.methods:
         mid = _method_id(e.type_id, m)
         receiver_types = {**property_types, **{p.name: p.type for p in m.parameters if p.type}}
         yield from _emit_callable_calls(
-            "Method", mid, e.type_id, e.namespace, m.calls, receiver_types,
+            "Method", mid, e.type_id, names, m.calls, receiver_types,
             type_index, method_index, function_index, emitted_externs, conflated,
         )
 
 
-def _emit_function_calls(fe: _FuncEntry, type_index, method_index, function_index, emitted_externs,
+def _emit_function_calls(fe: _FuncEntry, names: _Names, type_index, method_index, function_index, emitted_externs,
                          conflated=frozenset()) -> Iterator[GraphNode | GraphEdge]:
     fn = fe.raw_func
     receiver_types = {p.name: p.type for p in fn.parameters if p.type}
     yield from _emit_callable_calls(
-        "Function", fe.func_id, None, fe.namespace, fn.calls, receiver_types,
+        "Function", fe.func_id, None, names, fn.calls, receiver_types,
         type_index, method_index, function_index, emitted_externs, conflated,
     )
 
