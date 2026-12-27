@@ -340,6 +340,8 @@ def test_a_project_whose_name_continues_this_ones_keeps_its_calls(cross_repo, fa
     """Repo B's ids continue `app`'s (`c://app.copy/..`), yet its calls are another project's: when `app`
     deletes what they reach, they go back to a placeholder, not with the symbol."""
     lang, a, a_shas, b, b_sha, cache, order = cross_repo
+    if lang == "rust":  # a Rust call names the crate it goes to
+        b_sha = b.write({"b.rs": (b.root / "b.rs").read_text().replace("rust_repo_a::", "app::")}).commit("call app")
     steps = [{"app": a_shas[i], "app.copy": b_sha} for i in order]
     _walk_multi(falkordb_connection, cache, [(a, "app"), (b, "app.copy")], steps, label=f"{lang} app + app.copy")
 
