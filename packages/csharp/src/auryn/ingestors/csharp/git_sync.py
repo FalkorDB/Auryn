@@ -14,6 +14,7 @@ contract.
 
 from __future__ import annotations
 
+import functools
 import logging
 import pickle
 import time
@@ -167,7 +168,12 @@ def sync_at(
     current_sha = writer.get_property("Project", {"id": proj_id}, "commit_sha")
     current_depth = writer.get_property("Project", {"id": proj_id}, "depth")
     requested_depth = "deep" if engine == "roslyn" else "fast"
-    if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
+    # A fast graph another parser made (an older cache version, another grammar: 0.25's file-scoped
+    # namespaces once read as empty) is redone rather than kept because its commit matches.
+    stale_fast = current_depth == "fast" and (
+        writer.get_property("Project", {"id": proj_id}, "_parse_version") != _parse_version())
+    if (current_sha == target_sha and not stale_fast
+            and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]):
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
     unavailable: str | None = None
@@ -187,7 +193,7 @@ def sync_at(
             # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
             unavailable = str(e)
             _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
-            if is_upgrade:
+            if is_upgrade and not stale_fast:
                 # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
                 # recompute -- so leave it rather than redo the whole pass on every resync.
                 return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
@@ -216,6 +222,8 @@ def _project_items(
                 "repo_uri": config.repo_uri,
                 "commit_sha": target_sha,
                 "depth": depth,  # "fast" (tree-sitter) or "deep" (Roslyn) -- see sync_at short-circuit
+                # the parser a fast graph was made with: another one redoes it, even at this commit
+                "_parse_version": _parse_version() if depth == "fast" else None,
                 "ref": ref,
                 "dto_name_suffixes": list(config.dto_name_suffixes),
             },
@@ -326,7 +334,7 @@ def _treesitter_sync_at(
     started: float,
 ) -> SyncStats:
     workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}{_grammar_tag()}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_parse_version()}"
     raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
 
     target_items = _project_items(config, proj_id, target_sha, ref, "fast")
@@ -389,6 +397,11 @@ def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
     return parse_source(source, path)
 
 
+def _parse_version() -> str:
+    return f"{_PARSE_CACHE_VERSION}{_grammar_tag()}"
+
+
+@functools.cache
 def _grammar_tag() -> str:
     """The grammar's version, part of the parse cache's folder: a parse is only as good as the
     grammar that made it, and another version can shape the same file differently."""

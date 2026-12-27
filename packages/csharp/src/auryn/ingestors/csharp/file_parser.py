@@ -17,6 +17,7 @@ knowledge -- see grammar.py's docstring for why this parser was chosen.
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -58,15 +59,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # compilation_unit level; 0.25 and later nest them inside the file_scoped_namespace_declaration.
     # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
-    pending = list(tree.root_node.children)
+    pending = deque(tree.root_node.children)
     while pending:
-        child = pending.pop(0)
+        child = pending.popleft()
         if child.type == "using_directive":
             _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
-            pending[:0] = [c for c in child.named_children if name_node is None or c.id != name_node.id]
+            pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
             _walk_namespace(child, "", raw_file, source, [], {})
         elif child.type in _TYPE_DECL_KINDS:
