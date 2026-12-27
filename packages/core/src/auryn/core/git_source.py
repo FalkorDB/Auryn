@@ -220,8 +220,10 @@ class GitRepoCache:
         ls-remote rather than the local clone's own HEAD, which only reflects the
         default branch as of whenever this repo was first cloned (see module
         docstring)."""
-        env = {} if self._local else remote_guard.git_env(self._repo_uri, str(self._path))
         repo = git.Repo(str(self._path))
+        if self._local:  # read in place: no transport (git's insteadOf rules apply to local paths too)
+            return repo.git.symbolic_ref("--short", "HEAD")
+        env = remote_guard.git_env(self._repo_uri, str(self._path))
         with repo.git.custom_environment(**env):
             output = repo.git.ls_remote("--symref", self._repo_uri, "HEAD")
         symref_line = next(line for line in output.splitlines() if line.startswith("ref:"))
