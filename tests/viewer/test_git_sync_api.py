@@ -240,7 +240,7 @@ def test_git_refs_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, fa
     assert resp.status_code == 502
     assert "Unreachable" not in resp.get_json()["error"]  # sanity: it's the repo_uri, not the project name, in the message
     # git's own output (its command line, stderr) stays in the server log
-    assert resp.get_json()["error"] == "couldn't reach 'file:///nonexistent/path/to/a/repo': the details are in the viewer's log"
+    assert resp.get_json()["error"] == "couldn't reach the project's remote: the details are in the viewer's log"
 
 
 def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection):
@@ -251,7 +251,7 @@ def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, fa
     resp = client.post(f"/api/graphs/{graph.name}/git-sync", json={"project_id": "csharp://Unreachable"})
 
     assert resp.status_code == 502
-    assert resp.get_json()["error"] == "couldn't reach 'file:///nonexistent/path/to/a/repo': the details are in the viewer's log"
+    assert resp.get_json()["error"] == "couldn't reach the project's remote: the details are in the viewer's log"
 
 
 def test_git_sync_endpoint_returns_400_not_500_for_an_unresolvable_ref(origin_repo, graph, falkordb_connection, tmp_path):

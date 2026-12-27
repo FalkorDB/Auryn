@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import socket
-from urllib.parse import urlsplit, urlunsplit
 
 import git
 from falkordb import FalkorDB
@@ -70,18 +69,14 @@ def _binds_loopback(host: str) -> bool:
 
 
 def _remote_name(repo_uri: object) -> str:
-    """`repo_uri` as an error message may show it: without credentials -- an `https://user:token@host`
-    remote's user information, a `?access_token=` query or a fragment, an scp-style `user@host:path`'s
-    user -- and a value that doesn't parse not at all."""
+    """`repo_uri` as an error message may show it: a local path as it is, a remote by its host only (a
+    URL's user, password, path, query and fragment can each carry a credential), and anything else
+    not at all."""
     uri = str(repo_uri)
-    try:
-        parts = urlsplit(uri)
-    except ValueError:  # `https://[broken/repo.git`
+    if m := _URL_HOST.match(uri) or _SCP_REMOTE.match(uri):
+        return f"the remote at {m.group('host')}"
+    if "://" in uri or "@" in uri or "::" in uri:  # a URL that doesn't parse, a helper-qualified one
         return "the project's remote"
-    if len(parts.scheme) > 1:  # a URL (`C:\\repo` has a one-letter "scheme")
-        return f"'{urlunsplit((parts.scheme, parts.netloc.rsplit('@', 1)[-1], parts.path, '', ''))}'"
-    if m := _SCP_REMOTE.match(uri):
-        return f"'{m.group('rest')}'"
     return f"'{uri}'"  # a local path
 
 
@@ -92,9 +87,13 @@ def _unreachable(repo_uri: object) -> str:
 
 
 def _redacted(text: str) -> str:
-    """`text` (an exception, for the server log) without the credentials a remote can carry."""
-    text = _URL_USERINFO.sub(r"\1***@", text)
-    return _SECRET_PARAM.sub(r"\1=***", text)
+    """`text` (an exception, for the server log) without the credentials it can carry: a URL's user
+    information, a `token=`-style parameter, an API key. Cut to _LOG_CHARS first, so a huge value
+    (a long ref) costs the log line nothing."""
+    text = text[:_LOG_CHARS]
+    text = _URL_USERINFO.sub("://***@", text)
+    text = _SECRET_PARAM.sub(r"\1=***", text)
+    return _API_KEY.sub("***", text)
 
 
 def _sync_blocker(project: dict) -> str | None:
@@ -156,10 +155,13 @@ _QUERY_ERRORS = (
 
 logger = logging.getLogger(__name__)
 
-_SCP_REMOTE = re.compile(r"^[^@/:\s]+@(?P<rest>[^/:\s]+:.*)$")
-_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s'\"]+@")
+_LOG_CHARS = 2000
+_URL_HOST = re.compile(r"^(?:https?|ssh|git|file)://(?:[^/@\s]*@)?(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?(?:/|$)")
+_SCP_REMOTE = re.compile(r"^[^@/:\s]+@(?P<host>[A-Za-z0-9.-]+):(?!//)")
+_URL_USERINFO = re.compile(r"://[^/\s]*@")
 _SECRET_PARAM = re.compile(r"((?:access_|private_|auth_)?token|password|passwd|secret|key|sig|signature)=[^&\s'\"#]+",
                            re.IGNORECASE)
+_API_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}|(?i:bearer\s+)\S+")
 _QUOTED = re.compile(r"'[^']*'|`[^`]*`")
 
 

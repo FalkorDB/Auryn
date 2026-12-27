@@ -489,26 +489,34 @@ def test_ai_naming_failures_answer_a_fixed_message(graph, falkordb_connection, m
         resp = client.post(url, json=body)
         assert resp.status_code == 503 and want in resp.get_json()["error"]
         assert "zz_secret" not in resp.get_data(as_text=True)
-        assert any("zz_secret" in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app")
+        assert any("AI naming unavailable" in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app")
 
 
 def test_an_unreachable_remote_is_named_without_its_credentials():
     tail = ": the details are in the viewer's log"
     for uri, shown in [
-        ("https://user:tok_zz@example.com/a/b.git", "'https://example.com/a/b.git'"),
-        ("https://example.com/a.git?access_token=tok_zz#frag_zz", "'https://example.com/a.git'"),
-        ("ssh://git@example.com/a.git", "'ssh://example.com/a.git'"),
-        ("private_user@example.com:a/b.git", "'example.com:a/b.git'"),
+        ("https://user:tok_zz@example.com/a/b.git", "the remote at example.com"),
+        ("https://example.com/a.git?access_token=tok_zz#frag_zz", "the remote at example.com"),
+        ("ssh://git@example.com:2222/a.git", "the remote at example.com"),
+        ("https://[2001:db8::1]/a.git", "the remote at [2001:db8::1]"),
+        ("private_user@example.com:a/b.git", "the remote at example.com"),
         ("https://user:tok_zz@[broken/repo.git", "the project's remote"),  # doesn't parse: not shown
+        ("https:/alice:tok_zz@example.com/repo.git", "the project's remote"),  # no authority
+        ("https::https://user:tok_zz@example.com/a.git", "the project's remote"),  # helper-qualified
         ("/srv/repo", "'/srv/repo'"),
         ("C:\\repos\\a", "'C:\\repos\\a'"),
     ]:
         assert viewer_app._unreachable(uri) == f"couldn't reach {shown}{tail}", uri
 
 
-def test_a_logged_git_error_carries_no_credentials():
-    text = repr(RuntimeError("git fetch https://user:tok_zz@example.com/a.git?access_token=tok_zz&x=1 failed"))
-    assert "tok_zz" not in viewer_app._redacted(text) and "example.com/a.git" in viewer_app._redacted(text)
+def test_a_logged_error_carries_no_credentials():
+    for message in ("git fetch https://user:tok_zz@example.com/a.git?access_token=tok_zz&x=1 failed",
+                    "git fetch https://alice:p'tok_zz@example.com/a.git failed",
+                    "401 invalid x-api-key sk-ant-tok_zz_abcdef", "Authorization: Bearer tok_zz"):
+        logged = viewer_app._redacted(repr(RuntimeError(message)))
+        assert "tok_zz" not in logged, message
+    assert "example.com/a.git" in viewer_app._redacted("https://u:p@example.com/a.git")
+    assert len(viewer_app._redacted("a" * 100_000)) == viewer_app._LOG_CHARS  # a huge value costs nothing
 
 
 def test_a_quoted_name_in_the_query_doesnt_pick_the_message(graph, falkordb_connection):
