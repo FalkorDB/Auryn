@@ -37,7 +37,7 @@ from packaging.requirements import Requirement
 
 import auryn.cli as cli_module
 from auryn.cli import cli
-from auryn.core import graph_client, lifecycle, plugins, session_hook
+from auryn.core import embedded_watchdog, graph_client, lifecycle, plugins, session_hook
 from auryn.core.app_config import (
     AgentRegistration, Backend, RepoRegistration, load_config, register_repo, save_config,
 )
@@ -1026,11 +1026,13 @@ def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
 
     def importable(module, package):
         asked.append((module, package))
-        return SimpleNamespace(Redis=Client, FalkorDB=lambda path, **options: path)
+        return SimpleNamespace(Redis=Client,
+                               FalkorDB=lambda path, **options: SimpleNamespace(path=path, connection=None))
 
     monkeypatch.setattr(plugins, "ensure_importable", importable)
+    monkeypatch.setattr(embedded_watchdog, "watch", lambda *args: None)  # no server starts here: none to stop
 
-    assert graph_client.open_embedded("store.db") == "store.db"
+    assert graph_client.open_embedded("store.db").path == "store.db"
     assert asked == [(graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE)]
     assert graph_client.EMBEDDED_PACKAGE.startswith("falkordblite>=")
 

@@ -18,7 +18,6 @@ from auryn.ingestors.sql.config import SQLSourceConfig
 from auryn.ingestors.sql.schema import EDGE_SCHEMAS, NODE_SCHEMAS
 
 if TYPE_CHECKING:  # for type-checkers only -- never imported at runtime
-    import sqlalchemy as sa
     from sqlalchemy.engine.reflection import Inspector
 
 # SQLAlchemy + the per-dialect DBAPI driver are an optional extra (`auryn-oracle[live]`):

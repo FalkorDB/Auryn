@@ -117,6 +117,10 @@ touched. Removing the binary itself stays a separate `uv tool uninstall auryn`.
   process** — no Docker/containers.
 - An embedded falkordb-lite server **dies with its creating process**; the **rdb file
   persists**. → local mode must be a shared daemon, and reboot needs a lazy respawn.
+  falkordb-lite itself stops it only from `atexit` (a clean exit); core makes that hold for
+  any exit, SIGKILL included, with a watchdog started beside every embedded server
+  (`embedded_watchdog`, #1206): it holds a pipe only the owner writes to, and at EOF stops
+  the server with `SHUTDOWN SAVE`. A `serve` daemon whose server died exits too.
 - A bundled falkordb-lite server bound to a TCP port (`serverconfig={'port', 'bind'}`) is
   reachable by the **ordinary `falkordb` network client** from another process, bidirectionally.
 - Claude Code: stdio MCP servers are **agent-spawned**; startup/`initialize` timeout defaults
