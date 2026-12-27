@@ -209,39 +209,48 @@ def _held_scopes(writer: GraphWriter, proj_id: str, changes: ChangeSet, present)
     node names one file only, though every file of its dotted name wrote it, so the files are found by
     placing each one under the package dirs the graph was built with.
 
-    A changed file is also looked up by its stored path: one that didn't parse when it moved is still under
-    its old scope."""
+    A changed file is also looked up by its stored path, and so are the files sharing its scope: one that
+    couldn't be written there when it moved, as it or another of them didn't parse, is still under its old
+    scope."""
     changed = {*changes.present_paths(), *changes.removed_paths()}
     inits = {p for p in changed if ids.is_package_init(p)}
+    dirs = ids.package_dirs_from_paths(present)
+    scope_ids = {p: _scope_id(proj_id, p, dirs) for p in {*present, *changed}}
+    touched = {scope_ids[p] for p in changed}
+    looked_up = {p for p, sid in scope_ids.items() if inits or sid in touched}
     stored: dict[str, tuple[str, str]] = {}  # scope id -> (path, dotted)
     for label, scope_id_of in (("Module", ids.module_id), ("Package", ids.package_id)):
         lo, hi = _range(scope_id_of(proj_id, ""))
         rows = ro_rows_chunked(
             writer, f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi AND ($all OR n.file_path IN $paths) "
                     "RETURN n.id, n.file_path, n.dotted_path",
-            {"lo": lo, "hi": hi, "all": bool(inits), "paths": [] if inits else sorted(changed)}, "paths")
+            {"lo": lo, "hi": hi, "all": bool(inits), "paths": [] if inits else sorted(looked_up)}, "paths")
         stored |= {sid: (path, dotted) for sid, path, dotted in rows
                    if sid == scope_id_of(proj_id, dotted)}  # not a project whose name continues this id
-    dirs = ids.package_dirs_from_paths(present)
     held = {(path, sid, dotted) for sid, (path, dotted) in stored.items()
-            if path in changed and _scope_id(proj_id, path, dirs) != sid}
+            if path in looked_up and scope_ids[path] != sid}
     if not inits:
         return sorted(held)
 
     # Which of the folders were packages when the graph was built. The change set can't tell: the
     # working-tree route reports an added file as modified, and a deleted one on every save until the commit.
-    stored_paths = {path for path, _ in stored.values()}
-    came = ids.package_dirs_from_paths(p for p in inits if p in present and p not in stored_paths)
+    stored_at = {path: sid for sid, (path, _) in stored.items()}
+    came = ids.package_dirs_from_paths(p for p in inits if p in present and p not in stored_at)
+    removed = [p for p in inits if p not in present]
+    # Removed with the package above it, or on its own: the latter also when that one went in an earlier save.
     went = ids.package_dirs_from_paths(
-        p for p in inits if p not in present
-        and (p in stored_paths or _scope_id(proj_id, p, dirs | ids.package_dirs_from_paths([p])) in stored))
+        p for p in removed
+        if p in stored_at or any(_scope_id(proj_id, p, dirs | ids.package_dirs_from_paths(gone)) in stored
+                                 for gone in (removed, [p])))
     old_dirs = (dirs - came) | went
     if old_dirs == dirs:
         return sorted(held)
     old_place, new_place = _placing(old_dirs), _placing(dirs)
     for path in {*present, *changed}:
         old_id = _scope_id(proj_id, path, old_dirs)
-        if (path not in changed or path in stored_paths or old_id in stored) and old_place(path) != new_place(path):
+        if stored_at.get(path, old_id) != old_id:
+            continue  # the graph names this file, elsewhere: it was waiting there for a file to parse
+        if (path not in changed or old_id in stored) and old_place(path) != new_place(path):
             held.add((path, old_id, ids.dotted_module_path(path, old_dirs)))
     return sorted(held)
 

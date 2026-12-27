@@ -48,6 +48,12 @@ _CASES = {
     **{f"one of two same-named packages loses its __init__.py ({x})": [
         {"a/u/__init__.py": "", "a/u/e.py": _LEFT, "b/u/__init__.py": "", "b/u/e.py": _RIGHT, "use.py": "import u.e\n"},
         {f"{x}/u/__init__.py": "", "a/u/e.py": _LEFT, "b/u/e.py": _RIGHT, "use.py": "import u.e\n"}] for x in "ab"},
+    # ...and with a subpackage: the removed `a/p/u/__init__.py` was `p.u` only because `a/p` was a package too
+    **{f"one of two same-named nested packages removed ({x})": [
+        {f"{d}/p/{f}": t for d, fn in (("a", _LEFT), ("b", _RIGHT))
+         for f, t in {"__init__.py": "", "u/__init__.py": "", "u/e.py": fn}.items()} | {"use.py": "import p.u.e\n"},
+        {f"{x}/p/__init__.py": "", f"{x}/p/u/__init__.py": "", f"{x}/p/u/e.py": {"a": _LEFT, "b": _RIGHT}[x],
+         "use.py": "import p.u.e\n"}] for x in "ab"},
     # k.py is `p.k` either way, but in no package without the __init__.py
     "the package holding a module of unchanged name": [
         {"p/__init__.py": "", "p/k.py": _T, "use.py": "from p.k import t\nt()\n"},
@@ -122,6 +128,82 @@ def test_a_file_that_leaves_a_shared_scope_unparsed_loses_its_symbols_until_it_p
         names = _functions(g)
         assert names == {"u.e.right"}
         _walk(falkordb_connection, tmp_path, "commit", moved, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, "commit"), dump(g), "repaired")
+    finally:
+        drop(g)
+
+
+@pytest.mark.parametrize("route", ["commit", "save"])
+def test_a_broken_init_that_comes_and_goes_moves_its_modules_back(route, falkordb_connection, tmp_path):
+    """No node ever named `src/u/__init__.py`, yet `e.py` was `u.e` while it was there."""
+    g = _walk(falkordb_connection, tmp_path, route, _GONE, {**_GONE, "src/u/__init__.py": _BROKEN})
+    try:
+        assert _functions(g) == {"u.e.t", "u.k.t", "use.go"}
+        _walk(falkordb_connection, tmp_path, route, _GONE, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, route), dump(g), "init gone again")
+    finally:
+        drop(g)
+
+
+@pytest.mark.parametrize("route", ["commit", "save"])
+def test_a_new_file_that_never_parsed_keeps_nothing_of_the_one_whose_name_it_takes(route, falkordb_connection, tmp_path):
+    """`a/u/e.py` and `a.u.e.py` are both `a.u.e`, but only the deleted one is in the graph."""
+    use = {"use.py": "from a.u.e import left\nleft()\n"}
+    g = _walk(falkordb_connection, tmp_path, route, {"a/u/e.py": _LEFT, **use}, {"a.u.e.py": _BROKEN, **use})
+    try:
+        assert _functions(g) == set()
+        _walk(falkordb_connection, tmp_path, route, {"a.u.e.py": _RIGHT, **use}, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, route), dump(g), "repaired")
+    finally:
+        drop(g)
+
+
+@pytest.mark.parametrize("route", ["commit", "save"])
+@pytest.mark.parametrize("gone, stays", ["ab", "ba"])
+def test_a_broken_file_keeps_a_scope_it_shares_with_a_deleted_one(gone, stays, route, falkordb_connection, tmp_path):
+    """The Module names one of the two files, so for one of these cases it isn't the one that stays."""
+    name = {"a": "left", "b": "right"}[stays]
+    tree = {**_TWO, "use.py": f"from u.e import {name}\n\ndef go():\n    {name}()\n"}
+    left = {p: t for p, t in tree.items() if not p.startswith(f"{gone}/")}
+    g = _walk(falkordb_connection, tmp_path, route, tree, {**tree, f"{stays}/u/e.py": _BROKEN},
+              {**left, f"{stays}/u/e.py": _BROKEN})
+    try:
+        assert f"u.e.{name}" in _functions(g)
+        calls = "MATCH (:Function {qualified_name: 'use.go'})-[:CALLS]->(t) RETURN t.qualified_name"
+        assert g.ro_query(calls).result_set == [[f"u.e.{name}"]]
+        _walk(falkordb_connection, tmp_path, route, left, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, route), dump(g), "repaired")
+    finally:
+        drop(g)
+
+
+_APART = {p: t for p, t in _TWO.items() if not p.endswith("__init__.py")}  # a.u.e and b.u.e
+
+
+@pytest.mark.parametrize("route", ["commit", "save"])
+@pytest.mark.parametrize("before, right", [({**_APART, "b/u/__init__.py": ""}, "u.e.right"), (_APART, "b.u.e.right")],
+                         ids=["joins", "both move"])
+@pytest.mark.parametrize("later", ["repaired", "deleted", "its package deleted", "moved back"])
+def test_a_file_that_moves_beside_a_broken_one_keeps_its_symbols(later, before, right, route, falkordb_connection, tmp_path):
+    """`a/u/e.py` becomes `u.e`, which waits for b/u/e.py to parse: until then its symbols stay in `a.u.e`."""
+    last = {"repaired": _TWO, "deleted": {p: t for p, t in _TWO.items() if p != "b/u/e.py"},
+            "its package deleted": {p: t for p, t in _TWO.items() if p.startswith("a/")}, "moved back": before}[later]
+    broken = {**_TWO, "b/u/e.py": _BROKEN}
+    g = _walk(falkordb_connection, tmp_path, route, before, {**before, "b/u/e.py": _BROKEN}, broken)
+    try:
+        assert _functions(g) == {"a.u.e.left", right}
+        _walk(falkordb_connection, tmp_path, route, {**broken, "z.py": "x = 1\n"}, {**last, "z.py": "x = 1\n"}, graph=g)
+        assert_graphs_equal(_full(falkordb_connection, tmp_path, route), dump(g), later)
+    finally:
+        drop(g)
+
+
+def test_a_broken_file_that_leaves_a_scope_with_another_loses_its_symbols_until_it_parses(falkordb_connection, tmp_path):
+    """Both leave `u.e`. a/u/e.py takes it along to `a.u.e`; keeping it for b/u/e.py would keep `left` twice."""
+    g = _walk(falkordb_connection, tmp_path, "commit", _TWO, {**_APART, "b/u/e.py": _BROKEN})
+    try:
+        assert _functions(g) == {"a.u.e.left"}
+        _walk(falkordb_connection, tmp_path, "commit", _APART, graph=g)
         assert_graphs_equal(_full(falkordb_connection, tmp_path, "commit"), dump(g), "repaired")
     finally:
         drop(g)

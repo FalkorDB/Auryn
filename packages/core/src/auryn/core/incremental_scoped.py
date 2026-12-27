@@ -384,9 +384,10 @@ def incremental_sync(
     held = spec.held_scopes(writer, proj_id, changes, path_to_hash) if spec.held_scopes else []
     held_paths = {p for p, _, _ in held}
     gone_scopes = {scope_id_for(proj_id, p): scope_key_for(p) for p in removed_paths if p not in held_paths}
-    # A file that moved to another scope: its old one goes only if the file parses, else it keeps its
-    # last-good graph where that is. The next sync that finds it changed (repaired, or deleted) finds the old
-    # scope again. Not if the old scope is another file's too: nothing would tell the two apart later.
+    # A file that moved to another scope: its old one goes only if every file of the new one parses, else that
+    # one isn't written, and the file keeps its last-good graph where it is. The next sync that finds one of
+    # them changed (repaired, or deleted) finds the old scope again. Not if the old scope is another file's
+    # too: nothing would tell the two apart later.
     unparsed_moves: dict[str, str] = {}
     early = {}  # path -> its parse
     for p, scope_id, key in held:
@@ -394,15 +395,17 @@ def incremental_sync(
             changed_present.append(p)
             if scope_id == scope_id_for(proj_id, p):
                 continue
-            early[p] = early.get(p) or parse_file(source.read_blob(path_to_hash[p]), p)
-            if spec.is_broken(early[p]):
+            together = files_of([scope_key_for(p)])
+            early |= {q: parse_file(source.read_blob(path_to_hash[q]), q) for q in together if q not in early}
+            if any(spec.is_broken(early[q]) for q in together):
                 unparsed_moves[scope_id] = key
                 continue
         gone_scopes[scope_id] = key
     kept_scopes = {sid for sid in unparsed_moves if sid not in gone_scopes and sid not in scope_id_to_key}
     gone_scopes |= {sid: key for sid, key in unparsed_moves.items() if sid not in kept_scopes}
     removed_keys = set(gone_scopes.values())
-    removed_scope_ids = [sid for sid in gone_scopes if sid not in scope_id_to_key]  # else a present file's too
+    # One that is a present file's scope too isn't deleted: re-emitting that file diffs away what is gone.
+    removed_scope_ids = [sid for sid in gone_scopes if sid not in scope_id_to_key]
     changed_present = files_of([*map(scope_key_for, changed_present), *removed_keys])
     reemit_all = bool(spec.reemit_all_on_changes and spec.reemit_all_on_changes(changes))
     if reemit_all:
@@ -469,6 +472,11 @@ def incremental_sync(
     ok = [(p, r) for p, r in parsed if scope_key_for(p) not in broken_keys]
     emit_paths = [p for p, _ in ok]
     emit_raws = [r for _, r in ok]
+    # A gone file's scope whose present files don't parse isn't re-emitted: it stays as their last-good graph,
+    # but only if one of them is in it. A new file that never parsed can't keep what another one wrote.
+    removed_scope_ids += [sid for sid in gone_scopes if scope_id_to_key.get(sid) in broken_keys and not any(
+        p in path_to_hash and scope_id_for(proj_id, p) == sid for p in _stored_paths(writer, spec, sid))]
+    gone_keys = {gone_scopes[sid] for sid in removed_scope_ids}
 
     # 3. Seed the symbol table from the graph for every OTHER file (broken files included, so
     #    their last-good symbols keep resolving) -- but only the symbols the blast radius could
@@ -478,7 +486,7 @@ def incremental_sync(
     for r in emit_raws:
         ref_names |= spec.referenced_names(r)
     with phase("index_seed"):
-        index = spec.read_index(writer, proj_id, emit_keys | removed_keys, ref_names)
+        index = spec.read_index(writer, proj_id, emit_keys | gone_keys, ref_names)
 
     # 4. Emit the target subgraph for ONLY the emit set (+ the Project node).
     with phase("resolve"):
@@ -1430,6 +1438,14 @@ def read_scoped_fingerprints(writer: GraphWriter, spec: ScopedSpec, scope_ids: l
                     if owned(to_id):
                         edge_fps[edge_key(GraphEdge(rel, from_label, {"id": from_id}, label, {"id": to_id}, {}))] = fp
     return node_fps, edge_fps
+
+
+def _stored_paths(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> set[str]:
+    """The files named by the nodes under `scope_id`. The scope's own node names one, though several can share
+    the scope (Python: `a/u/e.py` and `b/u/e.py`); a class or function names the one it is in."""
+    return {str(path) for label in spec.node_labels for (path,) in writer.ro_query(
+        f"MATCH (n:{label}) WHERE n.id STARTS WITH $p AND n.file_path IS NOT NULL RETURN DISTINCT n.file_path",
+        {"p": scope_id}).result_set}
 
 
 def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
