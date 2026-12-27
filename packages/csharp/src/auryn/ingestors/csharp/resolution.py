@@ -993,7 +993,10 @@ def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -
 
 def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> bool:
     """Whether `entry`'s type extends, itself or through its project base classes, a class the project
-    doesn't declare. An external interface (told by its `I...` name) doesn't count: it gives no members."""
+    doesn't declare. An external interface (told by its `I...` name, or as any base of a struct) doesn't
+    count: it gives no members."""
+    if entry.kind == "Struct":
+        return False
     seen: set[str] = set()
     queue = [entry]
     while queue:
