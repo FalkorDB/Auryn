@@ -19,6 +19,10 @@ It never blocks or rewrites a tool call (no permission decision, exit 0), it fai
 error, it never starts the local FalkorDB (it only talks to one that's already running, with
 sub-second socket timeouts), and the lookup is abandoned after ~0.8 s. A repo without a graph
 gets nothing.
+
+Codex runs the same hook from ~/.codex/hooks.json, as `hook pre-tool-use --agent codex`: its shell
+calls arrive as `Bash` and its MCP calls as `mcp__auryn__*`, so only the wording differs (see session_hook._ask_note).
+Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`; there our tools are `auryn-*`.
 """
 
 from __future__ import annotations
@@ -36,11 +40,14 @@ from pathlib import Path
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
+CODEX_MATCHER = "Bash|mcp__auryn__.*"
+COPILOT_MATCHER = "Grep|Glob|Bash|auryn-.*"
 # The default tool surface: find a node, then explore its connections, then hydrate ids.
 _TOOLS_LOAD = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
 MAX_NUDGES_PER_SESSION = 2
 MAX_TRIES_PER_AGENT = 3
 TIME_BUDGET_S = 0.8
+LOCK_WAIT_S = 0.5
 _STATE_TTL_S = 3 * 24 * 3600
 
 _SEARCH_TOOLS = ("rg", "grep", "egrep", "fgrep", "ag", "ack", "find", "fd")
@@ -149,18 +156,54 @@ def _state_dir() -> Path:
 
 
 @contextlib.contextmanager
+def _locked(f):
+    """Hold an exclusive lock on the open file `f`, on native Windows too. Raises OSError when another
+    process keeps it for LOCK_WAIT_S: a search must not wait on a hint."""
+    def acquire(try_lock) -> None:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                return try_lock()
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.01)
+
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+
+        def lock(mode: int) -> None:
+            # One byte far past the content: Windows keeps others from reading a locked byte.
+            at = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+            os.lseek(f.fileno(), 1 << 30, os.SEEK_SET)
+            try:
+                msvcrt.locking(f.fileno(), mode, 1)
+            finally:
+                os.lseek(f.fileno(), at, os.SEEK_SET)
+
+        acquire(lambda: lock(msvcrt.LK_NBLCK))  # LK_LOCK sleeps a whole second between tries
+        try:
+            yield
+            f.flush()  # written before the next one reads
+        finally:
+            lock(msvcrt.LK_UNLCK)
+    else:
+        acquire(lambda: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB))  # held until the file is closed
+        yield
+
+
+@contextlib.contextmanager
 def _session_state(session_id: str):
     """Read-modify-write the session's state under an exclusive lock (subagents run in parallel)."""
-    import fcntl
-
     d = _state_dir()
     d.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:120] or "unknown"
     path = d / f"{safe}.json"
     if not path.exists():
         _prune(d)
-    with open(path, "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with open(path, "a+") as f, _locked(f):
         f.seek(0)
         try:
             state = json.loads(f.read() or "{}")
@@ -222,11 +265,14 @@ def _relative(path: str, roots: list[Path], cwd: Path | None = None) -> str:
     return path[2:] if path.startswith("./") else path
 
 
-def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], cwd: Path | None = None) -> str:
+def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], cwd: Path | None = None,
+               agent: str | None = None) -> str:
     """One or two lines for the first symbol (else file/dir) the graph knows; '' if none."""
     from auryn.core import compact
     from auryn.core import graph_queries as gq
+    from auryn.core.session_hook import ASK_AGENTS
 
+    ask = f"{ASK_AGENTS[agent]}ask" if agent in ASK_AGENTS else None
     if symbols:
         no_docs = " ".join(f"AND NOT n:{label}" for label in gq.DOC_LABELS)  # many may share a heading
         rows = graph.ro_query(
@@ -257,6 +303,9 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
             callers, callees = (counts[0] if counts else (0, 0))
             more = f"; {same} more symbol(s) share the name" if same > 0 else ""
             lead = f"[auryn] `{name}` is at {best.location()} ({callers} callers, {callees} callees{more}). "
+            if ask:
+                return (lead + f'{ask}("who calls {name}") gives them with their call lines; ask what it '
+                        "calls or what a change to it affects the same way. Read only the lines it doesn't show.")
             return (
                 lead + f'mcp__auryn__related("{name}", direction="in") gives its callers (direction="out" '
                 f"its callees; edge_types/max_depth for subtypes or transitive impact), then hydrate ids "
@@ -275,6 +324,9 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
             {"p": rel, "tail": "/" + rel}, timeout=500,
         ).result_set
         if rows:
+            if ask:
+                return (f"[auryn] {rows[0][0]} is in the code graph. For who calls a symbol in it, or what a "
+                        f"change affects, make one {ask} call naming the symbol.")
             return (
                 f"[auryn] {rows[0][0]} is in the code graph. Find a node with mcp__auryn__locate, then "
                 f"mcp__auryn__related for its callers / callees / blast radius (file:line); load them "
@@ -287,6 +339,9 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
                 {"d": rel + "/"}, timeout=500,
             ).result_set
             if n and n[0][0]:
+                if ask:
+                    return (f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. For who calls a symbol, "
+                            f"or what a change affects, make one {ask} call naming it.")
                 return (
                     f"[auryn] {rel}/ has {n[0][0]} indexed files in the code graph. "
                     f"Find a node with mcp__auryn__locate, then explore with mcp__auryn__related "
@@ -311,23 +366,24 @@ def _with_deadline(fn, seconds: float) -> str:
 # -- the hook -----------------------------------------------------------------------------------
 
 
-def pre_tool_use(payload, *, graph_provider=None, budget_s: float = TIME_BUDGET_S) -> str:
+def pre_tool_use(payload, *, graph_provider=None, budget_s: float = TIME_BUDGET_S,
+                 agent: str | None = None) -> str:
     """The JSON to print for one PreToolUse event, or '' for none. Never raises, never blocks:
     the only output is `additionalContext`. `graph_provider(graph_name)` returns a Graph (tests
     inject one); the default talks only to an already-running FalkorDB."""
     try:
-        return _pre_tool_use(payload, graph_provider or _live_graph, budget_s)
+        return _pre_tool_use(payload, graph_provider or _live_graph, budget_s, agent)
     except Exception:
         return ""
 
 
-def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
+def _pre_tool_use(payload, graph_provider, budget_s: float, product: str | None) -> str:
     if not isinstance(payload, dict):
         return ""
     tool, tool_input = payload.get("tool_name"), payload.get("tool_input")
     if not isinstance(tool, str) or not isinstance(tool_input, dict):
         return ""
-    used_auryn = tool.startswith("mcp__auryn__")
+    used_auryn = tool.startswith("auryn-" if product == "copilot" else "mcp__auryn__")
     terms = None if used_auryn else search_terms(tool, tool_input)
     if not used_auryn and (terms is None or not (terms[0] or terms[1])):
         return ""  # not a search, or nothing to look up: touch no state
@@ -359,7 +415,7 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
         graph = graph_provider(graph_name)
         if graph is None:
             return ""
-        return nudge_text(graph, terms[0], terms[1], search_roots(cwd), cwd)
+        return nudge_text(graph, terms[0], terms[1], search_roots(cwd), cwd, product)
 
     text = _with_deadline(lookup, budget_s)
     if not text:
@@ -370,17 +426,19 @@ def _pre_tool_use(payload, graph_provider, budget_s: float) -> str:
             return ""
         me["nudged"] = True
         state["nudges"] += 1
-    return json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_EVENT, "additionalContext": text}})
+    from auryn.core.session_hook import context_json
+
+    return context_json(HOOK_EVENT, text, product)
 
 
-def main() -> int:
+def main(agent: str | None = None) -> int:
     """Entry point for `auryn hook pre-tool-use`: prints at most one JSON line, always exits 0."""
     try:
         raw = sys.stdin.read() if not sys.stdin.isatty() else ""
         payload = json.loads(raw) if raw.strip() else None
     except Exception:
         payload = None
-    out = pre_tool_use(payload)
+    out = pre_tool_use(payload, agent=agent)
     if out:
         with contextlib.suppress(Exception):
             sys.stdout.write(out + "\n")

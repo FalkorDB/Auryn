@@ -265,3 +265,75 @@ def test_a_folder_of_repos_sharing_the_graph_is_nudged_with_repo_relative_paths(
     out = nudge_hook.pre_tool_use(_event(ws, "Glob", {"pattern": "repos/eco/r0/pkg/util.py"}, session="w3"),
                                   graph_provider=provider)
     assert _context(out).startswith("[auryn] pkg/util.py is in the code graph.")
+
+
+@pytest.mark.parametrize("command", ["rg -n sanitize_label", "rg -n label pkg/util.py", "rg -n label pkg/"])
+def test_codex_is_nudged_without_claudes_tool_loading_step(indexed, command):
+    repo, provider = indexed
+    text = _context(nudge_hook.pre_tool_use(
+        _event(repo, "Bash", {"command": command}), graph_provider=provider, agent="codex"))
+    assert text.startswith("[auryn] ") and "mcp__auryn__ask" in text
+    assert "ToolSearch" not in text and "get_entities" not in text
+
+
+def test_copilot_is_nudged_with_its_own_tool_names(indexed):
+    repo, provider = indexed
+    out = json.loads(nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot"))
+    assert set(out) == {"additionalContext"}  # no permission decision: "allow" would skip the user's approval
+    assert 'auryn-ask("who calls' in out["additionalContext"] and "mcp__" not in out["additionalContext"]
+
+
+def test_copilot_that_used_the_graph_is_not_nudged(indexed):
+    repo, provider = indexed
+    nudge_hook.pre_tool_use(_event(repo, "auryn-ask", {}), graph_provider=provider, agent="copilot")
+    assert nudge_hook.pre_tool_use(
+        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot") == ""
+
+
+def test_parallel_hooks_never_lose_an_update_of_the_session_state():
+    # No database, so the Windows job runs it too, with that system's own lock.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def bump(_):
+        with nudge_hook._session_state("s") as state:
+            state["nudges"] += 1
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(bump, range(12)))
+    with nudge_hook._session_state("s") as state:
+        assert state["nudges"] == 12
+
+
+def test_a_state_someone_else_keeps_locked_gives_no_hint_instead_of_a_wait(monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    monkeypatch.setattr(nudge_hook, "LOCK_WAIT_S", 0.05)
+    with nudge_hook._session_state("s") as state:
+        state["nudges"] = 1
+    path = nudge_hook._state_dir() / "s.json"
+    before = path.read_text()
+    with open(path) as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        used = {"session_id": "s", "tool_name": "mcp__auryn__locate", "tool_input": {}}
+        start = time.monotonic()
+        assert nudge_hook.pre_tool_use(used) == ""
+        assert time.monotonic() - start < 2
+    assert path.read_text() == before
+
+
+def test_the_state_is_locked_without_fcntl(monkeypatch):
+    # As on native Windows, where the hint used to vanish: the lock is held until the state is written.
+    from types import SimpleNamespace
+
+    calls = []
+
+    def locking(fd, mode, nbytes):
+        calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes, os.fstat(fd).st_size > 0))
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK=1, LK_UNLCK=0, locking=locking))
+    with nudge_hook._session_state("s") as state:
+        state["nudges"] = 2
+    assert calls == [(1, 1 << 30, 1, False), (0, 1 << 30, 1, True)]
+    with nudge_hook._session_state("s") as state:
+        assert state["nudges"] == 2

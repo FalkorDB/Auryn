@@ -45,9 +45,9 @@ def do_install(
     load_config()  # an unreadable config.toml fails here, before any agent is touched
     registrations = []
     for adapter in adapters:
-        if not adapter.detect():
-            continue
         try:
+            if not adapter.detect():
+                continue
             registrations.append(adapter.register(command))
         except Exception as e:  # noqa: BLE001 -- one bad agent must not fail the whole install
             logger.warning("Skipped %s: could not register (%s)", adapter.name, e)
@@ -55,11 +55,15 @@ def do_install(
     # registered repos, embed mode) -- a re-install only updates the backend and the set of
     # registered agents, it must not silently reset persisted settings. The manifest also keeps
     # an agent an earlier run registered and this one didn't (not detected from this shell, or
-    # its registration failed) -- `uninstall` reverses only what the manifest lists.
+    # its registration failed) -- `uninstall` reverses only what the manifest lists. It keeps one in
+    # another file: CODEX_HOME or COPILOT_HOME named another profile then, and its hooks are still there.
     prior = load_config()  # as it is NOW: registering took a while, and an ingest may have saved
     config = replace(prior, backend=backend, agents=tuple(registrations))
     names = {r.name for r in registrations}
-    save_config(replace(config, agents=tuple(a for a in prior.agents if a.name not in names) + config.agents))
+    files = {(r.name, r.config_path) for r in registrations}
+    kept = tuple(a for a in prior.agents
+                 if a.name not in names or (a.config_path and (a.name, a.config_path) not in files))
+    save_config(replace(config, agents=kept + config.agents))
     return config
 
 

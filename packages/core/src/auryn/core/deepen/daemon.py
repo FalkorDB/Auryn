@@ -380,7 +380,7 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
     silently stayed shallow (#975). On a fresh connection (a DB error may have poisoned the old one), and
     best-effort: the graph may be what failed."""
     from auryn.core.graph_client import GraphWriter
-    from auryn.core.ingest import _deep_project_id
+    from auryn.core.ingest import _project_id
 
     report = exc.report
     if _STOP["flag"]:  # `auryn stop` is shutting FalkorDB down: recording would start it again
@@ -389,9 +389,7 @@ def _record_dropped(graph_name: str, exc: DeepPassFailed) -> None:
     try:
         writer = GraphWriter(_connect().select_graph(graph_name))
         for r in exc.errored:
-            pid = _deep_project_id(r.language, report.project_name, report.solution_name)
-            if pid is None:
-                continue
+            pid = _project_id(r.language, report.project_name, report.solution_name)
             why = (f"the background deep pass failed {_MAX_ATTEMPTS} times"
                    + (f": {str(_why(r))[:300]}" if _why(r) else ""))
             # Only while the Project is still at the attempted commit: the lock was released after the

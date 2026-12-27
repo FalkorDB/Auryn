@@ -3872,3 +3872,26 @@ def test_test_files_named_in_bytes_that_are_not_utf8_never_reach_a_query(graph):
     names = ["tests/test_caf\udce9.py", "src/Caf\udce9Test.java"]
     assert test_impact._tests_in_files(graph, {}, names) == []
     assert test_impact.jvm_inherited_test_ids(graph, names[1:]) == []
+
+
+def test_supertypes_walk_a_diamond_once_and_stop_at_the_depth(graph, monkeypatch):
+    """Each type once, by level: a variable-length match enumerates every path through a hierarchy
+    of interfaces, which diamonds multiply (seen on a C# repository: minutes per changed file)."""
+    graph.query("CREATE (:Entity:Class {id: 'K'}), (:Entity:Interface {id: 'A'}), (:Entity:Interface {id: 'B'}), "
+                "(:Entity:Interface {id: 'C'}), (:Entity:Class {id: 'D'})")
+    for a, b in [("K", "A"), ("K", "B"), ("A", "C"), ("B", "C"), ("K", "D"), ("D", "A")]:
+        rel = "EXTENDS" if b == "D" else "IMPLEMENTS"
+        graph.query(f"MATCH (x {{id: '{a}'}}), (y {{id: '{b}'}}) CREATE (x)-[:{rel}]->(y)")
+    asked = []
+    real = test_impact._rows
+
+    def rows(g, query, ids, *a, **k):
+        asked.append((query, list(ids)))
+        return real(g, query, ids, *a, **k)
+
+    monkeypatch.setattr(test_impact, "_rows", rows)
+    assert test_impact._supertypes(graph, ["K", "A"]) == {"K": {"A", "B", "C", "D"}, "A": {"C"}}
+    assert all("*" not in q for q, _ in asked)  # one hop per query
+    expanded = [i for _, ids in asked for i in ids]
+    assert sorted(expanded) == sorted(set(expanded)) == ["A", "B", "C", "D", "K"]  # each type once
+    assert test_impact._supertypes(graph, ["K"], depth=1) == {"K": {"A", "B", "D"}}
