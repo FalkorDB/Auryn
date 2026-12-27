@@ -278,10 +278,33 @@ def test_copilot_that_used_the_graph_is_not_nudged(indexed):
         _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot") == ""
 
 
-def test_the_nudge_works_without_fcntl(indexed, monkeypatch):
-    # Native Windows has no fcntl; the hint used to vanish there.
-    repo, provider = indexed
+def test_parallel_hooks_never_lose_an_update_of_the_session_state():
+    # No database, so the Windows job runs it too, with that system's own lock.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def bump(_):
+        with nudge_hook._session_state("s") as state:
+            state["nudges"] += 1
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(bump, range(12)))
+    with nudge_hook._session_state("s") as state:
+        assert state["nudges"] == 12
+
+
+def test_the_state_is_locked_without_fcntl(monkeypatch):
+    # As on native Windows, where the hint used to vanish: the lock is held until the state is written.
+    from types import SimpleNamespace
+
+    calls = []
+
+    def locking(fd, mode, nbytes):
+        calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes, os.fstat(fd).st_size > 0))
+
     monkeypatch.setitem(sys.modules, "fcntl", None)
-    event = _event(repo, "Grep", {"pattern": "sanitize_label"})
-    assert nudge_hook.pre_tool_use(event, graph_provider=provider)
-    assert nudge_hook.pre_tool_use(event, graph_provider=provider) == ""  # the state was still saved
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking))
+    with nudge_hook._session_state("s") as state:
+        state["nudges"] = 2
+    assert calls == [(1, 1 << 30, 1, False), (0, 1 << 30, 1, True)]
+    with nudge_hook._session_state("s") as state:
+        assert state["nudges"] == 2

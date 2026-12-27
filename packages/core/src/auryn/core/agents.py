@@ -243,8 +243,9 @@ def _install_shared_skill(skills_dir: Path) -> str | None:
     dest = skills_dir / _SKILL_NAME
     mine = dest / "SKILL.md"
     recorded = any(a.skill_path == str(dest) for a in load_config().agents)
-    fresh = not mine.exists() and not dest.is_symlink()
+    fresh = False
     try:
+        fresh = not mine.exists() and not dest.is_symlink()
         if mine.is_symlink() or (mine.exists() and not recorded
                                  and mine.read_bytes() != (_skill_source() / "SKILL.md").read_bytes()):
             logger.warning("Kept your own skill at %s; the bundled one was not copied", dest)
