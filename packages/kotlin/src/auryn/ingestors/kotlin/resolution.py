@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -132,6 +132,11 @@ def _same_signature(m: RawFunction, declared: list[RawFunction], generics: Itera
                             for theirs, ours in zip(d.parameters, m.parameters))]
 
 
+# A lookup of _Defaults that asks for others as it goes: it yields `(m, owner)` for the defaults the
+# nearest declarations of `m` above `owner` have, is sent them, and returns its own answer (_Defaults._run).
+_Steps = Generator[tuple[RawFunction, _Entry], list[bool] | None, list[bool] | None]
+
+
 class _Defaults:
     """Which parameters have a default value. An `override` or an `actual` can't restate the ones its
     base or `expect` declaration gives, so they are read there when the project has it."""
@@ -139,7 +144,7 @@ class _Defaults:
     def __init__(self, raw_files: list[RawFile], type_index: dict[str, list[_Entry]]) -> None:
         self._type_index = type_index
         self._keys: dict[int, tuple[str, ...]] = {}  # id(RawType) -> its package and enclosing type names
-        self._above: dict[tuple, list[bool] | None] = {}  # _overridden's answers, by type and signature
+        self._above: dict[tuple, list[bool] | None] = {}  # _look_above's answers, by type and signature
         # what the `expect` type of that key declares; under the package alone, the `expect` functions
         self._expected: dict[tuple[str, ...], list[RawFunction]] = defaultdict(list)
         for rf in raw_files:
@@ -157,12 +162,38 @@ class _Defaults:
     def required(self, m: RawFunction, owner: _Entry | None, package: str) -> int | None:
         """How many arguments a call of `m` must pass; None when the declaration that would say isn't in
         the project."""
-        inherited = self._inherited(m, owner, package)
+        inherited = self._run(self._inherited(m, owner, package))
         if inherited is None:
             return None
         return sum(not (p.is_vararg or p.has_default or d) for p, d in zip(m.parameters, inherited))
 
-    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str) -> list[bool] | None:
+    def _run(self, steps: _Steps) -> list[bool] | None:
+        """Runs `steps` to its answer, looking up each `(m, owner)` it asks for as _look_above would
+        answer it: once per type and signature, a cycle back to one still being looked up finds None.
+        An explicit stack, not recursion: a hierarchy thousands of levels deep is walked as well."""
+        stack: list[tuple[tuple | None, _Steps]] = [(None, steps)]
+        answer: list[bool] | None = None
+        while True:
+            key, top = stack[-1]
+            try:
+                m, owner = top.send(answer)
+            except StopIteration as done:
+                stack.pop()
+                answer = done.value
+                if key is not None:
+                    self._above[key] = answer
+                if not stack:
+                    return answer
+                continue
+            key = (id(owner.raw_type), m.name, tuple(p.type for p in m.parameters))
+            if key in self._above:
+                answer = self._above[key]
+            else:
+                self._above[key] = None  # what a cycle back here finds
+                stack.append((key, self._look_above(m, owner)))
+                answer = None
+
+    def _inherited(self, m: RawFunction, owner: _Entry | None, package: str) -> _Steps:
         """For each parameter of `m`, whether the declarations it overrides or is the `actual` of give it
         a default; None when one of them isn't in the project."""
         out = [False] * len(m.parameters)
@@ -175,22 +206,15 @@ class _Defaults:
             elif not expected or (m.kind != "CONSTRUCTOR" and not overrides):
                 return None  # (an unmatched constructor is one the `expect` class doesn't have: its own defaults)
         if overrides:
-            bases = self._overridden(m, owner)
+            bases = yield m, owner  # the defaults the nearest declarations of `m` above `owner` have
             if bases is None:
                 return None
             out = [a or b for a, b in zip(out, bases)]
         return out
 
-    def _overridden(self, m: RawFunction, owner: _Entry) -> list[bool] | None:
+    def _look_above(self, m: RawFunction, owner: _Entry) -> _Steps:
         """The defaults the nearest declarations of `m` above `owner` have; None when there is none in the
         project, or it overrides one that isn't. Looked up once per type, however many paths lead to it."""
-        key = (id(owner.raw_type), m.name, tuple(p.type for p in m.parameters))
-        if key not in self._above:
-            self._above[key] = None  # what a cycle back here finds
-            self._above[key] = self._look_above(m, owner)
-        return self._above[key]
-
-    def _look_above(self, m: RawFunction, owner: _Entry) -> list[bool] | None:
         out: list[bool] | None = None
         for name in (owner.raw_type.superclass, *owner.raw_type.interfaces):
             base = _resolve_target(name, self._type_index, owner.package, owner.module)
@@ -198,13 +222,13 @@ class _Defaults:
                 continue
             matches = _same_signature(m, base.raw_type.methods, base.raw_type.type_parameters)
             if not matches:
-                found = self._overridden(m, base)
+                found = yield m, base
                 if found is None:
                     continue  # this supertype doesn't declare it: another one does
             else:
                 found = _merge_defaults([False] * len(m.parameters), matches)
                 for match in matches:
-                    above = self._inherited(match, base, base.package)
+                    above = yield from self._inherited(match, base, base.package)
                     if above is None:
                         return None
                     found = [a or b for a, b in zip(found, above)]

@@ -147,7 +147,17 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         is_static = any(k in ("static", "class") for k in keywords)
         return keywords, attributes, access, is_static
 
+    def _operator_operand(prefix):
+        """The operand of an operator prefix expression (`!x`, `-x`, `&x`); None for an implicit
+        member (`.success`), whose operation is the dot."""
+        operation = prefix.child_by_field_name("operation")
+        if operation is None or operation.type == ".":
+            return None
+        return prefix.child_by_field_name("target")
+
     def _receiver_key(target) -> str | None:
+        while target is not None and target.type == "prefix_expression":  # tree-sitter-swift < 0.7.4: `!x.m()`
+            target = _operator_operand(target)  # None for an implicit member (`.x`)
         if target is None:
             return None
         t = target.type
@@ -169,8 +179,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return None
         # tree-sitter-swift parses `return a + f(x)` as call_expression(additive_expression(a + f), (x)):
         # the call suffix lands on the whole binary expression, whose rightmost operand is the real callee.
-        while callee.type in _BINARY_EXPRESSIONS and callee.named_children:
-            callee = callee.named_children[-1]
+        # Likewise `!a.b(c)` (tree-sitter-swift 0.7.4) or `-abs(x)`: call_expression(prefix_expression(op, a.b),
+        # (c)); the operand is the real callee. `.success(x)` (an implicit member, op ".") stays unresolved.
+        while True:
+            if callee.type in _BINARY_EXPRESSIONS and callee.named_children:
+                callee = callee.named_children[-1]
+            elif callee.type == "prefix_expression" and _operator_operand(callee) is not None:
+                callee = _operator_operand(callee)
+            else:
+                break
         if callee.type == "simple_identifier":  # bare `foo()` or construction `Foo(...)`
             return RawCall(name=txt(callee), receiver=None), callee.start_point[0] + 1
         if callee.type == "navigation_expression":

@@ -32,6 +32,16 @@ name: release
 # `auryn install` gives Codex that same skill. tests/test_codex_plugin.py checks it, and that the server's
 # tools and the hooks are the ones `auryn install` gives Codex.
 #
+# The GitHub Copilot plugin is version-pinned too. In the same PR, update `version` in
+# copilot-plugin/plugin.json and .github/plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the
+# plugin's mcp.json, com.github.copilot/hooks/hooks.json and README.md, and copy the skill from the release tag,
+# as it is. tests/test_copilot_plugin.py checks it.
+#
+# The Cursor plugin is version-pinned too. In the same PR, update `version` in cursor-plugin/.cursor-plugin/plugin.json
+# and .cursor-plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the plugin's mcp.json,
+# hooks/hooks.json and README.md, and copy the skill from the release tag, writing `plugin-auryn-auryn` for
+# `user-auryn`: that is what Cursor calls the plugin's server. tests/test_cursor_plugin.py checks it.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.
@@ -171,7 +181,6 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
-          attestations: false
 
   # Real publish: on a GitHub Release, or manual dispatch with target=pypi.
   publish-pypi:
@@ -189,4 +198,3 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           skip-existing: true
-          attestations: false
