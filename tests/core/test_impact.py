@@ -3,6 +3,7 @@ two-service graph, plus a real git round-trip. Embedded-FalkorDB tests skip with
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -12,7 +13,14 @@ from click.testing import CliRunner
 from auryn.cli import cli
 from auryn.core import graph_client
 from auryn.core import impact as impact_mod
-from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
+from auryn.core.impact import (
+    DiffSides,
+    git_diff,
+    git_toplevel,
+    impact_of_diff,
+    parse_unified_diff,
+    symbols_in_ranges,
+)
 
 
 # -- parse_unified_diff (pure) ---------------------------------------------------------------
@@ -561,6 +569,10 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
 
 
+def _mapped(*symbols):
+    return impact_mod._Mapped(list(symbols), set(), {}, set(), set())
+
+
 def _fan(graph, n):
     # one changed function `p/c` with n callers, each exposing an endpoint, one of them in another service
     graph.query("CREATE (:Function:Entity {id: 'p/c', name: 'c'})")
@@ -575,7 +587,7 @@ def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypat
     # gate: they must cover every affected node, not just the listed page.
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=3)
     imp = report["impact"]
     assert len(imp["affected"]) == 3 and report["next_offset"] == 3 and report["truncated"] is True
@@ -587,7 +599,7 @@ def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypat
 def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     pages, offset = [], 0
     while offset is not None:
         r = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=offset)
@@ -603,7 +615,7 @@ def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
 def test_the_closure_is_complete_however_the_changed_ids_are_sliced(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     whole = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
     monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)                   # every hop's frontier in slices of 2
     sliced = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
@@ -618,7 +630,7 @@ def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeyp
         "(:Function:Entity {id: 'p/a', name: 'a'})-[:CALLS]->(c), "
         "(:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Module:Entity {id: 'p/a', name: 'm'})")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     imp = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]
     assert [(a["id"], a["name"], a["kind"]) for a in imp["affected"]] == [("p/a", "a", "Function")]
     assert imp["cross_service_consumers"] == []
@@ -627,13 +639,13 @@ def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeyp
 def test_a_later_page_is_truncated_and_bad_bounds_are_refused(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     last = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=10)
     assert (last["offset"], last["next_offset"], last["truncated"]) == (10, None, True)  # not the whole list
     for bad in ({"limit": -1}, {"offset": -1}):
         with pytest.raises(ValueError):
             impact_of_diff(graph, {"p/x.py": [(1, 2)]}, **bad)
-    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, changed, projects, repo: ([], set(), {}))
+    monkeypatch.setattr("auryn.core.impact._map_diff", lambda *_: _mapped())
     empty = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, offset=4)
     assert (empty["offset"], empty["next_offset"], empty["truncated"]) == (4, None, False)
 
@@ -649,7 +661,7 @@ def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
         "(:Class:Entity {id: 'p/d', name: 'd4'})-[:CALLS]->(c), "
         "(:Function:Entity {id: 'p/e', name: 'e'})-[:CALLS]->(c)")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
     assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
     assert len(report["impact"]["affected"]) == 1
@@ -662,7 +674,7 @@ def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
         "(:Module:Entity {id: 'p/x', name: 'unrelated_module'}), "
         "(:Method:Entity {id: 'p/x', name: 'caller'})-[:CALLS]->(c)")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
     assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")
 
@@ -771,6 +783,375 @@ def _ingested(tmp_path, files: dict[str, str]):
     g = _seeded(tmp_path, "RETURN 1")
     ingest.ingest_directory(GraphWriter(g), str(src), project_name="demo", deep="off")
     return g
+
+
+_SYNCED = """import os
+
+
+def one():
+    return 1
+
+
+def two():
+    return one()
+
+
+class Box:
+    def get(self):
+        return two()
+
+    def put(self):
+        return 3
+
+
+def last():
+    return Box()
+"""
+
+
+def _behind(tmp_path, dirty=None, synced=None, file="m.py"):
+    """(repo, commit, impact): a git repository with `file` committed and ingested -- `dirty`: its
+    uncommitted text at the time -- and the changed symbols and report of a diff there."""
+    from auryn.core import ingest
+    from auryn.core.graph_client import GraphWriter
+
+    r = tmp_path / "repo"
+    r.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+        subprocess.run(["git", "-C", str(r), *args], check=True)
+    (r / file).write_text(synced or _SYNCED)
+    commit = lambda: [subprocess.run(["git", "-C", str(r), *a], check=True)  # noqa: E731
+                      for a in (["add", "-A"], ["commit", "-qm", "x"])]
+    commit()
+    if dirty is not None:
+        (r / "m.py").write_text(dirty)
+    g = _seeded(tmp_path, "RETURN 1")
+    ingest.ingest_directory(GraphWriter(g), str(r), project_name="demo", deep="off")
+
+    def sync_commit():
+        ingest.ingest_repository(GraphWriter(g), str(r), ref="HEAD", project_name="demo", deep="off",
+                                 cache_root=tmp_path / "cache")
+
+    commit.sync = sync_commit
+
+    def report(base=None, head=None, staged=False):
+        diff = git_diff(str(r), base, head, staged=staged)
+        changed, _ = parse_unified_diff(diff)
+        return impact_of_diff(g, changed, repo=str(r), sides=DiffSides(diff, base, head, staged))
+
+    return r, commit, report
+
+
+def _names(report):
+    return sorted(s["name"] for s in report["changed_symbols"])
+
+
+@pytest.mark.parametrize("edits, expected", [
+    ([("import os\n", "import os\n" + "# note\n" * 12), ("return 1\n", "return 10\n")], ["one"]),
+    ([("import os\n", ""), ("return Box()", "return Box")], ["last"]),
+    ([("def two():\n    return one()\n\n\n", "")], ["two"]),  # removed: its callers are the impact
+    ([("    return one()\n", "    x = one()\n    return x\n")], ["two"]),
+    ([("    return 1\n", "    return 1\n    print(2)\n")], ["one"]),  # added under its last line
+    ([("def one():\n", "def one():\n    print(2)\n")], ["one"]),
+    ([("def two():", "@cache\ndef two():")], ["two"]),
+    ([("        return 3\n", "        return 3\n\n    def drop(self):\n        return 4\n")], ["Box"]),
+    ([("    def put", "    def drop(self):\n        return 4\n\n    def put")], ["Box"]),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], []),
+    ([("    return Box()\n", "    return Box()\n\n\ndef new():\n    return 5\n")], []),
+], ids=["shifted-down", "shifted-up", "function-removed", "body-grows", "line-after-the-last", "line-after-the-first",
+        "decorator-added", "method-added-last", "method-added-between", "function-added", "function-added-at-the-end"])
+def test_impact_of_diff_names_what_an_unsynced_edit_changed(tmp_path, monkeypatch, edits, expected):
+    """The graph holds the last commit (the default sync), the diff the working tree: its lines were
+    read against the graph's, so an edit below 12 added lines named the functions 12 lines up."""
+    r, commit, report = _behind(tmp_path)
+    text = _SYNCED
+    for old, new in edits:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    (r / "m.py").write_text(text)
+
+    assert _names(report()) == expected
+    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+    assert _names(report(staged=True)) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # a branch, against a graph of its base
+    assert report()["changed_symbols"] == []
+
+
+def test_impact_of_diff_with_a_graph_of_neither_side(tmp_path, monkeypatch):
+    """A graph synced two commits before the diff: the lines go through that commit's version."""
+    r, commit, report = _behind(tmp_path)
+    (r / "m.py").write_text("# note\n" * 9 + _SYNCED)
+    commit()
+    (r / "m.py").write_text("# note\n" * 9 + _SYNCED.replace("return 1", "return 10"))
+    assert _names(report()) == ["one"]
+
+
+def _edited(text, *edits):
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
+
+
+_TWO = "def two():\n    return one()\n\n\n"
+
+
+@pytest.mark.parametrize("since, edit, expected", [
+    ([("return 1\n", "return 10\n"), (_TWO, "")], ("return 10\n", "return 1\n"), ["one"]),
+    ([(_TWO, "")], ("return 1\n", "return 10\n"), ["one"]),
+    ([("def one():\n    return 1\n\n\n", ""), ("return one()", "return 2")], ("return 2", "return 7"), ["two"]),
+    ([("    return 1\n", "    print(1)\n    return 1\n\n\ndef new():\n    return 5\n")], ("return 5", "return 6"), []),
+    ([("    return 1\n", "    return 1\n    print(1)\n\n\ndef new():\n    return 5\n")], ("return 5", "return 6"), []),
+    ([("    return 1\n", "    return 1\n    print(1)\n\n\ndef new():\n    return 5\n")], ("print(1)", "print(2)"), ["one"]),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], ("return 5\n", "return 5\n    print(5)\n"), []),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], ("def new():\n    return 5\n\n\n", ""), []),
+    ([("return 1\n", "return 10\n"), ("return one()", "return 20")], ("return 20", "return 21"), ["two"]),
+    ([("import os\n", "# note\n" * 9)], (_TWO, ""), ["two"]),
+    ([(_TWO, "")], ("    return 1\n", "    return 1\n\n@cache\n"), ["Box"]),
+], ids=["revert-beside-a-removal", "edit-beside-a-removal", "edit-below-a-removal", "edit-a-later-function",
+        "edit-a-later-function-under-a-grown-one", "edit-a-later-line", "grow-a-later-function",
+        "remove-a-later-function", "edit-one-of-two-changed", "remove-below-a-shift",
+        "decorator-where-a-function-was-removed"])
+def test_impact_of_diff_leaves_out_what_changed_between_the_sync_and_the_diff(tmp_path, monkeypatch, since, edit, expected):
+    """Reviews (#1258): a graph older than the diff's base. The lines of the commits between were
+    taken for the diff's: an edit beside a function removed earlier named that function."""
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, *since)
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(_edited(base, edit))
+    assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected
+
+
+@pytest.mark.parametrize("since, edit, expected", [
+    (("def two():", "def two(x):"), ("    return one()\n", "    return one()\n    print(3)\n"), ["two"]),
+    (("def two():\n    return one()\n", "def two(x):\n    y = 1\n"), ("    y = 1\n", "    y = 2\n"), ["two"]),
+], ids=["grows", "rewritten"])
+def test_impact_of_diff_knows_a_function_by_its_name_when_its_signature_changed(tmp_path, monkeypatch, since, edit, expected):
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, since)
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(_edited(base, edit))
+    assert _names(report()) == expected
+
+
+def test_impact_of_diff_tells_a_new_function_from_one_with_the_same_lines(tmp_path, monkeypatch):
+    """git pairs equal lines: the last line of the function added here is the one that was in `one`."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    a = 1\n    b = 2\n")
+    base = "def one():\n    a = 1\n    b = 5\n"
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(base + "\n\ndef new():\n    c = 3\n    b = 2\n")
+    assert _names(report()) == []
+
+
+def test_impact_of_diff_does_not_take_an_edited_line_for_a_removals_place(tmp_path, monkeypatch):
+    """A removal is placed at the line above it, which here is the one line the diff edits."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    return 1\ndef gone():\n    return 2\ndef last():\n    return 3\n")
+    (r / "m.py").write_text("def one():\n    return 10\ndef last():\n    return 3\n")
+    commit()
+    (r / "m.py").write_text("def one():\n    return 1\ndef last():\n    return 3\n")
+    assert _names(report()) == ["one"]
+
+
+def test_impact_of_diff_reads_a_function_split_since_the_sync(tmp_path, monkeypatch):
+    """The end of `one` became a function of its own: a change there isn't in `one`."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    a = 1\n\n    b = 2\n    return b\n")
+    split = "def one():\n    a = 1\n\n\ndef new():\n    c = 3\n\n    b = 2\n    return b\n"
+    (r / "m.py").write_text(split)
+    commit()
+    (r / "m.py").write_text(split.replace("c = 3", "c = 4"))
+    assert _names(report()) == []
+
+
+_DECORATED = _SYNCED.replace("def two():", "@cache\ndef two():")
+
+
+@pytest.mark.parametrize("synced, edit, expected", [
+    (_SYNCED, ("def two():", "@retry(\n    times=3,\n)\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(times=3,\n       wait=1)\ndef two():"), ["two"]),
+    (_SYNCED, ("    def put", "    @retry(\n        times=3,\n    )\n    def put"), ["put"]),
+    (_DECORATED, ("@cache\n", "@log\n@cache\n"), ["two"]),
+    (_DECORATED, ("@cache\n", "@retry(\n    times=3,\n)\n@cache\n"), ["two"]),
+    (_SYNCED, ("def two():", "@cache\n# why\n\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(\n\n    times=3,\n)\ndef two():"), ["two"]),
+    (_SYNCED, ("\n\n\ndef two():", "\n\n@cache\ndef two():"), ["two"]),  # in the place of a blank line
+    (_SYNCED, ("    return one()\n\n", "    return one()\n    print(3)\n"), ["two"]),
+    (_DECORATED, ("@cache\n", "@log\n"), ["two"]),
+    (_SYNCED, ("def two():", "@registry[\"cached\"]\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@factory().decorate\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(\")\",\n       times=3)\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "[1, 2]\ndef two():"), []),
+    (_SYNCED, ("def two():", "SIZES = [\n    3,\n]\ndef two():"), []),
+    (_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"), []),
+], ids=["multi-line", "multi-line-closed-on-its-last-line", "multi-line-on-a-method", "above-a-decorator",
+        "multi-line-above-a-decorator", "above-a-comment", "multi-line-with-a-blank-line", "for-a-blank-line",
+        "body-for-a-blank-line", "changed", "subscript", "attribute-of-a-call", "bracket-in-a-string", "a-list-expression-above", "a-list-above", "a-decorated-function-above"])
+def test_impact_of_diff_reads_a_decorator_added_above_a_function(tmp_path, monkeypatch, synced, edit, expected):
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected
+    commit.sync()  # the graph is at the diff's new side, and holds `new` too
+    assert [n for n in _names(report("HEAD~1", "HEAD")) if n != "new"] == expected
+
+
+_RUST = "fn one(\n    x: i32,\n) -> i32 {\n    x\n}\n\nfn two() -> i32 {\n    one(1)\n}\n"
+_CPP = "class Box\n{\n    int One()\n    {\n        return 1;\n    }\n\n    int Two()\n    {\n        return One();\n    }\n};\n"
+
+
+@pytest.mark.parametrize("file, synced, edit, expected", [
+    ("m.rs", _RUST, ("fn two", "#[inline]\n#[allow(\n    dead_code,\n)]\nfn two"), ["two"]),
+    ("m.rs", _RUST, ("    x\n}\n", "    x\n}\n\nfn new() -> i32 {\n    5\n}\n"), []),
+    ("m.rs", _RUST, ("-> i32 {\n    x\n", "-> i32 {\n    let y = 1;\n    x\n"), ["one"]),
+    ("m.rs", _RUST, ("    one(1)\n", "    one(1)\n#[cfg(x)]\n    ;\n"), ["two"]),
+    ("m.cpp", _CPP, ("        return 1;\n", "#if DEBUG\n        Log();\n#endif\n        return 1;\n"), ["One"]),
+    ("m.cpp", _CPP, ("    int Two", "    int New()\n    {\n        return 5;\n    }\n\n    int Two"), ["Box"]),
+], ids=["rust-attribute", "rust-new-function", "rust-body", "rust-unindented", "cpp-directive", "cpp-new-method"])
+def test_impact_of_diff_reads_added_lines_of_a_language_with_braces(tmp_path, monkeypatch, file, synced, edit, expected):
+    r, _commit, report = _behind(tmp_path, synced=synced, file=file)
+    (r / file).write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+
+
+_GO = "package m\n\ntype S struct{}\n\nfunc (s S) One() int {\n\treturn 1\n}\n\nfunc (s S) Last() int {\n\treturn 3\n}\n"
+_JS = "class Box {\n  one() {\n    return 1;\n  }\n\n  last() {\n    return 3;\n  }\n}\n"
+_RUST_ONE_LINE = "#[inline] fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n"
+_JAVA = "class Box {\n  @Deprecated int one() {\n    return 1;\n  }\n\n  int two() {\n    return 2;\n  }\n}\n"
+
+
+@pytest.mark.parametrize("file, synced, since, edit, expected", [
+    # every Go method starts with `func (`: one that replaced another was taken for it
+    ("m.go", _GO, ("One() int {\n\treturn 1", "Two() int {\n\tx := 2\n\treturn x"), ("x := 2", "x := 5"), []),
+    ("m.go", _GO, ("One() int {\n\treturn 1", "One(a int) int {\n\tx := 2\n\treturn x"), ("x := 2", "x := 5"), ["One"]),
+    ("m.js", _JS, None, ("  }\n\n  last", "  }\n  #two() {\n    return 2;\n  }\n\n  last"), ["Box"]),
+    ("m.ts", _JS, None, ("  }\n\n  last", "  }\n  *two() {\n    yield 2;\n  }\n\n  last"), ["Box"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("    1\n", "    5\n"), ["one"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("#[inline]", "#[inline(always)]"), ["one"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("fn two", "#[inline] #[must_use] // hot\nfn two"), ["two"]),
+    ("m.java", _JAVA, None, ("return 1", "return 5"), ["one"]),
+    ("m.py", _SYNCED, ("class Box:", "class Crate:"), ("return 3", "return 4"), ["put"]),
+], ids=["go-another-method", "go-signature", "js-private-method", "ts-generator-method", "rust-attribute-on-the-line",
+        "rust-attribute-on-the-line-changed", "rust-two-attributes", "java-annotation-on-the-line", "class-renamed"])
+def test_impact_of_diff_reads_the_declarations_of_a_language(tmp_path, monkeypatch, file, synced, since, edit, expected):
+    """Reviews (#1258). `since`: committed between the sync and the diff."""
+    r, commit, report = _behind(tmp_path, synced=synced, file=file)
+    base = _edited(synced, since) if since else synced
+    (r / file).write_text(base)
+    if since:
+        commit()
+    (r / file).write_text(_edited(base, edit))
+    assert _names(report()) == expected
+
+
+@pytest.mark.parametrize("path, line", [("m.cs", 2), ("m.py", 1)])
+def test_a_bracket_is_an_attribute_only_where_the_language_has_them(path, line):
+    """The line `[Obsolete]` adds above line 2 of the synced version."""
+    side = impact_mod._Side(["int x;", "[Obsolete]", "int Two()"], impact_mod._hunks("+++ b/m\n@@ -1,0 +2 @@\n+[Obsolete]")["m"], path, set())
+    assert side.change(2) == ((2, 2) if line == 2 else impact_mod._Between(1, 2))
+
+
+@pytest.mark.parametrize("path, text, alone", [
+    ("m.cs", "[Fact]", True), ("m.cs", "[Fact] void One()", False), ("m.cs", "[A][B(1)]", True), ("m.cs", "[A(", True),
+    ("m.php", "#[A]", True), ("m.java", "@A @B(1) // why", True), ("m.java", "@ x", False), ("m.ts", "@Component({", True),
+    ("m.kt", "@A fun one() {", False), ("m.rb", "@x = 1", False),
+])
+def test_a_decorator_with_its_declaration_on_the_line_is_the_declaration(path, text, alone):
+    assert impact_mod._Side([text], [], path, set())._decorates(1) is alone
+
+
+def test_impact_of_diff_leaves_a_decorator_to_a_function_the_graph_does_not_have(tmp_path, monkeypatch):
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"))
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(base.replace("@cache", "@log"))
+    assert _names(report()) == []
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["committed", "uncommitted"])
+def test_impact_of_diff_with_a_graph_of_the_new_side(tmp_path, monkeypatch, dirty):
+    """Review (#1258): a removed function was read as a change of the one above it."""
+    before = "def one():\n    return 1\ndef gone():\n    return 2\ndef last():\n    return 3\n"
+    r, commit, report = _behind(tmp_path, synced=before,
+                                dirty=_edited(before, ("def gone():\n    return 2\n", ""), ("return 3", "return 4")))
+    if not dirty:
+        commit()
+        commit.sync()
+    got = report() if dirty else report("HEAD~1", "HEAD")
+    assert _names(got) == ["last"]
+    assert not any("auryn sync" in f for f in got["flags"])
+
+
+@pytest.mark.parametrize("added", ["    print(1)\n", "# note\n    print(1)\n"], ids=["statement", "below-a-comment"])
+def test_impact_of_diff_says_when_the_last_function_grew_since_an_uncommitted_sync(tmp_path, monkeypatch, added):
+    """Review (#1258): what the graph has is still in its place, but the function goes on below it."""
+    r, _commit, report = _behind(tmp_path, dirty="# note\n" + _SYNCED)
+    (r / "m.py").write_text("# note\n" + _SYNCED + added)
+    assert report()["stale_files"] == ["m.py"]
+
+
+def test_impact_of_diff_reads_a_diff_with_joined_hunks(tmp_path, monkeypatch):
+    """Review (#1258): `diff.interHunkContext` joins hunks, with the lines between them."""
+    r, _commit, report = _behind(tmp_path)
+    subprocess.run(["git", "-C", str(r), "config", "diff.interHunkContext", "50"], check=True)
+    (r / "m.py").write_text(_edited(_SYNCED, ("return 1\n", "return 10\n"), ("return Box()", "return Box")))
+    assert _names(report()) == ["last", "one"]
+
+
+@pytest.mark.parametrize("synced, edit, expected", [
+    (_SYNCED, ("    return 1\n\n\ndef two():", "    return 1\n@cache\n\ndef two():"), ["two"]),
+    (_DECORATED, ("    return 1\n\n\n@cache\n", "    return 1\n\n\n\n"), ["two"]),
+    (_DECORATED, ("@cache\n", ""), ["two"]),
+], ids=["decorator-and-blank-in-place-of-blanks", "decorator-replaced-by-a-blank-line", "decorator-removed"])
+def test_impact_of_diff_reads_a_decorator_taken_away_or_put_over_blank_lines(tmp_path, monkeypatch, synced, edit, expected):
+    """Review (#1258): a decorator written, or taken away, in the place of blank lines, whichever
+    side of the diff the graph holds."""
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # the graph at the old side
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # and at the new side
+
+
+def test_impact_of_diff_reads_the_commit_of_the_last_sync(tmp_path, monkeypatch):
+    """Review (#1258): a commit's sync leaves the `base_commit` and `dirty_paths` of an earlier
+    folder's sync, and the lines were translated to that older version."""
+    r, commit, report = _behind(tmp_path, dirty=_SYNCED + "# edited\n")
+    (r / "m.py").write_text("# note\n" * 5 + _SYNCED)
+    commit()
+    commit.sync()
+    (r / "m.py").write_text("# note\n" * 12 + _edited(_SYNCED, ("return Box()", "return Box")))
+    got = report()
+    assert _names(got) == ["last"]
+    assert not any("auryn sync" in f for f in got["flags"])
+
+
+def test_impact_of_diff_tells_an_indexed_file_from_an_unmapped_one(tmp_path, monkeypatch):
+    r, _commit, report = _behind(tmp_path)
+    (r / "m.py").write_text(_SYNCED + "\n\ndef new():\n    return 5\n")
+    got = report()
+    assert (got["unmapped_files"], got["no_symbol_files"]) == ([], ["m.py"])
+    assert "new code" in got["flags"][0]
+
+
+def test_impact_of_diff_says_when_the_synced_version_is_gone(tmp_path, monkeypatch):
+    """A file synced with uncommitted edits is in no commit. While it stays as synced its lines are
+    the graph's; edited again, the report says its symbols may be wrong."""
+    dirty = "# note\n" * 9 + _SYNCED
+    r, _commit, report = _behind(tmp_path, dirty=dirty.replace("return 1", "return 10"))
+    got = report()
+    assert _names(got) == ["one"] and not any("auryn sync" in f for f in got["flags"])
+
+    (r / "m.py").write_text("# note\n" * 9 + dirty.replace("return 1", "return 11"))
+    assert any("m.py changed since the graph was synced" in f for f in report()["flags"])
 
 
 @pytest.mark.parametrize("files", [
@@ -1062,3 +1443,95 @@ def test_fail_on_refuses_to_pass_a_server_capped_report(monkeypatch, tmp_path):
     res = CliRunner().invoke(cli_mod.cli, ["impact", "--path", str(tmp_path), "--graph-name", "g", "--fail-on", "endpoint"])
     assert res.exit_code == 2, res.output
     assert "incomplete" in res.output
+
+
+def test_fail_on_refuses_to_pass_a_report_with_stale_files(monkeypatch, tmp_path):
+    """CodeRabbit (#1258): a file whose synced version is unknown may hide changed symbols, so
+    `--fail-on` must not pass on it, as for a server-capped report."""
+    from unittest.mock import MagicMock
+
+    import auryn.cli as cli_mod
+
+    stale = {"changed_symbols": [], "stale_files": ["m.py"], "flags": [],
+             "impact": {"total_affected": 0, "cross_service_consumers": [], "api_endpoints_reached": []}}
+    monkeypatch.setattr(impact_mod, "git_toplevel", lambda p: str(tmp_path))
+    monkeypatch.setattr(impact_mod, "git_diff", lambda *a, **k: "diff --git a/m.py b/m.py\n+++ b/m.py\n@@ -1 +1 @@\n+x\n")
+    monkeypatch.setattr(impact_mod, "impact_of_diff", lambda *a, **k: stale)
+    monkeypatch.setattr(cli_mod, "_render_impact", lambda r: None)
+    client = MagicMock()
+    client.list_graphs.return_value = ["g"]
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: object())
+    args = ["impact", "--path", str(tmp_path), "--graph-name", "g"]
+    res = CliRunner().invoke(cli_mod.cli, [*args, "--fail-on", "any"])
+    assert res.exit_code == 2, res.output
+    assert "m.py" in res.output and "auryn sync" in res.output
+    assert CliRunner().invoke(cli_mod.cli, args).exit_code == 0  # no gate, no failure
+
+
+def test_render_impact_lists_the_files_without_a_changed_symbol_beside_the_others(capsys):
+    """Review (#1258): they were printed only when no symbol changed anywhere."""
+    from auryn.cli import _render_impact
+
+    report = {"changed_symbols": [{"id": "p/a", "name": "alpha", "kind": "Function"}], "unmapped_files": [],
+              "no_symbol_files": ["imports.py"], "flags": [],
+              "impact": {"total_affected": 0, "tests_covering": [], "tests_covering_measured": [],
+                         "tests_covering_by_symbol": {}}}
+    _render_impact(report)
+    assert "only imports, comments or new code changed in: imports.py" in capsys.readouterr().out
+
+
+def test_a_source_file_that_became_a_pipe_is_not_read(tmp_path):
+    # Review (#1258): reading a pipe, or a link to /dev/zero, never ends
+    os.mkfifo(tmp_path / "pipe.py")
+    (tmp_path / "link.py").symlink_to("/dev/zero")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    assert impact_mod._file_lines(str(tmp_path), None, "pipe.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "link.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "a.py") == ["x = 1", ""]
+    # CodeRabbit (#1258): nor is a file out of the folder that a link names
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    outside.write_text("secret = 1\n")
+    (tmp_path / "out.py").symlink_to(outside)
+    (tmp_path / "in.py").symlink_to(tmp_path / "a.py")
+    assert impact_mod._file_lines(str(tmp_path), None, "out.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "in.py") == ["x = 1", ""]
+
+
+def test_impact_of_diff_reads_a_removal_in_a_renamed_file(tmp_path, monkeypatch):
+    """CodeRabbit (#1258): the old side of a renamed file was read at its new path, where it isn't,
+    so a line removed inside a function that stayed named nothing once the graph held the new side."""
+    synced = _SYNCED.replace("    return one()\n", "    x = 1\n    return one()\n")
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").unlink()
+    (r / "n.py").write_text(_SYNCED)
+    commit()
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == ["two"]
+
+
+@pytest.mark.parametrize("edit, expected", [
+    (('    return 1\n', '    return """a\n\nb"""\n'), ["one"]),
+    (('    return """a\n\nb"""\n', '    return """a\n  \nb"""\n'), ["one"]),
+    (('    return """a\n\nb"""\n', '    return """a\nb"""\n'), ["one"]),
+    (('\n\ndef two', '\n\n\ndef two'), []),
+], ids=["string-grows", "blank-line-of-a-string-edited", "blank-line-of-a-string-removed", "blank-line-between-functions"])
+def test_impact_of_diff_reads_a_blank_line_inside_a_function(tmp_path, monkeypatch, edit, expected):
+    """CodeRabbit (#1258): a changed line holding only whitespace was dropped, though in a string it
+    changes the value. It belongs to what holds the lines around it."""
+    synced = _SYNCED if edit[0] == '    return 1\n' else _edited(_SYNCED, ('    return 1\n', '    return """a\n\nb"""\n'))
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+    commit()
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # the graph at the new side
+
+
+def test_a_file_without_line_spans_stays_unmapped(tmp_path):
+    """CodeRabbit (#1258): a file the graph holds with no symbol line spans (C# indexed without
+    Roslyn) went to `no_symbol_files`, as if nothing changed in it, instead of `unmapped_files`."""
+    g = _seeded(tmp_path, "CREATE (:File {id:'cs://shop/file/Svc.cs', path:'Svc.cs'})"
+                          "-[:DEFINES]->(:Class {id:'cs://shop/Svc', name:'Svc'})")
+    report = impact_of_diff(g, {"Svc.cs": [(3, 3)]})
+    assert (report["unmapped_files"], report["no_symbol_files"]) == (["Svc.cs"], [])

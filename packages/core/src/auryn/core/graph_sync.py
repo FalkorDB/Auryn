@@ -306,6 +306,14 @@ def stream_apply(
         if edge_batch:
             writer.merge_edges(edge_batch)
 
+        # A Project the target leaves out (the last manifest of a language went) is what tells the next sync
+        # there is something to clean up: cleared of its stamp before the first removal, deleted after the last.
+        # Its fingerprint goes too, so a sync back to a commit that has the files writes and stamps it again.
+        projects = [k for k in node_fps if k[0] == "Project"]
+        if projects:
+            writer.query("MATCH (p:Project) WHERE p.id IN $ids SET p.commit_sha = null, p._fingerprint = null",
+                         {"ids": [dict(k)["id"] for _, k in projects]})
+
         # Removals: keys the live graph still holds that the target never re-emitted.
         # Edges before nodes (a node's DETACH would also drop edges we'd rather account
         # for explicitly) -- same order apply_delta() uses.
@@ -330,7 +338,8 @@ def stream_apply(
             }
             stats.nodes_removed += _reclaim_orphan_placeholders(writer, extern_candidates)
         if node_fps:
-            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps])
+            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps if label != "Project"])
+            writer.delete_nodes([(label, dict(k)) for (label, k) in projects])
             stats.nodes_removed += len(node_fps)
         if marker is not None:
             writer.merge_nodes([marker])  # every node, edge and removal is in: stamp the commit
