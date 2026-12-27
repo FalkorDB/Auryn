@@ -892,6 +892,32 @@ def test_copilot_home_moves_everything(tmp_path, monkeypatch):
     assert (home / "skills" / "auryn" / "SKILL.md").exists() and not (tmp_path / "agents-skills").exists()
 
 
+def test_cursor_register_adds_the_skill_and_hooks_and_deregister_removes_them(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    cu = agents.cursor_adapter()
+    home = tmp_path / ".cursor"
+    assert cu.detect() is False
+    home.mkdir()
+    theirs = {"version": 1, "hooks": {"preToolUse": [{"command": "my-check", "matcher": "Shell"}]}}
+    (home / "hooks.json").write_text(json.dumps(theirs))
+    assert cu.detect() is True
+
+    reg = cu.register(["/py", "-m", "auryn", "mcp"])
+    first = (home / "hooks.json").read_text()
+    cu.register(["/py", "-m", "auryn", "mcp"])
+    assert (home / "hooks.json").read_text() == first
+    hooks = json.loads(first)["hooks"]
+    assert [len(hooks[e]) for e in ("sessionStart", "preToolUse")] == [1, 2]
+    assert json.loads((home / "mcp.json").read_text())["mcpServers"]["auryn"]["env"] == {"AURYN_MCP_TOOLS": "ask"}
+    skill = tmp_path / "agents-skills" / "auryn"
+    assert (skill / "SKILL.md").exists() and reg.skill_path == str(skill)
+
+    cu.deregister(reg)
+    assert json.loads((home / "hooks.json").read_text()) == theirs and not skill.exists()
+
+
 def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):
     from auryn.core.agents import McpConfigAgent
 

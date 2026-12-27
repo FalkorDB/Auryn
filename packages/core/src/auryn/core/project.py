@@ -29,6 +29,18 @@ def resolve_project_root(path: str | None = None) -> Path:
     return Path.cwd()
 
 
+def enter_editor_workspace() -> None:
+    """Move an MCP server Cursor started into the open project. Cursor starts servers in the user's
+    home folder and names the open folders, joined by commas, in ``WORKSPACE_FOLDER_PATHS``. Without
+    this, "the current repository" was the whole home folder."""
+    folders = os.environ.get("WORKSPACE_FOLDER_PATHS") or ""
+    for folder in (folders, folders.split(",")[0]):  # one folder's own name may hold a comma
+        if folder and os.path.isdir(folder):
+            os.chdir(folder)
+            os.environ[_CLAUDE_PROJECT_DIR] = folder
+            return
+
+
 def _stable_name(base: str, seed: str) -> str:
     base = re.sub(r"[^A-Za-z0-9_-]", "_", base) or "graph"
     return f"{base}-{hashlib.sha256(seed.encode()).hexdigest()[:8]}"

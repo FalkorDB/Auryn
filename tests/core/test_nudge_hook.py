@@ -276,3 +276,34 @@ def test_copilot_that_used_the_graph_is_not_nudged(indexed):
     nudge_hook.pre_tool_use(_event(repo, "auryn-ask", {}), graph_provider=provider, agent="copilot")
     assert nudge_hook.pre_tool_use(
         _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="copilot") == ""
+
+
+def _cursor_event(repo, tool, tool_input):
+    # As Cursor 3.36 sends it: no `cwd`, the open folders instead.
+    event = _event(repo, tool, tool_input)
+    del event["cwd"]
+    return {**event, "cursor_version": "3.36.4", "workspace_roots": [str(repo)]}
+
+
+@pytest.mark.parametrize("tool, tool_input", [
+    ("Grep", {"pattern": "sanitize_label", "output_mode": "content"}),
+    ("Shell", {"command": "grep -rn sanitize_label .", "cwd": ""})])
+def test_cursor_is_nudged_with_its_own_tool_names(indexed, tool, tool_input):
+    import re
+
+    repo, provider = indexed
+    assert re.search(nudge_hook.CURSOR_MATCHER, tool)
+    event = _cursor_event(repo, tool, tool_input)
+    assert nudge_hook.pre_tool_use(event, graph_provider=provider) == ""  # Claude Code's hook, run by Cursor
+    out = json.loads(nudge_hook.pre_tool_use(event, graph_provider=provider, agent="cursor"))
+    assert set(out) == {"additional_context"} and 'auryn:ask("who calls' in out["additional_context"]
+
+
+def test_cursor_that_used_the_graph_is_not_nudged(indexed):
+    from auryn.mcp.server import tool_profile
+
+    assert set(nudge_hook.CURSOR_GRAPH_TOOLS) <= tool_profile("ask")
+    repo, provider = indexed
+    nudge_hook.pre_tool_use(_cursor_event(repo, "MCP:ask", {}), graph_provider=provider, agent="cursor")
+    assert nudge_hook.pre_tool_use(
+        _cursor_event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=provider, agent="cursor") == ""

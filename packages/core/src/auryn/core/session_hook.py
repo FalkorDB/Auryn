@@ -21,6 +21,7 @@ error means "print nothing", exit 0.
 Codex runs the same hook from ~/.codex/hooks.json, as `hook session-start --agent codex`: its event
 has the same fields, and it adds the `additionalContext` of the printed JSON to the session. GitHub
 Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`, and reads that field at the top level.
+Cursor runs it from ~/.cursor/hooks.json with `--agent cursor`, and calls the field `additional_context`.
 """
 
 from __future__ import annotations
@@ -162,23 +163,34 @@ def graph_name_for(cwd: Path) -> str | None:
 
 
 # How the agents pointed at `ask` name our tools (Claude Code's note and hints lead with other tools).
-ASK_AGENTS = {"codex": "mcp__auryn__", "copilot": "auryn-"}
+ASK_AGENTS = {"codex": "mcp__auryn__", "copilot": "auryn-", "cursor": "auryn:"}
+_LOAD_STEP = {
+    "copilot": 'If these tools aren\'t loaded, find them with tool_search_tool ("auryn"). ',
+    "cursor": 'These are tools of the auryn MCP server; ask takes {"query": "who calls X"}. ',
+}
 
 
 def context_json(event: str, text: str, agent: str | None = None) -> str:
     """`text` as the JSON a hook prints to add it to the model's context."""
     if agent == "copilot":
         return json.dumps({"additionalContext": text})
+    if agent == "cursor":
+        return json.dumps({"additional_context": text})
     return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 
 
+def no_context(agent: str | None) -> str:
+    """What a hook with nothing to say prints: Cursor blocks a tool call whose hook prints no valid JSON."""
+    return "{}" if agent == "cursor" else ""
+
+
 def _ask_note(agent: str) -> str:
-    """The rule for Codex and Copilot: the one call that answers each kind of question. The find -> explore -> hydrate
+    """The rule for Codex, Copilot and Cursor: the one call that answers each kind of question. The find -> explore -> hydrate
     steps of Claude Code's note made Codex spend ~40% more tokens than no note, for the same answers.
     `ask` needs a symbol's name, and doesn't know subtypes, so those go to other tools. It leaves out
     the folder's name, which whoever made the repo chose and the model would read as part of the rule."""
     tool = ASK_AGENTS[agent]
-    load = 'If these tools aren\'t loaded, find them with tool_search_tool ("auryn"). ' if agent == "copilot" else ""
+    load = _LOAD_STEP.get(agent, "")
     return (
         "[auryn] This repository has an Auryn code graph. For a question about a function or class you can "
         "name (who calls it, what it calls, what a change to it affects, how it reaches another), make "
@@ -192,7 +204,7 @@ def _ask_note(agent: str) -> str:
 def note(root: Path, agent: str | None = None) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex and Copilot have their own."""
+    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex, Copilot and Cursor have their own."""
     if agent in ASK_AGENTS:
         return _ask_note(agent)
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
@@ -207,19 +219,36 @@ def note(root: Path, agent: str | None = None) -> str:
     )
 
 
-def _session_cwd(stdin_text: str) -> Path:
+def event_cwd(data) -> Path:
+    """The folder of a hook event. Cursor names the open folders instead, `cwd` being absent or empty."""
+    data = data if isinstance(data, dict) else {}
+    folders = data.get("workspace_roots")
+    cwd = data.get("cwd") or (folders[0] if isinstance(folders, list) and folders else None)
+    return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+
+
+def parse_event(stdin_text: str) -> dict:
+    """The JSON object a hook was sent, {} for anything else. Cursor on Windows may put a byte order mark first."""
     try:
-        data = json.loads(stdin_text) if stdin_text.strip() else {}
+        data = json.loads(stdin_text[max(stdin_text.find("{"), 0):] or "{}")
     except ValueError:
         data = {}
-    cwd = data.get("cwd") if isinstance(data, dict) else None
-    return Path(cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    return data if isinstance(data, dict) else {}
+
+
+def meant_for_claude(data: dict, agent: str | None) -> bool:
+    """Cursor also runs the hooks in ~/.claude/settings.json. It has its own, with its own tool names:
+    Claude Code's stay silent there."""
+    return agent is None and "cursor_version" in data
 
 
 def session_start(stdin_text: str = "", agent: str | None = None) -> str:
     """The text to print for a SessionStart event ('' when the repo has no graph). Never raises."""
     try:
-        found = registered_graph(_session_cwd(stdin_text))
+        data = parse_event(stdin_text)
+        if meant_for_claude(data, agent):
+            return ""
+        found = registered_graph(event_cwd(data))
         return note(found[0], agent) if found else ""
     except Exception:
         return ""
@@ -234,6 +263,7 @@ def main(agent: str | None = None) -> int:
     out = session_start(text, agent)
     if out and agent:  # Codex takes plain output starting with "[" for broken JSON, Copilot any plain output: both drop it
         out = context_json(HOOK_EVENT, out, agent)
+    out = out or no_context(agent)
     if out:
         try:
             sys.stdout.write(out + "\n")
@@ -298,15 +328,33 @@ def copilot_hooks(server_command: list[str]) -> dict:
     }
 
 
-def remove_from_copilot(data: dict) -> bool:
-    """Drop our entries from a Copilot hooks file, whose events list the commands directly, keeping
-    every other one; True if anything changed."""
+def cursor_hooks(server_command: list[str]) -> dict:
+    """The entries `auryn install` puts in ~/.cursor/hooks.json, by event."""
+    import shlex
+
+    from auryn.core import nudge_hook
+
+    def entry(args: tuple[str, ...], timeout: int) -> dict:
+        cmd = hook_command(server_command, args + ("--agent", "cursor"))
+        if sys.platform == "win32":  # Cursor runs it in PowerShell
+            return {"command": "& " + " ".join("'" + a.replace("'", "''") + "'" for a in cmd), "timeout": timeout}
+        return {"command": shlex.join(cmd) + " || echo '{}'", "timeout": timeout}
+
+    return {
+        "sessionStart": [entry(HOOK_ARGS, 10)],
+        "preToolUse": [{**entry(nudge_hook.HOOK_ARGS, 5), "matcher": nudge_hook.CURSOR_MATCHER}],
+    }
+
+
+def remove_flat(data: dict) -> bool:
+    """Drop our entries from a Copilot or Cursor hooks file, whose events list the commands directly,
+    keeping every other one; True if anything changed."""
     hooks = data.get("hooks")
     changed = False
     for event, entries in list(hooks.items()) if isinstance(hooks, dict) else []:
         if not isinstance(entries, list):
             continue
-        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_command(e.get("bash", "")))]
+        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_command(e.get("bash") or e.get("command") or ""))]
         if len(kept) != len(entries):
             changed = True
             if kept:
@@ -326,7 +374,7 @@ def _is_our_command(command) -> bool:
     from pathlib import Path
 
     try:
-        toks = shlex.split(str(command))
+        toks = shlex.split(str(command).removeprefix("& "))  # PowerShell's call operator
     except ValueError:
         return False
     # console-script form: `<.../>auryn hook <event>` as the program + its args.

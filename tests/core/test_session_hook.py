@@ -355,3 +355,40 @@ def test_copilots_hooks_succeed_even_when_auryn_is_gone():
     for (entry,) in hooks.values():
         assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
         assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+
+
+def test_cursor_gets_its_own_wording_and_json(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    event = json.dumps({"hook_event_name": "sessionStart", "cursor_version": "3.36.4", "workspace_roots": [str(repo)]})
+    text = session_hook.session_start(event, agent="cursor")
+    assert "auryn:ask" in text and "mcp__" not in text and "tool_search_tool" not in text
+    # Cursor runs Claude Code's hooks as well: ours stay silent there, or the note would arrive twice
+    assert session_hook.session_start(event) == ""
+
+    def run(stdin):
+        env = {**os.environ, "AURYN_HOME": str(tmp_path / "auryn-home")}
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        return subprocess.run([sys.executable, "-m", "auryn", "hook", "session-start", "--agent", "cursor"],
+                              input=stdin, capture_output=True, text=True, env=env, timeout=30, cwd=tmp_path).stdout
+
+    assert json.loads(run(event)) == {"additional_context": text}
+    assert json.loads(run("\ufeff" + event)) == {"additional_context": text}
+    assert json.loads(run("{}")) == {}  # no graph: still valid JSON, which Cursor insists on
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the POSIX form")
+def test_cursors_hooks_print_json_even_when_auryn_is_gone():
+    hooks = session_hook.cursor_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
+    for (entry,) in hooks.values():
+        proc = subprocess.run(["sh", "-c", entry["command"]], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0 and json.loads(proc.stdout) == {}
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_the_cursor_commands_are_recognized_as_ours(monkeypatch, platform):
+    monkeypatch.setattr(session_hook.sys, "platform", platform)
+    data = {"version": 1, "hooks": session_hook.cursor_hooks(["C:/it's here/python.exe", "-m", "auryn", "mcp"])}
+    data["hooks"]["preToolUse"].insert(0, {"command": "echo auryn hook pre-tool-use"})
+    assert session_hook.remove_flat(data)
+    assert data["hooks"] == {"preToolUse": [{"command": "echo auryn hook pre-tool-use"}]}
