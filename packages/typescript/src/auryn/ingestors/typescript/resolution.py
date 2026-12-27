@@ -167,7 +167,7 @@ class GraphIndex:
         for cid, name, nid, is_static in self.methods:
             out.add((METHOD_REF + name, nid, is_static, self.method_arity.get(nid)))
             if name in ("constructor", "render") and cid in class_names:  # what `new X()` and `<X />` lead to
-                out |= {(class_names[cid], nid), (GLOBAL_REF + class_names[cid], nid)}
+                out |= {(class_names[cid], nid, is_static), (GLOBAL_REF + class_names[cid], nid, is_static)}
         return out
 
 

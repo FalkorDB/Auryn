@@ -76,6 +76,12 @@ def _walk_versions(connection, tmp_path, base, versions):
     # the constructor of a class a barrel exports
     ({"a.ts": 'import { S } from "./all";\nexport function go() { new S(); }\n', "all.ts": 'export * from "./b";\n',
       "b.ts": "export class S {}\n"}, [{"b.ts": "export class S { constructor() {} }\n"}]),
+    # a component's `render` stops being static, its id unchanged: through a barrel, and as a global class
+    ({"a.tsx": 'import { Card } from "./all";\nexport function go() { return <Card />; }\n',
+      "all.ts": 'export * from "./b";\n', "b.ts": "export class Card { static render() {} }\n"},
+     [{"b.ts": "export class Card { render() {} }\n"}]),
+    ({"a.jsx": "function go() { return <Card />; }\n", "b.js": "class Card { static render() {} }\n"},
+     [{"b.js": "class Card { render() {} }\n"}]),
     # `super.m()` and an inherited `this.m()`
     ({"a.ts": 'import { B } from "./b";\nexport class A extends B { go() { super.m(); this.n(); } }\n',
       "b.ts": "export class B {}\n"}, [{"b.ts": "export class B { m() {} n() {} }\n"}]),
