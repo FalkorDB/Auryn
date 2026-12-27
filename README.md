@@ -78,9 +78,9 @@ The payoff is your agent querying the graph itself. `auryn install`, run once in
 - whether to also collect full Git history and public GitHub issues, pull requests, releases and tags (off by default);
 - whether to index the repo you are in now (yes by default; not asked for a repo Auryn already knows).
 
-It then registers the `auryn` MCP server with every agent it detects (Claude Code and Codex also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
+It then registers the `auryn` MCP server with every agent it detects (Claude Code, Codex and GitHub Copilot also get a skill and two hooks) and builds this repo's graph, so your first question finds it ready. It waits for that for up to a minute; a bigger repo finishes in the background. For another repo, run `auryn ingest dir .` in it, or let your agent index it on first use.
 
-Two agents are different. Aider gets a conventions file instead of the server: load it with `aider --read ~/CONVENTIONS.md`. VS Code is detected on macOS only: on another system, add `auryn mcp` as a stdio server to its user `mcp.json` yourself.
+Aider is different: it gets a conventions file instead of the server. Load it with `aider --read ~/CONVENTIONS.md`.
 
 Apart from the index, `auryn install` writes only to Auryn's own installation, `~/.auryn`, and the agents' own config and skill folders. Indexing a repo with the default refresh, on commit, also adds Auryn's resync block to that repo's git hooks. Index only repositories you trust: indexing can run a project's own build code, such as a Rust crate's build scripts. `--no-index` skips the index.
 
@@ -99,7 +99,7 @@ from **Customizations > Marketplace**. See [the plugin README](antigravity-plugi
 setup details. If `auryn install` already registered the MCP server, remove its `"auryn"` entry
 from `~/.gemini/config/mcp_config.json` before enabling the plugin to avoid loading both copies.
 
-Restart your agent once the index is done, and ask about your own code. An example from the payments app that ships with Auryn, with the tools' output shortened:
+Once the index is done, open your agent in this repo (if it is already open, close it and open it again) and ask about your own code. An example from the payments app that ships with Auryn, with the tools' output shortened:
 
 > **You:** What breaks if I change the signature of `charge_card`?
 
@@ -254,7 +254,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 ## Your code stays yours
 
 > [!NOTE]
-> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so they cannot change your graph: only indexing writes to it. `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
+> Parsing runs locally. The graph lives on your machine or on a FalkorDB server you run, with no hosted service in the path and no telemetry. Embeddings are made locally too, unless you point Auryn at your own embedding API with [`auryn embedder set`](docs/cli.md#embedder-set--embedder-show--embedder-reset), which asks before code leaves your machine. Read tools issue only `GRAPH.RO_QUERY`, so they cannot change your graph: only indexing, with its background steps, writes to it. `install` does not edit your source files: it writes to Auryn's own installation, `~/.auryn` and your agent's config, and with the on-commit refresh the index adds Auryn's block to the repo's git hooks. `auryn uninstall --purge` also deletes `~/.auryn`, including config and graphs.
 
 ## What it can read
 
