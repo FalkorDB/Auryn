@@ -106,11 +106,12 @@ class JavaGraphIndex:
 
 
 def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str,
-                   superclass: str | None = None, interfaces: list[str] | None = None) -> _Entry:
+                   superclass: str | None = None, interfaces: list[str] | None = None, accessibility: str = "package") -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
     are needed to point a resolved edge at it (module biases same-module resolution); the supertype
-    names let a typed receiver find a method the type inherits."""
-    raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []))
+    names let a typed receiver find a method the type inherits, and a private type isn't inherited."""
+    raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []),
+                  accessibility=accessibility)
     return _Entry(type_id, kind, name, package, raw,
                   file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module)
 
@@ -715,7 +716,7 @@ def _member_in_scope(name: str, args: int | None, e: _Entry, method_index: dict[
     """The methods a bare `name(...)` in `e` reaches as a member: of `e` or the innermost enclosing type
     that has or inherits a method of that name (Java looks no further, whatever its parameters), those of
     the nearest type that take the arguments. None when no type in scope has one."""
-    named = method_index.get(name) or ()
+    named = [c for c in method_index.get(name) or () if not c.is_ctor]
     scope: _Entry | None = e
     while scope is not None:
         members = [[c for c in named if c.owner_id == owner.type_id and (owner is scope or not c.is_private)]
@@ -866,7 +867,8 @@ def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by
     scope: _Entry | None = e
     while scope is not None and named:
         for owner, _ in _supertypes(scope, type_index, consulted):
-            members = [t for t in named if t.type_id.rsplit(".", 2)[0] == owner.type_id]
+            members = [t for t in named if t.type_id.rsplit(".", 2)[0] == owner.type_id
+                       and (owner is scope or t.raw_type.accessibility != "private")]
             if members:
                 return min(members, key=lambda t: t.type_id)
         scope = by_id.get(scope.type_id.rsplit(".", 2)[0])

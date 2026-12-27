@@ -577,7 +577,8 @@ def _qualified_name(e: _Entry, type_by_id: dict[str, _Entry]) -> str:
 def _call_type(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
     """The project type `name` means where `cal` is written: a member type in scope before an import."""
     if name in imports and name in project.type_index:
-        member = next((m for t in _types_in_scope(cal, imports, project) for m in _member_types_of(t, name, project)), None)
+        member = next((m for t, own in _types_in_scope(cal, imports, project) for m in _member_types_of(t, name, project)
+                       if own or m.raw_type.accessibility != "private"), None)
         if member is not None:
             return member
     return _imported_type(name, cal, imports, project)
@@ -602,15 +603,16 @@ def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]
     return [c for c in methods if c.id in declared]
 
 
-def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) -> Iterator[_Entry]:
+def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) -> Iterator[tuple[_Entry, bool]]:
     """The project types whose members a bare name in `cal` can mean, the nearest first: its type, the
-    supertypes and the companions of these, then the same for each enclosing type."""
+    supertypes and the companions of these, then the same for each enclosing type. With each, whether
+    its private members count: a supertype's aren't inherited."""
     scope = project.type_by_id.get(cal.owner_type_id) if cal.owner_type_id else None
     while scope is not None:
         seen = {scope.type_id}
         types = [scope]
         for t in types:
-            yield t
+            yield t, t is scope
             for name in filter(None, (t.raw_type.superclass, *t.raw_type.interfaces)):
                 # only the calling file's imports are at hand: another file's supertype is looked up by name
                 sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project)
@@ -619,8 +621,8 @@ def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) 
                     types.append(sup)
         for t in types:
             for nested in t.raw_type.nested_types:
-                if nested.is_companion:
-                    yield from _member_types_of(t, nested.name, project)
+                if nested.is_companion and (t is scope or nested.accessibility != "private"):
+                    yield from ((c, t is scope) for c in _member_types_of(t, nested.name, project))
         scope = project.type_by_id.get(scope.parent_type_id) if scope.parent_type_id else None
 
 
@@ -632,8 +634,14 @@ def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[st
     """Those of `methods` on the nearest type in scope that has any."""
     if not methods:
         return []
-    return next((hits for t in _types_in_scope(cal, imports, project)
-                 if (hits := [c for c in methods if c.owner_id == t.type_id])), [])
+    return next((hits for t, own in _types_in_scope(cal, imports, project)
+                 if (hits := [c for c in methods if c.owner_id == t.type_id and (own or c.raw.accessibility != "private")])), [])
+
+
+def _holds_function(name: str, cal: _Callable, imports: dict[str, str], project: _Project) -> bool:
+    """Whether a type in scope has a property `name` that holds a function."""
+    return any(f.name == name and (own or f.accessibility != "private") and _FUNCTION_TYPE_RE.match(f.type or "")
+               for t, own in _types_in_scope(cal, imports, project) for f in t.raw_type.fields)
 
 
 def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _Project):
@@ -645,7 +653,8 @@ def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _P
     methods = _taking(project.method_index.get(simple, []), call.args)  # `simple`: an alias isn't the name
     target = _call_type(name, cal, imports, project)
     if target is not None:
-        ctors = _constructors(target, methods)
+        # `target.name`: a nested class called like an alias is neither the alias's name nor `simple`
+        ctors = _constructors(target, _taking(project.method_index.get(target.name, []), call.args))
         if ctors:
             return "local", _pick(ctors, call.args), "Method", {}
     functions = [c for c in _taking(project.function_index.get(simple, []), call.args) if c.package == owner]
@@ -689,6 +698,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
                 near = _member_in_scope(methods, cal, imports, project)
                 if near:
                     return "local", _pick(near, call.args), "Method", {}
+                if _holds_function(name, cal, imports, project):
+                    return None
                 return _resolve_imported(call, cal, imports, project)
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
         target = _resolve_target(name, project.type_index, cal.package, cal.module)

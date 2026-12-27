@@ -934,3 +934,21 @@ def test_an_inherited_or_enclosing_member_comes_before_an_import():
         "fits": {"app.class.main.method.outer(int)", "app.class.base.method.build()"},
         "unfit": set(),  # the enclosing class's `outer` hides the import, whatever it takes
     }
+
+
+def test_a_supertypes_private_type_and_its_constructor_are_not_inherited():
+    _, edges = _resolve({
+        "lib/Base.java": (
+            "package lib; public class Base { public Base() {} void own() { new Part(); }"
+            " private static class Part { Part() {} } private static class Foo { Foo() {} } }"
+        ),
+        "app/Part.java": "package app; class Part { Part() {} }",
+        "app/Util.java": "package app; public class Util { public static void Base() {} }",
+        "app/Main.java": (
+            "package app; import lib.Base; import vendor.Foo; import static app.Util.Base;"
+            " class Main extends Base { void run() { new Part(); new Foo(); Base(); } }"
+        ),
+    })
+    assert set(_calls_from(edges, "main.method.run()")) == {
+        "app.class.part.method.part()", "extern://java/vendor.Foo#Foo", "app.class.util.method.base()"}
+    assert list(_calls_from(edges, "base.method.own()")) == ["lib.class.base.class.part.method.part()"]

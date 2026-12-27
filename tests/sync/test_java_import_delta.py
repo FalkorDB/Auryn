@@ -80,12 +80,15 @@ def _build(repo: GitRepo) -> list[tuple[str, set[str]]]:
     build, client = _p("app.class.top.method.build()"), _p("app.class.top.class.client.method.client()")
     part = _p("app.class.part.method.part()")
     commit("c10 an inherited method and member type hide the imports")
+    repo.write({"app/Top.java": _cls("app", "Top", _BUILD + "    private static class Client {\n        public Client() {}\n    }\n")})
+    client = _p("lib.class.client.method.client()")
+    commit("c11 the member type turns private, so it isn't inherited")
     repo.write({"app/Top.java": _cls("app", "Top", "    public static void build(int n) {}\n")})
-    build, client = None, _p("lib.class.client.method.client()")
-    commit("c11 the inherited build takes an argument, and still hides the import")
+    build = None
+    commit("c12 the inherited build takes an argument, and still hides the import")
     repo.write({"app/Top.java": _cls("app", "Top")})
     build = _p("lib.class.tools.method.build()")
-    commit("c12 Top has no member of either name")
+    commit("c13 Top has no member of either name")
     return out
 
 

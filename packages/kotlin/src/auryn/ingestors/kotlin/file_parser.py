@@ -235,13 +235,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 )
         return params, fields
 
-    def local_functions(body) -> set[str]:
-        """Names a body declares as something to call: a local `fun`, or a `val`/`var` holding a function.
-        A bare call of one is no call of a project or imported function."""
+    def local_functions(block) -> set[str]:
+        """Names declared directly in `block` as something to call: a local `fun`, or a `val`/`var` holding
+        a function. A bare call of one inside `block` is no call of a project or imported function."""
         out: set[str] = set()
-        stack = [body]
-        while stack:
-            n = stack.pop()
+        for n in block.children:
             if n.type == "function_declaration":
                 out.add(txt(field(n, "name")))
             elif n.type == "property_declaration":
@@ -251,7 +249,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     for c in (*var.children, *n.children)
                 ):
                     out.add(txt(var.children[0]))
-            stack.extend(n.children)
         return out
 
     def collect_calls(node) -> list[RawCall]:
@@ -259,10 +256,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return []
         out: list[RawCall] = []
         seen: dict = {}  # call shape -> its RawCall, which collects every site's line
-        shadowed = local_functions(node)
-        stack = [node]
+        stack = [(node, frozenset())]
         while stack:
-            n = stack.pop()
+            n, shadowed = stack.pop()
             if n.type == "call_expression":
                 callee = n.child(0)
                 name = recv = None
@@ -284,7 +280,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         seen[key] = RawCall(name=name, receiver=recv, args=nargs, chained=chained)
                         out.append(seen[key])
                     seen[key].lines.append(ident.start_point[0] + 1)
-            stack.extend(n.children)
+            declared = local_functions(n)
+            if declared:
+                shadowed |= declared
+            stack.extend((c, shadowed) for c in n.children)
         return out
 
     def _argument_count(call) -> int | None:

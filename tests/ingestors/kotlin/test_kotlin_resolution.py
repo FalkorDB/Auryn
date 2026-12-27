@@ -532,3 +532,56 @@ def test_a_member_type_in_scope_comes_before_an_imported_one():
     assert {t for f, t in calls if f.startswith("app.class.outer.method.run")} == {
         foo + "foo(int)", foo + "use()", bar + "bar(int)", bar + "use()"}
     assert {t for f, t in calls if f == "app.fn.top()"} == {"extern://kotlin/org.lib.Foo#Foo"}
+
+
+def test_a_local_function_value_hides_only_calls_in_its_own_block():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun mine() {}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\n"
+            "fun after(f: Boolean) {\n    if (f) {\n        val build = {}\n        val mine = {}\n        build(); mine()\n    }\n"
+            "    build(); mine()\n}\n"
+            "fun inside(f: Boolean) {\n    val build = {}\n    fun mine() {}\n    if (f) {\n        listOf(1).forEach { build(); mine() }\n    }\n}\n"
+        ),
+    })
+    calls = [(f, t) for f, t in _edges(edges, "CALLS") if "kotlin.collections" not in t]
+    assert set(calls) == {("app.fn.after(boolean)", "extern://kotlin/org.lib.build"), ("app.fn.after(boolean)", "app.fn.mine()")}
+
+
+def test_a_supertypes_private_member_does_not_hide_an_import():
+    _, edges = _resolve({
+        "app/Base.kt": (
+            "package app\nopen class Base {\n    private fun build() {}\n    private class Foo(val n: Int)\n"
+            "    private companion object {\n        fun make() {}\n    }\n}\n"
+        ),
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\nimport org.lib.Foo\nimport org.lib.make\nimport org.lib.own\n"
+            "class Main : Base() {\n    fun run() { build(); Foo(1); make(); own() }\n    private fun own() {}\n"
+            "    inner class In {\n        fun inside() { own() }\n    }\n}\n"
+        ),
+    })
+    calls = _edges(edges, "CALLS")
+    own, x = "app.class.main.method.own()", "extern://kotlin/org.lib."
+    assert {t for f, t in calls if f.endswith(".run()")} == {x + "build", x + "Foo#Foo", x + "make", own}
+    assert {t for f, t in calls if f.endswith(".inside()")} == {own}
+
+
+def test_a_nested_class_hides_an_import_alias():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport vendor.Remote as Foo\n"
+        "class Outer {\n    class Foo(val n: Int)\n    fun run() { Foo(1) }\n}\nfun top() { Foo(1) }\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.class.outer.method.run()", "app.class.outer.class.foo.method.foo(int)"),
+        ("app.fn.top()", "extern://kotlin/vendor.Remote#Remote"),
+    }
+
+
+def test_calling_an_inherited_or_enclosing_property_is_no_call_of_an_import():
+    _, edges = _resolve({"app/Main.kt": (
+        "package app\nimport org.lib.build\nimport org.lib.done\n"
+        "open class Base(val build: () -> Unit, val done: Int)\n"
+        "class Child : Base({}, 1) {\n    fun run() { build(); done() }\n"  # an Int isn't callable
+        "    inner class In {\n        fun inside() { build() }\n    }\n}\n"
+    )})
+    assert set(_edges(edges, "CALLS")) == {("app.class.child.method.run()", "extern://kotlin/org.lib.done")}
