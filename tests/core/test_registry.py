@@ -87,6 +87,36 @@ def test_ingest_path_discovery_is_import_light():
     assert out == "", f"ingest-path discovery imported heavy engine modules: {out}"
 
 
+
+def test_discovery_scans_the_installed_entry_points_once_per_process(monkeypatch):
+    """Discovery runs on every ingest and resync; the installed plugins are read once (each read walks
+    every distribution's metadata), and again only after a plugin install changed them."""
+    import importlib.metadata
+
+    from auryn.core import plugins, registry
+
+    real = importlib.metadata.entry_points
+    scans: list[str] = []
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group: scans.append(group) or real(group=group))
+    monkeypatch.setattr(registry, "_SCANNED_EPS", {})
+    for _ in range(3):
+        assert "python" in discover_git_languages()
+        assert "orm-tables" in registry.discover_graph_enrichments()
+    assert sorted(scans) == ["auryn.enrichments", "auryn.languages"]
+    assert registry.enrichment_plugin_versions()  # reuses the scan
+    assert len(scans) == 2
+
+    # A failed install changes nothing; a successful one makes the next discovery read them again.
+    monkeypatch.setattr(plugins, "_install_command", lambda package, *options: ["install", package])
+    monkeypatch.setattr(plugins.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1 if "bad" in cmd[-1] else 0, "", "no"))
+    assert not plugins._run_install("auryn-bad", "plugin")
+    discover_git_languages()
+    assert len(scans) == 2
+    assert plugins._run_install("auryn-good", "plugin")
+    assert "python" in discover_git_languages()
+    assert scans[2:] == ["auryn.languages"]
+
 # -- select_enrichments (pure, in-process) ---------------------------------------------------
 
 

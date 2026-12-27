@@ -237,6 +237,148 @@ def test_locate_ranks_exact_callables_first_and_hides_parameters_last(graph):
     assert "1 in tests hidden" in text.splitlines()[0]
 
 
+def test_locate_shows_an_id_only_where_the_printed_name_is_not_enough(graph):
+    # Regression: the header said "pass an id below", but no line showed one.
+    graph.query(
+        """
+        CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}),
+               (:Function {id:'b', name:'save', file_path:'b.c', line_start:2}),
+               (:Function {id:'c', name:'save_all', file_path:'a.c', line_start:3}),
+               (:Method {id:'d', name:'save_as', qualified_name:'x.Doc.save_as', file_path:'x.py', line_start:4}),
+               (:Method {id:'e', name:'save_as', qualified_name:'x.Img.save_as', file_path:'x.py', line_start:5}),
+               (:Parameter {id:'p', name:'save'})
+        """
+    )
+    head, *lines = compact.locate(graph, "save").splitlines()
+    assert head.endswith("; pass a name below (its id, where shown) to related / path_between")
+    body = [line.strip() for line in lines if line.startswith("  ")]
+    assert sorted(body) == [
+        "-  save  Parameter",
+        "L1  save  Function  id=a",
+        "L2  save  Function  id=b",
+        "L3  save_all  Function",
+        "L4  Doc.save_as  Method",
+        "L5  Img.save_as  Method",
+    ]
+    # what a line shows does name that one symbol
+    for ref, node_id in (("a", "a"), ("b", "b"), ("save_all", "c"), ("Doc.save_as", "d"), ("Img.save_as", "e")):
+        hit, _text = compact.resolve(graph, ref)
+        assert hit is not None and hit.id == node_id
+
+
+@pytest.mark.parametrize("name", ["Store.save", "svc.Store.save", "store.SAVE", "Store.sa"])
+def test_locate_matches_an_owner_qualified_name(graph, name):
+    # Regression: the search read bare names only, so an owner in front of the name found nothing.
+    _seed(graph)
+    lines = compact.locate(graph, name).splitlines()
+    assert lines[0].startswith("1 symbol(s) named like")
+    assert ("1 exact" in lines[0]) == name.lower().endswith("save")
+    assert lines[-1].startswith("  L20  Store.save(")
+
+
+def test_a_qualified_locate_does_not_list_what_the_module_holds(graph):
+    _seed(graph)  # `pkg.util` prefixes sanitize's qualified name, but does not name sanitize
+    assert compact.locate(graph, "pkg.util").startswith("0 symbol(s)")
+
+
+def test_locate_checks_its_names_against_the_whole_graph(graph):
+    # Regression: a name was compared only with the other matches. `a.Store.save` alone matches here, yet
+    # the `Store.save` its line prints also ends b's name; and two files hold one full name.
+    graph.query(
+        """
+        CREATE (:Method {id:'a', name:'save', qualified_name:'a.Store.save', file_path:'a.py', line_start:1}),
+               (:Method {id:'b', name:'save', qualified_name:'b.Store.save', file_path:'b.py', line_start:1}),
+               (:Method {id:'c', name:'fmt', qualified_name:'k::s::S::fmt', file_path:'k/src/s.rs', line_start:1}),
+               (:Method {id:'d', name:'fmt', qualified_name:'k::s::S::fmt', file_path:'k/src/t.rs', line_start:1}),
+               (:Function {id:'e', name:'only', file_path:'a.c', line_start:1}),
+               (:Function {id:'extern://c/only', name:'only', resolved:false})
+        """
+    )
+
+    def lines(name, **kw):
+        return sorted(ln.strip() for ln in compact.locate(graph, name, **kw).splitlines() if ln.startswith("  "))
+
+    assert lines("a.Store.save") == ["L1  Store.save  Method  id=a"]
+    assert lines("fmt") == ["L1  S::fmt  Method  id=c", "L1  k::s::S::fmt  Method  id=d"]
+    # an external placeholder never competes with project code (resolve_hits)
+    assert "L1  only  Function" in lines("only")
+
+
+def test_a_name_past_the_lookup_cap_needs_its_id(graph):
+    # One project `save` among enough external ones to fill the lookup: find_symbol can't tell it is the
+    # only one, so asking for `save` again would list it again.
+    cap = gq.SYMBOL_LOOKUP_LIMIT
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1})")
+    graph.query(f"UNWIND range(1, {cap - 1}) AS i "
+                "CREATE (:Function {id:'extern://c/save' + toString(i), name:'save', resolved:false})")
+    assert "  L1  save  Function  id=a" in compact.locate(graph, "save", limit=cap).splitlines()
+    hit, text = compact.resolve(graph, "save")
+    assert hit is None and "  save  Function  a.c:1  id=a" in text.splitlines()
+
+
+def test_a_capped_lookup_offers_only_ids(graph):
+    # A symbol past the cap may share any candidate's qualified name.
+    graph.query(f"UNWIND range(1, {gq.SYMBOL_LOOKUP_LIMIT}) AS i CREATE (:Function "
+                "{id:'f' + toString(i), name:'save', qualified_name:'m' + toString(i) + '.save'})")
+    _hit, text = compact.resolve(graph, "save")
+    listed = [line for line in text.splitlines()[1:] if "Function" in line]
+    assert len(listed) == 12 and all("  id=f" in line for line in listed)
+
+
+def test_locate_shows_the_id_of_a_name_its_line_cannot_carry(graph):
+    long = "A" * 120
+    graph.query(
+        "CREATE (:Method {id:'long', name:'commit', qualified_name:$qn, file_path:'k/src/s.rs', line_start:1}), "
+        # a Go root package: named `main`, but its qualified name is the module's
+        "(:Package {id:'pkg', name:'main', qualified_name:'demo'}), "
+        "(:Module {id:'mod', name:'demo', qualified_name:'demo'})", {"qn": f"k::s::{long}::commit"})
+    assert compact.locate(graph, "commit").splitlines()[-1].endswith("…  Method  id=long")  # cut short
+    assert compact.locate(graph, "main").splitlines()[-1].endswith("demo  Package  id=pkg")
+
+
+def test_checking_names_reads_only_nodes_of_those_names(graph):
+    # Regression: the check scanned every node, on each locate.
+    for label in ("Function", "Method"):
+        graph.create_node_range_index(label, "name")
+    graph.query("UNWIND range(1, 500) AS i CREATE (:Function {id:'f' + toString(i), name:'f' + toString(i)})")
+    graph.query("CREATE (:Method {id:'m', name:'save'})")
+    plans = []
+
+    class Explaining:
+        def __getattr__(self, attr):
+            return getattr(graph, attr)
+
+        def ro_query(self, q, params=None, **kw):
+            if "UNION ALL" in q:
+                plans.append(str(graph.explain(q, params)))
+            return graph.ro_query(q, params, **kw)
+
+    assert gq.symbols_named(Explaining(), [("save", "save")]) == {"save": {"m"}}
+    assert len(plans) == 1 and "Node By Index Scan" in plans[0] and "Label Scan" not in plans[0]
+
+
+def test_locate_shows_parameter_ids_only_when_asked_for_parameters(graph):
+    graph.query("CREATE (:Parameter {id:'p', name:'save'}), (:Function {id:'a', name:'save_all'})")
+    assert "  -  save  Parameter  id=p" in compact.locate(graph, "save", kind="Parameter")
+    assert "id=p" not in compact.locate(graph, "save")
+
+
+@pytest.mark.parametrize("ref", ["save", "save()", "`save`", "SAVE"])
+def test_ambiguity_list_reads_the_reference_as_the_lookup_does(graph, ref):
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}), "
+                "(:Method {id:'d', name:'save', qualified_name:'x.Doc.save', file_path:'x.py', line_start:4})")
+    _hit, text = compact.resolve(graph, ref)
+    assert "  save  Function  a.c:1  id=a" in text.splitlines()
+
+
+def test_ambiguity_list_gives_the_id_of_a_candidate_its_name_cannot_pick(graph):
+    # `save` has no qualified name, so asking again for "save" lists the same two.
+    graph.query("CREATE (:Function {id:'a', name:'save', file_path:'a.c', line_start:1}), "
+                "(:Method {id:'d', name:'save', qualified_name:'x.Doc.save', file_path:'x.py', line_start:4})")
+    _hit, text = compact.resolve(graph, "save")
+    assert text.splitlines()[1:] == ["  save  Function  a.c:1  id=a", "  x.Doc.save  Method  x.py:4"]
+
+
 # -- ask ---------------------------------------------------------------------------------------
 
 

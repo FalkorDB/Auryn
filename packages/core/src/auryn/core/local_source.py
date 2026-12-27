@@ -79,6 +79,29 @@ def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
     logger.info("generated/vendored: skipping %d file(s): %s%s", len(skipped), sample, more)
 
 
+class SnapshotChangedError(RuntimeError):
+    """A file in a local directory changed on disk after `_walk()` hashed the snapshot.
+
+    Never a per-file problem to skip: the run's snapshot (`tree_sha`) no longer describes the bytes,
+    so the phase must abort before it stamps anything. Read a file you would otherwise skip on error
+    through `read_blob_or_skip`, which lets this propagate."""
+
+
+def read_blob_or_skip(source, blob_sha: str, path: str, *, log: logging.Logger | None = None,
+                      what: str = "file", note: str = "skipped") -> bytes | None:
+    """`source.read_blob(blob_sha)`, or None (logged) when the read fails -- for the callers that
+    tolerate one unreadable file by leaving it out. A `SnapshotChangedError` always propagates: the
+    file is readable, it just changed under the run, and skipping it would stamp a snapshot whose
+    file was silently dropped (a later sync of the restored tree then matches the stamp and skips)."""
+    try:
+        return source.read_blob(blob_sha)
+    except SnapshotChangedError:
+        raise
+    except Exception:
+        (log or logger).warning("failed to read %s %s (%s)", what, path, note, exc_info=True)
+        return None
+
+
 class LocalDirectorySource:
     """A directory-backed stand-in for GitRepoCache. The `sha` arguments to
     `list_files`/`working_tree` are accepted for signature-compatibility but ignored
@@ -196,12 +219,42 @@ class LocalDirectorySource:
 
     def read_blob(self, content_hash: str) -> bytes:
         """The bytes of the file with this content hash. Since the key IS the content
-        hash, identical files share a key and any of them serves the same bytes."""
+        hash, identical files share a key and any of them serves the same bytes.
+
+        Verifies that the bytes read from disk still match `content_hash`: if the file
+        changed between `_walk()` and this read, raising aborts the sync before it
+        stamps `tree_sha` on the graph (or stores the new bytes under the old hash)."""
         self._walk()
         path = self._by_hash.get(content_hash)
         if path is None:
             raise KeyError(f"no file with content hash {content_hash!r} under {self._root}")
-        return path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as e:  # deleted after the walk: also a changed snapshot
+            rel = path.relative_to(self._root).as_posix()
+            raise SnapshotChangedError(f"{rel} was removed during ingestion") from e
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != content_hash:
+            rel = path.relative_to(self._root).as_posix()
+            raise SnapshotChangedError(
+                f"{rel} changed during ingestion (expected {content_hash[:12]}, got {actual[:12]})"
+            )
+        return data
+
+    def verify_snapshot(self) -> None:
+        """Re-hash every file of the snapshot and raise SnapshotChangedError if one changed or
+        vanished since `_walk()`. For passes that read the live tree directly (Jedi inference
+        workers, SCIP indexers) rather than through `read_blob`: checked before they stamp."""
+        self._walk()
+        for rel, content_hash in self._entries:
+            try:
+                actual = hashlib.sha256((self._root / rel).read_bytes()).hexdigest()
+            except FileNotFoundError as e:
+                raise SnapshotChangedError(f"{rel} was removed during ingestion") from e
+            if actual != content_hash:
+                raise SnapshotChangedError(
+                    f"{rel} changed during ingestion (expected {content_hash[:12]}, got {actual[:12]})"
+                )
 
     @contextmanager
     def working_tree(self, sha: str) -> Iterator[Path]:
@@ -248,12 +301,11 @@ class WorkingTreeSource(LocalDirectorySource):
         return git.Repo(str(self._root))
 
     def _iter_candidate_files(self) -> Iterator[Path]:
-        """Only git-visible files: tracked + untracked-but-not-ignored (`git ls-files --cached
-        --others --exclude-standard`), so `.gitignore`d trees -- `.venv`, `node_modules`, `build/`,
-        `dist/` -- are never walked, read, or hashed. (A plain `os.walk` would read+sha256 the whole
-        `.venv` on every ingest, even though the per-language dir filter drops it afterwards.) This
-        also keeps `tree_sha` -- and thus the re-ingest no-op check -- keyed on exactly the working
-        set we ingest. Falls back to the base full walk if git can't answer."""
+        """List git-visible files, plus ignored dependency sources when enabled.
+
+        Unrelated ignored trees are not read or hashed. Fall back to the base walk if git
+        cannot enumerate the working tree.
+        """
         try:
             repo = self._repo()
             # tracked + untracked-but-not-ignored (the default, gitignore honored)
@@ -263,10 +315,7 @@ class WorkingTreeSource(LocalDirectorySource):
                 # a gitignored vendor/, .venv, ...) -- NOT every ignored build/output tree, so
                 # `_entries`/tree_sha stay meaningful. Deps are usually gitignored, so this is what
                 # makes --include-deps actually see them.
-                ignored = repo.git.ls_files("--others", "-z").split("\0")
-                seen = set(rels)
-                rels.extend(r for r in ignored if r and r not in seen
-                            and DEPENDENCY_DIR_NAMES & set(r.split("/")[:-1]))
+                rels.extend(self._ignored_dependency_paths(repo))
         except Exception as e:  # git missing / corrupt repo / unusual worktree -> don't lose the ingest
             logger.warning("git ls-files failed (%s); walking the full directory instead", e)
             yield from super()._iter_candidate_files()
@@ -278,6 +327,12 @@ class WorkingTreeSource(LocalDirectorySource):
             path = self._root / rel
             if path.is_file():  # a submodule gitlink or a tracked-but-deleted path is not a file
                 yield path
+
+    @staticmethod
+    def _ignored_dependency_paths(repo) -> Iterator[str]:
+        for rel in repo.git.ls_files("--others", "--ignored", "--exclude-standard", "-z").split("\0"):
+            if rel and DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]):
+                yield rel
 
     def head(self) -> str:
         """The current HEAD commit sha -- the base a save-triggered resync diffs against."""
@@ -299,4 +354,16 @@ class WorkingTreeSource(LocalDirectorySource):
         for rel in repo.git.ls_files("--others", "--exclude-standard", "-z").split("\0"):
             if rel and rel.endswith(suffix) and is_storable_path(rel) and not _under_root_skipped_dir(rel):
                 changes["added"].append(rel)
+        if ingest_deps_enabled():
+            # Git has no baseline for these files. Treat currently eligible ones as dirty so
+            # they are refreshed, and so stamp_worktree remembers them for future deletions.
+            visible = {rel for rel, _ in self.list_files(base_commit, suffix, set())}
+            ignored = set(self._ignored_dependency_paths(repo))
+            for rel in sorted(visible):
+                if rel in ignored:
+                    changes["added"].append(rel)
+                elif DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]) and not (self._root / rel).is_file():
+                    # Retain a dependency read from the snapshot if it vanished before stamping.
+                    # The next incremental sync will classify the persisted path as deleted.
+                    changes["deleted"].append(rel)
         return changes

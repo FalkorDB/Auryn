@@ -17,6 +17,7 @@ See docs/adr/0001-onboarding-and-server-lifecycle.md.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -302,6 +303,7 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
     _write_server_info(port, db, None, starting=True)
     spawned_after = time.time() - 1.0  # mtime granularity: a settings file from this start is never older
     ready = threading.Event()
+    server_gone = threading.Event()  # set once the redis-server died under the running daemon
     publish_lock = threading.Lock()
 
     def _publish_redis_pid() -> None:
@@ -336,7 +338,16 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         stop_signals = {signal.SIGTERM, signal.SIGINT}
         publisher.join(1.0)  # ready is set: it exits within one poll; no unmasked thread outlives the mask
         signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
+        # A daemon whose server died has nothing left to serve: it stops too, clearing its record,
+        # and the next caller cold-starts a fresh one (#1206). Started after the mask, so it
+        # inherits it and the SIGTERM it sends reaches only the sigwait below.
+        threading.Thread(
+            target=_stop_when_server_dies, args=(server_pid, port, server_gone), name="auryn-serve-watch", daemon=True
+        ).start()
         signal.sigwait(list(stop_signals))
+        if server_gone.is_set():
+            logger.error("local FalkorDB server (pid %s) exited; the daemon stops too", server_pid)
+            raise SystemExit(1)
     finally:
         with publish_lock:  # a publisher mid-write finishes before the record is cleared
             ready.set()
@@ -345,13 +356,35 @@ def run_server(port: int | None = None, db_path: str | None = None) -> None:
         # a signalled daemon, so killing the tracked pid -- not atexit or a group kill -- is what
         # actually prevents an orphaned server.
         target = server_pid or _spawned_redis_pid(db, spawned_after)
-        if target:
+        if target and not server_gone.is_set():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(target, signal.SIGTERM)
         _clear_server_info_if_owned(os.getpid())
 
 
 # ── internals ────────────────────────────────────────────────────────────────
+_SERVER_POLL_S = 1.0
+
+
+def _port_refused(port: int) -> bool:
+    """Nothing listens on `port` any more (a refused connect, not a slow one)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(_CONNECT_TIMEOUT_S)
+        return s.connect_ex((_LOOPBACK, port)) == errno.ECONNREFUSED
+
+
+def _stop_when_server_dies(server_pid: int | None, port: int, gone: threading.Event) -> None:
+    """Wake the daemon's sigwait (a SIGTERM to itself) once its redis-server is gone: its pid has
+    exited, or its port refuses connections on two polls in a row (a server that exited under an
+    init that never reaps it stays a zombie, whose pid still answers)."""
+    refused = 0
+    while (not server_pid or _pid_alive(server_pid)) and refused < 2:  # pid unknown: the port alone
+        time.sleep(_SERVER_POLL_S)
+        refused = refused + 1 if _port_refused(port) else 0
+    gone.set()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def _reap_orphaned_server(info: dict | None) -> None:
     """Kill a bundled redis-server orphaned by a daemon that died WITHOUT running its shutdown
     (crash / SIGKILL / reboot). redislite runs the server outside the daemon's process group, so
