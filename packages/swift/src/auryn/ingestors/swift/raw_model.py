@@ -99,6 +99,7 @@ class RawType:
     properties: list[RawProperty] = field(default_factory=list)
     enum_members: list[RawEnumMember] = field(default_factory=list)  # Enum only
     nested_types: list["RawType"] = field(default_factory=list)
+    is_actor: bool = False  # `actor` / `distributed actor` (kind "Class")
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
