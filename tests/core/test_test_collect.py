@@ -2395,6 +2395,12 @@ public static class Calc
     {
         return a - b;
     }
+
+    [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
+    public static int Twice(int a)
+    {
+        return a * 2;
+    }
 }
 """,
     "Tests/Tests.csproj": """\
@@ -2422,6 +2428,9 @@ public class AddTest
 {
     [Fact]
     public void Adds() => Assert.Equal(3, Calc.Add(1, 2));
+
+    [Fact]
+    public void Doubles() => Assert.Equal(4, Calc.Twice(2));
 
     [Theory]
     [InlineData(1)]
@@ -2485,6 +2494,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
+    assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
     # one filtered out here, one skipped, one with a skipped case
@@ -2525,6 +2535,16 @@ def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_
     assert (a.read_bytes(), b.read_bytes(), c.read_bytes()) == (b"lib", b"lib", b"other")
     assert [f.with_suffix(".pdb").read_bytes() for f in (a, b, c)] == [b"lib.pdb", b"lib.pdb", b"other.pdb"]
     assert not list(tmp_path.rglob("*.orig"))
+
+
+def test_dotnet_instrumenting_refuses_assemblies_an_interrupted_recording_left(tmp_path):
+    from auryn.core import dotnet_tools
+    dll = tmp_path / "Lib.dll"
+    dll.write_bytes(b"instrumented")
+    (tmp_path / "Lib.dll.orig").write_bytes(b"lib")
+    with pytest.raises(ValueError, match="interrupted recording"):
+        dotnet_tools.instrument("dotnet-coverage", [str(dll)], str(tmp_path), {})
+    assert (tmp_path / "Lib.dll.orig").read_bytes() == b"lib"
 
 
 def test_dotnet_coverage_tool_on_path_wins(tmp_path, monkeypatch):

@@ -1536,7 +1536,7 @@ def _sniff(text: str) -> str:
     head = text.lstrip()[:4096]
     if head.startswith("mode:"):
         return "go"
-    if "<results" in head and "<coverage" not in head:
+    if head.lstrip("\ufeff").startswith("<") and "<results" in head and "<coverage" not in head:
         return "msxml"  # Microsoft's XML coverage format: `dotnet-coverage merge -f xml`
     if head.startswith("<?xml") or "<coverage" in head:
         return "cobertura"
@@ -1737,33 +1737,44 @@ def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     return {k: v for k, v in out.items() if v}
 
 
+_MSXML_TAG = re.compile(r"<(range|source_file|module)\b([^>]*)>")
+_XML_ATTR = re.compile(r'(\w+)="([^"]*)"')
+
+
 def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
     Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
     (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
-    `<source_file id path>` table; it is read as a stream, a module at a time."""
-    import xml.etree.ElementTree as ET
+    `<source_file id path>` table. Only those three elements matter, so they are scanned for rather
+    than parsed as a tree: a .NET report runs to tens of MB, and a tree takes several times longer."""
+    import html
 
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
     hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
-    for _, el in ET.iterparse(path, events=("end",)):
-        if el.tag == "range":
-            if el.get("covered") in ("yes", "partial"):
-                try:
-                    hit[el.get("source_id") or ""].update(range(int(el.get("start_line")),
-                                                                int(el.get("end_line")) + 1))
-                except (TypeError, ValueError):  # a malformed range: the function's others still count
-                    pass
-        elif el.tag == "function":
-            el.clear()
-        elif el.tag == "source_file":
-            lines = hit.pop(el.get("id") or "", None)
-            rel = paths.rel(el.get("path") or "") if lines else None
+    for m in _MSXML_TAG.finditer(text):
+        tag, attrs = m.group(1), m.group(2)
+        if tag == "range":
+            if 'covered="no"' in attrs:
+                continue
+            a = dict(_XML_ATTR.findall(attrs))
+            if a.get("covered") not in ("yes", "partial"):
+                continue
+            try:
+                lo, hi = int(a["start_line"]), int(a["end_line"])
+            except (KeyError, ValueError):  # a malformed range: the function's others still count
+                continue
+            if 0 < lo <= hi < lo + 100_000:  # one statement's lines; never a span no source has
+                hit[a.get("source_id", "")].update(range(lo, hi + 1))
+        elif tag == "source_file":
+            a = dict(_XML_ATTR.findall(attrs))
+            lines = hit.pop(a.get("id", ""), None)
+            rel = paths.rel(html.unescape(a.get("path", ""))) if lines else None
             if rel:
                 out[rel] |= lines
-        elif el.tag == "module":
+        else:  # a new module: its source ids start over
             hit.clear()
-            el.clear()
     return {k: v for k, v in out.items() if v}
 
 

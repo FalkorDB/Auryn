@@ -2279,8 +2279,9 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # writes an empty report
         tmp = os.path.realpath(tmp)
         try:
-            dotnet_tools.instrument(tool, files, backups, env)
-            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root)
+            settings = dotnet_tools.write_settings(tmp)
+            dotnet_tools.instrument(tool, files, backups, env, settings)
+            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings)
         finally:
             try:
                 dotnet_tools.restore(backups)
@@ -2336,7 +2337,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
     return listed, work
 
 
-def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root) -> None:
+def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
     paths = test_impact._RepoPaths(repo_root)
 
     def one(item):
@@ -2347,7 +2348,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         report, converted = os.path.join(folder, "run.coverage"), os.path.join(folder, "coverage.xml")
         # the binary report, converted after to Microsoft's XML format (`merge -f xml`): Cobertura holds
         # the same lines but takes ~3.5 times as long to write (`collect -f cobertura` far longer still)
-        cmd = [tool, "collect", "--nologo", "-f", "coverage", "-o", report, "--",
+        cmd = [tool, "collect", "--nologo", "-s", settings, "-f", "coverage", "-o", report, "--",
                dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
                "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
         start = time.monotonic()

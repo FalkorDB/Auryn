@@ -516,8 +516,10 @@ symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or ma
 optimized builds too. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
-same lines, but writing it made a recording about 3.5 times as long as the plain run, against about
-1.5 times with XML: each report lists every method of every assembly instrumented. The tool is the `dotnet-coverage` on
+same lines, but writing it took a recording 3.5 times as long as Auryn's former instrumenter, against
+1.6 times with XML: each report lists every method of every assembly instrumented. No attribute
+excludes a method (the tool's defaults leave out `[ExcludeFromCodeCoverage]`, `[DebuggerNonUserCode]`
+and generated code). The tool is the `dotnet-coverage` on
 `PATH`, else a pinned version that `dotnet tool install` puts in `~/.auryn/cache/dotnet-coverage` once.
 The assemblies are put back afterwards. A test is a **class**, by its file:
 `test/Foo.Tests/BarTest.cs::BarTest` (`::Outer::Inner` for a nested class; a partial class by the

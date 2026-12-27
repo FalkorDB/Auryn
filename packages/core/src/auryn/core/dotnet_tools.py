@@ -24,6 +24,18 @@ from auryn.core.home import home_dir
 
 COVERAGE_VERSION = "18.12.0"  # dotnet-coverage, when none is on PATH
 COVERAGE_ENV = {"DOTNET_COVERAGE_NOLOGO": "1", "DOTNET_COVERAGE_TELEMETRY_OPTOUT": "1"}
+# Settings for `instrument` and `collect`: no attribute is excluded. The tool's defaults leave out
+# methods marked [ExcludeFromCodeCoverage], [DebuggerNonUserCode], [GeneratedCode] and the like, and
+# a change to one would then select none of the tests that run it.
+COVERAGE_SETTINGS = """<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <CodeCoverage>
+    <Attributes mergeDefaults="False">
+      <Exclude />
+    </Attributes>
+  </CodeCoverage>
+</Configuration>
+"""
 
 
 def find_dotnet(env: dict[str, str]) -> str:
@@ -62,11 +74,22 @@ def _digest(path: str) -> str:
     return h.hexdigest()
 
 
-def instrument(tool: str, files: list[str], backups: str, env: dict[str, str]) -> None:
+def write_settings(folder: str) -> str:
+    path = os.path.join(folder, "auryn.coverage.config")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(COVERAGE_SETTINGS)
+    return path
+
+
+def instrument(tool: str, files: list[str], backups: str, env: dict[str, str], settings: str | None = None) -> None:
     """Instruments each assembly in place with `dotnet-coverage instrument`, which rewrites its .pdb
     too; copies of the originals of both are kept in `backups` (listed in its backups.txt for
     `restore`). Identical copies (one library in several test applications' folders) are
     instrumented once, and the result copied."""
+    left = [f + ".orig" for f in files if os.path.exists(f + ".orig")]
+    if left:  # an earlier recording was stopped before it put them back: these may be instrumented
+        raise ValueError(f"{left[0]} is left from an interrupted recording: rebuild the test projects "
+                         "(or put the .orig files back) first")
     done: dict[str, str] = {}  # the original assembly's digest -> an instrumented copy of it
     with open(os.path.join(backups, "backups.txt"), "a", encoding="utf-8") as index:
         for n, f in enumerate(files):
@@ -81,7 +104,8 @@ def instrument(tool: str, files: list[str], backups: str, env: dict[str, str]) -
                 for src, dst in zip([done[key], os.path.splitext(done[key])[0] + ".pdb"], pair):
                     shutil.copyfile(src, dst)
                 continue
-            res = subprocess.run([tool, "instrument", "--nologo", f], capture_output=True, text=True,
+            res = subprocess.run([tool, "instrument", "--nologo", *(["-s", settings] if settings else []), f],
+                                 capture_output=True, text=True,
                                  env={**env, **COVERAGE_ENV}, timeout=900)
             if res.returncode != 0:
                 raise ValueError(f"dotnet-coverage instrument {os.path.basename(f)} exited with code "
@@ -99,6 +123,7 @@ def restore(backups: str) -> None:
         pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
     for backup, original in reversed(pairs):
         shutil.copyfile(backup, original)
+    for _, original in pairs:  # once every original is back
         if os.path.exists(original + ".orig"):
             os.remove(original + ".orig")
 

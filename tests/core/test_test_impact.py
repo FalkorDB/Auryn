@@ -3979,3 +3979,19 @@ def test_microsofts_xml_coverage_format_is_read_by_module(tmp_path):
     report.write_text(_MSXML.replace("{root}", tmp_path.as_posix()), encoding="utf-8-sig")  # it writes a BOM
     got = test_impact.read_coverage_file(str(report), test_impact._RepoPaths(str(tmp_path)))
     assert got == {"Lib/Calc.cs": {5, 10, 11}, "Tests/CalcTest.cs": {6}, "Lib/Other.cs": {3}}
+
+
+def test_microsoft_xml_detection_needs_xml_and_ranges_stay_bounded(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.js").write_text("x\n")
+    lcov = tmp_path / "lcov.info"
+    lcov.write_text("TN:\nSF:src/a.js\nDA:1,1\nend_of_record\n# <results>\n")  # LCOV, whatever it names
+    paths = test_impact._RepoPaths(str(tmp_path))
+    assert test_impact.read_coverage_file(str(lcov), paths) == {"src/a.js": {1}}
+    huge = tmp_path / "c.xml"
+    huge.write_text(f'<?xml version="1.0"?><results><modules><module><functions><function><ranges>'
+                    f'<range source_id="1" start_line="1" end_line="999999999" covered="yes" />'
+                    f'<range source_id="1" start_line="1" end_line="1" covered="yes" /></ranges></function>'
+                    f'</functions><source_files><source_file id="1" path="{(tmp_path / "src" / "a.js").as_posix()}" />'
+                    f'</source_files></module></modules></results>')
+    assert test_impact.read_coverage_file(str(huge), paths) == {"src/a.js": {1}}
