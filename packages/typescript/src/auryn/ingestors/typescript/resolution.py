@@ -335,7 +335,9 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
                 method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
             mmap[key] = meth_id
-            method_index[key[0]].append(meth_id)
+            if meth_id not in seen:  # a class declared twice in the file is one node, its methods one each
+                seen.add(meth_id)
+                method_index[key[0]].append(meth_id)
     for it in rf.interfaces:
         iid = ids.interface_id(mid, ids.qualified(it))
         add(it, "Interface", iid, (type_index, ("Interface", iid)))

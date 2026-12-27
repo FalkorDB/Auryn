@@ -114,6 +114,9 @@ def _walk_versions(connection, tmp_path, base, versions):
                  "export type Alias = string;\n"},
         {"u.ts": "export class Base {}\nexport class Prop {}\nexport interface Arg {}\nexport enum Ret {}\n"
                  "export type Alias = string;\n"}]),
+    # a class declared twice in one file is one node, so its method is one candidate
+    ({"a.ts": _GO, "b.ts": "export class B { frob(a: number) {} }\nclass B { frob(a: number) {} }\n"},
+     [{"a.ts": "export function go(x: any) { x.frob(2); }\n"}]),
     # a handler registered by name
     ({"a.ts": 'import { put } from "@/h";\nserver.addService(desc, { put: put });\n'},
      [{"h.ts": "export function put(c) {}\n"}, {"i.ts": "export function put(c) {}\n"}]),
