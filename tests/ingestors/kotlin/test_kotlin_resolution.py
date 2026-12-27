@@ -471,3 +471,47 @@ def test_an_import_reaches_only_an_overload_that_takes_the_arguments():
         ("make()", "lib.class.client.method.client(int)"), ("member()", "lib.class.reg.method.find(int,int,int)"),
     }
     assert not {f for f, _ in calls} & {"app.fn.three()", "app.fn.unfit()"}  # nor app's own f(a, b, c)
+
+
+def test_an_inherited_enclosing_or_companion_member_comes_before_an_import():
+    imports = "package app\nimport org.lib.build\nimport org.lib.make\nimport org.lib.free\n"
+    _, edges = _resolve({
+        "app/Root.kt": "package app\nopen class Root {\n    fun build() {}\n}\nopen class Base : Root()\n",
+        "app/Main.kt": imports + (
+            "class Main : Base() {\n    fun run() { build(); make(); free() }\n"
+            "    inner class In {\n        fun inside() { build(); make() }\n    }\n"
+            "    companion object {\n        fun make() {}\n    }\n}\n"
+        ),
+        "app/Lib.kt": imports + "import org.lib.Root\nclass Other : Root() {\n    fun other() { build() }\n}\n",
+    })
+    calls = _edges(edges, "CALLS")
+    root, make, x = "app.class.root.method.build()", "app.class.main.class.companion.method.make()", "extern://kotlin/org.lib."
+    assert {t for f, t in calls if f.endswith(".run()")} == {root, make, x + "free"}
+    assert {t for f, t in calls if f.endswith(".inside()")} == {root, make}
+    assert {t for f, t in calls if f.endswith(".other()")} == {x + "build"}  # its Root is the library's
+
+
+def test_calling_a_parameter_property_or_local_is_no_call_of_a_namesake():
+    _, edges = _resolve({
+        "app/Util.kt": "package app\nfun mine() {}\n",
+        "app/Main.kt": (
+            "package app\nimport org.lib.build\n"
+            "fun param(build: () -> Unit, mine: suspend String.(Int) -> Unit) { build(); mine(1) }\n"
+            "fun local() {\n    val build = { 1 }\n    val mine: () -> Unit = other\n    build(); mine()\n}\n"
+            "fun nested() {\n    fun build() {}\n    build()\n}\n"
+            "class Prop(val build: () -> Unit) {\n    fun prop() { build() }\n}\n"
+            "fun value(mine: Map<String, () -> Unit>) {\n    val build = build()\n    mine()\n}\n"  # neither is callable
+        ),
+    })
+    assert set(_edges(edges, "CALLS")) == {
+        ("app.fn.value(map<string, () -> unit>)", "extern://kotlin/org.lib.build"),
+        ("app.fn.value(map<string, () -> unit>)", "app.fn.mine()"),
+    }
+
+
+def test_an_imported_member_is_the_node_a_call_on_its_type_reaches():
+    _, edges = _resolve({
+        "app/A.kt": "package app\nimport vendor.Registry.find\nfun a() { find() }\n",
+        "app/B.kt": "package app\nimport vendor.Registry\nfun b() { Registry.find() }\n",
+    })
+    assert {t for _f, t in _edges(edges, "CALLS")} == {"extern://kotlin/vendor.Registry#find"}

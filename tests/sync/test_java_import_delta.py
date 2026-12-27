@@ -74,6 +74,18 @@ def _build(repo: GitRepo) -> list[tuple[str, set[str]]]:
                 "lib/Client.java": _cls("lib", "Client", "    public Client(int... n) {}\n    public Client() {}\n")})
     build, client = _p("lib.class.tools.method.build()"), _p("lib.class.client.method.client()")
     commit("c9 an overload with no parameter comes before varargs")
+    # the caller's superclass (another file) gains, then loses, a member that hides the import
+    repo.write({"app/Mid.java": _cls("app", "Mid", extends="Top"),
+                "app/Top.java": _cls("app", "Top", _BUILD + "    public static class Client {\n        public Client() {}\n    }\n")})
+    build, client = _p("app.class.top.method.build()"), _p("app.class.top.class.client.method.client()")
+    part = _p("app.class.part.method.part()")
+    commit("c10 an inherited method and member type hide the imports")
+    repo.write({"app/Top.java": _cls("app", "Top", "    public static void build(int n) {}\n")})
+    build, client = None, _p("lib.class.client.method.client()")
+    commit("c11 the inherited build takes an argument, and still hides the import")
+    repo.write({"app/Top.java": _cls("app", "Top")})
+    build = _p("lib.class.tools.method.build()")
+    commit("c12 Top has no member of either name")
     return out
 
 

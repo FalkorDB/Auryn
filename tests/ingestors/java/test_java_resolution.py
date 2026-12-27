@@ -913,3 +913,24 @@ def test_an_import_reaches_only_an_overload_that_takes_the_arguments():
         "lib": ["extern://java/org.x.Lib#g"],  # lib.Tools has no g, so it's the library's
         "make": ["lib.class.client.method.client(int)"], "unfit": [],
     }
+
+
+def test_an_inherited_or_enclosing_member_comes_before_an_import():
+    _, edges = _resolve({
+        "app/Root.java": "package app; public class Root { public void deep() {} public static class Part { public Part() {} } }",
+        "app/Base.java": "package app; public class Base extends Root { public void build() {} private void own() {} }",
+        "app/Main.java": (
+            "package app; import org.lib.Part; import static org.lib.Tools.build; import static org.lib.Tools.deep;"
+            " import static org.lib.Tools.own; import static org.lib.Tools.outer; import static org.lib.Tools.free;"
+            " class Main extends Base { void run() { build(); deep(); own(); free(); new Part(); } void outer(int n) {}"
+            " class In { void fits() { outer(1); build(); } void unfit() { outer(); } } }"
+        ),
+    })
+    got = {m: set(_calls_from(edges, f".method.{m}()")) for m in ("run", "fits", "unfit")}
+    x = "extern://java/org.lib.Tools#"
+    assert got == {
+        "run": {"app.class.base.method.build()", "app.class.root.method.deep()", "app.class.root.class.part.method.part()",
+                x + "own", x + "free"},  # Base.own is private, so it isn't inherited
+        "fits": {"app.class.main.method.outer(int)", "app.class.base.method.build()"},
+        "unfit": set(),  # the enclosing class's `outer` hides the import, whatever it takes
+    }

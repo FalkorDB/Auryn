@@ -630,7 +630,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     on the calling type (its declared type), else a type name (a static `Type.m()`); the call then
     resolves on that type or the nearest project supertype that declares the member. A bare / `this` call
     prefers the same type, then (bare only) a type a static import names for it -- and no other when there
-    is one -- then same package, then anywhere; an identifier receiver none of the above can type (an
+    is one, unless a supertype or enclosing type has the method -- then same package, then anywhere; an identifier receiver none of the above can type (an
     inherited field) keeps that best-effort name match. `refs` collects the `Type#member` keys the call
     was decided by (see _emit_method)."""
     refs = refs if refs is not None else set()
@@ -652,7 +652,9 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
             if target is None:
                 return None
         else:  # a member type in scope, else the type the file imports, else a package-wide lookup
-            kind, target = _written_type(call.name, None, imports, e, type_index, by_id, set())
+            consulted = set()
+            kind, target = _written_type(call.name, None, imports, e, type_index, by_id, consulted)
+            refs.update(f"{n}#{call.name}" for n in consulted)
             if kind == "extern":
                 return _extern_result(call.name, call.name, imports, receiver_type=None, fqcn=target)
         if target is not None:
@@ -692,6 +694,11 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         return "local", _pick(same_type), {}
     owners = (static_imports or {}).get(call.name) if recv is None and not call.chained else None
     if owners:  # `import static p.Util.build`: that type's method (or its supertype's), no other
+        consulted: set[str] = set()
+        inherited = _member_in_scope(call.name, call.args, e, method_index, type_index, by_id, consulted)
+        refs.update(f"{n}#{call.name}" for n in consulted)
+        if inherited is not None:  # an inherited or enclosing type's method hides the import
+            return ("local", _pick(inherited), {}) if inherited else None
         hits = [_resolve_on_type(o, call.name, e, candidates, imports, type_index, refs, by_id) for o in owners]
         # overloads imported from several types: a project one that takes the arguments, else a library's
         return next((h for h in hits if h and h[0] == "local"), next((h for h in hits if h), None))
@@ -700,6 +707,23 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     if not candidates:
         return None  # unqualified / inherited call with no project method -- can't name the owner
     return "local", _pick_method(candidates, e), {}
+
+
+def _member_in_scope(name: str, args: int | None, e: _Entry, method_index: dict[str, list[_Candidate]],
+                     type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry],
+                     consulted: set[str]) -> list[_Candidate] | None:
+    """The methods a bare `name(...)` in `e` reaches as a member: of `e` or the innermost enclosing type
+    that has or inherits a method of that name (Java looks no further, whatever its parameters), those of
+    the nearest type that take the arguments. None when no type in scope has one."""
+    named = method_index.get(name) or ()
+    scope: _Entry | None = e
+    while scope is not None:
+        members = [[c for c in named if c.owner_id == owner.type_id and (owner is scope or not c.is_private)]
+                   for owner, _ in _supertypes(scope, type_index, consulted)]
+        if any(members):
+            return next((fits for m in members if (fits := _taking(m, args))), [])
+        scope = by_id.get(scope.type_id.rsplit(".", 2)[0])
+    return None
 
 
 def _is_constant_case(name: str) -> bool:
@@ -833,16 +857,18 @@ def _interface_ancestors(t: _Entry, type_index: dict[str, list[_Entry]]) -> set[
     return out
 
 
-def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry]) -> _Entry | None:
-    """A type named `simple` that is a member of the caller's type or of a type enclosing it -- what an
-    unqualified name means there before any package-wide lookup (`Z.run(Inner x)` -> `Z.Inner`), the
-    innermost first. Inherited member types are not considered."""
+def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry],
+                 consulted: set[str]) -> _Entry | None:
+    """A type named `simple` that the caller's type or a type enclosing it declares or inherits -- what an
+    unqualified name means there before any import or package-wide lookup (`Z.run(Inner x)` -> `Z.Inner`),
+    the innermost first. `consulted` gets the supertype names looked up."""
     named = type_index.get(simple) or ()
     scope: _Entry | None = e
     while scope is not None and named:
-        members = [t for t in named if t.type_id.rsplit(".", 2)[0] == scope.type_id]
-        if members:
-            return sorted(members, key=lambda t: t.type_id)[0]
+        for owner, _ in _supertypes(scope, type_index, consulted):
+            members = [t for t in named if t.type_id.rsplit(".", 2)[0] == owner.type_id]
+            if members:
+                return min(members, key=lambda t: t.type_id)
         scope = by_id.get(scope.type_id.rsplit(".", 2)[0])
     return None
 
@@ -855,7 +881,7 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
     member type in scope first, then an import, then the package-wide lookup; a pinned fqcn (written
     qualified, or imported) only the project type of that fqcn; an unpinned nested `Outer.Inner` only a
     type whose enclosing chain ends that way. `consulted` gets the names that decided it."""
-    member = _member_type(simple, e, type_index, by_id) if written is None else None
+    member = _member_type(simple, e, type_index, by_id, consulted) if written is None else None
     if member is not None:
         return "project", member
     pinned = _pinned_fqcn(simple, written, imports)
@@ -869,7 +895,7 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
         outer, rest = written.split(".", 1)
         segments = written.split(".")
         consulted.update(segments)
-        owner = _member_type(outer, e, type_index, by_id)
+        owner = _member_type(outer, e, type_index, by_id, consulted)
         if owner is None:
             named = type_index.get(outer) or []
             top = [t for t in named if t.type_id.rsplit(".", 2)[0] not in by_id]

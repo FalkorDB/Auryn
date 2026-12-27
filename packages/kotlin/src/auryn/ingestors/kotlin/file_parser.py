@@ -235,11 +235,31 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 )
         return params, fields
 
+    def local_functions(body) -> set[str]:
+        """Names a body declares as something to call: a local `fun`, or a `val`/`var` holding a function.
+        A bare call of one is no call of a project or imported function."""
+        out: set[str] = set()
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.type == "function_declaration":
+                out.add(txt(field(n, "name")))
+            elif n.type == "property_declaration":
+                var = next((c for c in n.children if c.type == "variable_declaration"), None)
+                if var is not None and any(
+                    c.type in ("function_type", "lambda_literal", "anonymous_function", "callable_reference")
+                    for c in (*var.children, *n.children)
+                ):
+                    out.add(txt(var.children[0]))
+            stack.extend(n.children)
+        return out
+
     def collect_calls(node) -> list[RawCall]:
         if node is None:
             return []
         out: list[RawCall] = []
         seen: dict = {}  # call shape -> its RawCall, which collects every site's line
+        shadowed = local_functions(node)
         stack = [node]
         while stack:
             n = stack.pop()
@@ -249,7 +269,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 chained = False
                 ident = None  # the callee identifier token: the line SCIP anchors the reference to
                 if callee is not None:
-                    if callee.type == "identifier":
+                    if callee.type == "identifier" and txt(callee) not in shadowed:
                         name = txt(callee)
                         ident = callee
                     elif callee.type == "navigation_expression":

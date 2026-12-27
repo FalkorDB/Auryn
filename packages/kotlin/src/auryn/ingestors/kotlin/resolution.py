@@ -31,6 +31,8 @@ from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
 from auryn.ingestors.kotlin.raw_model import SPREAD, RawFile, RawFunction, RawType
 
+# `(A) -> B`, `suspend () -> Unit`, `T.() -> Unit`, but not `Map<K, () -> Unit>`: a value a call can invoke.
+_FUNCTION_TYPE_RE = re.compile(r"(?:suspend\s+)?(?:[\w.]+(?:<[^()]*>)?\.)?\(.*->")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
@@ -552,22 +554,6 @@ def _pick(candidates: list[_Candidate], args: int | None) -> str:
         any(p.is_vararg for p in c.raw.parameters), args is not None and len(c.raw.parameters) != args, c.id)).id
 
 
-def _types_in_scope(type_id: str, type_index, type_by_id: dict[str, _Entry]) -> set[str]:
-    """The project types whose members a bare call in `type_id` can name: the type, the ones around it,
-    all their supertypes, and the companions of each."""
-    found: set[str] = set()
-    todo = [type_id]
-    while todo:
-        e = type_by_id.get(todo.pop())
-        if e is None or e.type_id in found:
-            continue
-        found.add(e.type_id)
-        supers = (_resolve_target(s, type_index, e.package, e.module)
-                  for s in (e.raw_type.superclass, *e.raw_type.interfaces))
-        todo += [s.type_id for s in supers if s is not None] + ([e.parent_type_id] if e.parent_type_id else [])
-    return found | {t for t, e in type_by_id.items() if e.raw_type.is_companion and e.parent_type_id in found}
-
-
 def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:
     """Module/package-biased pick for method/function candidates: a candidate from the referrer's own
     module+package wins, then same-package, then same-module, then anywhere -- keeps two modules' same-named, same-package callables from
@@ -607,6 +593,31 @@ def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]
     return [c for c in methods if c.id in declared]
 
 
+def _member_in_scope(methods: list[_Candidate], cal: _Callable, imports: dict[str, str], project: _Project) -> list[_Candidate]:
+    """Those of `methods` a bare call in `cal` reaches as a member: of its type, else of the nearest
+    supertype, else of a companion of these; then the same for each enclosing type."""
+    scope = project.type_by_id.get(cal.owner_type_id) if methods and cal.owner_type_id else None
+    while scope is not None:
+        types = {scope.type_id: scope}
+        queue = [scope]
+        for t in queue:
+            hits = [c for c in methods if c.owner_id == t.type_id]
+            if hits:
+                return hits
+            for name in (t.raw_type.superclass, *t.raw_type.interfaces):
+                # only the calling file's imports are at hand: another file's supertype is looked up by name
+                sup = (_call_type(name, cal, imports, project) if name in imports and t.file_id == cal.file_id
+                       else _resolve_target(name, project.type_index, t.package, t.module))
+                if sup is not None and sup.type_id not in types:
+                    types[sup.type_id] = sup
+                    queue.append(sup)
+        hits = [c for c in methods if (o := project.type_by_id[c.owner_id]).raw_type.is_companion and o.parent_type_id in types]
+        if hits:
+            return hits
+        scope = project.type_by_id.get(scope.parent_type_id) if scope.parent_type_id else None
+    return []
+
+
 def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _Project):
     """A bare call of a name the file imports: the project's constructor, top-level function or
     `object`/companion member of exactly that qualified name that takes the call's arguments, else (the
@@ -634,7 +645,9 @@ def _resolve_imported(call, cal: _Callable, imports: dict[str, str], project: _P
         return None  # the project's own, but no callable that fits (a property, an implicit constructor)
     if simple[:1].isupper():
         return _extern_result(name, simple, imports, receiver_type=None)
-    return "extern", _Extern(linkage=ids.extern_method_key(fqn), name=simple, qualified=fqn,
+    # a type's member is keyed `p.Obj#member`, as a call on the type keys it; a package's function `p.member`
+    qualified = f"{owner}#{simple}" if package != owner else fqn
+    return "extern", _Extern(linkage=ids.extern_method_key(qualified), name=simple, qualified=qualified,
                              origin=_origin(fqn), receiver_type=None)
 
 
@@ -649,12 +662,16 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     methods = _taking(project.method_index.get(name, []), call.args)
 
     if recv is None:
-        # (0) an imported name means the import; only the calling type's own member comes before it.
-        if name in imports and not call.chained:
-            own = [c for c in methods if c.owner_id == cal.owner_type_id]
-            if own:
-                return "local", _pick(own, call.args), "Method", {}
-            return _resolve_imported(call, cal, imports, project)
+        if not call.chained:
+            # (0) a parameter or property that holds a function: what it runs isn't known.
+            if _FUNCTION_TYPE_RE.match(member_types.get(name, "")):
+                return None
+            # an imported name means the import, unless a member in scope has the name.
+            if name in imports:
+                near = _member_in_scope(methods, cal, imports, project)
+                if near:
+                    return "local", _pick(near, call.args), "Method", {}
+                return _resolve_imported(call, cal, imports, project)
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
         target = _resolve_target(name, project.type_index, cal.package, cal.module)
         if target is not None:
@@ -674,8 +691,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             if same_type:
                 return "local", _pick(same_type, call.args), "Method", {}
             if functions:  # the name is a function's, so another type's member is no better guess
-                scope = _types_in_scope(cal.owner_type_id, project.type_index, project.type_by_id) if cal.owner_type_id else ()
-                methods = [c for c in methods if c.owner_id in scope]
+                methods = _member_in_scope(methods, cal, imports, project)
             if methods:
                 return "local", _pick_scoped(methods, cal, call.args), "Method", {}
         if functions:
