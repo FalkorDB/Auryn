@@ -350,6 +350,10 @@ def _render_impact(report: dict) -> None:
         click.echo("No graph symbols overlap the changed lines.")
         if report.get("unmapped_files"):
             click.echo("  unmapped files: " + ", ".join(report["unmapped_files"]))
+        if report.get("no_symbol_files"):
+            click.echo("  only imports, comments or new code changed in: " + ", ".join(report["no_symbol_files"]))
+        for flag in report.get("flags", [])[1:]:  # the first says what the line above does
+            click.echo(click.style(f"  ⚠ {flag}", fg="yellow"))
         return
     imp = report["impact"]
     click.echo(f"Changed symbols: {', '.join(s['name'] for s in syms)}")
@@ -457,7 +461,7 @@ def impact(base, head, staged, path, graph_name, max_depth, as_json, limit, offs
             f"{root} isn't indexed (no graph {graph_name!r}). Index it first: auryn ingest dir {root}")
     graph = client.select_graph(graph_name)
     report = impact_mod.impact_of_diff(graph, changed, max_depth=max_depth, limit=limit, offset=offset,
-                                       repo=str(root))
+                                       repo=str(root), sides=impact_mod.DiffSides(base, head, staged))
 
     if as_json:
         click.echo(_json.dumps(report, indent=2))

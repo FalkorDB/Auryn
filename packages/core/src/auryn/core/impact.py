@@ -2,7 +2,8 @@
 
 Turns a git diff into a blast-radius report:
   1. parse the diff into changed line ranges per file (`parse_unified_diff`);
-  2. map those ranges to graph symbols by line-span overlap (`symbols_in_ranges`);
+  2. map those ranges to graph symbols by line-span overlap (`symbols_in_ranges`), first turning
+     the diff's line numbers into those of the version of the file the graph holds (`_as_synced`);
   3. walk the reverse-dependency closure -- who transitively CALLS/DEPENDS_ON the changed
      symbols -- and enrich it with API endpoints reached, tests covering it, and cross-service
      consumers (`impact_of_diff`).
@@ -24,9 +25,12 @@ scoped to the project indexed from that folder.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
+from functools import cache, partial
 from pathlib import Path
+from typing import NamedTuple
 
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL,
@@ -38,7 +42,7 @@ from auryn.core.graph_client import (
 from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
 from auryn.core.source_filter import is_storable_path
 
-_HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
 _DEFAULT_MAX_DEPTH = 4
 _DEFAULT_LIMIT = 500
@@ -155,9 +159,7 @@ def parse_unified_diff(text: str) -> tuple[dict[str, list[tuple[int, int]]], lis
             m = _HUNK.match(line)
             if not m:
                 continue
-            old_left = int(m.group(1)) if m.group(1) is not None else 1
-            new_left = int(m.group(3)) if m.group(3) is not None else 1
-            start = int(m.group(2))
+            _old_start, old_left, start, new_left = (1 if v is None else int(v) for v in m.groups())
             line_no = start if new_left else start + 1  # `+N,0`: N is the line above the removal
     close_block()
     for path in deleted:
@@ -173,14 +175,14 @@ def git_toplevel(path: str) -> str:
 
 
 def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *, staged: bool = False,
-             relative: bool = False) -> str:
+             relative: bool = False, paths: list[str] | None = None) -> str:
     """Unified diff (`-U0`, exact changed lines) for the requested range: `base..head` if both
     given, `base` vs the working tree if only base, staged changes with `staged=True` (against
     `base` when given, else HEAD), else all uncommitted changes vs HEAD. Paths are relative to the top of the repository, wherever in it
     `repo_dir` is. `relative=True` is for a caller that has resolved `repo_dir` to the folder its
     graph was indexed from: paths are then relative to that folder, and the diff is limited to
-    it -- a graph indexed from a subfolder stores its paths that way. Raises CalledProcessError
-    if git fails."""
+    it -- a graph indexed from a subfolder stores its paths that way. `paths` limits the diff to
+    those files, named from `repo_dir`. Raises CalledProcessError if git fails."""
     cmd = ["git", "-C", repo_dir, "diff", "-U0", "--no-color", *(["--relative"] if relative else [])]
     cmd += _diff_revs(base, head, staged)
     # `base`/`head` come from the caller (the impact_of_diff MCP tool, --base/--head). One that
@@ -190,6 +192,8 @@ def git_diff(repo_dir: str, base: str | None = None, head: str | None = None, *,
     for rev in (base, head):
         if rev and rev.startswith("-"):
             raise subprocess.CalledProcessError(129, cmd, stderr=f"fatal: bad revision '{rev}'")
+    if paths is not None:
+        cmd += ["--", *(f":(literal){p}" for p in paths)]
     # a file that isn't UTF-8 (a binary-ish config, a Latin-1 source) mustn't fail the whole diff:
     # its bytes survive as surrogates, as git_new_paths reads names; git's own errors stay text
     res = subprocess.run(cmd, capture_output=True)
@@ -227,8 +231,10 @@ class _Project:
     """A project of the graph: its id, its name, and the parts of the folder it was indexed from
     (its `repo_uri`, a local path or a git URL; empty when the graph doesn't say)."""
 
-    def __init__(self, pid: str, name: str | None, repo_uri: str | None):
+    def __init__(self, pid: str, name: str | None, repo_uri: str | None,
+                 commit: str | None = None, dirty: frozenset[str] = frozenset()):
         self.id, self.name = pid, name or pid.split("://", 1)[-1]
+        self.commit, self.dirty = commit, dirty  # the commit last synced, and the files that differed from it then
         uri = (repo_uri or "").split("://", 1)[-1].replace("\\", "/").rstrip("/")
         self.folder = _parts(uri[:-4] if uri.endswith(".git") else uri)
 
@@ -239,8 +245,22 @@ def _parts(path: str) -> tuple[str, ...]:
 
 def _projects(graph) -> dict[str, _Project]:
     """The graph's projects by id."""
-    rows = graph.ro_query("MATCH (p:Project) RETURN p.id, p.name, p.repo_uri").result_set
-    return {pid: _Project(pid, name, uri) for pid, name, uri in rows if pid}
+    projects = {}
+    for pid, name, uri, base, dirty, sha in graph.ro_query(
+        "MATCH (p:Project) RETURN p.id, p.name, p.repo_uri, p.base_commit, p.dirty_paths, p.commit_sha"
+    ).result_set:
+        if not pid:
+            continue
+        # A folder's sync reads the working tree: HEAD then, but for the files not committed. A
+        # commit's records that commit (a folder's `commit_sha` is a content hash, no commit).
+        if not base and re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            base = sha
+        try:
+            edited = frozenset(json.loads(dirty or "[]"))
+        except (ValueError, TypeError):
+            base, edited = None, frozenset()  # which files the commit describes is unknown
+        projects[pid] = _Project(pid, name, uri, base or None, edited)
+    return projects
 
 
 def _project_of(node_id: str, projects=()) -> str:
@@ -364,6 +384,166 @@ def _file_symbols(graph, path: str) -> list[dict]:
     return list(found.values())
 
 
+# ── the graph's lines ──────────────────────────────────────────────────────────────────
+class _Added(NamedTuple):
+    """Lines a change adds between lines `after` and `after + 1` of the version the graph holds."""
+
+    after: int
+    lines: list[str]
+    before: list[str]  # that version of the file
+
+
+def _touches(s: dict, change) -> bool:
+    """Whether `change`, a (first, last) line range or an `_Added`, is in the symbol `s`. Lines added
+    after a symbol, with nothing but blank lines between, are its own when they are indented under it (a Python body has no closing
+    line), and lines added right above it when they end in a decorator or an attribute."""
+    lo, hi = s["lo"], s["hi"]
+    if not isinstance(change, _Added):
+        return lo <= change[1] and hi >= change[0]
+    after, lines, before = change
+    if hi <= after <= len(before) and not any(ln.strip() for ln in before[hi:after]):
+        first = next((ln for ln in lines if ln.strip()), "")
+        return _indent(first) > _indent(before[lo - 1])
+    if after == lo - 1:
+        return bool(lines) and lines[-1].lstrip().startswith(("@", "#[", "["))
+    return lo <= after < hi
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+class _Hunk(NamedTuple):
+    """`count` lines from `start` of the synced version became `new_count` from `new_start`."""
+
+    start: int
+    count: int
+    new_start: int
+    new_count: int
+    added: list[str]
+
+
+def _hunks(diff: str) -> dict[str, list[_Hunk]]:
+    """{new path: its hunks} of a `git diff -U0`."""
+    out: dict[str, list[_Hunk]] = {}
+    path, removed, hunk = None, 0, None
+    for line in diff.split("\n"):
+        if removed and line.startswith("-"):
+            removed -= 1
+        elif hunk is not None and len(hunk.added) < hunk.new_count and line.startswith("+"):
+            hunk.added.append(line[1:])
+        elif line.startswith("+++ "):
+            path = diff_header_path(line[4:])
+        elif path is not None and (m := _HUNK.match(line)):
+            a, b, c, d = (1 if v is None else int(v) for v in m.groups())
+            removed, hunk = b, _Hunk(a, b, c, d, [])
+            out.setdefault(path, []).append(hunk)
+    return out
+
+
+def _translate(ranges, hunks: list[_Hunk], before) -> list:
+    """`ranges` of the new version of a file as changes to the version `hunks` start from: each
+    unchanged line keeps its place, and a changed one stands for the lines it replaced. `before()`
+    is that version's lines."""
+    out: list = []
+    for lo, hi in ranges:
+        removals = [h for h in hunks if not h.new_count and (lo <= h.new_start < hi or lo == hi == h.new_start)]
+        out += [(h.start, h.start + h.count - 1) for h in removals]
+        if removals and lo == hi:  # the line above a removal (see parse_unified_diff) didn't change
+            continue
+        at, shift = lo, 0
+        for h in hunks:
+            first = h.new_start if h.new_count else h.new_start + 1
+            if first > hi:
+                break
+            if h.new_count and first + h.new_count > at:
+                if at < first:
+                    out.append((at - shift, first - 1 - shift))
+                out.append((h.start, h.start + h.count - 1) if h.count else _Added(h.start, h.added, before()))
+                at = first + h.new_count
+            elif not h.new_count and at < first:
+                out.append((at - shift, first - 1 - shift))
+                at = first
+            shift += h.new_count - h.count
+        if at <= hi:
+            out.append((at - shift, hi - shift))
+    return out
+
+
+class DiffSides(NamedTuple):
+    """What `git_diff` was asked for, so impact_of_diff can read the diff's new side again."""
+
+    base: str | None = None
+    head: str | None = None
+    staged: bool = False
+
+    @property
+    def new(self) -> str | None:
+        """The new side as `git show <rev>:path` takes it; None for the working tree."""
+        return self.head if self.base and self.head else ("" if self.staged else None)
+
+
+def _file_lines(repo: str, rev: str | None, path: str) -> list[str]:
+    """The lines of `path` (named from `repo`) at `rev`, "" for the index, None for the working
+    tree; [] when it isn't there."""
+    try:
+        if rev is None:
+            raw = (Path(repo) / path).read_bytes()
+        else:
+            raw = subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{rev}:./{path}"],
+                                 capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return raw.decode("utf-8", "replace").split("\n")
+
+
+def _as_synced(graph, resolved: dict[str, tuple[str, set[str]]], changed, projects: dict[str, _Project],
+               repo: str, sides: DiffSides) -> tuple[dict[tuple[str, str], list], set[str]]:
+    """({(diff path, project id): its changes in the lines of the version that project holds}, the
+    paths whose version isn't known).
+
+    A diff's line numbers are those of its new side, while the graph's are those of the last sync --
+    by default the last commit, so an uncommitted edit shifts every line below it. git says how one
+    becomes the other, from the commit the project recorded. A file that had uncommitted edits at
+    the sync is in no commit: its lines are taken as they are, and the path is unsure unless the
+    graph's symbols are still where it has them."""
+    out: dict[tuple[str, str], list] = {}
+    unsure: set[str] = set()
+    by_commit: dict[str | None, list[tuple[str, str]]] = {}
+    for path, (graph_path, owners) in resolved.items():
+        if changed[path] == [_FULL_SPAN]:  # deleted: every symbol, wherever it was
+            continue
+        for pid in owners:
+            pr = projects.get(pid)
+            commit = pr.commit if pr and graph_path not in pr.dirty else None
+            by_commit.setdefault(commit, []).append((path, pid))
+    for commit, pairs in by_commit.items():
+        hunks = None
+        if commit:
+            try:
+                hunks = _hunks(git_diff(repo, commit, sides.head if sides.base else None, staged=sides.staged,
+                                        relative=True, paths=sorted({p for p, _ in pairs})))
+            except (subprocess.CalledProcessError, OSError):
+                pass  # a commit this clone doesn't have
+        for path, pid in pairs:
+            if hunks is None:
+                if not _in_place(graph, resolved[path][0], pid, projects, _file_lines(repo, sides.new, path)):
+                    unsure.add(path)
+            elif path in hunks:
+                old = cache(partial(_file_lines, repo, commit, path))  # read once, and only for added lines
+                out[path, pid] = _translate(changed[path], hunks[path], old)
+    return out, unsure
+
+
+def _in_place(graph, graph_path: str, pid: str, projects, lines: list[str]) -> bool:
+    """Whether the project's symbols of a file are in `lines` where the graph has them."""
+    syms = {s["id"]: s for s in _file_symbols(graph, graph_path) if _project_of(s["id"], projects) == pid}
+    rows = graph.ro_query(
+        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids AND n.source IS NOT NULL RETURN n.id, n.source",
+        {"ids": list(syms)}).result_set
+    return bool(rows) and all(src.strip() in "\n".join(lines[syms[i]["lo"] - 1:syms[i]["hi"]]) for i, src in rows)
+
+
 def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]] | None = None) -> list[dict]:
     """`syms` without each one that is not a callable and whose changed lines all lie inside
     callables it holds. A class's span holds its methods' spans, so a change inside a method body
@@ -379,10 +559,13 @@ def _innermost(syms: list[dict], ranges, fields: dict[str, list[tuple[int, int]]
         own = fields.get(s["id"], ())
         inner = [(lo, hi) for lo, hi in bodies if s["lo"] <= lo and hi <= s["hi"] and lo != s["lo"]
                  and not any(lo <= a and b <= hi for a, b in own)]
-        if s["kind"] in _CALLABLE_KINDS or any(
-            _line_outside(max(lo, s["lo"]), min(hi, s["hi"]), inner) for lo, hi in ranges
-            if lo <= s["hi"] and hi >= s["lo"]
-        ):
+
+        def outside(change) -> bool:
+            if isinstance(change, _Added):
+                return not any(_touches({"lo": lo, "hi": hi}, change) for lo, hi in inner)
+            return _line_outside(max(change[0], s["lo"]), min(change[1], s["hi"]), inner)
+
+        if s["kind"] in _CALLABLE_KINDS or any(outside(c) for c in ranges if _touches(s, c)):
             keep.append(s)
     return keep
 
@@ -412,30 +595,40 @@ def _line_outside(lo: int, hi: int, spans: list[tuple[int, int]]) -> bool:
     return lo <= hi
 
 
+class _Mapped(NamedTuple):
+    symbols: list[dict]
+    paths: set[str]  # the diff paths that produced a symbol
+    ambiguous: dict[str, list[str]]  # {diff path: the projects it mapped symbols in}, where more than one
+    indexed: set[str]  # the diff paths the graph has, symbol or not
+    unsure: set[str]  # those whose lines may not be the graph's (see _as_synced)
+
+
 def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[str, _Project],
-              repo: str | None) -> tuple[list[dict], set[str], dict[str, list[str]]]:
-    """(symbols, mapped_paths, ambiguous): see symbols_in_ranges. `ambiguous` is {diff path: the
-    projects it mapped symbols in} for each path that mapped in more than one."""
+              repo: str | None, sides: DiffSides | None = None) -> _Mapped:
+    """See symbols_in_ranges and _Mapped. With `sides`, the diff's lines are turned into the graph's
+    (see _as_synced); without, they are taken for the graph's."""
     pids = list(projects)
     found: dict[str, dict] = {}
     mapped_paths: set[str] = set()
     ambiguous: dict[str, list[str]] = {}
-    for path, (graph_path, owners) in _resolve_paths(graph, changed, projects, repo).items():
+    resolved = _resolve_paths(graph, changed, projects, repo)
+    synced, unsure = _as_synced(graph, resolved, changed, projects, repo, sides) if repo and sides else ({}, set())
+    for path, (graph_path, owners) in resolved.items():
         by_project: dict[str, list[dict]] = {}
         for s in sorted(_file_symbols(graph, graph_path), key=lambda s: (s["lo"], s["id"])):
-            if any(s["lo"] <= hi and s["hi"] >= lo for lo, hi in changed[path]):
-                owner = _project_of(s["id"], pids)
-                if owner in owners or not pids:  # no Project nodes: nothing to scope by
+            owner = _project_of(s["id"], pids)
+            if owner in owners or not pids:  # no Project nodes: nothing to scope by
+                if any(_touches(s, c) for c in synced.get((path, owner), changed[path])):
                     by_project.setdefault(owner, []).append(s)
         types = [s["id"] for syms in by_project.values() for s in syms if s["kind"] not in _CALLABLE_KINDS]
         fields = _field_spans(graph, types, graph_path) if types else {}
-        for syms in by_project.values():
-            for s in _innermost(syms, changed[path], fields):
+        for owner, syms in by_project.items():
+            for s in _innermost(syms, synced.get((path, owner), changed[path]), fields):
                 found[s["id"]] = {"id": s["id"], "name": s["name"], "kind": s["kind"]}
                 mapped_paths.add(path)
         if len(by_project) > 1:
             ambiguous[path] = sorted(by_project)
-    return list(found.values()), mapped_paths, ambiguous
+    return _Mapped(list(found.values()), mapped_paths, ambiguous, set(resolved), unsure)
 
 
 def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
@@ -446,8 +639,8 @@ def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
     innermost symbol a change is in (see _innermost), and matches each diff path to a project's
     file (see _resolve_paths; `repo` is the folder the diff was taken in, if known). A path that
     yields nothing (config/docs, or an unindexed file) is absent from `mapped_paths`."""
-    symbols, mapped_paths, _ambiguous = _map_diff(graph, changed, _projects(graph), repo)
-    return symbols, mapped_paths
+    mapped = _map_diff(graph, changed, _projects(graph), repo)
+    return mapped.symbols, mapped.paths
 
 
 # ── impact ─────────────────────────────────────────────────────────────────────────────
@@ -468,10 +661,12 @@ def impact_of_diff(
     limit: int | None = _DEFAULT_LIMIT,
     offset: int = 0,
     repo: str | None = None,
+    sides: DiffSides | None = None,
 ) -> dict:
     """Blast-radius report for a parsed diff. `changed` is {path: [(lo, hi)]} (see
     parse_unified_diff); `repo` is the folder the diff was taken in, when the caller ran git
-    itself (see _resolve_paths). Returns the changed symbols, the reverse-dependency closure (with
+    itself (see _resolve_paths), and `sides` what it asked for: with both, the diff's lines are
+    matched to the graph's even when the graph is behind the change (see _as_synced). Returns the changed symbols, the reverse-dependency closure (with
     direct-vs-transitive split), API endpoints reached, tests covering it, cross-service
     consumers, and human-readable flags. Pure graph reads.
 
@@ -490,19 +685,28 @@ def impact_of_diff(
     reader = _CapWatch(reader, read_cap(graph))
     projects = _projects(reader)
     pids = list(projects)
-    changed_syms, mapped_paths, ambiguous = _map_diff(reader, changed, projects, repo)
+    mapped = _map_diff(reader, changed, projects, repo, sides)
+    changed_syms, ambiguous = mapped.symbols, mapped.ambiguous
     changed_ids = [s["id"] for s in changed_syms]
     # a name that isn't UTF-8 is shown with its stray bytes escaped (`caf\\xe9.py`): its lone
     # surrogates can't be written out (JSON, a terminal)
     unmapped = sorted(p if is_storable_path(p) else p.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-                      for p in changed if p not in mapped_paths)
+                      for p in changed if p not in mapped.indexed)
+    # files the graph has, changed where it has no symbol: imports, comments, a function it hasn't seen
+    no_symbol = sorted(mapped.indexed - mapped.paths)
+    stale = ([f"{', '.join(sorted(mapped.unsure))} changed since the graph was synced, from a version no commit "
+              "holds: the changed symbols there may be wrong -- run `auryn sync`, then ask again"]
+             if mapped.unsure else [])
 
     if not changed_ids:
         empty = {
             "changed_symbols": [],
             "unmapped_files": unmapped,
+            "no_symbol_files": no_symbol,
             "impact": _empty_impact(),
-            "flags": ["no graph symbols overlap the changed lines (config/docs-only change, or graph not indexed for these files)"],
+            "flags": ["no graph symbols overlap the changed lines ("
+                      + ("only imports, comments or new code changed there" if no_symbol and not unmapped else
+                         "config/docs-only change, or graph not indexed for these files") + ")", *stale],
             "truncated": reader.hit,
             "offset": offset or 0,
             "next_offset": None,
@@ -581,7 +785,7 @@ def impact_of_diff(
     tests_measured = sorted(set().union(*tests_by_symbol.values()))
     cross = sorted({_project_of(i, pids) for i in all_ids} - base_projects - {""})
 
-    flags: list[str] = []
+    flags: list[str] = list(stale)
     if cross:
         flags.append(f"cross-service: change reaches {len(cross)} other service(s): {', '.join(cross)}")
     if endpoints:
@@ -602,6 +806,7 @@ def impact_of_diff(
     report = {
         "changed_symbols": changed_syms,
         "unmapped_files": unmapped,
+        "no_symbol_files": no_symbol,
         "impact": {
             "total_affected": total,
             "direct_count": sum(1 for r in everything if r[3] == 1),

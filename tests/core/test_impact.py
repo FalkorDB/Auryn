@@ -12,7 +12,14 @@ from click.testing import CliRunner
 from auryn.cli import cli
 from auryn.core import graph_client
 from auryn.core import impact as impact_mod
-from auryn.core.impact import git_diff, git_toplevel, impact_of_diff, parse_unified_diff, symbols_in_ranges
+from auryn.core.impact import (
+    DiffSides,
+    git_diff,
+    git_toplevel,
+    impact_of_diff,
+    parse_unified_diff,
+    symbols_in_ranges,
+)
 
 
 # -- parse_unified_diff (pure) ---------------------------------------------------------------
@@ -561,6 +568,10 @@ def test_impact_of_diff_is_unchanged_when_the_changed_ids_are_chunked(graph, mon
     assert impact_of_diff(graph, diff, limit=1)["truncated"] is True
 
 
+def _mapped(*symbols):
+    return impact_mod._Mapped(list(symbols), set(), {}, set(), set())
+
+
 def _fan(graph, n):
     # one changed function `p/c` with n callers, each exposing an endpoint, one of them in another service
     graph.query("CREATE (:Function:Entity {id: 'p/c', name: 'c'})")
@@ -575,7 +586,7 @@ def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypat
     # gate: they must cover every affected node, not just the listed page.
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=3)
     imp = report["impact"]
     assert len(imp["affected"]) == 3 and report["next_offset"] == 3 and report["truncated"] is True
@@ -587,7 +598,7 @@ def test_a_paged_report_still_summarises_the_whole_blast_radius(graph, monkeypat
 def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     pages, offset = [], 0
     while offset is not None:
         r = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=offset)
@@ -603,7 +614,7 @@ def test_pages_are_stable_and_together_are_the_whole_list(graph, monkeypatch):
 def test_the_closure_is_complete_however_the_changed_ids_are_sliced(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     whole = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
     monkeypatch.setattr(graph_client, "_LIST_CHUNK", 2)                   # every hop's frontier in slices of 2
     sliced = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=0)
@@ -618,7 +629,7 @@ def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeyp
         "(:Function:Entity {id: 'p/a', name: 'a'})-[:CALLS]->(c), "
         "(:Function:Entity {id: 'other://svc/g', name: 'g'})-[:CALLS]->(:Module:Entity {id: 'p/a', name: 'm'})")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     imp = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]
     assert [(a["id"], a["name"], a["kind"]) for a in imp["affected"]] == [("p/a", "a", "Function")]
     assert imp["cross_service_consumers"] == []
@@ -627,13 +638,13 @@ def test_a_node_sharing_a_dependents_id_is_not_a_step_on_the_path(graph, monkeyp
 def test_a_later_page_is_truncated_and_bad_bounds_are_refused(graph, monkeypatch):
     _fan(graph, 12)
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     last = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=5, offset=10)
     assert (last["offset"], last["next_offset"], last["truncated"]) == (10, None, True)  # not the whole list
     for bad in ({"limit": -1}, {"offset": -1}):
         with pytest.raises(ValueError):
             impact_of_diff(graph, {"p/x.py": [(1, 2)]}, **bad)
-    monkeypatch.setattr("auryn.core.impact._map_diff", lambda g, changed, projects, repo: ([], set(), {}))
+    monkeypatch.setattr("auryn.core.impact._map_diff", lambda *_: _mapped())
     empty = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, offset=4)
     assert (empty["offset"], empty["next_offset"], empty["truncated"]) == (4, None, False)
 
@@ -649,7 +660,7 @@ def test_truncation_counts_distinct_dependent_ids(graph, monkeypatch):
         "(:Class:Entity {id: 'p/d', name: 'd4'})-[:CALLS]->(c), "
         "(:Function:Entity {id: 'p/e', name: 'e'})-[:CALLS]->(c)")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     report = impact_of_diff(graph, {"p/x.py": [(1, 2)]}, limit=1)
     assert report["truncated"] is True                         # d and e both depend on c; the cap is 1
     assert len(report["impact"]["affected"]) == 1
@@ -662,7 +673,7 @@ def test_a_dependent_is_reported_with_its_own_name_and_kind(graph, monkeypatch):
         "(:Module:Entity {id: 'p/x', name: 'unrelated_module'}), "
         "(:Method:Entity {id: 'p/x', name: 'caller'})-[:CALLS]->(c)")
     monkeypatch.setattr("auryn.core.impact._map_diff",
-                        lambda g, changed, projects, repo: ([{"id": "p/c", "name": "c", "kind": "Function"}], set(changed), {}))
+                        lambda *_: _mapped({"id": "p/c", "name": "c", "kind": "Function"}))
     (dep,) = impact_of_diff(graph, {"p/x.py": [(1, 2)]})["impact"]["affected"]
     assert (dep["id"], dep["name"], dep["kind"]) == ("p/x", "caller", "Method")
 
@@ -771,6 +782,121 @@ def _ingested(tmp_path, files: dict[str, str]):
     g = _seeded(tmp_path, "RETURN 1")
     ingest.ingest_directory(GraphWriter(g), str(src), project_name="demo", deep="off")
     return g
+
+
+_SYNCED = """import os
+
+
+def one():
+    return 1
+
+
+def two():
+    return one()
+
+
+class Box:
+    def get(self):
+        return two()
+
+    def put(self):
+        return 3
+
+
+def last():
+    return Box()
+"""
+
+
+def _behind(tmp_path, dirty=None):
+    """(repo, impact): a git repository with `m.py` committed and ingested -- `dirty`: its
+    uncommitted text at the time -- and the changed symbols and report of a diff there."""
+    from auryn.core import ingest
+    from auryn.core.graph_client import GraphWriter
+
+    r = tmp_path / "repo"
+    r.mkdir()
+    for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+        subprocess.run(["git", "-C", str(r), *args], check=True)
+    (r / "m.py").write_text(_SYNCED)
+    commit = lambda: [subprocess.run(["git", "-C", str(r), *a], check=True)  # noqa: E731
+                      for a in (["add", "-A"], ["commit", "-qm", "x"])]
+    commit()
+    if dirty is not None:
+        (r / "m.py").write_text(dirty)
+    g = _seeded(tmp_path, "RETURN 1")
+    ingest.ingest_directory(GraphWriter(g), str(r), project_name="demo", deep="off")
+
+    def report(base=None, head=None, staged=False):
+        changed, _ = parse_unified_diff(git_diff(str(r), base, head, staged=staged))
+        return impact_of_diff(g, changed, repo=str(r), sides=DiffSides(base, head, staged))
+
+    return r, commit, report
+
+
+def _names(report):
+    return sorted(s["name"] for s in report["changed_symbols"])
+
+
+@pytest.mark.parametrize("edits, expected", [
+    ([("import os\n", "import os\n" + "# note\n" * 12), ("return 1\n", "return 10\n")], ["one"]),
+    ([("import os\n", ""), ("return Box()", "return Box")], ["last"]),
+    ([("def two():\n    return one()\n\n\n", "")], ["two"]),  # removed: its callers are the impact
+    ([("    return one()\n", "    x = one()\n    return x\n")], ["two"]),
+    ([("    return 1\n", "    return 1\n    print(2)\n")], ["one"]),  # added under its last line
+    ([("def one():\n", "def one():\n    print(2)\n")], ["one"]),
+    ([("def two():", "@cache\ndef two():")], ["two"]),
+    ([("        return 3\n", "        return 3\n\n    def drop(self):\n        return 4\n")], ["Box"]),
+    ([("    def put", "    def drop(self):\n        return 4\n\n    def put")], ["Box"]),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], []),
+    ([("    return Box()\n", "    return Box()\n\n\ndef new():\n    return 5\n")], []),
+], ids=["shifted-down", "shifted-up", "function-removed", "body-grows", "line-after-the-last", "line-after-the-first",
+        "decorator-added", "method-added-last", "method-added-between", "function-added", "function-added-at-the-end"])
+def test_impact_of_diff_names_what_an_unsynced_edit_changed(tmp_path, monkeypatch, edits, expected):
+    """The graph holds the last commit (the default sync), the diff the working tree: its lines were
+    read against the graph's, so an edit below 12 added lines named the functions 12 lines up."""
+    r, commit, report = _behind(tmp_path)
+    text = _SYNCED
+    for old, new in edits:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    (r / "m.py").write_text(text)
+
+    assert _names(report()) == expected
+    subprocess.run(["git", "-C", str(r), "add", "-A"], check=True)
+    assert _names(report(staged=True)) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # a branch, against a graph of its base
+    assert report()["changed_symbols"] == []
+
+
+def test_impact_of_diff_with_a_graph_of_neither_side(tmp_path, monkeypatch):
+    """A graph synced two commits before the diff: the lines go through that commit's version."""
+    r, commit, report = _behind(tmp_path)
+    (r / "m.py").write_text("# note\n" * 9 + _SYNCED)
+    commit()
+    (r / "m.py").write_text("# note\n" * 9 + _SYNCED.replace("return 1", "return 10"))
+    assert _names(report()) == ["one"]
+
+
+def test_impact_of_diff_tells_an_indexed_file_from_an_unmapped_one(tmp_path, monkeypatch):
+    r, _commit, report = _behind(tmp_path)
+    (r / "m.py").write_text(_SYNCED + "\n\ndef new():\n    return 5\n")
+    got = report()
+    assert (got["unmapped_files"], got["no_symbol_files"]) == ([], ["m.py"])
+    assert "new code" in got["flags"][0]
+
+
+def test_impact_of_diff_says_when_the_synced_version_is_gone(tmp_path, monkeypatch):
+    """A file synced with uncommitted edits is in no commit. While it stays as synced its lines are
+    the graph's; edited again, the report says its symbols may be wrong."""
+    dirty = "# note\n" * 9 + _SYNCED
+    r, _commit, report = _behind(tmp_path, dirty=dirty.replace("return 1", "return 10"))
+    got = report()
+    assert _names(got) == ["one"] and not any("auryn sync" in f for f in got["flags"])
+
+    (r / "m.py").write_text("# note\n" * 9 + dirty.replace("return 1", "return 11"))
+    assert any("m.py changed since the graph was synced" in f for f in report()["flags"])
 
 
 @pytest.mark.parametrize("files", [

@@ -647,8 +647,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
         gq.check_page(limit, offset)  # before any early return: an empty diff refuses a bad page too
         g, gname = _read_graph(graph)
-        repo = None
+        repo = sides = None
         if diff is None:
+            sides = impact_mod.DiffSides(base, head)
             repo = str(resolve_project_root())
             try:
                 repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
@@ -662,7 +663,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                     "offset": offset, "next_offset": None, "truncated": False,
                     "hint": "empty diff -- nothing changed in the given range."}
         # a function the whole suite runs is covered by every test: cap the ids, keep the counts
-        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset, repo=repo)
+        report = impact_mod.impact_of_diff(g, changed, max_depth=max_depth, limit=limit, offset=offset, repo=repo,
+                                           sides=sides)
         if tests_per_symbol > 0:
             report = impact_mod.cap_measured_tests(report, per_symbol=tests_per_symbol)
         return {"graph": gname, "base": base, "head": head, **report}
