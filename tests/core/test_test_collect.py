@@ -2113,6 +2113,40 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     assert len(test_collect.runners(str(tmp_path))) == 1
 
 
+def test_the_recording_warns_of_tests_no_runner_lists_by_test_project(tmp_path):
+    """#1334: the test classes no runner listed, counted by test project (the folder of the nearest
+    build file, else the top folder), with examples; `unrecorded` patterns in tests.toml silence the
+    ones another job runs, and nothing else."""
+    (tmp_path / "test/Unit.Tests/Sub").mkdir(parents=True)
+    (tmp_path / "test/Unit.Tests/Unit.Tests.csproj").write_text("<Project />\n")
+    (tmp_path / "test/Java/src/test").mkdir(parents=True)
+    (tmp_path / "test/Java/pom.xml").write_text("<project />\n")
+    ids = ["test/Unit.Tests/Sub/ATest.cs::ATest", "test/Unit.Tests/BTest.cs::BTest",
+           "test/Java/src/test/CTest.java::CTest::works", "loose/DTest.cs::DTest"]
+    assert test_collect.project_folder(str(tmp_path), "test/Unit.Tests/Sub/ATest.cs") == "test/Unit.Tests"
+    assert test_collect.project_folder(str(tmp_path), "loose/DTest.cs") == "loose"
+    assert test_collect.project_folder(str(tmp_path), "Top.cs") == "."
+    text = test_collect.unrecorded_warning(str(tmp_path), ids)
+    assert text.splitlines()[0].startswith("4 tests in 3 test project(s) no runner lists")
+    assert text.splitlines()[1:] == ["  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)",
+                                     "  loose: 1 (e.g. loose/DTest.cs::DTest)",
+                                     "  test/Java: 1 (e.g. test/Java/src/test/CTest.java::CTest::works)"]
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, examples=1).splitlines()[1:] == [
+        "  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)", "  ... and 2 more test projects"]
+    # acknowledged by id or by file
+    (tmp_path / ".auryn").mkdir()
+    (tmp_path / ".auryn/tests.toml").write_text('unrecorded = ["test/Unit.Tests/*", "*::DTest"]\n')
+    acked = test_collect.acknowledged_unrecorded(str(tmp_path))
+    assert acked == ["test/Unit.Tests/*", "*::DTest"]
+    text = test_collect.unrecorded_warning(str(tmp_path), ids, acked)
+    assert text.splitlines()[0].startswith("1 tests in 1 test project(s)") and "test/Java: 1" in text
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, ["*"]) is None
+    assert test_collect.unrecorded_warning(str(tmp_path), []) is None
+    (tmp_path / ".auryn/tests.toml").write_text("unrecorded = [1]\n")
+    with pytest.raises(ValueError, match="unrecorded"):
+        test_collect.acknowledged_unrecorded(str(tmp_path))
+
+
 def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
     """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
     jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
