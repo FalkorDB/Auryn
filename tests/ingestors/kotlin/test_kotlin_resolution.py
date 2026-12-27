@@ -717,6 +717,24 @@ def test_an_override_takes_its_exact_bases_defaults_and_a_collection_is_spelled_
     )}) == {"gof": "class.c.method.f(string?)", "gog": "class.c.method.g(list<int>)"}
 
 
+def test_a_qualified_receiver_type_is_matched_by_its_whole_name():
+    nodes, edges = _resolve({
+        "app/Types.kt": ("package app\nclass Cursor {\n    fun close() {}\n}\n"
+                         "class Can {\n    class Lid {\n        fun close() {}\n    }\n}\n"
+                         "class Jar {\n    class Lid {\n        fun close() {}\n    }\n}\n"),
+        "app/Main.kt": ("package app\nfun can(l: Can.Lid) { l.close() }\nfun jar(l: Jar.Lid?) { l?.close() }\n"
+                        "fun full(l: app.Jar.Lid) { l.close() }\nfun library(c: okio.Buffer.Cursor) { c.close() }\n"),
+        "ui/Ui.kt": "package ui\nimport app.Jar\nimport app.Jar as J\nfun imported(l: Jar.Lid) { l.close() }\nfun alias(l: J.Lid) { l.close() }\n",
+    })
+    can, jar = "app.class.can.class.lid.method.close()", "app.class.jar.class.lid.method.close()"
+    assert sorted((f.split("(")[0], t) for f, t in _edges(edges, "CALLS")) == [
+        ("app.fn.can", can), ("app.fn.full", jar), ("app.fn.jar", jar),
+        ("app.fn.library", "extern://kotlin/okio.Buffer.Cursor#close"), ("ui.fn.alias", jar), ("ui.fn.imported", jar)]
+    # the key another project's call to it has
+    assert {n.properties["linkage_key"] for n in nodes if n.label == "Method" and "lid" in str(n.key)} == {
+        "extern://kotlin/app.Can.Lid#close", "extern://kotlin/app.Jar.Lid#close"}
+
+
 def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
     _, edges = _resolve({
         "model/Client.kt": "package model\nclass Client {\n    fun clear() {}\n    fun flush() {}\n    fun getValue() {}\n}\n",
@@ -731,7 +749,7 @@ def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
             "fun wrapped(c: (MutableList<Map<Int, () -> Unit>>)?) { c?.clear() }\nfun inner(c: Box<() -> Unit>.Lid) { c.clear() }\n"
             "fun own(c: Box<Client>) { c.clear(); c.flush() }\nfun nested(c: Box.Lid) { c.clear() }\n"
             "fun plain(c: @Suppress(\"x\") Client?) { c?.clear() }\nfun annotated(c: @Tag(arrayOf(\"x\")) Client) { c.clear() }\n"
-            "fun escaped(c: `Client`) { c.clear() }\nfun qualified(c: model.Client) { c.clear() }\n"
+            "fun escaped(c: `Client`) { c.clear() }\nfun arrow(c: @Tag(\"->\") Client) { c.clear() }\nfun qualified(c: model.Client) { c.clear() }\n"
         ),
     })
     calls = sorted((f.split("(")[0].split(".")[-1], t) for f, t in _edges(edges, "CALLS"))
@@ -742,6 +760,6 @@ def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
         "wrapped": x + "kotlin.collections.MutableList#clear", "inner": "app.class.box`1.class.lid.method.clear()",
         "written": x + "java.util.Vector#clear",  # none for a function type: it has no name
         "own": "app.class.box`1.method.clear()",  # and Box has no `flush`
-        "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "annotated": client, "escaped": client, "qualified": client,
+        "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "annotated": client, "escaped": client, "arrow": client, "qualified": client,
     }.items())
     assert ("app.fn.list(mutablelist<client>)", "model.class.client") in _edges(edges, "DEPENDS_ON")

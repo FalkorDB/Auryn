@@ -37,8 +37,7 @@ _FUNCTION_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\([^()]*\))?\s+)*(?:suspend\s+)?(?
 _KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?:(?:annotation|collections|comparisons|io|ranges|sequences|text)\.)?(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _TYPE_ARGUMENTS_RE = re.compile(r"<(?:[^<>]|(?<=-)>)*>")
-# The name of a type without its arguments: `Map.Entry` of `@A Map.Entry?`, past annotations and parentheses.
-_OUTER_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\((?:[^()]|\([^()]*\))*\))?\s*|\(\s*)*([\w.]+)")
+_ANNOTATION_RE = re.compile(r"@[\w.]+(?:\((?:[^()]|\([^()]*\))*\))?")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset({"out", "in", "reified", "vararg", "dynamic"})
@@ -281,7 +280,7 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         for m in e.raw_type.methods:
             mid = _method_id(e.type_id, m)
             callables.append(_Callable(mid, "Method", e.type_id, e.kind, e.scope_id, None, e.package,
-                                       e.file_id, m, _type_fqcn(e), module=e.module))
+                                       e.file_id, m, _qualified_name(e, type_by_id), module=e.module))
             method_index[m.name].append(_Candidate(e.type_id, mid, e.package, e.module, m,
                                                    defaults.required(m, e, e.package)))
     for scope_id, scope_label, fn, fid, package, module in top_funcs:
@@ -634,6 +633,13 @@ def _imported_type(name: str, at: _Callable | _Entry, imports: dict[str, str], p
     return _resolve_target(simple, {simple: named}, at.package, at.module)
 
 
+def _qualified_type(written: str, at: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
+    """The project type `Outer.Inner` or `model.Client` means: one whose full name ends with it."""
+    fqcn, simple = _fqcn(written, imports), written.rpartition(".")[2]
+    named = [t for t in project.type_index.get(simple, ()) if f".{_qualified_name(t, project.type_by_id)}".endswith(f".{fqcn}")]
+    return _resolve_target(simple, {simple: named}, at.package, at.module)
+
+
 def _constructors(target: _Entry, methods: list[_Candidate]) -> list[_Candidate]:
     """Those of `methods` that are constructors THIS declaration of the type has: an `expect`/`actual`
     class is declared several times under one id."""
@@ -789,9 +795,8 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
         outer = _outer_type(rtype)
         if outer is None:
             return None  # a function's type has no name
-        qualifier, _, simple = outer.rpartition(".")
-        # `model.Client` isn't the `Client` the file imports
-        target_type = _call_type(simple, cal, {} if qualifier else imports, project)
+        simple = outer.rpartition(".")[2]
+        target_type = _call_type(outer, cal, imports, project) if outer == simple else _qualified_type(outer, cal, imports, project)
         if target_type is None:
             return _extern_result(outer, name, imports, receiver_type=simple)
         matches = [c for c in methods if c.owner_id == target_type.type_id]
@@ -903,9 +908,10 @@ def _import_index(rf: RawFile) -> dict[str, str]:
 
 def _outer_type(type_text: str) -> str | None:
     """`Box.Lid` of `(Box<() -> Unit>.Lid)?`: a type's name without its arguments. None for a function type."""
+    type_text = _ANNOTATION_RE.sub("", type_text).replace("`", "")
     while (bare := _TYPE_ARGUMENTS_RE.sub("", type_text)) != type_text:  # the innermost first
         type_text = bare
-    outer = _OUTER_TYPE_RE.match(type_text.replace("`", ""))
+    outer = re.match(r"[\s(]*([\w.]+)", type_text)
     return None if outer is None or "->" in type_text or outer[1] in _NON_TYPE_TOKENS else outer[1]
 
 
@@ -914,10 +920,6 @@ def _fqcn(written: str, imports: dict[str, str]) -> str:
     falling back to the Kotlin auto-imported builtins, else the name as written (still a stable linkage key)."""
     first, dot, nested = written.partition(".")
     return imports.get(first, _KOTLIN_BUILTINS.get(first, first)) + dot + nested
-
-
-def _type_fqcn(e: _Entry) -> str:
-    return f"{e.package}.{e.name}" if e.package else e.name
 
 
 def _external_method_node(ext: _Extern) -> GraphNode:
