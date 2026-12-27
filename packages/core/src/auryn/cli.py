@@ -693,7 +693,7 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--agents/--no-agents", "agents", default=True,
-              help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
+              help="Register the MCP server (and the Claude Code and Codex hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--index/--no-index", "index", default=None,
@@ -792,6 +792,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
+        if any(a.name == "codex" and a.config_path for a in config.agents):  # its hooks were written
+            click.echo("Codex skips new hooks until you approve them: open /hooks in Codex once and trust Auryn's two.")
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
         click.echo(f"  claude mcp add -s user auryn -- {' '.join(default_server_command())}")
@@ -841,7 +843,7 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
             # The agent may not index it: a failed index can have registered the repo, and the
             # session note then says that it has a graph.
             "failed": "Index this repo first, as shown above. Then restart your agent and ask a structural question.",
-            # Claude Code's hooks speak in a session that starts once the repo is registered: the
+            # The agents' hooks speak in a session that starts once the repo is registered: the
             # index registers it as its last step.
             "building": "Restart your agent once the index is done, then ask a structural question. A session "
                         "opened earlier may never be reminded to use the graph.",
@@ -3654,21 +3656,25 @@ def hook_group() -> None:
 
 
 @hook_group.command("session-start")
-def hook_session_start() -> None:
-    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+@click.option("--agent", type=click.Choice(["codex"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_session_start(agent) -> None:
+    """Claude Code and Codex SessionStart hook: print a short rule naming the `ask` tool when this repo has
     a code graph; print nothing otherwise. Always exits 0."""
     from auryn.core.session_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @hook_group.command("pre-tool-use")
-def hook_pre_tool_use() -> None:
-    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+@click.option("--agent", type=click.Choice(["codex"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_pre_tool_use(agent) -> None:
+    """Claude Code and Codex PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
     or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
     from auryn.core.nudge_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @click.group("hooks")

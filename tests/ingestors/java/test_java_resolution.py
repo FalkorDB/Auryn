@@ -755,3 +755,87 @@ def test_enum_constant_bodies_that_differ_only_in_case_are_two_classes():
     bodies = {n.key["id"] for n in nodes if n.label == "Class" and n.properties.get("name") in ("A", "a")}
     methods = {n.properties.get("name") for n in nodes if n.label == "Method"}
     assert len(bodies) == 2 and {"f", "g"} <= methods
+
+
+_OVERLOADS = """package app;
+public class N {
+    public N(String v, boolean b) {}
+    public N(String v) {}
+    public void f(String v) {}
+    public void f(String v, boolean b) {}
+    public static void s(java.util.Map<String, Integer> m) {}
+    public static void s(int a, java.util.Map<String, Integer> m) {}
+    public void log(String m) {}
+    public void log(String m, Object... args) {}
+    public void only(int a) {}
+}
+"""
+
+
+def _overload_targets(body: str) -> list[str]:
+    _, edges = _resolve({"app/N.java": _OVERLOADS, "app/T.java": f"package app;\npublic class T {{\n    void go(N n) {{ {body} }}\n}}\n"})
+    return sorted(t.split(".class.n.method.")[1] for t in _calls_from(edges, ".method.go(n)"))
+
+
+def test_a_call_binds_to_the_overload_its_argument_count_fits():
+    """The first-declared constructor, or the overload whose id sorts first, was picked whatever the
+    call passed."""
+    assert _overload_targets('new N("1");') == ["n(string)"]
+    assert _overload_targets('new N("1", true);') == ["n(string,boolean)"]
+    assert _overload_targets('n.f("1"); n.f("1", /* why */ true);') == ["f(string)", "f(string,boolean)"]
+    assert _overload_targets("N.s(null); N.s(1, null);") == [  # a type argument's comma isn't a parameter's
+        "s(int,java.util.map<string, integer>)", "s(java.util.map<string, integer>)"]
+
+
+def test_varargs_take_any_number_of_arguments_and_yield_to_a_fixed_overload():
+    assert _overload_targets('n.log("a");') == ["log(string)"]
+    assert _overload_targets('n.log("a", 1); n.log("a", 1, 2, 3);') == ["log(string,object)"]
+    assert _overload_targets("n.log();") == []
+
+
+def test_a_call_no_overload_fits_has_no_edge():
+    assert _overload_targets('new N(); n.only(); n.only(1, 2); n.f("1", true, 3);') == []
+
+
+def test_a_call_the_types_own_overloads_do_not_fit_reaches_the_inherited_one():
+    _, edges = _resolve({"A.java": "class Base { void f(int a, int b) {} }\nclass Child extends Base { void f(int a) {} }\n"
+                                   "class T { void go(Child c) { c.f(1, 2); } }\n"})
+    assert set(_calls_from(edges, ".method.go(child)")) == {f"{_PROJ}.class.base.method.f(int,int)"}
+
+
+def test_a_record_call_reaches_its_compact_constructor():
+    _, edges = _resolve({"A.java": "record P(int a, int b) { P { check(a); } static void check(int a) {} }\n"
+                                   "class T { void go() { new P(1, 2); } void unfit() { new P(); new P(1); } }\n"})
+    assert {f"{_PROJ}.record.p.method.p(int,int)"} == set(_calls_from(edges, ".class.t.method.go()"))
+    assert not _calls_from(edges, ".class.t.method.unfit()")
+
+
+def test_a_compact_constructor_has_the_records_components_as_parameters():
+    """It isn't the same constructor as an ordinary `P()`, which takes nothing."""
+    nodes, edges = _resolve({"A.java": (
+        "record P(int a) { P() { this(0); } }\n"  # the canonical constructor is implicit: no node to link
+        "record Q(int a) { Q { } Q() { this(0); } }\n"
+        "record V(String s, int... rest) { V { } }\n"
+        "class T { void p() { new P(1); } void p0() { new P(); } void q() { new Q(1); } void q0() { new Q(); }"
+        " void v() { new V(\"s\", 1, 2, 3); } }\n")})
+    got = {m: [t.removeprefix(_PROJ + ".record.") for t in _calls_from(edges, f".class.t.method.{m}()")]
+           for m in ("p", "p0", "q", "q0", "v")}
+    assert got == {"p": [], "p0": ["p.method.p()"], "q": ["q.method.q(int)"], "q0": ["q.method.q()"],
+                   "v": ["v.method.v(string,int)"]}
+
+
+def test_a_second_declaration_under_one_id_adds_no_varargs():
+    """`v(String)` and `v(String...)` share an id; the node, and so a resync, has only the first one's."""
+    for first, second, want in (("String s", "String... xs", set()), ("String... xs", "String s", {"v(string)"})):
+        _, edges = _resolve({"A.java": f"class N {{ void v({first}) {{}} void v({second}) {{}} }}\n"
+                                       "class T { void go(N n) { n.v(\"a\", \"b\"); } }\n"})
+        assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go(n)")} == want
+
+
+def test_comments_and_quotes_in_a_parameter_type_do_not_change_its_count():
+    _, edges = _resolve({"A.java": (
+        "class N { void f(java.util.List</* > */ String> xs, int n) {}\n"
+        "  void g(java.util.List<@A(\">\") String> xs, int n) {} }\n"
+        "class T { void go(N n) { n.f(null, 1); n.g(null, 1); } }\n")})
+    assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go(n)")} == {
+        "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)'}
