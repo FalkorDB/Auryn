@@ -2571,6 +2571,34 @@ def test_a_junit_class_no_runner_lists_is_named_by_its_methods(graph, tmp_path):
     assert test_impact.update_never_listed_tests(graph, sorted(JAVA_IDS)) == []
 
 
+
+def test_unlisted_junit_classes_through_interfaces_and_disabled_bases(graph, tmp_path):
+    """A default test reaches a class through an interface extending another; a `@Disabled` abstract
+    base doesn't disable the enabled class running its tests (JUnit doesn't inherit the mark), a
+    disabled class runs none."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    more = {"Contract.java": "package org.ex;\n\nimport org.junit.jupiter.api.Test;\n\npublic interface Contract {\n"
+                             "    @Test\n    default void holds() {\n    }\n}\n",
+            "SubContract.java": "package org.ex;\n\npublic interface SubContract extends Contract {\n}\n",
+            "ContractTest.java": "package org.ex;\n\nclass ContractTest implements SubContract {\n}\n",
+            "OffBase.java": "package org.ex;\n\nimport org.junit.jupiter.api.Disabled;\nimport org.junit.jupiter.api.Test;\n\n"
+                            "@Disabled\npublic abstract class OffBase {\n    @Test\n    void base() {\n    }\n}\n",
+            "OnTest.java": "package org.ex;\n\nclass OnTest extends OffBase {\n}\n",
+            "OffTest.java": "package org.ex;\n\nimport org.junit.jupiter.api.Disabled;\n\n@Disabled\nclass OffTest extends OnTest {\n}\n"}
+    for name, text in more.items():
+        (root / "src/test/java/org/ex" / name).write_text(text)
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/"
+    assert test_impact.update_never_listed_tests(graph, sorted(JAVA_IDS)) == [
+        f"{t}ContractTest.java::ContractTest::holds", f"{t}OnTest.java::OnTest::base"]
+    # one whose file the change deletes isn't selected
+    (root / "src/test/java/org/ex/OnTest.java").unlink()
+    sel = test_impact.select_tests(graph, {"src/main/java/org/ex/Lib.java": [(5, 5)]}, str(root))
+    assert sel.tests[f"{t}ContractTest.java::ContractTest::holds"] == [test_impact.NEVER_LISTED]
+    assert f"{t}OnTest.java::OnTest::base" not in sel.tests
+
+
 JAVA_INIT = """\
 package org.ex;
 

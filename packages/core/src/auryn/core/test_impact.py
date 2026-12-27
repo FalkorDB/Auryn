@@ -1211,6 +1211,11 @@ _DISABLING_DECORATORS = {"pytest.mark.skip", "mark.skip", "unittest.skip"}  # (a
 _DISABLING_ANNOTATIONS = {"Disabled", "Ignore", "org.junit.jupiter.api.Disabled", "org.junit.Ignore"}
 
 
+def _disabling(annotations) -> bool:
+    """Whether a JVM method's or class's annotations disable it outright (`@Disabled`, `@Ignore`)."""
+    return any(str(a).lstrip("@") in _DISABLING_ANNOTATIONS for a in annotations or ())
+
+
 def _disabled_tests(graph, ids: list[str]) -> set[str]:
     """Those of the test nodes `ids` disabled outright: a Python test (or its class) decorated with
     `pytest.mark.skip` / `unittest.skip`, a JUnit test (or its class) annotated `@Disabled` /
@@ -1403,13 +1408,14 @@ def _class_lang(path: str) -> str | None:
 
 
 def _subtypes(graph, ids: Iterable[str], depth: int = 8) -> set[str]:
-    """The classes and records extending or implementing any of `ids`, up to `depth` levels: walked
-    a level at a time, each type once (see _supertypes)."""
+    """The types extending or implementing any of `ids`, up to `depth` levels -- interfaces too, which
+    pass a default test on to the classes implementing them: walked a level at a time, each type
+    once (see _supertypes)."""
     seen: set[str] = set()
     frontier = set(ids)
     for _ in range(depth):
         nxt = {s for (s,) in _rows(graph, "UNWIND $ids AS id MATCH (k)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
-                                          "WHERE k:Class OR k:Record RETURN DISTINCT k.id", sorted(frontier))
+                                          "WHERE k:Class OR k:Record OR k:Interface RETURN DISTINCT k.id", sorted(frontier))
                if s} - seen
         if not nxt:
             break
@@ -1425,25 +1431,25 @@ def class_test_ids(graph, project: str | None = None) -> dict[str, list[str]]:
     lists: `path::Outer::Inner` for C#, a method's `path::Class::method` for the JVM's (see
     jvm_test_ids). A class defined in several files (C# `partial`) has an id per file."""
     tests: dict[str, set[str]] = defaultdict(set)  # declaring type -> its test methods' names
-    rows = [(mid, kid, name) for mid, kid, name, ann in graph.ro_query(
-        "MATCH (k)-[:HAS_METHOD]->(m) WHERE m.annotations IS NOT NULL AND (k:Class OR k:Record OR k:Interface) "
-        "RETURN m.id, k.id, m.name, m.annotations").result_set
-        if _jvm_test_annotated(ann) and in_project(mid, project)]
-    disabled = _disabled_tests(graph, [mid for mid, _, _ in rows])
-    for mid, kid, name in rows:
-        if mid not in disabled:
+    # a method disabled itself (`@Disabled`) runs nowhere; a class's mark is checked on the class a
+    # test runs under, below (JUnit doesn't inherit it: an enabled subclass of a disabled base runs)
+    for mid, kid, name, ann in graph.ro_query(
+            "MATCH (k)-[:HAS_METHOD]->(m) WHERE m.annotations IS NOT NULL AND (k:Class OR k:Record OR k:Interface) "
+            "RETURN m.id, k.id, m.name, m.annotations").result_set:
+        if _jvm_test_annotated(ann) and in_project(mid, project) and not _disabling(ann):
             tests[kid].add(name)
     if not tests:
         return {}
     classes = set(tests) | _subtypes(graph, tests)
     supers = _supertypes(graph, sorted(classes))
     out: dict[str, set[str]] = defaultdict(set)
-    for kid, path, chain in _rows(
+    for kid, path, chain, ann in _rows(
             graph, "UNWIND $ids AS id MATCH (k:Entity {id: id}) WHERE (k:Class OR k:Record) "
                    "AND NOT coalesce(k.is_abstract, false) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
                    "WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH " + _FILE_OF_TOP + " "
-                   "RETURN DISTINCT k.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name]", sorted(classes)):
-        if not (path and path.endswith(CLASS_SOURCES) and in_project(kid, project)):
+                   "RETURN DISTINCT k.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.annotations",
+            sorted(classes)):
+        if not (path and path.endswith(CLASS_SOURCES) and in_project(kid, project)) or _disabling(ann):
             continue
         names = set(tests.get(kid, ())).union(*(tests.get(s, ()) for s in supers.get(kid, ())))
         out[kid].update(_test_id(path, chain, n) for n in names)
@@ -4829,7 +4835,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # nor has a test class no runner lists (a test project no runner covers): what it runs is unknown.
     # Its runner id goes on even when the runner's list lacks it -- that runner leaves it out, which
     # is the point: another job runs it (see _drop_unlisted)
-    sel.add([r for r in never_listed_tests(graph, project) if live(r)], NEVER_LISTED)
+    # (not one whose file the change deletes: the exemption would keep it past the runner's list)
+    never = [r for r in never_listed_tests(graph, project) if live(r)]
+    never_files = {r.split("::", 1)[0] for r in never}
+    never_gone = {f for f in never_files if source_root is not None and _read(source_root, f) is None}
+    sel.add([r for r in never if r.split("::", 1)[0] not in never_gone], NEVER_LISTED)
     # nor has one that started a process whose coverage wasn't recorded: what it ran there is unknown
     sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
              and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
