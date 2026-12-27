@@ -31,7 +31,7 @@ import posixpath
 import re
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
@@ -1170,7 +1170,7 @@ def _resolve_qualified(qualifier: str, call: RawCall, ctx: _CallCtx, type_index,
     namespace -> its free function `name`, else the constructor of its class `name` (`ns::Foo(..)`). Never a
     same-named function or class elsewhere: found nowhere, the call names its `extern://` placeholder. A class
     `Q` entering the project at a nearer scope takes the call over (`type_name_key`)."""
-    name, misfit = call.name, False
+    name = call.name
     scope_path = ctx.scope_path
     if scope_path is None:
         scope_path = [p.lower() for p in ctx.namespace.split("::") if p]
@@ -1197,15 +1197,16 @@ def _resolve_qualified(qualifier: str, call: RawCall, ctx: _CallCtx, type_index,
                 return _constructor(sorted(nested, key=lambda m: m.type_id)[0], call, ctx, method_index, deps)
             return _NO_TARGET
         hit = [f for f in fns if [p.lower() for p in f.namespace.split("::") if p] == head + q]
-        misfit = misfit or bool(hit)
-        hit = _taking(hit, call, ctx)
-        if hit:
-            return "Function", sorted(hit, key=lambda f: f.function_id)[0].function_id, {}
+        fits = _taking(hit, call, ctx)
+        if fits:
+            return "Function", sorted(fits, key=lambda f: f.function_id)[0].function_id, {}
         ctor = [t for t in named_types if _type_path(t) == head + q]
         if ctor:
             _depend_name(deps, name)
             return _constructor(sorted(ctor, key=lambda m: m.type_id)[0], call, ctx, method_index, deps)
-    return _misfit(name, deps) if misfit else None
+        if hit:
+            return _misfit(name, deps)
+    return None
 
 
 def _initializer_constructs(call: RawCall, target, ctx: _CallCtx, type_index, method_index, function_index,
@@ -1271,8 +1272,8 @@ def _constructor(target, call: RawCall, ctx: _CallCtx, method_index, deps: dict 
     ctors = [c for c in method_index.get(target.name, [])
              if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
     fits = _taking(ctors, call, ctx)
-    if call.is_braced and call.args:  # (`Foo{}` is the default constructor)
-        fits = fits + [c for c in ctors if "initializer_list<" in c.method_id]
+    if call.is_braced and (call.args or not fits):  # (`Foo{}` is the default constructor, if there is one)
+        fits = fits + _taking([c for c in ctors if "initializer_list<" in c.method_id], replace(call, args=1), ctx)
     return ("Method", _pick_method(fits), {}) if fits else _NO_TARGET
 
 

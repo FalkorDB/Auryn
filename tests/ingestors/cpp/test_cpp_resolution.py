@@ -928,6 +928,8 @@ def test_a_construction_binds_the_constructor_that_takes_its_arguments():
         struct N { N(int a, int b) {} N(int a) {} N() {} };
         struct L { L(std::initializer_list<int> xs) {} L(int a, int b, int c) {} L() {} };
         struct P { P(int a, int b) {} };
+        struct Q { Q(std::initializer_list<int> xs) {} };
+        struct R { R(std::initializer_list<int> xs, int a, int b) {} R(std::string a, std::string b) {} };
         void parens() { N n(1, 2); }
         void braces() { N n{1, 2}; }
         void heap() { auto* p = new N(1, 2); }
@@ -935,10 +937,24 @@ def test_a_construction_binds_the_constructor_that_takes_its_arguments():
         void temporary() { use(N(1, 2)); }
         void list() { L l{1, 2, 3, 4}; }
         void empty() { L l{}; }
+        void empty_list() { Q q{}; }
+        void not_a_list() { R r{"a", "b"}; }
         void copy(P& p) { P q(p); }"""}) == {
         "parens": "n(int,int)", "braces": "n(int,int)", "heap": "n(int,int)", "heap0": "n()",
         "temporary": "extern://cpp/use, n(int,int)", "list": "l(std::initializer_list<int>)", "empty": "l()",
+        "empty_list": "q(std::initializer_list<int>)", "not_a_list": "r(std::string,std::string)",
     }  # (`P q(p)` is the implicit copy constructor)
+
+
+def test_a_namespace_whose_function_does_not_fit_still_hides_the_outer_one():
+    assert _callees({"a.cpp": """
+        namespace api { void f(int a) {} }
+        namespace app {
+            namespace api { void f() {} }
+            void inner() { api::f(); }
+            void misfit() { api::f(1); }
+            void outer() { ::api::f(1); }
+        }"""}) == {"inner": "f()", "outer": "f(int)"}
 
 
 def test_default_arguments_and_open_ended_overloads_count():
