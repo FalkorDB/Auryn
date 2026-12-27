@@ -2286,6 +2286,21 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             shutil.rmtree(backups, ignore_errors=True)
 
 
+def _cobertura_files(path: str) -> list[str]:
+    """The source files a Cobertura report names (with hits or not), for a diagnostic."""
+    import xml.etree.ElementTree as ET
+
+    seen: dict[str, None] = {}
+    try:
+        for _, el in ET.iterparse(path, events=("end",)):
+            if el.tag == "class":
+                seen.setdefault(el.get("filename") or "", None)
+                el.clear()
+    except ET.ParseError:
+        pass
+    return [f for f in seen if f]
+
+
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
     """The test classes of every application, by runner id, and those to run (`want`)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
@@ -2348,6 +2363,9 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 why = f"timed out after {r.timeout} s"
             if why is None:
                 cov = test_impact.read_coverage_file(cobertura, paths)
+                if not cov:  # say what it named instead: sources outside the repository, or none
+                    names = _cobertura_files(cobertura)
+                    text += f"\nits report names {len(names)} source files" + (f", e.g. {names[0]}" if names else "")
             else:  # no coverage: the class counts as failed, the others keep theirs
                 code = None
                 log(f"  {rid}: converting its coverage report to Cobertura (dotnet-coverage merge) {why}")
@@ -2363,6 +2381,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     for k, rid, hits, outcomes, code, text, secs, whole in results:
         by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
     failed = blind = 0
+    hint = ""  # the first such class's last output lines
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
@@ -2378,6 +2397,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                     log(f"  {rid} ({apps[k].project}): no test report, exit code {code}:{_tail(text, 8)}")
             elif not hits and outcomes.ran:
                 blind += 1  # passed with nothing covered in the repository: no report, or no symbols
+                hint = hint or _tail(text, 2)
+                log(f"  {rid}: tests ran but covered no line of the repository{_tail(text, 2)}")
                 log(f"  {rid}: tests ran but no coverage was written")
             if outcomes is not None:
                 ran |= outcomes.ran
@@ -2397,5 +2418,5 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     _record_times(out, r.name, sorted(by_id), measured)
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
-                          "(dotnet-coverage wrote no report, or the assemblies' symbols name other sources)")
+                          f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")
     _check_runs(r, len(by_id), failed, out)
