@@ -1120,6 +1120,23 @@ def _uv_added_database(module: str) -> bool:
     return False
 
 
+def _install_by_hand(*packages: str) -> tuple[str, bool]:
+    """The command that installs `packages` into the environment Auryn runs from, for the user to run,
+    and whether Auryn has nothing to run it with itself."""
+    import importlib.util
+
+    from auryn.core import plugins
+
+    command = plugins._install_command(*packages)  # the installer's own
+    # With no uv on PATH that command is pip's, and an environment uv made (`uv tool install`) has no
+    # pip: nothing here can install the packages, and by hand only uv's command can.
+    no_installer = command[0] == sys.executable and importlib.util.find_spec("pip") is None
+    if no_installer:
+        command = ["uv", "pip", "install", "--python", sys.executable,
+                   *(["--system"] if sys.prefix == sys.base_prefix else []), *packages]  # as _install_command's
+    return plugins._shell_command(command), no_installer
+
+
 def _install_local_database() -> bool:
     """Install falkordb-lite, the local backend's database, when it is missing, for `install`. It is
     a package of its own, otherwise fetched on first use (graph_client.open_embedded) by the
@@ -1134,7 +1151,7 @@ def _install_local_database() -> bool:
     turned off (AURYN_AUTO_INSTALL=0), or has nothing to run with. The command that installs it by
     hand has been printed by then. None of these fails the install, which has saved every answer
     by now."""
-    import importlib.util
+    import importlib
 
     from auryn.core import graph_client, plugins
 
@@ -1144,15 +1161,8 @@ def _install_local_database() -> bool:
         return True
     except ImportError:  # not installed (the same test as plugins.ensure_importable's)
         pass
-    # The installer's own command (plugins._install_command): it targets the environment Auryn runs from.
-    command = plugins._install_command(package)
-    # With no uv on PATH that command is pip's, and an environment uv made (`uv tool install`) has no
-    # pip: nothing here can install the package, and by hand only uv's command can.
-    no_installer = command[0] == sys.executable and importlib.util.find_spec("pip") is None
-    if no_installer:
-        command = ["uv", "pip", "install", "--python", sys.executable,
-                   *(["--system"] if sys.prefix == sys.base_prefix else []), package]  # as _install_command's
-    by_hand = f"Install it yourself:  {plugins._shell_command(command)}"
+    command, no_installer = _install_by_hand(package)
+    by_hand = f"Install it yourself:  {command}"
     if not plugins.auto_install_enabled(None):
         click.echo("The local database (falkordb-lite) is not installed, and AURYN_AUTO_INSTALL=0 keeps Auryn "
                    f"from installing it. {by_hand}", err=True)
@@ -1291,7 +1301,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
                  registered_before: bool = False) -> str:
     """Say how the index of `repo` that `install` followed to its end went, from its output in
     `lines`. Returns "ready" when it left the repo with a graph, "empty" when it found nothing to
-    index, "failed" when it failed before that.
+    index, "failed" when it failed before that or had no plugin for any of the repo's files.
 
     An index registers the repo as its last step, so the registration says it got there. A repo
     that was registered before the run (`registered_before`: its graph is being built in another
@@ -1329,8 +1339,16 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         return "failed"
     # By the folder that was indexed: from a linked worktree that is its main checkout (see
     # lifecycle.index_command), the folder the line before the wait named.
-    click.echo(f"Nothing to index in {Path(folder).name}: no files in a language Auryn can read." if empty
-               else _indexed_line(Path(folder), lines, seconds))
+    name = Path(folder).name
+    missing = _missing_plugins(folder) if empty else []
+    if missing:  # not installed by the index: auto-install is off, or it failed, or the run was a `sync`
+        by_hand, _ = _install_by_hand(*map(_at_core_version, missing))
+        click.echo(f"Nothing was indexed in {name}: its files need a plugin that is not installed "
+                   f"({', '.join(missing)}). Install it yourself:  {by_hand}", err=True)
+        click.echo(again, err=True)
+    else:
+        click.echo(f"Nothing to index in {name}: no files in a language Auryn can read." if empty
+                   else _indexed_line(Path(folder), lines, seconds))
     # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
     # to), which it prints after its totals. An install that asked no question has not said it yet.
     totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
@@ -1339,7 +1357,29 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
             click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
         click.echo(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
-    return "empty" if empty else "ready"
+    return "failed" if missing else "empty" if empty else "ready"
+
+
+def _at_core_version(package: str) -> str:
+    """The requirement for the plugin `package` at the installed core's version, which a release ships
+    every plugin at: a plugin doesn't say itself which core it needs (see plugins.install_plugin)."""
+    import importlib.metadata
+
+    try:
+        return f"{package}=={importlib.metadata.version('auryn-core')}"
+    except Exception:  # noqa: BLE001 -- a source tree on PYTHONPATH: there is no version to name
+        return package
+
+
+def _missing_plugins(folder: str) -> list[str]:
+    """The language plugins an index of `folder` went without (ingest.missing_plugins): an empty list
+    also when that can't be told."""
+    from auryn.core.ingest import missing_plugins
+
+    try:
+        return missing_plugins(folder)
+    except Exception:  # noqa: BLE001 -- a detail of the closing lines must never fail the install
+        return []
 
 
 def _left_graph_empty(repo, lines: list[str]) -> bool:

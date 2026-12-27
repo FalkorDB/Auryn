@@ -15,6 +15,7 @@ interpreter."""
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import importlib.util
 import io
 import json
@@ -738,6 +739,58 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
     assert f"Run it again with:  {_shown(*command)}\n" in result.output
     assert _INDEX_FIRST in result.output and "Indexed shop" not in result.output
     assert _HAS_A_GRAPH not in result.output
+
+
+@pytest.mark.parametrize("registered_before", [False, True],
+                         ids=["a first index", "a rebuild after a change of backend"])
+@pytest.mark.parametrize("files, missing", [
+    (["main.go"], ["auryn-go"]),
+    (["main.go", "build.sh", "README.md"], ["auryn-bash", "auryn-go"]),
+    (["README.md"], []),
+], ids=["Go files only", "Go and shell files", "documents only"])
+def test_a_repo_whose_language_plugin_is_missing_is_told_which_one(tmp_path, monkeypatch, files, missing,
+                                                                   registered_before):
+    """An index with no plugin for any of the repo's files ends well over an empty graph, and its
+    report doesn't say why: auto-install is off or failed, or the run is a `sync`, which installs
+    none. The repo has files Auryn can read, so it is not called one with nothing to index: the
+    install names the plugins and both commands, and says to index the repo first. A repo of
+    documents has nothing to index, whatever is installed."""
+    from auryn.core import ingest
+
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    for name in files:
+        (repo / name).write_text("the shop\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    repo = repo.resolve()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+    if registered_before:
+        _registered(RepoRegistration(local_dir=str(repo)), Backend(mode="local"))
+    monkeypatch.setattr(ingest, "discover_git_languages",
+                        lambda: {"python": SimpleNamespace(language="python", file_suffixes=(".py",))})
+
+    def finds_no_language(seconds, progress):
+        progress(["Ingested 'shop' (0123456789ab) in 0.10s", "Totals: nodes +0/-0/~0, edges +0/-0/~0"])
+        register_repo(RepoRegistration(local_dir=str(repo)))
+        return 0
+
+    _index_that(monkeypatch, finds_no_language)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    nothing = "\nNothing to index in shop: no files in a language Auryn can read.\n"
+    assert (nothing in result.output) == (not missing)
+    assert (_INDEX_FIRST in result.output) == bool(missing)
+    if missing:
+        version = importlib.metadata.version("auryn-core")
+        by_hand, _ = cli_module._install_by_hand(*(f"{package}=={version}" for package in missing))
+        again = ("sync", "--deep", "inline", str(repo)) if registered_before else ("ingest", "dir", str(repo))
+        assert (f"\nNothing was indexed in shop: its files need a plugin that is not installed ({', '.join(missing)}). "
+                f"Install it yourself:  {by_hand}\nRun it again with:  {_shown(*again)}\n") in result.output
 
 
 @pytest.mark.parametrize("registered", [False, True])

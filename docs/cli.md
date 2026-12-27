@@ -81,7 +81,8 @@ so the first agent session there starts with a graph.
   holds earlier runs. `--no-wait` returns at once (for scripts). Restart the
   agent after the index is done: a session opened earlier gets no session note from Claude Code's
   hooks, and no reminder at all if its first search comes before the repo is registered. A repo
-  with no files in a language Auryn can read has nothing to index, and `install` says so.
+  with no files in a language Auryn can read has nothing to index, and `install` says so. When its
+  files need a plugin that is not installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
   or `--no-agents` is given.

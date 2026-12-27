@@ -1360,18 +1360,34 @@ def _autoinstall_missing(
 
     if not plugins.auto_install_enabled(auto_install):
         return languages, []
-    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
-    present_unclaimed = {
-        suffix
-        for suffix in plugins.PLUGIN_PACKAGES
-        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
-    }
+    present_unclaimed = _unclaimed_suffixes(source, target_sha, languages)
     pkgs = plugins.packages_for_suffixes(present_unclaimed)
     if not pkgs:
         return languages, []
     logger.info("Auto-install: source has unclaimed %s; installing %s", sorted(present_unclaimed), sorted(pkgs))
     installed = [pkg for pkg in sorted(pkgs) if plugins.install_plugin(pkg)]
     return (discover_git_languages() if installed else languages), installed
+
+
+def _unclaimed_suffixes(source: Source, target_sha: str, languages: dict[str, GitLanguage]) -> set[str]:
+    """The file types present in `source` that a catalog plugin reads and no installed language claims."""
+    from auryn.core import plugins
+
+    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
+    return {
+        suffix
+        for suffix in plugins.PLUGIN_PACKAGES
+        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
+    }
+
+
+def missing_plugins(root) -> list[str]:
+    """The catalog packages that read files of the git work tree at `root` and are not installed: what
+    an ingest of it left out, with auto-install off or after a failed one."""
+    from auryn.core import plugins
+
+    unclaimed = _unclaimed_suffixes(WorkingTreeSource(root), "", discover_git_languages())
+    return sorted(plugins.packages_for_suffixes(unclaimed))
 
 
 def _scan_unsupported(source: Source, target_sha: str, claimed_suffixes: set[str]) -> list[dict]:
