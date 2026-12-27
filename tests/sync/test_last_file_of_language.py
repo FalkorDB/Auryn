@@ -264,3 +264,30 @@ def test_the_cleanup_pass_runs_no_deep_engine(falkordb_connection, tmp_path):
         assert dump(g, "java://app") == ({}, {})
     finally:
         drop(g)
+
+
+def test_a_failed_project_removal_is_that_languages_error(falkordb_connection, tmp_path, monkeypatch):
+    """Like a failed phase: reported for its language, the others still removed, the next resync finishes it."""
+    from auryn.core import ingest
+
+    gone = ("python", "c")
+    repo = GitRepo.init(tmp_path / "app").write({**_FILES["python"], **_FILES["c"], **_other("python")})
+    both = repo.commit()
+    one = repo.rm(*_FILES["python"], *_FILES["c"]).commit()
+    synced, full = fresh_graph(falkordb_connection), fresh_graph(falkordb_connection)
+    real = ingest._remove_project
+    try:
+        ingest_repo(GraphWriter(synced), repo, both, tmp_path / "c", "app")
+        with monkeypatch.context() as m:
+            m.setattr(ingest, "_remove_project",
+                      lambda w, pid: (_ for _ in ()).throw(ResponseError("injected")) if pid.startswith("python://")
+                      else real(w, pid))
+            report = ingest_repo(GraphWriter(synced), repo, one, tmp_path / "c", "app")
+        assert "injected" in lang_report(report, "python").error
+        assert lang_report(report, "c").error is None
+        assert not synced.ro_query("MATCH (p:Project {id: 'c://app'}) RETURN p").result_set
+        ingest_repo(GraphWriter(synced), repo, one, tmp_path / "c", "app")
+        ingest_repo(GraphWriter(full), repo, one, tmp_path / "c", "app")
+        assert_graphs_equal(dump(full), dump(synced), ", ".join(gone))
+    finally:
+        drop(synced, full)

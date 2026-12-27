@@ -610,8 +610,16 @@ def _ingest_from_source_inner(
                                                 async_eligible=async_eligible, embed=embed,
                                                 deep_errors=deep_errors)
 
-    removed_projects = [pid for language, pid in cleaned.items()
-                        if fast[language][1] is None and _remove_project(writer, pid)]
+    removed_projects: list[str] = []
+    for language, pid in cleaned.items():
+        if fast[language][1] is not None:
+            continue
+        try:
+            if _remove_project(writer, pid):
+                removed_projects.append(pid)
+        except Exception as e:  # like a failed phase: reported for this language, retried by the next resync
+            logger.exception("removing the %s project %s failed", language, pid)
+            fast[language] = (None, f"{type(e).__name__}: {e}")
 
     reports: list[LanguageReport] = []
     for lang, files_detected in present:
