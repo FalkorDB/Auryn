@@ -445,8 +445,14 @@ def test_a_changed_decorator_beside_a_new_test_selects_the_module(monkeypatch, g
     # a deleted line the lines after it repeat: the diff may place the deletion after them
     ("X = []\nX.append(1)\nX.append(1)\n", "X = []\n\n\ndef test_y():\n    pass\n\n\nX.append(1)\n", False),
     ("X = []\nX.append(1)\nX.append(1)\n", "X = []\nX.append(1)\n\n\ndef test_y():\n    pass\n", False),
+    # a helper removed, its body moved into the test above: wherever the diff puts its lines
+    ("def test_a():\n    x = 1\n\n\ndef _old():\n    return 2\n",
+     "def test_a():\n    x = 1\n    return 2\n\n\ndef test_y():\n    pass\n", False),
+    # a test removed elsewhere: no other test uses it
+    ("def test_b():\n    pass\n\n\ndef test_a():\n    pass\n",
+     "def test_a():\n    pass\n\n\ndef test_y():\n    pass\n", True),
 ], ids=["same-neighbour", "edited-beside", "renamed-helper-beside-grown-test", "deleted-beside", "fewer-lines-beside",
-        "deleted-repeat-after", "deleted-repeat-before"])
+        "deleted-repeat-after", "deleted-repeat-before", "helper-moved-into-test", "test-removed-elsewhere"])
 def test_a_new_definition_is_its_own_however_the_diff_aligns(tmp_path, old, new, own):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side / "tests").mkdir(parents=True)

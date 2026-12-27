@@ -3222,10 +3222,16 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
 
     old_defs = {q for q, _ in _import_time_functions(old_tree, qualified=True)}
     old_classes, new_classes = set(classes(old_tree)), classes(new_tree)
-    replacing = _replacing_definitions(old_text, new_text, [
-        (qualname, min([fn.lineno] + [d.lineno for d in fn.decorator_list]), fn.end_lineno or fn.lineno)
-        for qualname, fn in _import_time_functions(new_tree, qualified=True)
-        if qualname not in old_defs and (not qualname.rpartition(".")[0] or qualname.rpartition(".")[0] in old_classes)])
+    new_fns = list(_import_time_functions(new_tree, qualified=True))
+    spans = [(qualname, min([fn.lineno] + [d.lineno for d in fn.decorator_list]), fn.end_lineno or fn.lineno)
+             for qualname, fn in new_fns
+             if qualname not in old_defs and (not qualname.rpartition(".")[0] or qualname.rpartition(".")[0] in old_classes)]
+    replacing = _replacing_definitions(old_text, new_text, spans)
+    # an old function other than a test gone (a helper removed or renamed): its lines may now be
+    # anywhere a diff puts them, a new definition's too -- none is sure to be only inserted
+    kept = {q for q, _ in new_fns}
+    if any(q not in kept and not _PY_TEST_NAME.match(q.rpartition(".")[2]) for q in old_defs):
+        replacing |= {q for q, _, _ in spans}
     old_words = set(re.findall(r"\w+", old_text))
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                and any(a.name == "annotations" for a in n.names) for n in new_tree.body)
