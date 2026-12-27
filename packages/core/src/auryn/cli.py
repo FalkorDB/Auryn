@@ -1168,9 +1168,14 @@ def _install_local_database() -> bool:
     by now."""
     import importlib
 
-    from auryn.core import graph_client, plugins
+    from auryn.core import graph_client, home, plugins
 
     module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
+    try:
+        graph_client._ensure_embedded_store_compatible(str(home.store_db_path()))
+    except graph_client.IncompatibleEmbeddedStoreError as e:
+        click.echo(str(e), err=True)
+        return False
     plugins._ensure_version_floor(package, None, module)
     try:
         importlib.import_module(module)

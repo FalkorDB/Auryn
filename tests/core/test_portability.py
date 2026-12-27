@@ -91,14 +91,22 @@ def test_import_missing_source_raises(tmp_path):
         portability.import_graph(tmp_path / "nope.rdb", tmp_path / "store.db")
 
 
-def test_embedded_store_is_backed_up_before_major_upgrade(tmp_path, monkeypatch):
-    import importlib.metadata
-
+def test_embedded_store_upgrade_refuses_redis_store_and_preserves_backup(tmp_path):
     from auryn.core import graph_client
 
     db = tmp_path / "store.db"
     db.write_bytes(b"REDIS0011")
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.14.0")
-    backup = graph_client._backup_embedded_store(str(db))
-    assert backup == f"{db}.pre-falkordblite-1.0.0.backup"
-    assert (tmp_path / "store.db.pre-falkordblite-1.0.0.backup").read_bytes() == b"REDIS0011"
+    backup = tmp_path / "store.db.pre-falkordblite-1.0.0.backup"
+    with pytest.raises(graph_client.IncompatibleEmbeddedStoreError, match="does not support"):
+        graph_client._ensure_embedded_store_compatible(str(db))
+    assert backup.read_bytes() == db.read_bytes()
+
+
+def test_open_embedded_rejects_redis_store_before_loading_valkey(tmp_path, monkeypatch):
+    from auryn.core import graph_client, plugins
+
+    db = tmp_path / "store.db"
+    db.write_bytes(b"REDIS0011")
+    monkeypatch.setattr(plugins, "ensure_importable", lambda *args: pytest.fail("must not load Valkey"))
+    with pytest.raises(graph_client.IncompatibleEmbeddedStoreError):
+        graph_client.open_embedded(str(db))

@@ -608,34 +608,38 @@ EMBEDDED_PACKAGE = "falkordblite>=1.0.0"
 _EMBEDDED_START_TIMEOUT_S = 600
 
 
+class IncompatibleEmbeddedStoreError(RuntimeError):
+    """The embedded backend cannot safely open the existing store format."""
+
+    pass
+
+
 def _backup_embedded_store(db_path: str) -> str | None:
-    """Back up an existing store before upgrading falkordblite across the Redis-to-Valkey floor."""
-    import importlib.metadata
+    """Back up an existing Redis-format store before refusing to open it with Valkey."""
     import shutil
 
     if not db_path or not os.path.exists(db_path):
         return None
-    try:
-        installed = importlib.metadata.version("falkordblite")
-    except importlib.metadata.PackageNotFoundError:
-        return None
-    match = re.match(r"\d+(?:\.\d+)*", installed)
-    if match is None:
-        return None
-    parts = tuple(int(part) for part in match.group(0).split("."))
-    floor = (1, 0, 0)
-    width = max(len(parts), len(floor))
-    if parts + (0,) * (width - len(parts)) >= floor + (0,) * (width - len(floor)):
-        return None
+    with open(db_path, "rb") as store:
+        if store.read(5) != b"REDIS":
+            return None
     backup = f"{db_path}.pre-falkordblite-1.0.0.backup"
     if not os.path.exists(backup):
         shutil.copy2(db_path, backup)
-    logging.warning(
-        "Backed up existing embedded store before falkordblite %s -> 1.0.0 upgrade: %s",
-        installed,
-        backup,
-    )
+    logging.warning("Backed up incompatible Redis-format embedded store: %s", backup)
     return backup
+
+
+def _ensure_embedded_store_compatible(db_path: str | None) -> None:
+    if db_path is None:
+        return
+    backup = _backup_embedded_store(db_path)
+    if backup:
+        raise IncompatibleEmbeddedStoreError(
+            f"Cannot open the existing embedded store: it uses the Redis RDB format, which "
+            f"falkordblite>=1.0.0 (Valkey) does not support. The original data is preserved at "
+            f"{backup}. Migrate or export it using a compatible FalkorDB backend before reopening it."
+        )
 
 
 def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> FalkorDB:
@@ -652,9 +656,7 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     from auryn.core import embedded_watchdog
     from auryn.core.plugins import ensure_importable
 
-    backup = _backup_embedded_store(db_path) if db_path is not None else None
-    if backup:
-        logging.info("Existing embedded store backup: %s", backup)
+    _ensure_embedded_store_compatible(db_path)
     module = ensure_importable(EMBEDDED_MODULE, EMBEDDED_PACKAGE)
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
