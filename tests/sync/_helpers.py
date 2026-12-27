@@ -80,10 +80,10 @@ class GitRepo:
 
 
 # ── ingest wrappers (the two production entry points, fast/ast path) ─────────────────
-def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str):
+def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str, **kwargs):
     """Ingest a git repo at `ref` (branch / tag / sha) -- the git-commit/checkout path."""
     return ingest_repository(writer, str(repo.root), ref=ref, project_name=project,
-                             cache_root=cache_root, deep="off", auto_install=False)
+                             cache_root=cache_root, deep="off", auto_install=False, **kwargs)
 
 
 def ingest_dir(writer: GraphWriter, path: Path, project: str):

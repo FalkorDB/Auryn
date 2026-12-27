@@ -610,8 +610,8 @@ def _ingest_from_source_inner(
                                                 async_eligible=async_eligible, embed=embed,
                                                 deep_errors=deep_errors)
 
-    swept = [pid for language, pid in cleaned.items()
-             if fast[language][1] is None and _sweep_empty_project(writer, pid)]
+    removed_projects = [pid for language, pid in cleaned.items()
+                        if fast[language][1] is None and _remove_project(writer, pid)]
 
     reports: list[LanguageReport] = []
     for lang, files_detected in present:
@@ -650,7 +650,7 @@ def _ingest_from_source_inner(
     # (a "background" thread runs after the hooks; the async daemon re-runs the hooks itself).
     code_ok = (all(err is None and res is not None for res, err in fast.values())
                and not {"error", "background"} & set(deep_status.values()))
-    code_unchanged = (code_ok and not swept and all(_no_delta(res) for res, _ in fast.values())
+    code_unchanged = (code_ok and not removed_projects and all(_no_delta(res) for res, _ in fast.values())
                       and all(_no_delta(r) for r in deep_results.values()))
     hooks = discover_graph_enrichments()  # once: each discovery rescans the installed entry points
     stamp = _HookStamp(writer, target_sha, project_name, disabled, enrichment_only, enrichment_skip,
@@ -1144,29 +1144,26 @@ def _project_id(language: str, project_name: str, solution_name: str | None) -> 
     return f"{_PROJECT_SCHEMES.get(language, language)}://{project_name}"
 
 
-def _sweep_empty_project(writer: GraphWriter, project_id: str) -> bool:
-    """Delete the Project node a cleanup sync leaves behind once nothing it owned is left, and the C# or
-    PL/SQL Solution it was the last project of: a full ingest of the same files creates neither. Checked by
-    id prefix, NOT by out-edges (a C Project's files are id-descendants, not edge children), on the shared
-    :Entity id index. Another project named beneath this one (`app/library` under `app`) and what it owns
-    are not this project's descendants. Returns whether it was deleted."""
-    rows = writer.ro_query("OPTIONAL MATCH (p:Project {id: $id}) OPTIONAL MATCH (s:Solution)-[:HAS_PROJECT]->(p) "
-                           "RETURN p.id, s.id", {"id": project_id}).result_set
-    if not rows or rows[0][0] is None:
+def _remove_project(writer: GraphWriter, project_id: str) -> bool:
+    """Finish the removal of a language with no files left, after its cleanup sync: a full ingest of the same
+    files skips the language, so nothing of it may stay. That is what the sync keeps without a source file (a
+    `go.mod`'s Module, a C function only a removed header declared), then the Project, with the C# or PL/SQL
+    Solution it was the last project of. The Project goes last and in one query with the Solution: while it is
+    there, the next resync finds it and tries again. Returns whether there was a Project."""
+    from auryn.core.lifecycle import _nested_projects, delete_owned
+    from auryn.core.linkage import in_projects, owned_ranges
+
+    if not writer.node_exists("Project", project_id):
         return False
-    under = {"sub": project_id + "/", "dot": project_id + "."}
-    theirs = [r[0] for r in writer.ro_query(
-        "MATCH (q:Project) WHERE q.id STARTS WITH $sub OR q.id STARTS WITH $dot RETURN q.id", under).result_set]
-    for prefix in under.values():
-        if writer.ro_query(
-                "MATCH (n:Entity) WHERE n.id STARTS WITH $d AND NOT any(q IN $theirs WHERE n.id = q "
-                "OR n.id STARTS WITH q + '/' OR n.id STARTS WITH q + '.') RETURN 1 LIMIT 1",
-                {"d": prefix, "theirs": theirs}).result_set:
-            return False
-    writer.query("MATCH (p:Project {id: $id}) DETACH DELETE p", {"id": project_id})
-    if solutions := [sid for _, sid in rows if sid is not None]:
-        writer.query("MATCH (s:Solution) WHERE s.id IN $ids AND NOT (s)-[:HAS_PROJECT]->() DETACH DELETE s",
-                     {"ids": solutions})
+    nested = _nested_projects(writer, [project_id])  # `app/library` under `app` isn't this project's
+    if any(writer.ro_query(f"MATCH (n:Entity) WHERE n.id >= $lo AND n.id < $hi AND NOT {in_projects('n', 'nested')} "
+                           "RETURN 1 LIMIT 1", {"lo": lo, "hi": hi, "nested": nested}).result_set
+           for lo, hi in owned_ranges(project_id)):
+        delete_owned(writer, [project_id])
+    writer.query("MATCH (p:Project {id: $id}) OPTIONAL MATCH (s:Solution)-[:HAS_PROJECT]->(p) "
+                 "OPTIONAL MATCH (s)-[:HAS_PROJECT]->(other) WHERE other.id <> $id WITH p, s, count(other) AS others "
+                 "UNWIND CASE WHEN s IS NOT NULL AND others = 0 THEN [p, s] ELSE [p] END AS gone DETACH DELETE gone",
+                 {"id": project_id})
     return True
 
 

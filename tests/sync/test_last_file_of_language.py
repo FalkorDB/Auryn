@@ -8,6 +8,7 @@ listed languages only; every other language kept its whole old subgraph.
 from __future__ import annotations
 
 import pytest
+from redis.exceptions import ResponseError
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
@@ -76,13 +77,31 @@ def test_removing_the_last_file_removes_the_language(language, falkordb_connecti
         drop(synced, full)
 
 
-@pytest.mark.parametrize("language", ["ci", "compose", "helm", "k8s", "kustomize", "terraform"])
-def test_a_file_with_nothing_of_the_language_may_stay(language, falkordb_connection, tmp_path):
-    """Files it reads by suffix are left, but none of them holds anything: `other.yaml` is no manifest."""
-    left = {"other.yaml": "x: 1\n", "empty.tf": "# nothing\n", "m.py": "x = 1\n"}
-    repo = GitRepo.init(tmp_path / "app").write({**_FILES[language], **left})
-    refs = [repo.commit(), repo.rm(*_FILES[language]).commit()]
-    synced, full = fresh_graph(falkordb_connection), fresh_graph(falkordb_connection)
+_MANIFESTS = {
+    "csharp": {"Z.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n"},
+    "go": {"go.mod": "module x.y/p\n\nrequire a.b/c v1.0.0\n"},
+    "java": {"pom.xml": "<project><groupId>a</groupId><artifactId>b</artifactId></project>\n"},
+    "php": {"composer.json": '{"autoload": {"psr-4": {"A\\\\": "src/"}}}\n'},
+    "rust": {"Cargo.toml": "[package]\nname = \"p\"\nversion = \"0.1.0\"\n"},
+    "typescript": {"package.json": '{"name": "p"}\n', "tsconfig.json": "{}\n"},
+}
+
+
+@pytest.mark.parametrize("language", sorted(_MANIFESTS))
+def test_a_manifest_left_behind_keeps_nothing(language, falkordb_connection, tmp_path):
+    """A first ingest skips a language that has a manifest but no source file."""
+    source = {p: t for p, t in _FILES[language].items() if p not in _MANIFESTS[language]}
+    _removed_equals_full(language, {**source, **_MANIFESTS[language]}, list(source), falkordb_connection, tmp_path)
+
+
+def test_a_header_with_only_a_prototype_leaves_nothing(falkordb_connection, tmp_path):
+    _removed_equals_full("c", {"z.h": "int f(void);\n"}, ["z.h"], falkordb_connection, tmp_path)
+
+
+def _removed_equals_full(language, files, gone, conn, tmp_path):
+    repo = GitRepo.init(tmp_path / "app").write({**files, **_other(language)})
+    refs = [repo.commit(), repo.rm(*gone).commit()]
+    synced, full = fresh_graph(conn), fresh_graph(conn)
     try:
         for ref in refs:
             ingest_repo(GraphWriter(synced), repo, ref, tmp_path / "c", "app")
@@ -90,6 +109,61 @@ def test_a_file_with_nothing_of_the_language_may_stay(language, falkordb_connect
         assert_graphs_equal(dump(full), dump(synced), language)
     finally:
         drop(synced, full)
+
+
+_NOTHING = {"other.yaml": "x: 1\n", "empty.tf": "# nothing\n"}  # read for k8s and Terraform, but empty of them
+
+
+@pytest.mark.parametrize("language, left", [
+    # one language for each way of syncing: by id prefix, by provenance, by full recompute (and a Solution),
+    # and those that leave the Project out of an empty target
+    *(pytest.param(lang, {}, id=lang) for lang in ("python", "c", "plsql", "ci", "helm", "kustomize", "k8s", "terraform")),
+    pytest.param("k8s", _NOTHING, id="k8s-others-stay"), pytest.param("terraform", _NOTHING, id="terraform-others-stay"),
+    pytest.param("go", {"go.mod": "module x.y/p\n"}, id="go-manifest-stays"),
+])
+def test_a_cleanup_that_fails_is_done_by_the_next_resync(language, left, falkordb_connection, tmp_path, monkeypatch):
+    """Whichever delete fails: the Project goes last, so the next resync still knows there is work left."""
+    repo = GitRepo.init(tmp_path / "app").write({**_FILES[language], **_other(language), **left})
+    refs = [repo.commit(), repo.rm(*(_FILES[language].keys() - left.keys())).commit()]
+    synced, full = fresh_graph(falkordb_connection), fresh_graph(falkordb_connection)
+    real, allowed, failed = type(synced).query, [0], []
+    kw = {"solution_name": "Sln", "enrichment_only": ("none",)}  # no framework hooks: they have deletes of their own
+
+    def query(self, cypher, *a, **k):
+        if "DELETE" in cypher and "MERGE" not in cypher and self.name == synced.name and not failed:
+            if not allowed[0]:
+                failed.append(cypher)
+                raise ResponseError("injected")
+            allowed[0] -= 1
+        return real(self, cypher, *a, **k)
+
+    try:
+        ingest_repo(GraphWriter(full), repo, refs[1], tmp_path / "c", "app", **kw)
+        for n in range(60):  # let n deletes through, fail the next one, and resync
+            ingest_repo(GraphWriter(synced), repo, refs[0], tmp_path / "c", "app", **kw)
+            allowed[0], failed[:] = n, []
+            with monkeypatch.context() as m:
+                m.setattr(type(synced), "query", query)
+                try:
+                    ingest_repo(GraphWriter(synced), repo, refs[1], tmp_path / "c", "app", **kw)
+                except ResponseError:
+                    pass
+            if not failed:
+                break
+            ingest_repo(GraphWriter(synced), repo, refs[1], tmp_path / "c", "app", **kw)
+            # A sync that fails between dropping the last edge to a shared placeholder and the placeholder
+            # itself leaves it, whatever the sync was for: not what this is about.
+            synced.query("MATCH (n) WHERE n.id STARTS WITH 'extern://' AND NOT (n)--() DELETE n")
+            assert_graphs_equal(dump(full), dump(synced), f"{language}, delete {n} failed: {failed[0][:120]}")
+        assert n and not failed
+    finally:
+        drop(synced, full)
+
+
+@pytest.mark.parametrize("language", ["ci", "compose", "helm", "k8s", "kustomize", "terraform"])
+def test_a_file_with_nothing_of_the_language_may_stay(language, falkordb_connection, tmp_path):
+    """Files it reads by suffix are left, but none of them holds anything: `other.yaml` is no manifest."""
+    _removed_equals_full(language, {**_FILES[language], **_NOTHING}, list(_FILES[language]), falkordb_connection, tmp_path)
 
 
 @pytest.mark.parametrize("language", ["csharp", "plsql"])
