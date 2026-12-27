@@ -166,7 +166,7 @@ class FileScopes:
     def _constant(self, name: str, root, constants: dict):
         """The value of the module's `const name = ..`, if it has one."""
         if not constants:
-            constants.update(self._constants(root))
+            constants.update(self._constants(root), **{"": None})  # never empty again: read once
         return constants.get(name)
 
     def _constants(self, root) -> dict:

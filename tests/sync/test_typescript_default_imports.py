@@ -294,3 +294,13 @@ def test_a_resync_follows_a_module_that_only_requires_another(tmp_path, falkordb
     refs[repo.write({"c.js": _TWO + module}).commit("function")] = {("go", "c.js.func.start()")}
     _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
                                 label="TS relay", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))
+
+
+def test_a_module_without_constants_is_scanned_for_them_once(monkeypatch):
+    """Each name of a long `export { .. }` list looks for its constant."""
+    from auryn.ingestors.typescript import scopes
+
+    scans, constants = [], scopes.FileScopes._constants
+    monkeypatch.setattr(scopes.FileScopes, "_constants", lambda self, root: scans.append(1) or constants(self, root))
+    parse_source(b"let a = 0, b = 0, c = 0;\nexport { a, b, c };\n", "a.ts")
+    assert len(scans) == 1
