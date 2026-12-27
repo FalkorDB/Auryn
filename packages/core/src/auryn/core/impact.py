@@ -545,7 +545,10 @@ def _file_lines(repo: str, rev: str | None, path: str) -> list[str]:
     tree; [] when it isn't there."""
     try:
         if rev is None:
-            raw = (Path(repo) / path).read_bytes()
+            file = Path(repo) / path
+            if not file.is_file():  # a link to a device or a pipe would never end
+                return []
+            raw = file.read_bytes()
         else:
             raw = subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{rev}:./{path}"],
                                  capture_output=True, check=True).stdout

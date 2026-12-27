@@ -3,6 +3,7 @@ two-service graph, plus a real git round-trip. Embedded-FalkorDB tests skip with
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -1295,3 +1296,13 @@ def test_render_impact_lists_the_files_without_a_changed_symbol_beside_the_other
                          "tests_covering_by_symbol": {}}}
     _render_impact(report)
     assert "only imports, comments or new code changed in: imports.py" in capsys.readouterr().out
+
+
+def test_a_source_file_that_became_a_pipe_is_not_read(tmp_path):
+    # Review (#1258): reading a pipe, or a link to /dev/zero, never ends
+    os.mkfifo(tmp_path / "pipe.py")
+    (tmp_path / "link.py").symlink_to("/dev/zero")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    assert impact_mod._file_lines(str(tmp_path), None, "pipe.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "link.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "a.py") == ["x = 1", ""]
