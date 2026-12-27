@@ -198,6 +198,25 @@ def test_call_extraction_shapes():
     assert ("deep", "b") in calls               # chain -> last segment before the call
 
 
+def test_call_under_a_prefix_operator():
+    """tree-sitter-swift 0.7.4 puts the call suffix of `!x.m(y)` on the prefix expression; the call
+    must still be found, with its receiver."""
+    rf = _parse(
+        """
+        func check(text: MIMEType, json: MIMEType) -> Bool {
+            if !text.matches(json) { return false }
+            report(.failure(json))
+            return !isEmpty()
+        }
+        """
+    )
+    (check,) = rf.functions
+    calls = {(c.name, c.receiver) for c in check.calls}
+    assert ("matches", "text") in calls
+    assert ("isEmpty", None) in calls
+    assert ("failure", None) not in calls  # an implicit member (enum case), not a call to resolve
+
+
 def test_doc_comments():
     rf = _parse(
         """
