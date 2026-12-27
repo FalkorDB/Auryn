@@ -67,6 +67,15 @@ def _isolate_claude_settings(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_codex(tmp_path, monkeypatch):
+    """The Codex adapter writes hooks into $CODEX_HOME/hooks.json and copies the skill into
+    ~/.agents/skills. Point both at per-test paths, so no test can touch the developer's own."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("AURYN_AGENTS_SKILLS", str(tmp_path / "agents-skills"))
+    monkeypatch.delenv("COPILOT_HOME", raising=False)  # the Copilot adapter follows it
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cache_home(tmp_path, monkeypatch):
     """Point the on-disk caches -- the git clone cache (`repos/`) and the per-language parse caches --
     at a per-test directory instead of the shared `~/.cache/auryn`. A test that doesn't pass an
@@ -103,6 +112,34 @@ def _embeddings_off_by_default(monkeypatch):
     real background embed daemon (and download a model) on every ingesting test. Force it off for the
     suite; the embedding tests opt back in with `AURYN_EMBED=1` (or call the worker/daemon directly)."""
     monkeypatch.setenv("AURYN_EMBED", "0")
+
+
+@pytest.fixture(autouse=True)
+def background_index_requests(monkeypatch):
+    """An `auryn install` run inside a git repository starts an index of it, in a detached process
+    (lifecycle.index_in_background), and follows it for a while. The suite runs inside this
+    repository, so every test that invokes `install` would start a real `auryn ingest dir` of it,
+    against whatever backend that test configured. Stand a recorder in for the start: this fixture
+    is the list of commands (`auryn` arguments) that would have been started. What the stand-in
+    hands back is an index still running however long it is followed, so no test waits on one. A
+    test of the detached start itself imports the real function by name (an import binds it before
+    this replaces the module's attribute)."""
+    from auryn.core import lifecycle
+
+    class StillRunning:
+        mark = "index 0a1b2c"
+
+        def follow(self, seconds, progress=None):
+            return None
+
+    requests: list[list[str]] = []
+
+    def start(args):
+        requests.append(args)
+        return StillRunning()
+
+    monkeypatch.setattr(lifecycle, "index_in_background", start)
+    return requests
 
 
 @pytest.fixture(autouse=True)

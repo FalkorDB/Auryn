@@ -6,6 +6,10 @@ and *how* the hook fires -- the parts that keep it cheap and unambiguous."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from auryn.hooks import postuse_enrich as h
 
 
@@ -374,3 +378,26 @@ def test_related_search_embeds_with_the_configured_model(monkeypatch):
 
     assert h.GraphContext(h.HookConfig(vector=True)).embedder() is not None
     assert built_with == ["BAAI/bge-small-en-v1.5"]
+
+
+# ── the edit hook ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("names, budget", [(["alpha"], 220), ([], 220), (["alpha"], 110)],
+                         ids=["symbols", "no-symbols", "small-budget"])
+def test_edit_says_when_the_symbols_may_be_wrong(monkeypatch, tmp_path, names, budget):
+    """Review (#1258): the report's warning that the graph holds another version of the file was
+    dropped, so the names under it read as certain."""
+    from auryn.core import impact
+
+    monkeypatch.setattr(h, "_repo_root", lambda event: tmp_path)
+    monkeypatch.setattr(impact, "git_diff", lambda *a, **k: "")
+    monkeypatch.setattr(impact, "git_toplevel", lambda repo: repo)
+    monkeypatch.setattr(impact, "impact_of_diff", lambda *a, **k: {
+        "changed_symbols": [{"id": n, "name": n, "kind": "Function"} for n in names],
+        "stale_files": ["m.py"], "flags": ["m.py changed since the graph was synced"], "impact": {"total_affected": 0}})
+    ctx = SimpleNamespace(status=lambda: {"has_data": True, "node_count": 3}, graph=None)
+
+    got = h._enrich_edit({}, ctx, h.HookConfig(max_tokens=budget))
+    assert "m.py changed since the graph was synced" in got.context
+    assert got.symbols == names
