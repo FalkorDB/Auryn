@@ -50,7 +50,7 @@ _BUILTIN_METHODS_SPEC = """
     add:1 clear:0 delete:1 get:1 has:1 set:2 difference:1 intersection:1 isDisjointFrom:1 isSubsetOf:1
     isSupersetOf:1 symmetricDifference:1 union:1 deref:0
 
-    catch:1 finally:1 then:1-2 next:0-1 return:0-1 throw:0-1 exec:1 test:1 drop:1 take:1 toArray:0
+    catch:0-1 finally:0-1 then:0-2 next:0-1 return:0-1 throw:0-1 exec:1 test:1 drop:1 take:1 toArray:0
 
     toExponential:0-1 toFixed:0-1 toPrecision:0-1 getDate:0 getDay:0 getFullYear:0 getHours:0
     getMilliseconds:0 getMinutes:0 getMonth:0 getSeconds:0 getTime:0 getTimezoneOffset:0 setDate:1
