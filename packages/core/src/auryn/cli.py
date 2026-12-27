@@ -2142,9 +2142,12 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
 @click.option("--test-list-format", type=click.Choice(["auto", "pytest", "go", "cargo", "ids"]), default="auto",
               show_default=True, help="Format of --test-list.")
 @click.option("--known", "with_known", is_flag=True, default=False,
-              help="With --json, also: known_ids (every test id the recorded coverage knows), failing_ids "
-                   "(those whose last recorded run failed) and graph_nodes / graph_edges (the graph's size). "
-                   "For a post-merge check that compares a full run with this selection.")
+              help="With --json, also: known_ids (every test id the graph knows, as known_tests counts them: "
+                   "those a runner's list marked too), failing_ids (those whose last recorded run failed; "
+                   "kept per test function, so a test method inherited by several classes is listed under "
+                   "all its ids when one failed, as 'failed last run' selects it) and graph_nodes / "
+                   "graph_edges (the graph's size). For a post-merge check that compares a full run with "
+                   "this selection.")
 @click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
               help="Also write, into DIR, a pytest plugin (auryn_select.py, standard library only) with the "
                    "selection (auryn_tests.txt) and its test files (auryn_test_files.txt), for a job that runs "
