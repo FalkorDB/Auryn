@@ -17,6 +17,8 @@ listers (git_source / local_source), and WorkingTreeSource additionally stops ho
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 # Directory names that hold third-party DEPENDENCY SOURCE across the supported languages.
 # (Build/output dirs like build/dist/target/bin/out and VCS/editor junk are deliberately NOT
@@ -84,3 +86,20 @@ def effective_excluded_dirs(excluded_dir_names) -> frozenset[str]:
     if ingest_deps_enabled():
         return frozenset(excluded_dir_names) - DEPENDENCY_DIR_NAMES
     return frozenset(excluded_dir_names)
+
+
+@contextmanager
+def ingest_deps_override(enabled: bool | None) -> Iterator[None]:
+    """Replay a recorded dependency setting, including in ingest subprocesses."""
+    if enabled is None:
+        yield
+        return
+    previous = os.environ.get(ENV)
+    os.environ[ENV] = "1" if enabled else "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(ENV, None)
+        else:
+            os.environ[ENV] = previous

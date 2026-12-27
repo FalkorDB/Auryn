@@ -5,3 +5,17 @@
 name = "pytest"
 kind = "pytest"
 command = "uv run python"
+
+# The bench gate's stages (benchmarks/ci/stage_cov.py): each stage's coverage of Auryn's code, so a
+# pull request measures only the stages its change reaches (.github/scripts/bench_stages.py). Ids are
+# `benchmarks/ci/stage_cov.py::<stage>`; the runner sits at the root because its coverage is of
+# packages/, outside benchmarks/ci. The first stage builds the stages' snapshot chain (one native run
+# of the bench, ~2 min on CI) that the others restore from, shared under a lock.
+[[runner]]
+name = "bench"
+kind = "command"
+list = "uv run python benchmarks/ci/stage_cov.py --list"
+run = "uv run python benchmarks/ci/stage_cov.py {id} {coverage_out}"
+format = "lcov"
+jobs = 4
+timeout = 1800

@@ -271,3 +271,174 @@ def test_query_refuses_json_booleans_as_page_bounds(tmp_path, graph, falkordb_co
         assert resp.status_code == 400, bad
     ok = client.post(f"/api/graphs/{graph_name}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0})
     assert ok.status_code == 200
+
+
+def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_connection, monkeypatch):
+    """A viewer anyone can reach: no git sync, git endpoints or AI naming, no embedding model, and no
+    request returns more than PUBLIC_MAX_RESULTS results."""
+    from auryn.viewer import app as viewer_app
+
+    dsn = _build_sample_db(tmp_path / "sample.db")
+    SQLIngestor(SQLSourceConfig(dsn=dsn, database_name="sample")).run(GraphWriter(graph))
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_RESULTS", 2)
+    client = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    g = f"/api/graphs/{graph.name}"
+    assert client.get("/api/graphs").status_code == 200
+    assert client.get(f"{g}/overview").status_code == 200
+    for method, path in (("get", "git-projects"), ("get", "git-refs?project_id=x"), ("post", "git-sync"),
+                         ("post", "community-names")):
+        resp = getattr(client, method)(f"{g}/{path}", json={"communities": [{"members": ["a"]}]})
+        assert resp.status_code == 404 and resp.get_json()["sync_unavailable"], path  # a git card says why
+    # every request is capped, whatever limit it asks for
+    whole = client.get(f"{g}/all?limit=100").get_json()
+    assert len(whole["nodes"]) == 2 and len(whole["edges"]) <= 2
+    assert len(client.get(f"{g}/search?q=a&limit=100").get_json()) <= 2
+    page = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN n", "limit": 0}).get_json()  # 0: all
+    assert len(page["rows"]) == 2 and page["truncated"]
+    # a public query never changes the server's RESULTSET_SIZE, a setting every client shares
+    from auryn.core import graph_client
+
+    lifts = []  # recorded, not raised: read_cap swallows a failed lift
+    monkeypatch.setattr(graph_client, "lift_resultset_cap", lambda *a, **k: lifts.append(a))
+    assert client.post(f"{g}/query", json={"cypher": "RETURN 1"}).status_code == 200
+    assert lifts == []
+    # ... and so are the nodes in a row: one collection can hold the whole graph
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN collect(n)"})
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) RETURN {items: collect(n)}"})  # ... or a map
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    # ... or one node repeated: the answer's size is bounded, not only its distinct nodes
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_QUERY_BYTES", 20_000)
+    resp = client.post(f"{g}/query", json={"cypher": "MATCH (n) WITH n LIMIT 1 UNWIND range(1, 500) AS i RETURN collect(n)"})
+    assert resp.status_code == 400 and "narrow the query" in resp.get_json()["error"]
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_QUERY_BYTES", 4 * 1024 * 1024)
+    # nor a body over the cap
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_BODY_BYTES", 100)
+    big = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    assert big.post(f"{g}/query", json={"cypher": "RETURN 1", "pad": "x" * 200}).status_code == 413
+    # community assignments: only for the canvas's nodes, never the whole graph at once
+    assert client.post(f"{g}/communities", json={}).status_code == 400
+    assert client.post(f"{g}/communities", json={"ids": ["a", "b", "c"]}).status_code == 400
+    assert client.post(f"{g}/communities", json={"ids": ["sqlite://sample"]}).status_code in (200, 400)
+    # semantic search loads no model: keyword ranking only
+    monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda *a: (_ for _ in ()).throw(AssertionError("model loaded")))
+    hits = client.get(f"{g}/search-semantic?q=books").get_json()
+    assert [h["name"] for h in hits] == ["books"]  # no index here: found by name
+
+
+def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_connection):
+    client, graph_name = _seeded_client(tmp_path, graph, falkordb_connection)
+    assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200
+
+
+def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
+    """A visitor gets a fixed message; the database's own goes to the server log. A local viewer answers it in full."""
+    graph.query("CREATE (:Table {id: 'a'})")
+    g = f"/api/graphs/{graph.name}"
+    db_error = "Unknown function 'secret_detail'"
+    calls = [
+        ("shortest_path", lambda c: c.get(f"{g}/path?from=a&to=a")),
+        ("detect_communities", lambda c: c.post(f"{g}/communities", json={"ids": ["a"]})),
+        ("run_read_query", lambda c: c.post(f"{g}/query", json={"cypher": "RETURN 1"})),
+    ]
+    public = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    local = create_app(falkordb_connection, "0.0.0.0").test_client()
+
+    for name, call in calls:
+        def fail(*args, message=db_error, **kwargs):
+            raise RuntimeError(message)
+
+        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}", fail)
+        caplog.clear()
+        resp = call(public)
+        assert (resp.status_code, resp.get_json()) == (400, {"error": "query failed"}), name
+        [record] = [r for r in caplog.records if r.name == "auryn.viewer.app"]
+        assert repr(RuntimeError(db_error)) in record.getMessage(), name
+        assert record.exc_info is None, name  # a visitor can fail queries at will: no traceback each time
+        resp = call(local)
+        assert (resp.status_code, resp.get_json()) == (400, {"error": db_error}), name
+
+        monkeypatch.setattr(f"auryn.viewer.app.queries.{name}",
+                            lambda *a, **k: fail(message="Query timed out: secret_detail"))
+        resp = call(public)
+        assert resp.status_code == 400, name
+        if name == "shortest_path":  # the path search's own hint, which names no database detail
+            assert resp.get_json()["error"].startswith("path search timed out"), name
+            assert "secret_detail" not in resp.get_json()["error"], name
+        else:
+            assert resp.get_json() == {"error": "query timed out"}, name
+
+    # an encoded line break in the path stays on the log line it belongs to
+    caplog.clear()
+    assert public.post("/api/graphs/x%0D%0Aforged/communities", json={"ids": ["a"]}).status_code == 400
+    assert [r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [
+        r"POST '/api/graphs/x\r\nforged/communities': graph query failed: RuntimeError('Query timed out: secret_detail')"
+    ]
+
+    # a ValueError from the database layer is the database's, not a bad argument: it stays in the log too
+    def value_error(*args, **kwargs):
+        raise ValueError(db_error)
+
+    monkeypatch.setattr("auryn.viewer.app.queries.shortest_path", value_error)
+    caplog.clear()
+    resp = public.get(f"{g}/path?from=a&to=a")
+    assert (resp.status_code, resp.get_json()) == (400, {"error": "query failed"})
+    assert [repr(ValueError(db_error)) in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"] == [True]
+
+    # a bad argument is the caller's own, and says what to change
+    monkeypatch.undo()
+    for depth in (100000, 0):  # 0 too: it is out of range, not "the default"
+        resp = public.get(f"{g}/path?from=a&to=a&max_depth={depth}")
+        assert resp.status_code == 400, depth
+        assert "max_depth must be between" in resp.get_json()["error"], depth
+
+
+def test_a_public_viewer_still_expands_to_everything(tmp_path, graph, falkordb_connection, monkeypatch):
+    """Each public request is capped, but expanding is not: paging through a node's neighbors, or
+    through the whole graph, returns all of them -- every node and every edge, once."""
+    from auryn.viewer import app as viewer_app
+
+    dsn = _build_sample_db(tmp_path / "sample.db")
+    SQLIngestor(SQLSourceConfig(dsn=dsn, database_name="sample")).run(GraphWriter(graph))
+    monkeypatch.setattr(viewer_app, "PUBLIC_MAX_RESULTS", 2)
+    client = create_app(falkordb_connection, "0.0.0.0", public=True).test_client()
+    g = f"/api/graphs/{graph.name}"
+    want_nodes = {r[0] for r in graph.ro_query("MATCH (n) RETURN n.id").result_set}
+    want_edges = sorted(tuple(r) for r in graph.ro_query("MATCH (a)-[r]->(b) RETURN a.id, type(r), b.id").result_set)
+    assert len(want_nodes) > 2  # more than one page
+
+    nodes, after, pages = set(), -1, 0
+    while after is not None:  # its nodes, a capped page at a time ...
+        page = client.get(f"{g}/all?limit=100&after={after}").get_json()
+        assert len(page["nodes"]) <= 2
+        nodes |= {n["id"] for n in page["nodes"]}
+        after, pages = page["next"], pages + 1
+    assert nodes == want_nodes and pages > 1
+    edges, after, pages = [], -1, 0
+    while after is not None:  # ... then its edges
+        page = client.get(f"{g}/all?limit=100&edges_after={after}").get_json()
+        assert len(page["edges"]) <= 2
+        edges += [(e["from"], e["type"], e["to"]) for e in page["edges"]]
+        after, pages = page["next"], pages + 1
+    assert sorted(edges) == want_edges and pages > 1
+
+    # the busiest node: all of its neighbors, a capped page at a time
+    hub = graph.ro_query("MATCH (n)--(m) RETURN n.id, count(m) AS c ORDER BY c DESC LIMIT 1").result_set[0][0]
+    want = {r[0] for r in graph.ro_query("MATCH (n:Entity {id: $id})--(m) RETURN m.id", {"id": hub}).result_set}
+    assert len(want) > 2
+    got, offset = set(), 0
+    for _ in range(50):  # bounded: a server that ignores `offset` must fail, not hang
+        page = client.get(f"{g}/neighbors?id={hub}&limit=100&offset={offset}").get_json()
+        assert len(page["nodes"]) <= 2  # both directions together
+        got |= {n["id"] for n in page["nodes"]}
+        if not page["truncated"]:
+            break
+        offset += page["page_size"]
+    assert got == want
+
+
+def test_the_viewer_names_the_graph_to_open_on(falkordb_connection):
+    """A visitor who hasn't picked a graph sees `default_graph`; without one the page waits for a pick."""
+    assert create_app(falkordb_connection).test_client().get("/api/viewer").get_json()["default_graph"] is None
+    client = create_app(falkordb_connection, public=True, default_graph="shop").test_client()
+    assert client.get("/api/viewer").get_json() == {"default_graph": "shop", "public": True}

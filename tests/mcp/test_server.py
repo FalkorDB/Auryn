@@ -1201,3 +1201,22 @@ def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connecti
     monkeypatch.setattr(gq, "graph_schema", boom)
     text = _error_text(_call_tool(server, "get_schema", {}))
     assert "RuntimeError: the backend went away" in text
+
+
+@pytest.mark.parametrize(("second", "hint"), [
+    # two candidates the name can't tell apart: only the id settles it
+    ("", "call again with one candidate's id (a qualified_name here names more than one)"),
+    (", qualified_name: 'pkg.b.save'", "call again with one candidate's id or qualified_name"),
+])
+def test_ambiguity_hint_offers_only_a_retry_that_works(falkordb_connection, graph, second, hint):
+    # Regression: the hint always offered qualified_name, which falls back to the bare name.
+    first = ", qualified_name: 'pkg.a.save'" if second else ""
+    graph.query(f"CREATE (:Function:Entity {{id: 'a', name: 'save'{first}}}), "
+                f"(:Function:Entity {{id: 'b', name: 'save'{second}}})")
+    server = create_server(falkordb_connection, graph.name)
+    got = _call_tool(server, "path_between", {"from_id": "save", "to_id": "a"}).structured_content
+    assert got["hint"] == hint
+    retry = "qualified_name" if second else "id"
+    for candidate in got["candidates"]:
+        again = _call_tool(server, "path_between", {"from_id": candidate[retry], "to_id": "a"}).structured_content
+        assert "ambiguous" not in again

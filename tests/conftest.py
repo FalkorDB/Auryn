@@ -85,7 +85,16 @@ def _isolate_auryn_home(tmp_path_factory, monkeypatch):
     overrides it with its own `setenv`. A fresh directory OUTSIDE the test's `tmp_path`, as a real
     `~/.auryn` is outside the repo: many tests ingest `tmp_path` itself, and runtime state written
     between two ingests (e.g. the post-hook stamp) would otherwise show up as a change to the tree."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path_factory.mktemp("auryn_home")))
+    home = tmp_path_factory.mktemp("auryn_home")
+    monkeypatch.setenv("AURYN_HOME", str(home))
+    yield
+    # A local daemon a test cold-started here (ensure_server) is detached: it would outlive the run.
+    if (home / "run" / "server.json").exists():
+        from auryn.core import server_manager
+
+        with monkeypatch.context() as m:
+            m.setenv("AURYN_HOME", str(home))
+            server_manager.stop_server()
 
 
 @pytest.fixture(autouse=True)
@@ -218,7 +227,7 @@ def _shutdown_embedded(conn, server_pid: int | None = None, server_cmd: str = ""
 def falkordb_connection(tmp_path_factory):
     if _test_backend() == "embedded":
         try:
-            from redislite.falkordb_client import FalkorDB as EmbeddedFalkorDB
+            import redislite.falkordb_client  # noqa: F401 -- embedded is an optional extra
         except ImportError as e:  # embedded is an optional extra
             from auryn.core.platform_support import local_backend_supported
 
@@ -237,8 +246,10 @@ def falkordb_connection(tmp_path_factory):
                 "(`pip install 'auryn-core[embedded]'`, already in the dev group) or run "
                 "against a server with AURYN_TEST_BACKEND=server."
             ) from e
+        from auryn.core.graph_client import open_embedded
+
         db_path = tmp_path_factory.mktemp("falkordb_embedded") / "graph.db"
-        conn = EmbeddedFalkorDB(str(db_path))
+        conn = open_embedded(str(db_path))  # core's seam: its server dies with this run (#1206)
         server_pid = _embedded_server_pid(conn)
         server_cmd = _pid_cmd(server_pid) if server_pid else ""
         try:
@@ -307,6 +318,28 @@ def graph(falkordb_connection):
         # never brought the graph key into existence -- FalkorDB then rejects
         # delete with "Invalid graph operation on empty key". Nothing to clean up.
         pass
+
+
+@pytest.fixture
+def commit_raw_names():
+    """commit(repo_dir, {raw byte name: content}, msg) -> the new commit's sha. The files go in
+    through git's index alone, never the disk: a filesystem may refuse a name that isn't UTF-8
+    (macOS APFS does), git takes any. The work tree is left without them. Skips on Windows, whose
+    command lines are UTF-16 text: no way to hand git such a name there."""
+    if os.name == "nt":
+        pytest.skip("a non-UTF-8 file name can't be passed to git on Windows")
+
+    def commit(repo_dir, files: dict[bytes, bytes], msg: str) -> str:
+        def git(*args, **kw):
+            return subprocess.run([b"git", b"-C", os.fsencode(repo_dir), *args], check=True,
+                                  capture_output=True, **kw).stdout.strip()
+        for name, data in files.items():
+            sha = git(b"hash-object", b"-w", b"--stdin", input=data)
+            git(b"update-index", b"--add", b"--cacheinfo", b"100644," + sha + b"," + name)
+        git(b"commit", b"-q", b"-m", msg.encode())
+        return git(b"rev-parse", b"HEAD").decode()
+
+    return commit
 
 
 @pytest.fixture(scope="session")

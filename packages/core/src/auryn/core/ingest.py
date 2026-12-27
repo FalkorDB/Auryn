@@ -41,7 +41,7 @@ from auryn.core.app_config import effective_disabled_hooks
 from auryn.core.cpp_headers import cpp_header_paths
 from auryn.core.git_source import GitRepoCache, repos_cache_dir
 from auryn.core.graph_client import GraphWriter
-from auryn.core.local_source import LocalDirectorySource, WorkingTreeSource
+from auryn.core.local_source import LocalDirectorySource, SnapshotChangedError, WorkingTreeSource
 from auryn.core.registry import (
     GitLanguage,
     GraphEnrichment,
@@ -408,6 +408,10 @@ def run_post_hooks(
             skip_pure = False
         try:
             report = enrichment.run(writer, source, target_sha)
+        except SnapshotChangedError as e:  # a file was saved mid-run: the next sync retries it
+            logger.warning("Enrichment %s aborted: %s (the next sync retries it)", enrichment.name, e)
+            reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
+            continue
         except Exception as e:  # one hook failing must not abort ingestion/resync
             logger.exception("Enrichment %s failed", enrichment.name)
             reports[enrichment.name] = {"error": f"{type(e).__name__}: {e}"}
@@ -437,16 +441,16 @@ def _ingest_from_source(
     enrichment_only: tuple[str, ...] = (),
     enrichment_skip: tuple[str, ...] = (),
 ) -> RepoIngestReport:
-    """Ingest, keeping the per-test coverage the graph holds (see core/test_impact.py): a resync
+    """Ingest, keeping the per-test coverage the graph holds (see core/coverage_graph.py): a resync
     rebuilds a changed file's nodes, which drops the COVERS edges into and out of them; they are put
     back on the rebuilt nodes, by id, once the ingest is done."""
-    from auryn.core import schema_migration, test_impact
+    from auryn.core import coverage_graph, schema_migration
 
     # One read of the project's :Project nodes serves both: the schema it was built under, and the
     # commit(s) it is at (which files this sync changes).
     projects = _project_rows(writer, project_name)
     current = schema_migration.check_graph(writer, project_name, rows=projects)
-    coverage = test_impact.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
+    coverage = coverage_graph.snapshot_coverage(writer, _changed_paths(source, target_sha, projects))
     try:
         report = _ingest_from_source_inner(
             writer, source, target_sha, source_uri=source_uri, project_name=project_name,
@@ -454,7 +458,7 @@ def _ingest_from_source(
             auto_install=auto_install, deep=deep, async_eligible=async_eligible, embed=embed,
             defer_embed=defer_embed, enrichment_only=enrichment_only, enrichment_skip=enrichment_skip)
     finally:
-        test_impact.restore_coverage(writer, coverage)
+        coverage_graph.restore_coverage(writer, coverage)
     # The graph records the schema it was built under -- only when it was current before and every
     # language came through, so a stale or half-built graph is never marked current.
     if current and not any(lr.error for lr in report.languages):
@@ -534,12 +538,19 @@ def _ingest_from_source_inner(
     # doesn't spin up the C++ engine for nothing. Computed whenever the C++ ingestor is registered --
     # `auryn-cpp` can be installed without `auryn-c`, and a header-only C++ project must still be found.
     cpp_header_n = 0
+    header_error: str | None = None  # a header changed since the walk: C and C++ abort this run
     if "cpp" in languages or "c" in languages:
         # Compute the C++-content `.h` count whenever EITHER engine is present -- the C ingestor disowns
         # these `.h` in its walk regardless of whether C++ is installed, so its detection count must
         # exclude them either way (otherwise C reports ingesting headers whose classes it actually skips).
         header_excludes = languages["c"].excluded_dir_names if "c" in languages else languages["cpp"].excluded_dir_names
-        cpp_header_n = len(cpp_header_paths(source, target_sha, set(header_excludes)))
+        try:
+            cpp_header_n = len(cpp_header_paths(source, target_sha, set(header_excludes)))
+        except SnapshotChangedError as e:
+            # A header saved since the walk: which language owns it is unknown, so neither C nor C++
+            # syncs (nor runs a fileless cleanup) this run -- both report the error, nothing is stamped.
+            logger.warning("C/C++ ingestion aborted: %s (the next sync retries it)", e)
+            header_error = f"{type(e).__name__}: {e}"
     if cpp_header_n and "cpp" not in languages:
         # C++-content headers exist but the C++ engine isn't installed: the C ingestor skips them (the C
         # grammar would mangle the class), so warn rather than silently drop their classes/namespaces.
@@ -557,6 +568,9 @@ def _ingest_from_source_inner(
             files_detected -= cpp_header_n      # these `.h` are C++; the C ingestor skips them
         elif lang.language == "cpp":
             files_detected += cpp_header_n      # ...and the C++ ingestor claims them
+        if header_error and lang.language in ("c", "cpp"):
+            present.append((lang, max(files_detected, 0)))
+            continue
         if files_detected <= 0:
             # A header that flips C<->C++ can drop its old language to zero files; removing the last
             # `Chart.yaml`/`values.yaml` drops helm to zero. Skipping would strand that language's prior
@@ -583,6 +597,9 @@ def _ingest_from_source_inner(
     fast: dict[str, tuple[LanguageIngestResult | None, str | None]] = {}
     ctx = (source_uri, project_name, solution_name, ref, cache_root)
     for lang, _ in present:
+        if header_error and lang.language in ("c", "cpp"):
+            fast[lang.language] = (None, header_error)
+            continue
         fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx)
 
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`.
@@ -881,6 +898,10 @@ def _run_phase(
             ref=ref,
             cache_root=cache_root,
         )
+    except SnapshotChangedError as e:  # a file was saved mid-run (an editor, the save watcher):
+        # expected, not a bug -- one line, no traceback; nothing was stamped, so the next sync retries
+        logger.warning("%s-phase ingestion of %s aborted: %s (the next sync retries it)", phase, lang.language, e)
+        return None, f"{type(e).__name__}: {e}"
     except Exception as e:  # one language/phase failing must not abort the others
         logger.exception("%s-phase ingestion of %s failed", phase, lang.language)
         return None, f"{type(e).__name__}: {e}"

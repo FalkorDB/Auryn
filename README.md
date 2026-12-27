@@ -15,6 +15,7 @@ Your agent asks the graph and answers with file and line, instead of reading its
 **[See it work](#see-it-work)** &nbsp;·&nbsp; **[Quickstart](#quickstart)** &nbsp;·&nbsp; **[Connect your agent](#connect-your-agent)** &nbsp;·&nbsp; **[Is it for you?](#is-auryn-for-you)** &nbsp;·&nbsp; **[Languages](#what-it-can-read)** &nbsp;·&nbsp; **[Docs](#documentation)** &nbsp;·&nbsp; **[Website](https://www.falkordb.com/products/codegraph-auryn)**
 
 [![PyPI version](https://badge.fury.io/py/falkordb-auryn.svg)](https://badge.fury.io/py/falkordb-auryn)
+[![Coverage](https://img.shields.io/codecov/c/github/FalkorDB/Auryn/main?style=flat-square)](https://app.codecov.io/gh/FalkorDB/Auryn)
 [![License: MIT](https://img.shields.io/badge/license-MIT-5980a6?style=flat-square)](https://github.com/FalkorDB/Auryn/blob/main/LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue?style=flat-square)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-ready-5980a6?style=flat-square)](https://modelcontextprotocol.io/)
@@ -239,7 +240,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 - **Search plus structure.** Semantic search is on by default — embeddings build in the background after each ingest, off the critical path, so the graph is queryable immediately while the vector index fills in. Semantic search finds the code; the graph returns what that code calls, imports and depends on.
 - **Cross-repo references.** When code points at a symbol in another repository, Auryn records it and links it once that repo is ingested. See [ADR 0004](docs/adr/0004-cross-repo-symbol-resolution.md).
 - **One vocabulary for every language.** Every ingestor writes the same node and edge types, so a single query follows a request from a TypeScript button, through a C# API, to the PL/SQL procedure and table it writes.
-- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, Jest, Vitest, JUnit on Maven or Gradle, or any runner via LCOV/Cobertura/istanbul) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
+- **Run only the tests a change needs.** `auryn coverage collect` records which functions each test ran (pytest, Go, Cargo, Jest, Vitest, JUnit on Maven or Gradle, or any runner via LCOV/Cobertura/istanbul) as `COVERS` edges; `auryn tests-for` prints the tests a diff needs, falling back to the tests of the nearest callers for code no test has run; with `--pytest-plugin DIR` it also writes a standalone pytest plugin that runs the selection in a job without Auryn, even where a selected module is skipped at import. The [`FalkorDB/auryn-test-impact`](https://github.com/FalkorDB/auryn-test-impact) GitHub Action runs this on pull requests. See [docs/cli.md](docs/cli.md#tests-for).
 
 ## Your code stays yours
 
