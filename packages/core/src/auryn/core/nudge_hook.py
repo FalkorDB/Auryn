@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -158,22 +159,43 @@ def _state_dir() -> Path:
 
 
 @contextlib.contextmanager
-def _session_state(session_id: str):
-    """Read-modify-write the session's state under an exclusive lock (subagents run in parallel)."""
+def _locked(f):
+    """Hold an exclusive lock on the open file `f`, on native Windows too."""
     try:
         import fcntl
-    except ImportError:  # native Windows: unlocked, so at worst two parallel searches both get a hint
-        fcntl = None
+    except ImportError:
+        import msvcrt
 
+        def lock(mode: int) -> None:
+            # One byte far past the content: Windows keeps others from reading a locked byte.
+            at = os.lseek(f.fileno(), 0, os.SEEK_CUR)
+            os.lseek(f.fileno(), 1 << 30, os.SEEK_SET)
+            try:
+                msvcrt.locking(f.fileno(), mode, 1)
+            finally:
+                os.lseek(f.fileno(), at, os.SEEK_SET)
+
+        lock(msvcrt.LK_LOCK)
+        try:
+            yield
+            f.flush()  # written before the next one reads
+        finally:
+            lock(msvcrt.LK_UNLCK)
+    else:
+        fcntl.flock(f, fcntl.LOCK_EX)  # held until the file is closed
+        yield
+
+
+@contextlib.contextmanager
+def _session_state(session_id: str):
+    """Read-modify-write the session's state under an exclusive lock (subagents run in parallel)."""
     d = _state_dir()
     d.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:120] or "unknown"
     path = d / f"{safe}.json"
     if not path.exists():
         _prune(d)
-    with open(path, "a+") as f:
-        if fcntl is not None:
-            fcntl.flock(f, fcntl.LOCK_EX)
+    with open(path, "a+") as f, _locked(f):
         f.seek(0)
         try:
             state = json.loads(f.read() or "{}")
