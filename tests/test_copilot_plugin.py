@@ -1,4 +1,9 @@
-"""The GitHub Copilot and VS Code plugin in copilot-plugin/ and the marketplace that lists it."""
+"""The GitHub Copilot and VS Code plugin in copilot-plugin/ and the marketplace that lists it.
+
+The plugin gives Copilot what `auryn install` does, from one source: the server's tool profile and the
+hooks' events, matcher, timeouts and arguments are read from the installer's code, and the skill is
+the pinned release's skill.
+"""
 
 import json
 import os
@@ -9,6 +14,8 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from auryn.core import agents, nudge_hook, session_hook
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "copilot-plugin"
@@ -49,7 +56,7 @@ def test_server_runs_the_exact_manifest_version_with_ask():
 
     assert (server["type"], server["command"]) == ("stdio", "uvx")
     assert server["args"][:4] == ["--python", "3.12", "--from", f"falkordb-auryn[embedded]=={_version()}"]
-    assert server["env"] == {"AURYN_MCP_TOOLS": "ask"}
+    assert server["env"] == {"AURYN_MCP_TOOLS": agents.ASK_TOOLS}
 
 
 def test_server_starts_in_the_users_project(tmp_path):
@@ -70,16 +77,19 @@ def test_server_starts_in_the_users_project(tmp_path):
     assert (Path(cwd).resolve(), command) == (project.resolve(), "mcp")
 
 
-@pytest.mark.parametrize("event, matcher, name", [
-    ("SessionStart", None, "session-start"), ("PreToolUse", "Grep|Glob|Bash|auryn-.*", "pre-tool-use")])
-def test_hooks_run_the_exact_manifest_version(event, matcher, name):
-    assert set(_json(PLUGIN / "com.github.copilot" / "hooks" / "hooks.json")["hooks"]) == {"SessionStart", "PreToolUse"}
-    hook = _hook(event)
+@pytest.mark.parametrize("event, args", [
+    (session_hook.HOOK_EVENT, session_hook.HOOK_ARGS), (nudge_hook.HOOK_EVENT, nudge_hook.HOOK_ARGS)])
+def test_hooks_are_the_ones_auryn_install_gives_copilot(event, args):
+    installed = session_hook.copilot_hooks(["python", "-m", "auryn", "mcp"])
+    assert set(_json(PLUGIN / "com.github.copilot" / "hooks" / "hooks.json")["hooks"]) == set(installed)
+    hook, (installed_hook,) = _hook(event), installed[event]
+    commands = ("bash", "powershell")
+    assert {k: v for k, v in hook.items() if k not in commands} == {
+        k: v for k, v in installed_hook.items() if k not in commands}
 
     # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
-    uvx, run = "uvx --offline --python 3.12 --from", f"auryn hook {name} --agent copilot"
+    uvx, run = "uvx --offline --python 3.12 --from", " ".join(["auryn", *args, "--agent", "copilot"])
     release = f"falkordb-auryn[embedded]=={_version()}"
-    assert hook.get("matcher") == matcher
     # Always exit 0: Copilot denies a tool call whose hook fails.
     assert hook["bash"] == f'{uvx} "{release}" {run} || true'
     assert hook["powershell"] == f"try {{ & {uvx} '{release}' {run} }} catch {{ }}; exit 0"
@@ -104,12 +114,6 @@ def test_readme_pins_the_same_release_as_the_server():
     assert pins and set(pins) == {_version()}
 
 
-def _without_tool_loading(skill: str) -> str:
-    skill, steps = re.subn(r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )", "", skill)
-    assert steps == 1
-    return skill.replace("the ToolSearch tool", "the tool_search_tool tool")
-
-
 def test_skill_is_the_pinned_release_skill():
     tag = f"v{_version()}"
     released = subprocess.run(["git", "show", f"{tag}:{PACKAGED_SKILL}"], cwd=ROOT, capture_output=True, check=False)
@@ -118,10 +122,8 @@ def test_skill_is_the_pinned_release_skill():
             pytest.fail(f"tag {tag} is missing; CI must fetch the tag the plugin pins")
         pytest.skip(f"tag {tag} isn't in this clone (git fetch origin tag {tag})")
 
-    # The one difference is how to load deferred tools: Copilot calls `tool_search_tool`, not `ToolSearch`.
-    skill = (PLUGIN / "skills" / "auryn" / "SKILL.md").read_text(encoding="utf-8")
-    assert "ToolSearch" not in skill and "`tool_search_tool`" in skill
-    assert _without_tool_loading(skill) == _without_tool_loading(released.stdout.decode())
+    # As it is: `auryn install` gives Copilot that same skill.
+    assert (PLUGIN / "skills" / "auryn" / "SKILL.md").read_bytes() == released.stdout
 
 
 def test_marketplace_lists_the_plugin():
