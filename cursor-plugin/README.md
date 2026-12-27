@@ -6,8 +6,8 @@ it affects.
 
 - the `auryn` MCP server, with the `ask` tool: one question in plain words returns the lines and code
 - the `auryn` skill, which tells Cursor when and how to use it
-- two hooks: a note at the start of a session, which in a Git repository without a graph tells Cursor to
-  build one when your question needs it, and a hint when Cursor searches for something the graph has
+- two hooks: a note at the start of a session (in a repository without a graph, it tells Cursor how to
+  build one), and a hint when Cursor searches for something the graph has
 
 ## Install
 
@@ -24,6 +24,15 @@ Then run **Developer: Reload Window**, open a project folder and ask, for exampl
 
 On a Teams or Enterprise plan, an admin can import `https://github.com/FalkorDB/Auryn` as a team
 marketplace instead.
+
+If Cursor says a large repository takes too long to index, index it from a terminal in that folder:
+
+```bash
+uvx --python 3.12 --from "falkordb-auryn[embedded]==1.12.0" auryn ingest dir .
+```
+
+To update the plugin, run `git pull` in `auryn-repo`, delete `~/.cursor/plugins/local/auryn`, copy the
+folder again and reload the window.
 
 ## Requirements
 
@@ -58,6 +67,9 @@ servers and runs the hooks twice. To switch to the plugin, remove what
 
 Your settings in `~/.auryn` and your graphs are kept, and the plugin uses them.
 
+`auryn install` sets up every agent it finds. If you run it again later, for example for Codex, it adds
+these for Cursor again: remove them again.
+
 ## What it changes on your machine
 
 - Graphs and settings go in `~/.auryn`. With the local database, your code and graph stay on your
@@ -65,6 +77,8 @@ Your settings in `~/.auryn` and your graphs are kept, and the plugin uses them.
 - Indexing a repository adds Git hooks that refresh its graph after each commit. They run Auryn from
   uv's cache. If you clear that cache, they start working again the next time the plugin starts.
   To avoid them, choose manual refresh (below) before you index.
+- Indexing a repository downloads Auryn's search model from Hugging Face in the background, about
+  600 MB, the first time.
 - Indexing can run code indexers and build tools already on your machine. Index only repositories
   you trust.
 

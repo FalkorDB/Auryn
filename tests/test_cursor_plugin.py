@@ -1,4 +1,9 @@
-"""The Cursor (Grok Build) plugin in cursor-plugin/ and the marketplace file that lists it."""
+"""The Cursor (Grok Build) plugin in cursor-plugin/ and the marketplace file that lists it.
+
+The plugin gives Cursor what `auryn install` does, from one source: the server's tool profile and the
+hooks' events, matcher, timeouts and arguments are read from the installer's code, and the skill is
+the pinned release's skill, with the plugin's server name.
+"""
 
 import json
 import os
@@ -10,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from auryn.core import nudge_hook
+from auryn.core import agents, nudge_hook, session_hook
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "cursor-plugin"
@@ -39,7 +44,7 @@ def test_server_runs_the_exact_manifest_version_with_ask():
 
     assert server["command"] == "uvx"
     assert server["args"][:4] == ["--python", "3.12", "--from", f"falkordb-auryn[embedded]=={_version()}"]
-    assert server["env"] == {"AURYN_MCP_TOOLS": "ask"}
+    assert server["env"] == {"AURYN_MCP_TOOLS": agents.ASK_TOOLS}
     # The folder also makes Cursor start one server per window: windows with the same command share one, and it
     # would answer about the first window's project. It isn't in `cwd`, where Cursor doesn't expand variables.
     assert "cwd" not in server and server["args"][-1] == "${workspaceFolder}"
@@ -64,19 +69,20 @@ def test_server_starts_in_the_open_project(tmp_path, folder_open):
     assert (Path(cwd).resolve(), command) == ((project if folder_open else home).resolve(), "mcp")
 
 
-@pytest.mark.parametrize("event, matcher, name", [
-    ("sessionStart", None, "session-start"), ("preToolUse", nudge_hook.CURSOR_MATCHER, "pre-tool-use")])
-def test_hooks_run_the_exact_manifest_version(event, matcher, name):
-    assert set(_json(PLUGIN / "hooks" / "hooks.json")["hooks"]) == {"sessionStart", "preToolUse"}
-    hook = _hook(event)
+@pytest.mark.parametrize("event, args", [("sessionStart", session_hook.HOOK_ARGS), ("preToolUse", nudge_hook.HOOK_ARGS)])
+def test_hooks_are_the_ones_auryn_install_gives_cursor(event, args):
+    installed = session_hook.cursor_hooks(["python", "-m", "auryn", "mcp"])
+    assert set(_json(PLUGIN / "hooks" / "hooks.json")["hooks"]) == set(installed)
+    hook, (installed_hook,) = _hook(event), installed[event]
+    assert {k: v for k, v in hook.items() if k != "command"} == {
+        k: v for k, v in installed_hook.items() if k != "command"}
 
-    # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
-    # `; exit 0` works in sh and PowerShell: Cursor blocks a tool call whose hook exits with 2.
     # An app opened from the macOS Dock gives hooks a PATH without uv's folders. PowerShell skips the PATH part.
     path = 'PATH="${PATH}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin"'
+    # --offline: a hook must not stop to download Auryn. The server does that; until then hooks do nothing.
+    # `; exit 0` works in sh and PowerShell: Cursor blocks a tool call whose hook exits with 2.
     assert hook["command"] == (f'{path}; uvx --offline --python 3.12 --from "falkordb-auryn[embedded]=={_version()}" '
-                               f"auryn hook {name} --agent cursor; exit 0")
-    assert hook.get("matcher") == matcher
+                               f"auryn {' '.join(args)} --agent cursor; exit 0")
 
 
 @pytest.mark.skipif(not shutil.which("uvx"), reason="needs uvx")
@@ -129,15 +135,6 @@ def test_readme_pins_the_same_release_as_the_server():
     assert pins and set(pins) == {_version()}
 
 
-def _without_cursor_edits(skill: str) -> str:
-    """The skill without how to load the tools, which differs for the Cursor plugin."""
-    for pattern in (r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )",
-                    r" If the (?:`auryn_\*`|Auryn) tools aren't already listed, [^.]*\."):
-        skill, edits = re.subn(pattern, "", skill)
-        assert edits == 1, pattern
-    return skill
-
-
 def test_skill_is_the_pinned_release_skill():
     tag = f"v{_version()}"
     released = subprocess.run(["git", "show", f"{tag}:{PACKAGED_SKILL}"], cwd=ROOT, capture_output=True, check=False)
@@ -146,10 +143,10 @@ def test_skill_is_the_pinned_release_skill():
             pytest.fail(f"tag {tag} is missing; CI must fetch the tag the plugin pins")
         pytest.skip(f"tag {tag} isn't in this clone (git fetch origin tag {tag})")
 
-    # Cursor names a plugin's server plugin-<plugin>-<server>.
-    skill = (PLUGIN / "skills" / "auryn" / "SKILL.md").read_text(encoding="utf-8")
-    assert "ToolSearch" not in skill and "`plugin-auryn-auryn`" in skill
-    assert _without_cursor_edits(skill) == _without_cursor_edits(released.stdout.decode())
+    # `auryn install` gives Cursor that same skill. Cursor names a plugin's server plugin-<plugin>-<server>.
+    expected = released.stdout.decode().replace("`user-auryn`", "`plugin-auryn-auryn`")
+    assert (PLUGIN / "skills" / "auryn" / "SKILL.md").read_bytes().decode() == expected
+    assert "`plugin-auryn-auryn`" in expected
 
 
 def test_marketplace_lists_the_plugin():
