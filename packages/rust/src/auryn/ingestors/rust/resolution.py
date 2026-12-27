@@ -291,6 +291,7 @@ class CallableLocation:
     macro_calls: int = 0
     excluded_reference_ranges: tuple[SourceRange, ...] = ()
     source_range: SourceRange | None = None
+    inner_callable_ranges: tuple[SourceRange, ...] = ()  # its macro functions': a call there is theirs
 
 
 def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
@@ -323,9 +324,8 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
             out.append(CallableLocation(cid, kind, fid_to_path.get(file_id, ""),
                                         fn.line_start, fn.line_end, fn.name,
                                         frozenset(c.name for c in fn.calls), fn.unresolved_macro_calls,
-                                        # a call in an inner function is that function's
-                                        (*fn.nested_function_ranges, *(m.source_range for m in fn.macro_functions)),
-                                        fn.source_range))
+                                        fn.nested_function_ranges, fn.source_range,
+                                        tuple(m.source_range for m in fn.macro_functions)))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":

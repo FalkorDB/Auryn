@@ -4,6 +4,7 @@ that ran the function holding the call (#1245)."""
 from __future__ import annotations
 
 import difflib
+import time
 
 import pytest
 
@@ -170,3 +171,19 @@ def test_braces_in_text_do_not_end_the_inner_function(graph, long_repo):
     old = _LONG.replace("b();", """b("}", '}', '\\'', r#"} " }"#, 'life: loop {}); /* } */ // }""")
     assert _select_diff(graph, long_repo, old.replace("c();", "x();"), old=old) == {"flow/a.py"}
     assert _select_diff(graph, long_repo, old.replace("done()", "finish()"), old=old) == _ALL
+
+
+def test_what_precedes_the_enclosing_function_is_its_own(graph, long_repo):
+    """Its visibility or attributes, changed on the line an inner function starts on."""
+    old = _LONG.replace("pub fn register(funcs: &mut Functions) {\n    reg!(\n        fn one(rt, args) {\n            a();",
+                        "#[cfg(a)] pub fn register(funcs: &mut Functions) { reg!(fn one(rt, args) {\n            a();")
+    assert old != _LONG
+    for was, now in (("pub fn register", "fn register"), ("cfg(a)", "cfg(b)")):
+        assert _select_diff(graph, long_repo, old.replace(was, now).replace("a();", "x();"), old=old) == _ALL
+
+
+def test_reading_text_left_open_takes_no_longer_than_its_length():
+    for part in ('r#"', 'r##"x"#', "/*", '\\"', "'\\x", '"\\', "fn f "):
+        started = time.process_time()
+        test_impact._rust_parts("fn f() { " + part * 30_000, "f", ["g"])
+        assert time.process_time() - started < 2, part

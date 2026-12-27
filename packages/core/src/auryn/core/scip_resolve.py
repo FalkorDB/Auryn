@@ -97,6 +97,9 @@ class CallableLocation:
     source_range: ScipRange | None = None
     """Optional half-open declaration span with 0-based rows and columns in the indexer's encoding.
     When supplied, a definition or call reference must lie inside the span to match this callable."""
+    inner_callable_ranges: tuple[ScipRange, ...] = ()
+    """Spans, in the same form, of the INDEXED callables inside this one: a reference in one belongs to the
+    inner callable's own location, never to this one, whichever of them the fast parse saw call the name."""
     multi_file: bool = False
     """True when this id has bodies in more than one file even though the producer reports a single location
     for it (C++ keeps one location per free-function id; Java one per repeated type). Its deep CALLS then
@@ -420,7 +423,8 @@ def resolve_calls(scip_bytes: bytes, locations: list[CallableLocation],
     def attribute(locs, line_1based, col, callee_name):  # a reference -> its enclosing CALLER
         position = (line_1based - 1, col)
         hits = [loc for loc in locs if loc.line_start <= line_1based <= loc.line_end
-                and _in_source_range(loc, position)]
+                and _in_source_range(loc, position)
+                and not any(lo <= position < hi for lo, hi in getattr(loc, "inner_callable_ranges", ()))]
         # prefer a containing callable with a recorded call SITE at this exact position (column-precise and
         # name-agnostic, so an aliased call still attributes), else one the fast parse saw call this name,
         # else innermost -- so a call the fast parse missed still attributes to the tightest enclosing scope.

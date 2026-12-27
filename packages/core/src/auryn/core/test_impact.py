@@ -294,10 +294,12 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
                for o in file_spans)
 
 
+# Rust's comments, strings and characters. One left open runs to the end of the file, so that no text
+# makes the search start over at each of its quotes.
 _RUST_TEXT = re.compile(
-    r"""//[^\n]*|/\*.*?\*/"""
-    r"""|\b(?:b|c)?r(?P<h>\#*)".*?"(?P=h)"""
-    r"""|"(?:\\.|[^"\\])*"|'(?:\\.[^'\n]*|[^\\'\n])'""", re.S)
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)"""
+    r"""|\b(?:b|c)?r(?P<h>\#*)".*?(?:"(?P=h)|\Z)"""
+    r"""|"(?:\\.|[^"\\])*"?|'(?:\\.[^'\n]*|[^\\'\n])'""", re.S)
 
 
 def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -> tuple[int, int] | None:
@@ -325,8 +327,9 @@ def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -
 
 
 def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
-    """The function `outer` of a Rust file: its text with the functions `inner` cut out, and each one's
-    text, first and last line. None when one of them isn't found exactly once."""
+    """The function `outer` of a Rust file: its text (from the end of what precedes it, so with its
+    attributes and `pub`) with the functions `inner` cut out, and each one's text, first and last line.
+    None when one of them isn't found exactly once."""
     comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
     if any("/*" in c[2:] for c in comments):
         return None  # nested comments: their end isn't found here
@@ -341,7 +344,7 @@ def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[
             return None
         cuts.append(cut)
         parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
-    rest, at = [], where[0]
+    rest, at = [], max(masked.rfind(c, 0, where[0]) for c in "{};") + 1
     for lo, hi in sorted(cuts):
         if lo < at:
             return None

@@ -546,6 +546,7 @@ def test_what_only_looks_like_a_function_in_a_macro_call_gets_no_node():
         "m!(impl T for S { fn f() {} })", "m!(trait T { fn f() {} })", "m!(fn f(&self) {})",
         "m!(fn f() { a => => b })",                                      # the macro's own syntax, not Rust
         "quote! { fn f() {} }", "syn::parse_quote!(fn f() {})", "m!(quote! { fn f() {} })",  # generated code
+        "m!(quote! /* c */ { fn f() {} })", "m!(quote /* c */ ! { fn f() {} })",
     ):
         (outer,) = _parse(f"fn outer() {{ {args}; }}").functions
         assert outer.macro_functions == [], args
@@ -565,3 +566,5 @@ def test_macro_functions_of_one_name_in_one_function_get_no_node():
     (outer,) = _parse("fn outer() { { m!(fn run() { a(); }); } { m!(fn run() { b(); }); } m!(fn c() {}); }").functions
     assert [f.name for f in outer.macro_functions] == ["c"]
     assert outer.unresolved_macro_calls == 4  # run(), a(), run(), b(): the enclosing function's, as before
+    (outer,) = _parse("fn outer() { m!(fn Run() {}); m!(fn run() {}); }").functions  # an id has no case
+    assert outer.macro_functions == []

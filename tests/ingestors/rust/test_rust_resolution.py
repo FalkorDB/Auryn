@@ -2421,17 +2421,15 @@ def test_a_macro_function_calling_itself_does_not_bind_to_a_module_function():
     assert not [e for e in edges if e.rel_type == "CALLS"]
 
 
-def test_a_block_use_reads_the_same_inside_and_outside_a_macro_function():
-    def callees(body):
+def test_a_macro_functions_call_of_a_name_its_enclosing_block_binds_is_left_unlinked():
+    """The block's `helper` is the one meant, not the crate root's; it is not looked for."""
+    for block in ("use crate::a::helper;", "use crate::a::{other as helper};", "fn helper() {}"):
         nodes, edges = _resolve({
-            "src/lib.rs": f"mod a;\npub fn helper() {{}}\npub fn outer() {{ use crate::a::helper; {body} }}",
-            "src/a.rs": "pub fn helper() {}"})
-        return [e.to_key["id"] for e in edges if e.rel_type == "CALLS"]
-    assert callees("reg!(fn f() { helper(); });") == callees("helper();")
-
-
-def test_the_enclosing_functions_location_leaves_out_its_macro_functions():
-    """Else the deep pass gives a call inside `inner` to `register`, whose own calls name `helper`."""
-    raw = parse_source(b"fn register() {\n    reg!(fn inner() { assert!(helper()); });\n    helper();\n}\n", "src/a.rs")
-    locs = {loc.name: loc for loc in resolution.callable_locations([raw], _PROJ)}
-    assert locs["register"].excluded_reference_ranges == (locs["inner"].source_range,)
+            "src/lib.rs": f"""mod a;
+                pub fn helper() {{}}
+                pub fn free() {{}}
+                pub fn outer() {{ {block} reg!(fn f() {{ helper(); free(); reg!(fn g() {{ helper(); }}); }}); }}""",
+            "src/a.rs": "pub fn helper() {}\npub fn other() {}"})
+        names = {n.key["id"]: n.properties["name"] for n in nodes if n.label == "Function"}
+        calls = [(names[e.from_key["id"]], names[e.to_key["id"]]) for e in edges if e.rel_type == "CALLS"]
+        assert calls == [("f", "free")], block
