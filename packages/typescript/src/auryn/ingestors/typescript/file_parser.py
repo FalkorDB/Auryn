@@ -492,18 +492,6 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     # Node reads a file with one of these suffixes as a module, whatever is in it
     rf.is_script = scopes.is_script and not path_label.endswith((".mjs", ".cjs", ".mts", ".cts"))
 
-    def scope_at(node):
-        """The scope `node` is in (see scopes.FileScopes)."""
-        outer, p = [], node.parent
-        while p is not None:
-            if p.type in SCOPE_NODES:
-                outer.append(p)
-            p = p.parent
-        scope = None
-        for n in reversed(outer):
-            scope = scopes.enter(n, scope)
-        return scope
-
     def _arg_count(call_node) -> int | None:
         """How many arguments a call passes; None when a spread or a template string hides it."""
         args = field(call_node, "arguments")
@@ -532,7 +520,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # Start from the body node itself, not its children: an expression-bodied arrow
         # (`() => make(s)`) has the call_expression *as* the body, so descending straight into
         # children would skip the outermost call.
-        scope = outer = scope_at(body)
+        scope = outer = scopes.scope_at(body)
         stack: list = [body]  # nodes, and (scope,) where the subtree of one that opened a scope ends
         while stack:
             n = stack.pop()

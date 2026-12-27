@@ -150,9 +150,41 @@ def test_a_package_is_not_a_folder_of_its_name(tmp_path, falkordb_connection):
 def test_a_plain_scripts_functions_are_global(tmp_path, falkordb_connection):
     files = {"a.js": "function go() { build(1); }\n", "b.js": "function build(d) { return d; }\n",
              "m.js": 'export function other() { build(2); }\n'}
-    for not_commonjs in ("function f(module) { return module.name; }\n", 'var module = x("app");\nmodule.add("c");\n'):
-        files["b.js"] += not_commonjs
     _check(falkordb_connection, tmp_path, files, {("go", "b.js.func.build(d)"), ("other", "b.js.func.build(d)")})
+
+
+@pytest.mark.parametrize("more, is_script", [
+    ("function inspect(module) { return module.name; }\n", True),
+    ("function fill(exports) { exports.x = 1; }\n", True),
+    ("define(function (exports, module) { return () => { module.exports = 1; }; });\n", True),
+    ('var module = angular.module("app");\nmodule.controller("c", 1);\n', True),
+    ("function inspect(module) { return module.name; }\nmodule.exports = build;\n", False),
+    ("(function () { exports.build = build; })();\n", False),
+    ("var exports = module.exports = {};\nexports.build = build;\n", False),
+])
+def test_only_an_unbound_module_or_exports_makes_a_script_a_module(tmp_path, falkordb_connection, more, is_script):
+    files = {"a.js": "function go() { build(1); }\n", "b.js": "function build(d) { return d; }\n" + more}
+    _check(falkordb_connection, tmp_path, files, {("go", "b.js.func.build(d)")} if is_script else set())
+
+
+@pytest.mark.parametrize("module", [
+    'var m = require("./c");\nvar m = require("./b");\nvar m;\n',
+    'if (x) { var m = require("./c"); } else { var m = require("./b"); }\n',
+])
+def test_the_last_assigned_var_counts(tmp_path, falkordb_connection, module):
+    exported = "function build(d) {}\nmodule.exports = { build };\n"
+    _check(falkordb_connection, tmp_path, {
+        "a.js": module + "function go() { m.build(1); }\n", "b.js": exported, "c.js": exported,
+        "d.js": 'var build = require("./b").build;\nvar build = pick();\nfunction other() { build(1); }\n',
+    }, {("go", "b.js.func.build(d)")})
+
+
+def test_a_namespace_hides_a_global_class(tmp_path, falkordb_connection):
+    _check(falkordb_connection, tmp_path, {
+        "a.ts": "namespace Cache { export const size = 1; }\nexport function go() { Cache.get(1); build(1); }\n"
+                "function build(d: number) {}\nnamespace build { export const x = 1; }\n",
+        "b.ts": "class Cache { static get(k: number) {} }\n", "c.ts": "export class D { get(k: number) {} }\n",
+    }, {("go", "a.ts.func.build(d)")})
 
 
 @pytest.mark.parametrize("call", [

@@ -26,7 +26,7 @@ _FUNCTION_VALUES = {"function_expression", "arrow_function"}
 _NAMESPACES = {"internal_module", "module"}
 _VARIABLES = {"lexical_declaration", "variable_declaration"}
 # Declarations of one named value (`function_declaration` and classes are handled apart: they can be nodes; a
-# namespace can't be called, and one merged with a function or a class shares its name)
+# namespace can be merged with either, and then shares its name)
 _NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "import_alias"}
 # Expressions that wrap a value without changing it: `(x)`, `x as T`, `x satisfies T`, `x!`
 _WRAPPERS = {"parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"}
@@ -46,13 +46,17 @@ class FileScopes:
         self._text = text
         # function or namespace body node id (0: the module) -> the names of the `var`s hoisted to it
         self._vars: dict[int, dict] = {}
-        self.is_script = self._scan(tree, on_declarator)
+        script, exports = self._scan(tree, on_declarator)
+        self.module_names = {**self._block(tree.root_node, holds_nodes=True), **self._vars.get(0, {})}
+        self.is_script = script and not any(self._is_global(tree, *at) for at in exports.values())
         """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
         level is global and any other file may call it without importing it."""
-        self.module_names = {**self._block(tree.root_node, holds_nodes=True), **self._vars.get(0, {})}
 
-    def _scan(self, tree, on_declarator) -> bool:
-        """Bind every `var` in the function it is hoisted to; True when nothing makes the file a module."""
+    def _scan(self, tree, on_declarator) -> tuple[bool, dict]:
+        """Bind every `var` in the function it is hoisted to. Returns whether the file has no import, export or
+        `require`, and where each function first uses a member of `module` or `exports`: {(function, name): byte
+        range}. No nodes: one keeps every node below it in memory."""
+        exports: dict = {}
         script = not any(c.type in ("import_statement", "export_statement") for c in tree.root_node.children)
         owner = 0
         body = tree.root_node.id  # where a `var` can hold a graph node: directly in the module or a namespace
@@ -67,12 +71,7 @@ class FileScopes:
                 on_declarator(node)
             elif kind == "variable_declaration":
                 outer = node.parent if node.parent.type != "export_statement" else node.parent.parent
-                found: dict = {}
-                self._variables(node, found, holds_nodes=outer.id == body)
-                hoisted = self._vars.setdefault(owner, {})
-                for name, binding in found.items():  # the walk is backwards; a `var x;` doesn't undo a `require`
-                    if hoisted.get(name, LOCAL) == LOCAL:
-                        hoisted[name] = binding
+                self._variables(node, self._vars.setdefault(owner, {}), holds_nodes=outer.id == body)
             elif kind == "for_in_statement":
                 keyword = node.child_by_field_name("kind")
                 if keyword is not None and keyword.type == "var":
@@ -83,17 +82,32 @@ class FileScopes:
             elif kind == "statement_block" and node.parent.type in _NAMESPACES:
                 stack.append((owner, body))
                 owner = body = node.id
-            elif script and (_required(node, self._text) is not None or (
-                    kind == "member_expression" and self._is_exports(node))):
+            elif script and kind == "member_expression":
+                obj = node.child_by_field_name("object")
+                if (name := self._text(obj)) in ("exports", "module"):
+                    exports.setdefault((owner, name), (obj.start_byte, obj.end_byte, name))
+            elif script and _required(node, self._text) is not None:
                 script = False
-            stack.extend(node.named_children)
-        return script
+            stack.extend(reversed(node.named_children))  # in source order: the last `var` of a name counts
+        return script, exports
 
-    def _is_exports(self, member) -> bool:
-        """`module.exports` or `exports.x`; not `module.x`, a member of a variable (`angular.module("app")`)."""
-        name = self._text(member.child_by_field_name("object"))
-        return name == "exports" or (
-            name == "module" and self._text(member.child_by_field_name("property")) == "exports")
+    def _is_global(self, tree, start: int, end: int, name: str) -> bool:
+        """Whether nothing in the file declares the `name` at these bytes: CommonJS's own `module`, not a
+        parameter or a variable (`var module = angular.module("app")`)."""
+        node = tree.root_node.descendant_for_byte_range(start, end)
+        return name not in self.module_names and self.lookup(self.scope_at(node), name) is None
+
+    def scope_at(self, node) -> list | None:
+        """The scope `node` is in."""
+        outer, parent = [], node.parent
+        while parent is not None:
+            if parent.type in SCOPE_NODES:
+                outer.append(parent)
+            parent = parent.parent
+        scope = None
+        for n in reversed(outer):
+            scope = self.enter(n, scope)
+        return scope
 
     @staticmethod
     def enter(node, scope) -> list:
@@ -172,6 +186,8 @@ class FileScopes:
                 name = child.child_by_field_name("name") or next(iter(child.named_children), None)
                 if name is not None:
                     names[self._text(name)] = LOCAL
+            elif kind in _NAMESPACES and node.parent is None:  # the module's own: it hides a global class
+                names[self._text(child.child_by_field_name("name"))] = LOCAL
         return names
 
     def _variables(self, decl, names: dict, holds_nodes: bool = False) -> None:
@@ -179,6 +195,8 @@ class FileScopes:
             if d.type != "variable_declarator":
                 continue
             value = d.child_by_field_name("value")
+            if value is None and self._text(d.child_by_field_name("name")) in names:
+                continue  # a second `var x;` leaves x as it is
             if holds_nodes and value is not None and value.type in _FUNCTION_VALUES:
                 continue
             self._pattern(d.child_by_field_name("name"), _module_value(value, self._text), names)
