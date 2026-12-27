@@ -69,6 +69,19 @@ def test_resync_of_a_method_with_no_body_matches_full(before, after, tmp_path, f
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="decl", label=after)
 
 
+@pytest.mark.parametrize("after", ["", "static int f(int y);\n"], ids=["removed", "renamed"])
+def test_resync_of_a_static_prototype_leaves_a_file_named_like_its_children(tmp_path, falkordb_connection, after):
+    """A static function's id nests under its file's (`foo.c.func.f`), and its Parameters' under that, where
+    the ids of a file `foo.c.func.f.test.c` begin too: that file is not the prototype's."""
+    repo = GitRepo.init(tmp_path / "repo")
+    repo.write({"foo.c": "static int f(int x);\nint k(void) { return 1; }\n",
+                "foo.c.func.f.test.c": "static int h(int z) { return z; }\nint t(void) { return h(1); }\n"})
+    refs = [repo.commit("before")]
+    repo.write({"foo.c": after + "int k(void) { return 1; }\n"})
+    refs.append(repo.commit("after"))
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="decl", label="static")
+
+
 @pytest.mark.parametrize("ext", ["c", "cpp"])
 @pytest.mark.parametrize("ours, theirs", [("aaa", "bbb"), ("app", "app.copy"), ("app.copy", "app")])
 def test_resync_leaves_another_repos_declaration_alone(tmp_path, falkordb_connection, ours, theirs, ext):
