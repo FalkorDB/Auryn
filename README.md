@@ -258,7 +258,9 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Eighteen languages, infrastructure files, and live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, `auryn-core[docker,compose,k8s,terraform,helm,kustomize,ci]` for infrastructure files, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+
+Infrastructure files are read too: Dockerfiles, Docker Compose, Kubernetes, Helm, Kustomize, Terraform and GitHub Actions workflows. With a custom install, these are `auryn-core[docker,compose,k8s,helm,kustomize,terraform,ci]`.
 
 <details>
 <summary><b>All sources and engines</b></summary>
