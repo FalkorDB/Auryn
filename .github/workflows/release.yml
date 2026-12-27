@@ -32,6 +32,11 @@ name: release
 # `auryn install` gives Codex that same skill. tests/test_codex_plugin.py checks it, and that the server's
 # tools and the hooks are the ones `auryn install` gives Codex.
 #
+# The GitHub Copilot plugin is version-pinned too. In the same PR, update `version` in
+# copilot-plugin/plugin.json and .github/plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the
+# plugin's mcp.json, com.github.copilot/hooks/hooks.json and README.md, and copy the skill from the release tag,
+# as it is. tests/test_copilot_plugin.py checks it.
+#
 # The Cursor plugin is version-pinned too. In the same PR, update `version` in cursor-plugin/.cursor-plugin/plugin.json
 # and .cursor-plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the plugin's mcp.json,
 # hooks/hooks.json and README.md, and copy the skill from the release tag, writing `plugin-auryn-auryn` for

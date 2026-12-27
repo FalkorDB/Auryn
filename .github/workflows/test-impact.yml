@@ -73,7 +73,7 @@ jobs:
       - name: Fetch the release tags the plugins pin
         if: github.event.action != 'closed'
         run: |
-          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
             git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
           done
 
@@ -146,7 +146,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.12.0  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.12.1  # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
@@ -273,7 +273,7 @@ jobs:
       # The plugin tests compare each plugin's skill with that of the release it pins.
       - name: Fetch the release tags the plugins pin
         run: |
-          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
             git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
           done
 

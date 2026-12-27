@@ -102,6 +102,15 @@ codex plugin marketplace add FalkorDB/Auryn
 codex plugin add auryn@auryn
 ```
 
+On GitHub Copilot and VS Code you can install the plugin instead. It also needs uv. See
+[copilot-plugin/README.md](copilot-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+copilot plugin marketplace add FalkorDB/Auryn
+copilot plugin install auryn@auryn
+```
+
 Cursor (Grok Build) users can use the plugin in [cursor-plugin/README.md](cursor-plugin/README.md),
 which also says what to remove if you already ran `auryn install`. It needs uv too.
 
