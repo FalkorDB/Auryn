@@ -41,7 +41,7 @@ _FN = "def pay():\n    pass\n"
 # what repo B does with repo A's symbol -> (B's module, the file of the symbol, its text)
 _PYTHON = {
     "call": ("from repo_a.a import pay\n\ndef go():\n    pay()\n", "repo_a/a.py", _FN),
-    "reference": ("from repo_a.a import pay\n\ndef go(run):\n    run(pay)\n", "repo_a/a.py", _FN),
+    "import": ("from repo_a.a import pay\n", "repo_a/a.py", _FN),
     "module": ("import repo_a.a\n\ndef go():\n    repo_a.a.pay()\n", "repo_a/a.py", _FN),
     "package": ("from pays import pay\n\ndef go():\n    pay()\n", "pays/__init__.py", _FN),
     "class": ("from repo_a.a import Pay\n\ndef go():\n    Pay()\n", "repo_a/a.py", "class Pay:\n    pass\n"),
