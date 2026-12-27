@@ -4001,6 +4001,7 @@ def test_coverage_of_unchanged_files_survives_a_csharp_commit_resync(graph, tmp_
     """C# recomputes the whole project on a resync and diffs it against the graph: COVERS, which
     test impact writes, is not the ingestor's to diff, so the edges of files the commit didn't touch
     stay as they are (the snapshot reads back only the changed files')."""
+    pytest.importorskip("auryn.ingestors.csharp")
     root = tmp_path / "cs"
     (root / "Lib").mkdir(parents=True)
     (root / "Tests").mkdir()
