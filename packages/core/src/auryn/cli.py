@@ -825,16 +825,16 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         # A registered repo has its graph, in the database's file: what can't run is its resync.
         # Unless this install changed the backend: that graph is in the database used before.
         done = "resynced" if plan[0] == "resync" and not new_backend else "indexed"
-        click.echo(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
-                   f"{_shell_command(['auryn', *plan[2]])}")
+        _say(f"{plan[1]} was not {done}: the local database is not installed. Once it is, run:  "
+             f"{_shell_command(['auryn', *plan[2]])}")
     elif index and plan is not None:
         state = _index_repo(repo, plan, wait, new_backend=new_backend)
     elif index:
         click.echo("No repo indexed: this folder is not inside a project's git repository. Index one with "
                    "`auryn ingest dir PATH`, or let your agent do it on first use.")
     elif unasked:
-        click.echo(f"{repo} was not indexed: there is no terminal to ask on. Add --index to index it, "
-                   "or let your agent do it on first use.")
+        _say(f"{repo} was not indexed: there is no terminal to ask on. Add --index to index it, "
+             "or let your agent do it on first use.")
     if agents and config.agents:
         click.echo({
             None: "Restart your agent, then ask a structural question — it indexes the repo on first use.",
@@ -1205,7 +1205,7 @@ def _index_question(repo, trigger: str) -> str:
         "save": "; a background watcher then resyncs it when its files change",
         "manual": "",
     }[trigger]
-    return f"Index this repo now ({repo})? It builds the repo's code graph{also}."
+    return _plain(f"Index this repo now ({repo})? It builds the repo's code graph{also}.")
 
 
 def _set_up_trigger(folder: str) -> None:
@@ -1217,8 +1217,8 @@ def _set_up_trigger(folder: str) -> None:
     try:
         _echo_trigger(lifecycle.set_up_trigger(folder))
     except Exception as e:  # noqa: BLE001 -- the agents are registered, and the resync can still run
-        click.echo(f"Could not set up the resync trigger of {folder} ({type(e).__name__}: {e}). "
-                   f"Resync it by hand:  {_shell_command(['auryn', 'sync', folder])}", err=True)
+        _say(f"Could not set up the resync trigger of {folder} ({type(e).__name__}: {e}). "
+             f"Resync it by hand:  {_shell_command(['auryn', 'sync', folder])}", err=True)
 
 
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -1228,9 +1228,14 @@ ESC, which opens an escape sequence, is one of them."""
 
 def _plain(text: str) -> str:
     """`text` with nothing in it that a terminal acts on: its control characters removed, a tab
-    made a space. What `install` echoes from an index's log goes through this: the log names the
-    repo's files, and a file's name can hold an escape sequence."""
+    made a space. What `install` echoes from an index's log goes through this, and so does each line
+    of its own that names the repo (_say): a file's or a folder's name can hold an escape sequence."""
     return _CONTROL_CHARACTERS.sub("", text.replace("\t", " "))
+
+
+def _say(line: str, err: bool = False) -> None:
+    """Echo a `line` of `install`'s own that names the repo, or a command to run on it (see _plain)."""
+    click.echo(_plain(line), err=err)
 
 
 def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str:
@@ -1257,21 +1262,21 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str:
     try:
         started = lifecycle.index_in_background(args)
     except Exception as e:  # noqa: BLE001 -- the agents are registered; a failed start must not fail the install
-        click.echo(f"Could not start {'resyncing' if resync else 'indexing'} {folder} "
-                   f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
+        _say(f"Could not start {'resyncing' if resync else 'indexing'} {folder} "
+             f"({type(e).__name__}: {e}). Run it yourself:  {command}", err=True)
         return "ready" if resync else "failed"  # a repo whose graph is here has it, resynced or not
     log = index_log_path()
     if resync:
-        click.echo(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
+        _say(f"{folder} is already indexed: resyncing it in the background (log: {log}). {again}")
         return "ready"
     # The run's own last line in the log (see lifecycle.index_in_background): an earlier run's end
     # is in the same log, and a run that died says nothing more itself.
     watch = (f"It is done when the log ({log}) shows `{started.mark} done`; "
              f"if it shows `{started.mark} failed`, run it again with:  {command}")
     if not wait:
-        click.echo(f"Indexing {folder} in the background. {watch}")
+        _say(f"Indexing {folder} in the background. {watch}")
         return "building"
-    click.echo(f"Indexing {folder} ...")
+    _say(f"Indexing {folder} ...")
     lines: list[str] = []
     began = time.monotonic()
 
@@ -1290,10 +1295,10 @@ def _index_repo(repo, plan, wait: bool, new_backend: bool = False) -> str:
                                 registered_before=what == "resync")
     except KeyboardInterrupt:  # in the wait, or in the summary after it: the install is done either way
         _show_progress(None)
-        click.echo(("Stopped waiting: the index goes on in the background. " if code is None
-                    else "Stopped before the summary: the index has ended. ") + watch)
+        _say(("Stopped waiting: the index goes on in the background. " if code is None
+              else "Stopped before the summary: the index has ended. ") + watch)
         return "building"
-    click.echo(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {watch}")
+    _say(f"Still indexing after {_INDEX_WAIT_SECONDS} s: it goes on in the background. {watch}")
     return "building"
 
 
@@ -1331,11 +1336,11 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         # A run that printed its report names every failed language's error there, ahead of the totals
         # and of a last line that only points up to them. One that died before it ends with its error.
         errors = [line for line in lines if _REPORT_LANGUAGE_ERROR.match(line)]
-        click.echo(f"Indexing {folder} failed (exit code {code}). "
-                   f"{'What failed, from' if errors else 'The end of'} its log ({log}):", err=True)
+        _say(f"Indexing {folder} failed (exit code {code}). "
+             f"{'What failed, from' if errors else 'The end of'} its log ({log}):", err=True)
         for line in errors or lines[-3:]:
             click.echo(f"  {line}", err=True)
-        click.echo(again, err=True)
+        _say(again, err=True)
         return "failed"
     # By the folder that was indexed: from a linked worktree that is its main checkout (see
     # lifecycle.index_command), the folder the line before the wait named.
@@ -1343,12 +1348,12 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     missing = _missing_plugins(folder) if empty else []
     if missing:  # not installed by the index: auto-install is off, or it failed, or the run was a `sync`
         by_hand, _ = _install_by_hand(*map(_at_core_version, missing))
-        click.echo(f"Nothing was indexed in {name}: its files need a plugin that is not installed "
-                   f"({', '.join(missing)}). Install it yourself:  {by_hand}", err=True)
-        click.echo(again, err=True)
+        _say(f"Nothing was indexed in {name}: its files need a plugin that is not installed "
+             f"({', '.join(missing)}). Install it yourself:  {by_hand}", err=True)
+        _say(again, err=True)
     else:
-        click.echo(f"Nothing to index in {name}: no files in a language Auryn can read." if empty
-                   else _indexed_line(Path(folder), lines, seconds))
+        _say(f"Nothing to index in {name}: no files in a language Auryn can read." if empty
+             else _indexed_line(Path(folder), lines, seconds))
     # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
     # to), which it prints after its totals. An install that asked no question has not said it yet.
     totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
@@ -1356,7 +1361,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
         if line.startswith(("Resync on ", "(")):
             click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
-        click.echo(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
+        _say(f"Part of the index failed (exit code {code}): see {log}. {again}", err=True)
     return "failed" if missing else "empty" if empty else "ready"
 
 

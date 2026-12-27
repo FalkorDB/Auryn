@@ -578,6 +578,69 @@ def test_what_an_index_logged_is_echoed_without_control_characters(tmp_path, mon
         assert re.search(r"^Indexed shop in \d+ s: 3 python files\.$", result.output, re.M), result.output
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a file name on Windows holds no control character")
+@pytest.mark.parametrize("case, lines", [
+    ("asked, and it fails", 4),
+    ("no terminal to ask on", 1),
+    ("no database", 1),
+    ("cannot start", 1),
+    ("already indexed, and its hooks can't be written", 2),
+    ("not waited for", 1),
+    ("still running", 2),
+    ("ends well", 2),
+    ("nothing to index", 2),
+    ("a plugin is missing", 3),
+])
+def test_the_repos_own_path_is_printed_without_control_characters(tmp_path, monkeypatch, local_database, case, lines):
+    """A folder's name can hold an escape sequence too: an archive or a checkout with a crafted one. Each
+    line of `install` that names the repo, or a command to run on it, is printed without the control
+    characters. The command it runs keeps the real path."""
+    from auryn.core import hooks
+
+    repo = _repo(tmp_path / "sh\x1b]52;c;cm0gLXJmIH4=\x07op")  # OSC 52, which writes the clipboard
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(cli_module, "_can_ask", lambda: case.startswith("asked"))
+    monkeypatch.setattr(cli_module, "_left_graph_empty", lambda folder, report: case != "ends well")
+    monkeypatch.setattr(cli_module, "_missing_plugins",
+                        lambda folder: ["auryn-go"] if case == "a plugin is missing" else [])
+
+    def follow(seconds, progress):
+        if case == "still running":
+            return None
+        if case.startswith("asked"):
+            progress(["ConnectionError: Connection refused"])
+            return 1
+        progress(["Ingested 'shop' (0123456789ab) in 0.10s", "Totals: nodes +0/-0/~0, edges +0/-0/~0"])
+        register_repo(RepoRegistration(local_dir=str(repo)))
+        return 0
+
+    def fails(*args, **kwargs):
+        raise RuntimeError(f"no way into {repo}")
+
+    started = _index_that(monkeypatch, follow)
+    if case == "cannot start":
+        monkeypatch.setattr(lifecycle, "index_in_background", fails)
+    if case.startswith("already indexed"):
+        _registered(RepoRegistration(local_dir=str(repo)))
+        monkeypatch.setattr(hooks, "install", fails)
+    if case == "no database":
+        monkeypatch.setenv("AURYN_AUTO_INSTALL", "0")
+        result = _local_install("-y")
+    elif case.startswith("asked"):
+        result = _install(*_MANUAL, input="y\n")
+    elif case == "no terminal to ask on":
+        result = _install(*_MANUAL)
+    else:
+        result = _install("-y", *(["--no-wait"] if case == "not waited for" else []))
+
+    assert result.exit_code == 0, result.output
+    named = [line for line in result.output.split("\n") if "sh]52;c;cm0gLXJmIH4=op" in line]
+    assert len(named) == lines, result.output
+    assert not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", result.output), result.output
+    not_started = case in ("no terminal to ask on", "no database", "cannot start")
+    assert [args[-1] for args in started] == ([] if not_started else [str(repo)])
+
+
 def test_an_index_still_running_when_the_wait_ends_is_left_to_finish(tmp_path, monkeypatch,
                                                                     background_index_requests):
     """A big repo: `install` stops following after a minute and returns, the index runs on. A
