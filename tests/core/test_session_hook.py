@@ -362,14 +362,15 @@ def _powershell(command, **kw):
                           timeout=60, **kw)
 
 
-def test_copilots_hooks_succeed_even_when_auryn_is_gone():
+@pytest.mark.parametrize("folder, quoted", [("such dir", "such dir"), ("O\u2019Brien", "O\u2019\u2019Brien")])
+def test_copilots_hooks_succeed_even_when_auryn_is_gone(folder, quoted):
     # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
-    hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
+    hooks = session_hook.copilot_hooks([f"/no/{folder}/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
         proc = (_powershell(entry["powershell"]) if os.name == "nt" else
                 subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30))
         assert proc.returncode == 0
-        assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+        assert f"& '/no/{quoted}/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="needs PowerShell")

@@ -310,7 +310,7 @@ def copilot_hooks(server_command: list[str]) -> dict:
 
     def entry(args: tuple[str, ...], timeout: int) -> dict:
         cmd = hook_command(server_command, args + ("--agent", "copilot"))
-        quoted = " ".join("'" + a.replace("'", "''") + "'" for a in cmd)
+        quoted = " ".join(map(_powershell_quote, cmd))
         return {"type": "command", "timeoutSec": timeout, "bash": shlex.join(cmd) + " || true",
                 "powershell": f"try {{ & {quoted} }} catch {{ }}; exit 0"}
 
