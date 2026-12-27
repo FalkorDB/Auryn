@@ -493,7 +493,27 @@ def test_ai_naming_failures_answer_a_fixed_message(graph, falkordb_connection, m
 
 
 def test_an_unreachable_remote_is_named_without_its_credentials():
-    assert viewer_app._unreachable("https://user:tok_zz@example.com/a/b.git") == (
-        "couldn't reach 'https://example.com/a/b.git': the details are in the viewer's log")
-    assert viewer_app._unreachable("ssh://git@example.com/a.git").startswith("couldn't reach 'ssh://example.com/a.git'")
-    assert viewer_app._unreachable("/srv/repo").startswith("couldn't reach '/srv/repo'")
+    tail = ": the details are in the viewer's log"
+    for uri, shown in [
+        ("https://user:tok_zz@example.com/a/b.git", "'https://example.com/a/b.git'"),
+        ("https://example.com/a.git?access_token=tok_zz#frag_zz", "'https://example.com/a.git'"),
+        ("ssh://git@example.com/a.git", "'ssh://example.com/a.git'"),
+        ("private_user@example.com:a/b.git", "'example.com:a/b.git'"),
+        ("https://user:tok_zz@[broken/repo.git", "the project's remote"),  # doesn't parse: not shown
+        ("/srv/repo", "'/srv/repo'"),
+        ("C:\\repos\\a", "'C:\\repos\\a'"),
+    ]:
+        assert viewer_app._unreachable(uri) == f"couldn't reach {shown}{tail}", uri
+
+
+def test_a_logged_git_error_carries_no_credentials():
+    text = repr(RuntimeError("git fetch https://user:tok_zz@example.com/a.git?access_token=tok_zz&x=1 failed"))
+    assert "tok_zz" not in viewer_app._redacted(text) and "example.com/a.git" in viewer_app._redacted(text)
+
+
+def test_a_quoted_name_in_the_query_doesnt_pick_the_message(graph, falkordb_connection):
+    """A variable named `unknown function` is an undefined variable, whatever its name says."""
+    graph.query("CREATE (:Table {id: 'a'})")
+    client = create_app(falkordb_connection, "0.0.0.0").test_client()
+    resp = client.post(f"/api/graphs/{graph.name}/query", json={"cypher": "RETURN `unknown function`"})
+    assert resp.get_json() == {"error": "the query uses a variable it doesn't define"}

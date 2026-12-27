@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 import socket
 from urllib.parse import urlsplit, urlunsplit
 
@@ -68,14 +69,32 @@ def _binds_loopback(host: str) -> bool:
     return False
 
 
-def _unreachable(repo_uri: object) -> str:
-    """The answer for a repository git couldn't reach: its address without any credentials in it (an
-    `https://user:token@host/...` remote), and not git's own output, which goes to the server log."""
+def _remote_name(repo_uri: object) -> str:
+    """`repo_uri` as an error message may show it: without credentials -- an `https://user:token@host`
+    remote's user information, a `?access_token=` query or a fragment, an scp-style `user@host:path`'s
+    user -- and a value that doesn't parse not at all."""
     uri = str(repo_uri)
-    parts = urlsplit(uri)
-    if parts.scheme and "@" in parts.netloc:
-        uri = urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
-    return f"couldn't reach '{uri}': the details are in the viewer's log"
+    try:
+        parts = urlsplit(uri)
+    except ValueError:  # `https://[broken/repo.git`
+        return "the project's remote"
+    if len(parts.scheme) > 1:  # a URL (`C:\\repo` has a one-letter "scheme")
+        return f"'{urlunsplit((parts.scheme, parts.netloc.rsplit('@', 1)[-1], parts.path, '', ''))}'"
+    if m := _SCP_REMOTE.match(uri):
+        return f"'{m.group('rest')}'"
+    return f"'{uri}'"  # a local path
+
+
+def _unreachable(repo_uri: object) -> str:
+    """The answer for a repository git couldn't reach: its remote, without credentials, and not git's
+    own output, which goes to the server log."""
+    return f"couldn't reach {_remote_name(repo_uri)}: the details are in the viewer's log"
+
+
+def _redacted(text: str) -> str:
+    """`text` (an exception, for the server log) without the credentials a remote can carry."""
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    return _SECRET_PARAM.sub(r"\1=***", text)
 
 
 def _sync_blocker(project: dict) -> str | None:
@@ -137,6 +156,12 @@ _QUERY_ERRORS = (
 
 logger = logging.getLogger(__name__)
 
+_SCP_REMOTE = re.compile(r"^[^@/:\s]+@(?P<rest>[^/:\s]+:.*)$")
+_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s'\"]+@")
+_SECRET_PARAM = re.compile(r"((?:access_|private_|auth_)?token|password|passwd|secret|key|sig|signature)=[^&\s'\"#]+",
+                           re.IGNORECASE)
+_QUOTED = re.compile(r"'[^']*'|`[^`]*`")
+
 
 def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False,
                default_graph: str | None = None) -> Flask:
@@ -173,7 +198,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         said, so a query's author still learns what kind of mistake it was -- or a generic one."""
         # %r: the path is the visitor's, and a decoded line break in it would forge a log line
         logger.warning("%s %r: graph query failed: %r", request.method, request.path, e)
-        text = str(e).lower()
+        text = _QUOTED.sub("", str(e)).lower()  # the database's wording, not the query's own names
         for needle, message in _QUERY_ERRORS:
             if needle in text:
                 return message
@@ -182,7 +207,7 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
     def _logged(what: str, e: Exception) -> None:
         """`e`'s details to the server log, never to the client: an exception's text can carry paths,
         command lines and credentials."""
-        logger.warning("%s %r: %s: %r", request.method, request.path, what, e)
+        logger.warning("%s %r: %s: %s", request.method, request.path, what, _redacted(repr(e)))
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
