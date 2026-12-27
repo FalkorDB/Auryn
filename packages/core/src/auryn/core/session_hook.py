@@ -255,6 +255,13 @@ def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_A
     return base + list(event_args)
 
 
+def _powershell_quote(arg: str) -> str:
+    """`arg` as a PowerShell string. PowerShell ends one at a curly single quote too (a user named O\u2019Brien)."""
+    import re
+
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", arg) + "'"
+
+
 def _codex_command(cmd: list[str]) -> str:
     """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or cmd.exe:
     both take a plain path as it is, but neither runs one in single quotes, as shlex writes it."""
@@ -265,7 +272,7 @@ def _codex_command(cmd: list[str]) -> str:
         return shlex.join(cmd)
     program, *args = cmd
     if re.search(r"[^\w:\\/.~-]", program):  # a space, say: PowerShell's form
-        program = "& '" + program.replace("'", "''") + "'"
+        program = "& " + _powershell_quote(program)
     return " ".join([program, *args])
 
 
@@ -303,7 +310,7 @@ def copilot_hooks(server_command: list[str]) -> dict:
 
     def entry(args: tuple[str, ...], timeout: int) -> dict:
         cmd = hook_command(server_command, args + ("--agent", "copilot"))
-        quoted = " ".join("'" + a.replace("'", "''") + "'" for a in cmd)
+        quoted = " ".join(map(_powershell_quote, cmd))
         return {"type": "command", "timeoutSec": timeout, "bash": shlex.join(cmd) + " || true",
                 "powershell": f"try {{ & {quoted} }} catch {{ }}; exit 0"}
 
