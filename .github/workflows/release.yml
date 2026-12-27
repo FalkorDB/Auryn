@@ -26,6 +26,11 @@ name: release
 # and package.
 # Validate it with `agy plugin validate antigravity-plugin`.
 #
+# The GitHub Copilot plugin is version-pinned too. In the same PR, update `version` in
+# copilot-plugin/plugin.json and .github/plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the
+# plugin's mcp.json, com.github.copilot/hooks/hooks.json and README.md, and copy the skill from the release tag,
+# keeping its Copilot step 0 (`tool_search_tool`). tests/test_copilot_plugin.py checks it.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.

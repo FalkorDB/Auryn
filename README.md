@@ -93,6 +93,15 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+On GitHub Copilot and VS Code you can install the plugin instead. It also needs uv. See
+[copilot-plugin/README.md](copilot-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+copilot plugin marketplace add FalkorDB/Auryn
+copilot plugin install auryn@auryn
+```
+
 Google Antigravity users can install the plugin from an Auryn checkout with
 `agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
 from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
