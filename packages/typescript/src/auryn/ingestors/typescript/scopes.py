@@ -170,27 +170,31 @@ class FileScopes:
             self._pattern(d.child_by_field_name("name"), _module_value(value, self._text), names)
 
     def _pattern(self, node, source: tuple[str, str] | None, names: dict) -> None:
-        """Bind each name a declaration pattern introduces. `source` is the module value it takes apart."""
-        if node is None:
-            return
-        kind = node.type
-        if kind in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
-            whole = source is None or source[1] != WHOLE or kind != "shorthand_property_identifier_pattern"
-            names[self._text(node)] = (source or LOCAL) if whole else (source[0], self._text(node))
-        elif kind == "object_pattern":
-            for c in node.named_children:
-                target = c.child_by_field_name("left") if c.type == "object_assignment_pattern" else c
-                if target is not None and target.type == "pair_pattern":
-                    key = self._text(target.child_by_field_name("key")).strip("\"'")
-                    part = (source[0], key) if source is not None and source[1] == WHOLE else None
-                    self._pattern(target.child_by_field_name("value"), part, names)
-                else:
-                    self._pattern(target, source if source is not None and source[1] == WHOLE else None, names)
-        elif kind == "assignment_pattern":
-            self._pattern(node.child_by_field_name("left"), source, names)
-        elif kind in ("array_pattern", "rest_pattern"):
-            for c in node.named_children:
-                self._pattern(c, None, names)
+        """Bind each name a declaration pattern introduces. `source` is the module value it takes apart. A
+        stack, not recursion: a pattern can nest deeper than Python allows calls to."""
+        stack = [(node, source)]
+        while stack:
+            node, source = stack.pop()
+            if node is None:
+                continue
+            kind = node.type
+            whole = source if source is not None and source[1] == WHOLE else None
+            if kind == "shorthand_property_identifier_pattern" and whole is not None:
+                names[self._text(node)] = (whole[0], self._text(node))
+            elif kind in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
+                names[self._text(node)] = source or LOCAL
+            elif kind == "object_pattern":
+                for c in node.named_children:
+                    target = c.child_by_field_name("left") if c.type == "object_assignment_pattern" else c
+                    if target is not None and target.type == "pair_pattern":
+                        key = self._text(target.child_by_field_name("key")).strip("\"'")
+                        stack.append((target.child_by_field_name("value"), whole and (whole[0], key)))
+                    else:
+                        stack.append((target, whole))
+            elif kind == "assignment_pattern":
+                stack.append((node.child_by_field_name("left"), source))
+            elif kind in ("array_pattern", "rest_pattern"):
+                stack += [(c, None) for c in node.named_children]
 
     def _import(self, node, names: dict) -> None:
         clause = next((c for c in node.children if c.type in ("import_clause", "import_require_clause")), None)
