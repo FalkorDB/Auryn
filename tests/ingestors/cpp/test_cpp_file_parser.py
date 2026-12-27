@@ -407,7 +407,20 @@ def test_an_unnamed_array_parameter_keeps_its_size_and_has_no_name():
 
 
 def test_each_declarator_of_a_field_declaration_is_a_field_of_its_own_type():
-    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; };")
+    rf = _parse("struct S { Wide& first, &second; Wide* p, *q; static const int a = 1, b{2}; int c = 3; "
+                "int d = /* why */ 4; int e /* why */ = /* a */ /* b */ 5; };")
     assert [(f.name, f.type) for f in rf.types[0].fields] == [
         ("first", "Wide&"), ("second", "Wide&"), ("p", "Wide*"), ("q", "Wide*"),
-        ("a", "const int"), ("b", "const int"), ("c", "int")]
+        ("a", "const int"), ("b", "const int"), ("c", "int"), ("d", "int"), ("e", "int")]
+
+
+def test_an_array_parameter_has_one_type_however_it_is_spaced_or_named():
+    rf = _parse(
+        """
+        void f(void (*cb)(int [3], Wide *[2], Box<int>[2]), int [4], int (&)[5], int [2][3]);
+        void f(void (*cb)(int[3], Wide *[2], Box<int> [2]), int[4], int (&)[5], int[2][3]);
+        void f(void (*cb)(int values[3], Wide *w[2], Box<int> b[2]), int v[4], int (&r)[5], int m[2][3]) {}
+        """
+    )
+    assert {tuple(p.type for p in f.params) for f in rf.functions} == {
+        ("void (*)(int [3], Wide *[2], Box<int> [2])", "int [4]", "int (&)[5]", "int [2][3]")}

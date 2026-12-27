@@ -34,6 +34,7 @@ the descent helpers step through the `declarator` field (and the unlabelled chil
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -61,6 +62,8 @@ _DECL_WRAPPERS = {
 }
 # A parameter, also of a function type (`void (*)(int count)`).
 _PARAMETER_NODES = {"parameter_declaration", "optional_parameter_declaration", "variadic_parameter_declaration"}
+# An array's `[` after a type name: `int[3]`, `int [3]` and what a cut name leaves are written `int [3]`.
+_ARRAY_BRACKET_RE = re.compile(r"(?<=[\w>])\[(?!\[)")
 # Wrappers that hold ordinary declarations as children rather than being declarations
 # themselves -- header guards / feature #ifs and `extern "C"` blocks. We flatten them so a
 # guarded header (`#ifndef FOO_HPP ... #endif`, i.e. almost every real header) isn't lost.
@@ -270,12 +273,20 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             at = end
         piece += source[at:b]
         text = " ".join(piece.decode("utf-8", "replace").split()).strip().rstrip(";").strip()
+        text = _ARRAY_BRACKET_RE.sub(" [", text)
         for kw in ("static ", "mutable ", "inline ", "constexpr "):
             while text.startswith(kw):
                 text = text[len(kw):].strip()
         if ":" in text and "::" not in text:  # bitfield `int x : 3` -- keep type, drop width
             text = text.split(":", 1)[0].strip()
         return text
+
+    def code_before(node):
+        """The sibling before `node`, comments skipped (`= /* why */ 1`)."""
+        node = node.prev_sibling
+        while node.type == "comment":
+            node = node.prev_sibling
+        return node
 
     def type_end(param) -> int | None:
         """Where a parameter's type text ends when it has a default value: at the `=` (a direct child -- the
@@ -714,8 +725,9 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                         rt.methods.append(meth)
                 else:  # member variables: `Wide& first, &second;` declares two, each typed by its own declarator
                     decls = m.children_by_field_name("declarator")
-                    inits = [(v.prev_sibling.start_byte if v.prev_sibling.type == "=" else v.start_byte, v.end_byte)
-                             for v in m.children_by_field_name("default_value")]  # `= 1`, `{1}`: no type
+                    inits = [(before.start_byte if before.type == "=" else v.start_byte, v.end_byte)
+                             for v in m.children_by_field_name("default_value")  # `= 1`, `{1}`: no type
+                             for before in [code_before(v)]]
                     for i, d in enumerate(decls):
                         nnode = value_name_node(d)
                         fname = txt(nnode)
