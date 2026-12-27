@@ -198,6 +198,8 @@ def _ts_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, rem
     """Modules no edge ties to this change whose resolution it can alter. The others are found by the engine:
     whoever points at a declaration of a changed file, or imports the file."""
     emit_raws = [rf for rf in emit_raws if not _ts_is_broken(rf)]  # a broken file keeps its last good symbols
+    if not emit_raws and not removed_ids:
+        return set()
     return (_ts_relinked_importers(writer, proj_id, emit_raws, removed_ids)
             | _ts_name_lookup_files(writer, proj_id, emit_raws, removed_ids))
 
@@ -223,7 +225,7 @@ def _declared_in(writer: GraphWriter, mids: list[str]) -> resolution.GraphIndex:
     module = "MATCH (o:Module) WHERE o.id IN $ids "
     params = {"ids": mids}
     index.scripts = {mid for (mid,) in ro_rows_chunked(
-        writer, module + "AND o._is_script = true RETURN o.id", params, "ids")}
+        writer, module + "AND coalesce(o._is_script, true) RETURN o.id", params, "ids")}
     for name, nid, label in ro_rows_chunked(
             writer, module + "MATCH (o)-[:HAS_TYPE]->(t) WHERE t.namespace IS NULL "
             "RETURN t.name, t.id, CASE WHEN t:Class THEN 'Class' ELSE 'Type' END", params, "ids"):

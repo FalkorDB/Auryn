@@ -4,7 +4,7 @@ edge ties them to the changed file (their Module's `_resolution_refs`)."""
 import pytest
 
 from ._helpers import GitRepo, walk_and_assert
-from .test_typescript_call_scopes import _BUILD, _STORE, _assert_calls
+from .test_typescript_call_scopes import _BUILD, _STORE, _assert_calls, _assert_ran
 
 
 _GO = "export function go(x: any) { x.frob(1); }\n"
@@ -47,8 +47,10 @@ def _walk_versions(connection, tmp_path, base, versions):
     reports of the way there."""
     repo = GitRepo.init(tmp_path / "repo")
     refs = [repo.write(base).commit("base"), *(repo.write(v).commit(str(i)) for i, v in enumerate(versions))]
-    return walk_and_assert(connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
-                           label="TS versions")
+    reports = walk_and_assert(connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
+                              label="TS versions")
+    _assert_ran(reports)
+    return reports
 
 
 @pytest.mark.parametrize("base, versions", [
@@ -58,6 +60,17 @@ def _walk_versions(connection, tmp_path, base, versions):
     # a plain script, whose functions are global, becomes a module
     ({"a.js": "function go() { build(1); }\n", "b.js": "function build(d) {}\n"},
      [{"b.js": "function build(d) {}\nmodule.exports = build;\n"}]),
+    # one of two identical declarations goes: they are one node, so one candidate, before and after
+    ({"a.js": "function go() { build(1); }\n", "b.js": "function build(d) {}\nfunction build(d) {}\n"},
+     [{"b.js": "function build(d) {}\n"}]),
+    ({"a.ts": 'import { S } from "./all";\nexport function go(x) { x.frob(1); new S(); }\n',
+      "all.ts": 'export * from "./b";\n',
+      "b.ts": "export class S { constructor() {} frob(a) {} frob(a) {} }\ninterface T {}\ninterface T {}\n",
+      "c.ts": "export function use(t: T): T {}\n"},
+     [{"b.ts": "export class S { constructor() {} frob(a) {} }\ninterface T {}\n"}]),
+    # a second method of the name in the same class, before the one the class's own table keeps
+    ({"a.ts": "server.addService(desc, { put: B.prototype.frob });\n", "b.ts": "export class B { frob(b) {} }\n"},
+     [{"b.ts": "export class B { frob(a) {} frob(b) {} }\n"}]),
     # a global function appears
     ({"a.js": "function go() { build(1); }\n"}, [{"b.js": "function build(d) {}\n"}]),
     # the constructor of a class a barrel exports

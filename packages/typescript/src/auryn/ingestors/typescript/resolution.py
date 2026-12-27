@@ -287,8 +287,15 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
     """One file's raw (name -> id) contributions to the cross-file scope tables -- the per-file
     body of _build_scope, factored out so build_plan (streaming) can call it while loading each
     cached file one at a time. A namespace member goes to `ns_syms` (keyed by its module and
-    namespace) instead of the project-wide name tables; its class's methods are indexed as usual."""
+    namespace) instead of the project-wide name tables; its class's methods are indexed as usual. Declarations
+    sharing an id (a merged interface, a function written twice) are one node, so one candidate -- as in the
+    tables a resync reads back from the graph."""
+    seen: set[str] = set()
+
     def add(decl, label, nid, *tables):
+        if nid in seen:
+            return
+        seen.add(nid)
         if decl.namespace:
             ns_syms[(mid, decl.namespace, decl.name)].append((label, nid))
         else:
@@ -308,12 +315,12 @@ def _index_file(rf, mid, type_index, func_index, method_index, class_index, meth
             # `is_static` is the last declaration's. Key the node by that kind only, as the incremental seed
             # (read back from the graph) does -- else full and incremental would resolve differently.
             kind_of[meth_id] = (m.name, bool(m.is_static))
-            method_index[m.name].append(meth_id)
             arity = _params_arity(rf.dialect, ((p.name, p.optional, p.is_rest) for p in m.params))
             if arity is not None:
                 method_arity[meth_id] = arity
         for meth_id, key in kind_of.items():
             mmap[key] = meth_id
+            method_index[key[0]].append(meth_id)
     for it in rf.interfaces:
         iid = ids.interface_id(mid, ids.qualified(it))
         add(it, "Interface", iid, (type_index, ("Interface", iid)))
@@ -1133,16 +1140,18 @@ def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
     (METHOD_REF), and the rest changes whenever what a lookup of it answers can. Two versions of a file differ in
     the keys whose callers a resync has to look at again (`GraphIndex.declared_keys` reads the graph's)."""
     index = GraphIndex()
-    types, functions, method_index = defaultdict(list), defaultdict(list), defaultdict(list)
-    classes, methods_of_class = defaultdict(list), {}
+    types, functions, classes = defaultdict(list), defaultdict(list), defaultdict(list)
     for rf in files:
-        _index_file(rf, ids.module_id(proj_id, rf.path), types, functions, method_index, classes, methods_of_class,
-                    defaultdict(list), index.scripts, index.method_arity)
+        mid = ids.module_id(proj_id, rf.path)
+        _index_file(rf, mid, types, functions, defaultdict(list), classes, {}, defaultdict(list), index.scripts,
+                    index.method_arity)
+        for c in rf.classes:  # every method: the class's own table keeps one per name
+            cid = ids.class_id(mid, ids.qualified(c))
+            methods = {ids.method_id(cid, m.name, _param_names(m)): (m.name, bool(m.is_static)) for m in c.methods}
+            index.methods += [(cid, name, nid, is_static) for nid, (name, is_static) in methods.items()]
     index.types = [(name, label, nid) for name, hits in types.items() for label, nid in hits]
     index.functions = [(name, nid) for name, hits in functions.items() for nid in hits]
     index.classes = [(name, nid) for name, hits in classes.items() for nid in hits]
-    index.methods = [(cid, name, nid, static) for cid, ms in methods_of_class.items()
-                     for (name, static), nid in ms.items()]
     return index.declared_keys()
 
 
