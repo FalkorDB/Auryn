@@ -144,6 +144,9 @@ def test_an_index_file_passes_a_default_on(tmp_path, falkordb_connection, index)
     ("function start() {}\nmodule.exports = exports = start;\nmodule.exports.default = start;\n", True),
     ('module.exports = require("./c");\n', True),
     ("function start() {}\nfunction run() {}\nexports.default = run;\nmodule.exports = start;\n", True),  # replaces it
+    # `exports` is still the object `module.exports` replaced, so its `default` is no export
+    ("function start() {}\nfunction run() {}\nmodule.exports = start;\nexports.default = run;\n", True),
+    ("function start() {}\nfunction run() {}\nexports = module.exports = {};\nexports.default = start;\n", True),
     ("function run() {}\nmodule.exports = wrap(run);\nmodule.exports = {};\n", False),
     ("function run() {}\nmodule.exports = { run };\n", False),
     ("function run() {}\nmodule.exports = function () {};\n", False),

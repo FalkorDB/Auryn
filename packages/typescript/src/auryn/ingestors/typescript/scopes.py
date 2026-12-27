@@ -66,18 +66,21 @@ class FileScopes:
         constants: dict = {}
         if self.is_script:
             return out
+        detached = False  # `exports` no longer is the object `module.exports` is: it was set to another one
         for child in root.children:
             if child.type == "export_statement":
                 self._default_of(child, root, constants, out)
             elif child.type == "expression_statement":
-                value, targets = next(iter(child.named_children), None), []
+                value, lefts = next(iter(child.named_children), None), []
                 while value is not None and value.type == "assignment_expression":  # `exports = module.exports = f`
-                    left = value.child_by_field_name("left")
-                    if left.type == "member_expression":
-                        targets.append(_COMMONJS_EXPORTS.get(self._text(left)))
+                    lefts.append(self._text(value.child_by_field_name("left")))
                     value = value.child_by_field_name("right")
-                for target in filter(None, targets):
-                    self._add_default(target, value, root, constants, out)
+                if "module.exports" in lefts or "exports" in lefts:
+                    detached = "module.exports" not in lefts or "exports" not in lefts
+                for left in lefts:
+                    target = _COMMONJS_EXPORTS.get(left)
+                    if target is not None and not (detached and left == "exports.default"):
+                        self._add_default(target, value, root, constants, out)
         # a name with the separator `resolution.stored_defaults` puts between them couldn't be read back
         return {exported: value for exported, value in out.items() if "\x1f" not in exported + "".join(value)}
 
