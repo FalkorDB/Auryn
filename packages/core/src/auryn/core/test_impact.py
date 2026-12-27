@@ -4222,7 +4222,9 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
                 continue
             from_new = []  # its symbols are where the graph has them: it holds the new side
         hunks = asked.get(path, [])
-        starts = {s["lo"] for s in impact._file_symbols(graph, path)} | {d.lo for d in decls.get(path, ())}
+        # (holding the new side, the graph's lines need no moving: its functions and constants will do)
+        starts = ({s["lo"] for s in impact._file_symbols(graph, path)} if from_new else {s.lo for s in spans.get(path, ())}
+                  ) | {d.lo for d in decls.get(path, ())}
         # no hunks to the new side: the graph holds it, and the old side is the diff's own hunks back
         old = impact._Side(old_text.split("\n"), from_old if from_new else [h.reversed() for h in hunks], path, starts)
         new = impact._Side(lines, from_new, path, starts)
