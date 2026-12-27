@@ -47,6 +47,7 @@ _TOOLS_LOAD = "mcp__auryn__locate,mcp__auryn__related,mcp__auryn__get_entities"
 MAX_NUDGES_PER_SESSION = 2
 MAX_TRIES_PER_AGENT = 3
 TIME_BUDGET_S = 0.8
+LOCK_WAIT_S = 0.5
 _STATE_TTL_S = 3 * 24 * 3600
 
 _SEARCH_TOOLS = ("rg", "grep", "egrep", "fgrep", "ag", "ack", "find", "fd")
@@ -156,7 +157,18 @@ def _state_dir() -> Path:
 
 @contextlib.contextmanager
 def _locked(f):
-    """Hold an exclusive lock on the open file `f`, on native Windows too."""
+    """Hold an exclusive lock on the open file `f`, on native Windows too. Raises OSError when another
+    process keeps it for LOCK_WAIT_S: a search must not wait on a hint."""
+    def acquire(try_lock) -> None:
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                return try_lock()
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.01)
+
     try:
         import fcntl
     except ImportError:
@@ -171,14 +183,14 @@ def _locked(f):
             finally:
                 os.lseek(f.fileno(), at, os.SEEK_SET)
 
-        lock(msvcrt.LK_LOCK)
+        acquire(lambda: lock(msvcrt.LK_NBLCK))  # LK_LOCK sleeps a whole second between tries
         try:
             yield
             f.flush()  # written before the next one reads
         finally:
             lock(msvcrt.LK_UNLCK)
     else:
-        fcntl.flock(f, fcntl.LOCK_EX)  # held until the file is closed
+        acquire(lambda: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB))  # held until the file is closed
         yield
 
 
