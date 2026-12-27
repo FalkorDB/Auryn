@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from bisect import bisect
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -476,6 +477,8 @@ class _Side:
             # git pairs equal lines, also of two functions: the same line is under the same line
             if under and under[-1] not in self.held and not _CLOSES.match(text):
                 self.held.pop(i, None)
+        self._held_lines = sorted(self.held)
+        self._decorated: dict[int, int | None] = {}  # _declaration's answers
 
     def _within(self, line: int) -> list[int]:
         """`line`, the line it is indented under, the one that is under, ..."""
@@ -492,6 +495,15 @@ class _Side:
         opens = sum(text.count(c) for c in "([{") > sum(text.count(c) for c in ")]}")
         return opens or text.endswith("]" if "[" in self.mark else ")") or bool(re.fullmatch(r"@[\w.:]+", text))
 
+    def _declaration(self, start: int) -> int | None:
+        """The line of the declaration below the decorator that starts on line `start`."""
+        if start not in self._decorated:
+            depth = _depth(self.lines[start - 1])
+            self._decorated[start] = next(
+                (i for i in range(start + 1, len(self.lines) + 1) if not _NO_CODE.match(self.lines[i - 1])
+                 and _depth(self.lines[i - 1]) <= depth and not self._decorates(i)), None)
+        return self._decorated[start]
+
     def change(self, line: int):
         """Where the graph's version has the changed `line` (see _touches); None for nowhere. A line of
         a decorator is a change of the declaration below it. One that version doesn't have belongs to
@@ -499,17 +511,16 @@ class _Side:
         if line > len(self.lines) or not self.lines[line - 1].strip():
             return None
         if start := next((i for i in self._within(line) if self._decorates(i)), None):
-            depth = _depth(self.lines[start - 1])
-            line = next((i for i in range(start + 1, len(self.lines) + 1) if not _NO_CODE.match(self.lines[i - 1])
-                         and _depth(self.lines[i - 1]) <= depth and not self._decorates(i)), line)
+            line = self._declaration(start) or line
         within = self._within(line)
         if held := next((self.held[i] for i in within if i in self.held), None):
             return held, held
         if len(within) > 1:
             return None  # in a declaration that version doesn't have
-        above = next((self.held[i] for i in range(line, 0, -1) if i in self.held), 0)
-        below = next((self.held[i] for i in range(line, len(self.lines) + 1) if i in self.held), None)
-        return _Between(above, below) if below else None
+        at = bisect(self._held_lines, line)
+        if at == len(self._held_lines):
+            return None
+        return _Between(self.held[self._held_lines[at - 1]] if at else 0, self.held[self._held_lines[at]])
 
 
 def _translate(asked: list[_Hunk], old: _Side, new: _Side) -> list:
