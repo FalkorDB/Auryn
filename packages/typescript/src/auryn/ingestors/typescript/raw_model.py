@@ -85,12 +85,23 @@ class RawParameterized:
     line_end: int = 0
 
 
+FUNCTION_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
+"""tree-sitter node type -> RawFunction.kind for a function bound to a variable (`const f = () =>`,
+`const g = function () {}`). The parser reads the keys; the deep pass flags these kinds `is_function_value`."""
+
+
 @dataclass
 class RawFunction(RawParameterized):
     kind: str = "FUNCTION"  # "FUNCTION" (function decl) | "ARROW" | "FUNCTION_EXPR"
     is_exported: bool = False
     namespace: str = ""  # enclosing namespace path: "Ev.Inner" for a member of `namespace Ev { namespace Inner
     # {...} }`, "" at top level. Part of the node id (ids.qualified), never of `name`
+    name_line: int = 0  # 1-based line of the variable name for a `const f = () =>` / `= function` value -- where
+    # SCIP anchors its definition, which Prettier can put a line above the function (`const f =\n  async () =>`).
+    # 0 for a function declaration, whose name is inside its own span
+    declaration: str = "const"  # "const" | "let" | "var" for a function bound to a variable (meaningless for a
+    # declaration). Defaults to `const` so a cached parse from before this field keeps flagging its function values.
+    # Only a `const` always holds the function it was declared with: a `let` / `var` can be reassigned
 
 
 @dataclass

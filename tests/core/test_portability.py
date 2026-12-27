@@ -21,6 +21,49 @@ def test_export_produces_a_loadable_rdb(falkordb_connection, graph, tmp_path):
     assert dest.stat().st_size > 0
 
 
+def test_export_waits_for_a_background_save_the_server_is_running(tmp_path):
+    """The server refuses SAVE while its own background save runs: the export waits it out."""
+    class Conn:
+        def __init__(self):
+            self.calls = 0
+
+        def execute_command(self, *args):
+            if args[0] == "SAVE":
+                self.calls += 1
+                if self.calls < 3:
+                    raise Exception("Background save already in progress")
+                return "OK"
+            return [args[2], str(tmp_path) if args[2] == "dir" else "dump.rdb"]
+
+    conn = Conn()
+    (tmp_path / "dump.rdb").write_bytes(b"REDIS0011")
+    client = type("C", (), {"connection": conn})()
+    out = portability.export_graph(client, tmp_path / "out.rdb")
+    assert conn.calls == 3 and out.read_bytes() == b"REDIS0011"
+
+
+def test_export_gives_up_when_the_background_save_outlasts_the_wait():
+    class Conn:
+        calls = 0
+
+        def execute_command(self, *args):
+            Conn.calls += 1
+            raise Exception("Background save already in progress")
+
+    with pytest.raises(Exception, match="Background save already in progress"):
+        portability._save(Conn(), wait=0.25)
+    assert 1 < Conn.calls < 10  # it retried, then stopped at the deadline (0.1 s apart)
+
+
+def test_export_raises_other_save_errors(tmp_path):
+    class Conn:
+        def execute_command(self, *args):
+            raise Exception("MISCONF Errors writing to the RDB")
+
+    with pytest.raises(Exception, match="MISCONF"):
+        portability.export_graph(type("C", (), {"connection": Conn()})(), tmp_path / "out.rdb")
+
+
 def test_import_copies_a_valid_rdb_into_the_target_db_path(tmp_path):
     src = tmp_path / "src.rdb"
     src.write_bytes(b"REDIS0011" + b"\x00" * 32)

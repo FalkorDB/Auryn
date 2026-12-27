@@ -676,7 +676,6 @@ def _enrich_read(event: dict, file_path: str, ctx: GraphContext, cfg: HookConfig
     can't show you."""
     if not ctx.status().get("has_data"):
         return EnrichResult(reason="empty-graph")
-    from auryn.core import impact as impact_mod
 
     rel = _repo_relative(event, file_path) or file_path
     seen = _load_seen(event, cfg)

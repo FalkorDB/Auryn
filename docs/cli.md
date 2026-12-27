@@ -186,6 +186,7 @@ the tail (honouring install-wide/per-repo disables). `--deep off|inline|backgrou
 (default `off` = the fast freshness path) + connection options. `--if-registered` resyncs only
 what is registered with the `commit` trigger at the path or inside its work tree, and nothing
 otherwise — the form the git hooks run, so a linked worktree nobody ingested gets no graph.
+A sync keeps the `--include-*/--exclude-*` filters and dependency policy the repo's ingest recorded.
 
 ### `git-info sync [<path>]`
 For a repository verified as **public** on GitHub, collect all reachable commits, contributors, local
@@ -378,7 +379,19 @@ hash of its code with its own name masked out (`_body_hash`), and a resync that 
 re-attaches its marks and edges to the one new function with the same name (a signature change) or
 the same hash (a rename or move), renaming a test's runner ids to match. A rename together with an
 edit is a removed test and a new one. A test whose run failed keeps
-the coverage it had (a failed run stops early) and is selected again until it passes.
+the coverage it had (a failed run stops early) and is selected again until it passes. A test the
+recording saw (listed, ran or skipped) but found no function for in the graph is selected on every
+change (`no node in the graph`) until a recording finds its function.
+With `coverage collect` (pytest), code a test runs in a child process (a `multiprocessing` child, whatever its start
+method, or a Python started by `subprocess`) is recorded as the test's: each such process measures
+itself under the test that started it. A test that started a Python process whose coverage didn't
+come back (killed, started with `-E`, another Python's coverage.py) is selected on every change
+(`starts processes whose coverage wasn't recorded`) until a recording measures it whole. What a
+child runs while it imports modules is treated like the test run's own import-time code: a test
+covers the functions its child calls, not every function of the modules the child imports.
+A function a test compiles with `torch.jit.script` (a module's `forward`, its submodules', the
+functions they call) runs compiled, no Python line of it measured: the recording credits its body
+to the test (or case) that compiled it, also when TorchScript had compiled it before, for another test.
 
 `--order-check FILE` takes the same coverage from a second run in another test order; code whose
 covering tests change with the order is flagged. Setup shared by a class's or module's tests (a
@@ -424,6 +437,43 @@ four failures are still ingested) -- or pytest stops before every listed test ra
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
+**In shards.** A suite CI already splits across a matrix (a pytest marker, a set of files, a
+runner per job) is recorded the same way: each shard job runs `coverage collect --save DIR` (its own
+part, e.g. `PYTEST_ADDOPTS="-m slow"`), which writes what the run recorded to DIR and touches no
+graph. DIR holds standard files where a standard exists:
+
+- `coverage.db`: a coverage.py data file. It has one dynamic context per test id, holding the lines
+  the recording credits to that test: its own run, its fixtures' setup, its child processes, and the
+  import of its modules. Code run outside every test is under the empty context. Fixture code that
+  every test of the shard used is also under `|suite-fixture`; it counts as the whole suite's only
+  if every shard's tests used it. Paths are repository-relative. `coverage combine` and `coverage report --contexts` read it.
+- `junit.xml`: JUnit XML with a test suite per runner and a test case per test run. It gives the run's time when the test passed,
+  `<failure>` when it failed, and `<skipped>` when it was skipped.
+- `auryn-recording.json`: what no standard file holds. That is the tests the runners listed, the
+  commit, whether the checkout was clean, the runners, `--tests`/`--since`, the format version,
+  Auryn's per-test marks (`measured`, `unmeasured`, `unrecorded`, `skipped`), the tests recorded with
+  no line, and the run's errors. It is written last.
+
+Then one job, on the same commit, runs `coverage collect --merge DIR [--merge DIR...]` (a DIR may also
+hold one folder per shard, as downloaded artifacts are). It combines the coverage with coverage.py's
+own API, and writes the graph a single run of every shard's tests writes:
+
+- The suite is the union of the shards' lists, so a test no shard lists is no longer listed.
+- A test two shards ran keeps the coverage of both runs, is measured if either ran it, and failed if
+  either failed.
+- A parametrized test whose cases the shards split took the sum of its cases' times, as one run times
+  it. A case both shards ran counts once, with the longer run.
+
+The merge refuses, writing nothing to the graph:
+
+- a shard whose run failed (it is saved with its errors);
+- a folder without a finished recording (one a rerun left half-written included);
+- shards of different commits, or of another commit than the checkout.
+
+Shards run with `--tests` (and `--since`) re-record only those tests, as one `--tests` run does. The
+merge job needs every shard to have run (`needs:` in GitHub Actions), since a missing shard's tests
+would read as gone.
+
 `.auryn/tests.toml` names the runners itself, for harnesses no build file reveals:
 
 ```toml
@@ -438,6 +488,7 @@ jobs = 4
 timeout = 600
 always = ["tests/flow/test_fuzz*"]       # optional: test ids (fnmatch, from the repository's root) every `tests-for` selects
 docs = ["tests/test_docstrings.py"]      # optional: tests `tests-for` selects when a docstring or a comment changes
+tests = ["tests/flow/test_*.py"]         # optional: for a runner whose test ids are files, the files that are its tests
 ```
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
@@ -452,17 +503,35 @@ coverage ties them to it, and a change that only touches docstrings or comments 
 otherwise. `tests-for` adds them whenever a changed line that is not blank is a docstring or a
 whole-line comment, with code beside it or not. Read like `always`.
 
+`tests` is for a runner whose test ids are files (a Tcl suite run one file at a time): the files that
+are its tests, as patterns from the repository's root. No name marks such a file as a test, so a
+pull request's new one would be unknown until a recording saw it, and only the tests near it would
+run. `tests-for` selects each file the change adds or edits that a pattern matches: a new test file
+runs itself, and not its folder's other tests. A deleted one selects nothing in its place (it is
+reported in `removed_tests`). Nothing is run to find them, and it touches no other runner's tests.
+Read like `always`.
+
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
-no coverage has seen, the tests of a file whose module-level code changed, and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository), and every
+no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
+decorators and its non-literal default values and annotations count: they run at import -- but not
+those of a test, or a plain module-level function, that a change only inserts into a test module under
+a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
+nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
+can't fail. The new test is selected), and the tests under the
+folder of a changed config/data file (every test for one at the top of the repository; a Python file
+the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
+listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
-test id per line, or `--json` with each test's reasons; `--fail-on-uncovered` exits 2 when the change
+test id per line, or `--json` with each test's reasons and `durations`: the seconds the last
+recording measured for each test the run will run (every timed test on a full run), for a CI job to
+split the run across machines by time. A key is the whole test, without a parameter case (`test_x`
+for `test_x[1]`), with the time of all its cases. A test never timed is absent. `--fail-on-uncovered` exits 2 when the change
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
@@ -472,6 +541,47 @@ repositories, `--project` (default: the registered project, else the folder's na
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
+
+`--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
+library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
+(`auryn_test_files.txt`), for a CI job that runs the tests in the project's environment, without
+Auryn. Run pytest as usual, without the ids, and let the plugin keep the selected tests:
+
+```bash
+auryn tests-for --merge-base origin/main --pytest-plugin /tmp/sel > /dev/null && rc=0 || rc=$?
+if [ "$rc" -eq 3 ]; then pytest                         # the change needs every test
+elif [ "$rc" -ne 0 ]; then exit "$rc"
+elif [ -s /tmp/sel/auryn_tests.txt ]; then PYTHONPATH=/tmp/sel pytest -p auryn_select
+else echo "no test affected"; fi
+```
+
+Passing the ids themselves (`pytest <ids>`, `pytest @file`) stops pytest with "found no collectors"
+(exit 4) when two ids come from a module skipped at import in that job (`pytest.importorskip` of an
+optional dependency the recording environment had), and the rest of the list never runs. The plugin
+collects only the selected test files (others aren't imported) and deselects every collected test
+the selection doesn't list (reported as deselected), so such a module is reported as skipped. An
+id naming a parameter case keeps that case only (`f.py::test_x[1]`), an id without one every case
+of its test, a class, file or folder id every test in it; brackets in folder names and in cases
+are fine, and an id matches with `/` or `\` and from the repository's root or pytest's rootdir.
+
+With the plugin (or `--test-list`), a parametrized pytest test only some cases of which ran the
+changed code is selected by those cases: a change to one model of a model zoo runs that model's
+cases of each test, not every model's. The recording measures each case apart; the graph keeps,
+on each `COVERS` edge that not every case ran, which cases ran it. `auryn_cases.txt` lists the
+cases the recording measured of each test selected by case, and the plugin also runs any other case
+of such a test it collects: a case added since (a new model), one skipped when recorded, one whose
+id changes from run to run. With `--test-list` those are named instead. Without either, a test is
+selected whole, as nothing would run them. A change to the test itself, its parameter list, a
+fixture, code every case runs or code outside any function (a module runs once, under the first case importing it) selects every case; a case that failed last runs again alone, until a run of it passes. A `--test-list` turns this on only when it lists Python tests.
+`known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
+its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
+case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
+here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
+error or a failing test still fails. The ids never reach a command line, so thousands of them are
+fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
+the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
+is an error (exit 4). When every test must run (exit 3) the lists are empty. The
+FalkorDB/auryn-test-impact action exposes the folder as its `pytest-plugin-dir` output.
 
 `--test-list FILE` (`-` for stdin) is the runner's own list of its tests, taken in the environment
 that will run them: `pytest --collect-only -q`, `go test -list . ./...` (once per Go module),
@@ -485,7 +595,9 @@ tests are recognised by their names and files. An id the runner's list does not 
 
 A test the change removes -- deleted, or renamed (the new name is a new test) -- is reported
 (`removed_tests`: its id and the functions it ran) once the graph is resynced to the change, and
-the functions no test runs any more join `uncovered`, until coverage is next ingested.
+the functions no test runs any more join `uncovered`, until coverage is next ingested. A deleted
+test file selects nothing in its place; a deleted file that is no test (a helper, test data) still
+selects its folder's tests.
 
 ---
 
