@@ -53,6 +53,7 @@ class RawCall:
     `var x = new T(...)` / `var x = (T) y` gives "T"). None when the type isn't knowable from the
     declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable). For a
     `new` call, the created type as written when it is qualified (`Outer.Inner`, `p.Foo`), else None."""
+    args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown
 
 
 @dataclass
