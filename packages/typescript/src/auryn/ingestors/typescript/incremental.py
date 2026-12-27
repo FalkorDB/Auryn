@@ -148,7 +148,7 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     ).result_set:
         if not excluded(mid):
             index.module_by_key[posixpath.normpath(path)] = mid
-            if is_script:
+            if is_script is not False:  # None: written before this property, so a file that may be one
                 index.scripts.add(mid)
 
     if not name_list:
@@ -249,7 +249,7 @@ def _ts_relinked_importers(writer: GraphWriter, proj_id: str, emit_raws, removed
     if not removed and known == set(emitted):
         return set()
     lo, hi = _range(proj_id + "/")
-    modules = writer.ro_query("MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.id, m.path, m._unlinked_imports",
+    modules = writer.ro_query("MATCH (m:Module) WHERE m.id >= $lo AND m.id < $hi RETURN m.id, m.path, m._import_specs",
                               {"lo": lo, "hi": hi}).result_set
     before = {path for _mid, path, _specs in modules}
     gone = {path for mid, path, _specs in modules if mid in removed}

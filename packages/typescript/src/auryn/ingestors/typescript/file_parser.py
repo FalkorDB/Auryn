@@ -56,7 +56,7 @@ from auryn.ingestors.typescript.raw_model import (
     RawProperty,
     RawTypeAlias,
 )
-from auryn.ingestors.typescript.scopes import SCOPE_NODES, FileScopes
+from auryn.ingestors.typescript.scopes import LOCAL, SCOPE_NODES, FileScopes
 
 # Callee wrappers that are transparent to a call's target -- unwrapped so the inner identifier is the
 # recorded call site (what SCIP anchors its occurrence to): `(f)()`, `f!()`, `(f as T)()`,
@@ -473,24 +473,24 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
         return [(k, bindings[k]) for k in order], (target or None)
 
-    def _configured_client_vars() -> frozenset[str]:
-        """Names bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
-        `api.get(...)` counts as HTTP. Precise (only axios.create), so no false positive on any x.get()."""
-        names: set[str] = set()
-        for n in scopes.declarators:
-            name_node, value = field(n, "name"), field(n, "value")
-            if (name_node is not None and name_node.type == "identifier"
-                    and value is not None and value.type == "call_expression"):
-                callee = field(value, "function")
-                if (callee is not None and callee.type == "member_expression"
-                        and txt(field(callee, "object")) == "axios"
-                        and txt(field(callee, "property")) == "create"):
-                    names.add(txt(name_node))
-        return frozenset(names)
+    http_client_vars: set[str] = set()
 
-    scopes = FileScopes(tree.root_node, txt)
-    http_client_vars = _configured_client_vars()
-    rf.names, rf.is_script = scopes.module_names, scopes.is_script
+    def _configured_client_var(n) -> None:
+        """Note a name bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
+        `api.get(...)` counts as HTTP. Precise (only axios.create), so no false positive on any x.get()."""
+        name_node, value = field(n, "name"), field(n, "value")
+        if (name_node is not None and name_node.type == "identifier"
+                and value is not None and value.type == "call_expression"):
+            callee = field(value, "function")
+            if (callee is not None and callee.type == "member_expression"
+                    and txt(field(callee, "object")) == "axios"
+                    and txt(field(callee, "property")) == "create"):
+                http_client_vars.add(txt(name_node))
+
+    scopes = FileScopes(tree, txt, _configured_client_var)
+    rf.names = scopes.module_names
+    # Node reads a file with one of these suffixes as a module, whatever is in it
+    rf.is_script = scopes.is_script and not path_label.endswith((".mjs", ".cjs", ".mts", ".cts"))
 
     def scope_at(node):
         """The scope `node` is in (see scopes.FileScopes)."""
@@ -532,7 +532,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # Start from the body node itself, not its children: an expression-bodied arrow
         # (`() => make(s)`) has the call_expression *as* the body, so descending straight into
         # children would skip the outermost call.
-        scope = scope_at(body)
+        scope = outer = scope_at(body)
         stack: list = [body]  # nodes, and (scope,) where the subtree of one that opened a scope ends
         while stack:
             n = stack.pop()
@@ -567,11 +567,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         if not is_new and _is_http_idiom(nm, recv, http_client_vars):  # gate the arg walk (perf)
                             http_url, http_method = _http_request(n, nm)
                         handler_args, register_target = ([], None) if is_new else _handler_args(n)
+                        bound = scopes.lookup(scope, recv or nm)
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
                                            http_method=http_method, line=line, col=col,
                                            member_callee=callee is not None and callee.type == "member_expression",
                                            handler_args=handler_args, register_target=register_target,
-                                           arg_count=_arg_count(n), bound=scopes.lookup(scope, recv or nm)))
+                                           arg_count=_arg_count(n), bound=bound,
+                                           receiver_rebound=recv is not None and bound == LOCAL
+                                           and scopes.is_inner(scope, outer, recv)))
             elif node_type in _JSX_ELEMENTS:
                 tag = field(n, "name")
                 if _is_component_tag(tag):
