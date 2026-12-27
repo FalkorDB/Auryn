@@ -70,21 +70,35 @@ def test_other_projects_keep_their_calls_to_a_deleted_symbol(case, deleted, tmp_
                 [{"repo_a": sha, "repo_b": b_sha} for sha in (there, gone, back)], label=f"{case}, {deleted} deleted")
 
 
-def test_a_call_through_a_re_export_goes_back_to_the_name_it_used(tmp_path, falkordb_connection):
-    """`repo_a/__init__.py` re-exports `pay` from a module that goes: the call is to `repo_a.pay` again, and
-    no placeholder of the module's own `repo_a.impl.pay`, which nothing calls, is left."""
+@pytest.mark.parametrize("gone", [["repo_a/impl.py"], ["repo_a/impl.py", "repo_a/__init__.py"]], ids=["module", "package"])
+def test_a_call_through_a_re_export_goes_back_to_the_name_it_used(gone, tmp_path, falkordb_connection):
+    """`repo_a/__init__.py` re-exports `pay` from a module that goes, alone or with the package: the call is
+    to `repo_a.pay` again, never to `repo_a.impl.pay`, so it stays there when only the module comes back. A
+    direct call beside it keeps its own line."""
     a, b = GitRepo.init(tmp_path / "repo_a"), GitRepo.init(tmp_path / "repo_b")
-    b_sha = b.write({"repo_b/__init__.py": "",
-                     "repo_b/b.py": "from repo_a import pay\n\ndef go():\n    pay()\n"}).commit("b")
-    there = a.write({"repo_a/__init__.py": "from .impl import pay\n", "repo_a/impl.py": _FN}).commit("there")
-    (a.root / "repo_a/impl.py").unlink()
-    gone = a.commit("gone")
+    b_sha = b.write({"repo_b/__init__.py": "", "repo_b/b.py":
+                     "from repo_a import pay\nfrom repo_a.impl import pay as direct\n\ndef go():\n    pay()\n\n"
+                     "def both():\n    pay()\n    direct()\n"}).commit("b")
+    there = a.write({"README.md": "a\n", "repo_a/__init__.py": "from .impl import pay\n", "repo_a/impl.py": _FN}).commit("there")
+    for path in gone:
+        (a.root / path).unlink()
+    gone_sha = a.commit("gone")
+    module_only = a.write({"repo_a/__init__.py": "", "repo_a/impl.py": _FN}).commit("back, not re-exported")
+    impl, alias = "python://repo_a/module/repo_a.impl.func.pay()", "extern://python/repo_a::pay"
     graph = falkordb_connection.select_graph(f"reexport_{tmp_path.name}")
+
+    def sync(repo, name, sha):
+        ingest_repo(GraphWriter(graph), repo, sha, tmp_path / "cache", name)
+        return sorted(graph.ro_query("MATCH (c)-[e:CALLS]->(n) RETURN c.name, n.id, e.lines").result_set)
+
     try:
-        for repo, name, sha in ((b, "repo_b", b_sha), (a, "repo_a", there), (a, "repo_a", gone)):
-            ingest_repo(GraphWriter(graph), repo, sha, tmp_path / "cache", name)
-        assert graph.ro_query("MATCH (n:Function) WHERE n.id STARTS WITH 'extern://' OPTIONAL MATCH (c)-[:CALLS]->(n) "
-                              "RETURN n.id, n.qualified_name, n.module, c.name").result_set == [
-            ["extern://python/repo_a::pay", "repo_a.pay", "repo_a", "go"]]
+        sync(b, "repo_b", b_sha)
+        assert sync(a, "repo_a", there) == [["both", impl, [8, 9]], ["go", impl, [5]]]
+        direct = "extern://python/repo_a.impl::pay"
+        assert sync(a, "repo_a", gone_sha) == [["both", direct, [9]], ["both", alias, [8]], ["go", alias, [5]]]
+        assert graph.ro_query("MATCH (n:Function) WHERE n.id STARTS WITH 'extern://' RETURN n.qualified_name, n.module "
+                              "ORDER BY n.qualified_name").result_set == [["repo_a.impl.pay", "repo_a.impl"], ["repo_a.pay", "repo_a"]]
+        assert sync(a, "repo_a", module_only) == [["both", alias, [8]], ["both", impl, [9]], ["go", alias, [5]]]
+        assert sync(a, "repo_a", there) == [["both", impl, [8, 9]], ["go", impl, [5]]]
     finally:
         graph.delete()
