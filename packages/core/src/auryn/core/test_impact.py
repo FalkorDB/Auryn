@@ -1890,8 +1890,9 @@ class TestList:
                 self.suffixes.add(os.path.splitext(where)[1])
                 classes[node].add(rid)
         # a partial class is in each file declaring a part of it, not only the one naming its id
-        for cid, path in _rows(resolver.graph, "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:DEFINED_IN]->(f:File) "
-                                               "RETURN c.id, coalesce(f.path, f.file_path)", list(classes)):
+        graph = getattr(resolver, "graph", None)
+        for cid, path in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:DEFINED_IN]->(f:File) "
+                                      "RETURN c.id, coalesce(f.path, f.file_path)", list(classes)) if classes and graph else ():
             if path:
                 self.by_file[path] |= classes[cid]
 
