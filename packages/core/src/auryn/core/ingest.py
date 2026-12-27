@@ -1349,18 +1349,42 @@ def _autoinstall_missing(
 
     if not plugins.auto_install_enabled(auto_install):
         return languages, []
-    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
-    present_unclaimed = {
-        suffix
-        for suffix in plugins.PLUGIN_PACKAGES
-        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
-    }
+    present_unclaimed = _unclaimed_suffixes(source, target_sha, languages)
     pkgs = plugins.packages_for_suffixes(present_unclaimed)
     if not pkgs:
         return languages, []
     logger.info("Auto-install: source has unclaimed %s; installing %s", sorted(present_unclaimed), sorted(pkgs))
     installed = [pkg for pkg in sorted(pkgs) if plugins.install_plugin(pkg)]
     return (discover_git_languages() if installed else languages), installed
+
+
+def _unclaimed_suffixes(source: Source, target_sha: str, languages: dict[str, GitLanguage]) -> set[str]:
+    """The file types present in `source` that a catalog plugin reads and no installed language claims."""
+    from auryn.core import plugins
+
+    claimed = {suffix for lang in languages.values() for suffix in lang.file_suffixes}
+    return {
+        suffix
+        for suffix in plugins.PLUGIN_PACKAGES
+        if suffix not in claimed and source.list_files(target_sha, suffix, _UNSUPPORTED_SCAN_EXCLUDES)
+    }
+
+
+def missing_plugins(root) -> list[str]:
+    """The catalog packages that read files of the git work tree at `root` and are not installed: what
+    the last ingest of it left out, with auto-install off or after a failed one. It covers the files
+    that ingest did: the file filters and the dependency setting are the ones on record for the repo,
+    as in a `sync`. A file kept out on purpose needs no plugin."""
+    from auryn.core import plugins
+    from auryn.core.app_config import get_repo
+    from auryn.core.dep_policy import ingest_deps_override
+    from auryn.core.source_filter import SourceFilter
+
+    reg = get_repo(str(root))
+    file_filter = SourceFilter.build(**((reg.ingest_filters() or {}) if reg else {}))
+    with ingest_deps_override(reg.include_deps if reg else None):
+        unclaimed = _unclaimed_suffixes(WorkingTreeSource(root, file_filter=file_filter), "", discover_git_languages())
+    return sorted(plugins.packages_for_suffixes(unclaimed))
 
 
 def _scan_unsupported(source: Source, target_sha: str, claimed_suffixes: set[str]) -> list[dict]:

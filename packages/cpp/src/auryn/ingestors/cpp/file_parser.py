@@ -34,6 +34,7 @@ the descent helpers step through the `declarator` field (and the unlabelled chil
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -61,6 +62,8 @@ _DECL_WRAPPERS = {
 }
 # A parameter, also of a function type (`void (*)(int count)`).
 _PARAMETER_NODES = {"parameter_declaration", "optional_parameter_declaration", "variadic_parameter_declaration"}
+# An array's `[` after a type name: `int[3]`, `int [3]` and what a cut name leaves are written `int [3]`.
+_ARRAY_BRACKET_RE = re.compile(r"(?<=[\w>])\[(?!\[)")
 # Wrappers that hold ordinary declarations as children rather than being declarations
 # themselves -- header guards / feature #ifs and `extern "C"` blocks. We flatten them so a
 # guarded header (`#ifndef FOO_HPP ... #endif`, i.e. almost every real header) isn't lost.
@@ -201,6 +204,16 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             seen += 1
         return None
 
+    def points_to_function(fdecl) -> bool:
+        """Whether a function declarator declares a variable: the name's own part is a pointer, reference or
+        array (`(*cp)(int)`, `(&cb)(int)`), not a parameter list (`(f)(int)`, `(*getFn())(int)`)."""
+        while (inner := find_function_declarator(fdecl.child_by_field_name("declarator"))) is not None:
+            fdecl = inner
+        node = fdecl.child_by_field_name("declarator")
+        while node is not None and node.type == "parenthesized_declarator":
+            node = next((c for c in reversed(node.named_children) if c.type != "comment"), None)
+        return node is not None and node.type in ("pointer_declarator", "reference_declarator", "array_declarator")
+
     def value_name_node(decl):
         """The leaf name a parameter's or field's declarator declares, through every wrapper: `* p`,
         `& r`, `&&... pack`, `(*fn)(int)`, `(&arr)[3]`, `(Owner::*pm)(int)`. None when it is unnamed."""
@@ -270,12 +283,20 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
             at = end
         piece += source[at:b]
         text = " ".join(piece.decode("utf-8", "replace").split()).strip().rstrip(";").strip()
+        text = _ARRAY_BRACKET_RE.sub(" [", text)
         for kw in ("static ", "mutable ", "inline ", "constexpr "):
             while text.startswith(kw):
                 text = text[len(kw):].strip()
         if ":" in text and "::" not in text:  # bitfield `int x : 3` -- keep type, drop width
             text = text.split(":", 1)[0].strip()
         return text
+
+    def code_before(node):
+        """The sibling before `node`, comments skipped (`= /* why */ 1`)."""
+        node = node.prev_sibling
+        while node.type == "comment":
+            node = node.prev_sibling
+        return node
 
     def type_end(param) -> int | None:
         """Where a parameter's type text ends when it has a default value: at the `=` (a direct child -- the
@@ -663,7 +684,7 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
     def method_from_declarator(node, fdecl, class_name: str, kind_hint: str | None,
                                is_def: bool, usings: RawUsings = _NO_USINGS) -> RawMethod | None:
         name_node = fdecl.child_by_field_name("declarator")
-        leaf = name_node_of(name_node) if name_node is not None else None
+        leaf = declarator_shape(name_node)[0]  # also of `(f)(int)`
         if leaf is None:
             return None
         if leaf.type == "destructor_name":
@@ -706,27 +727,31 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
                     if meth is not None:
                         rt.methods.append(meth)
             elif m.type == "field_declaration":
-                decl = m.child_by_field_name("declarator")
-                fdecl = find_function_declarator(decl) if decl is not None else None
-                if fdecl is not None:  # a method declaration (`int f() const;`, `static int g();`)
-                    meth = method_from_declarator(m, fdecl, rt.name, "ORDINARY", is_def=False)
-                    if meth is not None:
-                        rt.methods.append(meth)
-                else:  # member variables: `Wide& first, &second;` declares two, each typed by its own declarator
-                    decls = m.children_by_field_name("declarator")
-                    inits = [(v.prev_sibling.start_byte if v.prev_sibling.type == "=" else v.start_byte, v.end_byte)
-                             for v in m.children_by_field_name("default_value")]  # `= 1`, `{1}`: no type
-                    for i, d in enumerate(decls):
-                        nnode = value_name_node(d)
-                        fname = txt(nnode)
-                        if not fname:
-                            continue
-                        skip = inits + ([(decls[0].start_byte, d.start_byte)] if i else [])
-                        if i + 1 < len(decls):
-                            skip.append((d.end_byte, decls[-1].end_byte))
-                        ls, le = lines(m)
-                        rt.fields.append(RawField(name=fname, type=written_type(m, nnode, skip=skip),
-                                                  is_static=is_static(m), line_start=ls, line_end=le))
+                # `Wide& first, &second;` declares two members, each typed by its own declarator
+                decls = m.children_by_field_name("declarator")
+                no_type = [(before.start_byte if before.type == "=" else v.start_byte, v.end_byte)
+                           for v in m.children_by_field_name("default_value")  # `= 1`, `{1}`
+                           for before in [code_before(v)]]
+                no_type += [(c.start_byte, c.end_byte) for c in m.children if c.type == "bitfield_clause"]
+                for i, d in enumerate(decls):
+                    if d.prev_sibling is not None and d.prev_sibling.type == "ERROR" and txt(d.prev_sibling) == ":":
+                        continue  # an unnamed bit-field: the grammar reads the width of `int : N` as a name
+                    fdecl = find_function_declarator(d)
+                    if fdecl is not None and not points_to_function(fdecl):  # `int f() const;`, `static int g();`
+                        meth = method_from_declarator(m, fdecl, rt.name, "ORDINARY", is_def=False)
+                        if meth is not None:
+                            rt.methods.append(meth)
+                        continue
+                    nnode = value_name_node(d)
+                    fname = txt(nnode)
+                    if not fname:
+                        continue
+                    skip = no_type + ([(decls[0].start_byte, d.start_byte)] if i else [])
+                    if i + 1 < len(decls):
+                        skip.append((d.end_byte, decls[-1].end_byte))
+                    ls, le = lines(m)
+                    rt.fields.append(RawField(name=fname, type=written_type(m, nnode, skip=skip),
+                                              is_static=is_static(m), line_start=ls, line_end=le))
             elif m.type == "declaration":  # ctor/dtor prototype (no return type)
                 decl = m.child_by_field_name("declarator")
                 fdecl = find_function_declarator(decl) if decl is not None else None

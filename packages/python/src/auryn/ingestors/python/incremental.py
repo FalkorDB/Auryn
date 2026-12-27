@@ -201,6 +201,72 @@ def _root_init_changed(changes: ChangeSet) -> bool:
             or any(root in pair for pair in changes.renamed))
 
 
+def _held_scopes(writer: GraphWriter, proj_id: str, changes: ChangeSet, present) -> list[tuple[str, str, str]]:
+    """(path, scope id, dotted path) the graph has for each file these changes move.
+
+    An `__init__.py` that comes or goes moves files that didn't change: they get another dotted name
+    (`src/u/e.py` is `u.e` in a package and `src.u.e` without), or keep it in another containing package. A
+    node names one file only, though every file of its dotted name wrote it, so the files are found by
+    placing each one under the package dirs the graph was built with.
+
+    A changed file is also looked up by its stored path, and so are the files sharing its scope: one that
+    couldn't be written there when it moved, as it or another of them didn't parse, is still under its old
+    scope."""
+    changed = {*changes.present_paths(), *changes.removed_paths()}
+    inits = {p for p in changed if ids.is_package_init(p)}
+    dirs = ids.package_dirs_from_paths(present)
+    scope_ids = {p: _scope_id(proj_id, p, dirs) for p in {*present, *changed}}
+    touched = {scope_ids[p] for p in changed}
+    looked_up = {p for p, sid in scope_ids.items() if inits or sid in touched}
+    stored: dict[str, tuple[str, str]] = {}  # scope id -> (path, dotted)
+    for label, scope_id_of in (("Module", ids.module_id), ("Package", ids.package_id)):
+        lo, hi = _range(scope_id_of(proj_id, ""))
+        rows = ro_rows_chunked(
+            writer, f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi AND ($all OR n.file_path IN $paths) "
+                    "RETURN n.id, n.file_path, n.dotted_path",
+            {"lo": lo, "hi": hi, "all": bool(inits), "paths": [] if inits else sorted(looked_up)}, "paths")
+        stored |= {sid: (path, dotted) for sid, path, dotted in rows
+                   if sid == scope_id_of(proj_id, dotted)}  # not a project whose name continues this id
+    held = {(path, sid, dotted) for sid, (path, dotted) in stored.items()
+            if path in looked_up and scope_ids[path] != sid}
+    if not inits:
+        return sorted(held)
+
+    # Which of the folders were packages when the graph was built. The change set can't tell: the
+    # working-tree route reports an added file as modified, and a deleted one on every save until the commit.
+    stored_at = {path: sid for sid, (path, _) in stored.items()}
+    came = ids.package_dirs_from_paths(p for p in inits if p in present and p not in stored_at)
+    removed = [p for p in inits if p not in present]
+    # Removed with the package above it, or on its own: the latter also when that one went in an earlier save.
+    went = ids.package_dirs_from_paths(
+        p for p in removed
+        if p in stored_at or any(_scope_id(proj_id, p, dirs | ids.package_dirs_from_paths(gone)) in stored
+                                 for gone in (removed, [p])))
+    old_dirs = (dirs - came) | went
+    if old_dirs == dirs:
+        return sorted(held)
+    old_place, new_place = _placing(old_dirs), _placing(dirs)
+    for path in {*present, *changed}:
+        old_id = _scope_id(proj_id, path, old_dirs)
+        if stored_at.get(path, old_id) != old_id:
+            continue  # the graph names this file, elsewhere: it was waiting there for a file to parse
+        if (path not in changed or old_id in stored) and old_place(path) != new_place(path):
+            held.add((path, old_id, ids.dotted_module_path(path, old_dirs)))
+    return sorted(held)
+
+
+def _placing(package_dirs: frozenset[str]):
+    """path -> (its dotted name, the package containing it), as resolution._Index.container_package has it."""
+    packages = {ids.dotted_module_path(f"{d}/__init__.py", package_dirs) for d in package_dirs if d}
+
+    def place(path: str) -> tuple[str, str | None]:
+        dotted = ids.dotted_module_path(path, package_dirs)
+        parts = dotted.split(".")
+        above = (".".join(parts[:i]) for i in range(len(parts) - 1, 0, -1))
+        return dotted, next((c for c in above if c in packages), None)
+    return place
+
+
 def _value_ref_callers(writer: GraphWriter, proj_id: str, raws, _removed_scope_ids) -> set[str]:
     """The nodes handing on, as a value, a function the emit set adds, or one its module stops rebinding.
     Until then such a name leaves no edge and no placeholder to follow (resolution._resolve_reference),
@@ -329,6 +395,7 @@ PYTHON_SPEC = ScopedSpec(
     scope_key_for_path=ids.dotted_module_path,
     parse=parse_module,
     build_path_context=ids.package_dirs_from_paths,
+    held_scopes=_held_scopes,
     is_broken=lambda m: not m.parse_ok,  # ast raised SyntaxError -> keep last-good
     referenced_names=_python_referenced_names,
     read_index=read_graph_index,
