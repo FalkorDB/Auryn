@@ -36,7 +36,16 @@ from dataclasses import dataclass, field
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.cpp import ids
-from auryn.ingestors.cpp.raw_model import ANCHOR, RawCall, RawFile, RawFunction, RawMethod, RawType, RawUsings
+from auryn.ingestors.cpp.raw_model import (
+    ANCHOR,
+    ArgRange,
+    RawCall,
+    RawFile,
+    RawFunction,
+    RawMethod,
+    RawType,
+    RawUsings,
+)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Type tokens that are never a project type -- C++ primitives/keywords appearing in type text.
@@ -123,6 +132,9 @@ class _FuncStub:
     `_pick_function`/call resolution reads it (only .function_id/.namespace)."""
     function_id: str
     namespace: str
+    takes: ArgRange | None = None
+    """Set for a declaration the linker folded into this definition (`f(bool)` and `f(const bool)` have two ids):
+    parsed, it is a candidate of its own, with the arguments it takes."""
 
 
 @dataclass
@@ -141,6 +153,7 @@ class CppGraphIndex:
     defined_type_ids: frozenset = frozenset()
     namespace_ids: frozenset = frozenset()  # namespaces a surviving file declares a type / function in
     defined_function_ids: frozenset = frozenset()
+    takes: dict = field(default_factory=dict)  # callable id -> ArgRange, by the surviving files' declarations
 
 
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
@@ -154,9 +167,9 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     # DEFINES an entity (`True`, class body / method or function body) emits File-DEFINES; one that only
     # DECLARES it (`False`, forward decl / in-class method decl whose body is out-of-line / prototype)
     # emits File-DECLARES. Namespaces have no decl/def split -> a plain set of contributing files.
-    type_prov: dict[str, tuple[str, dict[str, bool]]] = {}
-    method_prov: dict[str, tuple[str, dict[str, bool]]] = {}
-    func_prov: dict[str, tuple[str, dict[str, bool]]] = {}
+    type_prov: _Provenance = {}
+    method_prov: _Provenance = {}
+    func_prov: _Provenance = {}
     ns_prov: dict[str, set[str]] = defaultdict(set)
 
     def note_ns(ns: str, fid: str) -> None:
@@ -191,7 +204,7 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         # In-class method declarations/inline-definitions are provenanced to the type's file.
         for m in e.raw_type.methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.params])
-            _note(method_prov, mid, "Method", e.file_id, m.is_definition)
+            _note(method_prov, mid, "Method", e.file_id, m.is_definition, m.takes)
 
     # Wire out-of-line member definitions back to their owning class (or degrade to free fns).
     known_ns = set(ns_prov)  # namespaces the project's types and functions declare (`owner_function`)
@@ -204,7 +217,7 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
             if owner is not None:
                 defs_by_type[owner.type_id].append((file_ids[rf.path], md))
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
-                _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
+                _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition, md.takes)
             else:  # e.g. `int myns::helper()` -- a namespace-qualified free function definition
                 fn, key = owner_function(md, type_index, project_id, known_ns)
                 owner_keys.setdefault(_make_func_rec(fn, project_id).function_id, set()).add(key)
@@ -229,11 +242,11 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         for fn in rf.functions:
             fr = _make_func_rec(fn, project_id)
             func_recs.append(fr)
-            _note(func_prov, fr.function_id, "Function", file_ids[rf.path], fn.is_definition)
+            _note(func_prov, fr.function_id, "Function", file_ids[rf.path], fn.is_definition, fn.takes)
     for path, fn in extra_functions:
         fr = _make_func_rec(fn, project_id)
         func_recs.append(fr)
-        _note(func_prov, fr.function_id, "Function", file_ids[path], fn.is_definition)
+        _note(func_prov, fr.function_id, "Function", file_ids[path], fn.is_definition, fn.takes)
     # Deduplicate free functions sharing an id (a prototype + its definition), definition wins.
     fr_by_id: dict[str, _FuncRec] = {}
     for fr in func_recs:
@@ -247,7 +260,8 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
         function_index[fr.raw.name].append(fr)
 
     type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
-                                                         method_index, function_index)
+                                                         method_index, function_index,
+                                                         _arguments_taken({}, method_prov, func_prov))
     for fid, keys in owner_keys.items():
         refs.setdefault(fid, set()).update(keys)
 
@@ -363,9 +377,9 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
     definition) -- mirrors C."""
     emit_raws = sorted(emit_raws, key=lambda rf: _norm(rf.path))  # same stable order as resolve() (winner determinism)
     file_ids = {rf.path: ids.file_id(project_id, rf.path) for rf in emit_raws}
-    type_prov: dict[str, tuple[str, dict[str, bool]]] = {}
-    method_prov: dict[str, tuple[str, dict[str, bool]]] = {}
-    func_prov: dict[str, tuple[str, dict[str, bool]]] = {}
+    type_prov: _Provenance = {}
+    method_prov: _Provenance = {}
+    func_prov: _Provenance = {}
     ns_prov: dict[str, set[str]] = defaultdict(set)
     namespaces_seen: set[str] = set()
 
@@ -403,7 +417,7 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
         _note(type_prov, e.type_id, e.kind, e.file_id, e.raw_type.is_definition)
         for m in e.raw_type.methods:
             mid = ids.method_id(e.type_id, m.name, [p.type for p in m.params])
-            _note(method_prov, mid, "Method", e.file_id, m.is_definition)
+            _note(method_prov, mid, "Method", e.file_id, m.is_definition, m.takes)
 
     # Wire out-of-line member defs to their owning type via the MERGED index (so an emit .cc's method
     # def binds to a type whether the class body is in the emit set or seeded).
@@ -417,7 +431,7 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
             if owner is not None:
                 defs_by_type[owner.type_id].append((file_ids[rf.path], md))
                 mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
-                _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition)
+                _note(method_prov, mid, "Method", file_ids[rf.path], md.is_definition, md.takes)
             else:
                 fn, key = owner_function(md, type_index, project_id, known_ns)
                 owner_keys.setdefault(_make_func_rec(fn, project_id).function_id, set()).add(key)
@@ -446,11 +460,11 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
         for fn in rf.functions:
             fr = _make_func_rec(fn, project_id)
             func_recs.append(fr)
-            _note(func_prov, fr.function_id, "Function", file_ids[rf.path], fn.is_definition)
+            _note(func_prov, fr.function_id, "Function", file_ids[rf.path], fn.is_definition, fn.takes)
     for path, fn in extra_functions:
         fr = _make_func_rec(fn, project_id)
         func_recs.append(fr)
-        _note(func_prov, fr.function_id, "Function", file_ids[path], fn.is_definition)
+        _note(func_prov, fr.function_id, "Function", file_ids[path], fn.is_definition, fn.takes)
     fr_by_id: dict[str, _FuncRec] = {}
     for fr in func_recs:
         prev = fr_by_id.get(fr.function_id)
@@ -463,7 +477,9 @@ def resolve_incremental(emit_raws: list[RawFile], project_id: str, index: CppGra
         function_index[fr.raw.name].append(fr)
 
     type_calls, fn_calls, refs = _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index,
-                                                         method_index, function_index, index.defined_function_ids)
+                                                         method_index, function_index,
+                                                         _arguments_taken(index.takes, method_prov, func_prov),
+                                                         index.defined_function_ids)
     for fid, keys in owner_keys.items():
         refs.setdefault(fid, set()).update(keys)
 
@@ -820,6 +836,25 @@ def _emit_function_depends_on(fr: _FuncRec, type_index) -> Iterator[GraphEdge]:
     yield from _depends_on("Function", fr.function_id, names, fr.namespace, None, type_index)
 
 
+def _taking(candidates: list, call: RawCall, ctx: _CallCtx) -> list:
+    """The candidates that take as many arguments as `call` passes; all when that isn't known. When none does, the
+    definitions with MORE parameters whose header Auryn didn't read: it may give the rest a default."""
+    if call.args is None:
+        return candidates
+    fits, defaulted = [], []
+    for c in candidates:
+        fewest, most = (ctx.takes[c.method_id] if isinstance(c, _MethodIndexEntry)
+                        else getattr(c, "takes", None) or ctx.takes[c.function_id])
+        if most is not None and call.args > most:
+            continue
+        needed = fewest if fewest is not None else most or 0
+        if call.args >= needed:
+            fits.append(c)
+        elif fewest is None:
+            defaulted.append(c)
+    return fits or defaulted
+
+
 def _pick_method(candidates: list[_MethodIndexEntry]) -> str:
     return sorted(candidates, key=lambda c: c.method_id)[0].method_id
 
@@ -1012,6 +1047,7 @@ class _CallCtx:
     field_types: dict  # field name -> declared type text (the enclosing class's fields)
     generics: frozenset  # template parameters in scope (never a class to call into)
     usings: RawUsings | None  # the callable's own lookup context (a body `using` rides on its calls)
+    takes: dict  # callable id -> the arguments it takes (`_arguments_taken`), for every project callable
     field_usings: RawUsings | None = None  # the context the class body -- so its fields' types -- was written in
     field_generics: frozenset = frozenset()  # the CLASS's template parameters (a field's type isn't the method's)
     scope_path: list | None = None  # lowercased namespace + enclosing-class path a qualified name is relative to
@@ -1049,7 +1085,7 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
                 return _NO_TARGET
         target = _project_type(static, ctx.namespace, type_index, ctx.scope_path, deps)
         if target is not None:
-            return _constructor(target, method_index, deps)
+            return _constructor(target, call, ctx, method_index, deps)
         if _ambiguous(static, type_index):
             return _NO_TARGET
         bare = _extern_name(static)
@@ -1060,7 +1096,7 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         qualifier = _canonical_type(_written_callee(call), usings, ctx.generics).rsplit("::", 1)[0]
         if qualifier.split("::")[0] in ctx.generics:
             return _NO_TARGET  # a dependent `T::m()`: no class to bind, and no free function either
-        return _resolve_qualified(qualifier, call.name, ctx, type_index, method_index, function_index, deps)
+        return _resolve_qualified(qualifier, call, ctx, type_index, method_index, function_index, deps)
 
     if call.receiver_type is not None or (call.receiver is not None and call.receiver != "this"):
         if call.receiver_type is not None:
@@ -1082,7 +1118,7 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         if call.type_guess and not _initializer_constructs(call, target, ctx, type_index, method_index,
                                                           function_index, deps):
             return None  # `auto x = Widget(1)` calls a function named Widget: x's type is unknown
-        matches = [c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id]
+        matches = _taking([c for c in method_index.get(call.name, []) if c.owner_type_id == target.type_id], call, ctx)
         if matches:
             return "Method", _pick_method(matches), {"receiver_type": target.name}
         return None  # a project type without this member (inherited, or dangling): no edge, as Java
@@ -1092,22 +1128,24 @@ def _resolve_call(call: RawCall, ctx: _CallCtx, type_index, method_index: dict[s
         return _NO_TARGET  # `T()` of a template parameter: a dependent construction, no class to bind
     if ctx.current_type_id is not None:
         same = [c for c in method_index.get(call.name, []) if c.owner_type_id == ctx.current_type_id]
-        if same:
-            return "Method", _pick_method(same), {}
+        if same:  # it hides any function of that name, even when none of its overloads fits
+            fits = _taking(same, call, ctx)
+            return ("Method", _pick_method(fits), {}) if fits else _NO_TARGET
     if call.receiver == "this":
         return _NO_TARGET  # `this->m()` the class doesn't declare (inherited): never a free function
-    fns = function_index.get(call.name)
-    if fns:
-        return "Function", _pick_function(fns, ctx.namespace), {}
+    fns = function_index.get(call.name, [])
+    fits = _taking(fns, call, ctx)
+    if fits:
+        return "Function", _pick_function(fits, ctx.namespace), {}
     target = _project_type(_canonical_type(call.name, usings, ctx.generics), ctx.namespace, type_index,
                            ctx.scope_path, deps)
     if target is not None:  # `Foo(..)`: a temporary of a project class
         _depend_name(deps, call.name)
-        return _constructor(target, method_index, deps)
+        return _constructor(target, call, ctx, method_index, deps)
     if _ambiguous(_canonical_type(call.name, usings, ctx.generics), type_index):
         _depend_name(deps, call.name)
         return _NO_TARGET
-    return None
+    return _misfit(call.name, deps) if fns else None
 
 
 def _ambiguous(name: str, type_index) -> bool:
@@ -1116,7 +1154,15 @@ def _ambiguous(name: str, type_index) -> bool:
     return "::" not in name and bool(type_index.get(name))
 
 
-def _resolve_qualified(qualifier: str, name: str, ctx: _CallCtx, type_index, method_index, function_index,
+def _misfit(name: str, deps: dict | None):
+    """A call to a project function `name`, none of whose overloads takes its arguments: no edge, and no
+    `extern://` placeholder either -- its key is the function's own, so the linker would link the two."""
+    if deps is not None:
+        deps.setdefault(misfit_name_key(name), "")
+    return _NO_TARGET
+
+
+def _resolve_qualified(qualifier: str, call: RawCall, ctx: _CallCtx, type_index, method_index, function_index,
                        deps: dict | None):
     """A `Q::name(..)` call: `Q` looked up from the caller's scopes innermost first (`_lookup_heads`); the first
     scope holding a class `Q` or a namespace `Q` decides. A class -> its method `name`, else its nested type's
@@ -1124,6 +1170,7 @@ def _resolve_qualified(qualifier: str, name: str, ctx: _CallCtx, type_index, met
     namespace -> its free function `name`, else the constructor of its class `name` (`ns::Foo(..)`). Never a
     same-named function or class elsewhere: found nowhere, the call names its `extern://` placeholder. A class
     `Q` entering the project at a nearer scope takes the call over (`type_name_key`)."""
+    name, misfit = call.name, False
     scope_path = ctx.scope_path
     if scope_path is None:
         scope_path = [p.lower() for p in ctx.namespace.split("::") if p]
@@ -1142,21 +1189,23 @@ def _resolve_qualified(qualifier: str, name: str, ctx: _CallCtx, type_index, met
         if cls:
             target = sorted(cls, key=lambda m: m.type_id)[0]
             _depend(deps, target)
-            matches = [c for c in method_index.get(name, []) if c.owner_type_id == target.type_id]
+            matches = _taking([c for c in method_index.get(name, []) if c.owner_type_id == target.type_id], call, ctx)
             if matches:
                 return "Method", _pick_method(matches), {"receiver_type": target.name}
             nested = [t for t in named_types if _type_path(t) == head + q]
             if nested:
-                return _constructor(sorted(nested, key=lambda m: m.type_id)[0], method_index, deps)
+                return _constructor(sorted(nested, key=lambda m: m.type_id)[0], call, ctx, method_index, deps)
             return _NO_TARGET
         hit = [f for f in fns if [p.lower() for p in f.namespace.split("::") if p] == head + q]
+        misfit = misfit or bool(hit)
+        hit = _taking(hit, call, ctx)
         if hit:
             return "Function", sorted(hit, key=lambda f: f.function_id)[0].function_id, {}
         ctor = [t for t in named_types if _type_path(t) == head + q]
         if ctor:
             _depend_name(deps, name)
-            return _constructor(sorted(ctor, key=lambda m: m.type_id)[0], method_index, deps)
-    return None
+            return _constructor(sorted(ctor, key=lambda m: m.type_id)[0], call, ctx, method_index, deps)
+    return _misfit(name, deps) if misfit else None
 
 
 def _initializer_constructs(call: RawCall, target, ctx: _CallCtx, type_index, method_index, function_index,
@@ -1189,6 +1238,12 @@ def type_name_key(name: str) -> str:
     return f"type-name:{name}"
 
 
+def misfit_name_key(name: str) -> str:
+    """The resolution key of a call to a project function `name` that no overload takes: it binds one once an
+    overload is added or takes other arguments, and names a placeholder once the last one is gone."""
+    return f"misfit-call:{name}"
+
+
 def _depend_name(deps: dict | None, name: str) -> None:
     if deps is not None:
         deps.setdefault(constructor_name_key(name), "")
@@ -1209,12 +1264,16 @@ def _depend(deps: dict | None, target) -> None:
 _NO_TARGET = ("none", "", {})
 
 
-def _constructor(target, method_index, deps: dict | None):
-    """The CALLS hit for constructing project type `target`: its constructor, or _NO_TARGET for an implicit one."""
+def _constructor(target, call: RawCall, ctx: _CallCtx, method_index, deps: dict | None):
+    """The CALLS hit for constructing project type `target`: its constructor that takes the arguments (a braced
+    list may be one argument, an `std::initializer_list`), or _NO_TARGET for an implicit one (a copy)."""
     _depend(deps, target)
     ctors = [c for c in method_index.get(target.name, [])
              if c.owner_type_id == target.type_id and c.kind == "CONSTRUCTOR"]
-    return ("Method", _pick_method(ctors), {}) if ctors else _NO_TARGET
+    fits = _taking(ctors, call, ctx)
+    if call.is_braced and call.args:  # (`Foo{}` is the default constructor)
+        fits = fits + [c for c in ctors if "initializer_list<" in c.method_id]
+    return ("Method", _pick_method(fits), {}) if fits else _NO_TARGET
 
 
 def _type_generics(e, by_id: dict) -> frozenset:
@@ -1227,20 +1286,20 @@ def _type_generics(e, by_id: dict) -> frozenset:
     return frozenset(out)
 
 
-def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, method_index, function_index,
+def _emit_calls_for_type(e: _Entry, methods: list[_MethodRec], type_index, method_index, function_index, takes: dict,
                          externs: set[str], type_generics: frozenset, refs: dict) -> Iterator[GraphNode | GraphEdge]:
     field_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     for r in methods:
         ctx = _CallCtx(e.namespace, e.type_id, field_types, type_generics | frozenset(r.type_parameters), r.usings,
-                       e.raw_type.usings, type_generics, _type_path(e) + [e.name.lower()])
+                       takes, e.raw_type.usings, type_generics, _type_path(e) + [e.name.lower()])
         yield from _emit_calls("Method", r.method_id, r.calls, ctx, type_index, method_index, function_index, externs,
                                refs, r.bodies == 1)
 
 
-def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index,
+def _emit_function_calls(fr: _FuncRec, type_index, method_index, function_index, takes: dict,
                          externs: set[str], refs: dict,
                          defined_elsewhere: frozenset = frozenset()) -> Iterator[GraphNode | GraphEdge]:
-    ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings)
+    ctx = _CallCtx(fr.namespace, None, {}, frozenset(fr.raw.type_parameters), fr.raw.usings, takes)
     yield from _emit_calls("Function", fr.function_id, fr.raw.calls, ctx, type_index, method_index,
                            function_index, externs, refs,
                            fr.bodies == 1 and fr.function_id not in defined_elsewhere)
@@ -1299,18 +1358,19 @@ def _emit_calls(from_label: str, from_id: str, calls, ctx: _CallCtx, type_index,
     yield from out
 
 
-def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index,
+def _resolve_calls_up_front(entries, methods_by_type, func_recs, type_index, method_index, function_index, takes: dict,
                              defined_elsewhere: frozenset = frozenset()):
     """Resolve every callable's calls BEFORE its node is emitted, so the node can carry its resolution refs (the types
     its calls were resolved through). Returns (per-entry CALLS items, per-function CALLS items, refs); the
     items are yielded at their usual pass-2 position, in the same order, so placeholder dedup is unchanged.
+    `takes`: callable id -> the arguments it takes (`_arguments_taken`).
     `defined_elsewhere` (incremental): function ids a surviving file defines -- a second body, so no call lines."""
     externs: set[str] = set()
     refs: dict[str, set[str]] = {}
     entries_by_id = {e.type_id: e for e in entries}  # a nested type's parents are in its own file
     type_calls = [list(_emit_calls_for_type(e, methods_by_type[e.type_id], type_index, method_index, function_index,
-                                            externs, _type_generics(e, entries_by_id), refs)) for e in entries]
-    fn_calls = [list(_emit_function_calls(fr, type_index, method_index, function_index, externs, refs,
+                                            takes, externs, _type_generics(e, entries_by_id), refs)) for e in entries]
+    fn_calls = [list(_emit_function_calls(fr, type_index, method_index, function_index, takes, externs, refs,
                                           defined_elsewhere))
                 for fr in func_recs]
     return type_calls, fn_calls, refs
@@ -1393,16 +1453,37 @@ def _emit_includes(raw_files: list[RawFile], file_ids: dict[str, str],
 
 # -- file provenance (ADR 0005) ------------------------------------------------------------
 
-def _note(prov: dict[str, tuple[str, dict[str, bool]]], entity_id: str, label: str,
-          file_id: str, is_def: bool) -> None:
+# entity id -> (label, {file id -> (the file defines it, the arguments its declarations there take)})
+_Provenance = dict[str, tuple[str, dict[str, tuple[bool, ArgRange | None]]]]
+
+
+def _note(prov: _Provenance, entity_id: str, label: str, file_id: str, is_def: bool,
+          takes: ArgRange | None = None) -> None:
     """Record that `file_id` DEFINES (is_def=True, has a body) or merely DECLARES (False) `entity_id`.
-    A file that both declares and inline-defines the same entity counts as a definition (OR of flags)."""
-    entry = prov.get(entity_id)
-    if entry is None:
-        prov[entity_id] = (label, {file_id: is_def})
-    else:
-        files = entry[1]
-        files[file_id] = files.get(file_id, False) or is_def
+    A file that both declares and inline-defines the same entity counts as a definition (OR of flags).
+    `takes`: for a callable, how many arguments this declaration of it takes."""
+    files = prov.setdefault(entity_id, (label, {}))[1]
+    defined, seen = files.get(file_id, (False, None))
+    files[file_id] = (defined or is_def, takes if seen is None else widest(seen, takes))
+
+
+def widest(a: ArgRange | None, b: ArgRange) -> ArgRange:
+    """The arguments a callable takes when two declarations of it say `a` (None: no other yet) and `b`. Their
+    parameters are the same, so both ranges hold that count and there is no gap between them."""
+    if a is None:
+        return b
+    fewest = [n for n in (a[0], b[0]) if n is not None]
+    return min(fewest, default=None), None if a[1] is None or b[1] is None else max(a[1], b[1])
+
+
+def _arguments_taken(seed: dict, method_prov: _Provenance, func_prov: _Provenance) -> dict[str, ArgRange]:
+    """callable id -> the arguments it takes, by every file that declares it (`seed`: the files not parsed)."""
+    out = dict(seed)
+    for prov in (method_prov, func_prov):
+        for cid, (_label, files) in prov.items():
+            for _defined, takes in files.values():
+                out[cid] = widest(out.get(cid), takes)
+    return out
 
 
 def _emit_provenance(type_prov, method_prov, func_prov, ns_prov) -> Iterator[GraphEdge]:
@@ -1410,11 +1491,14 @@ def _emit_provenance(type_prov, method_prov, func_prov, ns_prov) -> Iterator[Gra
     file contributes to -- the per-file ownership handle the authored-shared incremental engine reads and
     diffs (uniform with C/Go/Java). DEFINES where the file carries the body, DECLARES where it only
     declares (a header). Emitted IDENTICALLY by resolve() and resolve_incremental() (shared helper), so a
-    full recompute and an incremental resync agree edge-for-edge (the incremental==full invariant)."""
+    full recompute and an incremental resync agree edge-for-edge (the incremental==full invariant).
+    A callable's edge carries (hidden) the arguments its declarations in that file take: per file, because a default
+    argument stands in the header and the body in the .cc, and either may be resynced alone."""
     for prov in (type_prov, method_prov, func_prov):
         for eid, (label, files) in prov.items():
-            for fid, is_def in files.items():
-                yield GraphEdge("DEFINES" if is_def else "DECLARES", "File", {"id": fid}, label, {"id": eid})
+            for fid, (is_def, takes) in files.items():
+                yield GraphEdge("DEFINES" if is_def else "DECLARES", "File", {"id": fid}, label, {"id": eid},
+                                {"_min_args": takes[0], "_max_args": takes[1]} if takes is not None else {})
     for nid, fids in ns_prov.items():
         for fid in fids:  # a namespace has no decl/def split -- every contributing file DEFINES it
             yield GraphEdge("DEFINES", "File", {"id": fid}, "Namespace", {"id": nid})
@@ -1475,7 +1559,7 @@ def _method_to_function(md: RawMethod, namespace: str) -> RawFunction:
         name=md.name, namespace=namespace, return_type=md.return_type or "",
         params=list(md.params), is_definition=md.is_definition, calls=list(md.calls),
         signature="", source=md.source, doc=md.doc, line_start=md.line_start, line_end=md.line_end,
-        type_parameters=list(md.type_parameters), usings=md.usings,
+        type_parameters=list(md.type_parameters), usings=md.usings, takes=md.takes,
     )
 
 
