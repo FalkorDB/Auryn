@@ -75,9 +75,13 @@ def _commit(repo, msg):
 @pytest.fixture
 def project(graph, tmp_path):
     """The project at its base commit, ingested with the whole suite's coverage."""
+    return _project(graph, tmp_path, FILES)
+
+
+def _project(graph, tmp_path, files):
     pytest.importorskip("pytest_cov")
     root = tmp_path / "proj"
-    for rel, text in FILES.items():
+    for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -365,3 +369,97 @@ def test_a_name_a_match_pattern_binds_is_the_modules_state(tmp_path, old, added)
         (tmp_path / side / "tests" / "test_m.py").write_text(text)
     found = test_impact._new_test_definitions("tests/test_m.py", str(tmp_path / "new"), str(tmp_path / "old"))
     assert found.tests and not found.own, found
+
+
+# tests with the same decorator, whose bodies match too: a diff may align a new test's decorator (or
+# body) with a neighbour's, so the lines it reports inserted are not the new test's (#1239)
+MARKED = """\
+import pytest
+
+from pkg import lib
+
+
+@pytest.mark.base
+def test_one():
+    assert lib.other() == 1
+
+
+@pytest.mark.base
+def test_two():
+    assert lib.other() == 1
+
+
+@pytest.mark.base
+def test_three():
+    assert lib.other() == 1
+
+
+@pytest.mark.base
+def test_four():
+    assert lib.other() == 1
+"""
+MARKED_TESTS = {f"tests/test_marked.py::test_{n}" for n in ("one", "two", "three", "four")}
+NEW_MARKED = "tests/test_marked.py::test_new"
+SAME = "@pytest.mark.base\ndef test_new():\n    assert lib.other() == 1\n\n\n"
+
+
+@pytest.fixture
+def marked(graph, tmp_path):
+    return _project(graph, tmp_path, {**FILES, "tests/test_marked.py": MARKED})
+
+
+@pytest.mark.parametrize("before, new", [
+    ("test_four", SAME),  # directly above an existing test
+    ("test_two", SAME),  # directly below one
+    ("test_three", SAME),  # between two
+    ("test_two", '@pytest.mark.base\n@pytest.mark.parametrize(\n    "n",\n    [1, 2],\n)\n'
+                 'def test_new(n):\n    assert lib.other() == 1\n\n\n'),  # multi-line decorators
+], ids=["above", "below", "between", "parametrized-multiline"])
+def test_a_new_test_beside_one_with_the_same_decorator_selects_itself_alone(monkeypatch, graph, marked, before, new):
+    root, repo, _, _ = marked
+    at = f"@pytest.mark.base\ndef {before}():\n"
+    head = _change(root, repo, at, new + at, rel="tests/test_marked.py")
+    assert _both(monkeypatch, graph, marked, head) == {NEW_MARKED}
+
+
+def test_a_changed_decorator_beside_a_new_test_selects_the_module(monkeypatch, graph, marked):
+    root, repo, _, _ = marked
+    at = "@pytest.mark.base\ndef test_three():\n"
+    head = _change(root, repo, at, SAME + '@pytest.mark.skipif(len("a") > 1, reason="no")\ndef test_three():\n',
+                   rel="tests/test_marked.py")
+    assert MARKED_TESTS | {NEW_MARKED} <= _both(monkeypatch, graph, marked, head)
+
+
+@pytest.mark.parametrize("old, new, own", [
+    # a new test above one with the same decorator and body: a diff aligns its lines with the old one's
+    ("import pytest\n\n\n@pytest.mark.a\ndef test_x():\n    pass\n",
+     "import pytest\n\n\n@pytest.mark.a\ndef test_y():\n    pass\n\n\n@pytest.mark.a\ndef test_x():\n    pass\n", True),
+    # old lines edited beside it: which of them it replaces, no line count tells (a renamed helper
+    # beside a test whose last line grew by as many lines)
+    ("import pytest\n\nX = 1\n", "import pytest\n\nX = 2\n\n\ndef test_y():\n    pass\n", False),
+    ("import pytest\n\n\ndef test_a():\n    assert 1\n\n\ndef _old(x):\n    return x\n",
+     "import pytest\n\n\ndef test_a():\n    assert 1\n    assert 2\n    assert 3\n\n\ndef test_y():\n    pass\n", False),
+    # old lines deleted beside it: replaced by it
+    ("import pytest\n\nX = 1\nY = 2\n", "import pytest\n\n\ndef test_y():\n    pass\n", False),
+    ("import pytest\n\nX = 1\nY = 2\n", "import pytest\n\nZ = 3\n\n\ndef test_y():\n    pass\n", False),
+    # a deleted line the lines after it repeat: the diff may place the deletion after them
+    ("X = []\nX.append(1)\nX.append(1)\n", "X = []\n\n\ndef test_y():\n    pass\n\n\nX.append(1)\n", False),
+    ("X = []\nX.append(1)\nX.append(1)\n", "X = []\nX.append(1)\n\n\ndef test_y():\n    pass\n", False),
+    # a helper removed, its body moved into the test above: wherever the diff puts its lines
+    ("def test_a():\n    x = 1\n\n\ndef _old():\n    return 2\n",
+     "def test_a():\n    x = 1\n    return 2\n\n\ndef test_y():\n    pass\n", False),
+    # a test removed elsewhere: no other test uses it
+    ("def test_b():\n    pass\n\n\ndef test_a():\n    pass\n",
+     "def test_a():\n    pass\n\n\ndef test_y():\n    pass\n", True),
+    # ...unless another test calls it
+    ("def test_b():\n    pass\n\n\ndef test_a():\n    test_b()\n",
+     "def test_a():\n    test_b()\n\n\ndef test_y():\n    pass\n", False),
+], ids=["same-neighbour", "edited-beside", "renamed-helper-beside-grown-test", "deleted-beside", "fewer-lines-beside",
+        "deleted-repeat-after", "deleted-repeat-before", "helper-moved-into-test", "test-removed-elsewhere",
+        "test-removed-still-called"])
+def test_a_new_definition_is_its_own_however_the_diff_aligns(tmp_path, old, new, own):
+    for side, text in (("old", old), ("new", new)):
+        (tmp_path / side / "tests").mkdir(parents=True)
+        (tmp_path / side / "tests" / "test_m.py").write_text(text)
+    found = test_impact._new_test_definitions("tests/test_m.py", str(tmp_path / "new"), str(tmp_path / "old"))
+    assert found.tests == ["test_y"] and bool(found.own) == own
