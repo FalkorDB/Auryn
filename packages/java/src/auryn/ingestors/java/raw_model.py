@@ -54,6 +54,9 @@ class RawCall:
     declaration (`var x = foo()`, an untyped lambda parameter, a multi-catch, a type variable). For a
     `new` call, the created type as written when it is qualified (`Outer.Inner`, `p.Foo`), else None."""
     args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown
+    chained: bool = False
+    """The receiver is an expression too complex to name (`a().put()`, `x.y.put()`): `receiver` is None as
+    for a bare `put()`, but the call is a member of something, never a statically imported method."""
 
 
 @dataclass

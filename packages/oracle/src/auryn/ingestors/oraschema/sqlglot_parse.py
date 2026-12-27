@@ -6,8 +6,9 @@ vendored ANTLR grammar reports as gaps).
 sqlglot has two blind spots we handle here so coverage never regresses versus ANTLR:
   * CREATE INDEX -> sqlglot returns an opaque `Command`; we regex it (index DDL is simple/regular).
   * Some Oracle *physical* storage clauses (USING INDEX TABLESPACE, SEGMENT CREATION, STORAGE(...))
-    -> sqlglot raises ParseError. We surface that as `SqlglotUnsupported` so the caller can fall
-    back to the ANTLR parser for just that file. The result is the UNION of both parsers' coverage.
+    -> older sqlglot raises ParseError; newer sqlglot instead returns an opaque `Command` for the
+    whole CREATE TABLE. Either way we raise `SqlglotUnsupported` so the caller can fall back to the
+    ANTLR parser for just that file. The result is the UNION of both parsers' coverage.
 
 Output is the same raw_model.RawPlsqlFile the ANTLR parser produces, so resolution.py is unchanged.
 Identifiers are UPPER-cased to match Oracle's catalog (and the ANTLR path / live reflection).
@@ -54,6 +55,15 @@ _CREATE_INDEX_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# A statement of a kind we model (CREATE TABLE/VIEW/SEQUENCE, ALTER TABLE) that sqlglot could only
+# hand back as an opaque Command: it did not understand it, so the file goes to the ANTLR parser.
+_MODELED_COMMAND_RE = re.compile(
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?"
+    r"(?:(?:NO\s*)?FORCE\s+|(?:NON)?EDITIONABLE\s+|(?:GLOBAL|PRIVATE)\s+TEMPORARY\s+)*"
+    r"(?:TABLE|VIEW|SEQUENCE)\b|ALTER\s+TABLE\b)",
+    re.IGNORECASE,
+)
+
 
 def parse_ddl_file(source: str, path: str = "") -> RawPlsqlFile:
     """Parse a file of Oracle DDL into a RawPlsqlFile. Raises `SqlglotUnsupported` if sqlglot can't
@@ -85,6 +95,8 @@ def _dispatch(statement: exp.Expression, result: RawPlsqlFile) -> None:
         index = _index_from_command(statement)
         if index is not None:
             result.indexes.append(index)
+        elif _MODELED_COMMAND_RE.match(statement.sql(dialect=_READ)):
+            raise SqlglotUnsupported(f"sqlglot parsed a {statement.this} statement only as a Command")
     # exp.Comment, grants, synonyms, etc. -> not modeled here, ignored
 
 

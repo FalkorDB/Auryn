@@ -155,6 +155,7 @@ class _Callable:
     uses: tuple[str, ...] = ()  # the enclosing scope's `use` paths: `use crate::util as u; u::f()`
     qualified: str = ""  # `crate::module::function` | `crate::module::Type::method` (`_qualified`)
     impl_scope: str | None = None  # a method's `_restricted_scope`
+    enclosing: "_Callable | None" = None  # the callable whose macro call holds this function
 
 
 @dataclass
@@ -238,6 +239,26 @@ def _impl_method_id(owner_id: str, impl: RawImpl, method: RawFunction, walk: _Al
     )
 
 
+def with_macro_functions(fns) -> Iterator[RawFunction]:
+    """`fns` and every function written inside their macro calls, at any depth."""
+    stack = list(reversed(list(fns)))
+    while stack:
+        fn = stack.pop()
+        yield fn
+        stack.extend(reversed(fn.macro_functions))
+
+
+def macro_function_ids(outer_id: str, outer: RawFunction) -> Iterator[tuple[str, RawFunction, str]]:
+    """`(id, function, enclosing callable's id)` of every function inside `outer`'s macro calls. Scoped
+    under the enclosing callable, so `register`'s `id` is not the module's own `id`."""
+    stack = [(outer_id, fn) for fn in reversed(outer.macro_functions)]
+    while stack:
+        parent_id, fn = stack.pop()
+        fid = ids.function_id(parent_id, fn.name, [p.type for p in fn.parameters])
+        yield fid, fn, parent_id
+        stack.extend((fid, inner) for inner in reversed(fn.macro_functions))
+
+
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     yield from _resolve(raw_files, project_id, seed=None)
 
@@ -270,6 +291,7 @@ class CallableLocation:
     macro_calls: int = 0
     excluded_reference_ranges: tuple[SourceRange, ...] = ()
     source_range: SourceRange | None = None
+    inner_callable_ranges: tuple[SourceRange, ...] = ()  # its macro functions': a call there is theirs
 
 
 def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
@@ -297,10 +319,13 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
     out: list[CallableLocation] = []
 
     def add(node_id: str, label: str, file_id: str, raw) -> None:
-        out.append(CallableLocation(node_id, label, fid_to_path.get(file_id, ""),
-                                    raw.line_start, raw.line_end, raw.name,
-                                    frozenset(c.name for c in raw.calls), raw.unresolved_macro_calls,
-                                    raw.nested_function_ranges, raw.source_range))
+        inner = ((fid, "Function", fn) for fid, fn, _ in macro_function_ids(node_id, raw))
+        for cid, kind, fn in ((node_id, label, raw), *inner):
+            out.append(CallableLocation(cid, kind, fid_to_path.get(file_id, ""),
+                                        fn.line_start, fn.line_end, fn.name,
+                                        frozenset(c.name for c in fn.calls), fn.unresolved_macro_calls,
+                                        fn.nested_function_ranges, fn.source_range,
+                                        tuple(m.source_range for m in fn.macro_functions)))
 
     for e in c.types:  # trait-declared methods bind to the Interface itself (mirror of _resolve)
         if e.kind != "Interface":
@@ -533,6 +558,16 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         callables.append(_Callable(func_id, "Function", scope_id, None, None, None, fn, file_id=fid, uses=uses,
                                    qualified=_qualified(crate_name_of_fid[fid], dotted_by_id.get(scope_id), fn.name)))
         function_index[fn.name].append((func_id, scope_id))
+
+    # Functions written inside a macro call of any of these. Not in function_index: the name is local to
+    # the enclosing body, so a bare `id()` elsewhere must not bind to `register`'s `id`.
+    for outer in list(callables):
+        by_id = {outer.id: outer}
+        for fid, fn, parent_id in macro_function_ids(outer.id, outer.raw):
+            parent = by_id[parent_id]
+            by_id[fid] = _Callable(fid, "Function", outer.scope_id, None, None, None, fn, file_id=outer.file_id,
+                                   uses=outer.uses, qualified=f"{parent.qualified}::{fn.name}", enclosing=parent)
+            callables.append(by_id[fid])
 
     # Merge the seed's NON-emit functions/methods (seed excludes emit files, so no double node; a
     # colliding symbol's other definer was pulled into the emit set by the co-definer closure).
@@ -892,7 +927,12 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None, unresolved_call
         yield GraphEdge("HAS_METHOD", cal.owner_label, {"id": cal.owner_id}, "Method", {"id": cal.id})
     else:
         yield GraphNode("Function", {"id": cal.id}, props)
-        yield GraphEdge("HAS_FUNCTION", _scope_label_of(cal.scope_id), {"id": cal.scope_id}, "Function", {"id": cal.id})
+        if cal.enclosing is not None:
+            yield GraphEdge("HAS_NESTED_FUNCTION", cal.enclosing.label, {"id": cal.enclosing.id},
+                            "Function", {"id": cal.id})
+        else:
+            yield GraphEdge("HAS_FUNCTION", _scope_label_of(cal.scope_id), {"id": cal.scope_id},
+                            "Function", {"id": cal.id})
     # File→callable provenance (ADR 0005): the impl block / trait / free-fn's own file owns the edge.
     yield GraphEdge("DEFINES", "File", {"id": cal.file_id}, cal.label, {"id": cal.id})
     for i, p in enumerate(fn.parameters):
@@ -1428,7 +1468,7 @@ def _real_linkage(cal: _Callable, crate_name: str, dotted_by_id, type_by_id) -> 
     (a caller usually has the type in scope and writes `x.name()` / `Type::name()`, without the
     crate/module prefix)."""
     fn = cal.raw
-    if fn.visibility != "pub":
+    if fn.visibility != "pub" or cal.enclosing is not None:  # local to a body, whatever its visibility
         return None
     if cal.label == "Method":
         owner = type_by_id.get(cal.self_type_id)
@@ -1624,7 +1664,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
                 path_refs.add(call.name)
             return None  # a bare `foo()` -- no module/crate to name it by -> drop
         if len(cands) > 1:  # only a same-name tie needs the lexical read (as in `_resolve_target`)
-            for scope in _lexical_scopes(call.name, cal.scope_id, None, cal.uses):
+            for scope in _lexical_scopes(call.name, cal.scope_id, call.path, cal.uses):
                 seen = [c for c in cands if c[1] == scope]
                 if seen:
                     return sorted(seen)[0][0], "Function", {}

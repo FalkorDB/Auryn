@@ -220,6 +220,76 @@ def always_patterns(text: str) -> list[str]:
     return runner_patterns(text, "always")
 
 
+def acknowledged_unrecorded(repo_root: str) -> list[str]:
+    """`.auryn/tests.toml`'s top-level `unrecorded`: patterns (fnmatch, on a test's runner id or its
+    file) of the tests no runner lists on purpose -- a project only another CI job runs. They only
+    silence `unrecorded_warning`: `tests-for` still selects them on every change."""
+    cfg = os.path.join(repo_root, CONFIG)
+    if not os.path.exists(cfg):
+        return []
+    with open(cfg, "rb") as f:
+        try:
+            value = tomllib.load(f).get("unrecorded", [])
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"{CONFIG}: {e}") from e
+    value = [value] if isinstance(value, str) else value
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{CONFIG}: `unrecorded` is a list of test-id or file patterns")
+    return value
+
+
+# the files that make a folder a project of tests (its build), nearest first
+_PROJECT_FILES = ("pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "build.xml", "package.json",
+                  "pyproject.toml", "setup.py", "Cargo.toml", "go.mod")
+_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj")
+
+
+def project_folder(repo_root: str, path: str) -> str:
+    """The test project a repository file is in: the nearest folder above it holding a build file
+    (a `.csproj`, a `pom.xml`, ...) below the repository root, else its top folder ("." for a file
+    at the root)."""
+    parts = path.split("/")[:-1]
+    for n in range(len(parts), 0, -1):
+        folder = "/".join(parts[:n])
+        try:
+            names = os.listdir(os.path.join(repo_root, folder))
+        except OSError:
+            continue
+        if any(x in _PROJECT_FILES or x.endswith(_PROJECT_SUFFIXES) for x in names):
+            return folder
+    return parts[0] if parts else "."
+
+
+def unrecorded_warning(repo_root: str, ids: list[str], acknowledged: list[str] = (), examples: int = 5) -> str | None:
+    """The recording's warning about the test classes no runner listed (`ids`,
+    test_impact.update_never_listed_tests), less those `acknowledged` matches by id or file: how many,
+    by test project (`project_folder`), with examples. None: nothing to say."""
+    def acked(rid: str) -> bool:
+        where = rid.split("::", 1)[0]
+        return any(fnmatch.fnmatch(rid, p) or fnmatch.fnmatch(where, p) for p in acknowledged)
+    shown = [r for r in ids if not acked(r)]
+    if not shown:
+        return None
+    by_project: dict[str, list[str]] = defaultdict(list)
+    folders: dict[str, str] = {}  # a file's folder -> its project: each folder looked at once
+    for rid in shown:
+        where = rid.split("::", 1)[0]
+        here = posixpath.dirname(where)
+        if here not in folders:
+            folders[here] = project_folder(repo_root, where)
+        by_project[folders[here]].append(rid)
+    order = sorted(by_project, key=lambda f: (-len(by_project[f]), f))
+    lines = [f"{len(shown)} tests in {len(by_project)} test project(s) no runner lists: nothing records them, "
+             f"so `tests-for` selects every one on every change. Add them to a runner in {CONFIG} (check its "
+             "`exclude`), or acknowledge the ones another job runs (`unrecorded = [patterns]`)"]
+    for folder in order[:examples]:
+        tids = by_project[folder]
+        lines.append(f"  {folder}: {len(tids)} (e.g. {tids[0]})")
+    if len(order) > examples:
+        lines.append(f"  ... and {len(order) - examples} more test projects")
+    return "\n".join(lines)
+
+
 def runners(repo_root: str) -> list[Runner]:
     """The repository's runners: `.auryn/tests.toml` if it has one, else detected."""
     cfg = os.path.join(repo_root, CONFIG)

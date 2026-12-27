@@ -405,11 +405,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # So is the receiver's binding: `{ Cache s; s.put(); } s.put();` on one line is two calls.
                 # And the argument count: `f(1); f(1, 2);` on one line calls two overloads.
                 nargs = argument_count(field(n, "arguments"))
-                key = (nm, recv, False, line, local, rtype, nargs)
+                chained = obj is not None and recv is None
+                key = (nm, recv, False, line, local, rtype, nargs, chained)
                 if nm and key not in seen:
                     seen.add(key)
-                    out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line,
-                                       receiver_local=local, receiver_type=rtype, args=nargs))
+                    out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line, receiver_local=local,
+                                       receiver_type=rtype, args=nargs, chained=chained))
             elif t == "object_creation_expression":
                 name_node = first_type_name_node(field(n, "type"))  # the FINAL type identifier, not the
                 nm = txt(name_node) if name_node is not None else None  # scoped type's start -- SCIP anchors

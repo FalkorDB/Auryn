@@ -22,6 +22,7 @@ quirks documented in ingestors/csharp/file_parser.py). In particular:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import os
@@ -48,6 +49,10 @@ _FETCH_REFSPEC = "+refs/heads/*:refs/heads/*"
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "auryn"
 
 
+class UnknownRefError(ValueError):
+    """A ref (branch, tag, sha) that matches nothing in the repository: the caller's input, not a fault."""
+
+
 def cache_home() -> Path:
     """Root for all on-disk caches -- git clones (`repos/`) and the per-language parse caches. An
     explicit `cache_root` always wins; otherwise `$AURYN_CACHE_HOME`, else `~/.cache/auryn`. Resolved
@@ -56,6 +61,22 @@ def cache_home() -> Path:
     several processes writing the one shared `~/.cache/auryn`."""
     env = os.environ.get("AURYN_CACHE_HOME")
     return Path(env) if env else DEFAULT_CACHE_ROOT
+
+
+@functools.cache
+def parser_tag(grammar: str) -> str:
+    """The installed versions of a tree-sitter grammar and of the tree-sitter runtime, for a parse
+    cache's folder name: a parse is only as good as the parser that made it, and another version of
+    either can shape the same file differently. A distribution that isn't installed adds nothing."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    tag = ""
+    for prefix, dist in (("ts", grammar), ("rt", "tree-sitter")):
+        try:
+            tag += f"-{prefix}{version(dist)}"
+        except PackageNotFoundError:
+            pass
+    return tag
 
 
 def refuse_option_like(rev: str) -> None:
@@ -214,7 +235,7 @@ class GitRepoCache:
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
-            raise ValueError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
+            raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
 
     def list_refs(self) -> dict:
         """Every branch and tag currently on the remote, plus which branch is the

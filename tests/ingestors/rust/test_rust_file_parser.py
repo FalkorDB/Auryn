@@ -498,3 +498,73 @@ def test_only_a_cfg_that_requires_test_makes_test_support():
 def test_a_cfg_nested_past_any_real_code_is_not_read():
     # Regression: the predicate was read to any depth, so a generated one overflowed the stack.
     assert _roles(f"#[cfg({'all(' * 5000}test{')' * 5000})] fn f() {{}}") == {"f": None}
+
+
+_REGISTER = """pub fn register(funcs: &mut Functions) {
+    cypher_fn!(funcs, "labels",
+        args: [Type::union([Type::Node])],
+        /// The labels.
+        #[inline]
+        fn labels(runtime, args) {
+            check!(args.len());
+            helper(1)
+        }
+    );
+    cypher_fn!(funcs, "sin", fn sin(_, args) { Ok(1) });
+    log!(outer_call());
+}
+"""
+
+
+def test_a_function_inside_a_macro_call_is_kept_on_the_enclosing_function():
+    (register,) = _parse(_REGISTER).functions  # not a function of the module
+    labels, sin = register.macro_functions
+    assert (labels.name, labels.line_start, labels.line_end, labels.doc) == ("labels", 6, 9, "The labels.")
+    assert (sin.name, sin.line_start, sin.line_end) == ("sin", 11, 11)
+    assert [(p.name, p.type) for p in labels.parameters] == [("runtime", ""), ("args", "")]
+    assert labels.source.startswith("fn labels(runtime, args) {") and labels.source.endswith("}")
+    assert labels.source_range == ((5, 8), (8, 9))
+    # each call site counts for the function it is in
+    assert [(c.name, c.lines) for c in labels.calls] == [("helper", [8])] and register.calls == []
+    assert labels.unresolved_macro_calls == 1  # args.len()
+    assert register.unresolved_macro_calls == 2  # Type::union(), outer_call()
+
+
+def test_a_function_inside_a_macro_call_keeps_its_signature_and_its_own_macro_functions():
+    rf = _parse("""impl S { fn m(&self) {
+        reg!({ pub(crate) async unsafe fn a<T: Into<u8>>(x: &T) -> Vec<T> where T: Copy { reg!(fn b() {}); } });
+    } }""")
+    (a,) = rf.impls[0].methods[0].macro_functions
+    assert (a.visibility, a.modifiers, a.return_type, a.type_parameters) == (
+        "pub(crate)", ["async", "unsafe"], "Vec<T>", ["T"])
+    assert [f.name for f in a.macro_functions] == ["b"]
+
+
+def test_what_only_looks_like_a_function_in_a_macro_call_gets_no_node():
+    for args in (
+        "m!(fn(u8) -> u8)", 'm!("fn f() {}")', "m!(/* fn f() {} */ 1)", "m!(fn f();)", "m!(fn $name() {})",
+        "m!(impl T for S { fn f() {} })", "m!(trait T { fn f() {} })", "m!(fn f(&self) {})",
+        "m!(fn f() { a => => b })",                                      # the macro's own syntax, not Rust
+        "quote! { fn f() {} }", "syn::parse_quote!(fn f() {})", "m!(quote! { fn f() {} })",  # generated code
+        "m!(quote! /* c */ { fn f() {} })", "m!(quote /* c */ ! { fn f() {} })",
+    ):
+        (outer,) = _parse(f"fn outer() {{ {args}; }}").functions
+        assert outer.macro_functions == [], args
+
+
+def test_a_macro_functions_signature_may_hold_comments_and_function_types():
+    for item in ("fn/* c */ inner() {}", "fn /* c */ inner() {}", "fn // c\n inner() {}",
+                 "fn inner() -> fn() { f }", "fn inner() -> Box<dyn Fn(fn(u8) -> u8)> { f }"):
+        (outer,) = _parse(f"fn outer() {{ m!({item}); }}").functions
+        assert [f.name for f in outer.macro_functions] == ["inner"], item
+    (outer,) = _parse("fn outer() { m!(fn a(); fn b() {}); }").functions  # `a` has no body: `b`'s is not its
+    assert [f.name for f in outer.macro_functions] == ["b"]
+
+
+def test_macro_functions_of_one_name_in_one_function_get_no_node():
+    """One id could not tell them apart, nor credit each with its own coverage."""
+    (outer,) = _parse("fn outer() { { m!(fn run() { a(); }); } { m!(fn run() { b(); }); } m!(fn c() {}); }").functions
+    assert [f.name for f in outer.macro_functions] == ["c"]
+    assert outer.unresolved_macro_calls == 4  # run(), a(), run(), b(): the enclosing function's, as before
+    (outer,) = _parse("fn outer() { m!(fn Run() {}); m!(fn run() {}); }").functions  # an id has no case
+    assert outer.macro_functions == []

@@ -499,6 +499,7 @@ def incremental_sync(
     #     (they never reach the delta below), so a placeholder a deleted file was the last caller of
     #     must be reclaimed explicitly.
     removed_nodes = 0
+    demoted: list[str] = []  # linkage keys of removed symbols other projects refer to
     orphan_candidates: set[tuple[str, str]] = set()
     present_scope_ids = _established_scopes(writer, scope_id_to_key, removed_scope_ids, spec.child_sep,
                                             [scope_id_for(proj_id, p) for p in emit_paths],
@@ -507,7 +508,7 @@ def incremental_sync(
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for scope_id in removed_scope_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, scope_id)
-            removed_nodes += _delete_subgraph(writer, spec, scope_id, present_scope_ids)
+            removed_nodes += _delete_subgraph(writer, spec, proj_id, scope_id, present_scope_ids, demoted)
 
     # 5b. Scoped read-back + diff + write for the emit set.
     emit_scope_ids = [scope_id_for(proj_id, p) for p in emit_paths]
@@ -519,9 +520,11 @@ def incremental_sync(
         if tid.startswith("extern://") and to_label in spec.node_labels:
             orphan_candidates.add((tid, to_label))
     with phase("write"):
-        from auryn.core.linkage import collect_linkages, reconcile_linkages, release_linkages
+        from auryn.core.linkage import collect_linkages, demote_removed, reconcile_linkages, release_linkages
 
-        demoted = release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
+        demoted += demote_removed(writer, proj_id, ((lbl, str(k["id"])) for lbl, k in delta.nodes_to_remove),
+                                  spec.child_sep)
+        demoted += release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         writer.apply_delta(delta)
         # Cross-repo reconciliation (ADR 0004): heal placeholder<->definer pairs among the
         # linkages this resync touched -- so a save/commit that adds a cross-repo call binds it,
@@ -796,6 +799,7 @@ def incremental_sync_authored(
     #     edges vanish with the File node; the program-global nodes they authored survive here and
     #     are resolved by the orphan sweep (5c). Capture their extern refs first (DETACH drops them).
     removed_nodes = 0
+    demoted: list[str] = []  # linkage keys of removed symbols other projects refer to
     orphan_candidates: set[tuple[str, str]] = set()
     # a removed `foo.c` must not take `foo.c.test.c` along
     present_file_ids = _established_scopes(writer, scope_id_to_key, removed_file_ids, spec.child_sep,
@@ -805,7 +809,7 @@ def incremental_sync_authored(
         writer.merge_nodes([unstamped(target_items[0])])  # no commit claimed from the first mutation on
         for fid in removed_file_ids:
             orphan_candidates |= _externs_referenced_by(writer, spec, fid)
-            removed_nodes += _delete_subgraph(writer, spec, fid, present_file_ids)
+            removed_nodes += _delete_subgraph(writer, spec, proj_id, fid, present_file_ids, demoted)
         # A `type_impl_rels` edge (Rust IMPLEMENTS) is sourced at a TYPE node that often lives in a
         # DIFFERENT, surviving file than the `impl` that authored it, and a methodless impl leaves no
         # node whose removal drops it -- so the DETACH DELETE above never reaches it. Delete these edges
@@ -848,7 +852,7 @@ def incremental_sync_authored(
 
     with phase("write"):
         from auryn.core.linkage import (
-            collect_linkages, demote_node, reconcile_linkages, referenced_from_outside, release_linkages,
+            collect_linkages, demote_removed, reconcile_linkages, release_linkages,
         )
 
         gone_children = _nested_children(writer, spec, [nid for nid, _ in gone])  # before a demotion moves edges
@@ -856,16 +860,8 @@ def incremental_sync_authored(
         # is re-materialized as its placeholder first (FalkorDB drops all edges on node delete). The
         # returned linkage feeds reconcile -- a THIRD repo may define the symbol, so the consumer
         # folds onto that real definition rather than the fresh placeholder.
-        linkable: dict[str, list[str]] = {}
-        for nid, lbl in gone:
-            if lbl in spec.linkable_labels:
-                linkable.setdefault(lbl, []).append(nid)
-        nested = writer._nested_projects(proj_id) if linkable else ()
-        demoted = [
-            lk for lbl, nids in linkable.items()
-            for nid in sorted(referenced_from_outside(writer, proj_id, lbl, nids, spec.child_sep, nested))
-            for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep, nested)] if lk
-        ]
+        demoted += demote_removed(writer, proj_id, ((lbl, nid) for nid, lbl in gone if lbl in spec.linkable_labels),
+                                  spec.child_sep)
         demoted += release_linkages(writer, proj_id, _updated_nodes(delta, cur_nodes), spec.child_sep)
         _delete_by_id(writer, [nid for nid, _ in gone] + gone_children)
         removed_nodes += len(gone)
@@ -1552,8 +1548,8 @@ def _stored_paths(writer: GraphWriter, spec: ScopedSpec, scope_id: str) -> set[s
         {"p": scope_id}).result_set}
 
 
-def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
-                     all_scope_ids: frozenset[str] = frozenset()) -> int:
+def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, proj_id: str, scope_id: str,
+                     all_scope_ids: frozenset[str], demoted: list[str]) -> int:
     """DETACH DELETE the node at `scope_id` and every node keyed as a child-separated descendant of
     it (``scope_id`` itself, or ``scope_id + child_sep + …``). ``STARTS WITH scope_id`` is the proven,
     engine-portable prefix read (a two-sided ``[scope_id, scope_id+￿)`` range can trip a FalkorDB
@@ -1563,7 +1559,10 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
     deleting, else a removed/renamed file silently deletes a prefix-sibling's subgraph (an
     incremental != full-recompute data loss). `all_scope_ids` (every present scope) also keeps a
     present sibling whose id merely continues this one's past the separator (``…/foo.c`` vs
-    ``…/foo.c.test.c``) -- the longest-prefix rule of `_owns`."""
+    ``…/foo.c.test.c``) -- the longest-prefix rule of `_owns`. Other projects' references to what goes
+    are demoted first, their keys added to `demoted` (linkage.demote_removed)."""
+    from auryn.core.linkage import demote_removed
+
     sep = spec.child_sep
     removed = 0
     for label in spec.node_labels:
@@ -1573,6 +1572,7 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
             ).result_set
         ]
         owned = [i for i in ids if _owns(i, scope_id, all_scope_ids, sep)]
+        demoted += demote_removed(writer, proj_id, ((label, i) for i in owned), sep)
         write_chunked(writer, f"MATCH (n:{label}) WHERE n.id IN $ids {detach_delete()}", {"ids": owned}, "ids")
         removed += len(owned)
     return removed

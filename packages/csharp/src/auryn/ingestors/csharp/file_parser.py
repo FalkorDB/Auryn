@@ -17,6 +17,8 @@ knowledge -- see grammar.py's docstring for why this parser was chosen.
 
 from __future__ import annotations
 
+import re
+from collections import deque
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -50,32 +52,129 @@ def parse_file(path: str) -> RawFile:
 
 
 def parse_source(source: bytes, path_label: str) -> RawFile:
-    tree = new_parser().parse(source)
+    """What the file declares in every branch of its `#if`s. The grammar reads a group's first branch and
+    skips the others, so a file with an `#else` or `#elif` is read again for them. A later reading gives only
+    the declarations whose text wasn't at that place before, as further parts of their types (as a `partial`
+    type has several): each keeps the usings, type parameters and field types of its own branch."""
+    root = new_parser().parse(source).root_node
+    seen: dict = {}
+    raw_file = _read_file(root, source, path_label, seen)
+    parsed, reading = not root.has_error, 0
+    while (next_branches := _with_next_branches(source, root)) is not None:
+        source, reading = next_branches, reading + 1
+        root = new_parser().parse(source).root_node
+        if parsed and root.has_error:
+            continue  # branches that don't go together, such as two groups on one symbol
+        branch = _read_file(root, source, path_label, seen)
+        for raw_type in branch.types:
+            raw_type.reading = reading
+            raw_type.using_namespaces = branch.using_namespaces + raw_type.using_namespaces
+            raw_type.using_aliases = branch.using_aliases | raw_type.using_aliases
+            raw_type.using_statics = raw_type.using_statics + branch.using_statics
+        raw_file.types.extend(branch.types)
+    return raw_file
+
+
+def _is_new(node, seen: dict) -> bool:
+    """Whether no earlier reading of the file had this declaration, with this text, at this place. `seen` is
+    of the namespace or type around it, and holds the ones of the types and namespaces inside."""
+    key = (node.start_byte, node.text)
+    if key in seen:
+        return False
+    seen[key] = True
+    return True
+
+
+_NAMESPACE_AT = ("namespace at",)  # a key no namespace's name is
+
+
+def _first_namespace(node, namespace: str, seen: dict) -> str:
+    """The namespace of the first reading that had a type declared at this place, told by where its body starts
+    (a branch may change only its header). A namespace line in an `#if`, as when one file is built into several
+    assemblies, doesn't make the type another one."""
+    place = node.child_by_field_name("body") or node.child_by_field_name("name") or node
+    return seen.setdefault(_NAMESPACE_AT, {}).setdefault(place.start_byte, namespace)
+
+
+_OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n#]*(?:(elif)\b|else\b[^\r\n]*)")
+
+
+def _blank(text: bytes) -> bytes:
+    return re.sub(rb"[^\r\n]", b" ", text)
+
+
+def _with_next_branches(source: bytes, root) -> bytes | None:
+    """`source` with the branch just read blanked out in each `#if` group, so that the next one is read:
+    `#elif X` becomes the group's `#if X`, and an `#else` branch stands without directives. Same length and
+    lines. A group inside a branch goes before that branch does. None when every branch has been read."""
+    if not _OTHER_BRANCH_RE.search(source):
+        return None
+    directives, pending = [], [root]
+    while pending:
+        node = pending.pop()
+        if node.type in ("preproc_if", "preproc_else", "preproc_endif"):  # `preproc_else`: all other branches
+            directives.append(node)
+        else:
+            pending.extend(node.children)
+    text = bytearray(source)
+    groups: list[list] = []  # the open ones: [its `#if`, its `preproc_else`, whether a group in it has one]
+    for node in sorted(directives, key=lambda n: n.start_byte):
+        if node.type == "preproc_if":
+            groups.append([node, None, False])
+        elif groups and node.type == "preproc_else":
+            groups[-1][1] = node
+        elif groups:
+            first, others, unread_inside = groups.pop()
+            if others is not None and not unread_inside:
+                # an `#if` or `#endif` node starts after its `#`
+                start, directive = source.rindex(b"#", 0, first.start_byte), _OTHER_BRANCH_RE.match(source, others.start_byte)
+                text[start:directive.end()] = _blank(source[start:directive.end()])
+                if directive[1]:
+                    text[directive.start():directive.start() + 3] = b"#if"
+                else:
+                    end = source.rindex(b"#", 0, node.start_byte)
+                    text[end:node.end_byte] = _blank(source[end:node.end_byte])
+            if groups and (others is not None or unread_inside):
+                groups[-1][2] = True
+    return bytes(text) if text != source else None
+
+
+def _read_file(root, source: bytes, path_label: str, seen: dict) -> RawFile:
     raw_file = RawFile(path=path_label)
 
-    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) doesn't wrap the rest of
-    # the file as AST children the way a block-scoped one does -- every declaration
-    # after it remains a flat sibling at the compilation_unit level, so its namespace
-    # has to be tracked as loop state instead of via recursion.
+    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
+    # after it. tree-sitter-c-sharp before 0.25 leaves those declarations as flat siblings at the
+    # compilation_unit level; 0.25 and later nest them inside the file_scoped_namespace_declaration.
+    # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
-    for child in tree.root_node.children:
+    statics = raw_file.using_statics  # after a file-scoped namespace: that namespace's own
+    pending = deque(root.children)
+    while pending:
+        child = pending.popleft()
         if child.type == "using_directive":
-            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases)
+            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases, statics)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
+            statics = []
+            pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, "", raw_file, source, [], {})
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_file.types.append(_build_type(child, current_namespace, source))
+            _walk_namespace(child, "", raw_file, source, seen, [], {}, [])
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, current_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
+            raw_type.using_statics = list(statics) if current_namespace else []
+            raw_file.types.append(raw_type)
 
     return raw_file
 
 
 def _walk_namespace(
-    node, parent_namespace: str, raw_file: RawFile, source: bytes, usings: list[str], aliases: dict[str, str]
+    node, parent_namespace: str, raw_file: RawFile, source: bytes, seen: dict,
+    usings: list[str], aliases: dict[str, str], statics: list[str],
 ) -> None:
-    """`usings`/`aliases` are the enclosing namespace blocks' own using directives: a block's
+    """`usings`/`aliases`/`statics` are the enclosing namespace blocks' own using directives: a block's
     directives are visible only inside it (and its nested blocks), so they are attached to the
     types declared there, never to the file -- two sibling blocks may import different types."""
     name_node = node.child_by_field_name("name")
@@ -89,24 +188,29 @@ def _walk_namespace(
     body = node.child_by_field_name("body")
     if body is None:
         return
-    usings, aliases = list(usings), dict(aliases)  # this block's additions stay in this block
+    usings, aliases, statics = list(usings), dict(aliases), list(statics)  # this block's additions stay in this block
     for child in body.children:
         if child.type == "using_directive":
-            _record_using(child, raw_file, usings, aliases)
+            _record_using(child, raw_file, usings, aliases, statics)
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, full_namespace, raw_file, source, usings, aliases)
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_type = _build_type(child, full_namespace, source)
+            _walk_namespace(child, full_namespace, raw_file, source, seen, usings, aliases, statics)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, full_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
             raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
+            raw_type.using_statics = list(statics)
             raw_file.types.append(raw_type)
 
 
-def _record_using(node, raw_file: RawFile, namespaces: list[str], aliases: dict[str, str]) -> None:
-    """Sort one using_directive into the scope that declares it (`namespaces`/`aliases`: the file's
+def _record_using(
+    node, raw_file: RawFile, namespaces: list[str], aliases: dict[str, str], statics: list[str]
+) -> None:
+    """Sort one using_directive into the scope that declares it (`namespaces`/`aliases`/`statics`: the file's
     top-level ones, or a namespace block's): an alias (`using Http = System.Net.Http;` -- the only
     form with a `name` field) into `aliases`, a `using static T;` (imports a type's members, not a
-    namespace) nowhere, and an ordinary namespace import into `namespaces`. A `global using` (alias
-    or namespace) is project-wide, so it is also recorded on the RawFile's global_usings/global_aliases."""
+    namespace) into `statics`, and an ordinary namespace import into `namespaces`. A `global using` is
+    project-wide, so it is also recorded on the RawFile's global_usings/global_aliases/global_statics."""
     named = node.named_children
     if not named:
         return
@@ -121,13 +225,16 @@ def _record_using(node, raw_file: RawFile, namespaces: list[str], aliases: dict[
             raw_file.global_aliases[alias.text.decode()] = target
         return
     if any(c.type == "static" for c in node.children):
+        statics.append(target)
+        if is_global:
+            raw_file.global_statics.append(target)
         return
     namespaces.append(target)
     if is_global:
         raw_file.global_usings.append(target)
 
 
-def _build_type(node, namespace: str, source: bytes) -> RawType:
+def _build_type(node, namespace: str, source: bytes, seen: dict) -> RawType:
     kind = _TYPE_DECL_KINDS[node.type]
     name_node = node.child_by_field_name("name")
     modifiers = _modifiers(node)
@@ -145,6 +252,9 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         line_start=node.start_point[0] + 1,
         line_end=node.end_point[0] + 1,
     )
+
+    seen = seen.setdefault((raw_type.name, len(raw_type.type_parameters)), {})
+    raw_type.kind = seen.setdefault("kind", kind)  # a `class C` that is a `struct C` in another branch: one type
 
     if kind == "Record":
         # "record struct"/"readonly record struct" has an extra positional `struct`
@@ -177,12 +287,14 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         return raw_type
 
     for member in body.children:
-        _dispatch_member(member, raw_type, source)
+        # a branch's calls are read with its own fields, also one that only its `using` lines change
+        if member.type in ("field_declaration", "property_declaration") or _is_new(member, seen):
+            _dispatch_member(member, raw_type, source, seen)
 
     return raw_type
 
 
-def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
+def _dispatch_member(node, raw_type: RawType, source: bytes, seen: dict) -> None:
     if node.type == "field_declaration":
         raw_type.fields.extend(_build_fields(node))
     elif node.type == "event_field_declaration":
@@ -200,7 +312,7 @@ def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
     elif node.type == "conversion_operator_declaration":
         raw_type.methods.append(_build_conversion_operator_method(node, source))
     elif node.type in _TYPE_DECL_KINDS:
-        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source))
+        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source, seen))
     # Anything else (indexer_declaration, custom-accessor event_declaration, static
     # constructors, etc.) is silently skipped -- best-effort, same philosophy as the
     # PL/SQL ingestor's unrecognized ALL_DEPENDENCIES object types.
@@ -678,11 +790,16 @@ def _walk_calls(
             _walk_calls(body, calls, scopes, type_vars)
         return
     elif kind in ("catch_declaration", "declaration_expression", "declaration_pattern", "recursive_pattern"):
-        # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`.
-        _declare_target(
-            node.child_by_field_name("name"), _binding(_declared_type(node.child_by_field_name("type")), type_vars),
-            scopes[-1],
-        )
+        # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`; and
+        # since tree-sitter-c-sharp 0.25, `var (a, b) = ...`: a parenthesized designation, untyped.
+        name = node.child_by_field_name("name")
+        if name is None:
+            designation = next((c for c in node.named_children if c.type == "parenthesized_variable_designation"), None)
+            _declare_target(designation, "", scopes[-1])
+        else:
+            _declare_target(
+                name, _binding(_declared_type(node.child_by_field_name("type")), type_vars), scopes[-1],
+            )
     elif kind in _RANGE_CLAUSE_KINDS:
         # A query range variable (untyped here), bound in the query's scope only once its source
         # has been walked -- `from client in client.Items` reads the OUTER `client`; a `join`'s key
@@ -864,7 +981,7 @@ def _call_reference(node) -> RawCall:
         # `predefined_type` is a keyword type named as a static receiver: `int.Parse(s)`, `string.Join(...)`.
         if receiver_node is not None and receiver_node.type in ("identifier", "this", "predefined_type"):
             receiver = receiver_node.text.decode()
-        return RawCall(name=name, receiver=receiver)
+        return RawCall(name=name, receiver=receiver, chained=receiver is None)
     if node.type == "generic_name":
         inner = node.children[0]
         return _call_reference(inner) if inner.type == "member_access_expression" else RawCall(name=inner.text.decode())

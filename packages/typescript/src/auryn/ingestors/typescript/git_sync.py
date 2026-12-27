@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from auryn.core.git_source import cache_home
+from auryn.core.git_source import cache_home, parser_tag
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.parallel import parse_blobs_ordered
@@ -32,7 +32,7 @@ from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.raw_model import RawFile
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
 
-_PARSE_CACHE_VERSION = 12
+_PARSE_CACHE_VERSION = 14
 """Bump if RawFile's shape (or what parse_source extracts) changes. Part of the cache dir
 name, so a bump starts a fresh cache rather than unpickling a stale shape. v2: callable/type
 dataclasses gained the shared `doc` property (leading comment). v3: RawCall gained `line` (the
@@ -50,7 +50,10 @@ was left to a concurrent TS parser change.) v11: `super(...)` / `super.m()` call
 "super") -- a v10 pickle would miss them; v9 was skipped because it sorts below main's v10. v12: RawFunction
 gained `name_line` (a `const f = () =>` value's name line, where SCIP anchors its definition) -- a v11 pickle
 would deserialize it as 0 and miss every declaration Prettier split across lines. v12 also adds
-`declaration` (const / let / var); a pickle from before it reads the class default, `const`."""
+`declaration` (const / let / var); a pickle from before it reads the class default, `const`. v13: RawCall
+gained `bound` and `arg_count`, RawFile `names` and `is_script` (what a called name means in its file) -- a v12
+pickle would read every name as undeclared and drop the links to imported functions. v14: RawFile gained
+`default_exports` -- a v13 pickle would read every module as one without a default export."""
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +134,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
             writer.query("MATCH (p:Project {id: $id}) SET p.depth = 'fast'", {"id": proj_id})
             return _finish(writer, proj_id, source, incr)
 
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_ts.v{_PARSE_CACHE_VERSION}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_ts.v{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-typescript')}"
     file_refs, files_parsed, files_cached = _ensure_all_cached(source, target_sha, parse_cache_dir)
 
     def load_fn(blob_sha: str) -> RawFile:
