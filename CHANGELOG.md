@@ -6,6 +6,9 @@ All notable changes to Auryn are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **Test impact: the tests a class inherits are found in under a second, not minutes.** To find them, `tests-for` matched every path from each class in a changed file (or in a folder it widens to) up through what the class extends and implements. In a C# repository with deep generic bases and interface diamonds, those paths ran into the millions: on a 6,000-file repository, one pull request spent 9 of its 9 minutes there. The hierarchy is now walked one level at a time, visiting each type once. Only methods that carry annotations are read. The selection is unchanged.
+
 ### Added
 - **`auryn install` gives Codex the skill and the session hooks, not just the MCP server.** The skill goes to `~/.agents/skills/auryn`, and the SessionStart and PreToolUse hooks Claude Code already gets go to `~/.codex/hooks.json` (or `$CODEX_HOME`), worded for Codex: they point it at `ask`, one call for a question about a named symbol. Its server therefore runs with `AURYN_MCP_TOOLS=ask`, a new tool profile: the default tools plus `ask`. Your own hooks and skills are kept (even a skill of your own named `auryn`), and `auryn uninstall` removes only what was added. Codex skips new hooks until you trust them once in `/hooks`. Codex is now also found when only the ChatGPT desktop app is installed on a Mac, which puts no `codex` on `PATH`.
 - **`auryn install` gives GitHub Copilot the skill and the session hooks too.** The skill goes to `~/.agents/skills/auryn` and the hooks to a file of their own, `~/.copilot/hooks/auryn.json`, with Copilot's tool names (`auryn-ask`). With `COPILOT_HOME` set, the MCP entry, the skill and the hooks all go there. The hook commands always succeed, because Copilot blocks a search whose hook fails. Its server now runs with `AURYN_MCP_TOOLS=ask`, like Codex's.
