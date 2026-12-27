@@ -393,8 +393,9 @@ def test_cursor_gets_its_own_wording_and_json(tmp_path):
     assert json.loads(run("{}")) == {}  # no graph: still valid JSON, which Cursor insists on
 
 
-def test_cursors_hooks_print_json_even_when_auryn_is_gone():
-    hooks = session_hook.cursor_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
+@pytest.mark.parametrize("folder", ["such dir", "O\u2019Brien"])
+def test_cursors_hooks_print_json_even_when_auryn_is_gone(folder):
+    hooks = session_hook.cursor_hooks([f"/no/{folder}/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
         proc = (_powershell(entry["command"]) if os.name == "nt" else
                 subprocess.run(["sh", "-c", entry["command"]], capture_output=True, text=True, timeout=30))

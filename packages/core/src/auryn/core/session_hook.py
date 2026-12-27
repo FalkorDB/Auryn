@@ -362,7 +362,7 @@ def cursor_hooks(server_command: list[str]) -> dict:
     def entry(args: tuple[str, ...], timeout: int) -> dict:
         cmd = hook_command(server_command, args + ("--agent", "cursor"))
         if sys.platform == "win32":  # Cursor runs it in PowerShell
-            quoted = " ".join("'" + a.replace("'", "''") + "'" for a in cmd)
+            quoted = " ".join(map(_powershell_quote, cmd))
             return {"command": f"{_POWERSHELL}{quoted} }} catch {{ }}; if ($LASTEXITCODE -ne 0) {{ '{{}}' }}; exit 0",
                     "timeout": timeout}
         return {"command": shlex.join(cmd) + " || echo '{}'", "timeout": timeout}
