@@ -329,8 +329,8 @@ reverse-dependency closure: direct + transitive callers, API endpoints reached, 
 and cross-service consumers. Only the `+`/`-` lines count, never the context around them, and a
 change inside a method maps to that method, not to its class — where the ingestor records line
 spans (C# indexed without Roslyn has none, so its files show up under unmapped files; check them
-before trusting a passing gate). Lines only removed map to the line just above them (git's own
-anchor), so deleting a whole function reports the symbol above it. A diff path is matched against the paths each repo stores
+before trusting a passing gate). Removed lines are read through the diff's old side, so deleting a
+whole function reports that function while the graph still has it. A diff path is matched against the paths each repo stores
 (relative to the folder it was indexed from): first as given, in the project indexed from the
 folder git ran in if there is one, then with leading folders stripped toward a project indexed
 from a folder of that name (a diff taken above the repo). The match as given comes first, so with
@@ -338,7 +338,9 @@ projects indexed at both `/w/workspace` and `/w/workspace/alpha`, a workspace di
 `alpha/src/app.py` is the workspace project's file. A path several projects hold, with no one
 of them picked by the folder git ran in, is mapped in each and flagged; once a project is known to come from the diffed folder, a path only other repos
 hold stays unmapped. `--json` for a PR bot; `--fail-on none|any|cross-service|endpoint`
-exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (default 4),
+exits non-zero to gate a merge in CI; it also fails when the server capped the reads, or when a
+file's synced version is unknown (`stale_files`: synced with uncommitted edits and changed again --
+run `auryn sync`). `--path` (repo to diff), `--max-depth` (default 4),
 `--graph-name` + connection options.
 
 ---

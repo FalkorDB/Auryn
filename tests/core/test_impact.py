@@ -908,9 +908,11 @@ _TWO = "def two():\n    return one()\n\n\n"
     ([("def two():", "def new():\n    return 5\n\n\ndef two():")], ("def new():\n    return 5\n\n\n", ""), []),
     ([("return 1\n", "return 10\n"), ("return one()", "return 20")], ("return 20", "return 21"), ["two"]),
     ([("import os\n", "# note\n" * 9)], (_TWO, ""), ["two"]),
+    ([(_TWO, "")], ("    return 1\n", "    return 1\n\n@cache\n"), ["Box"]),
 ], ids=["revert-beside-a-removal", "edit-beside-a-removal", "edit-below-a-removal", "edit-a-later-function",
         "edit-a-later-function-under-a-grown-one", "edit-a-later-line", "grow-a-later-function",
-        "remove-a-later-function", "edit-one-of-two-changed", "remove-below-a-shift"])
+        "remove-a-later-function", "edit-one-of-two-changed", "remove-below-a-shift",
+        "decorator-where-a-function-was-removed"])
 def test_impact_of_diff_leaves_out_what_changed_between_the_sync_and_the_diff(tmp_path, monkeypatch, since, edit, expected):
     """Reviews (#1258): a graph older than the diff's base. The lines of the commits between were
     taken for the diff's: an edit beside a function removed earlier named that function."""
@@ -1100,6 +1102,23 @@ def test_impact_of_diff_reads_a_diff_with_joined_hunks(tmp_path, monkeypatch):
     subprocess.run(["git", "-C", str(r), "config", "diff.interHunkContext", "50"], check=True)
     (r / "m.py").write_text(_edited(_SYNCED, ("return 1\n", "return 10\n"), ("return Box()", "return Box")))
     assert _names(report()) == ["last", "one"]
+
+
+@pytest.mark.parametrize("synced, edit, expected", [
+    (_SYNCED, ("    return 1\n\n\ndef two():", "    return 1\n@cache\n\ndef two():"), ["two"]),
+    (_DECORATED, ("    return 1\n\n\n@cache\n", "    return 1\n\n\n\n"), ["two"]),
+    (_DECORATED, ("@cache\n", ""), ["two"]),
+], ids=["decorator-and-blank-in-place-of-blanks", "decorator-replaced-by-a-blank-line", "decorator-removed"])
+def test_impact_of_diff_reads_a_decorator_taken_away_or_put_over_blank_lines(tmp_path, monkeypatch, synced, edit, expected):
+    """Review (#1258): a decorator written, or taken away, in the place of blank lines, whichever
+    side of the diff the graph holds."""
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # the graph at the old side
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # and at the new side
 
 
 def test_impact_of_diff_reads_the_commit_of_the_last_sync(tmp_path, monkeypatch):
@@ -1424,6 +1443,30 @@ def test_fail_on_refuses_to_pass_a_server_capped_report(monkeypatch, tmp_path):
     res = CliRunner().invoke(cli_mod.cli, ["impact", "--path", str(tmp_path), "--graph-name", "g", "--fail-on", "endpoint"])
     assert res.exit_code == 2, res.output
     assert "incomplete" in res.output
+
+
+def test_fail_on_refuses_to_pass_a_report_with_stale_files(monkeypatch, tmp_path):
+    """CodeRabbit (#1258): a file whose synced version is unknown may hide changed symbols, so
+    `--fail-on` must not pass on it, as for a server-capped report."""
+    from unittest.mock import MagicMock
+
+    import auryn.cli as cli_mod
+
+    stale = {"changed_symbols": [], "stale_files": ["m.py"], "flags": [],
+             "impact": {"total_affected": 0, "cross_service_consumers": [], "api_endpoints_reached": []}}
+    monkeypatch.setattr(impact_mod, "git_toplevel", lambda p: str(tmp_path))
+    monkeypatch.setattr(impact_mod, "git_diff", lambda *a, **k: "diff --git a/m.py b/m.py\n+++ b/m.py\n@@ -1 +1 @@\n+x\n")
+    monkeypatch.setattr(impact_mod, "impact_of_diff", lambda *a, **k: stale)
+    monkeypatch.setattr(cli_mod, "_render_impact", lambda r: None)
+    client = MagicMock()
+    client.list_graphs.return_value = ["g"]
+    monkeypatch.setattr(cli_mod, "connect_client", lambda *a, **k: client)
+    monkeypatch.setattr(cli_mod, "_resolve_connection", lambda *a, **k: object())
+    args = ["impact", "--path", str(tmp_path), "--graph-name", "g"]
+    res = CliRunner().invoke(cli_mod.cli, [*args, "--fail-on", "any"])
+    assert res.exit_code == 2, res.output
+    assert "m.py" in res.output and "auryn sync" in res.output
+    assert CliRunner().invoke(cli_mod.cli, args).exit_code == 0  # no gate, no failure
 
 
 def test_render_impact_lists_the_files_without_a_changed_symbol_beside_the_others(capsys):
