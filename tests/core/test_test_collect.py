@@ -2335,6 +2335,9 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     listing = ("\n  N.ATest.One\n  N.ATest.Two(x: 1)\n  N.ATest.Two(x: 2)\n  N.Outer+Inner.Deep\n\n"
                "Test discovery summary: found 4 test(s)\n  duration: 1s\n")
     assert dotnet_tools.parse_listing(listing) == {"N.ATest": {"One", "Two"}, "N.Outer+Inner": {"Deep"}}
+    # the summary's lines, wherever they come, colored or not
+    assert dotnet_tools.parse_listing("  N.ATest.One\n  duration: 373ms\n\x1b[32mTest discovery summary\x1b[m\n"
+                                      "  N.Late.Two\n") == {"N.ATest": {"One"}}
     report = tmp_path / "junit.xml"
     report.write_text('<testsuites><testsuite name="t">'
                       '<testcase name="N.ATest.One" classname="N.ATest" time="0.5" />'

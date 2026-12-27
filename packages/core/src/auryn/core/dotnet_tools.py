@@ -137,14 +137,19 @@ def test_name(display: str, cls: str | None = None) -> tuple[str, str] | None:
     return (c, m) if c and m else None
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SUMMARY_LINE = re.compile(r"^  [a-z][a-z ]*: \S")  # the summary's `  duration: 373ms`, `  total: 5`
+
+
 def parse_listing(text: str) -> dict[str, set[str]]:
     """{class: methods} from `--list-tests`: one display name with its class per indented line,
     up to the discovery summary."""
     out: dict[str, set[str]] = {}
     for line in text.splitlines():
-        if line.startswith("Test discovery summary") or line.startswith("Test run summary"):
+        line = _ANSI.sub("", line).rstrip("\r")
+        if "Test discovery summary" in line or "Test run summary" in line:
             break
-        if not line.startswith("  ") or line.startswith("   ") or not line.strip():
+        if not line.startswith("  ") or line.startswith("   ") or not line.strip() or _SUMMARY_LINE.match(line):
             continue
         got = test_name(line)
         if not got:  # its class unknown, it could never be selected
