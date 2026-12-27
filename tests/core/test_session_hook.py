@@ -362,14 +362,15 @@ def _powershell(command, **kw):
                           timeout=60, **kw)
 
 
-def test_copilots_hooks_succeed_even_when_auryn_is_gone():
+@pytest.mark.parametrize("folder, quoted", [("such dir", "such dir"), ("O\u2019Brien", "O\u2019\u2019Brien")])
+def test_copilots_hooks_succeed_even_when_auryn_is_gone(folder, quoted):
     # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
-    hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
+    hooks = session_hook.copilot_hooks([f"/no/{folder}/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
         proc = (_powershell(entry["powershell"]) if os.name == "nt" else
                 subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30))
         assert proc.returncode == 0
-        assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+        assert f"& '/no/{quoted}/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
 
 
 def test_cursor_gets_its_own_wording_and_json(tmp_path):
@@ -423,7 +424,8 @@ def test_copilots_powershell_hook_prints_the_note(tmp_path):
 
 @pytest.mark.parametrize("python, starts", [
     ("C:\\Users\\me\\.venv\\Scripts\\python.exe", "C:\\Users\\me\\.venv\\Scripts\\python.exe -P -m auryn hook "),
-    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook ")])
+    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook "),
+    ("C:\\O\u2019Brien\\python.exe", "& 'C:\\O\u2019\u2019Brien\\python.exe' -P -m auryn hook ")])
 def test_codexs_windows_commands_run_in_powershell_and_are_ours(monkeypatch, python, starts):
     monkeypatch.setattr(session_hook.sys, "platform", "win32")
     entries = session_hook.hook_entries([python, "-P", "-m", "auryn", "mcp"], agent="codex")
@@ -438,6 +440,8 @@ def test_codexs_commands_start_in_the_windows_shells(tmp_path, shell):
     repo = _repo(tmp_path / "repo")
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
     entry = session_hook.hook_entries([sys.executable, "-P", "-m", "auryn", "mcp"], agent="codex")["SessionStart"]
+    if shell.startswith("cmd") and entry["hooks"][0]["command"].startswith("& "):
+        pytest.skip("this Python's path needs PowerShell's form")
     proc = subprocess.run(shell + entry["hooks"][0]["command"], input=json.dumps({"cwd": str(repo)}),
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"], proc.stderr
