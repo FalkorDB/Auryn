@@ -2259,9 +2259,9 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             res = _sh([dotnet, "exec", tools.instrument, repo_root, manifest, backups, *folders], cwd, env, None)
             if res.returncode != 0:
                 raise ValueError(f"instrumenting the test assemblies failed: {_tail(res.stderr or res.stdout)}")
-            summary, _, names = res.stdout.strip().partition("\ninstrumented: ")
+            summary, _, names = res.stdout.strip().partition("\nwith symbols:\t")
             log(f"  {summary}")
-            done = set(names.split())
+            done = set(filter(None, names.split("\t")))
             # a repository library the tests run with no probe in it: no change to it would select them
             missing = sorted({a for app in apps for a in dotnet_tools.project_assemblies(app.path)} - done)
             if missing:
@@ -2368,7 +2368,7 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
-            measured[rid] = sum(s for *_, s in runs)
+            measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
         if not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
         elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):

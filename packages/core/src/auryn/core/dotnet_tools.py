@@ -147,7 +147,7 @@ def parse_listing(text: str) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for line in text.splitlines():
         line = _ANSI.sub("", line).rstrip("\r")
-        if "Test discovery summary" in line or "Test run summary" in line:
+        if line.lstrip().startswith(("Test discovery summary", "Test run summary")):
             break
         if not line.startswith("  ") or line.startswith("   ") or not line.strip() or _SUMMARY_LINE.match(line):
             continue

@@ -2338,6 +2338,8 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     # the summary's lines, wherever they come, colored or not
     assert dotnet_tools.parse_listing("  N.ATest.One\n  duration: 373ms\n\x1b[32mTest discovery summary\x1b[m\n"
                                       "  N.Late.Two\n") == {"N.ATest": {"One"}}
+    assert dotnet_tools.parse_listing('  N.ATest.Check(v: "Test run summary")\n  N.BTest.Two\n') == {
+        "N.ATest": {"Check"}, "N.BTest": {"Two"}}
     report = tmp_path / "junit.xml"
     report.write_text('<testsuites><testsuite name="t">'
                       '<testcase name="N.ATest.One" classname="N.ATest" time="0.5" />'
@@ -2488,6 +2490,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # one filtered out here, one skipped, one with a skipped case
     assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
+    assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5

@@ -40,6 +40,7 @@ internal static class Program
         var done = new Dictionary<Guid, string>();  // mvid -> the instrumented file, to copy
         var log = new StreamWriter(Path.Combine(backups, "backups.txt"), append: true);
         int instrumented = 0, copied = 0;
+        var symbols = new HashSet<string>(StringComparer.Ordinal);  // assemblies read with their symbols
         foreach (string folder in args.Skip(3).Select(Path.GetFullPath).Distinct())
         {
             foreach (string dll in Directory.GetFiles(folder, "*.dll").OrderBy(f => f, StringComparer.Ordinal))
@@ -81,7 +82,7 @@ internal static class Program
                     }
                     continue;
                 }
-                done[mvid] = Instrument(dll, root, backups, log, docs, docIndex, probes) ? dll : null;
+                done[mvid] = Instrument(dll, root, backups, log, docs, docIndex, probes, symbols) ? dll : null;
                 if (done[mvid] != null)
                 {
                     instrumented++;
@@ -113,14 +114,14 @@ internal static class Program
             w.Write("]}");
         }
         Console.WriteLine($"instrumented {instrumented} assemblies ({copied} copies), {probes.Count} methods");
-        // which, for the caller to check the test applications' own project references against
-        Console.WriteLine("instrumented: " + string.Join(" ", done.Values.Where(f => f != null)
-            .Select(Path.GetFileName).Distinct().OrderBy(f => f, StringComparer.Ordinal)));
+        // which had symbols, tab-separated, for the caller to check the applications' project references against
+        Console.WriteLine("with symbols:\t" + string.Join("\t", symbols.OrderBy(f => f, StringComparer.Ordinal)));
         return 0;
     }
 
     private static bool Instrument(string dll, string root, string backups, StreamWriter log, List<string> docs,
-                                   Dictionary<string, int> docIndex, List<KeyValuePair<int, SortedSet<int>>> probes)
+                                   Dictionary<string, int> docIndex, List<KeyValuePair<int, SortedSet<int>>> probes,
+                                   HashSet<string> symbols)
     {
         ModuleDefinition module;
         // the writer resolves the types of constants (an enum's): from the folder, then the runtime;
@@ -147,6 +148,7 @@ internal static class Program
             {
                 return false;
             }
+            symbols.Add(Path.GetFileName(dll));  // read with its symbols: rewritten, or with no method of the repository to
             var tracker = new AssemblyNameReference("Auryn.Coverage.Tracker", new Version(0, 0, 0, 0));
             var probeType = new TypeReference("Auryn.Coverage", "Probe", module, tracker);
             var hit = new MethodReference("Hit", module.TypeSystem.Void, probeType) { HasThis = false };
