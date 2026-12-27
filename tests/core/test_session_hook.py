@@ -169,7 +169,7 @@ def test_prints_a_short_note_naming_related_for_an_indexed_repo(tmp_path):
     register_repo(RepoRegistration(local_dir=str(repo.resolve())))
 
     note = session_hook.session_start(json.dumps({"cwd": str(repo / ".")}))
-    assert "indexed" in note and len(note) <= 650
+    assert note.startswith("[auryn] This repository has an Auryn code graph.") and len(note) <= 650
     # worded as a rule with a trigger, the load step, and subagent propagation
     assert "Before your first Grep, Glob or source-file read for ANY codebase question" in note
     assert "editing included" in note
