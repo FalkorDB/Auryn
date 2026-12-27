@@ -2658,34 +2658,83 @@ def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set
 
 
 def test_dotnet_static_skips_are_read_from_test_attributes(tmp_path):
-    """`Skip = "..."` and [Ignore] skip a test everywhere; a skip decided at run time doesn't count,
-    nor does a reported reason other than the attribute's."""
-    _write(tmp_path, {"T/A.cs": '''\
+    """`Skip = "..."` and [Ignore] skip a test everywhere, by class and what it inherits; a skip
+    decided at run time doesn't count, nor does a reported reason other than the attribute's, a
+    commented-out attribute, another class's method of the same name, or more skipped cases than
+    the attribute skips."""
+    _write(tmp_path, {"T/A.cs": r"""
+namespace N;
+
+public abstract class Base
+{
+    [Theory(Skip = "Issue#1"), MemberData(nameof(IsAsyncData))]
+    public virtual Task Inherited(bool async) => Task.CompletedTask;
+
+    [Fact(Skip = "Issue#1")]
+    public virtual void Redeclared() { }
+}
+
 public class A : Base
 {
     [Fact(Skip = "Issue#1")]
     public void Off() { }
 
-    [ConditionalTheory(Skip = @"Issue ""2"""), MemberData(nameof(IsAsyncData))]
-    public override async Task OffAsync(bool async) => await base.OffAsync(async);
+    [ConditionalTheory(Skip = @"Issue ""2"" [x]"), MemberData(nameof(IsAsyncData))]
+    public async Task Verbatim(bool async) { }
+
+    [Fact(Skip = "Issue#3\t")]
+    public void Escaped() { }
 
     [Test, Ignore("flaky")]
     public void NUnitOff() { }
 
-    [TestMethod]
-    [Ignore]
-    public void MsTestOff() { }
+    [Fact(Skip = "Issue#1", SkipUnless = nameof(Supported))]
+    public void Conditional() { }
 
-    [SkippableFact]
-    public void Dynamic() { Skip.If(true, "Issue#1"); }
-
+    // [Fact(Skip = "Issue#1")]
     [Fact]
-    public void Plain() { }
+    public void Commented() { Assert.Skip("Issue#1"); }
+
+    [Fact /* Skip = "Issue#1" */]
+    public void InlineComment() { Assert.Skip("Issue#1"); }
+
+    [Theory]
+    [InlineData(1, Skip = "Issue#1")]
+    [InlineData(2)]
+    public void OneCase(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+
+    public override Task Inherited(bool async) => base.Inherited(async);
+
+    [ConditionalFact]
+    public override void Redeclared() { Assert.Skip("Issue#1"); }
+
+    public class Inner
+    {
+        [Fact]
+        public void Off() { Assert.Skip("Issue#1"); }
+    }
 }
-'''})
-    static = dotnet_tools.static_skips(str(tmp_path))
-    assert static == {"Off": {"Issue#1"}, "OffAsync": {'Issue "2"'}, "NUnitOff": {"flaky"}, "MsTestOff": {""}}
-    out = dotnet_tools.Outcomes(ran={"Plain"}, failed=set(), skipped={"Off", "Dynamic", "NUnitOff", "MsTestOff"},
-                                secs=0, reasons={"Off": {"Issue#1"}, "Dynamic": {"Issue#1"}, "NUnitOff": {"other"},
-                                                 "MsTestOff": {""}})
-    assert dotnet_tools.statically_skipped(out, static) == {"Off", "MsTestOff"}
+
+public class B
+{
+    [Fact]
+    public void Off() { Assert.Skip("Issue#1"); }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+
+    def excused(rid, **reasons):
+        out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped=set(reasons), secs=0, reasons=reasons)
+        return static.excused(rid, out)
+
+    a = "T/A.cs::A"
+    assert excused(a, Off={"Issue#1": 1}, Verbatim={'Issue "2" [x]': 2}, Escaped={"Issue#3": 1},
+                   NUnitOff={"flaky": 1}, Inherited={"Issue#1": 2}) == {
+        "Off", "Verbatim", "Escaped", "NUnitOff", "Inherited"}
+    assert excused(a, Off={"another reason": 1}) == set()
+    assert excused(a, Conditional={"Issue#1": 1}, Commented={"Issue#1": 1}, InlineComment={"Issue#1": 1}) == set()
+    assert excused(a, OneCase={"Issue#1": 1}) == {"OneCase"}
+    assert excused(a, OneCase={"Issue#1": 2}) == set()  # case 2 skipped at run time
+    assert excused(a, Redeclared={"Issue#1": 1}) == set()  # its own attributes, without the Skip
+    assert excused("T/A.cs::A::Inner", Off={"Issue#1": 1}) == set()
+    assert excused("T/A.cs::B", Off={"Issue#1": 1}) == set()
