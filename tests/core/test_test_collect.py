@@ -2494,3 +2494,35 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
+
+
+def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
+    from auryn.core import dotnet_tools
+    a, b, c = tmp_path / "x" / "Lib.dll", tmp_path / "y" / "Lib.dll", tmp_path / "y" / "Other.dll"
+    for f, data in ((a, b"lib"), (b, b"lib"), (c, b"other")):
+        f.parent.mkdir(exist_ok=True)
+        f.write_bytes(data)
+    calls = []
+
+    def fake(cmd, **kw):  # dotnet-coverage instrument <file>: rewrites it in place
+        calls.append(cmd)
+        with open(cmd[-1], "ab") as fh:
+            fh.write(b"+probes")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(dotnet_tools.subprocess, "run", fake)
+    backups = tmp_path / "bk"
+    backups.mkdir()
+    dotnet_tools.instrument("dotnet-coverage", [str(a), str(b), str(c)], str(backups), {})
+    assert [cmd[-1] for cmd in calls] == [str(a), str(c)]  # b is a's copy: copied, not rewritten
+    assert a.read_bytes() == b.read_bytes() == b"lib+probes" and c.read_bytes() == b"other+probes"
+    dotnet_tools.restore(str(backups))
+    assert (a.read_bytes(), b.read_bytes(), c.read_bytes()) == (b"lib", b"lib", b"other")
+
+
+def test_dotnet_coverage_tool_on_path_wins(tmp_path):
+    from auryn.core import dotnet_tools
+    exe = tmp_path / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
+    exe.write_text("")
+    exe.chmod(0o755)
+    assert dotnet_tools.coverage_tool("dotnet", {"PATH": str(tmp_path)}) == str(exe)
