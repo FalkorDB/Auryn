@@ -649,11 +649,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _read_graph(graph)
         repo = sides = None
         if diff is None:
-            sides = impact_mod.DiffSides(base, head)
             repo = str(resolve_project_root())
             try:
                 repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)
+                sides = impact_mod.DiffSides(diff, base, head)
             except Exception as e:
                 return {"graph": gname, "error": f"couldn't compute git diff in {repo}: {type(e).__name__}: {e}"}
         changed, _deleted = impact_mod.parse_unified_diff(diff)

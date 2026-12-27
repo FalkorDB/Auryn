@@ -251,10 +251,11 @@ def _projects(graph) -> dict[str, _Project]:
     ).result_set:
         if not pid:
             continue
-        # A folder's sync reads the working tree: HEAD then, but for the files not committed. A
-        # commit's records that commit (a folder's `commit_sha` is a content hash, no commit).
-        if not base and re.fullmatch(r"[0-9a-f]{40}", sha or ""):
-            base = sha
+        # `commit_sha` is the last sync's: a commit's own id, or a content hash for a folder's, which
+        # reads the working tree: `base_commit`, but for the files not committed (`dirty_paths`). A
+        # commit's sync leaves those two as an earlier folder's sync set them.
+        if re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            base, dirty = sha, None
         try:
             edited = frozenset(json.loads(dirty or "[]"))
         except (ValueError, TypeError):
@@ -386,35 +387,60 @@ def _file_symbols(graph, path: str) -> list[dict]:
 
 # ── the graph's lines ──────────────────────────────────────────────────────────────────
 class _Added(NamedTuple):
-    """Lines a change adds between lines `after` and `after + 1` of the version the graph holds."""
+    """Lines that go between lines `after` and `after + 1` of the version the graph holds."""
 
     after: int
+    lead: list[str]  # what goes there too, before them, though the change isn't about it
     lines: list[str]
     before: list[str]  # that version of the file
 
 
 def _touches(s: dict, change) -> bool:
     """Whether `change`, a (first, last) line range or an `_Added`, is in the symbol `s`. Lines added
-    after a symbol, with nothing but blank lines between, are its own when they are indented under it (a Python body has no closing
-    line), and lines added right above it when they end in a decorator or an attribute."""
+    after a symbol, with nothing but blank lines between, are its own while they are indented under
+    it (a Python body has no closing line), and so is a decorator or attribute added above it."""
     lo, hi = s["lo"], s["hi"]
     if not isinstance(change, _Added):
         return lo <= change[1] and hi >= change[0]
-    after, lines, before = change
-    if hi <= after <= len(before) and not any(ln.strip() for ln in before[hi:after]):
-        first = next((ln for ln in lines if ln.strip()), "")
-        return _indent(first) > _indent(before[lo - 1])
-    if after == lo - 1:
-        return bool(lines) and lines[-1].lstrip().startswith(("@", "#[", "["))
-    return lo <= after < hi
+    after, lead, lines, before = change
+    if not lo <= len(before):
+        return False
+    indent = _indent(before[lo - 1])
+    if after < lo:
+        return _decorates(lines, before[after:lo - 1], indent)
+    if any(ln.strip() and _indent(ln) <= indent for ln in lead):  # another declaration started before them
+        return False
+    if after < hi:
+        return True
+    return (not any(ln.strip() for ln in before[hi:after])
+            and _indent(next((ln for ln in lines if ln.strip()), "")) > indent)
 
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+def _decorates(lines: list[str], between: list[str], indent: int) -> bool:
+    """Whether `lines` end in a decorator or an attribute (`@x`, `#[x]`, `[X]`) of the declaration
+    `between` lines below them, which starts at `indent`: only decorators stand between the two."""
+    marks = ("@", "#[", "[")
+
+    def part(line: str) -> bool:  # a decorator's first line, or one it goes on with
+        text = line.lstrip()
+        return bool(text) and (_indent(line) > indent or text.startswith((*marks, ")", "]", "}")))
+
+    if not all(part(ln) for ln in between):
+        return False
+    for ln in reversed(lines):
+        if not part(ln):
+            return False
+        if _indent(ln) == indent and ln.lstrip().startswith(marks):
+            return True
+    return False
+
+
 class _Hunk(NamedTuple):
-    """`count` lines from `start` of the synced version became `new_count` from `new_start`."""
+    """`count` lines from `start` of the old side became `new_count` from `new_start` of the new."""
 
     start: int
     count: int
@@ -441,38 +467,69 @@ def _hunks(diff: str) -> dict[str, list[_Hunk]]:
     return out
 
 
-def _translate(ranges, hunks: list[_Hunk], before) -> list:
-    """`ranges` of the new version of a file as changes to the version `hunks` start from: each
-    unchanged line keeps its place, and a changed one stands for the lines it replaced. `before()`
-    is that version's lines."""
+def _place(hunks: list[_Hunk], first: int, count: int, before) -> tuple[list, list]:
+    """Where the `count` lines from `first` of the new side of `hunks` are on its old side, as (the
+    lines that are there too, what stands for the others): the line a changed one replaced, or an
+    `_Added` where there is none. `before()`: the old side's lines."""
+    kept: list = []
+    others: list = []
+    line, end = first, first + count
+    shift = 0
+    for h in [*hunks, None]:
+        start = end if h is None else h.new_start if h.new_count else h.new_start + 1
+        if line < min(start, end):
+            kept.append((line - shift, min(start, end) - 1 - shift))
+            line = min(start, end)
+        if h is None or line >= end:
+            break
+        stop = min(end, start + h.new_count)
+        if line < stop:
+            at, to = line - start, stop - start
+            if at < h.count:
+                others.append((h.start + at, h.start + min(to, h.count) - 1))
+            if to > h.count:
+                own = max(at, h.count)
+                others.append(_Added(_last(h), h.added[h.count:own], h.added[own:to], before()))
+            line = stop
+        shift += h.new_count - h.count
+    return kept, others
+
+
+def _last(h: _Hunk) -> int:
+    """The last old-side line of a hunk, or the line above it when it only adds."""
+    return h.start + h.count - 1 if h.count else h.start
+
+
+def _translate(asked: list[_Hunk], from_old: list[_Hunk], from_new: list[_Hunk], before) -> list:
+    """The `asked` hunks, a diff's own, as changes to the version the graph holds (`before()`: its
+    lines), given the hunks from that version to each side of the diff.
+
+    Each asked line is looked up through the side it is on: a removed line through the old side, an
+    added one through the new. The version has the removed lines when it is the old side or
+    older, and the added ones when it already holds the change; a line it has under neither is
+    placed by the lines around it. Going by the asked lines alone keeps out what else happened
+    between the version and the diff."""
     out: list = []
-    for lo, hi in ranges:
-        removals = [h for h in hunks if not h.new_count and (lo <= h.new_start < hi or lo == hi == h.new_start)]
-        out += [(h.start, h.start + h.count - 1) for h in removals]
-        if removals and lo == hi:  # the line above a removal (see parse_unified_diff) didn't change
-            continue
-        at, shift = lo, 0
-        for h in hunks:
-            first = h.new_start if h.new_count else h.new_start + 1
-            if first > hi:
-                break
-            if h.new_count and first + h.new_count > at:
-                if at < first:
-                    out.append((at - shift, first - 1 - shift))
-                out.append((h.start, h.start + h.count - 1) if h.count else _Added(h.start, h.added, before()))
-                at = first + h.new_count
-            elif not h.new_count and at < first:
-                out.append((at - shift, first - 1 - shift))
-                at = first
-            shift += h.new_count - h.count
-        if at <= hi:
-            out.append((at - shift, hi - shift))
+    for h in asked:
+        removed, removed_near = _place(from_old, h.start, h.count, before)
+        added, added_near = _place(from_new, h.new_start, h.new_count, before)
+        if added:
+            out += removed + added + added_near
+        elif h.count:
+            out += removed + removed_near
+        else:  # only adds, and the version has none of it: after the line it was added under
+            above, near = _place(from_old, h.start, 1, before) if h.start else ([(0, 0)], [])
+            spot = (above or near)[-1]
+            out.append(spot._replace(lead=spot.lead + spot.lines, lines=h.added) if isinstance(spot, _Added)
+                       else _Added(spot[1], [], h.added, before()))
     return out
 
 
 class DiffSides(NamedTuple):
-    """What `git_diff` was asked for, so impact_of_diff can read the diff's new side again."""
+    """A diff `git_diff` gave and what it was asked for, so impact_of_diff can compare either side
+    of it with the version the graph holds."""
 
+    diff: str
     base: str | None = None
     head: str | None = None
     staged: bool = False
@@ -503,12 +560,13 @@ def _as_synced(graph, resolved: dict[str, tuple[str, set[str]]], changed, projec
     paths whose version isn't known).
 
     A diff's line numbers are those of its new side, while the graph's are those of the last sync --
-    by default the last commit, so an uncommitted edit shifts every line below it. git says how one
-    becomes the other, from the commit the project recorded. A file that had uncommitted edits at
-    the sync is in no commit: its lines are taken as they are, and the path is unsure unless the
-    graph's symbols are still where it has them."""
+    by default the last commit, so an uncommitted edit shifts every line below it. git says how
+    that version became each side, from the commit the project recorded (see _translate). A file
+    that had uncommitted edits at the sync is in no commit: its lines are taken as they are, and the
+    path is unsure unless the graph's symbols are still where it has them."""
     out: dict[tuple[str, str], list] = {}
     unsure: set[str] = set()
+    asked = _hunks(sides.diff)
     by_commit: dict[str | None, list[tuple[str, str]]] = {}
     for path, (graph_path, owners) in resolved.items():
         if changed[path] == [_FULL_SPAN]:  # deleted: every symbol, wherever it was
@@ -518,20 +576,22 @@ def _as_synced(graph, resolved: dict[str, tuple[str, set[str]]], changed, projec
             commit = pr.commit if pr and graph_path not in pr.dirty else None
             by_commit.setdefault(commit, []).append((path, pid))
     for commit, pairs in by_commit.items():
-        hunks = None
+        from_old = from_new = None
         if commit:
+            among = {"relative": True, "paths": sorted({p for p, _ in pairs})}
             try:
-                hunks = _hunks(git_diff(repo, commit, sides.head if sides.base else None, staged=sides.staged,
-                                        relative=True, paths=sorted({p for p, _ in pairs})))
+                from_new = _hunks(git_diff(repo, commit, sides.head if sides.base else None, staged=sides.staged, **among))
+                if from_new:  # else the graph is at the new side: nothing to translate
+                    from_old = _hunks(git_diff(repo, commit, sides.base or "HEAD", **among))
             except (subprocess.CalledProcessError, OSError):
-                pass  # a commit this clone doesn't have
+                from_new = None  # a commit this clone doesn't have
         for path, pid in pairs:
-            if hunks is None:
+            if from_new is None:
                 if not _in_place(graph, resolved[path][0], pid, projects, _file_lines(repo, sides.new, path)):
                     unsure.add(path)
-            elif path in hunks:
-                old = cache(partial(_file_lines, repo, commit, path))  # read once, and only for added lines
-                out[path, pid] = _translate(changed[path], hunks[path], old)
+            elif path in from_new:
+                before = cache(partial(_file_lines, repo, commit, path))  # read once, and only for added lines
+                out[path, pid] = _translate(asked.get(path, []), from_old.get(path, []), from_new[path], before)
     return out, unsure
 
 
@@ -694,15 +754,15 @@ def impact_of_diff(
                       for p in changed if p not in mapped.indexed)
     # files the graph has, changed where it has no symbol: imports, comments, a function it hasn't seen
     no_symbol = sorted(mapped.indexed - mapped.paths)
-    stale = ([f"{', '.join(sorted(mapped.unsure))} changed since the graph was synced, from a version no commit "
-              "holds: the changed symbols there may be wrong -- run `auryn sync`, then ask again"]
-             if mapped.unsure else [])
+    stale_files = sorted(mapped.unsure)
+    stale = [stale_warning(stale_files)] if stale_files else []
 
     if not changed_ids:
         empty = {
             "changed_symbols": [],
             "unmapped_files": unmapped,
             "no_symbol_files": no_symbol,
+            "stale_files": stale_files,
             "impact": _empty_impact(),
             "flags": ["no graph symbols overlap the changed lines ("
                       + ("only imports, comments or new code changed there" if no_symbol and not unmapped else
@@ -807,6 +867,7 @@ def impact_of_diff(
         "changed_symbols": changed_syms,
         "unmapped_files": unmapped,
         "no_symbol_files": no_symbol,
+        "stale_files": stale_files,
         "impact": {
             "total_affected": total,
             "direct_count": sum(1 for r in everything if r[3] == 1),
@@ -828,6 +889,13 @@ def impact_of_diff(
     if reader.hit:
         report["server_capped"] = True
     return report
+
+
+def stale_warning(files: list[str]) -> str:
+    """What to say of a report's `stale_files`: see _as_synced."""
+    named = ", ".join(files[:3]) + (f" and {len(files) - 3} more" if len(files) > 3 else "")
+    return (f"{named} changed since the graph was synced, from a version no commit holds: "
+            "the changed symbols there may be wrong -- run `auryn sync`, then ask again")
 
 
 def _capped_flag(cap: int | None) -> str:

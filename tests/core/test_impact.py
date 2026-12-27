@@ -808,8 +808,8 @@ def last():
 """
 
 
-def _behind(tmp_path, dirty=None):
-    """(repo, impact): a git repository with `m.py` committed and ingested -- `dirty`: its
+def _behind(tmp_path, dirty=None, synced=None):
+    """(repo, commit, impact): a git repository with `m.py` committed and ingested -- `dirty`: its
     uncommitted text at the time -- and the changed symbols and report of a diff there."""
     from auryn.core import ingest
     from auryn.core.graph_client import GraphWriter
@@ -818,7 +818,7 @@ def _behind(tmp_path, dirty=None):
     r.mkdir()
     for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
         subprocess.run(["git", "-C", str(r), *args], check=True)
-    (r / "m.py").write_text(_SYNCED)
+    (r / "m.py").write_text(synced or _SYNCED)
     commit = lambda: [subprocess.run(["git", "-C", str(r), *a], check=True)  # noqa: E731
                       for a in (["add", "-A"], ["commit", "-qm", "x"])]
     commit()
@@ -827,9 +827,16 @@ def _behind(tmp_path, dirty=None):
     g = _seeded(tmp_path, "RETURN 1")
     ingest.ingest_directory(GraphWriter(g), str(r), project_name="demo", deep="off")
 
+    def sync_commit():
+        ingest.ingest_repository(GraphWriter(g), str(r), ref="HEAD", project_name="demo", deep="off",
+                                 cache_root=tmp_path / "cache")
+
+    commit.sync = sync_commit
+
     def report(base=None, head=None, staged=False):
-        changed, _ = parse_unified_diff(git_diff(str(r), base, head, staged=staged))
-        return impact_of_diff(g, changed, repo=str(r), sides=DiffSides(base, head, staged))
+        diff = git_diff(str(r), base, head, staged=staged)
+        changed, _ = parse_unified_diff(diff)
+        return impact_of_diff(g, changed, repo=str(r), sides=DiffSides(diff, base, head, staged))
 
     return r, commit, report
 
@@ -877,6 +884,94 @@ def test_impact_of_diff_with_a_graph_of_neither_side(tmp_path, monkeypatch):
     commit()
     (r / "m.py").write_text("# note\n" * 9 + _SYNCED.replace("return 1", "return 10"))
     assert _names(report()) == ["one"]
+
+
+def _edited(text, *edits):
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return text
+
+
+_TWO = "def two():\n    return one()\n\n\n"
+
+
+@pytest.mark.parametrize("since, edit, expected", [
+    ([("return 1\n", "return 10\n"), (_TWO, "")], ("return 10\n", "return 1\n"), ["one"]),
+    ([(_TWO, "")], ("return 1\n", "return 10\n"), ["one"]),
+    ([("def one():\n    return 1\n\n\n", ""), ("return one()", "return 2")], ("return 2", "return 7"), ["two"]),
+    ([("    return 1\n", "    print(1)\n    return 1\n\n\ndef new():\n    return 5\n")], ("return 5", "return 6"), []),
+    ([("    return 1\n", "    return 1\n    print(1)\n\n\ndef new():\n    return 5\n")], ("return 5", "return 6"), []),
+    ([("    return 1\n", "    return 1\n    print(1)\n\n\ndef new():\n    return 5\n")], ("print(1)", "print(2)"), ["one"]),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], ("return 5\n", "return 5\n    print(5)\n"), []),
+    ([("def two():", "def new():\n    return 5\n\n\ndef two():")], ("def new():\n    return 5\n\n\n", ""), []),
+    ([("return 1\n", "return 10\n"), ("return one()", "return 20")], ("return 20", "return 21"), ["two"]),
+    ([("import os\n", "# note\n" * 9)], (_TWO, ""), ["two"]),
+], ids=["revert-beside-a-removal", "edit-beside-a-removal", "edit-below-a-removal", "edit-a-later-function",
+        "edit-a-later-function-under-a-grown-one", "edit-a-later-line", "grow-a-later-function",
+        "remove-a-later-function", "edit-one-of-two-changed", "remove-below-a-shift"])
+def test_impact_of_diff_leaves_out_what_changed_between_the_sync_and_the_diff(tmp_path, monkeypatch, since, edit, expected):
+    """Reviews (#1258): a graph older than the diff's base. The lines of the commits between were
+    taken for the diff's: an edit beside a function removed earlier named that function."""
+    r, commit, report = _behind(tmp_path)
+    base = _edited(_SYNCED, *since)
+    (r / "m.py").write_text(base)
+    commit()
+    (r / "m.py").write_text(_edited(base, edit))
+    assert _names(report()) == expected
+    commit()
+    assert _names(report("HEAD~1", "HEAD")) == expected
+
+
+def test_impact_of_diff_does_not_take_an_edited_line_for_a_removals_place(tmp_path, monkeypatch):
+    """A removal is placed at the line above it, which here is the one line the diff edits."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    return 1\ndef gone():\n    return 2\ndef last():\n    return 3\n")
+    (r / "m.py").write_text("def one():\n    return 10\ndef last():\n    return 3\n")
+    commit()
+    (r / "m.py").write_text("def one():\n    return 1\ndef last():\n    return 3\n")
+    assert _names(report()) == ["one"]
+
+
+def test_impact_of_diff_reads_a_function_split_since_the_sync(tmp_path, monkeypatch):
+    """The end of `one` became a function of its own: a change there isn't in `one`."""
+    r, commit, report = _behind(tmp_path, synced="def one():\n    a = 1\n\n    b = 2\n    return b\n")
+    split = "def one():\n    a = 1\n\n\ndef new():\n    c = 3\n\n    b = 2\n    return b\n"
+    (r / "m.py").write_text(split)
+    commit()
+    (r / "m.py").write_text(split.replace("c = 3", "c = 4"))
+    assert _names(report()) == []
+
+
+_DECORATED = _SYNCED.replace("def two():", "@cache\ndef two():")
+
+
+@pytest.mark.parametrize("synced, edit, expected", [
+    (_SYNCED, ("def two():", "@retry(\n    times=3,\n)\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(times=3,\n       wait=1)\ndef two():"), ["two"]),
+    (_SYNCED, ("    def put", "    @retry(\n        times=3,\n    )\n    def put"), ["put"]),
+    (_DECORATED, ("@cache\n", "@log\n@cache\n"), ["two"]),
+    (_DECORATED, ("@cache\n", "@retry(\n    times=3,\n)\n@cache\n"), ["two"]),
+    (_SYNCED, ("def two():", "SIZES = [\n    3,\n]\ndef two():"), []),
+    (_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"), []),
+], ids=["multi-line", "multi-line-closed-on-its-last-line", "multi-line-on-a-method", "above-a-decorator",
+        "multi-line-above-a-decorator", "a-list-above", "a-decorated-function-above"])
+def test_impact_of_diff_reads_a_decorator_added_above_a_function(tmp_path, monkeypatch, synced, edit, expected):
+    r, _commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+
+
+def test_impact_of_diff_reads_the_commit_of_the_last_sync(tmp_path, monkeypatch):
+    """Review (#1258): a commit's sync leaves the `base_commit` and `dirty_paths` of an earlier
+    folder's sync, and the lines were translated to that older version."""
+    r, commit, report = _behind(tmp_path, dirty=_SYNCED + "# edited\n")
+    (r / "m.py").write_text("# note\n" * 5 + _SYNCED)
+    commit()
+    commit.sync()
+    (r / "m.py").write_text("# note\n" * 12 + _edited(_SYNCED, ("return Box()", "return Box")))
+    got = report()
+    assert _names(got) == ["last"]
+    assert not any("auryn sync" in f for f in got["flags"])
 
 
 def test_impact_of_diff_tells_an_indexed_file_from_an_unmapped_one(tmp_path, monkeypatch):
@@ -1188,3 +1283,15 @@ def test_fail_on_refuses_to_pass_a_server_capped_report(monkeypatch, tmp_path):
     res = CliRunner().invoke(cli_mod.cli, ["impact", "--path", str(tmp_path), "--graph-name", "g", "--fail-on", "endpoint"])
     assert res.exit_code == 2, res.output
     assert "incomplete" in res.output
+
+
+def test_render_impact_lists_the_files_without_a_changed_symbol_beside_the_others(capsys):
+    """Review (#1258): they were printed only when no symbol changed anywhere."""
+    from auryn.cli import _render_impact
+
+    report = {"changed_symbols": [{"id": "p/a", "name": "alpha", "kind": "Function"}], "unmapped_files": [],
+              "no_symbol_files": ["imports.py"], "flags": [],
+              "impact": {"total_affected": 0, "tests_covering": [], "tests_covering_measured": [],
+                         "tests_covering_by_symbol": {}}}
+    _render_impact(report)
+    assert "only imports, comments or new code changed in: imports.py" in capsys.readouterr().out
