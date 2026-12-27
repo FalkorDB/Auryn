@@ -158,3 +158,11 @@ def test_kernel_launch_and_device_call_lines_anchor_at_the_callee_identifier():
     calls = {i.from_key["id"].split(".func.")[1].split("(")[0]: i.properties.get("lines")
              for i in items if isinstance(i, GraphEdge) and i.rel_type == "CALLS"}
     assert calls["k"] == [2] and calls["host"] == [4, 6], calls
+
+
+def test_launching_two_overloads_launches_both():
+    raw = parse_source(
+        b"__global__ void k(int a) {}\n__global__ void k(int a, int b) {}\n__global__ void k(int a, int b, int c) {}\n"
+        b"void run() { k<<<1, 1>>>(1); k<<<1, 1>>>(1, 2); }\n", "a.cu")
+    launched = {e.to_key["id"].rsplit(".", 1)[-1] for e in _launches(resolution.resolve([raw], "cuda://p"))}
+    assert launched == {"k(int)", "k(int,int)"}

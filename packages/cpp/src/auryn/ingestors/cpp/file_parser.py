@@ -358,8 +358,10 @@ def parse_source(source: bytes, path_label: str, parser=None) -> RawFile:
         """How many arguments a call's `(..)` / `{..}` passes (no list, `new Foo`: none), or None when the
         source doesn't say: a pack expansion (`args...`) or a parse error among them."""
         count = 0
+        if arguments is not None and arguments.has_error:
+            return None
         for a in arguments.named_children if arguments is not None else ():
-            if a.type in ("parameter_pack_expansion", "variadic_parameter_declaration", "ERROR"):
+            if a.type in ("parameter_pack_expansion", "variadic_parameter_declaration"):
                 return None
             count += a.type != "comment"
         return count

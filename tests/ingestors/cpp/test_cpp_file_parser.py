@@ -506,3 +506,8 @@ def test_a_call_carries_how_many_arguments_it_passes():
         (0, False), (1, False)]  # `new W{1, 2}` is `W b{1, 2}` again, `new W[2]{..}` the array
     assert [args for name, args, _ in calls if name in ("m", "s")] == [1, 2, 1]
     assert [args for name, args, _ in calls if name == "k"] == [None]
+
+
+def test_arguments_with_a_parse_error_are_not_counted():
+    rf = parse_source(b"void go() { f(1, 2); f((a + ), 2); }\n", "a.cpp")
+    assert [c.args for c in rf.functions[0].calls if c.name == "f"] == [2, None]
