@@ -980,12 +980,15 @@ _DECORATED = _SYNCED.replace("def two():", "@cache\ndef two():")
     (_SYNCED, ("\n\n\ndef two():", "\n\n@cache\ndef two():"), ["two"]),  # in the place of a blank line
     (_SYNCED, ("    return one()\n\n", "    return one()\n    print(3)\n"), ["two"]),
     (_DECORATED, ("@cache\n", "@log\n"), ["two"]),
+    (_SYNCED, ("def two():", "@registry[\"cached\"]\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@factory().decorate\ndef two():"), ["two"]),
+    (_SYNCED, ("def two():", "@retry(\")\",\n       times=3)\ndef two():"), ["two"]),
     (_SYNCED, ("def two():", "[1, 2]\ndef two():"), []),
     (_SYNCED, ("def two():", "SIZES = [\n    3,\n]\ndef two():"), []),
     (_SYNCED, ("def two():", "@cache\ndef new():\n    return 5\n\n\ndef two():"), []),
 ], ids=["multi-line", "multi-line-closed-on-its-last-line", "multi-line-on-a-method", "above-a-decorator",
         "multi-line-above-a-decorator", "above-a-comment", "multi-line-with-a-blank-line", "for-a-blank-line",
-        "body-for-a-blank-line", "changed", "a-list-expression-above", "a-list-above", "a-decorated-function-above"])
+        "body-for-a-blank-line", "changed", "subscript", "attribute-of-a-call", "bracket-in-a-string", "a-list-expression-above", "a-list-above", "a-decorated-function-above"])
 def test_impact_of_diff_reads_a_decorator_added_above_a_function(tmp_path, monkeypatch, synced, edit, expected):
     r, commit, report = _behind(tmp_path, synced=synced)
     (r / "m.py").write_text(_edited(synced, edit))
@@ -1014,11 +1017,50 @@ def test_impact_of_diff_reads_added_lines_of_a_language_with_braces(tmp_path, mo
     assert _names(report()) == expected
 
 
+_GO = "package m\n\ntype S struct{}\n\nfunc (s S) One() int {\n\treturn 1\n}\n\nfunc (s S) Last() int {\n\treturn 3\n}\n"
+_JS = "class Box {\n  one() {\n    return 1;\n  }\n\n  last() {\n    return 3;\n  }\n}\n"
+_RUST_ONE_LINE = "#[inline] fn one() -> i32 {\n    1\n}\n\nfn two() -> i32 {\n    2\n}\n"
+_JAVA = "class Box {\n  @Deprecated int one() {\n    return 1;\n  }\n\n  int two() {\n    return 2;\n  }\n}\n"
+
+
+@pytest.mark.parametrize("file, synced, since, edit, expected", [
+    # every Go method starts with `func (`: one that replaced another was taken for it
+    ("m.go", _GO, ("One() int {\n\treturn 1", "Two() int {\n\tx := 2\n\treturn x"), ("x := 2", "x := 5"), []),
+    ("m.go", _GO, ("One() int {\n\treturn 1", "One(a int) int {\n\tx := 2\n\treturn x"), ("x := 2", "x := 5"), ["One"]),
+    ("m.js", _JS, None, ("  }\n\n  last", "  }\n  #two() {\n    return 2;\n  }\n\n  last"), ["Box"]),
+    ("m.ts", _JS, None, ("  }\n\n  last", "  }\n  *two() {\n    yield 2;\n  }\n\n  last"), ["Box"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("    1\n", "    5\n"), ["one"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("#[inline]", "#[inline(always)]"), ["one"]),
+    ("m.rs", _RUST_ONE_LINE, None, ("fn two", "#[inline] #[must_use] // hot\nfn two"), ["two"]),
+    ("m.java", _JAVA, None, ("return 1", "return 5"), ["one"]),
+    ("m.py", _SYNCED, ("class Box:", "class Crate:"), ("return 3", "return 4"), ["put"]),
+], ids=["go-another-method", "go-signature", "js-private-method", "ts-generator-method", "rust-attribute-on-the-line",
+        "rust-attribute-on-the-line-changed", "rust-two-attributes", "java-annotation-on-the-line", "class-renamed"])
+def test_impact_of_diff_reads_the_declarations_of_a_language(tmp_path, monkeypatch, file, synced, since, edit, expected):
+    """Reviews (#1258). `since`: committed between the sync and the diff."""
+    r, commit, report = _behind(tmp_path, synced=synced, file=file)
+    base = _edited(synced, since) if since else synced
+    (r / file).write_text(base)
+    if since:
+        commit()
+    (r / file).write_text(_edited(base, edit))
+    assert _names(report()) == expected
+
+
 @pytest.mark.parametrize("path, line", [("m.cs", 2), ("m.py", 1)])
 def test_a_bracket_is_an_attribute_only_where_the_language_has_them(path, line):
     """The line `[Obsolete]` adds above line 2 of the synced version."""
     side = impact_mod._Side(["int x;", "[Obsolete]", "int Two()"], impact_mod._hunks("+++ b/m\n@@ -1,0 +2 @@\n+[Obsolete]")["m"], path, set())
     assert side.change(2) == ((2, 2) if line == 2 else impact_mod._Between(1, 2))
+
+
+@pytest.mark.parametrize("path, text, alone", [
+    ("m.cs", "[Fact]", True), ("m.cs", "[Fact] void One()", False), ("m.cs", "[A][B(1)]", True), ("m.cs", "[A(", True),
+    ("m.php", "#[A]", True), ("m.java", "@A @B(1) // why", True), ("m.java", "@ x", False), ("m.ts", "@Component({", True),
+    ("m.kt", "@A fun one() {", False), ("m.rb", "@x = 1", False),
+])
+def test_a_decorator_with_its_declaration_on_the_line_is_the_declaration(path, text, alone):
+    assert impact_mod._Side([text], [], path, set())._decorates(1) is alone
 
 
 def test_impact_of_diff_leaves_a_decorator_to_a_function_the_graph_does_not_have(tmp_path, monkeypatch):
@@ -1044,10 +1086,11 @@ def test_impact_of_diff_with_a_graph_of_the_new_side(tmp_path, monkeypatch, dirt
     assert not any("auryn sync" in f for f in got["flags"])
 
 
-def test_impact_of_diff_says_when_the_last_function_grew_since_an_uncommitted_sync(tmp_path, monkeypatch):
+@pytest.mark.parametrize("added", ["    print(1)\n", "# note\n    print(1)\n"], ids=["statement", "below-a-comment"])
+def test_impact_of_diff_says_when_the_last_function_grew_since_an_uncommitted_sync(tmp_path, monkeypatch, added):
     """Review (#1258): what the graph has is still in its place, but the function goes on below it."""
     r, _commit, report = _behind(tmp_path, dirty="# note\n" + _SYNCED)
-    (r / "m.py").write_text("# note\n" + _SYNCED + "    print(1)\n")
+    (r / "m.py").write_text("# note\n" + _SYNCED + added)
     assert report()["stale_files"] == ["m.py"]
 
 

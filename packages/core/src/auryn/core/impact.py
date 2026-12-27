@@ -432,9 +432,18 @@ def _touches(s: dict, change) -> bool:
     return s["lo"] <= change[1] and s["hi"] >= change[0]
 
 
-_NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*|--|$)")  # a blank line, a comment, a C preprocessor line
+# a blank line, a comment, a C preprocessor line; in JavaScript `#two() {` is a private method
+_NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*(?!\w)|--|$)")
+_NO_CODE_JS = re.compile(r"\s*(//|/\*|\*(?!\w)|$)")
 _CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
 _ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
+# a declaration up to its parameters; a Go method has its receiver before its name
+_DECLARED = re.compile(r"(?:\s*func\s*\([^)]*\)\s*)?[^(]*(?=\()")
+
+
+def _no_code(path: str) -> re.Pattern:
+    """What matches the lines of `path` that hold no code."""
+    return _NO_CODE_JS if re.search(r"\.[cm]?[jt]sx?$", path) else _NO_CODE
 
 
 def _depth(line: str) -> int:
@@ -447,24 +456,31 @@ class _Side:
     `starts`: the lines of that version a symbol starts on."""
 
     def __init__(self, lines: list[str], hunks: list[_Hunk], path: str, starts: set[int]):
-        self.lines, self.mark = lines, _ATTRIBUTE.get(PurePosixPath(path).suffix, "@")
+        suffix = PurePosixPath(path).suffix
+        self.lines, self.no_code = lines, _no_code(path)
+        self.mark, self.python = _ATTRIBUTE.get(suffix, "@"), suffix in (".py", ".pyi")
         self.held: dict[int, int] = {}  # the line of that version each line is
         # a declaration that moved or whose signature changed is still that declaration
         gone: dict[str, set[int]] = {}
         for h in hunks:
             for i, text in enumerate(h.removed, h.start):
-                if i in starts and "(" in text:
-                    gone.setdefault(text.split("(")[0], set()).add(i)
+                if i in starts and (name := _DECLARED.match(text)):
+                    gone.setdefault(name[0], set()).add(i)
+        renamed: set[int] = set()  # lines in the place of a declaration, as deep as it was
         line = at = 1
         for h in hunks:
             until = h.new_start if h.new_count else h.new_start + 1
             self.held.update(zip(range(line, until), range(at, at + until - line)))
             line, at = until + h.new_count, h.start + h.count if h.count else h.start + 1
+            depths = {_depth(text) for i, text in enumerate(h.removed, h.start) if i in starts}
             for i in range(until, min(line, len(lines) + 1)):
-                was = gone.get(lines[i - 1].split("(")[0], set()) if "(" in lines[i - 1] else set()
+                name = _DECLARED.match(lines[i - 1])
+                was = gone.get(name[0], set()) if name else set()
                 was = {w for w in was if h.start <= w < h.start + h.count} or was
                 if len(was) == 1:
                     self.held[i] = min(was)
+                elif _depth(lines[i - 1]) in depths:
+                    renamed.add(i)
         self.held.update(zip(range(line, len(lines) + 1), range(at, at + len(lines))))
         self.parent: dict[int, int | None] = {}  # the line each line is indented under
         above: list[int] = []
@@ -472,10 +488,12 @@ class _Side:
             depth = _depth(text)
             under = [a for a in above if _depth(lines[a - 1]) < depth]
             self.parent[i] = under[-1] if under else None
-            if not _NO_CODE.match(text):
+            if not self.no_code.match(text):
                 above = [*under, i]
-            # git pairs equal lines, also of two functions: the same line is under the same line
-            if under and under[-1] not in self.held and not _CLOSES.match(text):
+            # git pairs equal lines, also of two functions: the same line is under the same line, or is a
+            # method of a class that was renamed
+            if under and under[-1] not in self.held and not _CLOSES.match(text) and not (
+                    under[-1] in renamed and self.held.get(i) in starts):
                 self.held.pop(i, None)
         self._held_lines = sorted(self.held)
         self._decorated: dict[int, int | None] = {}  # _declaration's answers
@@ -489,18 +507,28 @@ class _Side:
 
     def _decorates(self, line: int) -> bool:
         """Whether a decorator or an attribute starts on `line`, and nothing else is there."""
-        text = re.sub(r"\s+(#|//).*", "", self.lines[line - 1]).strip()
-        if not text.startswith(self.mark):
-            return False
-        opens = sum(text.count(c) for c in "([{") > sum(text.count(c) for c in ")]}")
-        return opens or text.endswith("]" if "[" in self.mark else ")") or bool(re.fullmatch(r"@[\w.:]+", text))
+        text = self.lines[line - 1].strip()
+        if self.python or not text.startswith(self.mark):
+            return text.startswith(self.mark)
+        while text.startswith(self.mark):  # `@Test void one() {` and `#[inline] fn one() {` are the declaration
+            text = text.removeprefix("#") if "[" in self.mark else re.sub(r"^@[\w.:]*\s*", "", text)
+            if text.startswith(("(", "[")):
+                depth = 0
+                for at, c in enumerate(text):
+                    depth += (c in "([{") - (c in ")]}")
+                    if not depth:
+                        break
+                else:
+                    return True  # goes on below
+                text = text[at + 1:].lstrip()
+        return not text or text.startswith("//")
 
     def _declaration(self, start: int) -> int | None:
         """The line of the declaration below the decorator that starts on line `start`."""
         if start not in self._decorated:
             depth = _depth(self.lines[start - 1])
             self._decorated[start] = next(
-                (i for i in range(start + 1, len(self.lines) + 1) if not _NO_CODE.match(self.lines[i - 1])
+                (i for i in range(start + 1, len(self.lines) + 1) if not self.no_code.match(self.lines[i - 1])
                  and _depth(self.lines[i - 1]) <= depth and not self._decorates(i)), None)
         return self._decorated[start]
 
@@ -619,7 +647,7 @@ def _in_place(graph, graph_path: str, pid: str, projects, lines: list[str]) -> b
         {"ids": list(syms)}).result_set
 
     def grew(s: dict) -> bool:  # goes on below its end
-        below = next((ln for ln in lines[s["hi"]:] if ln.strip()), "")
+        below = next((ln for ln in lines[s["hi"]:] if not _no_code(graph_path).match(ln)), "")
         return _depth(below) > _depth(lines[s["lo"] - 1]) + 1
 
     return bool(rows) and all(src.strip() in "\n".join(lines[syms[i]["lo"] - 1:syms[i]["hi"]])
