@@ -204,7 +204,7 @@ def stream_apply(
     authored, and would otherwise diff them away before reconcile_linkages heals them (the cross-repo
     `consumer_first` heal). The placeholders are owned by the fast pass + the linkage reconciler, not
     the deep upgrade. Only extern:// targets are affected; in-prefix edges diff normally either way."""
-    from auryn.core.linkage import reexport_alias_keys, release_linkages  # local: linkage -> graph_client -> graph_sync
+    from auryn.core.linkage import demote_removed, reexport_alias_keys, release_linkages  # local: linkage -> graph_client -> graph_sync
 
     with phase("read_fingerprints"):
         node_fps, edge_fps = writer.read_fingerprints(id_prefix, node_labels)
@@ -338,6 +338,7 @@ def stream_apply(
             }
             stats.nodes_removed += _reclaim_orphan_placeholders(writer, extern_candidates)
         if node_fps:
+            placeholders.extend(demote_removed(writer, id_prefix, ((label, str(dict(k)["id"])) for label, k in node_fps)))
             writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps if label != "Project"])
             writer.delete_nodes([(label, dict(k)) for (label, k) in projects])
             stats.nodes_removed += len(node_fps)
