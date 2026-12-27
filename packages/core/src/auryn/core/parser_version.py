@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable, Iterable
@@ -37,11 +38,37 @@ PARSE_VERSION = "_parse_version"
 DEEP_PARSE_VERSION = "_deep_parse_version"
 
 
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+@functools.cache
+def _dist_infos() -> dict[str, str]:
+    """{normalized name: version} of the `name-version.dist-info` folders on `sys.path`, the first of
+    each name as the import system finds it: one listing per folder, where `importlib.metadata`
+    searches every folder again for each name."""
+    found: dict[str, str] = {}
+    for folder in sys.path:
+        try:
+            entries = os.listdir(folder or ".")
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.endswith(".dist-info"):
+                name, _, ver = entry[: -len(".dist-info")].rpartition("-")
+                if name:
+                    found.setdefault(_norm(name), ver)
+    return found
+
+
 @functools.cache
 def _installed(dist: str) -> str:
     """`dist`'s installed version, read once per process: the code this process loaded, even when an
     upgrade replaces the files while a long-lived process (the deepen daemon) runs."""
-    try:
+    ver = _dist_infos().get(_norm(dist))
+    if ver:
+        return ver
+    try:  # another layout (an egg, a zip): the slower lookup
         return version(dist)
     except PackageNotFoundError:
         return "-"
