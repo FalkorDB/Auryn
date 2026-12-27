@@ -67,6 +67,19 @@ def test_install_skips_undetected_agents(tmp_path, monkeypatch):
     assert cfg.agents == ()
 
 
+def test_an_agent_whose_folder_cannot_be_read_does_not_stop_the_install(tmp_path, monkeypatch):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+
+    class _Unreadable:
+        name = "unreadable"
+
+        def detect(self):
+            raise PermissionError("no access")
+
+    do_install(Backend(mode="local"), adapters=[_FakeAgent(), _Unreadable()], server_command=["x"])
+    assert [a.name for a in load_config().agents] == ["fake"]  # on record, so uninstall can reverse it
+
+
 def test_uninstall_reverses_manifest_and_clears(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
     agent = _FakeAgent()

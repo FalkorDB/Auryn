@@ -111,9 +111,10 @@ def test_a_linked_worktree_finds_its_main_checkouts_graph(tmp_path):
 @pytest.mark.parametrize("hooks", [{"SessionStart": {"hooks": [{"command": "my-check"}]}}, ["my-check"]])
 def test_settings_merge_refuses_hooks_of_another_shape(hooks):
     settings = {"hooks": hooks}
+    before = json.dumps(settings)
     with pytest.raises(ValueError):
         session_hook.add_to_settings(settings, session_hook.hook_entries(["/py", "-m", "auryn", "mcp"]))
-    assert settings == {"hooks": hooks}
+    assert json.dumps(settings) == before
 
 
 def test_settings_merge_is_idempotent_and_keeps_other_hooks():

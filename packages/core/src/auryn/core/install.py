@@ -45,9 +45,9 @@ def do_install(
     load_config()  # an unreadable config.toml fails here, before any agent is touched
     registrations = []
     for adapter in adapters:
-        if not adapter.detect():
-            continue
         try:
+            if not adapter.detect():
+                continue
             registrations.append(adapter.register(command))
         except Exception as e:  # noqa: BLE001 -- one bad agent must not fail the whole install
             logger.warning("Skipped %s: could not register (%s)", adapter.name, e)
