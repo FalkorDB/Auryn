@@ -15,7 +15,6 @@ contract.
 from __future__ import annotations
 
 import logging
-import os
 import pickle
 import time
 from dataclasses import dataclass
@@ -77,7 +76,7 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 6
+_PARSE_CACHE_VERSION = 7  # 7: methods' and types' lines
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
@@ -371,6 +370,8 @@ def _roslyn_sync_at(
     # with a stale deep claim.
     target_items = _project_items(config, proj_id, target_sha, ref, "fast") + body
     target_items.extend(kendo.extract_ui(repo, target_sha, proj_id, target_items))
+    from auryn.core.deep_sync import verify_snapshot  # local: the fast pass never imports deep_sync
+    verify_snapshot(repo)  # Roslyn read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, target_items, target_sha, started, metrics.get("filesParsed", 0), 0,
                     diff_extern_edges=diff_extern_edges)
     writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump

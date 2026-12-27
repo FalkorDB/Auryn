@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.local_source import read_blob_or_skip
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.kustomize.build import build_graph
 from auryn.ingestors.kustomize.file_parser import parse_kustomization
@@ -56,12 +57,11 @@ def sync_at(writer, source, target_sha: str, *, project_name: str, repo_uri: str
         if cd.replace(chr(92), "/").strip("/") == "_root":  # the reserved repo-root scope
             logger.warning("kustomize: dir %r collides with the reserved `_root` scope -- skipped", cd)
             continue
-        try:
-            blob = source.read_blob(blob_sha)
-        except Exception:
-            # KNOWN LIMITATION (tier-wide): a failed read drops it from the target, so the recompute
-            # REMOVES its prior nodes -- no keep-last-good.
-            logger.warning("failed to read kustomization %s (its nodes are removed this sync)", path, exc_info=True)
+        # KNOWN LIMITATION (tier-wide): a failed read drops it from the target, so the recompute
+        # REMOVES its prior nodes -- no keep-last-good.
+        blob = read_blob_or_skip(source, blob_sha, path, log=logger, what="kustomization",
+                                 note="its nodes are removed this sync")
+        if blob is None:
             continue
         parsed.append((path, parse_kustomization(posixpath.dirname(path), blob)))
 

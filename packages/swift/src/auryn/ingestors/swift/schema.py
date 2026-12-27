@@ -8,9 +8,9 @@ Swift is a hybrid of the Rust and Java/TypeScript models, and the schema reflect
   `Method`s, and its members can be declared away from the type in an `extension` block -- so a
   Method binds to its resolved owning type by name (an extension may sit in another file), exactly
   as Rust attaches an `impl` block's methods.
-* like Java/TypeScript, the type kinds are nominal (`Class`/`Struct`/`Enum`/`Interface`) with a
-  proper hierarchy: a class superclass -> EXTENDS, protocol conformance -> IMPLEMENTS, and a
-  protocol's inherited protocols -> EXTENDS. Members are `Property` (stored + computed) and
+* like Java/TypeScript, the type kinds are nominal (`Class`/`Struct`/`Enum`/`Interface`; an `actor`
+  is a `Class` with `is_actor: true`) with a proper hierarchy: a class superclass -> EXTENDS,
+  protocol conformance -> IMPLEMENTS, and a protocol's inherited protocols -> EXTENDS. Members are `Property` (stored + computed) and
   `Method` (incl. initializers), enum cases are `EnumMember` -- the same labels TypeScript uses.
 
 A Swift module is a SwiftPM TARGET -- one directory of sources (`Sources/<Target>/`,

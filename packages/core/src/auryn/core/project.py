@@ -29,6 +29,31 @@ def resolve_project_root(path: str | None = None) -> Path:
     return Path.cwd()
 
 
+def _in_home() -> bool:
+    try:
+        return Path.cwd().samefile(Path.home())
+    except (OSError, RuntimeError):  # no such folder, or no home to compare with
+        return False
+
+
+def enter_editor_workspace() -> None:
+    """Move an MCP server Cursor started into the open project. Cursor starts servers in the user's
+    home folder and names the open folders, joined by commas, in ``WORKSPACE_FOLDER_PATHS``. Without
+    this, "the current repository" was the whole home folder. Any other server keeps its project: one
+    started from Cursor's terminal by another agent may inherit the variable, and names or is in its own."""
+    if os.environ.get(_CLAUDE_PROJECT_DIR) or not _in_home():
+        return
+    parts = (os.environ.get("WORKSPACE_FOLDER_PATHS") or "").split(",")
+    for n in range(len(parts), 0, -1):  # the first folder's own name may hold a comma: longest match first
+        folder = ",".join(parts[:n])
+        if folder and os.path.isdir(folder):
+            if home := os.environ.get("AURYN_HOME"):  # a relative one must not come to mean a folder in the repo
+                os.environ["AURYN_HOME"] = os.path.abspath(os.path.expanduser(home))
+            os.chdir(folder)
+            os.environ[_CLAUDE_PROJECT_DIR] = folder
+            return
+
+
 def _stable_name(base: str, seed: str) -> str:
     base = re.sub(r"[^A-Za-z0-9_-]", "_", base) or "graph"
     return f"{base}-{hashlib.sha256(seed.encode()).hexdigest()[:8]}"

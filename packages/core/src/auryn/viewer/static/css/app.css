@@ -30,7 +30,7 @@
   --radius: 12px;
   --radius-sm: 8px;
   --shadow: 0 12px 40px -12px rgba(0, 0, 0, 0.7), 0 2px 8px -2px rgba(0, 0, 0, 0.5);
-  --side-w: 328px;
+  --side-w: 300px;
   --side-effective-w: min(var(--side-w), max(0px, 100vw - 2 * var(--gap)));
 
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -371,13 +371,14 @@ input[type="range"]::-moz-range-thumb {
 
 /* category rows */
 .cat-toolbar {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 2px;
   padding: 2px 2px 8px;
 }
 .cat-toolbar .eyebrow { flex: 1; }
 .linkbtn {
   border: none; background: transparent; color: var(--muted);
   font-size: 11px; padding: 2px 4px; border-radius: 5px;
+  white-space: nowrap; /* one line, even at the panel's narrowest */
 }
 .linkbtn:hover { color: var(--text); background: var(--hover); }
 
