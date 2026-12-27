@@ -42,7 +42,7 @@ def dns(monkeypatch):
     "file:///etc", "file://localhost/srv/repo.git", "http://github.com/a/b.git", "git://github.com/a/b.git",
     "ext::sh -c touch% /tmp/pwned", "fd::17", "--upload-pack=touch /tmp/pwned", "-oProxyCommand=x",
     "/srv/repo", "../repo", "", " https://github.com/a/b.git", "https://github.com:notaport/a",
-    "ssh://-oProxyCommand=x/a", "https:///a/b.git", "C:\\repos\\a", "c:/repos/a",
+    "ssh://-oProxyCommand=x/a", "https:///a/b.git", "https://[::1/a.git", "https://user:tok@[broken/a.git", "C:\\repos\\a", "c:/repos/a",
 ])
 def test_only_https_and_ssh_remotes_pass(dns, uri):
     assert remote_guard.refusal(uri) is not None
@@ -144,3 +144,32 @@ def test_git_reads_the_pinned_settings_from_the_environment(dns):
         out = subprocess.run(["git", "config", "--get", key], env={**os.environ, **env},
                              capture_output=True, text=True)
         assert out.stdout.strip() == env[f"GIT_CONFIG_VALUE_{i}"], key
+
+
+def test_ssh_is_pinned_to_the_checked_address_and_no_proxy_is_used(dns, monkeypatch):
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    with remote_guard.enforced():
+        ssh = remote_guard.git_env("git@github.com:a/b.git")
+        https = remote_guard.git_env("https://github.com/a/b.git")
+    assert ssh["GIT_SSH_COMMAND"] == ("ssh -o HostName=140.82.112.3 -o HostKeyAlias=github.com "
+                                      "-o ProxyCommand=none -o ProxyJump=none")
+    for env in (ssh, https):
+        assert env["NO_PROXY"] == "*"
+        config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        assert config["http.proxy"] == ""
+
+
+def test_an_insteadof_rewrite_is_checked_and_pinned_too(dns, monkeypatch, tmp_path):
+    """git's config can rewrite a public URL into an internal one: what git connects to is what counts."""
+    cfg = tmp_path / "gitconfig"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    cfg.write_text('[url "https://127.0.0.1/"]\n\tinsteadOf = https://github.com/\n')
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="rewrites the remote"):
+        remote_guard.git_env("https://github.com/a/b.git")
+    dns["mirror.example"] = ["151.101.1.1"]
+    cfg.write_text('[url "https://mirror.example/"]\n\tinsteadOf = https://github.com/\n')
+    with remote_guard.enforced():
+        env = remote_guard.git_env("https://github.com/a/b.git")
+    assert "mirror.example:443:151.101.1.1" in env.values()
