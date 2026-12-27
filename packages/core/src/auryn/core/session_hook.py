@@ -73,7 +73,12 @@ def repo_roots(cwd: Path) -> list[Path]:
 def _registrations() -> dict[Path, object]:
     """Every registered repo, keyed by its resolved directory."""
     from auryn.core.app_config import load_config
+    from auryn.core.home import home_dir
 
+    try:
+        home_dir()
+    except (RuntimeError, KeyError):  # no AURYN_HOME and no home folder to put ~/.auryn in: nothing registered
+        return {}
     by_dir = {}
     for reg in load_config().repos:
         try:
@@ -86,16 +91,16 @@ def _registrations() -> dict[Path, object]:
 def work_tree(cwd: Path) -> Path | None:
     """The folder to index for someone working in `cwd`: the top of its git work tree, or None outside
     one. Never the home directory: with dotfiles kept in git there, every folder below it that has no
-    repository of its own counts as part of that one. A home directory that can't be told (on Windows,
-    no USERPROFILE in the environment: Path.home raises) is none."""
+    repository of its own counts as part of that one. On Windows Path.home raises without USERPROFILE;
+    HOME then names it, if set."""
     top = _git(cwd, "rev-parse", "--show-toplevel")
     if not top:
         return None
     root = Path(top).resolve()
     try:
         home = Path.home().resolve()
-    except (RuntimeError, OSError, KeyError):
-        home = None
+    except (RuntimeError, KeyError):
+        home = Path(os.environ["HOME"]).resolve() if os.environ.get("HOME") else None
     return None if root == home else root
 
 

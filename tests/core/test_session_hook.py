@@ -84,15 +84,22 @@ def test_a_repo_with_no_graph_gets_a_note_that_asks_for_it(tmp_path):
     assert "has an Auryn code graph" in session_hook.session_start(json.dumps({"cwd": str(repo)}))
 
 
-def test_a_home_folder_that_cannot_be_told_does_not_silence_the_note(tmp_path, monkeypatch):
-    """On Windows Path.home raises when USERPROFILE isn't set, as in a hook run with a bare environment."""
+@pytest.mark.parametrize("auryn_home", [True, False])
+def test_a_home_folder_that_cannot_be_told_does_not_silence_the_note(tmp_path, monkeypatch, auryn_home):
+    """On Windows Path.home raises when USERPROFILE isn't set, as in a hook run with a bare environment.
+    HOME, when set, still names the home folder, where the note stays silent."""
     repo = _repo(tmp_path / "plain")
 
     def no_home():
         raise RuntimeError("Could not determine home directory.")
 
     monkeypatch.setattr(Path, "home", no_home)
+    monkeypatch.delenv("HOME", raising=False)
+    if not auryn_home:
+        monkeypatch.delenv("AURYN_HOME")
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})).startswith("[auryn] This repository has no Auryn code graph yet.")
+    monkeypatch.setenv("HOME", str(repo))
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
 
 
 @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
