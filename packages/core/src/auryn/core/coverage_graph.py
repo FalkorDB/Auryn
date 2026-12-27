@@ -176,6 +176,7 @@ class CoverageSnapshot:
     failed_cases: dict[str, list[str]] = field(default_factory=dict)  # test node id -> the cases that failed
     late_cases: dict[str, list[str]] = field(default_factory=dict)  # ... -> the cases that skipped after running code
     only: dict[tuple[str, str], str] = field(default_factory=dict)  # edge -> the cases that ran it, when not all
+    inner: dict[tuple[str, str], list[str]] = field(default_factory=dict)  # edge -> its `_inner` (test_impact._holders)
 
 
 def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
@@ -220,8 +221,9 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
             snap.scope_funcs = [i for i, (p, _) in snap.where.items() if p in paths]
             read = _rows(graph, _COVERS_OF_ONLY, snap.scope_tests, 100)
             read += _rows(graph, _COVERED_BY_ONLY, snap.scope_funcs, 100)
-        snap.edges = {(t, f) for t, f, _ in read}
-        snap.only = {(t, f): only for t, f, only in read if only is not None}
+        snap.edges = {(t, f) for t, f, *_ in read}
+        snap.only = {(t, f): only for t, f, only, _ in read if only is not None}
+        snap.inner = {(t, f): list(inner) for t, f, _, inner in read if inner}
         flagged = graph.ro_query("MATCH (n:Entity) WHERE n._order_dependent = true "
                                  "RETURN n.id, n._order_check, n._import_time").result_set
         snap.order_dependent = {i for i, _, _ in flagged}
@@ -347,6 +349,9 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for chunk in _chunks([[*e, only[e]] for e in missing if e in only]):
         _write(graph, f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}}), (f:Entity {{id: p[1]}}) "
                       f"MERGE (t)-[c:{COVERS}]->(f) SET c._only = p[2]", {"pairs": chunk})
+    inner = {(remap.get(t, t), remap.get(f, f)): names for (t, f), names in snap.inner.items()}
+    for chunk in _chunks([[*e, inner[e]] for e in missing if e in inner]):
+        _write(graph, SET_INNER, {"pairs": chunk})
 
 
 def _rename_ids(runner_ids: list[str], old: tuple[str, str], new: tuple[str, str]) -> list[str]:
@@ -382,9 +387,14 @@ _COVERS_OF = f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[:{COVERS}]->(f:Ent
 _COVERED_BY = f"UNWIND $ids AS id MATCH (t:Entity)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id"
 
 
-# the same, with the cases that ran each edge when not all (`_only`, test_impact's parameter cases)
-_COVERS_OF_ONLY = f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->(f:Entity) RETURN t.id, f.id, c._only"
-_COVERED_BY_ONLY = f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._only"
+# the same, with what each edge carries: the cases that ran it when not all (`_only`, test_impact's
+# parameter cases), and the functions inside it that were measured apart (`_inner`, test_impact._holders)
+_COVERS_OF_ONLY = (f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->(f:Entity) "
+                   "RETURN t.id, f.id, c._only, c._inner")
+_COVERED_BY_ONLY = (f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                    "RETURN t.id, f.id, c._only, c._inner")
+SET_INNER = (f"UNWIND $pairs AS p MATCH (t:Entity {{id: p[0]}})-[c:{COVERS}]->(f:Entity {{id: p[1]}}) "
+             "SET c._inner = p[2]")
 
 
 def _chunks(items: list, size: int = _WRITE_BATCH):
