@@ -23,7 +23,7 @@ MAX_LINKED_CANDIDATES = 20
 # Symbols a name can mean, bare or qualified.
 SYMBOL_LABELS = (
     "Function", "Method", "Class", "Interface", "Struct", "Enum", "Trait", "Record", "Union",
-    "TypeAlias", "Delegate", "Procedure", "AbstractType", "PrimitiveType",
+    "TypeAlias", "Delegate", "Procedure", "AbstractType", "PrimitiveType", "Theorem", "Inductive",
 )
 # A preprocessor macro (C, C++): named like any symbol.
 MACRO_LABELS = ("Macro",)

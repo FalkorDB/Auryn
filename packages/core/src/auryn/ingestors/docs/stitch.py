@@ -401,8 +401,9 @@ def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, f
 
 def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
     """Every non-document source file of the stitched projects, by project and basename: its path, label
-    and id."""
+    and id. A file that is both a `File` and a `Module` (Lean) is its `File`."""
     found: dict[str, dict[str, set]] = {}
+    files: set[tuple[str, str]] = set()
     for label, prop in _SOURCE_FILE_NODES:
         rows = writer.ro_query(
             f"MATCH (n:{label}) WHERE n.{prop} IS NOT NULL AND NOT n.id STARTS WITH $docs_prefix "
@@ -411,6 +412,10 @@ def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list
         ).result_set
         for nid, path in rows:
             for proj in owners.of(str(nid)):
+                if label == "File":
+                    files.add((proj, str(path)))
+                elif (proj, str(path)) in files:
+                    continue
                 found.setdefault(proj, {}).setdefault(posixpath.basename(str(path)), set()).add(
                     (str(path), label, str(nid)))
     return {proj: {base: sorted(hits) for base, hits in by_base.items()} for proj, by_base in found.items()}

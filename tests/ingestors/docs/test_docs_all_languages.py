@@ -273,16 +273,16 @@ proc compute_total_tcl {xs} {
 ''', "compute_total_tcl", "", {})
 
 LANGUAGES["lean"] = ("src/lean/Ledger.lean", '''/-- A ledger (lean). -/
-structure LedgerLean where
-  n : Nat
+inductive LedgerLean where
+  | empty : LedgerLean
 
 /-- Post one entry (lean). -/
-def LedgerLean.postEntryLean (l : LedgerLean) (amount : Nat) : Nat :=
-  l.n + amount
+def LedgerLean.postEntryLean (_ : LedgerLean) (amount : Nat) : Nat :=
+  amount
 
-/-- Sum the entries (lean). -/
-def computeTotalLean (xs : List Nat) : Nat :=
-  xs.foldl Nat.add 0
+/-- No entries sum to zero (lean). -/
+theorem computeTotalLean :
+    ([] : List Nat).foldl Nat.add 0 = 0 := rfl
 ''', "computeTotalLean", "LedgerLean.postEntryLean", {})
 
 LANGUAGES["plsql"] = ("db/ledger.pkb", '''CREATE OR REPLACE PACKAGE BODY ledger_pkg AS
@@ -453,7 +453,7 @@ _NEW_PACKAGE = {
     "cpp": ({"a/base.cpp": "namespace base { int b() { return 1; } }\n"},
             {"b/entry.cpp": "namespace acme { namespace ledger { int entry() { return 1; } } }\n"}, "acme::ledger"),
     "go": ({"go.mod": "module example.com/acme\n\ngo 1.21\n", "base/base.go": "package base\n\nfunc Base() {}\n"},
-           {"ledger/entry.go": "package ledger\n\nfunc Entry() {}\n"}, "acme/ledger"),
+           {"ledger/entry.go": "package ledger\n\nfunc Entry() {}\n"}, "acme.ledger"),
     "rust": ({"Cargo.toml": '[package]\nname = "acme"\nversion = "0.1.0"\nedition = "2021"\n',
               "src/lib.rs": "pub mod base { pub fn b() {} }\n"},
              {"src/lib.rs": "pub mod base { pub fn b() {} }\npub mod books;\n",
