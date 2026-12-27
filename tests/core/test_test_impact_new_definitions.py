@@ -451,8 +451,12 @@ def test_a_changed_decorator_beside_a_new_test_selects_the_module(monkeypatch, g
     # a test removed elsewhere: no other test uses it
     ("def test_b():\n    pass\n\n\ndef test_a():\n    pass\n",
      "def test_a():\n    pass\n\n\ndef test_y():\n    pass\n", True),
+    # ...unless another test calls it
+    ("def test_b():\n    pass\n\n\ndef test_a():\n    test_b()\n",
+     "def test_a():\n    test_b()\n\n\ndef test_y():\n    pass\n", False),
 ], ids=["same-neighbour", "edited-beside", "renamed-helper-beside-grown-test", "deleted-beside", "fewer-lines-beside",
-        "deleted-repeat-after", "deleted-repeat-before", "helper-moved-into-test", "test-removed-elsewhere"])
+        "deleted-repeat-after", "deleted-repeat-before", "helper-moved-into-test", "test-removed-elsewhere",
+        "test-removed-still-called"])
 def test_a_new_definition_is_its_own_however_the_diff_aligns(tmp_path, old, new, own):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side / "tests").mkdir(parents=True)

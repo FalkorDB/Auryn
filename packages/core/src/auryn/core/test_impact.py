@@ -3227,10 +3227,12 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
              for qualname, fn in new_fns
              if qualname not in old_defs and (not qualname.rpartition(".")[0] or qualname.rpartition(".")[0] in old_classes)]
     replacing = _replacing_definitions(old_text, new_text, spans)
-    # an old function other than a test gone (a helper removed or renamed): its lines may now be
-    # anywhere a diff puts them, a new definition's too -- none is sure to be only inserted
-    kept = {q for q, _ in new_fns}
-    if any(q not in kept and not _PY_TEST_NAME.match(q.rpartition(".")[2]) for q in old_defs):
+    # an old function gone (a helper removed or renamed; a test the module's code still names):
+    # its lines may now be anywhere a diff puts them, a new definition's too -- none is sure to be
+    # only inserted
+    kept, new_words = {q for q, _ in new_fns}, set(re.findall(r"\w+", new_text))
+    if any(q not in kept and (not _PY_TEST_NAME.match(q.rpartition(".")[2]) or q.rpartition(".")[2] in new_words)
+           for q in old_defs):
         replacing |= {q for q, _, _ in spans}
     old_words = set(re.findall(r"\w+", old_text))
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
