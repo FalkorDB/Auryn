@@ -19,7 +19,8 @@ starts above the repos. This never contacts FalkorDB, so it stays fast, and it n
 error means "print nothing", exit 0.
 
 Codex runs the same hook from ~/.codex/hooks.json, as `hook session-start --agent codex`: its event
-has the same fields, and it adds the `additionalContext` of the printed JSON to the session.
+has the same fields, and it adds the `additionalContext` of the printed JSON to the session. GitHub
+Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`, and reads that field at the top level.
 """
 
 from __future__ import annotations
@@ -160,17 +161,30 @@ def graph_name_for(cwd: Path) -> str | None:
     return default_graph_name(root)
 
 
-def _codex_note() -> str:
-    """Codex's rule: the one call that answers each kind of question. The find -> explore -> hydrate
+# How the agents pointed at `ask` name our tools (Claude Code's note and hints lead with other tools).
+ASK_AGENTS = {"codex": "mcp__auryn__", "copilot": "auryn-"}
+
+
+def context_json(event: str, text: str, agent: str | None = None) -> str:
+    """`text` as the JSON a hook prints to add it to the model's context."""
+    if agent == "copilot":
+        return json.dumps({"additionalContext": text})
+    return json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+
+
+def _ask_note(agent: str) -> str:
+    """The rule for Codex and Copilot: the one call that answers each kind of question. The find -> explore -> hydrate
     steps of Claude Code's note made Codex spend ~40% more tokens than no note, for the same answers.
     `ask` needs a symbol's name, and doesn't know subtypes, so those go to other tools. It leaves out
-    the folder's name, which whoever made the repo chose and Codex would read as part of the rule."""
+    the folder's name, which whoever made the repo chose and the model would read as part of the rule."""
+    tool = ASK_AGENTS[agent]
+    load = 'If these tools aren\'t loaded, find them with tool_search_tool ("auryn"). ' if agent == "copilot" else ""
     return (
         "[auryn] This repository has an Auryn code graph. For a question about a function or class you can "
         "name (who calls it, what it calls, what a change to it affects, how it reaches another), make "
-        "one mcp__auryn__ask call in plain words: it returns the lines and code. For subclasses or "
-        "implementers, call mcp__auryn__related with edge_types; when you don't know the name, "
-        "mcp__auryn__search_code. Open files only for lines the answer doesn't show. Plain text "
+        f"one {tool}ask call in plain words: it returns the lines and code. For subclasses or "
+        f"implementers, call {tool}related with edge_types; when you don't know the name, "
+        f"{tool}search_code. {load}Open files only for lines the answer doesn't show. Plain text "
         "searches don't need the graph."
     )
 
@@ -178,9 +192,9 @@ def _codex_note() -> str:
 def note(root: Path, agent: str | None = None) -> str:
     """The rule, worded like graphify's: a hard "before your first search" trigger that covers
     every codebase question (edits included), the exact load step for the deferred tools, a
-    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex has its own."""
-    if agent == "codex":
-        return _codex_note()
+    read-only-what-it-points-to rule, and propagation into subagent prompts. Codex and Copilot have their own."""
+    if agent in ASK_AGENTS:
+        return _ask_note(agent)
     tools = "mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,mcp__auryn__get_entities"
     return (
         f"[auryn] {root.name} has an Auryn code graph. Before your first Grep, Glob or source-file "
@@ -218,8 +232,8 @@ def main(agent: str | None = None) -> int:
     except Exception:
         text = ""
     out = session_start(text, agent)
-    if out and agent == "codex":  # Codex takes plain output starting with "[" for broken JSON, and drops it
-        out = json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_EVENT, "additionalContext": out}})
+    if out and agent:  # Codex takes plain output starting with "[" for broken JSON, Copilot any plain output: both drop it
+        out = context_json(HOOK_EVENT, out, agent)
     if out:
         try:
             sys.stdout.write(out + "\n")
@@ -249,15 +263,16 @@ def _powershell_quote(arg: str) -> str:
 
 
 def _codex_command(cmd: list[str]) -> str:
-    """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or cmd.exe:
-    both take a plain path as it is, but neither runs one in single quotes, as shlex writes it."""
+    """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or
+    cmd.exe when Codex finds no PowerShell. Both take a plain path as it is. A path with a space, say,
+    needs PowerShell's `& '...'`, which cmd.exe can't run."""
     import re
     import shlex
 
     if sys.platform != "win32":
         return shlex.join(cmd)
     program, *args = cmd
-    if re.search(r"[^\w:\\/.~-]", program):  # a space, say: PowerShell's form
+    if re.search(r"[^\w:\\/.~-]", program):
         program = "& " + _powershell_quote(program)
     return " ".join([program, *args])
 
@@ -283,6 +298,45 @@ def hook_entries(server_command: list[str], agent: str | None = None) -> dict[st
                                            "command": line(hook_command(
                                                server_command, nudge_hook.HOOK_ARGS + extra))}]},
     }
+
+
+def copilot_hooks(server_command: list[str]) -> dict:
+    """The entries `auryn install` puts in ~/.copilot/hooks/auryn.json, by event. The events have Claude Code's names,
+    which makes Copilot send Claude Code's fields and tool names. Copilot DENIES a tool call whose
+    PreToolUse command fails, so both commands end in success: one left behind when Auryn's
+    environment is deleted must not block every search."""
+    import shlex
+
+    from auryn.core import nudge_hook
+
+    def entry(args: tuple[str, ...], timeout: int) -> dict:
+        cmd = hook_command(server_command, args + ("--agent", "copilot"))
+        quoted = " ".join(map(_powershell_quote, cmd))
+        return {"type": "command", "timeoutSec": timeout, "bash": shlex.join(cmd) + " || true",
+                "powershell": f"try {{ & {quoted} }} catch {{ }}; exit 0"}
+
+    return {
+        HOOK_EVENT: [entry(HOOK_ARGS, 10)],
+        nudge_hook.HOOK_EVENT: [{"matcher": nudge_hook.COPILOT_MATCHER, **entry(nudge_hook.HOOK_ARGS, 5)}],
+    }
+
+
+def remove_from_copilot(data: dict) -> bool:
+    """Drop our entries from a Copilot hooks file, whose events list the commands directly, keeping
+    every other one; True if anything changed."""
+    hooks = data.get("hooks")
+    changed = False
+    for event, entries in list(hooks.items()) if isinstance(hooks, dict) else []:
+        if not isinstance(entries, list):
+            continue
+        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_command(e.get("bash", "")))]
+        if len(kept) != len(entries):
+            changed = True
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+    return changed
 
 
 def _is_our_command(command) -> bool:
@@ -326,12 +380,14 @@ def _strip_ours(entry):
 def add_to_settings(settings: dict, entries: dict[str, dict]) -> dict:
     """Merge our hook entries ({event: entry}) into a Claude Code settings or Codex hooks dict.
     Idempotent: an earlier auryn COMMAND for the event is replaced; every other hook -- including a user command
-    sharing the same group -- is kept."""
-    hooks = settings.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = settings["hooks"] = {}
+    sharing the same group -- is kept. Raises ValueError, touching nothing, when `hooks` or one of our
+    events isn't the shape we know: writing our entry would replace what the user has there."""
+    hooks = settings.get("hooks") or {}
+    if not isinstance(hooks, dict) or not all(isinstance(hooks.get(e) or [], list) for e in entries):
+        raise ValueError("its hooks aren't in the expected shape")
+    settings["hooks"] = hooks
     for event, entry in entries.items():
-        current = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        current = hooks.get(event) or []
         kept = [s for s in (_strip_ours(e) for e in current) if s is not None]
         hooks[event] = kept + [entry]
     return settings
