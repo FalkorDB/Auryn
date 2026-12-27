@@ -8,6 +8,7 @@ import sqlalchemy as sa
 from auryn.core.graph_client import GraphWriter
 from auryn.ingestors.sql.config import SQLSourceConfig
 from auryn.ingestors.sql.ingestor import SQLIngestor
+from auryn.viewer import app as viewer_app
 from auryn.viewer.app import create_app
 
 
@@ -331,11 +332,11 @@ def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_conn
     assert client.get(f"/api/graphs/{graph_name}/git-projects").status_code == 200
 
 
-def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
-    """A visitor gets a fixed message; the database's own goes to the server log. A local viewer answers it in full."""
+def test_a_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_connection, monkeypatch, caplog):
+    """A visitor gets a fixed message; the database's own goes to the server log. So does a local viewer's user."""
     graph.query("CREATE (:Table {id: 'a'})")
     g = f"/api/graphs/{graph.name}"
-    db_error = "Unknown function 'secret_detail'"
+    db_error = "Something broke: secret_detail"
     calls = [
         ("shortest_path", lambda c: c.get(f"{g}/path?from=a&to=a")),
         ("detect_communities", lambda c: c.post(f"{g}/communities", json={"ids": ["a"]})),
@@ -356,7 +357,7 @@ def test_a_public_viewer_keeps_the_databases_errors_to_its_log(graph, falkordb_c
         assert repr(RuntimeError(db_error)) in record.getMessage(), name
         assert record.exc_info is None, name  # a visitor can fail queries at will: no traceback each time
         resp = call(local)
-        assert (resp.status_code, resp.get_json()) == (400, {"error": db_error}), name
+        assert (resp.status_code, resp.get_json()) == (400, {"error": viewer_app.LOCAL_QUERY_FAILED}), name
 
         monkeypatch.setattr(f"auryn.viewer.app.queries.{name}",
                             lambda *a, **k: fail(message="Query timed out: secret_detail"))
@@ -442,3 +443,57 @@ def test_the_viewer_names_the_graph_to_open_on(falkordb_connection):
     assert create_app(falkordb_connection).test_client().get("/api/viewer").get_json()["default_graph"] is None
     client = create_app(falkordb_connection, public=True, default_graph="shop").test_client()
     assert client.get("/api/viewer").get_json() == {"default_graph": "shop", "public": True}
+
+
+def test_a_failed_query_answers_what_kind_of_mistake_it_was_never_the_databases_text(
+        graph, falkordb_connection, caplog):
+    """Real FalkorDB errors: each answers a fixed message by its kind, on a local and a public viewer
+    alike, and the database's own text (which names the query's parts) stays in the server log."""
+    graph.query("CREATE (:Table {id: 'a'})")
+    g = f"/api/graphs/{graph.name}"
+    cases = {
+        "MATCH (zz_secret RETURN zz_secret": "the query has a syntax error",
+        "RETURN zz_secret(1)": "the query calls a function or procedure the database doesn't have",
+        "RETURN zz_secret": "the query uses a variable it doesn't define",
+        "CREATE (:zz_secret)": "only read queries run here: the query would change the graph",
+        "RETURN toInteger([1]) AS zz_secret": "the query applies a function or operator to a value of the wrong type",
+        "RETURN 1/0 AS zz_secret": "the query divides by zero",
+    }
+    for public in (False, True):
+        client = create_app(falkordb_connection, "0.0.0.0", public=public).test_client()
+        for cypher, want in cases.items():
+            caplog.clear()
+            resp = client.post(f"{g}/query", json={"cypher": cypher})
+            assert (resp.status_code, resp.get_json()) == (400, {"error": want}), (public, cypher)
+            assert "zz_secret" not in resp.get_data(as_text=True), (public, cypher)
+            logged = [r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app"]
+            assert len(logged) == 1 and "graph query failed" in logged[0], (public, cypher)
+    assert graph.ro_query("MATCH (n:zz_secret) RETURN count(n)").result_set == [[0]]  # refused, not written
+
+
+def test_ai_naming_failures_answer_a_fixed_message(graph, falkordb_connection, monkeypatch, caplog):
+    """The LLM call's error (an SDK message, a request id, an account detail) goes to the log only."""
+    client = create_app(falkordb_connection, "0.0.0.0").test_client()
+    url = f"/api/graphs/{graph.name}/community-names"
+    body = {"communities": [{"samples": ["a"], "size": 1}]}
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("401 invalid x-api-key sk-ant-zz_secret")
+
+    def missing(*args, **kwargs):
+        raise ImportError("No module named 'anthropic' (zz_secret)")
+
+    for fail, want in ((boom, "no API credential"), (missing, "anthropic package isn't installed")):
+        monkeypatch.setattr("auryn.viewer.community_names.label_communities", fail)
+        caplog.clear()
+        resp = client.post(url, json=body)
+        assert resp.status_code == 503 and want in resp.get_json()["error"]
+        assert "zz_secret" not in resp.get_data(as_text=True)
+        assert any("zz_secret" in r.getMessage() for r in caplog.records if r.name == "auryn.viewer.app")
+
+
+def test_an_unreachable_remote_is_named_without_its_credentials():
+    assert viewer_app._unreachable("https://user:tok_zz@example.com/a/b.git") == (
+        "couldn't reach 'https://example.com/a/b.git': the details are in the viewer's log")
+    assert viewer_app._unreachable("ssh://git@example.com/a.git").startswith("couldn't reach 'ssh://example.com/a.git'")
+    assert viewer_app._unreachable("/srv/repo").startswith("couldn't reach '/srv/repo'")

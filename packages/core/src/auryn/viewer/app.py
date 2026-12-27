@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import os
 import socket
+from urllib.parse import urlsplit, urlunsplit
 
 import git
 from falkordb import FalkorDB
@@ -17,6 +18,7 @@ from flask import Flask, abort, jsonify, make_response, request
 
 from auryn.core import graph_queries as queries
 from auryn.core.embeddings import hybrid_search
+from auryn.core.git_source import UnknownRefError
 from auryn.core.graph_client import GraphWriter, read_cap
 
 
@@ -66,6 +68,16 @@ def _binds_loopback(host: str) -> bool:
     return False
 
 
+def _unreachable(repo_uri: object) -> str:
+    """The answer for a repository git couldn't reach: its address without any credentials in it (an
+    `https://user:token@host/...` remote), and not git's own output, which goes to the server log."""
+    uri = str(repo_uri)
+    parts = urlsplit(uri)
+    if parts.scheme and "@" in parts.netloc:
+        uri = urlunsplit(parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]))
+    return f"couldn't reach '{uri}': the details are in the viewer's log"
+
+
 def _sync_blocker(project: dict) -> str | None:
     """Why the viewer can't git-sync this Project node, or None when it can. The Sources tab's
     Sync is the C# git-sync (see graph_git_sync), so it fits a C# project tracked in a git
@@ -110,6 +122,18 @@ PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs 
 
 PUBLIC_QUERY_FAILED = "query failed"
 PUBLIC_QUERY_TIMED_OUT = "query timed out"
+LOCAL_QUERY_FAILED = "query failed: the details are in the viewer's log"
+# A failed query's answer, by a phrase in the database's message (matched lower-cased, first hit wins).
+# Each is fixed text: what the database said goes to the server log only.
+_QUERY_ERRORS = (
+    ("timed out", PUBLIC_QUERY_TIMED_OUT),
+    ("read-only queries", "only read queries run here: the query would change the graph"),
+    ("invalid input", "the query has a syntax error"),
+    ("unknown function", "the query calls a function or procedure the database doesn't have"),
+    ("not defined", "the query uses a variable it doesn't define"),
+    ("type mismatch", "the query applies a function or operator to a value of the wrong type"),
+    ("division by zero", "the query divides by zero"),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +168,21 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             abort(make_response(jsonify({"error": PUBLIC_UNAVAILABLE, "sync_unavailable": PUBLIC_UNAVAILABLE}), 404))
 
     def _query_error(e: Exception) -> str:
-        """What a failed graph query answers: the database's own message, except in public mode,
-        where that goes to the server log and the visitor gets a fixed one."""
-        if not public:
-            return str(e)
+        """What a failed graph query answers: never the exception's own text, which goes to the server
+        log. The answer is one of the fixed messages in _QUERY_ERRORS -- picked by what the database
+        said, so a query's author still learns what kind of mistake it was -- or a generic one."""
         # %r: the path is the visitor's, and a decoded line break in it would forge a log line
         logger.warning("%s %r: graph query failed: %r", request.method, request.path, e)
-        return PUBLIC_QUERY_TIMED_OUT if "timed out" in str(e).lower() else PUBLIC_QUERY_FAILED
+        text = str(e).lower()
+        for needle, message in _QUERY_ERRORS:
+            if needle in text:
+                return message
+        return PUBLIC_QUERY_FAILED if public else LOCAL_QUERY_FAILED
+
+    def _logged(what: str, e: Exception) -> None:
+        """`e`'s details to the server log, never to the client: an exception's text can carry paths,
+        command lines and credentials."""
+        logger.warning("%s %r: %s: %r", request.method, request.path, what, e)
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
@@ -343,8 +375,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
 
         try:
             return jsonify({"labels": label_communities(communities)})
-        except Exception as e:  # noqa: BLE001 -- missing SDK/credential or API error
-            return jsonify({"error": f"AI naming unavailable: {e}"}), 503
+        except ImportError as e:
+            _logged("AI naming unavailable", e)
+            return jsonify({"error": "AI naming unavailable: the anthropic package isn't installed"}), 503
+        except Exception as e:  # noqa: BLE001 -- missing credential or API error
+            _logged("AI naming unavailable", e)
+            return jsonify({"error": "AI naming unavailable: no API credential, or the request failed "
+                                     "(the details are in the viewer's log)"}), 503
 
     @app.post("/api/graphs/<graph_name>/query")
     def graph_query(graph_name: str):
@@ -415,7 +452,8 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         try:
             refs = GitRepoCache(repo_uri, repos_cache_dir()).list_refs()
         except git.GitCommandError as e:
-            return jsonify({"error": f"couldn't reach '{repo_uri}': {e}"}), 502
+            _logged("git fetch failed", e)
+            return jsonify({"error": _unreachable(repo_uri)}), 502
         return jsonify(refs)
 
     @app.post("/api/graphs/<graph_name>/git-sync")
@@ -454,13 +492,21 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         )
         try:
             stats = sync(GraphWriter(graph), config, ref)
-        except ValueError as e:
+        except UnknownRefError as e:
             # e.g. a ref typed into the UI's "Other (enter commit sha)" field
             # that doesn't actually exist -- a user-input problem, not a server
-            # error, so this must never surface as an unhandled 500.
-            return jsonify({"error": str(e)}), 400
+            # error, so this must never surface as an unhandled 500. Named from
+            # the request, not the exception.
+            _logged("git sync failed", e)
+            msg = (f"{ref!r} does not match any branch, tag, or commit in the repository" if ref
+                   else "the repository's default branch couldn't be resolved")
+            return jsonify({"error": msg}), 400
+        except ValueError as e:
+            _logged("git sync failed", e)
+            return jsonify({"error": "sync failed: the details are in the viewer's log"}), 400
         except git.GitCommandError as e:
-            return jsonify({"error": f"couldn't reach '{props['repo_uri']}': {e}"}), 502
+            _logged("git sync failed", e)
+            return jsonify({"error": _unreachable(props["repo_uri"])}), 502
         return jsonify(
             {
                 "commit_sha": stats.commit_sha,
