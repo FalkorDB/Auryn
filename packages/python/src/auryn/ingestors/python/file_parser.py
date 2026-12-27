@@ -82,11 +82,22 @@ _TRAILING_BYTES = bytes(range(0x80, 0xC0))  # the bytes of a UTF-8 character aft
 _BLOCK = 1024  # bytes of a file whose trailing bytes are counted together
 
 
-def _line_starts(data: bytes) -> list[int]:
-    """Byte offset of the start of each line in `data` (0-based line index -> byte position).
-    Computed once per file so source extraction is O(1) per declaration instead of re-scanning.
-    A lone "\r" ends a line too, as it does for `ast`, whose line numbers index this."""
-    return [0, *(m.end() for m in _LINE_END.finditer(data))]
+def _split_source_lines(data: bytes) -> tuple[list[int], list[str]]:
+    """Return `(starts, lines)` split only on `\\r\\n`, `\\r`, and `\\n` (matching `ast`).
+
+    Computed once per file so source extraction and leading-comment lookup are O(1) and stay
+    aligned with `ast` line numbers even when `str.splitlines()` would split on `\\x0c`, U+2028,
+    or other Unicode line separators."""
+    starts = [0]
+    lines: list[str] = []
+    pos = 0
+    for m in _LINE_END.finditer(data):
+        lines.append(data[pos:m.start()].decode("utf-8", "replace"))
+        pos = m.end()
+        starts.append(pos)
+    if pos < len(data):
+        lines.append(data[pos:].decode("utf-8", "replace"))
+    return starts, lines
 
 
 _MAX_SITE_CODE = 200  # chars of a module-scope call's source line kept for its CALLS edge
@@ -110,8 +121,7 @@ class _Source:
     def __init__(self, text: str) -> None:
         self.text = text
         self._data = text.encode("utf-8")
-        self._starts = _line_starts(self._data)
-        self._lines = text.splitlines()  # reused by leading_comment (no keepends, matches docstrings)
+        self._starts, self._lines = _split_source_lines(self._data)
         self._trailing: list[int] | None = None  # see _trailing_before
 
     def segment(self, node: ast.AST) -> str:
