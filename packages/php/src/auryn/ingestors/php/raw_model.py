@@ -67,6 +67,8 @@ class RawMethod:
 @dataclass
 class RawFunction:  # top-level (free) function
     name: str
+    namespace: str = ""
+    uses: list[RawUse] = field(default_factory=list)  # the imports of the namespace declaration it's in
     return_type: str | None = None
     parameters: list[RawParameter] = field(default_factory=list)
     calls: list[RawCall] = field(default_factory=list)
@@ -108,6 +110,7 @@ class RawType:
     kind: str  # "Class" | "Interface" | "Trait" | "Enum"
     name: str
     namespace: str  # "" for the global namespace; backslash-separated otherwise ("App\\Models")
+    uses: list[RawUse] = field(default_factory=list)  # the imports of the namespace declaration it's in
     is_abstract: bool = False
     is_final: bool = False
     superclass: str | None = None  # class only -- single base (simple name)
@@ -134,7 +137,7 @@ class RawUse:  # a top-level `use` import
 @dataclass
 class RawFile:
     path: str
-    namespace: str = ""
-    uses: list[RawUse] = field(default_factory=list)
+    namespace: str = ""  # the first one declared, and
+    uses: list[RawUse] = field(default_factory=list)  # every import: a file may declare several namespaces
     types: list[RawType] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)

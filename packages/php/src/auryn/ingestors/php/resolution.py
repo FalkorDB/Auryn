@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.php import ids
-from auryn.ingestors.php.raw_model import RawFile, RawFunction, RawMethod, RawType
+from auryn.ingestors.php.raw_model import RawFile, RawFunction, RawMethod, RawType, RawUse
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CLASS_NAME_RE = re.compile(r"[A-Za-z_\\][A-Za-z0-9_\\]*")  # a class name in a type, its qualifier included
@@ -74,7 +74,7 @@ class _FuncEntry:
 
 @dataclass
 class _Names:
-    """How PHP reads a name in one file: the caller's namespace and the file's `use` imports."""
+    """How PHP reads a name in one namespace declaration: its name and its `use` imports."""
     namespace: str
     classes: dict[str, str]    # simple name or alias -> the class (or namespace) `use` names
     functions: dict[str, str]  # simple name or alias -> the function `use function` names
@@ -102,29 +102,27 @@ class _Names:
         return f"{self.namespace}\\{name}" if self.namespace else name
 
 
-def _names(rf: RawFile, namespace: str) -> _Names:
+def _names(uses: list[RawUse], namespace: str) -> _Names:
     def index(kind: str) -> dict[str, str]:
-        return {u.alias or u.name.rpartition("\\")[2]: u.name for u in rf.uses if u.kind == kind}
+        return {u.alias or u.name.rpartition("\\")[2]: u.name for u in uses if u.kind == kind}
 
     return _Names(namespace, index("class"), index("function"))
 
 
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
     file_ids: dict[str, str] = {}
-    file_by_id: dict[str, RawFile] = {}
     namespaces_seen: set[str] = set()
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        file_by_id[fid] = rf
         yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         for rt in rf.types:
             if rt.namespace:
                 namespaces_seen.add(rt.namespace)
         for fn in rf.functions:
-            if rf.namespace:
-                namespaces_seen.add(rf.namespace)
+            if fn.namespace:
+                namespaces_seen.add(fn.namespace)
     yield from _emit_namespaces(namespaces_seen, project_id)
 
     entries: list[_Entry] = []
@@ -137,10 +135,10 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
                 file_ids[rf.path], scope_id, scope_label,
             ))
         for fn in rf.functions:
-            scope_id, scope_label = _scope(project_id, rf.namespace)
+            scope_id, scope_label = _scope(project_id, fn.namespace)
             func_entries.append(_FuncEntry(
                 ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]),
-                fn.name, rf.namespace, fn, file_ids[rf.path], scope_id, scope_label,
+                fn.name, fn.namespace, fn, file_ids[rf.path], scope_id, scope_label,
             ))
 
     type_index: dict[str, list[_Entry]] = defaultdict(list)
@@ -176,10 +174,10 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
         yield from _emit_type_references(e, type_index)
-        yield from _emit_calls(e, _names(file_by_id[e.file_id], e.namespace), type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_calls(e, _names(e.raw_type.uses, e.namespace), type_index, method_index, function_index, emitted_externs, conflated)
     for fe in func_entries:
         yield from _emit_function_references(fe, type_index)
-        yield from _emit_function_calls(fe, _names(file_by_id[fe.file_id], fe.namespace), type_index, method_index, function_index, emitted_externs, conflated)
+        yield from _emit_function_calls(fe, _names(fe.raw_func.uses, fe.namespace), type_index, method_index, function_index, emitted_externs, conflated)
 
 
 # -- scope / namespaces --------------------------------------------------------------------
@@ -392,9 +390,9 @@ def _same_type_then_ns(cands, from_type_id: str | None, from_namespace: str):
 
 
 def _class_named(full_name: str, type_index: dict[str, list[_Entry]]) -> _Entry | None:
-    """The project type of exactly this full name (`App\\Models\\Store`)."""
+    """The project type of exactly this full name (`App\\Models\\Store`; a namespace has no case)."""
     namespace, _, name = full_name.rpartition("\\")
-    return min((t for t in type_index.get(name, ()) if t.namespace == namespace), key=lambda t: t.type_id, default=None)
+    return min((t for t in type_index.get(name, ()) if t.namespace.lower() == namespace.lower()), key=lambda t: t.type_id, default=None)
 
 
 def _class_names(type_text: str, names: _Names) -> list[str]:
@@ -422,7 +420,7 @@ def _resolve_call(call, from_type_id: str | None, names: _Names, receiver_types:
     if call.kind == "function":
         for full_name in names.function_names(call):
             namespace, _, name = full_name.rpartition("\\")
-            hits = [func_id for func_id, func_namespace in function_index.get(name, ()) if func_namespace == namespace]
+            hits = [func_id for func_id, func_namespace in function_index.get(name, ()) if func_namespace.lower() == namespace.lower()]
             if hits:
                 return "Function", min(hits), {}
         return None

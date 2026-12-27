@@ -766,8 +766,10 @@ def _bare_call_target(
     """The method a bare `Y()` binds when the caller's own type declares none: one the type inherits,
     else one of an enclosing type (or inherited by it), else a static one of a `using static` type. C#
     looks nowhere else, so a `Y` the project declares elsewhere is another method: what's left is a
-    local function, a delegate, or a member of an external base or `using static` type."""
+    local function, a delegate, or a member of an external base or `using static` type. A type with an
+    external base may inherit its `Y` from there, which comes before a `using static` one: no edge."""
     current: _TypeEntry | None = caller
+    external_base = False
     while current is not None:
         owner_id = current.type_id
         found = _nearest_fitting(
@@ -777,7 +779,10 @@ def _bare_call_target(
         )
         if found:
             return _pick(found)
+        external_base = external_base or _has_external_base(current, type_index)
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
+    if external_base:
+        return None
     imported: set[str] = set()
     for name in scope.static_types if scope is not None else ():
         _, types = _resolve_type(name, scope, caller.namespace, type_index)
@@ -968,6 +973,25 @@ def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -
             if matches is not None and len(matches) == 1:
                 bases.append(matches[0])
     return bases
+
+
+def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> bool:
+    """Whether `entry`'s type extends, itself or through its project base classes, a class the project
+    doesn't declare. An external interface (told by its `I...` name) doesn't count: it gives no members."""
+    seen: set[str] = set()
+    queue = [entry]
+    while queue:
+        current = queue.pop()
+        if current.type_id in seen:
+            continue
+        seen.add(current.type_id)
+        for part in _parts(current, type_index):
+            for ref in part.raw_type.base_refs or part.raw_type.base_list:
+                name, matches = _resolve_type(ref, part.scope, part.namespace, type_index)
+                if not matches and _classify_base_entry(name.rsplit(".", 1)[-1], {}) == "EXTENDS":
+                    return True
+        queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
+    return False
 
 
 def _method_on_type(

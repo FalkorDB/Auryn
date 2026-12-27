@@ -267,3 +267,34 @@ def test_function_of_another_namespace_is_not_called_without_an_import():
         "main.php": "<?php namespace App; function run() { build(); }",
     })
     assert {t for _f, t in _edges(edges, "CALLS")} == {"extern://php/App\\build"}
+
+
+def test_a_namespace_declaration_has_its_own_imports():
+    ours = (
+        "namespace B { class Client { public function __construct() {} } function build() {}"
+        " function run() { new Client(); build(); } }"
+        " namespace C { use Oth\\Client; class K { function run() { new Client(); } } }"
+    )
+    _, edges = _resolve({"main.php": (
+        "<?php namespace A { use Lib\\Client; use function Lib\\build; function run() { new Client(); build(); } } " + ours)})
+    assert set(_edges(edges, "CALLS")) == {
+        ("a.function.run()", "extern://php/Lib\\Client::__construct"), ("a.function.run()", "extern://php/Lib\\build"),
+        ("b.function.run()", "b.class.client.method.__construct()"), ("b.function.run()", "b.function.build()"),
+        ("c.class.k.method.run()", "extern://php/Oth\\Client::__construct"),
+    }
+    _, edges = _resolve({"main.php": (  # the form without braces
+        "<?php namespace A; use Lib\\Client; class K { function run() { new Client(); } }"
+        " namespace B; class Client { public function __construct() {} } function run() { new Client(); }"
+    )})
+    assert set(_edges(edges, "CALLS")) == {
+        ("a.class.k.method.run()", "extern://php/Lib\\Client::__construct"),
+        ("b.function.run()", "b.class.client.method.__construct()"),
+    }
+
+
+def test_a_written_namespace_matches_in_any_case():
+    _, edges = _resolve({
+        "util.php": "<?php namespace App; class Client { public function __construct() {} } function build() {}",
+        "main.php": "<?php namespace X; function run() { new \\app\\Client(); \\APP\\build(); }",
+    })
+    assert {t for _f, t in _edges(edges, "CALLS")} == {"app.class.client.method.__construct()", "app.function.build()"}

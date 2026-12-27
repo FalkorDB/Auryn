@@ -1171,3 +1171,15 @@ def test_using_static_of_a_project_type_in_every_scope():
 def test_chained_call_keeps_the_name_guess():
     items = _resolve(REPO, "namespace Acme.App { public class S { public void Run(string s) { s.Trim().Load(1); } } }")
     assert "csharp://demo/ns/acme.data.class.repo.method.load(int)" in _calls_from(items, "Run")
+
+
+def test_a_member_an_external_base_may_have_is_not_guessed():
+    # `GetBaseException` is System.Exception's; the project can't see that, only that the base isn't its own.
+    text = ("namespace Acme { public static class Text { public static void Pad() { } public static void GetBaseException() { } }"
+            " public class Mine : System.Exception { } public interface IOwn { } }")
+    main = "using static Acme.Text; namespace App { public class Main%s { public void Run() { GetBaseException(); Pad(); } } }"
+    both = ["csharp://demo/ns/acme.class.text.method.getbaseexception()", "csharp://demo/ns/acme.class.text.method.pad()"]
+    assert _calls_from(_resolve(text, main % " : System.Exception"), "Run") == []
+    assert _calls_from(_resolve(text, main % " : Acme.Mine"), "Run") == []  # the project's own base has one
+    assert _calls_from(_resolve(text, main % " : System.IDisposable, Acme.IOwn"), "Run") == both  # interfaces give none
+    assert _calls_from(_resolve(text, main % ""), "Run") == both

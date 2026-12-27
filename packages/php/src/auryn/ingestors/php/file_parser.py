@@ -294,11 +294,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         elif member.type == "use_declaration":  # `use TraitName;`
             rt.traits.extend(name_list(member))
 
-    def build_type(node, namespace: str) -> RawType:
+    def build_type(node, namespace: str, uses: list[RawUse]) -> RawType:
         kind = _TYPE_DECL_KINDS[node.type]
         ls, le = lines(node)
         rt = RawType(
-            kind=kind, name=txt(field(node, "name")), namespace=namespace,
+            kind=kind, name=txt(field(node, "name")), namespace=namespace, uses=uses,
             is_abstract=has_mod(node, "abstract_modifier"), is_final=has_mod(node, "final_modifier"),
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )
@@ -333,19 +333,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         ))
         return rt
 
-    def build_function(node) -> RawFunction:
+    def build_function(node, namespace: str, uses: list[RawUse]) -> RawFunction:
         ls, le = lines(node)
         return RawFunction(
-            name=txt(field(node, "name")),
+            name=txt(field(node, "name")), namespace=namespace, uses=uses,
             return_type=type_text(field(node, "return_type")) or None,
             parameters=parameters(field(node, "parameters")),
             calls=collect_calls(field(node, "body")),
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )
 
-    # -- top-level walk (tracks the current namespace) -------------------------------------
+    # -- top-level walk (tracks the current namespace and its imports) ---------------------
 
     def walk_top(nodes, current_ns: str) -> None:
+        uses: list[RawUse] = []  # shared by the declarations of one namespace declaration
         for child in nodes:
             if child.type == "namespace_definition":
                 ns = txt(field(child, "name"))
@@ -353,15 +354,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if body is not None:
                     walk_top(body.children, ns)
                 else:  # `namespace X;` -- applies to the following siblings
-                    current_ns = ns
+                    current_ns, uses = ns, []
                     if not rf.namespace:
                         rf.namespace = ns
             elif child.type == "namespace_use_declaration":
+                uses.extend(uses_of(child))
                 rf.uses.extend(uses_of(child))
             elif child.type in _TYPE_DECL_KINDS:
-                rf.types.append(build_type(child, current_ns))
+                rf.types.append(build_type(child, current_ns, uses))
             elif child.type == "function_definition":
-                rf.functions.append(build_function(child))
+                rf.functions.append(build_function(child, current_ns, uses))
 
     walk_top(tree.root_node.children, "")
     return rf
