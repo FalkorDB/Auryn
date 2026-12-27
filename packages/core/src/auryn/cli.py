@@ -1314,7 +1314,8 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
 
     Neither sign says that anything was indexed. A run that found no file to index, or in which
     every language's pass failed, still prints its report and registers the repo (`ingest dir`
-    wires the trigger before it exits): a failed run that left the graph empty is a failed index."""
+    wires the trigger before it exits): a failed run that left the graph empty is a failed index.
+    A first index that left it empty doesn't leave the repo registered (_unregister_empty)."""
     from pathlib import Path
 
     from auryn.core import session_hook
@@ -1327,6 +1328,7 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     if registered_before:
         indexed = indexed and reported
     empty = (reported or code) and _left_graph_empty(Path(folder), lines)
+    unregistered = empty and not registered_before and _unregister_empty(folder)
     if code and empty:  # every language's pass failed: no graph was built
         indexed = False
     if not indexed:
@@ -1347,12 +1349,27 @@ def _index_ended(repo, folder: str, lines: list[str], code: int, seconds: float,
     # What the index did to the repo for its resync trigger (with `commit`: the git hooks it wrote
     # to), which it prints after its totals. An install that asked no question has not said it yet.
     totals = max((at for at, line in enumerate(lines) if line.startswith("Totals:")), default=len(lines))
-    for line in lines[totals + 1:]:
+    for line in [] if unregistered else lines[totals + 1:]:
         if line.startswith(("Resync on ", "(")):
             click.echo(line)
     if code:  # a language, or its deep pass, failed: the rest is indexed and the repo is registered
         _echo_index_failure("Part of the index", code, lines, again)
     return "failed" if missing else "empty" if empty else "ready"
+
+
+def _unregister_empty(folder: str) -> bool:
+    """Take back what a first index that left the graph empty did to the repo at `folder`: its registration,
+    which tells every new session that the repo has a graph, and the resync block in its git hooks. Once
+    the repo has code, a session is asked to build its graph. Returns whether that was done."""
+    from auryn.core import lifecycle
+    from auryn.core.app_config import unregister_repo
+
+    try:
+        lifecycle.unwire_commit_hooks(folder)
+        unregister_repo(folder)
+        return True
+    except Exception:  # noqa: BLE001 -- registered as `ingest dir` leaves it; the install must not fail
+        return False
 
 
 def _echo_index_failure(what: str, code: int, lines: list[str], again: str) -> None:
@@ -3168,6 +3185,8 @@ def _echo_ingest_report(report, background_failures: "set[str] | None" = None) -
         if ds == "error" or lang["language"] in bg_failed:
             deep_failed.append(lang["language"])
             line += "  [deep: FAILED -> shallow]"
+            if lang.get("deep_error"):  # not known here for a background pass
+                line += "  " + " ".join(lang["deep_error"].split())
         elif ds and ds != "inline":  # inline success is the norm; surface async/background/off/skipped
             line += f"  [deep: {ds}]"
         click.echo(line)

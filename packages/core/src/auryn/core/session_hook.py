@@ -96,12 +96,15 @@ def _has_code_to_index(cwd: Path) -> bool:
     """Whether to ask a session in `cwd` to build its repo's graph, given that none is registered for it
     (registered_graph). Not where there is no code (no work tree, or no tracked file in a programming
     language: documents, or infrastructure files alone), nor where a graph was chosen another way:
-    AURYN_GRAPH names one, or a folder inside the repo is registered, so only that part was indexed."""
+    AURYN_GRAPH names one, or a folder of this work tree is registered, so only that part was indexed. A
+    linked worktree or another repo inside this one is a work tree of its own, and says nothing of it."""
     from auryn.core.plugins import PLUGIN_PACKAGES
     from auryn.core.project import pinned_graph
 
     root = work_tree(cwd)
-    if root is None or pinned_graph() or any(root in folder.parents for folder in _registrations()):
+    if root is None or pinned_graph():
+        return False
+    if any(root in folder.parents and work_tree(folder) == root for folder in _registrations()):
         return False
     tracked = (_git(root, "ls-files", "-z") or "").split("\0")
     return any(name.endswith(tuple(PLUGIN_PACKAGES)) for name in tracked)

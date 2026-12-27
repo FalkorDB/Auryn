@@ -810,6 +810,7 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
     assert f"Run it again with:  {_shown(*command)}\n" in result.output
     assert _INDEX_FIRST in result.output and "Indexed shop" not in result.output
     assert _HAS_A_GRAPH not in result.output
+    assert bool(load_config().repos) == registered_before  # no session is told that the repo has a graph
 
 
 @pytest.mark.parametrize("registered_before", [False, True],
@@ -856,6 +857,7 @@ def test_a_repo_whose_language_plugin_is_missing_is_told_which_one(tmp_path, mon
     nothing = "\nNothing to index in shop: no files in a language Auryn can read.\n"
     assert (nothing in result.output) == (not missing)
     assert (_INDEX_FIRST in result.output) == bool(missing)
+    assert bool(load_config().repos) == registered_before  # no session is told that the repo has a graph
     if missing:
         version = importlib.metadata.version("auryn-core")
         by_hand, _ = cli_module._install_by_hand(*(f"{package}=={version}" for package in missing))
@@ -2027,8 +2029,10 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
 def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatch, graph, files):
     """An index of a repo of documents, or of a language Auryn doesn't know, ends well over an
     empty graph: it prints its report, registers the repo and writes to its git hooks. `install`
-    says that there was nothing to index and what was done to the hooks, and proposes no question
-    about this repo."""
+    says that there was nothing to index, takes both back, and proposes no question about this repo.
+    The session hook would tell every session that a registered repo has a graph."""
+    from auryn.core import hooks
+
     repo = tmp_path / "shop"
     repo.mkdir()
     for name, text in files.items():
@@ -2045,8 +2049,11 @@ def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatc
     [(args, ran)] = runs
     assert args == ["ingest", "dir", str(repo.resolve())] and ran.exit_code == 0, ran.output
     assert "Totals: nodes +0/-0/~0, edges +0/-0/~0" in ran.output
-    assert ("\nNothing to index in shop: no files in a language Auryn can read.\n"
-            "Resync on commit: git hooks installed (") in result.output
+    assert "\nResync on commit: git hooks installed (" in ran.output
+    assert "\nNothing to index in shop: no files in a language Auryn can read.\n" in result.output
+    assert "Resync on commit: git hooks" not in result.output
+    assert load_config().repos == () and not hooks.is_installed(repo)
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
     assert ("\nOpen your agent in another repo and ask a structural question.\n"
             "If it is already open, close it and open it again.\n"
             "Another repo: run `auryn ingest dir .` in it") in result.output

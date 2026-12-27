@@ -96,9 +96,27 @@ def test_silent_where_there_is_no_graph_to_ask_for(tmp_path, monkeypatch, why):
     elif why == "a graph is pinned":
         monkeypatch.setenv("AURYN_GRAPH", "ci-graph")
     else:
+        (repo / "pkg").mkdir()
         register_repo(RepoRegistration(local_dir=str((repo / "pkg").resolve())))
 
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
+
+
+@pytest.mark.parametrize("inner", ["a linked worktree", "a worktree that is gone", "another repo"])
+def test_a_graph_of_another_checkout_inside_the_repo_does_not_silence_the_note(tmp_path, inner):
+    """Agents keep linked worktrees inside the repo (`.claude/worktrees/x`). One that was indexed has a
+    graph of its own: the repo around it has none."""
+    repo = _repo(tmp_path / "plain")
+    folder = repo / ".claude" / "worktrees" / "x"
+    if inner == "another repo":
+        _repo(folder)
+    else:
+        _git(repo, "worktree", "add", "-q", str(folder), "-b", "x")
+    register_repo(RepoRegistration(local_dir=str(folder.resolve())))
+    if inner == "a worktree that is gone":
+        _git(repo, "worktree", "remove", str(folder))
+
+    assert "has no Auryn code graph yet" in session_hook.session_start(json.dumps({"cwd": str(repo)}))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a folder's name on Windows doesn't end in a space")
