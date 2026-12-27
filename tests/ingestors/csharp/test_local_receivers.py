@@ -1183,3 +1183,14 @@ def test_a_member_an_external_base_may_have_is_not_guessed():
     assert _calls_from(_resolve(text, main % " : Acme.Mine"), "Run") == []  # the project's own base has one
     assert _calls_from(_resolve(text, main % " : System.IDisposable, Acme.IOwn"), "Run") == both  # interfaces give none
     assert _calls_from(_resolve(text, main % ""), "Run") == both
+
+
+def test_a_using_static_is_read_where_it_is_written():
+    tools = "public static class Tools { public static void Ping() { } }"
+    app = "namespace App { public class Tools { } public class Main { public void Run() { Ping(); } } }"
+    # the file's `Tools` is the global one, not App's
+    assert _calls_from(_resolve(tools, "using static Tools; " + app), "Run") == ["csharp://demo.class.tools.method.ping()"]
+    # one in the namespace block comes before the file's
+    inner = "namespace App { public static class ZTools { public static void Ping() { } } }"
+    main = "using static Tools; namespace App { using static ZTools; public class Main { public void Run() { Ping(); } } }"
+    assert _calls_from(_resolve(tools, inner, main), "Run") == ["csharp://demo/ns/app.class.ztools.method.ping()"]

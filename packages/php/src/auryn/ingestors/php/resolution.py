@@ -76,7 +76,7 @@ class _FuncEntry:
 class _Names:
     """How PHP reads a name in one namespace declaration: its name and its `use` imports."""
     namespace: str
-    classes: dict[str, str]    # simple name or alias -> the class (or namespace) `use` names
+    classes: dict[str, str]    # lowercased simple name or alias -> the class (or namespace) `use` names
     functions: dict[str, str]  # simple name or alias -> the function `use function` names
 
     def class_name(self, written: str) -> str:
@@ -87,15 +87,15 @@ class _Names:
         head, sep, rest = written.partition("\\")
         if sep and head.lower() == "namespace":
             return self._local(rest)
-        return self.classes[head] + sep + rest if head in self.classes else self._local(written)
+        return self.classes[head.lower()] + sep + rest if head.lower() in self.classes else self._local(written)
 
     def function_names(self, call) -> list[str]:
         """The full names a function call can mean, in PHP's order. Only an unimported simple name has
         two: the caller's namespace's function, else the global one."""
         if call.written:
             return [self.class_name(call.written)]  # a qualifier is resolved the way a class name's is
-        if call.name in self.functions:
-            return [self.functions[call.name]]
+        if call.name.lower() in self.functions:
+            return [self.functions[call.name.lower()]]
         return [self._local(call.name)] + ([call.name] if self.namespace else [])
 
     def _local(self, name: str) -> str:
@@ -104,7 +104,7 @@ class _Names:
 
 def _names(uses: list[RawUse], namespace: str) -> _Names:
     def index(kind: str) -> dict[str, str]:
-        return {u.alias or u.name.rpartition("\\")[2]: u.name for u in uses if u.kind == kind}
+        return {(u.alias or u.name.rpartition("\\")[2]).lower(): u.name for u in uses if u.kind == kind}
 
     return _Names(namespace, index("class"), index("function"))
 

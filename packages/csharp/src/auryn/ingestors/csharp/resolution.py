@@ -126,7 +126,9 @@ class _FileScope:
     external receiver type (see _qualify_type) and to prefer an imported project type."""
     visible_namespaces: frozenset[str]  # file + enclosing namespace blocks + global + SDK-implicit usings
     aliases: dict[str, str]  # `using Alias = Target;` (file, enclosing namespace blocks, `global using`)
-    static_types: tuple[str, ...] = ()  # `using static T;` (same places): T's static methods are called bare
+    # `using static T;`: T's static methods are called bare. Those of the namespace block, then the file's and
+    # the global ones, each with the namespace T is looked up from.
+    static_types: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,7 +238,8 @@ def _assign_scopes(raw_files: list[RawFile], file_ids: dict[str, str], entries: 
             frozenset(raw_file.using_namespaces) | frozenset(outermost.using_namespaces)
             | global_usings | bcl.IMPLICIT_USINGS,
             {**global_aliases, **raw_file.using_aliases, **outermost.using_aliases},
-            tuple(dict.fromkeys([*outermost.using_statics, *raw_file.using_statics, *global_statics])),
+            ((outermost.namespace, tuple(outermost.using_statics)),
+             ("", tuple(dict.fromkeys([*raw_file.using_statics, *global_statics])))),
         )
 
 
@@ -783,17 +786,20 @@ def _bare_call_target(
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
     if external_base:
         return None
-    imported: set[str] = set()
-    for name in scope.static_types if scope is not None else ():
-        _, types = _resolve_type(name, scope, caller.namespace, type_index)
-        if types is not None and len(types) == 1:
-            imported.add(types[0].type_id)
-    found = [
-        c for c in candidates
-        if c[0] in imported and ((shape := method_shapes.get(c[1])) is None or (
-            _fits(shape, call.arg_count, static_call=True) and not shape.is_extension and shape.accessibility != "private"))
-    ]
-    return _pick(found) if found else None
+    for namespace, names in scope.static_types if scope is not None else ():
+        imported: set[str] = set()
+        for name in names:
+            _, types = _resolve_type(name, scope, namespace, type_index)
+            if types is not None and len(types) == 1:
+                imported.add(types[0].type_id)
+        found = [
+            c for c in candidates
+            if c[0] in imported and ((shape := method_shapes.get(c[1])) is None or (
+                _fits(shape, call.arg_count, static_call=True) and not shape.is_extension and shape.accessibility != "private"))
+        ]
+        if found:
+            return _pick(found)
+    return None
 
 
 def _maybe_type_name(receiver: str, scope: _FileScope | None) -> bool:

@@ -298,3 +298,14 @@ def test_a_written_namespace_matches_in_any_case():
         "main.php": "<?php namespace X; function run() { new \\app\\Client(); \\APP\\build(); }",
     })
     assert {t for _f, t in _edges(edges, "CALLS")} == {"app.class.client.method.__construct()", "app.function.build()"}
+
+
+def test_an_import_matches_in_any_case():
+    _, edges = _resolve({
+        "lib.php": "<?php namespace Lib; function build() {} class Client { public function __construct() {} }",
+        "main.php": (
+            "<?php namespace App; use function Lib\\build as Make; use Lib\\Client as Http; use Lib as L;"
+            " function run() { make(); new http(); l\\build(); }"
+        ),
+    })
+    assert {t for _f, t in _edges(edges, "CALLS")} == {"lib.function.build()", "lib.class.client.method.__construct()"}
