@@ -26,6 +26,11 @@ name: release
 # and package.
 # Validate it with `agy plugin validate antigravity-plugin`.
 #
+# The Cursor plugin is version-pinned too. In the same PR, update `version` in cursor-plugin/.cursor-plugin/plugin.json
+# and .cursor-plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the plugin's mcp.json,
+# hooks/hooks.json and README.md, and copy the skill from the release tag, keeping its Cursor edits (the
+# `plugin-auryn-auryn` server). tests/test_cursor_plugin.py checks it.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.

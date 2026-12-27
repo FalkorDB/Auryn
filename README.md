@@ -93,6 +93,9 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+Cursor (Grok Build) users can use the plugin in [cursor-plugin/README.md](cursor-plugin/README.md),
+which also says what to remove if you already ran `auryn install`. It needs uv too.
+
 Google Antigravity users can install the plugin from an Auryn checkout with
 `agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
 from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
