@@ -22,6 +22,7 @@ the CLI twin of the MCP `ingest_repository`/`ingest_directory` tools.
 from __future__ import annotations
 
 import dataclasses
+from collections import defaultdict
 import io
 import re
 import os
@@ -2017,7 +2018,7 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     except (OSError, ValueError) as e:
         raise click.ClickException(f"recordings not merged: {e}") from e
     since, subset = since.pop(), saved[0].subset
-    if subset and not since and res is not None and _recorded_whole(res):
+    if subset and not since and res is not None and _recorded_whole(listing):
         # shards that split a runner's tests between them (`--tests`, one list each): together a whole run
         subset = False
         click.echo("the shards' --tests lists together recorded every test listed: merged as one whole run",
@@ -2046,14 +2047,20 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
                       whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
 
 
-def _recorded_whole(res) -> bool:
-    """Whether a run (shards merged) recorded every test its runners listed: each ran (coverage, or
-    none), failed, or was skipped whole."""
-    from auryn.core import test_impact
+def _recorded_whole(saved) -> bool:
+    """Whether shards together recorded every test their runners listed: each test a shard listed
+    ran (coverage, or none), failed, or was skipped in a shard of the same runners. (Two runners may
+    list the same test; one's run doesn't stand for the other's.)"""
+    def seen(c) -> set[str]:
+        # a test every case of which was skipped: by its bare id (`unmeasured`), only if listed so
+        return (set(c.coverage) | set(c.measured) | set(c.failed) | set(c.skipped_cases) | set(c.passed_cases)
+                | set(c.unmeasured))
 
-    seen = set(res.coverage) | set(res.failed) | set(res.skipped) | set(res.skipped_cases) | set(res.passed_cases)
-    whole = set(res.unmeasured)  # a test every case of which was skipped: recorded by its bare id
-    return bool(res.listed) and all(r in seen or test_impact._PARAMS.sub("", r) in whole for r in res.listed)
+    groups: dict[tuple, set[str]] = defaultdict(set)
+    for s in saved:
+        groups[tuple(sorted(s.runners))] |= seen(s.collected)
+    return any(s.collected.listed for s in saved) and all(
+        set(s.collected.listed) <= groups[tuple(sorted(s.runners))] for s in saved)
 
 
 def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:

@@ -2494,32 +2494,30 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
-    # each later pass runs every class again, on what the whole previous pass left: per class and file,
-    # the lines every pass covered and those any did
-    every_pass: dict[str, dict[str, set[int]]] = {}
-    any_pass: dict[str, dict[str, set[int]]] = {}
+    # each later pass runs every class again, on what the whole previous pass left: per run of a class
+    # (application, class) and file, the lines every pass covered and those any did
+    every_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
+    any_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
+    later: dict[str, list] = defaultdict(list)  # rid -> the later passes' (outcomes, code)
     for pass_no in range(1, r.repeat):
         if not work:
             break
         log(f"  running each class again, on the state the previous run left (repeat = {r.repeat})")
         again = _parallel(one, [(len(work) * pass_no + i, w) for i, w in enumerate(work)], r.jobs, log,
                           "test classes (again)")
-        mine: dict[str, dict[str, set[int]]] = {}
         unwell = 0
-        for _k, rid, hits, outcomes, code, *_rest in again:
-            _merge_coverage(mine, {rid: hits or {}})
+        for k, rid, hits, outcomes, code, *_rest in again:
+            later[rid].append((outcomes, code))
             unwell += outcomes is None or code is None or bool(outcomes.failed)
-        if unwell:  # its coverage is partial: what it missed counts as state-dependent (more selected)
-            log(f"  {unwell} test classes failed or crashed when run again (state left by the previous run?)")
-        for rid, files in mine.items():
+            files = hits or {}
             for path, ls in files.items():
-                any_pass.setdefault(rid, {}).setdefault(path, set()).update(ls)
-        for rid in {item[1] for item in again}:
-            files = mine.get(rid, {})
-            if rid not in every_pass:
-                every_pass[rid] = {p: set(ls) for p, ls in files.items()}
+                any_pass.setdefault((k, rid), {}).setdefault(path, set()).update(ls)
+            if (k, rid) not in every_pass:
+                every_pass[(k, rid)] = {p: set(ls) for p, ls in files.items()}
             else:
-                every_pass[rid] = {p: ls & files.get(p, set()) for p, ls in every_pass[rid].items()}
+                every_pass[(k, rid)] = {p: ls & files.get(p, set()) for p, ls in every_pass[(k, rid)].items()}
+        if unwell:  # recorded as failed (a test that fails on what another left is a test that fails)
+            log(f"  {unwell} test classes failed or crashed when run again (state left by the previous run?)")
     measured: dict[str, float] = {}
     by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
     for k, rid, hits, outcomes, code, text, secs, whole in results:
@@ -2549,14 +2547,21 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
                 excused |= static.excused(rid, outcomes)
-        if rid in every_pass:  # what one run covered and another didn't depends on the state it ran on
-            both = {p: ls & lines.get(p, set()) for p, ls in every_pass[rid].items()}
-            for path, ls in [*lines.items(), *any_pass.get(rid, {}).items()]:
-                differ = ls - both.get(path, set())
-                if differ:
-                    out.state_lines.setdefault(rid, {}).setdefault(path, set()).update(differ)
-            for path, ls in any_pass.get(rid, {}).items():
-                lines.setdefault(path, set()).update(ls)
+            if (k, rid) in every_pass:  # what one run covered and another didn't depends on the state it ran on
+                first = hits or {}
+                both = {p: ls & first.get(p, set()) for p, ls in every_pass[(k, rid)].items()}
+                for path, ls in [*first.items(), *any_pass.get((k, rid), {}).items()]:
+                    differ = ls - both.get(path, set())
+                    if differ:
+                        out.state_lines.setdefault(rid, {}).setdefault(path, set()).update(differ)
+                for path, ls in any_pass.get((k, rid), {}).items():
+                    lines.setdefault(path, set()).update(ls)
+        for outcomes, code in later.get(rid, []):  # a later pass's failure or skip counts as the first's
+            if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
+                bad = True
+            else:
+                skipped |= outcomes.skipped
+                excused |= static.excused(rid, outcomes)
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)

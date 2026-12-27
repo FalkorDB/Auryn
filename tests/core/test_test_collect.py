@@ -2492,6 +2492,17 @@ public class StateTest
     }
 }
 
+public class AgainTest
+{
+    [Fact]
+    public void FailsOnWhatItLeft()
+    {
+        var marker = Path.Combine(AppContext.BaseDirectory, "again.marker");
+        Assert.False(File.Exists(marker), "found what an earlier run left");
+        File.WriteAllText(marker, "");
+    }
+}
+
 public class DynamicTest
 {
     [Fact]
@@ -2524,13 +2535,14 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
+    assert sorted(res.listed) == [t + "AddTest", t + "AgainTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
                                   t + "StateTest", t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
-    assert res.failed == [t + "Outer::Inner"]
+    # ...and one that passed the first time but failed on what that left: failed (it fails in CI too)
+    assert sorted(res.failed) == [t + "AgainTest", t + "Outer::Inner"]
     # one filtered out here, one skipped at run time (with a reason a static Skip elsewhere gives too);
     # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
     assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
@@ -2547,7 +2559,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 7
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 8
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2848,6 +2860,57 @@ namespace ZRuntime
                                 reasons={"Check": {"same": 1}, "Both": {"Issue#1": 2}})
     assert static.excused("P2/A.cs::A", out) == {"Both"}
     assert static.excused("P1/A.cs::A", out) == {"Check"}
+
+
+
+def test_dotnet_static_skips_left_unknown_when_the_sources_alone_cant_tell(tmp_path):
+    """A base named through an alias, a `using` of a namespace nested in the class's, or a skip
+    behind a preprocessor directive: not resolved, so nothing excused."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace Static
+{
+    public class Inner
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+""", "P/A.cs": r"""
+using Base = Runtime.Base;
+
+public class Aliased : Base { }
+
+namespace N
+{
+    namespace Sibling
+    {
+        using Static;
+    }
+
+    public class Nested : Inner { }
+
+    public class Directive
+    {
+#if NET
+        [Fact]
+#else
+        [Fact(Skip = "same")]
+#endif
+        public void Check() { }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"same": 1}})
+    assert static.excused("P/A.cs::Aliased", out) == set()
+    assert static.excused("P/A.cs::Nested", out) == set()
+    assert static.excused("P/A.cs::Directive", out) == set()
 
 def test_state_dependent_lines_are_credited_to_every_test_that_reached_them():
     """A class whose two runs covered different lines (the first created a shared store, the second

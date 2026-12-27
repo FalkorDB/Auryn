@@ -50,7 +50,8 @@ JUNIT = "junit.xml"
 SIDECAR = "auryn-recording.json"
 FILES = (COVERAGE, JUNIT, SIDECAR)
 FORMAT = "auryn-recording"
-VERSION = 1
+VERSION = 2  # 2: `STATE` contexts (an older Auryn would read them as tests)
+_READS = (1, 2)
 _UNCOUNTED = "auryn.counted"
 FIXTURES = "|suite-fixture"  # the coverage context of `Collected.fixture_everywhere`
 STATE = "|state|"  # + a test id: the coverage context of its `Collected.state_lines`
@@ -246,8 +247,8 @@ def _sidecar(src: str) -> dict:
         raise ValueError(f"{path}: not a readable saved recording ({e})") from e
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
         raise ValueError(f"{path}: not a saved recording")
-    if doc.get("version") != VERSION:
-        raise ValueError(f"{path}: saved recording version {doc.get('version')}, this Auryn reads {VERSION}")
+    if doc.get("version") not in _READS:
+        raise ValueError(f"{path}: saved recording version {doc.get('version')}, this Auryn reads {' or '.join(map(str, _READS))}")
     for name in (COVERAGE, JUNIT):
         if not os.path.isfile(os.path.join(src, name)):
             raise ValueError(f"{src}: its recording lacks {name}")
