@@ -402,6 +402,22 @@ def test_defaults_are_read_once_through_a_shared_ancestor():
     assert _targets_of({"a.kt": text}) == {"gof": "class.c.method.f(int)"}
 
 
+def test_defaults_are_read_through_a_hierarchy_thousands_of_levels_deep():
+    """A 1,500-level interface chain and class chain, the subtype written first so nothing is looked up
+    ahead of it: the walk up to the defaults doesn't run out of stack."""
+    depth = 1500
+    text = (f"package app\nclass C : K{depth}(), I{depth} {{\n    override fun f(x: Int) {{}}\n"
+            f"    override fun g(y: Int) {{}}\n}}\nfun goF(c: C) {{ c.f() }}\nfun goG(c: C) {{ c.g() }}\n")
+    for i in range(depth, 0, -1):
+        text += (f"interface I{i} : I{i - 1} {{\n    override fun f(x: Int)\n}}\n"
+                 f"interface J{i} : J{i - 1}\nopen class K{i} : K{i - 1}() {{\n    override fun g(y: Int) {{}}\n}}\n")
+    text += ("interface I0 {\n    fun f(x: Int = 0)\n}\ninterface J0 {\n    fun h(z: Int = 0)\n}\n"
+             f"open class K0 {{\n    open fun g(y: Int = 1) {{}}\n}}\nclass D : J{depth} {{\n    override fun h(z: Int) {{}}\n}}\n"
+             "fun goH(d: D) { d.h() }\n")
+    assert _targets_of({"a.kt": text}) == {
+        "gof": "class.c.method.f(int)", "gog": "class.c.method.g(int)", "goh": "class.d.method.h(int)"}
+
+
 def test_a_method_named_like_its_class_is_not_the_constructor():
     assert _targets_of({"a.kt": (
         "package app\nclass Foo(a: Int) {\n    fun Foo(x: Int, y: Int = 0) {}\n}\nfun go(f: Foo) { f.Foo(1) }\nfun goNew() { Foo(1) }\n"
