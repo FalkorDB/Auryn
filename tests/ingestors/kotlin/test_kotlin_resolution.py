@@ -728,17 +728,20 @@ def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
             "fun entry(c: Map.Entry<String, Client>) { c.getValue() }\nfun written(c: java.util.Vector<Client>) { c.clear() }\n"
             "fun callback(c: (Client) -> Unit) { c.clear() }\nfun later(c: (suspend (Client) -> Unit)?) { c?.clear() }\n"
             "fun screen(c: @Composable (Client) -> Unit) { c.clear() }\n"
+            "fun wrapped(c: (MutableList<Map<Int, () -> Unit>>)?) { c?.clear() }\nfun inner(c: Box<() -> Unit>.Lid) { c.clear() }\n"
             "fun own(c: Box<Client>) { c.clear(); c.flush() }\nfun nested(c: Box.Lid) { c.clear() }\n"
-            "fun plain(c: @Suppress(\"x\") Client?) { c?.clear() }\nfun qualified(c: model.Client) { c.clear() }\n"
+            "fun plain(c: @Suppress(\"x\") Client?) { c?.clear() }\nfun annotated(c: @Tag(arrayOf(\"x\")) Client) { c.clear() }\n"
+            "fun escaped(c: `Client`) { c.clear() }\nfun qualified(c: model.Client) { c.clear() }\n"
         ),
     })
-    calls = {f.split("(")[0].split(".")[-1]: t for f, t in _edges(edges, "CALLS")}
+    calls = sorted((f.split("(")[0].split(".")[-1], t) for f, t in _edges(edges, "CALLS"))
     x, client = "extern://kotlin/", "model.class.client.method.clear()"
-    assert calls == {
+    assert calls == sorted({
         "field": x + "kotlin.collections.MutableList#clear", "list": x + "kotlin.collections.MutableList#clear",
         "map": x + "kotlin.collections.Map#clear", "entry": x + "kotlin.collections.Map.Entry#getValue",
+        "wrapped": x + "kotlin.collections.MutableList#clear", "inner": "app.class.box`1.class.lid.method.clear()",
         "written": x + "java.util.Vector#clear",  # none for a function type: it has no name
         "own": "app.class.box`1.method.clear()",  # and Box has no `flush`
-        "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "qualified": client,
-    }
+        "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "annotated": client, "escaped": client, "qualified": client,
+    }.items())
     assert ("app.fn.list(mutablelist<client>)", "model.class.client") in _edges(edges, "DEPENDS_ON")

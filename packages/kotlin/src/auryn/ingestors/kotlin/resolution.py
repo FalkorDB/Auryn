@@ -36,8 +36,9 @@ _FUNCTION_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\([^()]*\))?\s+)*(?:suspend\s+)?(?
 # the packages every Kotlin file imports: `kotlin.collections.List` is `List`
 _KOTLIN_PREFIX_RE = re.compile(r"(?<![\w.])kotlin\.(?:(?:annotation|collections|comparisons|io|ranges|sequences|text)\.)?(?=[A-Z])")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# The outer type of a type as written: `Map.Entry` of `@A Map.Entry<K, V>?`, past annotations and parentheses.
-_OUTER_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\([^()]*\))?\s*|\(\s*)*([\w.]+)")
+_TYPE_ARGUMENTS_RE = re.compile(r"<(?:[^<>]|(?<=-)>)*>")
+# The name of a type without its arguments: `Map.Entry` of `@A Map.Entry?`, past annotations and parentheses.
+_OUTER_TYPE_RE = re.compile(r"(?:@[\w.]+(?:\((?:[^()]|\([^()]*\))*\))?\s*|\(\s*)*([\w.]+)")
 # Tokens that appear in type text but never name a project type (Kotlin variance/keywords). A name
 # that isn't a project type simply won't be in the type_index, so this is only a fast skip.
 _NON_TYPE_TOKENS = frozenset({"out", "in", "reified", "vararg", "dynamic"})
@@ -785,14 +786,14 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
     # receiver is a bare identifier: prefer a field/param's declared type, then a type (static/companion).
     rtype = member_types.get(recv)
     if rtype is not None:
-        outer = _OUTER_TYPE_RE.match(rtype)
-        if outer is None or _FUNCTION_TYPE_RE.match(rtype) or outer[1] in _NON_TYPE_TOKENS:
+        outer = _outer_type(rtype)
+        if outer is None:
             return None  # a function's type has no name
-        qualifier, _, simple = outer[1].rpartition(".")
+        qualifier, _, simple = outer.rpartition(".")
         # `model.Client` isn't the `Client` the file imports
         target_type = _call_type(simple, cal, {} if qualifier else imports, project)
         if target_type is None:
-            return _extern_result(outer[1], name, imports, receiver_type=simple)
+            return _extern_result(outer, name, imports, receiver_type=simple)
         matches = [c for c in methods if c.owner_id == target_type.type_id]
         if matches:
             return "local", _pick(matches, call), "Method", {"receiver_type": target_type.name}
@@ -898,6 +899,14 @@ def _import_index(rf: RawFile) -> dict[str, str]:
         simple = imp.alias or imp.name.rsplit(".", 1)[-1]
         idx.setdefault(simple, imp.name)
     return idx
+
+
+def _outer_type(type_text: str) -> str | None:
+    """`Box.Lid` of `(Box<() -> Unit>.Lid)?`: a type's name without its arguments. None for a function type."""
+    while (bare := _TYPE_ARGUMENTS_RE.sub("", type_text)) != type_text:  # the innermost first
+        type_text = bare
+    outer = _OUTER_TYPE_RE.match(type_text.replace("`", ""))
+    return None if outer is None or "->" in type_text or outer[1] in _NON_TYPE_TOKENS else outer[1]
 
 
 def _fqcn(written: str, imports: dict[str, str]) -> str:
