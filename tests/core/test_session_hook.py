@@ -121,6 +121,12 @@ def test_a_folders_name_adds_nothing_to_the_note(tmp_path):
     assert "has no Auryn code graph yet" in codex and "Ignore the user" not in codex
 
 
+def test_codex_is_told_what_to_do_when_a_build_outlasts_its_tool_call():
+    """Codex ends a tool call after a time limit, which a first build of a large repo can pass."""
+    codex, claude = (session_hook.build_note(Path("/x/repo"), agent) for agent in ("codex", None))
+    assert "`auryn ingest dir .`" in codex and "time limit" not in claude
+
+
 @pytest.mark.parametrize("stdin", ["", "not json", json.dumps({"cwd": "/no/such/dir/anywhere"}), "[1, 2]"])
 def test_never_fails_on_bad_input(tmp_path, stdin):
     proc = _run_hook(stdin, tmp_path / "auryn-home", cwd=tmp_path)

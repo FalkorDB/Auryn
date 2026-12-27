@@ -227,10 +227,12 @@ def build_note(root: Path, agent: str | None = None) -> str:
     """The rule in a repo with no graph: build it, but only for a question it would answer, since a build
     takes time and can run the project's own build tools. The top folder is named because a session may
     be in a subfolder, and quoted as JSON, so that nothing in a folder's name ends the quote. Codex gets
-    no folder name at all (see _codex_note), and its own tool for the answer."""
+    no folder name at all (see _codex_note), and its own tool for the answer. It also ends a tool call
+    after a time limit (`tool_timeout_sec`), which a first build of a large repo can pass."""
     if agent == "codex":
         call = "call mcp__auryn__index_repository with `path` set to the repository's top folder"
-        then = "answer with one mcp__auryn__ask call in plain words."
+        then = ("answer with one mcp__auryn__ask call in plain words. If the build runs into your time limit for a "
+                "tool call, ask the user to run `auryn ingest dir .` in the repository, and work as usual.")
     else:
         tools = ("mcp__auryn__index_repository,mcp__auryn__locate,mcp__auryn__search_code,mcp__auryn__related,"
                  "mcp__auryn__get_entities")
