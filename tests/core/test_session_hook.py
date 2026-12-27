@@ -84,6 +84,17 @@ def test_a_repo_with_no_graph_gets_a_note_that_asks_for_it(tmp_path):
     assert "has an Auryn code graph" in session_hook.session_start(json.dumps({"cwd": str(repo)}))
 
 
+def test_a_home_folder_that_cannot_be_told_does_not_silence_the_note(tmp_path, monkeypatch):
+    """On Windows Path.home raises when USERPROFILE isn't set, as in a hook run with a bare environment."""
+    repo = _repo(tmp_path / "plain")
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    assert session_hook.session_start(json.dumps({"cwd": str(repo)})).startswith("[auryn] This repository has no Auryn code graph yet.")
+
+
 @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
 def test_a_folder_named_in_another_script_gets_the_note(tmp_path, bom):
     """The event comes in UTF-8, a byte order mark first from some agents, and git names the folder in

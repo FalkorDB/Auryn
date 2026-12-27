@@ -86,12 +86,17 @@ def _registrations() -> dict[Path, object]:
 def work_tree(cwd: Path) -> Path | None:
     """The folder to index for someone working in `cwd`: the top of its git work tree, or None outside
     one. Never the home directory: with dotfiles kept in git there, every folder below it that has no
-    repository of its own counts as part of that one."""
+    repository of its own counts as part of that one. A home directory that can't be told (on Windows,
+    no USERPROFILE in the environment: Path.home raises) is none."""
     top = _git(cwd, "rev-parse", "--show-toplevel")
     if not top:
         return None
     root = Path(top).resolve()
-    return None if root == Path.home().resolve() else root
+    try:
+        home = Path.home().resolve()
+    except (RuntimeError, OSError, KeyError):
+        home = None
+    return None if root == home else root
 
 
 def _has_code_to_index(cwd: Path) -> bool:
