@@ -53,17 +53,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     tree = new_parser().parse(source)
     raw_file = RawFile(path=path_label)
 
-    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) doesn't wrap the rest of
-    # the file as AST children the way a block-scoped one does -- every declaration
-    # after it remains a flat sibling at the compilation_unit level, so its namespace
-    # has to be tracked as loop state instead of via recursion.
+    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
+    # after it. tree-sitter-c-sharp before 0.25 leaves those declarations as flat siblings at the
+    # compilation_unit level; 0.25 and later nest them inside the file_scoped_namespace_declaration.
+    # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
-    for child in tree.root_node.children:
+    pending = list(tree.root_node.children)
+    while pending:
+        child = pending.pop(0)
         if child.type == "using_directive":
             _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
+            pending[:0] = [c for c in child.named_children if name_node is None or c.id != name_node.id]
         elif child.type == "namespace_declaration":
             _walk_namespace(child, "", raw_file, source, [], {})
         elif child.type in _TYPE_DECL_KINDS:
@@ -678,11 +681,16 @@ def _walk_calls(
             _walk_calls(body, calls, scopes, type_vars)
         return
     elif kind in ("catch_declaration", "declaration_expression", "declaration_pattern", "recursive_pattern"):
-        # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`.
-        _declare_target(
-            node.child_by_field_name("name"), _binding(_declared_type(node.child_by_field_name("type")), type_vars),
-            scopes[-1],
-        )
+        # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`; and
+        # since tree-sitter-c-sharp 0.25, `var (a, b) = ...`: a parenthesized designation, untyped.
+        name = node.child_by_field_name("name")
+        if name is None:
+            designation = next((c for c in node.named_children if c.type == "parenthesized_variable_designation"), None)
+            _declare_target(designation, "", scopes[-1])
+        else:
+            _declare_target(
+                name, _binding(_declared_type(node.child_by_field_name("type")), type_vars), scopes[-1],
+            )
     elif kind in _RANGE_CLAUSE_KINDS:
         # A query range variable (untyped here), bound in the query's scope only once its source
         # has been walked -- `from client in client.Items` reads the OUTER `client`; a `join`'s key

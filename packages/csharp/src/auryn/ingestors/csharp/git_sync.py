@@ -76,7 +76,7 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 7  # 7: methods' and types' lines
+_PARSE_CACHE_VERSION = 8  # 7: methods' and types' lines; 8: tree-sitter-c-sharp 0.25's file-scoped namespaces
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
@@ -326,7 +326,7 @@ def _treesitter_sync_at(
     started: float,
 ) -> SyncStats:
     workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}{_grammar_tag()}"
     raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
 
     target_items = _project_items(config, proj_id, target_sha, ref, "fast")
@@ -387,6 +387,17 @@ def _is_root_item(item: GraphNode | GraphEdge) -> bool:
 def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
     path, source = entry
     return parse_source(source, path)
+
+
+def _grammar_tag() -> str:
+    """The grammar's version, part of the parse cache's folder: a parse is only as good as the
+    grammar that made it, and another version can shape the same file differently."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return f"-ts{version('tree-sitter-c-sharp')}"
+    except PackageNotFoundError:
+        return ""
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:
