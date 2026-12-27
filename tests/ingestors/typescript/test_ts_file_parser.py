@@ -449,3 +449,41 @@ def test_ambient_declarations_are_not_extracted():
                 "export function top() {}\n")
     assert [(f.name, f.namespace) for f in rf.functions] == [("top", "")]
     assert rf.classes == [] and rf.interfaces == []
+
+
+def test_module_names_and_scripts():
+    rf = _parse("""
+        import Def, { a, b as c } from "lib";
+        import * as ns from "./ns";
+        import eq = require("./eq");
+        const whole = require("fs"), { x, y: z } = require("./cjs");
+        const { late } = await import("./late");
+        let n = 1;
+        """)
+    assert rf.names == {
+        "Def": ("lib", "default"), "a": ("lib", "a"), "c": ("lib", "b"), "ns": ("./ns", "*"), "eq": ("./eq", "="),
+        "whole": ("fs", "="), "x": ("./cjs", "x"), "z": ("./cjs", "y"), "late": ("./late", "late"), "n": ("", "")}
+    assert not rf.is_script
+    assert _parse("function f() {}\nvar x = 1;", "a.js").is_script
+    assert not _parse("module.exports = 1;", "a.js").is_script
+    assert not _parse("function f() { return require('./b'); }", "a.js").is_script
+
+
+def test_call_bindings_and_argument_counts():
+    rf = _parse("""
+        import { run } from "lib";
+        export function go(cb, { opt }) {
+            cb(1); opt(); run(1, 2); free(...cb);
+            { const inner = cb; inner(); }
+            inner(1);
+            hoisted(); if (cb) { var hoisted = cb; }
+            try { cb.x(); } catch (err) { err(1); }
+            [1].map((el) => el(1));
+        }
+        """)
+    calls = {(c.name, c.arg_count): c.bound for c in rf.functions[0].calls}
+    local = ("", "")
+    assert calls[("cb", 1)] == calls[("opt", 0)] == calls[("inner", 0)] == calls[("hoisted", 0)] == local
+    assert calls[("err", 1)] == calls[("el", 1)] == calls[("x", 0)] == local
+    # the module's names are RawFile.names, a block's end with it, and a spread's count is unknown
+    assert calls[("run", 2)] is None and calls[("inner", 1)] is None and calls[("free", None)] is None

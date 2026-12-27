@@ -406,3 +406,47 @@ def test_roslyn_one_calls_edge_per_emitted_pair_unions_or_drops_lines(roslyn_too
         "MATCH (:Class {name:'P'})-[:HAS_METHOD]->(:Method)-[c:CALLS]->(:Method {name:'Helper'}) "
         "RETURN DISTINCT c.lines"
     ).result_set == [[None]]
+
+
+_BARE = """
+using static Lib.Tools;
+namespace Lib {
+    public static class Tools { public static void Build() { } }
+}
+namespace Acme {
+    public class Util { public static void Build() { } }
+    public class Base { protected void Inherited() { } }
+    public class Outer {
+        static void Enclosing() { }
+        public class Main : Base {
+            public void Run() { Build(); Inherited(); Enclosing(); Mine(); }
+            void Mine() { }
+        }
+    }
+}
+"""
+
+
+def test_bare_calls_bind_the_same_methods_in_both_engines(roslyn_tool_env, graph, falkordb_connection, tmp_path):
+    """A bare call reaches the type's own, inherited, enclosing and `using static` methods, and no namesake."""
+    from uuid import uuid4
+
+    origin = tmp_path / "BareRepo"
+    origin.mkdir()
+    (origin / "Bare.csproj").write_text(_BFF_CSPROJ)
+    (origin / "Bare.cs").write_text(_BARE)
+    repo = git.Repo.init(str(origin), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.index.add(["Bare.csproj", "Bare.cs"])
+    commit = repo.index.commit("init").hexsha
+    calls = "MATCH (a:Method)-[:CALLS]->(b:Method) RETURN a.id, b.id ORDER BY a.id, b.id"
+    _sync(graph, origin, commit, tmp_path, engine="roslyn")
+    treesitter_graph = falkordb_connection.select_graph(f"ts_{uuid4().hex}")
+    try:
+        _sync(treesitter_graph, origin, commit, tmp_path, engine="treesitter")
+        roslyn = graph.query(calls).result_set
+        assert len(roslyn) == 4 and roslyn == treesitter_graph.query(calls).result_set
+    finally:
+        treesitter_graph.delete()

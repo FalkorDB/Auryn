@@ -60,6 +60,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     _WRITE_BATCH,
     _WRITE_TIMEOUT_MS,
     COVERS,
+    SET_INNER,
     CoverageSnapshot,
     Span,
     _chunks,
@@ -129,10 +130,16 @@ def _innermost(spans: list[Span], line: int) -> Span | None:
     In Python a top-level function's or method's `def` line runs when its module is imported, not
     when it is called: alone it says nothing about a test (a coverage file from a test run on its
     own holds every `def` its imports ran). A one-line function's body is on that line, so it keeps
-    it."""
+    it. In Rust a function defined inside another runs nothing there: its first line is its own."""
     body = [s for s in spans if s.lo < line <= s.hi]
     pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
-    return min(pool, key=lambda s: s.hi - s.lo) if pool else None
+    if not pool:
+        return None
+    found = min(pool, key=lambda s: s.hi - s.lo)
+    if found.path.endswith(".rs"):
+        held = [s for s in spans if s.lo == line and _nested(s, (found,))]
+        return min(held, key=lambda s: s.hi - s.lo) if held else found
+    return found
 
 
 class _Owners:
@@ -286,6 +293,135 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
     runner collects it as a test of its own -- it is code the enclosing function runs."""
     return any(o.id != span.id and o.lo <= span.lo and span.hi <= o.hi and (o.lo, o.hi) != (span.lo, span.hi)
                for o in file_spans)
+
+
+def _holders(spans: dict[str, list[Span]]) -> dict[str, list[str]]:
+    """{id: the names of the functions defined inside it}, for the Rust functions that hold any.
+
+    A COVERS edge to such a function keeps them (`_inner`): when the test was recorded, their lines were
+    credited to them. An edge without a name is from before that function had a node, and may stand for
+    a run of it: an edit to it still selects the edge's test (`_changed_inside`)."""
+    out: dict[str, list[str]] = {}
+    for path, file_spans in spans.items():
+        if not path.endswith(".rs"):
+            continue
+        around: list[Span] = []
+        for s in sorted(file_spans, key=lambda s: (s.lo, -s.hi)):
+            around = [o for o in around if o.hi >= s.hi]
+            for o in around:
+                if (o.lo, o.hi) != (s.lo, s.hi):
+                    out.setdefault(o.id, []).append(s.name)
+            around.append(s)
+    return out
+
+
+# Rust's comments, strings and characters. One left open runs to the end of the file, so that no text
+# makes the search start over at each of its quotes.
+_RUST_TEXT = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)"""
+    r"""|\b(?:b|c)?r(?P<h>\#*)".*?(?:"(?P=h)|\Z)"""
+    r"""|"(?:\\.|[^"\\])*"?|'(?:\\.[^'\n]*|[^\\'\n])'""", re.S)
+
+
+def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -> tuple[int, int] | None:
+    """Where `masked` (Rust, its comments and strings blanked) defines the function `name`: from its
+    `fn` to the end of its body. None unless it does so exactly once."""
+    at = [m.start() for m in re.finditer(rf"\bfn\s+(?:r#)?{re.escape(name.removeprefix('r#'))}(?!\w)", masked[lo:hi])]
+    if len(at) != 1:
+        return None
+    start, depth, body = lo + at[0], 0, False
+    for m in re.compile(r"[][(){};]").finditer(masked, start, len(masked) if hi is None else hi):
+        c = m.group()
+        if c == ";":
+            if not depth:
+                return None  # a declaration with no body
+        elif c in "([{":
+            body = body or (c == "{" and not depth)
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return None
+            if body and not depth:
+                return start, m.end()
+    return None
+
+
+def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
+    """The function `outer` of a Rust file: its text (from the end of what precedes it, so with its
+    attributes and `pub`, and with what else its first and last lines hold) with the functions `inner`
+    cut out, each one's name left in its place (two that swap places change `outer`), and each one's
+    text, first and last line.
+    None when one of them isn't found exactly once."""
+    comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
+    if any("/*" in c[2:] for c in comments):
+        return None  # nested comments: their end isn't found here
+    masked = _RUST_TEXT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    where = _rust_function(masked, outer)
+    if where is None:
+        return None
+    cuts, parts = [], {}
+    for name in inner:
+        cut = _rust_function(masked, name, *where)
+        if cut is None:
+            return None
+        cuts.append((*cut, name))
+        parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
+    begin, depth = where[0], 0
+    while begin and (depth or masked[begin - 1] not in "{};"):  # a brace in an attribute ends no item
+        begin -= 1
+        depth += {"]": 1, "[": -1}.get(masked[begin], 0)
+    first = begin + len(text[begin:]) - len(text[begin:].lstrip())
+    begin = min(begin, text.rfind("\n", 0, first) + 1)
+    end = text.find("\n", where[1])
+    rest, at = [], begin
+    for lo, hi, name in sorted(cuts):
+        if lo < at:
+            return None
+        rest += [text[at:lo], name]
+        at = hi
+    return "\0".join([*rest, text[at:] if end < 0 else text[at:end]]), parts
+
+
+def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: list[Span],
+                    new: str | None, old: str | None, dropped: set[tuple[Span, Span]]) -> dict[tuple[int, int], list[Span]]:
+    """`hits` (changed lines -> the functions they touch) without each Rust function that only holds the
+    one they are in: a registration function every test runs is not changed by an edit to a function
+    written inside it (`cypher_fn!(.., fn labels(..) { .. })`).
+
+    The graph's lines may be either side's, and the changed lines are the new side's only, so neither
+    says which function an edit is in. The two texts do: the enclosing function is left out when its
+    text is the same on both sides with its inner functions cut out, and the changed lines are, in the
+    new text, within one inner function whose text changed: that one is what they touch. An inner
+    function no recorded test ran is not cut out: the coverage may be older than its node, and then the
+    tests that ran it are credited to the enclosing function. So may some tests' coverage only: each
+    enclosing function left out goes in `dropped`, with the inner one, for those tests to be selected.
+
+    One flagged as run once per process, or as setup tests share, is never left out: the flag may be
+    from before the inner function had a node, and its own."""
+    if new is None or old is None:
+        return hits
+    out = dict(hits)
+    for outer in {s.id: s for hit in hits.values() for s in hit}.values():
+        inside = [s for s in file_spans if _nested(s, (outer,))]
+        inside = [s for s in inside if not _nested(s, inside)]
+        if not inside or graph.ro_query(
+                "MATCH (f:Entity {id: $id}) WHERE f._order_dependent = true OR f._order_scope IS NOT NULL RETURN 1",
+                {"id": outer.id}).result_set:
+            continue
+        ran = {r[0] for r in graph.ro_query(f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                            "RETURN DISTINCT f.id", {"ids": [s.id for s in inside]}).result_set}
+        by_name = {s.name: s for s in inside if s.id in ran}
+        was, now = (_rust_parts(text, outer.name, by_name) for text in (old, new))
+        if was is None or now is None or was[0] != now[0]:
+            continue
+        for (lo, hi), hit in out.items():
+            found = [by_name[name] for name, (text, first, last) in now[1].items()
+                     if first <= lo and hi <= last and text != was[1][name][0]]
+            if len(found) == 1 and any(s.id == outer.id for s in hit):
+                out[(lo, hi)] = [s for s in hit if s.id not in (outer.id, found[0].id)] + found
+                dropped.add((outer, found[0]))
+    return out
 
 
 def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
@@ -960,6 +1096,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         stale = [i for (i,) in graph.ro_query(
             "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set
             if in_project(i, project) and i not in keep]
+    holders = _holders(spans)
+    # an edge that stays, or is rebuilt from what it was, says what it said before (read here: the writer
+    # deletes the ones to rebuild)
+    kept_inner = {(t, f): inner for t, f, inner in _rows(
+        graph, f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._inner",
+        sorted(holders) if len(replaced) < len(ids_of) else [], 100) if t in ids_of and t not in replaced}
     with _Writer(graph) as writer:
         for chunk in _chunks(stale):  # two runs in different orders flagged it too: the flag stays
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._import_time "
@@ -984,6 +1126,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         # it has cases, whose edges were deleted to be rebuilt.
         fresh_ids = replaced | set(rebuilt)
         owners = _Owners(spans, modules)
+        marks: list = []
         batch: dict = {True: [], False: [], "cases": []}
 
         def flush(key, query, every=False):
@@ -1019,12 +1162,17 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                 batch[node_id in fresh_ids].extend([node_id, f] for f in sorted(ran))
             covered |= ran
             pairs += len(ran)
+            for f in ran & holders.keys():
+                if inner := kept_inner.get((node_id, f), holders[f]):
+                    marks.append([node_id, f, inner])
             flush(True, _ADD_COVERS[True])
             flush(False, _ADD_COVERS[False])
             flush("cases", _ADD_CASE_COVERS)
         flush(True, _ADD_COVERS[True], True)
         flush(False, _ADD_COVERS[False], True)
         flush("cases", _ADD_CASE_COVERS, True)
+        for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
+            writer.put(SET_INNER, {"pairs": chunk})
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -1492,6 +1640,9 @@ def _go_module(repo_root: str) -> str:
     return ""
 
 
+_MAPPED_ROOT = re.compile(r"^[/\\]_\d*[/\\]")  # `/_/src/A.cs`, `/_1/...`: PathMap's deterministic roots
+
+
 class _RepoPaths:
     """Coverage tools name files absolutely, relative to where they ran, or (Go) by import path:
     each name becomes the repo-relative path the graph uses, or None for a file outside the repo
@@ -1511,9 +1662,15 @@ class _RepoPaths:
     def _rel(self, name: str, bases: tuple[str, ...]) -> str | None:
         if self.module and name.startswith(self.module + "/"):
             return name[len(self.module) + 1:]
+        mapped = _MAPPED_ROOT.match(name)
+        if mapped:  # a deterministic build's path (.NET's `/_/`): the rest is from the checkout's root
+            real = os.path.realpath(os.path.join(self.root, name[mapped.end():]))
+            if real.startswith(self.root + os.sep) and os.path.exists(real):
+                return os.path.relpath(real, self.root).replace(os.sep, "/")
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo
+            bases = tuple(os.path.join(self.root, b[m.end():]) if (m := _MAPPED_ROOT.match(b)) else b for b in bases)
             cands = [os.path.join(b if os.path.isabs(b) else os.path.join(self.root, b), name) for b in bases]
             cands.append(os.path.join(self.root, name))
         for c in cands:
@@ -1527,13 +1684,16 @@ def _sniff(text: str) -> str:
     head = text.lstrip()[:4096]
     if head.startswith("mode:"):
         return "go"
+    if head.lstrip("\ufeff").startswith("<") and "<results" in head and "<coverage" not in head:
+        return "msxml"  # Microsoft's XML coverage format: `dotnet-coverage merge -f xml`
     if head.startswith("<?xml") or "<coverage" in head:
         return "cobertura"
     if re.search(r"^(TN|SF):", head, re.M):
         return "lcov"
     if head.startswith("{") and ('"statementMap"' in head or head.rstrip() == "{}"):
         return "istanbul"
-    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, istanbul JSON or a Go coverprofile)")
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, Microsoft's XML coverage, "
+                     "istanbul JSON or a Go coverprofile)")
 
 
 def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -1655,13 +1815,24 @@ def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
-    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), istanbul JSON
-    or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), Microsoft's XML
+    coverage (`<range covered>`), istanbul JSON or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
+        head = fh.read(4096)
+        while head and not head.strip():  # leading blank space: the format shows after it
+            more = fh.read(4096)
+            if not more:
+                break
+            head = more
+        kind = _sniff(head + fh.read(4096))
+        if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
+            return _cobertura_lines(path, paths)
+        if kind == "msxml":
+            return _msxml_lines(path, paths)
+        fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
-    kind = _sniff(text)
     if kind == "istanbul":
         return istanbul_lines(json.loads(text), paths)
     if kind == "go":
@@ -1685,21 +1856,73 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                         pass
             elif line.startswith("end_of_record"):
                 rel = None
-    else:
-        import xml.etree.ElementTree as ET
+    return {k: v for k, v in out.items() if v}
 
-        tree = ET.fromstring(text)
-        bases = tuple((s.text or "").strip() for s in tree.iter("source") if (s.text or "").strip())
-        for cls in tree.iter("class"):
-            rel = paths.rel(cls.get("filename") or "", bases)
-            if not rel:
+
+def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """A Cobertura report's executed lines by repo-relative path, read as a stream: each `<class>` is
+    dropped once read, so a report of any size takes little memory."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, set[int]] = defaultdict(set)
+    bases: list[str] = []
+    for _, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "source":
+            if (el.text or "").strip():
+                bases.append(el.text.strip())
+        elif el.tag == "class":
+            rel = paths.rel(el.get("filename") or "", tuple(bases))
+            if rel:
+                for ln in el.iter("line"):
+                    try:
+                        if int(ln.get("hits") or 0) > 0:
+                            out[rel].add(int(ln.get("number")))
+                    except ValueError:  # a malformed <line>: skip it, the class's other lines still count
+                        pass
+            el.clear()
+        elif el.tag == "package":
+            el.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+_MSXML_TAG = re.compile(r"<(range|source_file|module)\b([^>]*)>")
+_XML_ATTR = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
+    Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
+    (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
+    `<source_file id path>` table. Only those three elements matter, so they are scanned for rather
+    than parsed as a tree: a .NET report runs to tens of MB, and a tree takes several times longer."""
+    import html
+
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
+    out: dict[str, set[int]] = defaultdict(set)
+    hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
+    for m in _MSXML_TAG.finditer(text):
+        tag, attrs = m.group(1), m.group(2)
+        if tag == "range":
+            if 'covered="no"' in attrs:
                 continue
-            for ln in cls.iter("line"):
-                try:
-                    if int(ln.get("hits") or 0) > 0:
-                        out[rel].add(int(ln.get("number")))
-                except ValueError:  # a malformed <line>: skip it, the class's other lines still count
-                    pass
+            a = dict(_XML_ATTR.findall(attrs))
+            if a.get("covered") not in ("yes", "partial"):
+                continue
+            try:
+                lo, hi = int(a["start_line"]), int(a["end_line"])
+            except (KeyError, ValueError):  # a malformed range: the function's others still count
+                continue
+            if 0 < lo <= hi < lo + 100_000:  # one statement's lines; never a span no source has
+                hit[a.get("source_id", "")].update(range(lo, hi + 1))
+        elif tag == "source_file":
+            a = dict(_XML_ATTR.findall(attrs))
+            lines = hit.pop(a.get("id", ""), None)
+            rel = paths.rel(html.unescape(a.get("path", ""))) if lines else None
+            if rel:
+                out[rel] |= lines
+        else:  # a new module: its source ids start over
+            hit.clear()
     return {k: v for k, v in out.items() if v}
 
 
@@ -4225,6 +4448,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if rid in listed.unresolved:
                     select_direct_tests([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
+    dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
     # code no test reaches, in a file no coverage run measured: decided once every new test is
     # selected (a test file's new helper comes before its new tests, which run it already) --
     # (function id or None for the file's top-level code, its file, whether anything imports it)
@@ -4431,6 +4655,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # base commit's graph, a function below it has its old lines, which the new code now holds)
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
+        if path.endswith(".rs"):
+            hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
@@ -4502,25 +4728,45 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
+    # what a changed Rust function holds (functions written in its macro calls) depends on it: a test may
+    # have run only one of those, the enclosing function having run before the test was measured (a
+    # registration at start-up)
+    held: dict[str, list[Span]] = defaultdict(list)  # inner function -> the changed ones around it
+    affected = dict(changed_spans)
+    for s in changed_spans.values():
+        for i in spans.get(s.path) or () if s.path.endswith(".rs") else ():
+            if _nested(i, (s,)):
+                held[i.id].append(s)
+                affected[i.id] = i
     # code that runs once per process: its coverage names only the first test to reach it
     for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
-                               "RETURN n.id", ids):
-        if changed_spans[fid].path not in sel.run_all:  # once per file, not per function
-            sel.run_all.append(changed_spans[fid].path)
+                               "RETURN n.id", list(affected)):
+        if affected[fid].path not in sel.run_all:  # once per file, not per function
+            sel.run_all.append(affected[fid].path)
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
-                               "RETURN n.id, n._order_scope", ids))
+                               "RETURN n.id, n._order_scope", list(affected)))
     if scoped:
         all_ids = [tid for tids in _marked(graph, project) for tid in tids]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
-                    f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
+                    f"shares {affected[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
         covered.add(fid)
         sel.add(by_case(tids, kept, only), f"covers {changed_spans[fid].name}")
+    for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                                              "RETURN f.id, t.test_ids, t._cases, c._only", list(held)):
+        covered.update(s.id for s in held[fid])
+        if fid not in changed_spans:
+            sel.add(by_case(tids, kept, only), f"covers {affected[fid].name}, inside {held[fid][0].name}")
+    for outer, inner in sorted(dropped, key=lambda pair: (pair[0].id, pair[1].id)):
+        for tids, kept, only in graph.ro_query(
+                f"MATCH (t)-[c:{COVERS}]->(f:Entity {{id: $id}}) WHERE c._inner IS NULL OR NOT $name IN c._inner "
+                "RETURN t.test_ids, t._cases, c._only", {"id": outer.id, "name": inner.name}).result_set:
+            sel.add(by_case(tids, kept, only), f"covers {outer.name}, recorded before {inner.name} was measured apart")
     # a test whose coverage is taken per class (one server or fixture per class): an edit to any
     # of its methods changes that test
     in_test_class = dict(graph.ro_query(
