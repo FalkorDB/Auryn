@@ -1315,7 +1315,7 @@ def _import_specs(rf: RawFile) -> list[str] | None:
     calls = [*rf.module_calls, *(c for f in rf.functions for c in f.calls),
              *(c for cl in rf.classes for m in cl.methods for c in m.calls)]
     specs = {imp.module for imp in rf.imports} | {spec for spec, _name in rf.names.values()}
-    specs |= {c.bound[0] for c in calls if c.bound}
+    specs |= {c.bound[0] for c in calls if c.bound} | {spec for spec, _name in rf.default_exports.values()}
     return sorted(spec for spec in specs if spec and not spec.startswith(_ALIAS_HEADS)) or None
 
 
@@ -1398,7 +1398,7 @@ def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | No
     return out
 
 
-_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id}
+_TYPE_ID_MAKERS = {"Class": ids.class_id, "Interface": ids.interface_id, "TypeAlias": ids.type_alias_id}
 
 
 def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Interface"), ctx=None):
@@ -1429,10 +1429,16 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
                 if found is None:
                     fallback = None
                     continue
+                imported = found[0] == target  # else no IMPORTS edge leads there (METHOD_REF)
                 target, exported, declared = found
                 exported = name if exported in (DEFAULT, WHOLE) else exported
                 probes.append((target, exported))
-                fallback = exported if not declared else None
+                fallback = exported
+                if declared:  # the module's own, so never another one of the name
+                    fallback = None
+                    labels = (*labels, "TypeAlias")
+                    if not imported:
+                        scope.looked_up.add(exported)
             elif exported != name or _is_package(imp.module, scope):
                 # `{ Base } from "pkg"`, or `{ Real as Base }` from a path the resolver can't follow: the
                 # binding is that module's, so neither a project `Real` nor a project `Base` is it -- no edge.

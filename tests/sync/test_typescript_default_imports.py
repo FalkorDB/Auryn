@@ -38,6 +38,7 @@ def test_every_way_to_import_a_default_is_linked(tmp_path, falkordb_connection, 
     "function run() {}\nfunction start() {}\nexport default start;\n",  # not its own `run`
     "function start() {}\nconst run = start as Runner;\nexport default run;\n",
     'import React, { memo } from "react";\nfunction start() {}\nexport default memo(React.forwardRef<A, B>(start)) as C;\n',
+    'import { memo } from "react";\nfunction start() {}\nexport default memo(/* pure */ start);\n',
     'import * as React from "react";\nfunction start() {}\nconst Ref = React.memo(start);\nexport default Ref;\n',
 ])
 def test_every_way_to_export_a_default_is_linked(tmp_path, falkordb_connection, module):
@@ -142,6 +143,8 @@ def test_an_index_file_passes_a_default_on(tmp_path, falkordb_connection, index)
     ("function start() {}\nexports = module.exports = start;\n", True),
     ("function start() {}\nmodule.exports = exports = start;\nmodule.exports.default = start;\n", True),
     ('module.exports = require("./c");\n', True),
+    ("function start() {}\nfunction run() {}\nexports.default = run;\nmodule.exports = start;\n", True),  # replaces it
+    ("function run() {}\nmodule.exports = wrap(run);\nmodule.exports = {};\n", False),
     ("function run() {}\nmodule.exports = { run };\n", False),
     ("function run() {}\nmodule.exports = function () {};\n", False),
     ("function run() {}\nexports.run = run;\n", False),
@@ -237,6 +240,57 @@ def test_a_resync_follows_a_wrapper_added_and_removed(tmp_path, falkordb_connect
                                 check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))
 
 
-def test_a_separator_in_a_specifier_does_not_break_reading_the_defaults_back():
-    raw_file = parse_source(b'export { default as Btn } from "./a\x1fb";\n', "a.ts")
-    assert set(resolution.read_defaults(resolution.stored_defaults(raw_file))) == {"Btn"}
+def test_a_name_with_the_separator_is_left_out_of_the_defaults():
+    # not only when they are read back, so that a full ingest and a resync resolve the same
+    raw_file = parse_source(b'export { default as Btn } from "./a\x1fb";\nexport { default as Card } from "./c";\n', "a.ts")
+    assert raw_file.default_exports == {"Card": ("./c", "default")}
+    assert resolution.read_defaults(resolution.stored_defaults(raw_file)) == raw_file.default_exports
+
+
+def _assert_heritage(graph, expected):
+    rows = graph.ro_query("MATCH (a)-[r:EXTENDS|IMPLEMENTS]->(b) RETURN a.name, type(r), b.id").result_set
+    assert {(name, rel, target.split("/module/")[1]) for name, rel, target in rows} == expected
+
+
+@pytest.mark.parametrize("name", ["Base", "Other"])
+@pytest.mark.parametrize("module, target", [
+    ("export default interface Base {}\n", "iface"),
+    ("interface Base {}\nexport default Base;\n", "iface"),
+    ("interface Base {}\nexport type { Base as default };\n", "iface"),
+    ("export default abstract class Base {}\n", "class"),
+    ("type Base = { a: number };\nexport default Base;\n", "type"),
+])
+def test_a_default_type_is_extended(tmp_path, falkordb_connection, name, module, target):
+    repo = GitRepo.init(tmp_path / "repo")
+    a = f'import {name} from "./b";\nexport interface Derived extends {name} {{}}\nexport class Impl implements {name} {{}}\n'
+    refs = [repo.write({"a.ts": a, "b.ts": module, "z.ts": "export interface Other {}\n"}).commit("one"),
+            repo.write({"a.ts": a + "\n"}).commit("two")]
+    expected = {("Derived", "EXTENDS", f"b.ts.{target}.Base")}
+    if target == "iface":
+        expected.add(("Impl", "IMPLEMENTS", "b.ts.iface.Base"))
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", refs, project="app", label="TS default type",
+                                check_hop=lambda graph, _ref: _assert_heritage(graph, expected)))
+
+
+def test_a_resync_follows_a_base_behind_an_index_file(tmp_path, falkordb_connection):
+    # its name stays the module's default, whether it is a class or not
+    repo = GitRepo.init(tmp_path / "repo")
+    files = {"a.ts": 'import { Card } from "./all";\nexport class Sub extends Card {}\n',
+             "all.ts": 'export { default as Card } from "./b";\n'}
+    refs = {repo.write({**files, "b.ts": "function K() {}\nexport default K;\n"}).commit("function"): set()}
+    refs[repo.write({"b.ts": "class K {}\nexport default K;\n"}).commit("class")] = {("Sub", "EXTENDS", "b.ts.class.K")}
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
+                                label="TS default base", check_hop=lambda graph, ref: _assert_heritage(graph, refs[ref])))
+
+
+@pytest.mark.parametrize("relay, module", [
+    ('module.exports = require("./c");\n', "module.exports = start;\n"),
+    ('exports.default = require("./c").default;\n', "exports.default = start;\n"),
+])
+def test_a_resync_follows_a_module_that_only_requires_another(tmp_path, falkordb_connection, relay, module):
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = {repo.write({"a.js": _GO, "b.js": relay}).commit("no file"): set()}
+    refs[repo.write({"c.js": _TWO + "module.exports = {};\n"}).commit("object")] = set()
+    refs[repo.write({"c.js": _TWO + module}).commit("function")] = {("go", "c.js.func.start()")}
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
+                                label="TS relay", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))

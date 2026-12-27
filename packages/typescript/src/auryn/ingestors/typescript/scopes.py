@@ -78,7 +78,8 @@ class FileScopes:
                     value = value.child_by_field_name("right")
                 for target in filter(None, targets):
                     self._add_default(target, value, root, constants, out)
-        return out
+        # a name with the separator `resolution.stored_defaults` puts between them couldn't be read back
+        return {exported: value for exported, value in out.items() if "\x1f" not in exported + "".join(value)}
 
     def _default_of(self, node, root, constants: dict, out: dict) -> None:
         """Add what one `export` statement says to `default_exports`."""
@@ -99,12 +100,16 @@ class FileScopes:
             declaration = node.child_by_field_name("declaration")
             if declaration is None:
                 self._add_default(DEFAULT, node.child_by_field_name("value"), root, constants, out)
-            elif declaration.type != "interface_declaration":  # it can stand next to the default value
+            elif declaration.type == "interface_declaration":  # it can stand next to the default value
+                out.setdefault(DEFAULT, ("", self._text(declaration.child_by_field_name("name"))))
+            else:
                 self._add_default(DEFAULT, declaration.child_by_field_name("name"), root, constants, out)
         elif any(c.type == "=" for c in node.children):  # `export = start`
             self._add_default(WHOLE, next(reversed(node.named_children), None), root, constants, out)
 
     def _add_default(self, exported: str, node, root, constants: dict, out: dict) -> None:
+        if exported == WHOLE:
+            out.clear()  # `module.exports = ..` replaces the object the ones before it were set on
         out[exported] = self._exported(node, root, constants)
         if out[exported] == LOCAL:
             out.update(self._given(node, root, constants))
@@ -154,7 +159,8 @@ class FileScopes:
             source, exported = self.module_names.get(react or wrapper, LOCAL)
             if source != "react" or (wrapper if react else exported) not in ("memo", "forwardRef"):
                 return node
-            node = _unwrapped(next(iter(node.child_by_field_name("arguments").named_children), None))
+            arguments = node.child_by_field_name("arguments").named_children
+            node = _unwrapped(next((a for a in arguments if a.type != "comment"), None))
         return node
 
     def _constant(self, name: str, root, constants: dict):
