@@ -108,6 +108,12 @@ class ScopedSpec:
     # scope_key_for_path / parse -- so all three, and the full-recompute engine (which builds the
     # same context from the same complete list), map a path to an identical scope key/id.
     build_path_context: Callable[[list[str]], object] | None = None
+    # Optional, with `build_path_context`: the scopes the graph holds, as (path, scope id, scope key), when
+    # `changes` can alter the context itself -- and so the scope of files that didn't change -- else nothing.
+    # Ids computed from the context at target_sha can't name what an earlier context wrote: with
+    # `tests/u/__init__.py` deleted, `tests/u/e.py` maps to `tests.u.e`, but the graph has it as `u.e`. The
+    # engine removes every held scope its file no longer has, and re-emits the files that moved.
+    held_scopes: Callable[[GraphWriter, str, "ChangeSet"], list[tuple[str, str, str]]] | None = None
     child_sep: str = "."  # what separates a scope id from a child entity segment in an id
     # Optional: among the files matching `file_suffixes`, keep only those this language actually OWNS,
     # by (path, lazy-blob-reader). The sole user is C: `.h` is in its suffixes but a C++-content `.h`
@@ -366,14 +372,29 @@ def incremental_sync(
     # `claims_path` (see the authored engine for the C/C++ `.h` case).
     disowned = [p for p in changes.present_paths() if p not in path_to_hash]
     removed_paths = changes.removed_paths() + disowned
-    removed_scope_ids = [scope_id_for(proj_id, p) for p in removed_paths]
     changed_present = [p for p in changes.present_paths() if p in path_to_hash]
+    held = spec.held_scopes(writer, proj_id, changes) if spec.held_scopes else []
+    held_paths = {p for p, _, _ in held}
+    removed_scopes = {scope_id_for(proj_id, p): scope_key_for(p) for p in removed_paths if p not in held_paths}
+    for p, scope_id, key in held:
+        if p not in path_to_hash:
+            removed_scopes[scope_id] = key
+        elif scope_id_for(proj_id, p) != scope_id:  # unchanged, but its scope moved
+            removed_scopes[scope_id] = key
+            changed_present.append(p)
+    removed_scope_ids = list(removed_scopes)
+    removed_keys = set(removed_scopes.values())
+    if not removed_keys.isdisjoint(key_to_path) or len(key_to_path) < len(path_to_hash):
+        # Files can share a scope (Python: `a/u/e.py` and `b/u/e.py` are both `u.e`), which holds what each
+        # of them wrote. One changed or removed: write the others again too, in the full ingest's order.
+        changed = set(changed_present)
+        touched = removed_keys | {scope_key_for(p) for p in changed}
+        changed_present = [p for p in path_to_hash if p in changed or scope_key_for(p) in touched]
     reemit_all = bool(spec.reemit_all_on_changes and spec.reemit_all_on_changes(changes))
     if reemit_all:
         changed_present = list(path_to_hash)
     changed_scope_ids = [scope_id_for(proj_id, p) for p in changed_present]
     changed_keys = {scope_key_for(p) for p in changed_present}
-    removed_keys = {scope_key_for(p) for p in removed_paths}
 
     # 1. Affected closure from the graph: reverse-deps of the changed/removed symbols, plus
     #    importers of the changed/removed files (catches a reference that only now resolves).

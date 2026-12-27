@@ -201,6 +201,23 @@ def _root_init_changed(changes: ChangeSet) -> bool:
             or any(root in pair for pair in changes.renamed))
 
 
+def _held_scopes(writer: GraphWriter, proj_id: str, changes: ChangeSet) -> list[tuple[str, str, str]]:
+    """(path, scope id, dotted path) of every module and package file the graph holds, when an
+    `__init__.py` is among the changes: which folders have one decides where dotted names start
+    (ids.package_dirs_from_paths), for each file below it. The working-tree route reports an added file
+    as modified, so an edited one counts too."""
+    if not any(ids.is_package_init(p) for p in changes.present_paths() + changes.removed_paths()):
+        return []
+    held = []
+    for label, scope_id_of in (("Module", ids.module_id), ("Package", ids.package_id)):
+        lo, hi = _range(scope_id_of(proj_id, ""))
+        held += [(path, sid, dotted) for path, sid, dotted in writer.ro_query(
+            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi AND n.file_path IS NOT NULL "
+            "RETURN n.file_path, n.id, n.dotted_path", {"lo": lo, "hi": hi}).result_set
+            if sid == scope_id_of(proj_id, dotted)]  # not a project whose name continues this id
+    return held
+
+
 def _value_ref_callers(writer: GraphWriter, proj_id: str, raws, _removed_scope_ids) -> set[str]:
     """The nodes handing on, as a value, a function the emit set adds, or one its module stops rebinding.
     Until then such a name leaves no edge and no placeholder to follow (resolution._resolve_reference),
@@ -329,6 +346,7 @@ PYTHON_SPEC = ScopedSpec(
     scope_key_for_path=ids.dotted_module_path,
     parse=parse_module,
     build_path_context=ids.package_dirs_from_paths,
+    held_scopes=_held_scopes,
     is_broken=lambda m: not m.parse_ok,  # ast raised SyntaxError -> keep last-good
     referenced_names=_python_referenced_names,
     read_index=read_graph_index,
