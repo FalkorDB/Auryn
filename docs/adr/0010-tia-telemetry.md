@@ -30,14 +30,19 @@ this ADR decides what the action sends to feed it, and the promise we make about
 over that org's own repositories, visible only to its members ("all FalkorDB private repos"). No
 team dimension and no cross-org views. A team input can come later.
 
-**Never sent, at any level:** source code, file paths, test names, function names, branch names,
-commit messages, people's names, logins or emails. The payload is printed in the job log before
-sending, so anyone can see exactly what left.
+**Never sent, at any level:** source code, file paths, function names, branch names, commit
+messages, people's names, logins or emails. Test names are sent only for misses at `dashboard`
+(section 7). For anything else a page links to the GitHub run or PR, so GitHub enforces access and
+we store no further detail. The payload is printed in the job log before sending, so anyone can see
+exactly what left. No ids are hashed: a hash means nothing on a page and only looks anonymous.
 
 **2. Keys.** The collector reads identity from the OIDC token's claims and ignores any identity the
-payload claims. Records are keyed by `repository_id` and `repository_owner_id` (numeric, so renames
-and transfers don't split history). At `counts`, it stores only `HMAC(server key, repository_id)` and
-drops the token. We still see the repository while verifying it, and the data-use page says so.
+payload claims. At `dashboard`, records are keyed by `repository_id` and `repository_owner_id`. These
+are numeric, so renames and transfers don't split history. At `counts`, the collector stores an
+**opaque internal key** in place of the repository: a random id assigned the first time it sees a
+`repository_id`, in a mapping table that is never displayed or exported. The key is needed for two
+things only: counting distinct unlisted repositories, and deleting a repository's records on request.
+We still see the repository while verifying the token, and the data-use page says so.
 
 **3. Transport: OpenTelemetry (OTLP/HTTP, JSON).** Each step sends one OTLP **log record (event)**,
 not metrics: a run carries high-cardinality values (PR number) that would break a metrics backend.
@@ -87,10 +92,10 @@ The two steps of one job are joined by a random `run_nonce`, which the main step
   full result, or when the runner's own rerun failed too (JUnit `rerunFailure`). If T passes next
   time with no fix, it was flaky and isn't counted. When one full run covers several merges (a
   nightly run), the miss is counted once and linked to every PR in the window that skipped T.
-- *Test identity:* `test_hash = HMAC-SHA256(repo salt, test id)`, truncated to 16 hex characters,
-  so repeated misses group. The salt is 32 random bytes created once and kept in the repository's own
-  graph. It never leaves the repository, and a rebuilt graph starts a new salt. For a private
-  repository, nobody can guess names against the hash without the salt.
+- *What is sent:* at `dashboard`, a miss record holds the PR number, the URL of the post-merge run
+  that found it, the number of missed tests, and the **missed test ids themselves**, shown only on
+  the repository page (org members only, or public if listed). A miss is rare and has to be
+  actionable: without the names nobody can act on it. At `counts`, only the counts are sent.
 
 **8. Author type, not author.** `agent` when the PR's author has `type: Bot` with a known agent app
 login (Copilot coding agent, Codex, Devin…), when the head commit has a `Co-authored-by` trailer of
@@ -109,8 +114,8 @@ side. Each page load checks repository access or org membership with the viewer'
 
 **10. Data handling.** A public data-use page lists every field below and what we do with it. We
 keep records 13 months, so a year can be compared with the previous one. Deletion: an org admin
-deletes the org's data from the UI's Setup page, or by an issue or an email. For `counts` records we
-compute the HMAC of the repository and delete those too. We hold no personal data. A PR number of a
+deletes the org's data from the UI's Setup page, or by an issue or an email. A repository's `counts`
+records are found through its internal key and deleted too. We hold no personal data. A PR number of a
 private repository is shown only to the org's members.
 
 ## Payload schema (v1)
@@ -128,9 +133,10 @@ C = sent at `counts`, D = only at `dashboard`. Token = taken from verified OIDC 
 | `platform` | enum `github` (`gitlab` later) | `github` | C |
 | `languages`, `runners` | string[] (plugin and runner kinds) | `["python"]`, `["pytest"]` | C |
 | `run_nonce` | uuid, random per job | `6f1c…` | C |
-| `repo_key` | HMAC of `repository_id` (computed by the collector) | `a41e…` | C, token |
+| `repo_key` | opaque internal key, assigned and kept by the collector, never displayed | (internal) | C, token |
 | `repository_id`, `repository_owner_id` | int | `1029384756`, `140045` | D, token |
 | `repository`, `visibility` | string, display only | `falkordb/auryn`, `private` | D, token |
+| `run_url` | URL built from the `run_id` claim, the link-out for detail | `https://github.com/…/actions/runs/123` | D, token |
 | `listed` | bool (`telemetry-public`, public repos only) | `false` | D |
 | **`auryn.tia.selection`** | | | |
 | `tests_known`, `tests_selected` | int | `1240`, `186` | C |
@@ -149,7 +155,7 @@ C = sent at `counts`, D = only at `dashboard`. Token = taken from verified OIDC 
 | **`auryn.tia.check`** | | | |
 | `prs_checked`, `prs_unchecked`, `misses`, `misses_confirmed` | int | `3`, `0`, `1`, `0` | C |
 | `checked_prs`, `unchecked_prs` | int[] | `[1241, 1242, 1243]`, `[]` | D |
-| `miss_records` | `{pr, test_hash, confirmed}`[] | `[{1243, "9f2c0d17e4b8a611", false}]` | D |
+| `miss_records` | `{pr, run_url, missed, test_ids, confirmed}`[] | `[{1243, "…/runs/456", 1, ["tests/test_rank.py::test_tie_break"], false}]` | D |
 
 "Failures caught" on a PR is `tests_failed` of its `tests` event. "Merged" is a PR's appearance in a
 check, whether checked or unchecked.
