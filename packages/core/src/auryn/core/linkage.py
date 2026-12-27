@@ -759,6 +759,19 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                     )
 
 
+def referenced_from_outside(writer: GraphWriter, proj_prefix: str, label: str, node_ids: list[str],
+                            child_sep: str = ".") -> set[str]:
+    """Those of `node_ids` (one `label`) that demote_node would keep a placeholder for: they have a linkage
+    key and an inbound reference edge from another project (its test, over a whole list at once)."""
+    return {str(nid) for (nid,) in ro_rows_chunked(
+        writer,
+        f"MATCH (n:{label}) WHERE n.id IN $ids AND n.linkage_key IS NOT NULL WITH n MATCH (n)<-[e]-(c) "
+        "WHERE type(e) IN $rels AND NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep) "
+        "RETURN DISTINCT n.id",
+        {"ids": list(node_ids), "rels": list(_REF_RELS), "proj": proj_prefix, "lo": proj_prefix + "/",
+         "hi": proj_prefix + "/" + chr(0xFFFF), "projsep": proj_prefix + child_sep}, "ids")}
+
+
 def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str, child_sep: str = ".") -> str | None:
     """Per-node reverse of `_absorb`, for the incremental delete path (ADR 0005). A linkable node
     about to be deleted that still has inbound reference edges from *outside* this project is

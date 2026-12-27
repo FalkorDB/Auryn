@@ -807,18 +807,24 @@ def incremental_sync_authored(
             orphan_candidates.add((tid, to_label))
 
     with phase("write"):
-        from auryn.core.linkage import collect_linkages, demote_node, reconcile_linkages
+        from auryn.core.linkage import collect_linkages, demote_node, reconcile_linkages, referenced_from_outside
 
+        gone_children = _nested_children(writer, spec, [nid for nid, _ in gone])  # before a demotion moves edges
         # Demote-before-delete: a linkable node being removed that still has cross-repo inbound refs
         # is re-materialized as its placeholder first (FalkorDB drops all edges on node delete). The
         # returned linkage feeds reconcile -- a THIRD repo may define the symbol, so the consumer
         # folds onto that real definition rather than the fresh placeholder.
+        linkable: dict[str, list[str]] = {}
+        for nid, lbl in gone:
+            if lbl in spec.linkable_labels:
+                linkable.setdefault(lbl, []).append(nid)
         demoted = [
-            lk for nid, lbl in gone if lbl in spec.linkable_labels
+            lk for lbl, nids in linkable.items()
+            for nid in sorted(referenced_from_outside(writer, proj_id, lbl, nids, spec.child_sep))
             for lk in [demote_node(writer, proj_id, lbl, nid, spec.child_sep)] if lk
         ]
-        for nid, _lbl in gone:
-            removed_nodes += _delete_node_subtree(writer, spec, nid)
+        _delete_by_id(writer, [nid for nid, _ in gone] + gone_children)
+        removed_nodes += len(gone)
         writer.apply_delta(delta)  # file-local removals, edge deltas, upserts (gone parents already gone -> no-op)
         reals, placeholders = collect_linkages(target_items)
         reconcile_linkages(writer, reals, placeholders + demoted)
@@ -1431,18 +1437,29 @@ def _delete_subgraph(writer: GraphWriter, spec: ScopedSpec, scope_id: str,
     return removed
 
 
-def _delete_node_subtree(writer: GraphWriter, spec: ScopedSpec, node_id: str) -> int:
-    """DETACH DELETE a program-global node AND its nested children (Parameters/Fields), which key
-    under ``node_id + child_sep``. The node itself is a point delete; children are a range delete
-    bounded by the child separator, so a sibling that merely shares a name prefix (``Point`` vs
-    ``PointOther``) is never swept. FalkorDB drops the node's edges on delete."""
-    clo, chi = node_id + spec.child_sep, node_id + spec.child_sep + chr(0xFFFF)
-    for label in spec.node_labels:
-        writer.query(
-            f"MATCH (n:{label}) WHERE n.id >= $lo AND n.id < $hi {detach_delete()}", {"lo": clo, "hi": chi}
-        )
-    writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) {detach_delete()}", {"id": node_id})
-    return 1
+def _nested_children(writer: GraphWriter, spec: ScopedSpec, node_ids: list[str]) -> list[str]:
+    """Ids of this language's nodes nested in these program-global ones (Parameters, Fields, a type's
+    members), which key under ``node_id + child_sep``. Read along the edges out of them, one query per level of nesting for
+    all of them at once: an id range per node and label cost thousands of queries on a large hop, and can't
+    be batched (a range bound that comes from an UNWIND row isn't an index seek -- it scans the label)."""
+    found: dict[str, None] = {}
+    seen, level = set(node_ids), list(node_ids)
+    while level:
+        rows = ro_rows_chunked(
+            writer,
+            f"MATCH (p:{SHARED_NODE_LABEL}) WHERE p.id IN $ids MATCH (p)-->(c) "
+            "WHERE c.id STARTS WITH p.id + $sep AND any(l IN labels(c) WHERE l IN $labels) RETURN DISTINCT c.id",
+            {"ids": level, "sep": spec.child_sep, "labels": list(spec.node_labels)}, "ids")
+        level = [c for (c,) in rows if c not in seen]
+        seen.update(level)
+        found.update(dict.fromkeys(level))
+    return list(found)
+
+
+def _delete_by_id(writer: GraphWriter, node_ids: list[str]) -> None:
+    """DETACH DELETE exactly these nodes."""
+    write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids {detach_delete()}",
+                  {"ids": list(dict.fromkeys(node_ids))}, "ids")
 
 
 def _reclaim_orphaned_aggregation(writer: GraphWriter, spec: ScopedSpec, agg_nodes) -> int:
@@ -1470,17 +1487,15 @@ def _reclaim_orphaned_aggregation(writer: GraphWriter, spec: ScopedSpec, agg_nod
             {"ids": ids_},
             "ids",
         )
-        for (nid,) in rows:
-            # Point-delete by EXACT id -- NOT _delete_node_subtree. An aggregation node's real
-            # children (its packages/types) are reclaimed independently this sync (types via the
-            # `gone` sweep, sub-aggregations via their own refcount), so a subtree delete is
-            # unnecessary here. Worse, _delete_node_subtree's `.`-child range [id., id.￿) would
-            # sweep a dot-prefixed SIBLING: reclaiming Module `api` would delete the still-live
-            # `api.v2` (its id starts with `api.`). Unlike the package prefix chain -- where a parent
-            # keeps a File-DEFINES refcount while any descendant has files -- sibling modules are
-            # independent, so `api` can orphan while `api.v2` lives.
-            writer.query(f"MATCH (n:{SHARED_NODE_LABEL} {{id: $id}}) DETACH DELETE n", {"id": str(nid)})
-            removed += 1
+        # Exactly these ids, NOT their _nested_children. An aggregation node's real children (its
+        # packages/types) are reclaimed independently this sync (types via the `gone` sweep,
+        # sub-aggregations via their own refcount). Worse, following its ids down would take a
+        # dot-prefixed node along: reclaiming Module `api` could delete the still-live `api.v2`.
+        # Unlike the package prefix chain -- where a parent keeps a File-DEFINES refcount while any
+        # descendant has files -- sibling modules are independent, so `api` can orphan while `api.v2` lives.
+        write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids DETACH DELETE n",
+                      {"ids": [str(nid) for (nid,) in rows]}, "ids")
+        removed += len(rows)
     return removed
 
 
