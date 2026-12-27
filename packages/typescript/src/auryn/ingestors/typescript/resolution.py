@@ -35,7 +35,8 @@ _NAME = {"resolution": "name"}
 # in the whole project (core RESOLUTION_REFS), and a resync that adds or drops one re-resolves the file
 # (`declared_keys`, incremental._ts_displaced_caller_files). A key is a bare name for a function or a type, with
 # METHOD_REF before it for a method, and GLOBAL_REF for a name only a plain script's declaration can answer. A
-# name the file itself or a module it imports answers isn't recorded: a change there re-resolves it anyway.
+# name the file itself or a module it imports answers isn't recorded: a change there re-resolves it anyway. One
+# from a `require`d or `import()`ed module is: no IMPORTS edge leads there.
 METHOD_REF = "*."
 GLOBAL_REF = "^"
 
@@ -109,6 +110,7 @@ class _File:
     path: str
     mid: str  # Module id
     names: dict[str, tuple[str, str]]  # module-level name -> what it is bound to (RawFile.names)
+    imported: frozenset[str] = frozenset()  # the specifiers its IMPORTS edges come from: no `require`, no `import()`
     targets: dict[str, str | None] = field(default_factory=dict)  # specifier -> Module id, answered once
 
 
@@ -1139,6 +1141,8 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     if target is not None:
         own = [(k, i) for k, i in hits if _in_module(i, target)]
         if own:
+            if spec not in file.imported:
+                scope.looked_up.add(exported)
             return own
     elif _is_package(spec, scope):
         return []
@@ -1273,7 +1277,7 @@ class _ProjectPaths:
 
 
 def _file_of(rf, mid: str) -> _File:
-    return _File(rf.path, mid, rf.names)
+    return _File(rf.path, mid, rf.names, frozenset(imp.module for imp in rf.imports))
 
 
 def _receiver_types(callable_obj, enclosing_class: str | None, base_id: str | None = None) -> dict[str, str]:

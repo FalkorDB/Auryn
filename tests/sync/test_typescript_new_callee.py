@@ -75,6 +75,18 @@ def _walk_versions(connection, tmp_path, base, versions):
     ({"a.js": 'const { build } = require("./b");\nfunction go() { build(1); }\nmodule.exports = go;\n',
       "b.js": 'module.exports = require("./c");\n', "c.js": "function build(d) {}\nmodule.exports = { build };\n"},
      [{"b.js": "const build = memo(1);\nmodule.exports = { build };\n"}]),
+    # what a class of a `require`d or `import()`ed module, which has no IMPORTS edge, gains: a constructor, `render`
+    ({"a.ts": 'export async function go() { const { S } = await import("./b"); new S(); }\n',
+      "b.ts": "export class S {}\n"}, [{"b.ts": "export class S { constructor() {} }\n"}]),
+    ({"a.js": 'const { S } = require("./b");\nfunction go() { new S(); }\nmodule.exports = go;\n',
+      "b.js": "class S {}\nmodule.exports = { S };\n"},
+     [{"b.js": "class S { constructor() {} }\nmodule.exports = { S };\n"}]),
+    ({"a.js": 'const b = require("./b");\nfunction go() { new b.S(); }\nmodule.exports = go;\n',
+      "b.js": "class S {}\nmodule.exports = { S };\n"},
+     [{"b.js": "class S { constructor() {} }\nmodule.exports = { S };\n"}]),
+    ({"a.jsx": 'const { Card } = require("./b");\nfunction go() { return <Card />; }\nmodule.exports = go;\n',
+      "b.js": "class Card {}\nmodule.exports = { Card };\n"},
+     [{"b.js": "class Card { render() {} }\nmodule.exports = { Card };\n"}]),
     # a global function appears
     ({"a.js": "function go() { build(1); }\n"}, [{"b.js": "function build(d) {}\n"}]),
     # the constructor of a class a barrel exports
