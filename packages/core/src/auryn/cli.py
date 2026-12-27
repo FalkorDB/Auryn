@@ -2325,7 +2325,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if sel.stale_files:
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
         click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
-                          "it holds: every test that runs its code is selected (`auryn sync` first selects fewer)"), err=True)
+                          "it holds: all its code counts as changed (`auryn sync` first selects fewer)"), err=True)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:

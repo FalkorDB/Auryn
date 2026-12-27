@@ -578,14 +578,17 @@ class _Side:
         first = self.here.get(lo) or next(kept, None)
         if first is None:
             return None
-        # on through the lines indented under it, and those that were in it (a string's, at the margin)
+        # on through the lines indented under it, and those that were in it (a string's, at the margin),
+        # up to the last of those at least: a line edited at the margin between them is in it too
         last, depth = first, _depth(self.lines[first - 1])
+        tail = max((i for at in range(lo, hi + 1) if (i := self.here.get(at))), default=first)
         for i in range(first + 1, len(self.lines) + 1):
             text = self.lines[i - 1]
             if not self.no_code.match(text):
                 # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
                 block = text.lstrip().startswith("{") and self.lines[last - 1].lstrip().startswith("}")
-                if (_depth(text) <= depth or block and _depth(text) == depth + 1) and not lo <= self.held.get(i, 0) <= hi:
+                if (block and _depth(text) == depth + 1 or i > tail and _depth(text) <= depth) \
+                        and not lo <= self.held.get(i, 0) <= hi:
                     break
                 last = i
         return first, last
@@ -692,7 +695,7 @@ def _since_sync(files: dict[str, tuple[str, set[str]]], projects: dict[str, _Pro
                 if from_new:
                     from_old = _hunks(git_diff(repo, commit, sides.old, **among))
             except (subprocess.CalledProcessError, OSError):
-                commit = None  # a commit this clone doesn't have
+                commit, from_old, from_new = None, {}, {}  # a commit this clone doesn't have
         for path, pid in pairs:
             yield path, pid, bool(commit), from_old.get(path, []), from_new.get(path, [])
 

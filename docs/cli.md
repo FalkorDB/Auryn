@@ -640,7 +640,8 @@ git, from the commit it was last synced at. A synced graph selects fewer tests f
 adds or renames, which an older graph doesn't know: there it counts as code that runs as its file loads.
 When it isn't known which version of a changed file the graph holds (synced with uncommitted edits, and edited
 again since; a commit this clone doesn't have; a folder's sync of C#, Kotlin, PHP, Ruby or Swift, which records
-no commit), every test that runs the file's code is selected, with a note on stderr.
+no commit), all of the file's code counts as changed: every test that runs it is selected, and each of its
+functions no test runs is reported, with a note on stderr.
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.

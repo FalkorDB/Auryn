@@ -4197,8 +4197,9 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     removed from a function's end are on none of its lines there. Then those of them with no sure
     place there (a function deleted, renamed, its header rewritten). Then the files the graph holds a
     version of that isn't known (they had uncommitted edits at the sync, the sync recorded no commit,
-    or this clone lacks it) and isn't the new side: any function of those may have changed, and none
-    has a line."""
+    or this clone lacks it) and isn't the new side: their lines are left as the graph has them, and any
+    of their code may have changed. A graph that holds the new side keeps its lines, and a change to a
+    function's code there is found by them too (a deleted last line, beside a comment, is on none)."""
     from auryn.core import impact
 
     projects = impact._projects(graph)
@@ -4212,44 +4213,55 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     unplaced: set[str] = set()
     unknown: set[str] = set()
     for path, pid, known, from_old, from_new in impact._since_sync(files, projects, repo, sides):
-        if known and not from_new:
-            continue  # the graph holds the new side
         text, old_text = _read(source_root, path) or "", _read(old_root, renamed.get(path, path)) or ""
         lines = text.split("\n")
-        if not known and impact._in_place(graph, path, pid, projects, lines):
-            continue
-        new, changes = None, []
-        if known:
-            starts = {s["lo"] for s in impact._file_symbols(graph, path)} | {d.lo for d in decls.get(path, ())}
-            new = impact._Side(lines, from_new, path, starts)
-            changes = impact._translate(asked.get(path, []), impact._Side(old_text.split("\n"), from_old, path, starts),
-                                        new, (inert_lines(path, old_text), inert_lines(path, text)))
-        else:
-            unknown.add(path)
+        if not known:
+            mine = [d for d in decls.get(path, ()) if impact._project_of(d.id, projects) == pid]
+            if not (impact._in_place(graph, path, pid, projects, lines) and all(_declared_on(d, lines) for d in mine)):
+                unknown.add(path)  # its lines stay the graph's: select_tests counts all of them as changed
+                continue
+            from_new = []  # its symbols are where the graph has them: it holds the new side
+        hunks = asked.get(path, [])
+        starts = {s["lo"] for s in impact._file_symbols(graph, path)} | {d.lo for d in decls.get(path, ())}
+        # no hunks to the new side: the graph holds it, and the old side is the diff's own hunks back
+        old = impact._Side(old_text.split("\n"), from_old if from_new else [h.reversed() for h in hunks], path, starts)
+        new = impact._Side(lines, from_new, path, starts)
+        changes = impact._translate(hunks, old, new, (inert_lines(path, old_text), inert_lines(path, text)))
         for of in (spans, decls):
             moved = []
             for s in of.get(path, ()):
                 if impact._project_of(s.id, projects) == pid:
-                    at = new.place(s.lo, s.hi) if new else None
-                    if not at and new and of is decls:
-                        at = _declared_at(s, lines, from_new)
-                    if not new or any(impact._touches({"lo": s.lo, "hi": s.hi}, c) for c in changes):
+                    if any(impact._touches({"lo": s.lo, "hi": s.hi}, c) for c in changes):
                         touched.add(s.id)
-                        if not new or s.lo not in new.here:
+                        if from_new and s.lo not in new.here:
                             unplaced.add(s.id)
-                    lo, hi = at or (s.lo - _NOWHERE, s.hi - _NOWHERE)  # on no line, but still one in another
-                    s = replace(s, lo=lo, hi=hi)
+                    if from_new:  # else its lines are already the new side's
+                        at = new.place(s.lo, s.hi)
+                        if not at and of is decls:
+                            at = _declared_at(s, lines, from_new)
+                        lo, hi = at or (s.lo - _NOWHERE, s.hi - _NOWHERE)  # on no line, but still one in another
+                        s = replace(s, lo=lo, hi=hi)
                 moved.append(s)
             if moved:
                 of[path] = moved
     return touched, unplaced, unknown
 
 
+def _declares(d: Span) -> re.Pattern:
+    """A line that declares the value `d` (`int LIMIT = 3;`, `A = 1, B = 2`)."""
+    return re.compile(rf"(?<![\w$]){re.escape(d.name)}\s*[=;,\[]")
+
+
 def _declared_at(d: Span, lines: list[str], hunks) -> tuple[int, int] | None:
     """The line a hunk that rewrote the value declaration `d` has it on now."""
-    named = re.compile(rf"(?<![\w$]){re.escape(d.name)}\s*[=;,\[]")
+    named = _declares(d)
     return next(((i, i) for h in hunks if h.start <= d.lo < h.start + h.count
                  for i in range(h.new_start, h.new_start + h.new_count) if named.search(lines[i - 1])), None)
+
+
+def _declared_on(d: Span, lines: list[str]) -> bool:
+    """Whether `lines` still declare `d` on the line the graph has it on."""
+    return 0 < d.lo <= len(lines) and bool(_declares(d).search(lines[d.lo - 1]))
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -4302,6 +4314,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     if repo and sides:
         touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
         sel.stale_files = sorted(unknown)
+        # which of their lines changed isn't known: all of them did, for every rule below (setup, a
+        # test's base class, code no test runs), each function as the graph has it
+        changed = {**changed, **{p: [(1, max([len((_read(source_root, p) or "").split("\n"))]
+                                            + [s.hi for s in (*spans.get(p, ()), *decl_spans.get(p, ()))]))]
+                                 for p in unknown}}
     measured_paths: set[str] | None = None
 
     def measured_set() -> set[str]:

@@ -488,6 +488,98 @@ def test_tests_for_what_java_has_beside_a_method(monkeypatch, graph, tmp_path, o
     assert needed <= {t.rpartition("::")[2] for t in out["tests"]}, out
 
 
+def test_tests_for_code_no_test_runs_in_a_version_of_the_file_no_commit_has(monkeypatch, graph, tmp_path):
+    """Where the graph's functions are isn't known, so every one may have changed: one no test runs is
+    reported as such, not left out."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    text = (root / "lib.py").read_text() + "\n\ndef e(x):\n    y = x + 4\n    return y\n"
+    (root / "lib.py").write_text("# one\n# two\n" + text)
+    _sync(graph, root)
+    (root / "lib.py").write_text("# one\n" * 7 + text.replace("y = x + 4", "y = 4 + x"))
+    tests, out, err = _tests_for(root)
+    assert tests == set("abcd") and [u.rpartition(".")[2] for u in out["uncovered"]] == ["e(x)"], out
+    assert "the graph isn't synced to lib.py" in err
+
+
+def test_tests_for_a_string_edited_at_the_margin_below_added_lines(monkeypatch, graph, tmp_path):
+    """A line of a string at the margin is still the function's when the edit moves it."""
+    a = ("a", '    s = """\nleft\nat the margin\n"""\n    return len(s) + x\n')
+    bodies = [a, *_BODIES[1:]]
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    (root / "lib.py").write_text(_lib(*bodies))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\n" + "\n\n".join(
+        f"def test_{n}():\n    assert {n}(0)\n" for n in "abcd"))
+    _commit_all(_repo(root), "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"lib.py": {2, 6}},
+                                        **{f"tests/test_lib.py::test_{n}": {"lib.py": {5 * i + 5, 5 * i + 6}}
+                                           for i, n in enumerate("bcd", 1)}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text("# one\n" * 5 + _lib(("a", a[1].replace("left", "right")), *_BODIES[1:]))
+    assert _tests_for(root)[0] == {"a"}
+
+
+def test_tests_for_a_java_constant_moved_in_a_version_of_the_file_no_commit_has(monkeypatch, graph, tmp_path):
+    """The methods are where the graph has them, a constant isn't: where its lines are isn't known."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = tmp_path / "r"
+    root.mkdir()
+    limits = "class Limits {\n    static int id(int x) {\n        return x;\n    }\n    static final int LOW = 1;\n" \
+             "    static final int HIGH = 9;\n}\n"
+    (root / "Limits.java").write_text(limits)
+    (root / "Use.java").write_text("class Use {\n    int low() {\n        return Limits.LOW;\n    }\n\n"
+                                   "    int high() {\n        return Limits.HIGH;\n    }\n}\n")
+    (root / "UseTest.java").write_text(
+        "import org.junit.jupiter.api.Test;\n\nclass UseTest {\n    @Test\n    void low() {\n        new Use().low();\n    }\n\n"
+        "    @Test\n    void high() {\n        new Use().high();\n    }\n}\n")
+    _commit_all(_repo(root), "recorded")
+    (root / "Limits.java").write_text(limits.replace("    static final int LOW", "    // low\n    static final int LOW"))
+    _sync(graph, root)  # with an uncommitted edit
+    test_impact.ingest_coverage(graph, {"UseTest.java::UseTest::low": {"Use.java": {3}},
+                                        "UseTest.java::UseTest::high": {"Use.java": {7}}}, complete=True)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "Limits.java").write_text(limits.replace("    static final int LOW", "    // low\n    // one\n    static final int LOW")
+                                      .replace("HIGH = 9", "HIGH = 8"))
+    out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
+    assert "UseTest.java::UseTest::high" in out["tests"], out
+
+
+@pytest.mark.parametrize("top", ["", "# one\n# two\n"])
+@pytest.mark.parametrize("synced", [False, True])
+def test_tests_for_a_function_that_lost_its_last_line(monkeypatch, graph, tmp_path, top, synced):
+    """The diff puts a deletion on the line before it, here a comment: the function it was taken from
+    changed all the same, as the graph's lines tell."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    text = (root / "lib.py").read_text()
+    lib = text.replace("    y = x + 1\n    return y\n", "    y = x + 1\n    # one\n")
+    (root / "lib.py").write_text(top + lib)
+    if synced:
+        _sync(graph, root)
+    assert _tests_for(root)[0] == {"b"}
+
+
+@pytest.mark.parametrize("gone", ["A", "B"])
+@pytest.mark.parametrize("top", ["", "# one\n# two\n"])
+def test_tests_for_a_class_deleted_beside_its_twin(monkeypatch, graph, tmp_path, gone, top):
+    """git pairs the deleted class's method with the same text in the other: its test still runs."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    twin = "class {}:\n    def f(self, x):\n        y = 1\n        return y\n"
+    (root / "lib.py").write_text(twin.format("A") + "\n\n" + twin.format("B"))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\ndef test_A():\n    A().f(1)\n\n\n"
+                                                "def test_B():\n    B().f(1)\n")
+    _commit_all(_repo(root), "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_A": {"lib.py": {3, 4}},
+                                        "tests/test_lib.py::test_B": {"lib.py": {9, 10}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text(top + twin.format("B" if gone == "A" else "A"))
+    assert gone in _tests_for(root)[0]
+
+
 def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
     """A whole-suite run stamps HEAD, or forgets the commit on uncommitted changes; a run of the
     tests the changes since C need moves it on only from C."""
