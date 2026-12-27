@@ -266,3 +266,13 @@ def test_run_cypher_strips_embedding_from_returned_entities(falkordb_connection,
     # objects and drops raw scalars, so `RETURN n.embedding` yields no nodes/edges at all.
     scalar = _call_tool(server, "run_cypher", {"query": "MATCH (n:Function) RETURN n.embedding"}).structured_content
     assert scalar["nodes"] == [] and scalar["edges"] == []
+
+
+@pytest.mark.parametrize("args, why", [
+    ({"mode": "fuzzy"}, "mode must be 'hybrid', 'semantic' or 'lexical', got 'fuzzy'"),  # ran as hybrid
+    ({"k": 0}, "k must be a positive integer"),
+])
+def test_search_code_refuses_a_mode_or_count_it_does_not_have(falkordb_connection, graph, args, why):
+    _seed(graph)
+    res = _call_tool(create_server(falkordb_connection, graph.name), "search_code", {"query": "widget", **args})
+    assert res.is_error and why in res.content[0].text
