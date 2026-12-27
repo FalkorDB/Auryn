@@ -492,6 +492,10 @@ class CopilotAgent(McpConfigAgent):
     top of the MCP entry it gets the skill, and the two session hooks in a file of our own,
     hooks/auryn.json, so no settings of the user's are edited (session_hook.copilot_hooks)."""
 
+    def detect(self) -> bool:
+        """Copilot has run here, or VS Code has: its Copilot sessions create ~/.copilot only on first use."""
+        return super().detect() or _vscode_user_dir().exists()
+
     def _hooks_file(self, config_path: Path) -> Path:
         return config_path.parent / "hooks" / "auryn.json"
 
@@ -569,16 +573,26 @@ def gemini_cli_adapter() -> McpConfigAgent:
     return McpConfigAgent("gemini-cli", h / ".gemini", h / ".gemini" / "settings.json")
 
 
+def _vscode_user_dir() -> Path:
+    """VS Code's user profile folder; it exists iff VS Code has run on this machine."""
+    if sys.platform == "darwin":
+        base = _home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or _home() / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or _home() / ".config")
+    return base / "Code" / "User"
+
+
 def vscode_adapter() -> McpConfigAgent:
-    # VS Code Copilot Chat reads a USER-scoped mcp.json in the user profile folder (Command Palette
-    # -> "MCP: Open User Configuration"). VS Code's schema differs from Cursor/Copilot: the map key
-    # is `servers` (not `mcpServers`) and a local server carries `type: "stdio"` alongside
-    # {command, args} -- verified against VS Code's MCP configuration reference + "Add and manage MCP
-    # servers in VS Code" docs (2026). We target the macOS profile path (matching this module's
-    # other macOS-rooted adapters); `_home` is monkeypatchable and the fields are injectable so
-    # tests point at a temp dir. Detection = the VS Code User dir exists (i.e. VS Code is installed).
-    user = _home() / "Library" / "Application Support" / "Code" / "User"
-    return McpConfigAgent("vscode", user, user / "mcp.json", servers_key="servers", entry_extra={"type": "stdio"})
+    # VS Code's own USER-scoped mcp.json (Command Palette -> "MCP: Open User Configuration"): the map
+    # key is `servers` (not `mcpServers`) and a local server carries `type: "stdio"` -- per VS Code's MCP
+    # configuration reference. Its Copilot sessions also read ~/.copilot, where CopilotAgent puts the
+    # skill, the hooks and the same server. With both files, VS Code runs one server and THIS entry wins
+    # (seen in 1.150), so it needs the same tool profile: the session note names `ask`.
+    user = _vscode_user_dir()
+    return McpConfigAgent("vscode", user, user / "mcp.json", servers_key="servers",
+                          entry_extra={"type": "stdio", "env": {"AURYN_MCP_TOOLS": ASK_TOOLS}})
 
 
 # ── Markdown-instructions agents (generic AGENTS.md / Aider) ──────────────────

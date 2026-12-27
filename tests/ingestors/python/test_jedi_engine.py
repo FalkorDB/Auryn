@@ -10,13 +10,15 @@ out-of-process type checker.
 from __future__ import annotations
 
 import signal
+import tracemalloc
+import unicodedata
 from pathlib import Path
 
 import pytest
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.python import ids, resolution
-from auryn.ingestors.python.file_parser import parse_module
+from auryn.ingestors.python.file_parser import _Source, parse_module
 from auryn.ingestors.python.jedi_engine import JediOracle, _callee_name, build_precomputed_oracle
 
 _SAMPLE = Path(__file__).resolve().parents[3] / "demo" / "python-ingestor" / "sample"
@@ -1263,3 +1265,97 @@ def test_defs_under_module_and_class_level_blocks_are_nodes_jedi_resolves(tmp_pa
     calls = {(e.from_key["id"], str(e.to_key["id"])) for e in _edges_of(items, "CALLS")}
     assert (guarded, "python://demo/module/pkg.lib.func.put_object()") in calls
     assert (method, guarded) in calls
+
+
+# -- text that isn't ASCII, earlier on the line (#1201) ---------------------------------------------
+
+_ACCENTS = "'éééééééééééé'"  # 12 characters, 24 bytes: a byte column points well past the name
+
+
+def _resolve_bytes(tmp_path, source, oracle_kind):
+    (tmp_path / "m.py").write_bytes(source)
+    modules = [parse_module(source, "m.py")]
+    oracle = (JediOracle(str(tmp_path), modules) if oracle_kind == "inline"
+              else build_precomputed_oracle(str(tmp_path), modules, workers=1))
+    return list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+
+def _callees(items, caller):
+    return {str(e.to_key["id"]).replace("python://demo/module/m.", "") for e in _edges_of(items, "CALLS")
+            if e.from_key["id"] == f"python://demo/module/m.{caller}"}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("expression, callees", [
+    (f"({_ACCENTS}, self.close())", {"close"}),
+    (f"[{_ACCENTS}, self.close]", {"close"}),  # a function used as a value
+    ("('😀😀', self.close())", {"close"}),  # the byte column was on the `)`
+    (f"({_ACCENTS}, self.close(), self.other())", {"close", "other"}),
+    (f"f{_ACCENTS[:-1]}{{self.close()}}'", {"close"}),
+    (f"('''é\n{_ACCENTS[1:-1]}''', self.close())", {"close"}),  # the line starts inside a string
+    (f"({_ACCENTS}, self.été())", {"été"}),
+])
+def test_a_method_after_non_ascii_text_on_its_line_is_resolved(tmp_path, expression, callees, oracle_kind):
+    source = ("class A:\n    def close(self): pass\n\n    def other(self): pass\n\n    def été(self): pass\n\n"
+              f"    def go(self):\n        return {expression}\n")
+    items = _resolve_bytes(tmp_path, source.encode(), oracle_kind)
+    assert _callees(items, "class.a.method.go(self)") == {f"class.a.method.{name}(self)" for name in callees}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_type_after_non_ascii_text_on_its_line_is_inferred(tmp_path, oracle_kind):
+    source = (f"class B: pass\n\nclass A:\n    s = {_ACCENTS}; first = B()\n\n"
+              f"    def __init__(self, label={_ACCENTS}, count=1):\n        s = {_ACCENTS}; self.conn = B()\n")
+    items = _resolve_bytes(tmp_path, source.encode(), oracle_kind)
+    types = {n.properties["name"]: n.properties["type"] for n in _nodes(items) if "type_source" in n.properties}
+    assert {name: types[name] for name in ("first", "count", "conn")} == {"first": "B", "count": "int", "conn": "B"}
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("name", ["e\u0301te\u0301", "\u0958", "\ufb01n"], ids=["combining", "longer-normalized", "ligature"])
+def test_a_name_python_normalizes_is_resolved(tmp_path, name, oracle_kind):
+    """Python normalizes a name (NFKC) and so does `ast`; Jedi gives it as the source spells it."""
+    source = (f"def {name}(): pass\n\nclass B: pass\n\nclass A:\n    def {name}(self): pass\n\n"
+              f"    def go(self):\n        self.{name}_b = B()\n        return {_ACCENTS}, {name}(), self.{name}()\n")
+    items = _resolve_bytes(tmp_path, source.encode(), oracle_kind)
+    known = unicodedata.normalize("NFKC", name)
+    assert _callees(items, "class.a.method.go(self)") == {f"func.{known}()", f"class.a.method.{known}(self)", "class.b"}
+    types = {n.properties["name"]: n.properties["type"] for n in _nodes(items) if "type_source" in n.properties}
+    assert types[f"{known}_b"] == "B"
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_lone_carriage_return_ends_a_line(tmp_path, oracle_kind):
+    """As for `ast` and Jedi. The accents are on the line after the call's: counted as its own, they
+    would move it."""
+    source = f"# x\ry = 2\nclass A:\n    def close(self): pass\n\n    def go(self):\n        self.close()\n        # {_ACCENTS * 3}\n"
+    items = _resolve_bytes(tmp_path, source.encode(), oracle_kind)
+    assert _callees(items, "class.a.method.go(self)") == {"class.a.method.close(self)"}
+    assert _node(items, "python://demo/module/m.class.a.method.go(self)").properties["source"].startswith("def go(self):")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_name_columns_count_characters(newline):
+    """A name's position is on it, counted in characters as Jedi does, whatever ends the lines and with a
+    BOM, which isn't part of the first one."""
+    source = f"\ufeffrun({_ACCENTS}, fn, a.été, a.b())\ndef f(é, b):\n    {_ACCENTS}, b.é(), b.c()\n"
+    module = parse_module(source.replace("\n", newline).encode(), "m.py")
+    lines = source.removeprefix("\ufeff").split("\n")
+    function = module.functions[0]
+    names = [(c.name, c.line, c.col) for c in (*module.calls, *function.calls)]
+    names += [(p.name, p.name_line, p.name_col) for p in function.params]
+    assert [name for name, _, _ in names] == ["run", "fn", "été", "b", "é", "c", "é", "b"]
+    for name, line, col in names:
+        assert any(lines[line - 1].startswith(name, start) for start in range(col - len(name) + 1, col + 1))
+
+
+def test_a_column_far_into_a_long_line_is_counted_without_keeping_every_byte():
+    line = "x = '" + "é中😀a" * 50_000 + "', fn"
+    source = _Source("# é\n" + line)
+    columns = {len(line[:column].encode()): column for column in (0, 5, 1_000, 123_456, len(line) - 1)}
+    tracemalloc.start()
+    try:
+        assert {col: source.character_column(2, col) for col in columns} == columns
+        assert tracemalloc.get_traced_memory()[1] < len(line)  # it is 4 bytes to a character at most
+    finally:
+        tracemalloc.stop()
