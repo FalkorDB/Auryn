@@ -106,6 +106,23 @@ def test_hooks_find_uv_without_the_shells_path(event, tmp_path):
     assert run.stdout.startswith("found --offline")
 
 
+@pytest.mark.parametrize("auryn_home", ["state", "~/state", "{home}/state"])
+def test_server_keeps_auryns_folder_out_of_the_project(tmp_path, auryn_home):
+    """A relative AURYN_HOME must not come to mean a folder in the repository, which would then hold Auryn's settings."""
+    fake, project, home = tmp_path / "site" / "auryn", tmp_path / "project", tmp_path / "home"
+    for folder in (fake, project, home):
+        folder.mkdir(parents=True)
+    (fake / "__init__.py").touch()
+    (fake / "__main__.py").write_text("import os; print(os.environ['AURYN_HOME'])")
+    env = {**os.environ, "PYTHONPATH": str(fake.parent), "HOME": str(home), "USERPROFILE": str(home),
+           "AURYN_HOME": auryn_home.format(home=home)}
+
+    run = subprocess.run([sys.executable, *_server()["args"][5:-1], str(project)], cwd=home, capture_output=True,
+                         text=True, check=True, env=env)
+
+    assert Path(run.stdout.strip()).resolve() == (home / "state").resolve()
+
+
 def test_readme_pins_the_same_release_as_the_server():
     pins = re.findall(r"falkordb-auryn\[embedded\]==([0-9.]+)", (PLUGIN / "README.md").read_text(encoding="utf-8"))
 
