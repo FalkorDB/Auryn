@@ -628,6 +628,20 @@ def test_codex_keeps_the_recorded_hooks_file_when_a_refresh_fails(tmp_path, monk
     assert not path.exists()
 
 
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs a folder its owner can't open")
+def test_a_skills_folder_we_cannot_open_only_skips_the_skill(tmp_path):
+    from auryn.core import agents
+
+    folder = tmp_path / "skills" / "auryn"
+    folder.mkdir(parents=True)
+    folder.chmod(0)
+    try:
+        assert agents._install_shared_skill(folder.parent) is None
+    finally:
+        folder.chmod(0o700)
+
+
 def test_a_half_copied_skill_is_not_left_behind(tmp_path, monkeypatch):
     from auryn.core import agents
 
