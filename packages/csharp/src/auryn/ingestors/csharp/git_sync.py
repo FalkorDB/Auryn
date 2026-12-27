@@ -14,7 +14,6 @@ contract.
 
 from __future__ import annotations
 
-import functools
 import logging
 import pickle
 import time
@@ -22,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
+from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, parser_tag, repos_cache_dir
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -401,19 +400,7 @@ def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
 
 
 def _parse_version() -> str:
-    return f"{_PARSE_CACHE_VERSION}{_grammar_tag()}"
-
-
-@functools.cache
-def _grammar_tag() -> str:
-    """The grammar's version, part of the parse cache's folder: a parse is only as good as the
-    grammar that made it, and another version can shape the same file differently."""
-    from importlib.metadata import PackageNotFoundError, version
-
-    try:
-        return f"-ts{version('tree-sitter-c-sharp')}"
-    except PackageNotFoundError:
-        return ""
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:
