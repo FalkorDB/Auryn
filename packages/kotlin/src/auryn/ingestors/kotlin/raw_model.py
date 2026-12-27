@@ -48,6 +48,7 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
     all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
+    args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown
 
 
 @dataclass

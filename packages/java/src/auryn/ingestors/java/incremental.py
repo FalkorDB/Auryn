@@ -287,9 +287,8 @@ def _java_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
 def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.JavaGraphIndex:
     """Reconstruct Java's resolution tables from the graph for every file EXCEPT `exclude_keys` (the
     emit + removed set), so `resolve_incremental` resolves an emit file's cross-file/cross-package
-    refs without re-parsing the project. Types come back as lightweight stubs (id/kind/name/package +
-    a constructor id for `new` targets); method_index carries the graph method ids directly (no
-    recompute). Every query is an id-index seek."""
+    refs without re-parsing the project. Types come back as lightweight stubs (id/kind/name/package);
+    method_index carries the graph method ids directly (no recompute). Every query is an id-index seek."""
     idx = resolution.JavaGraphIndex()
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     exclude_file_ids = {ids.file_id(proj_id, k) for k in exclude_keys}
@@ -307,24 +306,6 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     if not seed_file_ids:
         return idx
 
-    # A `new X()` on a non-emit type needs X's constructor id (the emitter derives it from the raw
-    # body, absent in a stub) -> reconstruct type_id -> constructor method id. Must match the full
-    # resolve, which binds `new X(...)` to `next((m for m in raw_type.methods if m.kind=='CONSTRUCTOR'))`
-    # -- the FIRST constructor in SOURCE order, ignoring the call's args. So order by line_start
-    # (ascending) and keep the first per type; an unordered query would pick an arbitrary overload
-    # for a multi-ctor type (e.g. JsonIOException(String) vs (Throwable)) and diverge from full.
-    ctor_by_type: dict[str, str] = {}
-    ctor_rows = ro_rows_chunked(
-        writer,
-        "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids AND m.kind = 'CONSTRUCTOR' RETURN t.id, m.id, m.line_start",
-        {"fids": seed_file_ids},
-        "fids",
-    )
-    # ORDER BY m.line_start (nulls last) here, not in Cypher: a chunked read is ordered only per chunk
-    for tid, mid, _ in sorted(ctor_rows, key=lambda r: (r[2] is None, r[2] or 0)):
-        ctor_by_type.setdefault(str(tid), str(mid))
-
     type_rows = ro_rows_chunked(
         writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
@@ -340,24 +321,34 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.type_index.setdefault(tname, []).append(
-            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "", ctor_by_type.get(tid),
+            resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "",
                                       superclass=str(sup) if sup else None, interfaces=[str(i) for i in ifaces or ()])
         )
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases
     # same-module method binding exactly as the full resolve does (keeps two modules' same-package
-    # methods from cross-binding).
-    for mname, owner_id, mid, qn, module, access in ro_rows_chunked(
+    # methods from cross-binding). A varargs method's id doesn't say so; its Parameter node does.
+    varargs = {
+        str(mid) for (mid,) in ro_rows_chunked(
+            writer,
+            "MATCH (file:File)-[:DEFINES]->(m:Method)-[:HAS_PARAMETER]->(p:Parameter) "
+            "WHERE file.id IN $fids AND p.is_varargs = true RETURN DISTINCT m.id",
+            {"fids": seed_file_ids},
+            "fids",
+        )
+    }
+    for mname, owner_id, mid, qn, module, access, kind in ro_rows_chunked(
         writer,
         "MATCH (file:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.accessibility",
+        "WHERE file.id IN $fids RETURN m.name, t.id, m.id, t.qualified_name, t.module, m.accessibility, m.kind",
         {"fids": seed_file_ids},
         "fids",
     ):
         qn = str(qn) if qn is not None else ""
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.method_index.setdefault(str(mname), []).append(
-            (str(owner_id), str(mid), pkg, str(module) if module is not None else "", access == "private"))
+            resolution._Candidate(str(owner_id), str(mid), pkg, str(module) if module is not None else "",
+                                  access == "private", kind == "CONSTRUCTOR", str(mid) in varargs))
     return idx
 
 

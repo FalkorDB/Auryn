@@ -255,13 +255,31 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         name = txt(ident) if ident is not None else None
                         recv = _nav_receiver(callee)
                 if name:
-                    key = (name, recv)
+                    nargs = _argument_count(n)
+                    key = (name, recv, nargs)
                     if key not in seen:
-                        seen[key] = RawCall(name=name, receiver=recv)
+                        seen[key] = RawCall(name=name, receiver=recv, args=nargs)
                         out.append(seen[key])
                     seen[key].lines.append(ident.start_point[0] + 1)
             stack.extend(n.children)
         return out
+
+    def _argument_count(call) -> int | None:
+        """How many arguments a call passes, a trailing lambda included (`f(1) { }` is a call around the
+        call `f(1)`); None when it doesn't parse or spreads an array (`*xs`)."""
+        count = 0
+        parts = list(call.children[1:])
+        if call.parent is not None and call.parent.type == "call_expression":
+            parts += [c for c in call.parent.children[1:] if c.type == "annotated_lambda"]
+        for part in parts:
+            if part.type == "annotated_lambda":
+                count += 1
+            elif part.type == "value_arguments":
+                values = [c for c in part.named_children if c.type == "value_argument"]
+                if part.has_error or any(g.type == "spread_expression" for v in values for g in v.children):
+                    return None
+                count += len(values)
+        return count
 
     def _nav_member_node(nav):
         ident = None

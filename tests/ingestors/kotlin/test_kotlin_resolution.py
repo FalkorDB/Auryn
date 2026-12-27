@@ -281,3 +281,57 @@ def test_a_caller_id_defined_in_several_files_carries_no_call_site_lines():
     assert main["lines"] is None  # present and None, not omitted: a resync must clear a stale value
     other = next(v for k, v in calls.items() if ".other(" in k[0])
     assert other["lines"] == [7]
+
+
+_OVERLOADS = """package app
+class N(val v: String, val b: Boolean) {
+    constructor(v: String) : this(v, true)
+    fun f(v: String) {}
+    fun f(v: String, b: Boolean) {}
+}
+class D(val a: Int, val b: Int = 0)
+fun h(a: Int) {}
+fun h(a: Int, b: Int) {}
+fun w(a: Int, block: () -> Unit) {}
+fun w(block: () -> Unit) {}
+fun v(vararg xs: Int) {}
+interface B {
+    fun pad(p: Int = 0)
+}
+class C : B {
+    override fun pad(p: Int) {}
+}
+"""
+
+
+def _overload_targets(body: str) -> list[str]:
+    _, edges = _resolve({"N.kt": _OVERLOADS, "T.kt": f"package app\nfun go(n: N, c: C) {{\n{body}\n}}\n"})
+    return sorted(e.to_key["id"].split("/app.")[-1] for e in edges
+                  if e.rel_type == "CALLS" and e.from_key["id"].endswith(".fn.go(n,c)"))
+
+
+def test_a_call_binds_to_the_overload_its_argument_count_fits():
+    assert _overload_targets('N("1")') == ["class.n.method.n(string)"]
+    assert _overload_targets('N("1", true)') == ["class.n.method.n(string,boolean)"]
+    assert _overload_targets('n.f("1")\nn.f("1", true)') == ["class.n.method.f(string)", "class.n.method.f(string,boolean)"]
+    assert _overload_targets("h(1, 2)") == ["fn.h(int,int)"]
+    assert _overload_targets("h(1, 2, 3)\nN()") == []
+
+
+def test_defaults_varargs_and_a_trailing_lambda_count():
+    assert _overload_targets("D(1)") == ["class.d.method.d(int,int)"]
+    assert _overload_targets("w(1) { }") == ["fn.w(int,() -> unit)"]
+    assert _overload_targets("w { }") == ["fn.w(() -> unit)"]
+    assert _overload_targets("v()\nv(1, 2, 3)") == ["fn.v(int)"]
+    assert _overload_targets("h(*xs)") == ["fn.h(int)"]  # a spread array: the count isn't known
+
+
+def test_an_override_is_called_with_its_bases_defaults():
+    """An `override` (like an `actual`) can't restate them: `c.pad()` is legal and calls it."""
+    assert _overload_targets("c.pad()") == ["class.c.method.pad(int)"]
+
+
+def test_a_multiplatform_actual_constructor_is_called_with_the_expect_defaults():
+    _, edges = _resolve({"a.kt": "package app\nactual class L actual constructor(a: Int, b: Int)\n",
+                         "t.kt": "package app\nfun go() { L(1) }\n"})
+    assert [e.to_key["id"].split("package/app.")[1] for e in edges if e.rel_type == "CALLS"] == ["class.l.method.l(int,int)"]

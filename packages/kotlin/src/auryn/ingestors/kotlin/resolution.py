@@ -23,6 +23,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.kotlin import ids, kotlinmod
@@ -96,6 +97,26 @@ class _Callable:
     module: str = ""  # the declaring file's Maven/Gradle module -- biases same-module resolution
 
 
+class _Candidate(NamedTuple):
+    """One project function, method or constructor a call of its name can bind to."""
+    owner_id: str  # the owning type's id; a top-level function's scope id
+    id: str
+    package: str
+    module: str
+    raw: RawFunction
+    required: int  # parameters a call can't leave out
+
+
+def _required(m: RawFunction, owner: RawType | None = None) -> int:
+    """How many arguments a call of `m` must pass. An `override` or `actual` (a constructor of an
+    `actual class` too) can't restate the default values its base or `expect` declaration gives, so
+    which of its parameters have one isn't known here: none is required."""
+    if "override" in m.modifiers or "actual" in m.modifiers or (
+            m.kind == "CONSTRUCTOR" and owner is not None and "actual" in owner.modifiers):
+        return 0
+    return sum(not (p.is_vararg or p.has_default) for p in m.parameters)
+
+
 def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | GraphEdge]:
     file_ids: dict[str, str] = {}
     imports_by_file: dict[str, dict[str, str]] = {}  # file_id -> {simple type name -> fqcn}
@@ -141,20 +162,19 @@ def resolve(raw_files: list[RawFile], project_id: str) -> Iterator[GraphNode | G
     type_fields = {e.type_id: {f.name: f.type for f in e.raw_type.fields if f.type} for e in entries}
 
     callables: list[_Callable] = []
-    method_index: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)  # name -> (owner_id, mid, package, module)
-    function_index: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)  # name -> (scope_id, fnid, package, module)
+    method_index: dict[str, list[_Candidate]] = defaultdict(list)
+    function_index: dict[str, list[_Candidate]] = defaultdict(list)
 
     for e in entries:
         for m in e.raw_type.methods:
             mid = _method_id(e.type_id, m)
             callables.append(_Callable(mid, "Method", e.type_id, e.kind, e.scope_id, None, e.package,
                                        e.file_id, m, _type_fqcn(e), module=e.module))
-            method_index[m.name].append((e.type_id, mid, e.package, e.module))
+            method_index[m.name].append(_Candidate(e.type_id, mid, e.package, e.module, m, _required(m, e.raw_type)))
     for scope_id, scope_label, fn, fid, package, module in top_funcs:
         fnid = ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters])
         callables.append(_Callable(fnid, "Function", None, None, scope_id, scope_label, package, fid, fn, None, module=module))
-        # (scope_id, fnid, package, module) -- same leading (owner, id, package) shape as method_index so `_pick` works.
-        function_index[fn.name].append((scope_id, fnid, package, module))
+        function_index[fn.name].append(_Candidate(scope_id, fnid, package, module, fn, _required(fn)))
 
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node).
     for e in entries:
@@ -423,58 +443,72 @@ def _depends_on(from_label: str, from_id: str, type_texts, type_index, from_pack
         yield GraphEdge("DEPENDS_ON", from_label, {"id": from_id}, target.kind, {"id": target.type_id})
 
 
-def _pick(candidates: list[tuple[str, str, str, str]]) -> str:
-    return sorted(candidates, key=lambda c: c[1])[0][1]
+def _taking(candidates: list[_Candidate], args: int | None) -> list[_Candidate]:
+    """The candidates a call passing `args` arguments can reach, counting defaults and `vararg`. All of
+    them when the count isn't known."""
+    if args is None:
+        return candidates
+    return [c for c in candidates if c.required <= args
+            and (args <= len(c.raw.parameters) or any(p.is_vararg for p in c.raw.parameters))]
 
 
-def _pick_scoped(candidates: list[tuple[str, str, str, str]], cal: _Callable) -> str:
-    """Module/package-biased pick for method/function candidates `(owner_or_scope_id, id, package,
-    module)`: a candidate from the referrer's own module+package wins, then same-package, then
-    same-module, then anywhere -- keeps two modules' same-named, same-package callables from
+def _pick(candidates: list[_Candidate], args: int | None) -> str:
+    """The owner with the smallest id; of its overloads, an exact match before one that needs a default
+    or a `vararg` (Kotlin's own order), then the smallest id. Another owner's exact match means nothing."""
+    owner = min(candidates, key=lambda c: c.id).owner_id
+    return min((c for c in candidates if c.owner_id == owner), key=lambda c: (
+        any(p.is_vararg for p in c.raw.parameters), args is not None and len(c.raw.parameters) != args, c.id)).id
+
+
+def _pick_scoped(candidates: list[_Candidate], cal: _Callable, args: int | None) -> str:
+    """Module/package-biased pick for method/function candidates: a candidate from the referrer's own
+    module+package wins, then same-package, then same-module, then anywhere -- keeps two modules' same-named, same-package callables from
     cross-binding (the callable analog of _resolve_target's bias)."""
-    same_mod_pkg = [c for c in candidates if c[3] == cal.module and c[2] == cal.package]
-    same_pkg = [c for c in candidates if c[2] == cal.package]
-    same_mod = [c for c in candidates if c[3] == cal.module]
-    return _pick(same_mod_pkg or same_pkg or same_mod or candidates)
+    same_mod_pkg = [c for c in candidates if c.module == cal.module and c.package == cal.package]
+    same_pkg = [c for c in candidates if c.package == cal.package]
+    same_mod = [c for c in candidates if c.module == cal.module]
+    return _pick(same_mod_pkg or same_pkg or same_mod or candidates, args)
 
 
 def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: dict[str, str],
                   type_index, method_index, function_index):
     """Resolve one call to `("local", target_id, target_label, extra)`, `("extern", _Extern)`, or
     None (an unnameable call, or an intra-project dangling reference deliberately left dropped so an
-    incremental resync leaves no stale `extern://` behind)."""
+    incremental resync leaves no stale `extern://` behind). A call binds only to a callable its
+    argument count fits (_taking)."""
     name = call.name
     recv = call.receiver
+    methods = _taking(method_index.get(name, []), call.args)
 
     if recv is None:
         # (1) receiver-less call naming a project type -> that type's constructor (Kotlin has no `new`).
         target = _resolve_target(name, type_index, cal.package, cal.module)
         if target is not None:
-            ctor = next((m for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"), None)
-            if ctor is not None:
-                return "local", _method_id(target.type_id, ctor), "Method", {}
-            return None  # a project type with only an implicit constructor -> intra-project, drop
-        # (2) a top-level function (function_index tuples are (scope_id, fnid, package, module)).
-        fcands = function_index.get(name)
+            declared = {_method_id(target.type_id, m) for m in target.raw_type.methods if m.kind == "CONSTRUCTOR"}
+            ctors = [c for c in methods if c.id in declared]
+            if ctors:
+                return "local", _pick(ctors, call.args), "Method", {}
+            return None  # only an implicit constructor, or none that fits -> intra-project, drop
+        # (2) a top-level function.
+        fcands = _taking(function_index.get(name, []), call.args)
         if fcands:
-            same_scope = [c for c in fcands if c[0] == cal.scope_id]  # exact module+package scope
-            return "local", _pick(same_scope) if same_scope else _pick_scoped(fcands, cal), "Function", {}
+            same_scope = [c for c in fcands if c.owner_id == cal.scope_id]  # exact module+package scope
+            return "local", _pick(same_scope, call.args) if same_scope else _pick_scoped(fcands, cal, call.args), "Function", {}
         # (3) a member method reached without a receiver (implicit `this`).
-        mcands = method_index.get(name)
-        if mcands:
-            same_type = [c for c in mcands if c[0] == cal.owner_type_id]  # same-module (type_id is module-scoped)
+        if methods:
+            same_type = [c for c in methods if c.owner_id == cal.owner_type_id]  # same-module (type_id is module-scoped)
             if same_type:
-                return "local", _pick(same_type), "Method", {}
-            return "local", _pick_scoped(mcands, cal), "Method", {}
+                return "local", _pick(same_type, call.args), "Method", {}
+            return "local", _pick_scoped(methods, cal, call.args), "Method", {}
         # (4) a capitalized bare call is a constructor of a non-project type -> external.
         if name[:1].isupper():
             return _extern_result(name, name, imports, receiver_type=None)
         return None  # a bare lowercase call we can't name -> drop
 
     if recv == "this":
-        mcands = [c for c in method_index.get(name, []) if c[0] == cal.owner_type_id]
+        mcands = [c for c in methods if c.owner_id == cal.owner_type_id]
         if mcands:
-            return "local", _pick(mcands), "Method", {}
+            return "local", _pick(mcands, call.args), "Method", {}
         return None  # a missing/inherited member on our own type -> intra-project, drop
 
     # receiver is a bare identifier: prefer a field/param's declared type, then a type (static/companion).
@@ -486,9 +520,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
             if target_type is None:
                 continue
             resolved_project = True
-            matches = [c for c in method_index.get(name, []) if c[0] == target_type.type_id]
+            matches = [c for c in methods if c.owner_id == target_type.type_id]
             if matches:
-                return "local", _pick(matches), "Method", {"receiver_type": target_type.name}
+                return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
         if resolved_project:
             return None  # receiver is a project type, but missing this member -> intra-project, drop
         head = next(iter(_referenced_names(rtype)), None)
@@ -496,9 +530,9 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], imports: d
 
     target_type = _resolve_target(recv, type_index, cal.package, cal.module)  # a `Type.method()` / companion call
     if target_type is not None:
-        matches = [c for c in method_index.get(name, []) if c[0] == target_type.type_id]
+        matches = [c for c in methods if c.owner_id == target_type.type_id]
         if matches:
-            return "local", _pick(matches), "Method", {"receiver_type": target_type.name}
+            return "local", _pick(matches, call.args), "Method", {"receiver_type": target_type.name}
         return None  # static/companion call on a PROJECT type missing the member -> intra-project, drop
     if recv in imports or recv[:1].isupper():
         return _extern_result(recv, name, imports, receiver_type=recv)

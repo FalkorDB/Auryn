@@ -232,6 +232,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 pos += 1
         return out
 
+    def argument_count(args_node) -> int | None:
+        """How many arguments an `argument_list` holds; None when it's missing or doesn't parse."""
+        if args_node is None or args_node.has_error:
+            return None
+        return sum(c.type not in ("line_comment", "block_comment") for c in args_node.named_children)
+
     def _type_text(node) -> str:
         return " ".join(txt(node).split()) if node is not None else ""
 
@@ -384,11 +390,13 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # the line is part of the dedup key: the deep pass's line-precise gate needs EVERY call
                 # site's line, so `store.put()` on two lines keeps both (a name-only key would drop one).
                 # So is the receiver's binding: `{ Cache s; s.put(); } s.put();` on one line is two calls.
-                key = (nm, recv, False, line, local, rtype)
+                # And the argument count: `f(1); f(1, 2);` on one line calls two overloads.
+                nargs = argument_count(field(n, "arguments"))
+                key = (nm, recv, False, line, local, rtype, nargs)
                 if nm and key not in seen:
                     seen.add(key)
                     out.append(RawCall(name=nm, receiver=recv, is_new=False, line=line,
-                                       receiver_local=local, receiver_type=rtype))
+                                       receiver_local=local, receiver_type=rtype, args=nargs))
             elif t == "object_creation_expression":
                 name_node = first_type_name_node(field(n, "type"))  # the FINAL type identifier, not the
                 nm = txt(name_node) if name_node is not None else None  # scoped type's start -- SCIP anchors
@@ -397,10 +405,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 # can tell the nested / packaged type from a same-named other one
                 written = _type_text(field(n, "type"))
                 written = written if "." in written else None
-                key = (nm, written, True, line)
+                nargs = argument_count(field(n, "arguments"))
+                key = (nm, written, True, line, nargs)
                 if nm and key not in seen:
                     seen.add(key)
-                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line, receiver_type=written))
+                    out.append(RawCall(name=nm, receiver=None, is_new=True, line=line, receiver_type=written, args=nargs))
             # -- declarations: bind into the CURRENT scope, visible to the later siblings / subtree --
             elif t == "class_body":  # an anonymous/local class: its fields are visible in all its methods
                 for member in n.children:
