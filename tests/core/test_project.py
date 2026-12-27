@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,29 @@ def test_graph_name_for_repo_strips_git_and_sanitizes():
     assert name == graph_name_for_repo("https://github.com/you/Acme.App.git")  # deterministic
 
 
+def _start_in(monkeypatch, cwd, home):
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", "")  # set first, so what the code sets is undone
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR")
+    monkeypatch.chdir(cwd)
+
+
+@pytest.mark.parametrize("cwd, project_dir", [("home", "mine"), ("mine", None), ("mine", "mine")])
+def test_another_agents_server_keeps_its_project_in_cursors_terminal(tmp_path, monkeypatch, cwd, project_dir):
+    # Started from a terminal inside Cursor, it may inherit the variable that names Cursor's folder.
+    for d in ("home", "mine", "cursors"):
+        (tmp_path / d).mkdir()
+    _start_in(monkeypatch, tmp_path / cwd, tmp_path / "home")
+    if project_dir:
+        monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / project_dir))
+    monkeypatch.setenv("WORKSPACE_FOLDER_PATHS", str(tmp_path / "cursors"))
+    enter_editor_workspace()
+    assert Path.cwd() == (tmp_path / cwd).resolve()
+    assert os.environ.get("CLAUDE_PROJECT_DIR") == (str(tmp_path / project_dir) if project_dir else None)
+    assert resolve_project_root() == (tmp_path / "mine").resolve()
+
+
 @pytest.mark.parametrize("folders, expected", [
     ("{a}", "a"), ("{a},{b}", "a"), ("{c}", "c,d"), ("{c},{b}", "c,d"), ("", None), ("/no/such/folder", None)])
 def test_cursors_open_folder_becomes_the_project(tmp_path, monkeypatch, folders, expected):
@@ -46,8 +70,7 @@ def test_cursors_open_folder_becomes_the_project(tmp_path, monkeypatch, folders,
     home = tmp_path / "home"
     for d in (home, tmp_path / "a", tmp_path / "b", tmp_path / "c,d"):
         d.mkdir()
-    monkeypatch.chdir(home)
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(home))
+    _start_in(monkeypatch, home, home)
     monkeypatch.setenv("WORKSPACE_FOLDER_PATHS",
                        folders.format(a=tmp_path / "a", b=tmp_path / "b", c=tmp_path / "c,d"))
     enter_editor_workspace()

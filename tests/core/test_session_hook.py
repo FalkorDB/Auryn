@@ -391,11 +391,11 @@ def test_cursor_gets_its_own_wording_and_json(tmp_path):
     assert json.loads(run("{}")) == {}  # no graph: still valid JSON, which Cursor insists on
 
 
-@pytest.mark.skipif(os.name == "nt", reason="runs the POSIX form")
 def test_cursors_hooks_print_json_even_when_auryn_is_gone():
     hooks = session_hook.cursor_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
-        proc = subprocess.run(["sh", "-c", entry["command"]], capture_output=True, text=True, timeout=30)
+        proc = (_powershell(entry["command"]) if os.name == "nt" else
+                subprocess.run(["sh", "-c", entry["command"]], capture_output=True, text=True, timeout=30))
         assert proc.returncode == 0 and json.loads(proc.stdout) == {}
 
 
