@@ -170,7 +170,7 @@ def _line_queries() -> tuple[str, ...]:
     """The symbols holding a line range of a file, under every way an ingestor ties a symbol to its file:
     the symbol's own `file_path` (C, TypeScript); a walk down `DEFINES`/`HAS_*` from the file node that
     never enters a package or module (Python, Go, Rust, Java, C++, Bash); or a `DEFINED_IN` edge from the
-    symbol or from the type that HAS it (PHP, Julia, and Kotlin/Swift/Ruby/C# methods)."""
+    symbol or from the type that HAS it (PHP, Julia, Kotlin, and Swift/Ruby/C# methods)."""
     # The symbols' own labels, not every node: an unlabelled match scans the whole graph for each link.
     queries = [by_label(list(SYMBOL_LABELS), "MATCH (n:{label}) WHERE n.file_path = $p AND " + _IN_LINES)]
     for label, prop in _SOURCE_FILE_NODES:
@@ -960,9 +960,10 @@ def _lost_links(writer: GraphWriter) -> set[str]:
 
 
 def _defined_names(writer: GraphWriter, schema: Schema, paths: list[str]) -> set[str]:
-    """The names of the symbols a name can look up that the files at `paths` now hold -- each symbol
-    matching.symbol_files places there: its own `file_path` (or `file`) is one of them, or a File there
-    DEFINES it, or it is a member under one of those."""
+    """The names a name can look up that the files at `paths` now hold, under every way an ingestor ties a
+    symbol to its file (as `_line_queries`): its own `file_path` (or `file`), a File that DEFINES or HAS it,
+    or its DEFINED_IN edge; and the members under each. A package, namespace or module that a file declares,
+    or that a type DEFINED_IN it is in, gives its own name only: other files fill it too."""
     labels = [label for label in _LOOKUP_LABELS if label in schema.labels]
     down = (f"MATCH pt = (m)-[:{schema.has}*0..{CONTAINER_HOPS}]->(n) "
             f"WHERE none(x IN tail(nodes(pt)) WHERE {_NOT_SCOPE}) RETURN DISTINCT n.name"
@@ -970,9 +971,16 @@ def _defined_names(writer: GraphWriter, schema: Schema, paths: list[str]) -> set
     queries = []
     if labels:
         queries.append(by_label(labels, "MATCH (m:{label}) WHERE m.file_path IN $paths OR m.file IN $paths " + down))
-    if "File" in schema.labels and "DEFINES" in schema.rel_types:
-        not_scope = " OR ".join(f"m:{label}" for label in SCOPE_LABELS)
-        queries.append(f"MATCH (f:File)-[:DEFINES]->(m) WHERE f.path IN $paths AND NOT ({not_scope}) " + down)
+    if "File" in schema.labels:
+        scope, container = (" OR ".join(f"m:{label}" for label in kinds) for kinds in (SCOPE_LABELS, CONTAINER_LABELS))
+        holds = "|".join(filter(None, ("DEFINES", schema.has)))
+        for tie in (f"-[:{holds}]->", "<-[:DEFINED_IN]-"):
+            held = f"MATCH (f:File){tie}(m) WHERE f.path IN $paths AND "
+            queries += [held + f"NOT ({scope}) " + down, held + f"({container}) RETURN DISTINCT m.name"]
+        if schema.has:
+            queries.append("MATCH (f:File)<-[:DEFINED_IN]-(t) WHERE f.path IN $paths "
+                           f"MATCH (m)-[:{schema.has}*1..{CONTAINER_HOPS}]->(t) WHERE {container} "
+                           "RETURN DISTINCT m.name")
     return {str(r[0]) for q in queries for r in ro_rows_chunked(writer, q, {"paths": paths}, "paths") if r[0]}
 
 

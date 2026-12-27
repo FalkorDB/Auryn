@@ -10,7 +10,8 @@ import pytest
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
-from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
+from auryn.ingestors.docs.stitch import ALL_LINKS_ENV, stitch
+from sync._helpers import GitRepo, drop, fresh_graph, ingest_repo  # tests/ is on sys.path (rootdir conftest)
 
 
 @pytest.fixture(autouse=True)
@@ -263,6 +264,27 @@ compute_total_sh() {
 }
 ''', "compute_total_sh", "", {})
 
+LANGUAGES["tcl"] = ("scripts/ledger.tcl", '''# Sum the entries (tcl).
+proc compute_total_tcl {xs} {
+    set t 0
+    foreach x $xs { incr t $x }
+    return $t
+}
+''', "compute_total_tcl", "", {})
+
+LANGUAGES["lean"] = ("src/lean/Ledger.lean", '''/-- A ledger (lean). -/
+structure LedgerLean where
+  n : Nat
+
+/-- Post one entry (lean). -/
+def LedgerLean.postEntryLean (l : LedgerLean) (amount : Nat) : Nat :=
+  l.n + amount
+
+/-- Sum the entries (lean). -/
+def computeTotalLean (xs : List Nat) : Nat :=
+  xs.foldl Nat.add 0
+''', "computeTotalLean", "LedgerLean.postEntryLean", {})
+
 LANGUAGES["plsql"] = ("db/ledger.pkb", '''CREATE OR REPLACE PACKAGE BODY ledger_pkg AS
   -- Sum the entries (plsql).
   FUNCTION compute_total_plsql(p_id NUMBER) RETURN NUMBER IS
@@ -274,11 +296,8 @@ END ledger_pkg;
 ''', "compute_total_plsql", "ledger_pkg.compute_total_plsql", {})
 
 
-# An ingestor gap, not a stitch gap -- the symbol has no tie to its file the stitch could follow, so a line
-# link falls back to the file: Kotlin top-level functions hang off the package with no DEFINED_IN (Ruby, Swift
-# and C# callables carry their `file_path`, so a line link reaches them).
-_LINE_FALLS_BACK_TO_FILE = {"kotlin"}
-# The PL/SQL file ingestor writes no File node and no line numbers: only names resolve.
+# The PL/SQL file ingestor writes no File node, no line numbers and no other tie to a file: only names resolve,
+# and a sync can't tell which names a changed file holds (ADR 0009, Consequences).
 _NO_FILE = {"plsql"}
 
 
@@ -340,7 +359,7 @@ def test_every_language_resolves(graph, tmp_path):
             continue
         file_hit = [(_file_node_name(lang, path.rsplit("/", 1)[-1]), "path")]
         expect(f"{lang} path", file_hit)
-        expect(f"{lang} line", file_hit if lang in _LINE_FALLS_BACK_TO_FILE else [(function, "line")])
+        expect(f"{lang} line", [(function, "line")])
 
     assert not problems, "\n".join(problems)
 
@@ -349,3 +368,105 @@ def _file_node_name(lang: str, file_name: str) -> str:
     """The `name` of the node standing for a source file: a Python file is a Module named after the
     module (`ledger`); every other language's file node is named after the file."""
     return file_name.removesuffix(".py") if lang == "python" else file_name
+
+
+def _linked(graph) -> set[str]:
+    """The documents with a link into code (not to a placeholder), by file name."""
+    return {path.removeprefix("docs/").removesuffix(".md") for path, in graph.query(
+        "MATCH (d:Document)-[:LINKS_TO {provenance: 'docs-stitch'}]->(t) WHERE NOT t:CodeRef "
+        "RETURN DISTINCT d.path").result_set}
+
+
+def _assert_a_commit_links_as_a_full_read(conn, tmp_path, first, second, gone=()):
+    """Two commits, each synced: `first`, then `second` with the `gone` files removed. The second changes what
+    some document links to, and its own sync must find that out as reading every document again does."""
+    repo = GitRepo.init(tmp_path / "repo")
+    commits = [repo.write(first).commit("first")]
+    if gone:
+        repo.rm(*gone)
+    commits.append(repo.write(second).commit("second"))
+    g = fresh_graph(conn, "stitch_languages")
+    linked = []
+    try:
+        for sha in commits:
+            ingest_repo(GraphWriter(g), repo, sha, tmp_path / "cache", "acme")
+            linked.append(_linked(g))
+        stitch(GraphWriter(g), full=True)
+        full = _linked(g)
+    finally:
+        drop(g)
+    before, by_commit = linked
+    assert full != before, "the second commit changes no link, so this checks nothing"
+    assert by_commit == full
+
+
+@pytest.mark.parametrize("lang, links", [*((lang, "all") for lang in LANGUAGES if lang not in _NO_FILE), ("php", "")],
+                         ids=lambda v: v or "default")
+def test_a_commit_that_adds_code_links_the_documents_that_name_it(falkordb_connection, tmp_path, monkeypatch, lang,
+                                                                  links):
+    """However the language ties a symbol to its file. One document per name: a document is read as a whole, so
+    a name the sync finds would hide one it misses."""
+    monkeypatch.setenv(ALL_LINKS_ENV, links)
+    path, source, function, method, extra = LANGUAGES[lang]
+    owner, _, member = method.rpartition(".")
+    names = {"function": function, **({"type": owner, "method": method} if method else {})}
+    draft = source
+    for i, name in enumerate(filter(None, (function, owner, member))):
+        draft = draft.replace(name, f"Draft{i}")
+    documents = {f"docs/{kind}.md": f"Later: `{name}`.\n" for kind, name in names.items()}
+    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, {path: draft, **extra, **documents},
+                                          {path: source})
+
+
+# lang -> a second package (namespace, folder) for the language's sample: its own, and the other one
+_OTHER_PACKAGE = {"python": ("", ""), "java": ("com.acme", "com.other"), "kotlin": ("package acme", "package other"),
+                  "csharp": ("Acme", "Other"), "go": ("package ledger", "package other"),
+                  "php": ("namespace Acme", "namespace Other")}
+
+
+@pytest.mark.parametrize("lang", _OTHER_PACKAGE)
+def test_a_commit_that_removes_one_of_two_same_named_symbols_links_the_other(falkordb_connection, tmp_path,
+                                                                             monkeypatch, lang):
+    """A name two symbols share links to neither by default, so the document loses no link when one goes."""
+    monkeypatch.delenv(ALL_LINKS_ENV)
+    path, source, _function, method, extra = LANGUAGES[lang]
+    folder, _, file_name = path.rpartition("/")
+    twin = f"{folder}/other/{file_name}"
+    first = {path: source, twin: source.replace(*_OTHER_PACKAGE[lang]), **extra,
+             "docs/method.md": f"Call `{method}`.\n"}
+    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, first, {}, gone=[twin])
+
+
+# lang -> (a file, a later file that opens a package, the package's name)
+_NEW_PACKAGE = {
+    "python": ({"app/__init__.py": ""}, {"app/ledger/__init__.py": "X = 1\n"}, "app.ledger"),
+    "java": ({"a/Base.java": "package com.base;\npublic class Base {}\n"},
+             {"b/Entry.java": "package com.acme.ledger;\npublic class Entry {}\n"}, "com.acme.ledger"),
+    "kotlin": ({"a/Base.kt": "package base\nclass Base\n"},
+               {"b/Entry.kt": "package com.acme.ledger\nfun entry() = 1\n"}, "com.acme.ledger"),
+    "csharp": ({"a/Base.cs": "namespace Base { public class B {} }\n"},
+               {"b/Entry.cs": "namespace Acme.Ledger { public class Entry {} }\n"}, "Acme.Ledger"),
+    "php": ({"a/Base.php": "<?php\nnamespace Base;\nclass B {}\n"},
+            {"b/Entry.php": "<?php\nnamespace Acme\\Ledger;\nclass Entry {}\n"}, "Acme.Ledger"),
+    "ruby": ({"a/base.rb": "module Base\nend\n"},
+             {"b/entry.rb": "module Acme\n  module Ledger\n  end\nend\n"}, "Acme::Ledger"),
+    "cpp": ({"a/base.cpp": "namespace base { int b() { return 1; } }\n"},
+            {"b/entry.cpp": "namespace acme { namespace ledger { int entry() { return 1; } } }\n"}, "acme::ledger"),
+    "go": ({"go.mod": "module example.com/acme\n\ngo 1.21\n", "base/base.go": "package base\n\nfunc Base() {}\n"},
+           {"ledger/entry.go": "package ledger\n\nfunc Entry() {}\n"}, "acme/ledger"),
+    "rust": ({"Cargo.toml": '[package]\nname = "acme"\nversion = "0.1.0"\nedition = "2021"\n',
+              "src/lib.rs": "pub mod base { pub fn b() {} }\n"},
+             {"src/lib.rs": "pub mod base { pub fn b() {} }\npub mod books;\n",
+              "src/books/mod.rs": "pub mod ledger { pub fn entry() {} }\n"}, "books::ledger"),
+    "lean": ({"Base.lean": "def base : Nat := 1\n"}, {"Entry.lean": "def Acme.Ledger.entry : Nat := 1\n"},
+             "Acme.Ledger"),
+}
+
+
+@pytest.mark.parametrize("lang", _NEW_PACKAGE)
+def test_a_commit_that_opens_a_package_links_the_documents_that_name_it(falkordb_connection, tmp_path, monkeypatch,
+                                                                        lang):
+    monkeypatch.delenv(ALL_LINKS_ENV)
+    first, second, name = _NEW_PACKAGE[lang]
+    document = {"docs/package.md": f"See `{name}`.\n"}
+    _assert_a_commit_links_as_a_full_read(falkordb_connection, tmp_path, {**first, **document}, second)

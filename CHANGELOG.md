@@ -34,7 +34,8 @@ All notable changes to Auryn are documented here. The format is based on
   Markdown file (`.md`, `.markdown`, `.mdx`) is a `Document`, each heading a `Section` (`HAS_SECTION`,
   nested by level) with its text, and a relative link to another doc or heading is `LINKS_TO`. They
   are read with the parser their renderers use, pulldown-cmark (through pyromark), plus MkDocs notes
-  and tabs. Built into `auryn-core`; no language package changes.
+  and tabs. Built into `auryn-core`. One language package changes: a Kotlin top-level function is now
+  `DEFINED_IN` its file.
   - A `docs` enrichment links what a section names to the code (`LINKS_TO` too): a code span
     (`Ledger.post`; `request.form` is `Request.form`), an import in a code example, a path, or a link
     to a source file (`billing.py#L40` names the symbol on that line). Each edge says how the name was

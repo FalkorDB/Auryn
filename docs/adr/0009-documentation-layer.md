@@ -136,8 +136,8 @@ alone decides, so a doc's status changes only when its path does. English and ve
   mentions looked up, the files of the code they could mean, and the file names of the paths it
   writes. The docs step records every path a sync changed, code too, on the docs `Project`. The
   stitch then reads the changed docs, plus the docs whose list holds a changed file, a changed file's
-  name, or a name a changed file now defines. So a symbol added, removed or renamed re-reads only the
-  docs that name it or code beside it.
+  name, or a name a changed file now defines, the packages it is in included. So a symbol added, removed
+  or renamed re-reads only the docs that name it or code beside it.
 - It reads every doc again when the changed paths aren't known (a first sync, a full docs pass) or are
   more than 1,000, when a language was added (no path changes) or its sync didn't finish (its code may be
   anywhere), or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
@@ -174,11 +174,13 @@ No new tool. With main's tool set:
 
 ## Consequences
 
-- One new dependency, the standard Markdown parser: pyromark (`auryn-core`). No language package
-  changes.
-- The stitch reads only what a sync's changes reach. One case it doesn't see: a name that starts to
-  match only through a symbol's new id in an unchanged file (see Sync) is linked only once the doc is read
-  again (an edit, a change to code it names, a deep pass) or the graph is rebuilt.
+- One new dependency, the standard Markdown parser: pyromark (`auryn-core`). One language package
+  changes, by one edge: a Kotlin top-level function is `DEFINED_IN` its file, as PHP's are. Without it
+  nothing in the graph says which file the function is in.
+- The stitch reads only what a sync's changes reach. Two cases it doesn't see: a name that starts to
+  match only through a symbol's new id in an unchanged file (see Sync), and a PL/SQL routine a commit
+  adds, whose graph has no file to find it by. Such a name is linked only once the doc is read again (an
+  edit, a change to code it names, a deep pass) or the graph is rebuilt.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
   visible.
 - Projects in a shared graph may be named under one another (`app`, `app/library`), with one limit: a

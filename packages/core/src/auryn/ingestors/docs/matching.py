@@ -250,15 +250,16 @@ CONTAINER_HOPS = 3
 
 
 def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[str, str]:
-    """The source file of each symbol: its own `file_path` (or `file`), the File that DEFINES it -- the
-    first path in order when several do, as core.graph_queries places a node -- or the nearest container
-    with one."""
+    """The source file of each symbol: its own `file_path` (or `file`), the File that DEFINES it, or else the
+    one it is DEFINED_IN -- the first path in order when there are several, as core.graph_queries places a
+    node -- or the nearest container with one."""
     out: dict[str, str] = {}
     homeless: list[str] = []
     for i in range(0, len(ids), CHUNK):
         rows = writer.ro_query(
             f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
-            "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) WITH n, min(f.path) AS defined_in "
+            "OPTIONAL MATCH (f:File)-[:DEFINES]->(n) OPTIONAL MATCH (n)-[:DEFINED_IN]->(g:File) "
+            "WITH n, coalesce(min(f.path), min(g.path)) AS defined_in "
             "RETURN n.id, coalesce(n.file_path, n.file, CASE WHEN n:File THEN n.path END, defined_in)",
             {"ids": ids[i:i + CHUNK]},
         ).result_set
@@ -275,8 +276,8 @@ def symbol_files(writer: GraphWriter, schema: Schema, ids: list[str]) -> dict[st
 def _container_files(writer: GraphWriter, ids: list[str], has: str) -> dict[str, str]:
     """The file of each symbol that has none of its own (a Rust enum variant, a Go struct field): the
     nearest container up to `CONTAINER_HOPS` levels up with a `file_path`, else the nearest one a File
-    DEFINES. One level per query: a variable-length walk over every containment type, for every symbol,
-    runs for minutes on a large graph."""
+    DEFINES or that is DEFINED_IN one. One level per query: a variable-length walk over every containment
+    type, for every symbol, runs for minutes on a large graph."""
     ups: dict[str, list[tuple[str | None, str | None]]] = defaultdict(list)  # id -> containers, nearest first
     frontier = {i: {i} for i in ids}
     for _hop in range(CONTAINER_HOPS):
@@ -287,7 +288,8 @@ def _container_files(writer: GraphWriter, ids: list[str], has: str) -> dict[str,
         for i in range(0, len(current), CHUNK):
             for child, parent, file_path, defined_in in writer.ro_query(
                 f"MATCH (m:{SHARED_NODE_LABEL})-[:{has}]->(n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
-                "OPTIONAL MATCH (g:File)-[:DEFINES]->(m) RETURN n.id, m.id, m.file_path, min(g.path)",
+                "OPTIONAL MATCH (f:File)-[:DEFINES]->(m) OPTIONAL MATCH (m)-[:DEFINED_IN]->(g:File) "
+                "RETURN n.id, m.id, m.file_path, coalesce(min(f.path), min(g.path))",
                 {"ids": current[i:i + CHUNK]},
             ).result_set:
                 parents[str(child)].append((str(parent), file_path, defined_in))
