@@ -1489,6 +1489,13 @@ def test_a_source_file_that_became_a_pipe_is_not_read(tmp_path):
     assert impact_mod._file_lines(str(tmp_path), None, "pipe.py") == []
     assert impact_mod._file_lines(str(tmp_path), None, "link.py") == []
     assert impact_mod._file_lines(str(tmp_path), None, "a.py") == ["x = 1", ""]
+    # CodeRabbit (#1258): nor is a file out of the folder that a link names
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    outside.write_text("secret = 1\n")
+    (tmp_path / "out.py").symlink_to(outside)
+    (tmp_path / "in.py").symlink_to(tmp_path / "a.py")
+    assert impact_mod._file_lines(str(tmp_path), None, "out.py") == []
+    assert impact_mod._file_lines(str(tmp_path), None, "in.py") == ["x = 1", ""]
 
 
 def test_impact_of_diff_reads_a_removal_in_a_renamed_file(tmp_path, monkeypatch):
@@ -1501,3 +1508,30 @@ def test_impact_of_diff_reads_a_removal_in_a_renamed_file(tmp_path, monkeypatch)
     commit()
     commit.sync()
     assert _names(report("HEAD~1", "HEAD")) == ["two"]
+
+
+@pytest.mark.parametrize("edit, expected", [
+    (('    return 1\n', '    return """a\n\nb"""\n'), ["one"]),
+    (('    return """a\n\nb"""\n', '    return """a\n  \nb"""\n'), ["one"]),
+    (('    return """a\n\nb"""\n', '    return """a\nb"""\n'), ["one"]),
+    (('\n\ndef two', '\n\n\ndef two'), []),
+], ids=["string-grows", "blank-line-of-a-string-edited", "blank-line-of-a-string-removed", "blank-line-between-functions"])
+def test_impact_of_diff_reads_a_blank_line_inside_a_function(tmp_path, monkeypatch, edit, expected):
+    """CodeRabbit (#1258): a changed line holding only whitespace was dropped, though in a string it
+    changes the value. It belongs to what holds the lines around it."""
+    synced = _SYNCED if edit[0] == '    return 1\n' else _edited(_SYNCED, ('    return 1\n', '    return """a\n\nb"""\n'))
+    r, commit, report = _behind(tmp_path, synced=synced)
+    (r / "m.py").write_text(_edited(synced, edit))
+    assert _names(report()) == expected
+    commit()
+    commit.sync()
+    assert _names(report("HEAD~1", "HEAD")) == expected  # the graph at the new side
+
+
+def test_a_file_without_line_spans_stays_unmapped(tmp_path):
+    """CodeRabbit (#1258): a file the graph holds with no symbol line spans (C# indexed without
+    Roslyn) went to `no_symbol_files`, as if nothing changed in it, instead of `unmapped_files`."""
+    g = _seeded(tmp_path, "CREATE (:File {id:'cs://shop/file/Svc.cs', path:'Svc.cs'})"
+                          "-[:DEFINES]->(:Class {id:'cs://shop/Svc', name:'Svc'})")
+    report = impact_of_diff(g, {"Svc.cs": [(3, 3)]})
+    assert (report["unmapped_files"], report["no_symbol_files"]) == (["Svc.cs"], [])

@@ -556,8 +556,10 @@ class _Side:
         """Where the graph's version has the changed `line` (see _touches); None for nowhere. A line of
         a decorator is a change of the declaration below it. One that version doesn't have belongs to
         the closest it does have of the lines it is indented under."""
-        if line > len(self.lines) or not self.lines[line - 1].strip():
+        if line > len(self.lines):
             return None
+        if not self.lines[line - 1].strip():  # a blank line: of what holds the lines around it (a string's)
+            return (self.held[line],) * 2 if line in self.held else self._around(line)
         if start := next((i for i in self._within(line) if self._decorates(i)), None):
             line = self._declaration(start) or line
         within = self._within(line)
@@ -565,6 +567,10 @@ class _Side:
             return held, held
         if len(within) > 1:
             return None  # in a declaration that version doesn't have
+        return self._around(line)
+
+    def _around(self, line: int) -> _Between | None:
+        """Between the lines of that version nearest above and below `line`; None at the end."""
         at = bisect(self._held_lines, line)
         if at == len(self._held_lines):
             return None
@@ -604,7 +610,8 @@ def _file_lines(repo: str, rev: str | None, path: str) -> list[str]:
     try:
         if rev is None:
             file = Path(repo) / path
-            if not file.is_file():  # a link to a device or a pipe would never end
+            # a link to a device or a pipe would never end; one out of the folder isn't the change's
+            if not file.is_file() or not file.resolve().is_relative_to(Path(repo).resolve()):
                 return []
             raw = file.read_bytes()
         else:
@@ -730,7 +737,7 @@ class _Mapped(NamedTuple):
     symbols: list[dict]
     paths: set[str]  # the diff paths that produced a symbol
     ambiguous: dict[str, list[str]]  # {diff path: the projects it mapped symbols in}, where more than one
-    indexed: set[str]  # the diff paths the graph has, symbol or not
+    indexed: set[str]  # the diff paths the graph has symbols with line spans in, changed or not
     unsure: set[str]  # those whose lines may not be the graph's (see _as_synced)
 
 
@@ -760,7 +767,9 @@ def _map_diff(graph, changed: dict[str, list[tuple[int, int]]], projects: dict[s
                 mapped_paths.add(path)
         if len(by_project) > 1:
             ambiguous[path] = sorted(by_project)
-    return _Mapped(list(found.values()), mapped_paths, ambiguous, set(resolved), unsure)
+    # a file whose symbols have no line spans (C# without Roslyn) can't say no symbol changed: unmapped
+    spanned = {p for p, (graph_path, _) in resolved.items() if symbols(graph_path)}
+    return _Mapped(list(found.values()), mapped_paths, ambiguous, spanned, unsure)
 
 
 def symbols_in_ranges(graph, changed: dict[str, list[tuple[int, int]]], *,
