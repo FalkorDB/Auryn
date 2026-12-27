@@ -37,13 +37,15 @@ HOOK_ARGS = ("hook", "session-start")
 
 
 def _git(cwd: Path, *args: str) -> str | None:
+    """What git prints, None for nothing or an error. Only git's own line end is cut off: a folder's name
+    can end in a space, and without it the path is another folder's."""
     try:
         out = subprocess.run(
             ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=3,
         )
     except Exception:
         return None
-    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+    return out.stdout.removesuffix("\n") if out.returncode == 0 and out.stdout.strip() else None
 
 
 def repo_roots(cwd: Path) -> list[Path]:

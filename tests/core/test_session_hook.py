@@ -100,6 +100,15 @@ def test_silent_where_there_is_no_graph_to_ask_for(tmp_path, monkeypatch, why):
     assert session_hook.session_start(json.dumps({"cwd": str(repo)})) == ""
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a folder's name on Windows doesn't end in a space")
+def test_a_folder_whose_name_ends_in_a_space_is_not_taken_for_the_one_without_it(tmp_path):
+    other, repo = _repo(tmp_path / "shop"), _repo(tmp_path / "shop ")
+    register_repo(RepoRegistration(local_dir=str(other.resolve()), graph_name="other"))
+
+    assert session_hook.work_tree(repo) == repo.resolve() != other.resolve()
+    assert session_hook.graph_name_for(repo) is None and session_hook.graph_name_for(other) == "other"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a file name on Windows holds no quote or line break")
 def test_a_folders_name_adds_nothing_to_the_note(tmp_path):
     """Whoever made the repo chose the folder's name. It is in the note only as a quoted path, and not at
