@@ -424,3 +424,35 @@ def test_an_array_parameter_has_one_type_however_it_is_spaced_or_named():
     )
     assert {tuple(p.type for p in f.params) for f in rf.functions} == {
         ("void (*)(int [3], Wide *[2], Box<int> [2])", "int [4]", "int (&)[5]", "int [2][3]")}
+
+
+def test_a_member_that_points_to_a_function_is_a_field_not_a_method():
+    rf = _parse(
+        """
+        struct S {
+            void (*cp)(int count);
+            void (&cb)(int);
+            int (*done)(Wide& w) = nullptr, *raw;
+            void (*table[3])(int);
+            int (Owner::*pm)(int);
+            int (*(*nested)(int))(char);
+            int value, size() const;
+            void plain(int);
+            void (f)(int);
+            void (*getFn())(int);
+            Wide& ref(int (*cmp)(int));
+        };
+        """
+    )
+    (s,) = rf.types
+    assert [(f.name, f.type) for f in s.fields] == [
+        ("cp", "void (*)(int)"), ("cb", "void (&)(int)"), ("done", "int (*)(Wide&)"), ("raw", "int *"),
+        ("table", "void (*[3])(int)"), ("pm", "int (Owner::*)(int)"), ("nested", "int (*(*)(int))(char)"),
+        ("value", "int")]
+    assert [m.name for m in s.methods] == ["size", "plain", "f", "getFn", "ref"]
+
+
+def test_a_bit_fields_width_is_no_type_and_no_name():
+    rf = _parse("struct S { int a : N, : N, b; unsigned : N; std::uint8_t c : N, d : 2; ns::Kind e : 3; };")
+    assert [(f.name, f.type) for f in rf.types[0].fields] == [
+        ("a", "int"), ("b", "int"), ("c", "std::uint8_t"), ("d", "std::uint8_t"), ("e", "ns::Kind")]
