@@ -669,7 +669,7 @@ def incremental_sync_authored(
     if spec.satisfied_linkage_keys is not None:
         satisfied = spec.satisfied_linkage_keys([r for _, r in parsed])
         seen = {scope_key_for(p) for p in all_emit_paths}
-        cand_files = _placeholder_caller_files(writer, spec, satisfied)
+        cand_files = _placeholder_caller_files(writer, spec, proj_id, satisfied)
         extra = [
             key_to_path[scope_id_to_key[f]] for f in cand_files
             if f in scope_id_to_key and scope_id_to_key[f] in key_to_path
@@ -1088,25 +1088,40 @@ def _caller_files(writer: GraphWriter, spec: ScopedSpec, symbols_by_label: dict[
     return out
 
 
-def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, satisfied_keys: set[str]) -> set[str]:
-    """File ids of files that reference an `extern://` placeholder whose linkage a just-parsed emit
-    file now satisfies (bare-name resolution has no dependency edge for the standard closures).
-    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label."""
+def _placeholder_caller_files(writer: GraphWriter, spec: ScopedSpec, proj_id: str,
+                              satisfied_keys: set[str]) -> set[str]:
+    """File ids of files that link to a symbol whose linkage a just-parsed emit file now satisfies
+    (bare-name resolution has no dependency edge for the standard closures): an `extern://`
+    placeholder, or ANOTHER project's definition that placeholder was folded into (ADR 0004) -- a
+    full resolve binds both to this project's own definition instead. A link is a reference from a
+    symbol the file defines (`CALLS`) or the file's own declaration (`DECLARES` a prototype).
+    `p.linkage_key IN [...]` seeks the linkage_key index on the linkable label; this project's own
+    definitions of the key are left out, so only a placeholder or a foreign definer is followed."""
     if not satisfied_keys or not spec.provenance_rels:
         return set()
     rel = "|".join(spec.symbol_ref_rels)
     prov = "|".join(spec.provenance_rels)
     ks = list(satisfied_keys)
+    theirs: tuple[str, ...] | None = None  # projects whose name continues this one's: looked up only if needed
     out: set[str] = set()
     for label in spec.linkable_labels:  # placeholders wear a linkable label (linkage_key indexed)
-        rows = ro_rows_chunked(
-            writer,
-            f"MATCH (x)-[:{rel}]->(p:{label}) WHERE p.linkage_key IN $ks AND p.resolved = false "
-            f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
-            {"ks": ks},
-            "ks",
-        )
-        out |= {str(r[0]) for r in rows}
+        targets = []
+        for pid, resolved in ro_rows_chunked(
+            writer, f"MATCH (p:{label}) WHERE p.linkage_key IN $ks RETURN p.id, p.resolved", {"ks": ks}, "ks",
+        ):
+            pid = str(pid)
+            if resolved is not False and _owned_by(pid, (proj_id,)):
+                if theirs is None:
+                    theirs = writer._nested_projects(proj_id)
+                if not _owned_by(pid, theirs):
+                    continue  # this project's own definition: nothing to rebind
+            targets.append(pid)
+        if not targets:
+            continue
+        for query in (f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (x)-[:{rel}]->(p) "
+                      f"MATCH (fr:File)-[:{prov}]->(x) RETURN DISTINCT fr.id",
+                      f"MATCH (p:{label}) WHERE p.id IN $ids MATCH (fr:File)-[:{prov}]->(p) RETURN DISTINCT fr.id"):
+            out |= {str(r[0]) for r in ro_rows_chunked(writer, query, {"ids": targets}, "ids")}
     return out
 
 

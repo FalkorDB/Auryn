@@ -151,6 +151,15 @@ def _cpp_satisfied_linkage_keys(raws) -> set[str]:
     return out
 
 
+def _file_range(proj_id: str) -> tuple[str, str]:
+    """The id range `[lo, hi)` of every `File` of `proj_id` (`<proj>/file/...`). A symbol-id range can't
+    bound the project: a global-namespace symbol is `<proj>.class.x`, and a range from `<proj>.` also
+    holds a project whose name continues this one's with a dot (`app.copy` next to `app`). Every symbol
+    of the project is owned (DEFINES/DECLARES) by one of these files, so anchor on them instead. The bound
+    is the prefix's successor (`0` follows `/`), not `+ chr(0xFFFF)`, which a path such as `😀.hpp` passes."""
+    return proj_id + "/file/", proj_id + "/file0"
+
+
 def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_file_ids=()) -> set[str]:
     """Extra emit files a PARSE-DRIVEN lookup finds that the graph-provenance closures miss because the
     emit file is BRAND NEW (its own edges aren't in the graph yet, ADR 0005). The C++ out-of-line case: a
@@ -168,8 +177,7 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
     co-definer closure keys on the new file's absent provenance). This is an ODR violation in C++ (two
     external definitions of one free function don't link), so it is pathological; the normal multi-variant
     case where the colliding files already EXIST is handled by the graph co-definer closure + path-sorting."""
-    # every type id of this project: a global one is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
-    lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
+    flo, fhi = _file_range(proj_id)  # the types this project's files define or declare
     out: set[str] = _type_placeholder_caller_files(writer, proj_id, raws)
     out |= _rebinding_caller_files(writer, proj_id, raws, _removed_file_ids)
     owner_names = sorted({seg for raw in raws for md in raw.member_defs for seg in resolution._owner_segments(md) if seg})
@@ -177,16 +185,16 @@ def _cpp_displaced_emit_files(writer: GraphWriter, proj_id: str, raws, _removed_
         for (fid,) in ro_rows_chunked(
             writer,
             f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
-            f"AND t.id >= $lo AND t.id < $hi RETURN DISTINCT f.id",
-            {"names": owner_names, "lo": lo, "hi": hi}, "names",
+            f"AND f.id >= $flo AND f.id < $fhi RETURN DISTINCT f.id",
+            {"names": owner_names, "flo": flo, "fhi": fhi}, "names",
         ):
             out.add(str(fid))
         for (fid,) in ro_rows_chunked(
             writer,
             f"MATCH (f:File)-[:DEFINES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-            f"WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi "
+            f"WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND f.id >= $flo AND f.id < $fhi "
             f"RETURN DISTINCT f.id",
-            {"names": owner_names, "lo": lo, "hi": hi}, "names",
+            {"names": owner_names, "flo": flo, "fhi": fhi}, "names",
         ):
             out.add(str(fid))
     # Co-DECLARER pull: for each TYPE the emit set defines, pull the file(s) that merely DECLARE it (a
@@ -233,9 +241,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
       - a NEW class takes over a call that named no class of its name: a `Q::f()` bound to namespace Q's
         function, a vexing-parse `Widget w(Q);` read as a construction (`type_name_key`).
     Each refs lookup (core `resolution_ref_caller_files`) runs only when the emit set adds or drops such a symbol."""
-    # Every id of this project: a global-namespace symbol is `<proj>.class.x`, a namespaced one `<proj>/namespace/..`
-    # ('.' and '/' are adjacent code points, so one range holds both and nothing else).
-    lo, hi = proj_id + ".", proj_id + "/" + chr(0xFFFF)
+    flo, fhi = _file_range(proj_id)  # this project's symbols are the ones its files define or declare
     methods_by_type: dict[str, set[str]] = {}
     type_names: dict[str, str] = {}
     function_names: dict[str, str] = {}
@@ -264,7 +270,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
             f"AND f.id >= $flo AND f.id < $fhi "
             f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, f.id",
-            {"names": owner_names, "flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}, "names",
+            {"names": owner_names, "flo": flo, "fhi": fhi}, "names",
         )
         # `NOT f.id IN $fids` can't be chunked: filter here, then DISTINCT over the type columns
         for tid, label, tname, qn in dict.fromkeys(tuple(r[:4]) for r in rows if str(r[4]) not in set_fid_set):
@@ -285,7 +291,7 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         str(nid): int(total) > len(set_ns_files.get(str(nid), ()))
         for nid, total in writer.ro_query(
             "MATCH (f:File)-[:DEFINES]->(n:Namespace) WHERE f.id >= $flo AND f.id < $fhi "
-            "RETURN n.id, count(DISTINCT f.id)", {"flo": proj_id + "/file/", "fhi": proj_id + "/file/" + chr(0xFFFF)}).result_set}
+            "RETURN n.id, count(DISTINCT f.id)", {"flo": flo, "fhi": fhi}).result_set}
     known_ns = emit_ns | {n for n, outside in graph_ns.items() if outside}
     for raw in raws:
         for md in raw.member_defs:
@@ -329,8 +335,9 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
     if new_types:
         rivals = sorted({str(tid) for (tid,) in ro_rows_chunked(
             writer,
-            f"MATCH (t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} AND t.id >= $lo AND t.id < $hi RETURN t.id",
-            {"names": sorted({type_names[t] for t in new_types}), "lo": lo, "hi": hi}, "names")}
+            f"MATCH (f:File)-[:DEFINES|DECLARES]->(t) WHERE t.name IN $names AND {_TYPE_LABEL_PRED} "
+            f"AND f.id >= $flo AND f.id < $fhi RETURN DISTINCT t.id",
+            {"names": sorted({type_names[t] for t in new_types}), "flo": flo, "fhi": fhi}, "names")}
             - set(new_types))  # `NOT t.id IN $new` can't be chunked: filter here
         # ...and a class whose arrival rebinds a call that named no class of its name: a `Q::f()` bound to
         # namespace Q's function, a vexing-parse construction whose argument it is (resolution.type_name_key)
@@ -350,9 +357,9 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         new_set = set(new_functions)
         out.update(str(fid) for gid, fid in ro_rows_chunked(
             writer,
-            "MATCH (g:Function) WHERE g.name IN $names AND g.id >= $lo AND g.id < $hi "
-            "MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT g.id, f.id",
-            {"names": fn_names, "lo": lo, "hi": hi}, "names",
+            "MATCH (gf:File)-[:DEFINES|DECLARES]->(g:Function) WHERE g.name IN $names AND gf.id >= $flo "
+            "AND gf.id < $fhi MATCH (x)-[:CALLS]->(g) MATCH (f:File)-[:DEFINES|DECLARES]->(x) RETURN DISTINCT g.id, f.id",
+            {"names": fn_names, "flo": flo, "fhi": fhi}, "names",
         ) if str(gid) not in new_set)  # `NOT g.id IN $new` can't be chunked: filter here
         # A free call binds a project function by NAME, whatever namespace it is in, so the first `app::helper`
         # takes over a bare `helper()` placeholder (`extern://cpp/helper`) and an `x::helper()` one -- keys
