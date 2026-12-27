@@ -49,6 +49,10 @@ _FETCH_REFSPEC = "+refs/heads/*:refs/heads/*"
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "auryn"
 
 
+class UnknownRefError(ValueError):
+    """A ref (branch, tag, sha) that matches nothing in the repository: the caller's input, not a fault."""
+
+
 def cache_home() -> Path:
     """Root for all on-disk caches -- git clones (`repos/`) and the per-language parse caches. An
     explicit `cache_root` always wins; otherwise `$AURYN_CACHE_HOME`, else `~/.cache/auryn`. Resolved
@@ -231,7 +235,7 @@ class GitRepoCache:
         try:
             return repo.commit(target).hexsha
         except git.BadName as e:
-            raise ValueError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
+            raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
 
     def list_refs(self) -> dict:
         """Every branch and tag currently on the remote, plus which branch is the
