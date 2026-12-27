@@ -67,6 +67,19 @@ def test_install_skips_undetected_agents(tmp_path, monkeypatch):
     assert cfg.agents == ()
 
 
+def test_an_agent_whose_folder_cannot_be_read_does_not_stop_the_install(tmp_path, monkeypatch):
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
+
+    class _Unreadable:
+        name = "unreadable"
+
+        def detect(self):
+            raise PermissionError("no access")
+
+    do_install(Backend(mode="local"), adapters=[_FakeAgent(), _Unreadable()], server_command=["x"])
+    assert [a.name for a in load_config().agents] == ["fake"]  # on record, so uninstall can reverse it
+
+
 def test_uninstall_reverses_manifest_and_clears(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "cg"))
     agent = _FakeAgent()
@@ -612,6 +625,70 @@ def test_codex_uninstall_stays_on_record_until_its_hooks_are_out(tmp_path, reins
     assert load_config().agents == () and not hooks_file.exists()
 
 
+def test_codex_keeps_the_recorded_hooks_file_when_a_refresh_fails(tmp_path, monkeypatch):
+    from auryn.core.app_config import Config, save_config
+
+    path = tmp_path / "codex-home" / "hooks.json"
+    codex = _codex()
+    save_config(Config(agents=(codex.register(["PY", "-m", "auryn", "mcp"]),)))
+    good = path.read_text()
+    path.write_text(good + "oops")
+    again = codex.register(["PY", "-m", "auryn", "mcp"])
+    assert again.config_path == str(path)
+    path.write_text(good)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "another-profile"))
+    codex.deregister(again)
+    assert not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs a folder its owner can't open")
+def test_a_skills_folder_we_cannot_open_only_skips_the_skill(tmp_path):
+    from auryn.core import agents
+
+    folder = tmp_path / "skills" / "auryn"
+    folder.mkdir(parents=True)
+    folder.chmod(0)
+    try:
+        assert agents._install_shared_skill(folder.parent) is None
+        assert folder.is_dir()  # not taken for a half copy of ours
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs a folder its owner can't open")
+def test_a_config_we_cannot_reach_is_not_taken_for_a_missing_one(tmp_path):
+    from auryn.core import agents
+
+    config = tmp_path / "hooks" / "auryn.json"
+    config.parent.mkdir()
+    config.write_text("{}")
+    config.parent.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            agents._read_config(config)
+    finally:
+        config.parent.chmod(0o700)
+
+
+def test_a_half_copied_skill_is_not_left_behind(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    dest = tmp_path / "skills" / "auryn"
+
+    def full_disk(src, dst, **kw):
+        dst.mkdir(parents=True)
+        (dst / "SKILL.md").write_text("half")
+        raise OSError("no space left")
+
+    with monkeypatch.context() as m:
+        m.setattr(agents.shutil, "copytree", full_disk)
+        assert agents._install_shared_skill(dest.parent) is None
+    assert not dest.exists()
+    assert agents._install_shared_skill(dest.parent) == str(dest)  # not mistaken for the user's own
+
+
 def test_codex_uninstall_removes_its_files_when_the_cli_is_gone(tmp_path):
     from auryn.core.agents import CodexCli
 
@@ -809,6 +886,117 @@ def test_mcp_config_agent_detects_by_app_dir(tmp_path):
     assert agent.detect() is True
 
 
+def _copilot(tmp_path, monkeypatch):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    return agents.github_copilot_adapter()
+
+
+def test_copilot_register_adds_the_skill_and_hooks_and_deregister_removes_them(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    home = tmp_path / ".copilot"
+    home.mkdir()
+    (home / "mcp-config.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    theirs = home / "hooks" / "mine.json"
+    theirs.parent.mkdir()
+    theirs.write_text("{}")
+
+    reg = cp.register(["/py", "-P", "-m", "auryn", "mcp"])
+    assert json.loads((home / "mcp-config.json").read_text())["mcpServers"]["auryn"] == {
+        "command": "/py", "args": ["-P", "-m", "auryn", "mcp"], "env": {"AURYN_MCP_TOOLS": "ask"}}
+    skill = tmp_path / "agents-skills" / "auryn"
+    assert (skill / "SKILL.md").exists() and reg.skill_path == str(skill)
+    ours = home / "hooks" / "auryn.json"
+    first = ours.read_text()
+    assert set(json.loads(first)["hooks"]) == {"SessionStart", "PreToolUse"}
+    cp.register(["/py", "-P", "-m", "auryn", "mcp"])
+    assert ours.read_text() == first
+
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "other"))  # uninstall goes by what was recorded
+    _copilot(tmp_path, monkeypatch).deregister(reg)
+    assert not skill.exists() and not ours.exists() and theirs.exists()
+    assert set(json.loads((home / "mcp-config.json").read_text())["mcpServers"]) == {"other"}
+
+
+def test_copilot_keeps_the_users_hooks_in_our_file(tmp_path, monkeypatch):
+    # Theirs may even mention our command: only an entry that runs it is ours.
+    cp = _copilot(tmp_path, monkeypatch)
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    theirs = {"version": 1, "hooks": {"PreToolUse": [
+        {"type": "command", "bash": "echo auryn hook session-start --agent copilot"}]}}
+    path.write_text(json.dumps(theirs))
+    cp.register(["/py", "-m", "auryn", "mcp"])
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    hooks = json.loads(path.read_text())["hooks"]
+    assert len(hooks["PreToolUse"]) == 2 and len(hooks["SessionStart"]) == 1
+    cp.deregister(reg)
+    assert json.loads(path.read_text()) == theirs
+
+
+def test_copilot_uninstall_keeps_the_users_other_settings_in_our_file(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"disableAllHooks": False}))
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))
+    kept = json.loads(path.read_text())
+    assert kept["disableAllHooks"] is False and not kept["hooks"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
+def test_copilot_uninstall_cleans_the_file_a_linked_hooks_file_points_to(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    target = tmp_path / "dotfiles.json"
+    target.write_text("{}")
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    path.symlink_to(target)
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))
+    assert path.is_symlink() and "auryn" not in target.read_text()
+
+
+def test_copilot_uninstall_fails_while_its_hooks_cannot_be_taken_out(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.write_text(path.read_text() + "// broken")
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        cp.deregister(reg)
+    broken = "{ // my own notes"
+    path.write_text(broken)
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))  # not ours: left alone, and no failure
+    assert path.read_text() == broken
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs a file its owner can't read")
+def test_copilot_uninstall_stays_on_record_when_its_hooks_file_cannot_be_read(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    reg = cp.register(["/py", "-m", "auryn", "mcp"])
+    hooks = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    hooks.chmod(0)
+    try:
+        with pytest.raises((RuntimeError, OSError)):
+            cp.deregister(reg)
+    finally:
+        hooks.chmod(0o600)
+    # the server is gone all the same: Copilot must not keep starting it
+    assert "auryn" not in json.loads((tmp_path / ".copilot" / "mcp-config.json").read_text())["mcpServers"]
+    cp.deregister(reg)
+    assert not hooks.exists()
+
+
+def test_copilot_home_moves_everything(tmp_path, monkeypatch):
+    # With COPILOT_HOME set, Copilot reads that folder alone, not ~/.agents/skills.
+    home = tmp_path / "elsewhere"
+    monkeypatch.setenv("COPILOT_HOME", str(home))
+    reg = _copilot(tmp_path, monkeypatch).register(["/py", "-m", "auryn", "mcp"])
+    assert reg.config_path == str(home / "mcp-config.json") and (home / "hooks" / "auryn.json").exists()
+    assert (home / "skills" / "auryn" / "SKILL.md").exists() and not (tmp_path / "agents-skills").exists()
+
+
 def test_mcp_config_agent_refuses_to_clobber_invalid_json(tmp_path):
     from auryn.core.agents import McpConfigAgent
 
@@ -902,6 +1090,7 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     from auryn.core import agents
 
     monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(agents.sys, "platform", "darwin")
     adapter = agents.vscode_adapter()
     user = tmp_path / "Library" / "Application Support" / "Code" / "User"
     cfg = user / "mcp.json"
@@ -917,7 +1106,8 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     reg = adapter.register(["cairn", "mcp"])
     data = json.loads(cfg.read_text())
     assert "mcpServers" not in data  # VS Code uses `servers`, not `mcpServers`
-    assert data["servers"]["auryn"] == {"type": "stdio", "command": "cairn", "args": ["mcp"]}
+    assert data["servers"]["auryn"] == {
+        "type": "stdio", "command": "cairn", "args": ["mcp"], "env": {"AURYN_MCP_TOOLS": "ask"}}
     assert set(data["servers"]) == {"other", "auryn"}  # ours added, other kept
     assert data["inputs"] == [{"id": "k"}]  # unrelated top-level key untouched
     assert reg.name == "vscode" and reg.config_path == str(cfg)
@@ -925,6 +1115,37 @@ def test_vscode_adapter_targets_user_mcp_json(tmp_path, monkeypatch):
     adapter.deregister(reg)
     data = json.loads(cfg.read_text())
     assert set(data["servers"]) == {"other"} and data["inputs"] == [{"id": "k"}]  # only ours removed
+
+
+@pytest.mark.parametrize("platform, env, parts", [
+    ("linux", {}, (".config",)),
+    ("linux", {"XDG_CONFIG_HOME": "xdg"}, ("xdg",)),
+    ("win32", {}, ("AppData", "Roaming")),
+    ("win32", {"APPDATA": "roaming"}, ("roaming",)),
+])
+def test_vscode_adapter_finds_the_profile_on_linux_and_windows(tmp_path, monkeypatch, platform, env, parts):
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents, "_home", lambda: tmp_path)
+    monkeypatch.setattr(agents.sys, "platform", platform)
+    for name in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(tmp_path / value))
+    assert agents.vscode_adapter().config_path == tmp_path.joinpath(*parts, "Code", "User", "mcp.json")
+
+
+def test_vscode_alone_gets_the_copilot_setup(tmp_path, monkeypatch):
+    # VS Code's Copilot sessions read ~/.copilot, which doesn't exist before the first one.
+    from auryn.core import agents
+
+    monkeypatch.setattr(agents.sys, "platform", "darwin")
+    cp = _copilot(tmp_path, monkeypatch)
+    assert cp.detect() is False
+    agents.vscode_adapter().app_dir.mkdir(parents=True)
+    assert cp.detect() is True
+    cp.register(["/py", "-m", "auryn", "mcp"])
+    assert (tmp_path / ".copilot" / "hooks" / "auryn.json").exists()
 
 
 def test_agents_md_adapter_merges_idempotently_and_preserves_text(tmp_path, monkeypatch):
@@ -1124,3 +1345,24 @@ def test_read_config_rejects_invalid_utf8_as_runtime_error(tmp_path):
     import pytest
     with pytest.raises(RuntimeError):
         agents._read_config(bad)
+
+
+@pytest.mark.parametrize("agent", ["codex", "copilot"])
+def test_uninstall_also_cleans_the_profile_an_earlier_install_went_into(tmp_path, monkeypatch, agent):
+    def adapter(profile):
+        if agent == "codex":
+            monkeypatch.setenv("CODEX_HOME", str(tmp_path / profile))
+            return _codex()
+        monkeypatch.setenv("COPILOT_HOME", str(tmp_path / profile))
+        (tmp_path / profile).mkdir(exist_ok=True)
+        return _copilot(tmp_path, monkeypatch)
+
+    command = ["/py", "-m", "auryn", "mcp"]
+    for profile in ("a", "b", "b", "a"):
+        do_install(Backend(), adapters=[adapter(profile)], server_command=command)
+    assert len(load_config().agents) == 2  # one record per profile, however often it was installed
+    name = "hooks.json" if agent == "codex" else "hooks/auryn.json"
+    assert (tmp_path / "a" / name).exists() and (tmp_path / "b" / name).exists()
+    do_uninstall(adapters=[adapter("b")])
+    assert not (tmp_path / "a" / name).exists() and not (tmp_path / "b" / name).exists()
+    assert load_config().agents == ()

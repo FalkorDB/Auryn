@@ -168,5 +168,5 @@ touched. Removing the binary itself stays a separate `uv tool uninstall auryn`.
   the two steps apart. With the local backend, `install` also gets the database (`falkordb-lite`)
   when it is missing. The two lifecycles stay as decided: install once per machine, ingest once
   per repo. The index `install` starts is the same `ingest dir`, and the agent still ingests every
-  other repo on its first question. In a repo with no graph, the session hooks (Claude Code, Codex)
+  other repo on its first question. In a repo with no graph, the session hooks (Claude Code, Codex, GitHub Copilot)
   ask it to.

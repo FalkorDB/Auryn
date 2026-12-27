@@ -393,12 +393,13 @@ exits non-zero to gate a merge in CI. `--path` (repo to diff), `--max-depth` (de
 ## Agent hooks
 
 ### `hook session-start` / `hook pre-tool-use`
-Claude Code and Codex hooks that `auryn install` registers: at session start, a short note when the repo has
+Claude Code, Codex and GitHub Copilot hooks that `auryn install` registers: at session start, a short note when the repo has
 a graph, or, in a git repo of code that has none, a note that asks the agent to build it before a question
 about how the code fits together; on an agent's first text search for a symbol, a nudge toward the graph.
 Nothing is said outside a git repo, in a repo of documents, or where only a folder of the repo is indexed.
 Run by the agent, not by hand. (Not the same as the post-ingestion [`hooks`](#hooks).) `--agent codex`
 words them for Codex, which skips new hooks until you trust them: open `/hooks` in Codex once after installing.
+`--agent copilot` words them for GitHub Copilot, which needs no approval.
 
 ### `coverage ingest`
 Records which functions each test ran, from a per-test coverage run. The inputs:
