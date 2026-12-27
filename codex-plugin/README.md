@@ -45,7 +45,8 @@ server from `auryn install`, can list the skill twice, and runs the hooks twice.
 plugin, remove what `auryn install` added:
 
 - the server: `codex mcp remove auryn`
-- the skill, if there is one: the `~/.agents/skills/auryn` folder
+- the skill, if there is one: the `~/.agents/skills/auryn` folder. GitHub Copilot and VS Code use the
+  same folder: if you use Auryn there too, keep it, and Codex may list the skill twice
 - Auryn's hooks, if there are any: the entries in `~/.codex/hooks.json` whose command runs
   `auryn hook`
 

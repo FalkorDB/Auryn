@@ -64,6 +64,12 @@ def test_hooks_run_the_exact_manifest_version(event, matcher, name):
     assert (hook["command"], hook["commandWindows"]) == (f"{command} || true", command)
 
 
+def test_readme_pins_the_same_release_as_the_server():
+    pins = re.findall(r"falkordb-auryn\[embedded\]==([0-9.]+)", (PLUGIN / "README.md").read_text(encoding="utf-8"))
+
+    assert pins and set(pins) == {_manifest()["version"]}
+
+
 def _without_tool_loading(skill: str) -> str:
     skill, steps = re.subn(r"(?ms)^0\. \*\*Load the tools if needed\.\*\*.*?(?=^1\. )", "", skill)
     assert steps == 1
