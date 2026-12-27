@@ -28,7 +28,9 @@ DIR holds standard files wherever a standard holds the data, and a small sidecar
     no shard lists is no longer listed); the per-test marks Auryn derives per runner -- `measured`
     and `unmeasured` (a case of it ran / every case skipped, by its id without a case), `unrecorded`
     (started a process whose coverage wasn't recorded), `skipped` (listed, gone before it ran);
-    `no_lines` (tests recorded with no line: coverage.py keeps no context without one); `errors`.
+    `no_lines` (tests recorded with no line: coverage.py keeps no context without one); `errors`;
+    `untested_files`, by runner run, the files its coverage measured that no line of ran; `ran_files`,
+    the files a line of which ran.
     Written last: a folder without it holds no finished recording.
 """
 
@@ -220,7 +222,9 @@ def save(dest: str, saved: Saved) -> str:
         "listed": sorted(set(c.listed)), "measured": sorted(set(c.measured)),
         "unmeasured": sorted(set(c.unmeasured)), "unrecorded": sorted(set(c.unrecorded)),
         "skipped": sorted(set(c.skipped)), "errors": list(c.errors),
-        "no_lines": sorted(rid for rid, files in c.coverage.items() if not any(files.values()))})
+        "no_lines": sorted(rid for rid, files in c.coverage.items() if not any(files.values())),
+        "untested_files": {r: sorted(fs) for r, fs in c.untested_files.items()},
+        "ran_files": sorted(c.ran_files)})
     return dest
 
 
@@ -257,6 +261,10 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
     c.passed_cases = {rid for _, times in timing.values() for rid, _ in times}
     for rid in doc.get("no_lines") or []:
         c.coverage.setdefault(rid, {})
+    # (a recording saved before #1240 has none: no file is known untested by its runners)
+    c.ran_files = set(doc.get("ran_files") or [])
+    c.untested_files = ({r: set(fs) for r, fs in doc["untested_files"].items()} if "untested_files" in doc
+                        else {r: set() for r in doc.get("runners") or []})
     c.durations = _durations(timing)
     return c
 
@@ -403,4 +411,8 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
         del out.coverage[rid]
     out.timing = _timing(saved)
     out.durations = _durations(out.timing)
+    out.ran_files = {f for c in shards for f in c.ran_files}
+    for c in shards:  # a runner's untested files: those no shard that ran it ran a line of
+        for r, fs in c.untested_files.items():
+            out.untested_files[r] = out.untested_files[r] & set(fs) if r in out.untested_files else set(fs)
     return out

@@ -692,7 +692,7 @@ def _prompt_backend(backend, host, port, username, password, ssl, assume_yes):
                    "CLAUDE.md, indexed or not). Off by default: Claude Code gets session hooks that speak "
                    "only in indexed repos.")
 @click.option("--agents/--no-agents", "agents", default=True,
-              help="Register the MCP server (and Claude Code's hooks) with every detected agent, in each "
+              help="Register the MCP server (and the Claude Code, Codex and Copilot hooks) with every detected agent, in each "
                    "agent's own user-wide config. --no-agents sets up only the backend and leaves every agent "
                    "config alone: for CI, a scratch AURYN_HOME, or a throwaway environment.")
 @click.option("--yes", "-y", is_flag=True, default=False,
@@ -768,6 +768,8 @@ def install(backend, host, port, username, password, ssl, trigger, git_info, inc
         for a in config.agents:
             where = f"; skill → {a.skill_path}" if a.skill_path else (f"; config → {a.config_path}" if a.config_path else "")
             click.echo(f"Registered Auryn with {a.name} ({a.scope} scope){where}")
+        if any(a.name == "codex" and a.config_path for a in config.agents):  # its hooks were written
+            click.echo("Codex skips new hooks until you approve them: open /hooks in Codex once and trust Auryn's two.")
         click.echo("Restart your agent, then ask a structural question — it indexes the repo on first use.")
     else:
         click.echo("No supported agents detected. Register manually with Claude Code:")
@@ -1316,6 +1318,8 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     whole_runners = {n for s in saved for n in s.all_runners} <= ran
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
     click.echo(f"merging {len(saved)} recordings", err=True)
+    for n in {n for s in saved for n in s.all_runners}:  # a runner only shards with no test to run ran
+        res.untested_files.setdefault(n, set())  # no file known untested there (test_collect.untested_everywhere)
     # a shard that listed nothing (no test to run) leaves the suite's list unknown: no test unmarked
     _ingest_collected(graph, root, project, res, unmark=whole_runners and len(listing) == len(saved),
                       whole_runners=whole_runners, subset=subset, since=since, clean=clean, started_at=started_at)
@@ -1323,7 +1327,7 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
 
 def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, since, clean, started_at) -> None:
     """Write a run's recording (`coverage collect`, or `--merge`'s of several) to the graph."""
-    from auryn.core import test_impact
+    from auryn.core import test_collect, test_impact
 
     # --runner: the other runners' tests are missing from the list, not gone; and --tests or
     # --runner: the coverage is only part of the suite's
@@ -1332,7 +1336,9 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
     rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
-                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases)
+                                      unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
+                                      untested_files=test_collect.untested_everywhere(res) if complete else None,
+                                      ran_files=res.ran_files)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -2937,21 +2943,25 @@ def hook_group() -> None:
 
 
 @hook_group.command("session-start")
-def hook_session_start() -> None:
-    """Claude Code SessionStart hook: print a short rule naming the `ask` tool when this repo has
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_session_start(agent) -> None:
+    """SessionStart hook of Claude Code, Codex and Copilot: print a short rule naming the `ask` tool when this repo has
     a code graph; print nothing otherwise. Always exits 0."""
     from auryn.core.session_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @hook_group.command("pre-tool-use")
-def hook_pre_tool_use() -> None:
-    """Claude Code PreToolUse hook: on an agent's first Grep/Glob/grep/rg/find that names a symbol
+@click.option("--agent", type=click.Choice(["codex", "copilot"]), default=None,
+              help="The agent running the hook, when it isn't Claude Code.")
+def hook_pre_tool_use(agent) -> None:
+    """PreToolUse hook of Claude Code, Codex and Copilot: on an agent's first Grep/Glob/grep/rg/find that names a symbol
     or file in this repo's graph, add a one-line pointer to `ask`. Never blocks; always exits 0."""
     from auryn.core.nudge_hook import main
 
-    raise SystemExit(main())
+    raise SystemExit(main(agent))
 
 
 @click.group("hooks")
