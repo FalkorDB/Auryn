@@ -356,13 +356,28 @@ def test_copilot_gets_its_own_tool_names_and_json(tmp_path):
     assert proc.returncode == 0 and json.loads(proc.stdout) == {"additionalContext": text}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="runs the bash form")
+def _powershell(command, **kw):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True,
+                          timeout=60, **kw)
+
+
 def test_copilots_hooks_succeed_even_when_auryn_is_gone():
     # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
     hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
-        assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
+        proc = (_powershell(entry["powershell"]) if os.name == "nt" else
+                subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30))
+        assert proc.returncode == 0
         assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs PowerShell")
+def test_copilots_powershell_hook_prints_the_note(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    (entry,) = session_hook.copilot_hooks([sys.executable, "-P", "-m", "auryn", "mcp"])["SessionStart"]
+    proc = _powershell(entry["powershell"], input=json.dumps({"cwd": str(repo)}))
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["additionalContext"], proc.stderr
 
 
 @pytest.mark.parametrize("python, starts", [

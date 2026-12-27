@@ -504,7 +504,8 @@ class CopilotAgent(McpConfigAgent):
             data = _read_config(path)
             if not session_hook.remove_from_copilot(data):
                 return
-            if data.get("hooks") or path.is_symlink():  # a link: clean the file it points to, keep both
+            # The user's own settings keep the file. So does a link: clean the file it points to, keep both.
+            if data.get("hooks") or data.keys() - {"version", "hooks"} or path.is_symlink():
                 _write_config(path, data)
             else:
                 path.unlink()
