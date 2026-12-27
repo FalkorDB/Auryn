@@ -496,6 +496,52 @@ def test_related_covers_callers_and_callees(falkordb_connection, graph):
     assert {r["name"] for r in callees["related"]} == {"LogChange"}
 
 
+def test_an_edge_type_the_graph_does_not_have_is_named(falkordb_connection, graph):
+    """`edge_types=["CALL"]` answered an empty list, which reads as "nothing calls it"."""
+    _seed(graph)
+    server = create_server(falkordb_connection, graph.name)
+
+    def related(*types):
+        return _call_tool(server, "related", {"node_id": "b", "edge_types": list(types)}).structured_content
+
+    typo = related("CALL")
+    assert typo["total"] == 0
+    assert typo["hint"].startswith("no CALL edges in this graph; it has: ") and "CALLS" in typo["hint"]
+    part = related("CALLS", "OVERRIDES")  # found what there is, and says what there isn't
+    assert part["total"] == 1 and part["hint"].startswith("no OVERRIDES edges in this graph")
+    assert "hint" not in related("CALLS")
+
+    def path(kind):
+        return _call_tool(server, "path_between", {"from_id": "a", "to_id": "b", "edge_types": [kind]}).structured_content
+
+    assert (path("CALL")["found"], path("CALL")["hint"]) == (False, typo["hint"])
+    assert path("CALLS")["found"] and "hint" not in path("CALLS")
+
+
+def test_an_edge_type_past_the_servers_result_cap_is_not_called_absent(falkordb_connection, graph):
+    """Review (#1259): RESULTSET_SIZE cuts the list of types too, so one the graph has was called absent."""
+    _seed(graph)
+    types = ["CALLS", *(f"T{i}" for i in range(40))]
+    for t in types[1:]:
+        graph.query(f"MATCH (n {{id: 'b'}}) CREATE (n)-[:{t}]->(n)")
+    server = create_server(falkordb_connection, graph.name)
+    graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 20)  # the client reads its labels under it too
+    try:
+        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t]}).structured_content
+               for t in [*types, "CALL"]}
+    finally:
+        graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
+    assert [t for t in got if "hint" in got[t]] == ["CALL"]
+    assert set(types) <= set(got["CALL"]["hint"].split("it has: ")[1].split(", "))
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_related_refuses_a_limit_that_lists_nothing(falkordb_connection, graph, limit):
+    _seed(graph)
+    res = _call_tool(create_server(falkordb_connection, graph.name), "related", {"node_id": "b", "limit": limit})
+    assert res.is_error and "limit must be a positive integer" in res.content[0].text
+
+
 def test_get_entities_hydrates_ids(falkordb_connection, graph):
     # The hydrate step after a traversal returns ids: whole records for a list of ids, a chosen-fields
     # subset, and unknown ids reported in `missing` (input order preserved).
