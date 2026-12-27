@@ -939,6 +939,16 @@ def test_copilot_keeps_the_users_hooks_in_our_file(tmp_path, monkeypatch):
     assert json.loads(path.read_text()) == theirs
 
 
+def test_copilot_uninstall_keeps_the_users_other_settings_in_our_file(tmp_path, monkeypatch):
+    cp = _copilot(tmp_path, monkeypatch)
+    path = tmp_path / ".copilot" / "hooks" / "auryn.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"disableAllHooks": False}))
+    cp.deregister(cp.register(["/py", "-m", "auryn", "mcp"]))
+    kept = json.loads(path.read_text())
+    assert kept["disableAllHooks"] is False and not kept["hooks"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privilege on Windows (os.symlink raises)")
 def test_copilot_uninstall_cleans_the_file_a_linked_hooks_file_points_to(tmp_path, monkeypatch):
     cp = _copilot(tmp_path, monkeypatch)

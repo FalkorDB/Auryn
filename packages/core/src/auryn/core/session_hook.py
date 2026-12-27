@@ -285,6 +285,20 @@ def hook_command(server_command: list[str], event_args: tuple[str, ...] = HOOK_A
     return base + list(event_args)
 
 
+def _codex_command(cmd: list[str]) -> str:
+    """`cmd` as one line for the shell Codex runs hooks in. On Windows that is PowerShell, or cmd.exe:
+    both take a plain path as it is, but neither runs one in single quotes, as shlex writes it."""
+    import re
+    import shlex
+
+    if sys.platform != "win32":
+        return shlex.join(cmd)
+    program, *args = cmd
+    if re.search(r"[^\w:\\/.~-]", program):  # a space, say: PowerShell's form
+        program = "& '" + program.replace("'", "''") + "'"
+    return " ".join([program, *args])
+
+
 def hook_entries(server_command: list[str], agent: str | None = None) -> dict[str, dict]:
     """The entries `auryn install` adds, keyed by hook event: the SessionStart note, and the
     PreToolUse nudge on the first search (core/nudge_hook.py). `agent="codex"` makes the Codex
@@ -296,13 +310,14 @@ def hook_entries(server_command: list[str], agent: str | None = None) -> dict[st
 
     extra = ("--agent", agent) if agent else ()
     matcher = nudge_hook.CODEX_MATCHER if agent == "codex" else nudge_hook.MATCHER
+    line = _codex_command if agent == "codex" else shlex.join
 
     return {
         HOOK_EVENT: {"hooks": [{"type": "command", "timeout": 10,
-                                "command": shlex.join(hook_command(server_command, HOOK_ARGS + extra))}]},
+                                "command": line(hook_command(server_command, HOOK_ARGS + extra))}]},
         nudge_hook.HOOK_EVENT: {"matcher": matcher,
                                 "hooks": [{"type": "command", "timeout": 5,
-                                           "command": shlex.join(hook_command(
+                                           "command": line(hook_command(
                                                server_command, nudge_hook.HOOK_ARGS + extra))}]},
     }
 
@@ -379,7 +394,7 @@ def _is_our_command(command) -> bool:
     from pathlib import Path
 
     try:
-        toks = shlex.split(str(command).removeprefix(_POWERSHELL))
+        toks = shlex.split(str(command).removeprefix(_POWERSHELL).removeprefix("& "))
     except ValueError:
         return False
     # console-script form: `<.../>auryn hook <event>` as the program + its args.

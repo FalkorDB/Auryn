@@ -356,12 +356,18 @@ def test_copilot_gets_its_own_tool_names_and_json(tmp_path):
     assert proc.returncode == 0 and json.loads(proc.stdout) == {"additionalContext": text}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="runs the bash form")
+def _powershell(command, **kw):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True,
+                          timeout=60, **kw)
+
+
 def test_copilots_hooks_succeed_even_when_auryn_is_gone():
     # Copilot denies the tool call of a PreToolUse command that fails: a stale hook would block searches.
     hooks = session_hook.copilot_hooks(["/no/such dir/python", "-P", "-m", "auryn", "mcp"])
     for (entry,) in hooks.values():
-        assert subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30).returncode == 0
+        proc = (_powershell(entry["powershell"]) if os.name == "nt" else
+                subprocess.run(["bash", "-c", entry["bash"]], capture_output=True, timeout=30))
+        assert proc.returncode == 0
         assert "& '/no/such dir/python' '-P' '-m' 'auryn' 'hook' " in entry["powershell"]
 
 
@@ -403,3 +409,34 @@ def test_the_cursor_commands_are_recognized_as_ours(monkeypatch, platform):
                    for es in data["hooks"].values())
     assert session_hook.remove_flat(data)
     assert data["hooks"] == {"preToolUse": [{"command": "echo auryn hook pre-tool-use"}]}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs PowerShell")
+def test_copilots_powershell_hook_prints_the_note(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    (entry,) = session_hook.copilot_hooks([sys.executable, "-P", "-m", "auryn", "mcp"])["SessionStart"]
+    proc = _powershell(entry["powershell"], input=json.dumps({"cwd": str(repo)}))
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["additionalContext"], proc.stderr
+
+
+@pytest.mark.parametrize("python, starts", [
+    ("C:\\Users\\me\\.venv\\Scripts\\python.exe", "C:\\Users\\me\\.venv\\Scripts\\python.exe -P -m auryn hook "),
+    ("C:\\it's here\\python.exe", "& 'C:\\it''s here\\python.exe' -P -m auryn hook ")])
+def test_codexs_windows_commands_run_in_powershell_and_are_ours(monkeypatch, python, starts):
+    monkeypatch.setattr(session_hook.sys, "platform", "win32")
+    entries = session_hook.hook_entries([python, "-P", "-m", "auryn", "mcp"], agent="codex")
+    assert all(e["hooks"][0]["command"].startswith(starts) for e in entries.values())
+    settings = session_hook.add_to_settings({}, entries)
+    assert session_hook.remove_from_settings(settings) and not settings
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs the Windows shells")
+@pytest.mark.parametrize("shell", ["powershell -NoProfile -Command ", "cmd /C "])
+def test_codexs_commands_start_in_the_windows_shells(tmp_path, shell):
+    repo = _repo(tmp_path / "repo")
+    register_repo(RepoRegistration(local_dir=str(repo.resolve())))
+    entry = session_hook.hook_entries([sys.executable, "-P", "-m", "auryn", "mcp"], agent="codex")["SessionStart"]
+    proc = subprocess.run(shell + entry["hooks"][0]["command"], input=json.dumps({"cwd": str(repo)}),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0 and "auryn" in json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"], proc.stderr
