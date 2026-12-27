@@ -150,7 +150,7 @@ class GraphIndex:
 def resolve(files: list[RawFile], proj_id: str) -> list[GraphNode | GraphEdge]:
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in files}
     scope = _build_scope(files, module_ids, proj_id)  # before _emit_modules: it resolves the registrations
-    items = _emit_modules(files, module_ids, proj_id, scope.module_by_key, scope.registrations)
+    items = _emit_modules(files, module_ids, proj_id, scope.registrations)
     _emit_all(files, scope, items)
     return items
 
@@ -162,12 +162,12 @@ def resolve_incremental(emit_files: list[RawFile], proj_id: str, seed: GraphInde
     verified by the equivalence oracle (tests/ingestors/test_typescript_incremental_equivalence)."""
     module_ids = {rf.path: ids.module_id(proj_id, rf.path) for rf in emit_files}
     scope = _build_scope(emit_files, module_ids, proj_id, seed)  # before _emit_modules (resolves registrations)
-    items = _emit_modules(emit_files, module_ids, proj_id, scope.module_by_key, scope.registrations)
+    items = _emit_modules(emit_files, module_ids, proj_id, scope.registrations)
     _emit_all(emit_files, scope, items)
     return items
 
 
-def _emit_modules(files, module_ids, proj_id, module_by_key, registrations=None) -> list:
+def _emit_modules(files, module_ids, proj_id, registrations=None) -> list:
     regs = registrations or {}
     items: list[GraphNode | GraphEdge] = []
     for rf in files:
@@ -176,10 +176,10 @@ def _emit_modules(files, module_ids, proj_id, module_by_key, registrations=None)
         items.append(GraphNode("Module", {"id": mid}, {
             "path": norm, "name": posixpath.basename(norm),
             "dialect": rf.dialect, "is_declaration": rf.is_declaration,
-            # For a resync: which modules declare globals (_visible), and the imports no module here answers,
-            # whose meaning a module added or removed elsewhere can change (relinked_importers)
-            "_is_script": rf.is_script or None,
-            "_unlinked_imports": _unlinked_imports(rf, module_by_key),
+            # For a resync: which modules declare globals (_visible), and the imports whose meaning a module
+            # added or removed elsewhere can change (relinked_importers)
+            "_is_script": rf.is_script,
+            "_import_specs": _import_specs(rf),
             # Handlers this module WIRES via a registration call (`addService(desc, {m: fn})`), each resolved
             # to the handler's id: `["<label>\x1f<id>\x1f<binding>\x1f<descriptor>"]`. Lives on the registrar
             # (re-emitted) side so an incremental resync re-derives it; a gRPC/HTTP/event seam reads it with
@@ -380,7 +380,7 @@ def emit_streaming(plan: StreamPlan, load_fn, proj_id: str):
         rf = load_fn(sha)
         rf.path = path
         scope.callables = []
-        buf = _emit_modules([rf], scope.module_ids, proj_id, scope.module_by_key, scope.registrations)
+        buf = _emit_modules([rf], scope.module_ids, proj_id, scope.registrations)
         _emit_classes([rf], scope, buf)
         _emit_interfaces([rf], scope, buf)
         _emit_enums([rf], scope, buf)
@@ -886,7 +886,8 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, file: _Fi
             return None
         hit = _function_hit(call.name, scope, file, ctx, call.bound)
         return ("Function", hit, {}) if hit is not None else None
-    rtype = receiver_types.get(call.receiver)
+    # a callback's own `x` hasn't the type of the parameter `x` it hides
+    rtype = receiver_types.get(call.receiver) if not call.receiver_rebound else None
     typed = call.receiver == "this"
     if rtype is not None:
         cid = _class_hit(rtype, scope, file, ctx, None)
@@ -897,6 +898,12 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, file: _Fi
             typed = True  # the project's own class: an inherited method, never a built-in's
         elif scope.type_index.get(rtype, ("",))[0] == "Interface" or _from_package(file.names.get(rtype), file, scope):
             return None  # an interface's method or a package's, not the class method that shares its name
+    elif not typed and (cid := _receiver_class(call, scope, file, ctx)) is not None:
+        this_kind = True  # `Store.get(k)`: a static method, its own or an inherited one
+        hit = _method_of(scope, cid, call.name, True)
+        if hit is not None:
+            return ("Method", hit, {})
+        typed = True
     elif not typed:
         bound = call.bound or file.names.get(call.receiver)
         spec = _namespace_of(call, file)
@@ -913,6 +920,13 @@ def _resolve_call(call, receiver_types: dict[str, str], scope: _Scope, file: _Fi
     if hit is not None and (this_kind is None or _is_static_method(scope, hit) == this_kind):
         return ("Method", hit, {})
     return None
+
+
+def _receiver_class(call, scope: _Scope, file: _File, ctx) -> str | None:
+    """The project class the receiver of `Store.get(k)` names, or None for any other value."""
+    if call.bound == LOCAL or (call.bound or file.names.get(call.receiver) or LOCAL)[1] == NAMESPACE:
+        return None
+    return _class_hit(call.receiver, scope, file, ctx, call.bound)
 
 
 def _namespace_of(call, file: _File) -> str | None:
@@ -976,7 +990,7 @@ def _resolve_jsx(call, scope: _Scope, file: _File, ctx=None):
     `render`: SCIP reports the tag as the class symbol (above), so `_emit_calls` flags that edge deep-blind."""
     if call.receiver is not None:
         return None
-    local = _ns_lookup(scope, ctx, call.name, ("Function", "Class"))
+    local = _ns_lookup(scope, ctx, call.name, ("Function", "Class")) if call.bound is None else None
     if local is not None:  # an enclosing namespace declares the tag: it decides alone
         if len(local) != 1:
             return None
@@ -1056,7 +1070,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     `file`, as JS scoping reads it. `bound` is what it is bound to inside the callable (RawCall.bound).
 
     - a parameter, a variable or a nested function: none;
-    - declared in the file itself: that one;
+    - declared in the file itself: that one (unless `var build = require(..)` assigns the name after it);
     - imported or `require`d: the module's own declaration, else -- a barrel's re-export, or a module the
       resolver can't locate (a tsconfig alias, a workspace package) -- every project declaration of the name.
       A package's export (`_is_package`): none;
@@ -1066,10 +1080,11 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
         return [(k, i) for k in kinds for i in tables[k].get(n, ())]
 
     if bound is None:
-        own = [(k, i) for k, i in named(name) if _in_module(i, file.mid)]
-        if own:
-            return own
         bound = file.names.get(name)
+        if bound is None or bound == LOCAL:
+            own = [(k, i) for k, i in named(name) if _in_module(i, file.mid)]
+            if own:
+                return own
         if bound is None:
             return [(k, i) for k, i in named(name) if _module_of(i, k, name) in scope.scripts]
     if bound == LOCAL:
@@ -1118,21 +1133,21 @@ def _is_package(spec: str, scope: _Scope) -> bool:
     return scope.packages[spec]
 
 
-def _unlinked_imports(rf: RawFile, module_by_key: dict[str, str]) -> list[str] | None:
-    """The specifiers `rf` imports or requires that name no module of the project, sorted, or None."""
+def _import_specs(rf: RawFile) -> list[str] | None:
+    """The specifiers `rf` imports or requires, but for those only an alias of the project can have, sorted."""
     calls = [*rf.module_calls, *(c for f in rf.functions for c in f.calls),
              *(c for cl in rf.classes for m in cl.methods for c in m.calls)]
     specs = {imp.module for imp in rf.imports} | {spec for spec, _name in rf.names.values()}
     specs |= {c.bound[0] for c in calls if c.bound}
-    return sorted(spec for spec in specs if spec and not spec.startswith(_ALIAS_HEADS)
-                  and _resolve_import(spec, rf.path, module_by_key) is None) or None
+    return sorted(spec for spec in specs if spec and not spec.startswith(_ALIAS_HEADS)) or None
 
 
 def relinked_importers(importers, before: set[str], after: set[str], proj_id: str) -> set[str]:
-    """The Module ids among `importers` -- (id, path, `_unlinked_imports`) -- with an import that means something
-    else once the project's module paths go from `before` to `after`: a relative path that now leads to a
-    module, or a package that turns into one of the project's own (or stops being one)."""
-    added = {_np(p): p for p in after - before}
+    """The Module ids among `importers` -- (id, path, `_import_specs`) -- with an import that means something
+    else once the project's module paths go from `before` to `after`: a relative path that leads to another
+    module (`./b` to a new `b.ts` rather than `b.js`) or to none, or a package that turns into one of the
+    project's own (or stops being one)."""
+    old_paths, new_paths = {_np(p) for p in before}, {_np(p) for p in after}
     old, new = _ProjectPaths(before, proj_id), _ProjectPaths(after, proj_id)
     flips: dict[str, bool] = {}
 
@@ -1141,8 +1156,14 @@ def relinked_importers(importers, before: set[str], after: set[str], proj_id: st
             flips[spec] = old.may_name(spec) != new.may_name(spec)
         return flips[spec]
 
-    return {mid for mid, path, specs in importers if any(
-        _resolve_import(s, path, added) is not None if s.startswith(".") else flipped(s) for s in specs)}
+    def moved(spec: str, path: str) -> bool:
+        for candidate in _import_candidates(spec, path):
+            if candidate in old_paths or candidate in new_paths:  # the first that exists is the module
+                return (candidate in old_paths) != (candidate in new_paths)
+        return False
+
+    return {mid for mid, path, specs in importers
+            if any(moved(s, path) if s.startswith(".") else flipped(s) for s in specs)}
 
 
 class _ProjectPaths:
@@ -1258,16 +1279,22 @@ def _resolve_import(specifier: str, from_path: str, module_by_key: dict[str, str
     node_modules."""
     if not specifier.startswith("."):
         return None
-    base_dir = posixpath.dirname(_np(from_path))
-    target = _np(posixpath.join(base_dir, specifier))
-    # exact (specifier already carried an extension), then extension probes, then index files
-    stem, ext = posixpath.splitext(target)
-    for cand in (target, *(stem + e for e in _JS_TO_TS.get(ext, ())), *(target + e for e in _RESOLVE_EXTS),
-                 *(_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)):
-        hit = module_by_key.get(cand)
+    for candidate in _import_candidates(specifier, from_path):
+        hit = module_by_key.get(candidate)
         if hit is not None:
             return hit
     return None
+
+
+def _import_candidates(specifier: str, from_path: str):
+    """The paths a relative specifier can stand for, the preferred one first."""
+    target = _np(posixpath.join(posixpath.dirname(_np(from_path)), specifier))
+    # exact (specifier already carried an extension), then extension probes, then index files
+    stem, ext = posixpath.splitext(target)
+    yield target
+    yield from (stem + e for e in _JS_TO_TS.get(ext, ()))
+    yield from (target + e for e in _RESOLVE_EXTS)
+    yield from (_np(posixpath.join(target, "index" + e)) for e in _RESOLVE_EXTS)
 
 
 # -- helpers ------------------------------------------------------------------------------

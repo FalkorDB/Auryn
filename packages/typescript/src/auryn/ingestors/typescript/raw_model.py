@@ -70,6 +70,8 @@ class RawCall:
     """What the called name -- the receiver, for `x.m()` -- is bound to inside the callable: a module's export,
     or scopes.LOCAL for a parameter, a variable or a nested function. None: nothing there declares it, so the
     module's own names (`RawFile.names`) decide. See scopes.py."""
+    receiver_rebound: bool = False
+    """`x` in `x.m()` is declared inside the callable's body (a callback's parameter): not the callable's own."""
 
 
 @dataclass

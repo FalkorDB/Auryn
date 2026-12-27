@@ -9,7 +9,10 @@ A name's meaning (a "binding") is a pair:
 - `LOCAL` for any other value: a parameter, a variable, a function or class nested in another function.
 
 A module-level function, or one directly in a namespace, is a graph node resolution finds by its id, so it
-gets no binding here. Everything is per file: no other file is read."""
+gets no binding here. Everything is per file: no other file is read.
+
+A tree-sitter node keeps every child read through it alive, so nothing here holds on to one past its use: a
+file's nodes, all at once, take far more memory than its source."""
 
 from __future__ import annotations
 
@@ -21,11 +24,12 @@ _FUNCTIONS = {"function_declaration", "generator_function_declaration", "functio
 _FUNCTION_VALUES = {"function_expression", "arrow_function"}
 _NAMESPACES = {"internal_module", "module"}
 _VARIABLES = {"lexical_declaration", "variable_declaration"}
-# Declarations of one named value (`function_declaration` and classes are handled apart: they can be nodes)
-_NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "internal_module", "module", "import_alias"}
+# Declarations of one named value (`function_declaration` and classes are handled apart: they can be nodes; a
+# namespace can't be called, and one merged with a function or a class shares its name)
+_NAMED_VALUES = {"generator_function_declaration", "enum_declaration", "import_alias"}
 _CLASSES = {"class_declaration", "abstract_class_declaration"}
-SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_case", "switch_default", "for_statement", "for_in_statement",
-                            "catch_clause"}
+SCOPE_NODES = _FUNCTIONS | {"statement_block", "switch_body", "for_statement", "for_in_statement",
+                            "catch_clause", "class"}
 """Node types that can open a scope (FileScopes.enter)."""
 
 
@@ -33,37 +37,44 @@ class FileScopes:
     """The bindings of one parsed file. A scope is a link `[node, enclosing scope, names]` (`enter`), its names
     read on the first lookup; None is the module."""
 
-    def __init__(self, root, text):
+    def __init__(self, tree, text, on_declarator):
+        """`on_declarator` is called with every `variable_declarator` node: the scan here is the parser's one
+        walk of the whole tree."""
         self._text = text
-        self._vars: dict[int, list] = {}  # function or namespace body node id (0: the module) -> its `var`s
-        self.declarators: list = []  # every `variable_declarator` node of the file
-        self.is_script = self._scan(root)
+        # function or namespace body node id (0: the module) -> the names of the `var`s hoisted to it
+        self._vars: dict[int, dict] = {}
+        self.is_script = self._scan(tree, on_declarator)
         """Whether the file is a plain script: no import, export or `require`, so what it declares at the top
         level is global and any other file may call it without importing it."""
-        self.module_names = self._block(root, holds_nodes=True)
-        for decl in self._vars.get(0, ()):
-            at_top = decl.parent == root or (decl.parent.type == "export_statement" and decl.parent.parent == root)
-            self._variables(decl, self.module_names, holds_nodes=at_top)
+        self.module_names = {**self._block(tree.root_node, holds_nodes=True), **self._vars.get(0, {})}
 
-    def _scan(self, root) -> bool:
-        """Group every `var` under the function it is hoisted to; True when nothing makes the file a module.
-        The parser's one walk of the whole tree, so it also collects `declarators`."""
-        script = not any(c.type in ("import_statement", "export_statement") for c in root.children)
+    def _scan(self, tree, on_declarator) -> bool:
+        """Bind every `var` in the function it is hoisted to; True when nothing makes the file a module."""
+        script = not any(c.type in ("import_statement", "export_statement") for c in tree.root_node.children)
         owner = 0
-        stack: list = [root]  # nodes, and (owner,) where a function's subtree ends
+        body = tree.root_node.id  # where a `var` can hold a graph node: directly in the module or a namespace
+        stack: list = [tree.root_node]  # nodes, and (owner, body) where a function's subtree ends
         while stack:
             node = stack.pop()
             if type(node) is tuple:
-                owner = node[0]
+                owner, body = node
                 continue
             kind = node.type
             if kind == "variable_declarator":
-                self.declarators.append(node)
+                on_declarator(node)
             elif kind == "variable_declaration":
-                self._vars.setdefault(owner, []).append(node)
-            elif kind in _FUNCTIONS or (kind == "statement_block" and node.parent.type in _NAMESPACES):
-                stack.append((owner,))
-                owner = node.id
+                outer = node.parent if node.parent.type != "export_statement" else node.parent.parent
+                self._variables(node, self._vars.setdefault(owner, {}), holds_nodes=outer.id == body)
+            elif kind == "for_in_statement":
+                keyword = node.child_by_field_name("kind")
+                if keyword is not None and keyword.type == "var":
+                    self._pattern(node.child_by_field_name("left"), None, self._vars.setdefault(owner, {}))
+            elif kind in _FUNCTIONS:
+                stack.append((owner, body))
+                owner, body = node.id, None
+            elif kind == "statement_block" and node.parent.type in _NAMESPACES:
+                stack.append((owner, body))
+                owner = body = node.id
             elif script and (_required(node, self._text) is not None or (kind == "member_expression" and self._text(
                     node.child_by_field_name("object")) in ("exports", "module"))):
                 script = False
@@ -86,31 +97,43 @@ class FileScopes:
             scope = scope[1]
         return None
 
+    def is_inner(self, scope, outer, name: str) -> bool:
+        """Whether `name` is declared between `scope` and the enclosing `outer`, so hides what it is there."""
+        while scope is not outer:
+            if name in scope[2]:  # read by the `lookup` that found it
+                return True
+            scope = scope[1]
+        return False
+
     def _names(self, node) -> dict:
         """The names the scope `node` opens declares."""
         kind = node.type
         names: dict = {}
         if kind in _FUNCTIONS:
-            if kind in ("function_expression", "generator_function"):
-                self._pattern(node.child_by_field_name("name"), None, names)
+            own = node.child_by_field_name("name") if kind in ("function_expression", "generator_function") else None
+            # `const run = function run() {..}`: the variable's name, so what that name is outside (a graph node?)
+            if own is not None and not (node.parent.type == "variable_declarator" and self._text(own) == self._text(
+                    node.parent.child_by_field_name("name"))):
+                self._pattern(own, None, names)
             self._pattern(node.child_by_field_name("parameter"), None, names)  # `x => ...`
             params = node.child_by_field_name("parameters")
             for p in params.named_children if params is not None else ():
                 self._pattern(p.child_by_field_name("pattern"), None, names)
-            for decl in self._vars.get(node.id, ()):
-                self._variables(decl, names)
+            names.update(self._vars.get(node.id, ()))
         elif kind == "statement_block":
             names = self._block(node, holds_nodes=node.parent is not None and node.parent.type in _NAMESPACES)
-            for decl in self._vars.get(node.id, ()):
-                self._variables(decl, names, holds_nodes=True)
-        elif kind in ("switch_case", "switch_default"):
-            names = self._block(node)
+            names.update(self._vars.get(node.id, ()))
+        elif kind == "switch_body":  # its cases share one scope
+            for case in node.named_children:
+                names.update(self._block(case))
         elif kind == "for_statement":
             init = node.child_by_field_name("initializer")
             if init is not None and init.type in _VARIABLES:
                 self._variables(init, names)
         elif kind == "for_in_statement":
             self._pattern(node.child_by_field_name("left"), None, names)
+        elif kind == "class":  # a class expression: its own name, inside it
+            self._pattern(node.child_by_field_name("name"), None, names)
         elif kind == "catch_clause":
             self._pattern(node.child_by_field_name("parameter"), None, names)
         return names
@@ -158,7 +181,7 @@ class FileScopes:
             for c in node.named_children:
                 target = c.child_by_field_name("left") if c.type == "object_assignment_pattern" else c
                 if target is not None and target.type == "pair_pattern":
-                    key = self._text(target.child_by_field_name("key"))
+                    key = self._text(target.child_by_field_name("key")).strip("\"'")
                     part = (source[0], key) if source is not None and source[1] == WHOLE else None
                     self._pattern(target.child_by_field_name("value"), part, names)
                 else:
@@ -184,7 +207,7 @@ class FileScopes:
             elif c.type == "named_imports":
                 for s in c.named_children:
                     if s.type == "import_specifier":
-                        exported = self._text(s.child_by_field_name("name"))
+                        exported = self._text(s.child_by_field_name("name")).strip("\"'")
                         names[self._text(s.child_by_field_name("alias") or s.child_by_field_name("name"))] = (
                             spec, exported)
 

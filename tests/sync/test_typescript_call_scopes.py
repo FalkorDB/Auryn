@@ -3,12 +3,15 @@ or method that happens to have that name."""
 
 import pytest
 
-from ._helpers import GitRepo, walk_and_assert
+from auryn.core.graph_client import GraphWriter
+
+from ._helpers import GitRepo, drop, fresh_graph, ingest_repo, walk_and_assert
 
 _BUILD = "export function build(d: number) { return d; }\n"
 _JS_BUILD = "function build(d) { return d; }\nmodule.exports = { build };\n"
 _STORE = ("export class Store {\n  get(key: string, fallback: number) {}\n  trim() {}\n  parse(s: string) {}\n"
-          "  body(x: number) {}\n  frob(a: number, b?: number) {}\n  static make() {}\n}\n")
+          "  body(x: number) {}\n  frob(a: number, b?: number) {}\n  static make() {}\n"
+          "  static has(k: string) {}\n}\n")
 
 
 def _calls(graph) -> set[tuple[str, str]]:
@@ -19,8 +22,13 @@ def _calls(graph) -> set[tuple[str, str]]:
 def _check(connection, tmp_path, files, expected, project="app"):
     repo = GitRepo.init(tmp_path / "repo")
     refs = [repo.write(files).commit("one"), repo.write({"other.ts": "export const z = 1;\n"}).commit("two")]
-    walk_and_assert(connection, repo, tmp_path / "cache", refs, project=project, label="TS scopes",
-                    check_hop=lambda graph, _ref: _assert_calls(graph, expected))
+    _assert_ran(walk_and_assert(connection, repo, tmp_path / "cache", refs, project=project, label="TS scopes",
+                                check_hop=lambda graph, _ref: _assert_calls(graph, expected)))
+
+
+def _assert_ran(reports) -> None:
+    """An ingest that failed has no wrong links either."""
+    assert [lang.error for report in reports for lang in report.languages] == [None] * len(reports)
 
 
 def _assert_calls(graph, expected) -> None:
@@ -40,9 +48,14 @@ def _assert_calls(graph, expected) -> None:
     'export function go() { build(1); }\n',  # a global: no other module's function is in scope
     'export function go(a: any) { a.b.build(1); a().build(2); a[0].build(3); }\n',
     'import tools from "esbuild";\nexport function go() { tools.build(1); }\n',
+    # a switch's cases share one scope, and a loop header's `var` is the function's
+    'import { build } from "./tools";\nexport function go(n: number) {\n'
+    '  switch (n) { case 0: const build = pick(); case 1: build(1); }\n}\n',
+    'import { build } from "./tools";\nexport function go() { for (var build of all) {} build(1); }\n',
+    'import { Tool } from "./tools";\nexport function go() { return class Tool { x = new Tool(); }; }\n',
 ])
 def test_a_name_that_means_something_else_is_not_linked(tmp_path, falkordb_connection, caller):
-    _check(falkordb_connection, tmp_path, {"a.ts": caller, "tools.ts": _BUILD}, set())
+    _check(falkordb_connection, tmp_path, {"a.ts": caller, "tools.ts": _BUILD + "export class Tool { constructor() {} }\n"}, set())
 
 
 @pytest.mark.parametrize("caller", [
@@ -50,6 +63,8 @@ def test_a_name_that_means_something_else_is_not_linked(tmp_path, falkordb_conne
     'const { bundle: build } = require("esbuild");\nfunction go() { build({}); }\nmodule.exports = go;\n',
     'const build = require("esbuild").build;\nfunction go() { build({}); }\nmodule.exports = go;\n',
     'function go() { const { build } = require("esbuild"); build({}); }\nmodule.exports = go;\n',
+    # the `var` is assigned after the hoisted function
+    'function build() {}\nvar build = require("esbuild").build;\nfunction go() { build({}); }\nmodule.exports = go;\n',
 ])
 def test_a_required_package_is_not_linked(tmp_path, falkordb_connection, caller):
     _check(falkordb_connection, tmp_path, {"a.js": caller, "b.js": _JS_BUILD}, set())
@@ -58,6 +73,8 @@ def test_a_required_package_is_not_linked(tmp_path, falkordb_connection, caller)
 @pytest.mark.parametrize("files, target", [
     ({"a.ts": 'import { build } from "./b";\nexport function go() { build(1); }\n'}, "b.ts"),
     ({"a.ts": 'import { build as b } from "./b.js";\nexport function go() { b(1); }\n'}, "b.ts"),
+    ({"a.ts": 'import { "build" as b } from "./b";\nexport function go() { b(1); }\n'}, "b.ts"),
+    ({"a.js": 'const { "build": b } = require("./b");\nfunction go() { b(1); }\nmodule.exports = go;\n'}, "b.ts"),
     ({"a.ts": 'import * as tools from "./b";\nexport function go() { tools.build(1); }\n'}, "b.ts"),
     ({"a.ts": 'export async function go() { const { build } = await import("./b"); build(1); }\n'}, "b.ts"),
     ({"a.ts": 'import tools = require("./b");\nexport function go() { tools.build(1); }\n'}, "b.ts"),
@@ -65,6 +82,10 @@ def test_a_required_package_is_not_linked(tmp_path, falkordb_connection, caller)
       "all.ts": 'export * from "./b";\n'}, "b.ts"),  # through a barrel
     # its own function, though another module has one of that name
     ({"a.ts": "export function go() { build(1); }\nfunction build(d: number) {}\n"}, "a.ts"),
+    ({"a.js": "function build(d) {}\nvar build;\nfunction go() { build(1); }\nmodule.exports = go;\n"}, "a.js"),
+    # after a loop whose own `build` ended with it
+    ({"a.ts": 'import { build } from "./b";\nexport function go() { for (const build of all) {} build(1); }\n'},
+     "b.ts"),
     # the module it names, though another one has the function too
     ({"a.ts": 'import { build } from "./b";\nexport function go() { build(1); }\n', "c.ts": _BUILD}, "b.ts"),
 ])
@@ -111,15 +132,53 @@ def test_an_unknown_receiver_is_not_linked_to_a_built_ins_name_or_an_unfit_metho
     ("x", "x.get('k', 1)", "get(key,fallback)"),  # no built-in `get` takes two arguments
     ("x", "x.parse(1)", "parse(s)"), ("x", "x.frob(1)", "frob(a,b)"), ("x", "x.frob(...x)", "frob(a,b)"),
     ("x: Store", "x.trim()", "trim()"), ("x", "Store.make()", "make()"),
+    ("x", "Store.has(1)", "has(k)"),  # the class's static method, though it is a built-in's name
 ])
 def test_a_method_call_that_fits_is_linked(tmp_path, falkordb_connection, receiver, call, method):
     caller = f'import {{ Store }} from "./s";\nexport function go({receiver}) {{ {call}; }}\n'
     _check(falkordb_connection, tmp_path, {"a.ts": caller, "s.ts": _STORE}, {("go", f"s.ts.class.Store.method.{method}")})
 
 
+@pytest.mark.parametrize("caller, expected", [
+    ("class Map { static get(k) {} }\nexport function go(k) { Map.get(k); }\n", {("go", "a.ts.class.Map.method.get(k)")}),
+    ('import { Map } from "immutable";\nexport function go(k) { Map.get(k); }\n', set()),
+    ("export function go(k, Store) { Store.has(k); }\n", set()),
+    # an instance method is no answer for a call on the class
+    ('import { Store } from "./s";\nexport function go(k) { Store.frob(k); }\n', set()),
+    ('import * as Store from "./s";\nexport function go(k) { Store.has(k); }\n', set()),
+])
+def test_a_class_receiver_means_that_class(tmp_path, falkordb_connection, caller, expected):
+    _check(falkordb_connection, tmp_path, {"a.ts": caller, "s.ts": _STORE}, expected)
+
+
+def test_a_function_expressions_own_name_is_the_function(tmp_path, falkordb_connection):
+    files = {"a.ts": "export const run = function run() { run(); };\n"
+                     "export function go() { const build = function build() { build(); }; build(); }\n", "b.ts": _BUILD}
+    _check(falkordb_connection, tmp_path, files, {("run", "a.ts.func.run()")})
+
+
+def test_a_parameter_hides_the_namespaces_component(tmp_path, falkordb_connection):
+    files = {"a.tsx": "namespace N {\n  export function Card() {}\n  export function Page(Card: any) { return <Card />; }\n"
+                      "  export function Own() { return <Card />; }\n}\n"}
+    _check(falkordb_connection, tmp_path, files, {("Own", "a.tsx.func.N.Card()")})
+
+
+@pytest.mark.parametrize("suffix", ["mjs", "cjs", "mts", "cts"])
+def test_a_file_named_as_a_module_declares_no_globals(tmp_path, falkordb_connection, suffix):
+    _check(falkordb_connection, tmp_path, {"a.js": "function go() { build(1); }\n",
+                                           f"b.{suffix}": "function build(d) {}\n"}, set())
+
+
 def test_an_interface_receiver_is_not_linked_to_another_class(tmp_path, falkordb_connection):
     files = {"a.ts": "interface Ctx { frob(a: number): void }\nexport function go(x: Ctx) { x.frob(1); }\n", "s.ts": _STORE}
     _check(falkordb_connection, tmp_path, files, set())
+
+
+def test_a_callbacks_parameter_has_not_the_outer_ones_type(tmp_path, falkordb_connection):
+    caller = ("export function go(x: Store, y: Store) {\n  all.map((x: Item) => { x.trim(); y.make(); });\n"
+              "  { const y = 1; y.frob(1, 2, 3); }\n}\nexport function own(x: Store) { all.map(() => x.trim()); }\n")
+    _check(falkordb_connection, tmp_path, {"a.ts": 'import { Store } from "./s";\n' + caller, "s.ts": _STORE},
+           {("go", "s.ts.class.Store.method.make()"), ("own", "s.ts.class.Store.method.trim()")})
 
 
 def test_a_librarys_class_or_component_is_not_the_projects(tmp_path, falkordb_connection):
@@ -151,3 +210,33 @@ def test_a_module_that_appears_or_goes_relinks_its_importers(tmp_path, falkordb_
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
                     label="TS relink", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref]))
+
+
+@pytest.mark.parametrize("caller", [
+    'import { build } from "./b";\nexport function go() { build(1); }\n',
+    'const { build } = require("./b");\nfunction go() { build(1); }\nmodule.exports = go;\n',
+])
+def test_a_module_that_an_import_now_prefers_relinks_it(tmp_path, falkordb_connection, caller):
+    # `./b` means `b.js` until `b.ts` exists: a barrel, so which `build` it re-exports is ambiguous by name.
+    repo = GitRepo.init(tmp_path / "repo")
+    linked = {("go", "b.js.func.build(d)")}
+    refs = {repo.write({"a.js": caller, "b.js": "export function build(d) {}\n", "c.ts": _BUILD}).commit("js"): linked}
+    refs[repo.write({"b.ts": 'export * from "./c";\n'}).commit("ts")] = set()
+    js, ts = refs
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [js, ts, js, ts], project="app",
+                    label="TS preferred module", check_hop=lambda graph, ref: _assert_calls(graph, refs[ref]))
+
+
+def test_a_graph_that_does_not_know_which_files_are_scripts_keeps_their_links(tmp_path, falkordb_connection):
+    # Regression: a graph written before Module._is_script would lose `go -> build` when only `a.js` changed.
+    repo = GitRepo.init(tmp_path / "repo")
+    first = repo.write({"a.js": "function go() { build(1); }\n", "b.js": "function build(d) {}\n"}).commit("one")
+    second = repo.write({"a.js": "function go() { build(2); }\n"}).commit("two")
+    graph = fresh_graph(falkordb_connection, "old")
+    try:
+        ingest_repo(GraphWriter(graph), repo, first, tmp_path / "cache", "app")
+        graph.query("MATCH (m:Module) SET m._is_script = NULL, m._import_specs = NULL")
+        _assert_ran([ingest_repo(GraphWriter(graph), repo, second, tmp_path / "cache", "app")])
+        _assert_calls(graph, {("go", "b.js.func.build(d)")})
+    finally:
+        drop(graph)
