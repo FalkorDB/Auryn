@@ -434,12 +434,15 @@ def test_a_changed_decorator_beside_a_new_test_selects_the_module(monkeypatch, g
     # a new test above one with the same decorator and body: a diff aligns its lines with the old one's
     ("import pytest\n\n\n@pytest.mark.a\ndef test_x():\n    pass\n",
      "import pytest\n\n\n@pytest.mark.a\ndef test_y():\n    pass\n\n\n@pytest.mark.a\ndef test_x():\n    pass\n", True),
-    # a line edited in place beside it: a change to that line, not to the new test
-    ("import pytest\n\nX = 1\n", "import pytest\n\nX = 2\n\n\ndef test_y():\n    pass\n", True),
+    # old lines edited beside it: which of them it replaces, no line count tells (a renamed helper
+    # beside a test whose last line grew by as many lines)
+    ("import pytest\n\nX = 1\n", "import pytest\n\nX = 2\n\n\ndef test_y():\n    pass\n", False),
+    ("import pytest\n\n\ndef test_a():\n    assert 1\n\n\ndef _old(x):\n    return x\n",
+     "import pytest\n\n\ndef test_a():\n    assert 1\n    assert 2\n    assert 3\n\n\ndef test_y():\n    pass\n", False),
     # old lines deleted beside it: replaced by it
     ("import pytest\n\nX = 1\nY = 2\n", "import pytest\n\n\ndef test_y():\n    pass\n", False),
     ("import pytest\n\nX = 1\nY = 2\n", "import pytest\n\nZ = 3\n\n\ndef test_y():\n    pass\n", False),
-], ids=["same-neighbour", "edited-beside", "deleted-beside", "fewer-lines-beside"])
+], ids=["same-neighbour", "edited-beside", "renamed-helper-beside-grown-test", "deleted-beside", "fewer-lines-beside"])
 def test_a_new_definition_is_its_own_however_the_diff_aligns(tmp_path, old, new, own):
     for side, text in (("old", old), ("new", new)):
         (tmp_path / side / "tests").mkdir(parents=True)

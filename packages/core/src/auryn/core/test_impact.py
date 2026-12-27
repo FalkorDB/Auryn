@@ -3128,7 +3128,7 @@ def _touches_module_state(expr, own: set[str], builtin_names: set[str], pytest_n
 
 def _replacing_definitions(old_text: str, new_text: str, spans: list[tuple[str, int, int]]) -> set[str]:
     """Of the new side's new definitions (`spans`: qualified name, first line -- its first decorator's
-    --, last line), those beside old lines the change removed: a definition that replaces old lines (a
+    --, last line), those beside old lines the change removed or edited: a definition that replaces old lines (a
     renamed helper, a statement turned into a test) is a change to what was there, whose tests must
     run. Decided without the definitions: the new side with their lines taken out is compared with
     the old side, blank lines aside, so how a diff aligns the lines they add (a new test above one
@@ -3151,9 +3151,9 @@ def _replacing_definitions(old_text: str, new_text: str, spans: list[tuple[str, 
     out: set[str] = set()
     matcher = difflib.SequenceMatcher(None, old_lines, [line for _, line in rest], autojunk=False)
     for op, i1, i2, j1, j2 in matcher.get_opcodes():
-        # old lines removed between gaps j1 and j2 (a line edited in place is a change to its new
-        # text, reported on its own; more lines than replace them is a removal too)
-        if op == "delete" or (op == "replace" and i2 - i1 > j2 - j1):
+        # old lines removed or replaced between gaps j1 and j2: which of them the new lines replace,
+        # and which are gone (a renamed helper), no line count tells
+        if op in ("delete", "replace"):
             out |= {qualname for (qualname, _, _), g in zip(spans, gaps) if j1 <= g <= j2}
     return out
 
