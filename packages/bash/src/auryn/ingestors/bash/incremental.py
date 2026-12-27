@@ -75,7 +75,8 @@ def _bash_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, remove
       use is the standard closure's: its callers point at it.)
     * A `source` line is matched against the whole file list, and every way it can match keeps its last
       path segment. So a file added or removed can change what each `source` of that basename means:
-      it can satisfy an external one, be a better match, or make a lone basename match ambiguous."""
+      it can satisfy an external one, be a better match, or make a lone basename match ambiguous.
+      A `source` that matched its own file left no edge, so files of that basename are included."""
     lo, hi = _range(proj_id + "/")
     out: set[str] = set()
 
@@ -107,8 +108,8 @@ def _bash_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, remove
     if basenames:
         out |= {str(x) for (x,) in ro_rows_chunked(
             writer,
-            "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi MATCH (f)-[:IMPORTS]->(t:File) "
-            "WHERE t.name IN $names RETURN DISTINCT f.id",
+            "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi OPTIONAL MATCH (f)-[:IMPORTS]->(t:File) "
+            "WITH f, t WHERE f.name IN $names OR t.name IN $names RETURN DISTINCT f.id",
             {"lo": lo, "hi": hi, "names": sorted(basenames)}, "names")}
     return out
 

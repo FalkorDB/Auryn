@@ -162,6 +162,9 @@ CASES: list[Case] = [
     Case("add_better_match_for_a_source",
          lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
          ChangeSet(added=["late.sh"]), {"src/user.sh": "source ./late.sh\n", "src/late.sh": "one() {\n    printf 1\n}\n"}),
+    Case("better_match_for_a_source_that_was_its_own_file",  # sourcing itself left no edge
+         lambda r: _write(r, {"late.sh": "late() {\n    printf l\n}\n"}),
+         ChangeSet(added=["late.sh"]), {"src/late.sh": "source ./late.sh\n"}),
     Case("second_file_makes_a_basename_ambiguous",
          lambda r: _write(r, {"b/late.sh": "two() {\n    printf 2\n}\n"}),
          ChangeSet(added=["b/late.sh"]), {"src/user.sh": "source /opt/late.sh\n", "a/late.sh": "one() {\n    printf 1\n}\n"}),
