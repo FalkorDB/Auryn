@@ -1342,3 +1342,33 @@ def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
 }""")
     assert _calls_from(items, "M") == ["csharp://demo/ns/n.class.c.method.f()", "csharp://demo/ns/n.class.c.method.g()"]
     assert _calls_from(items, "P") == ["csharp://demo/ns/n.class.u.class.i.method.f()"]
+
+
+def test_an_inherited_field_of_two_branches_has_its_first_branchs_type():
+    items = _resolve(SERVICES, """
+class Base {
+#if A
+    protected Alpha.Service svc;
+#else
+    protected Beta.Service svc;
+#endif
+}""", """
+class Derived : Base {
+#if A
+    void First() { svc.Go(); }
+#endif
+    void Plain() { svc.Go(); }
+}""")
+    assert _calls_from(items, "First") == _calls_from(items, "Plain") == [ALPHA + "go()"]
+
+
+def test_a_call_that_fits_an_overload_of_each_branch_goes_to_the_first_branchs():
+    items = _resolve("""class S {
+#if A
+    void Check(Zed z) { }
+#else
+    void Check(Any a) { }
+#endif
+    void M(object o) { Check(o); }
+}""")
+    assert _calls_from(items, "M") == ["csharp://demo.class.s.method.check(zed)"]

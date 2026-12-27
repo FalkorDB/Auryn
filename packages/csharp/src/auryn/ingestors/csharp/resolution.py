@@ -77,6 +77,11 @@ class _TypeEntry:
     scope: _FileScope | None = None  # what THIS declaration's code sees (set by _assign_scopes)
 
 
+_Candidate = tuple[str, str, str, int]
+"""A method a call may bind to: its type's id, its id, its type's namespace, and the first reading of its file
+that declares it (0 unless only an `#else` or `#elif` does)."""
+
+
 @dataclass(frozen=True)
 class _MethodShape:
     """How a method can be called -- for checking a call's form and argument count against it."""
@@ -165,13 +170,17 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     for entry in entries:
         type_index[entry.name].append(entry)
 
-    method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    method_index: dict[str, list[_Candidate]] = defaultdict(list)
     method_shapes: dict[str, _MethodShape] = {}
     extensions: dict[str, list[tuple[str, _MethodShape]]] = defaultdict(list)
+    first_reading: dict[str, int] = {}
+    for entry in sorted(entries, key=_reading):
+        for method in entry.raw_type.methods:
+            first_reading.setdefault(_method_id(entry.type_id, method), _reading(entry))
     for entry in entries:
         for method in entry.raw_type.methods:
             method_id = _method_id(entry.type_id, method)
-            method_index[method.name].append((entry.type_id, method_id, entry.namespace))
+            method_index[method.name].append((entry.type_id, method_id, entry.namespace, first_reading[method_id]))
             shape = method_shapes.setdefault(method_id, _method_shape(method, entry.kind))
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
@@ -667,8 +676,14 @@ def _emit_type_references(
         yield from _edges_for_referenced_names("Field", field_id, names, entry.namespace, type_index, final_label_by_type_id)
 
 
-def _pick(candidates: list[tuple[str, str, str]]) -> tuple[str, str]:
-    chosen = sorted(candidates, key=lambda c: c[1])[0]
+def _reading(entry: _TypeEntry) -> int:
+    """Which reading of its file the declaration is from (see RawType.reading)."""
+    return (entry.outermost or entry.raw_type).reading
+
+
+def _pick(candidates: list[_Candidate]) -> tuple[str, str]:
+    """One of several overloads a call fits, the same every time: one an `#if`'s first branch declares first."""
+    chosen = min(candidates, key=lambda c: (c[3], c[1]))
     return chosen[0], chosen[1]
 
 
@@ -676,7 +691,7 @@ def _resolve_call(
     call: RawCall,
     from_type_id: str,
     from_namespace: str,
-    method_index: dict[str, list[tuple[str, str, str]]],
+    method_index: dict[str, list[_Candidate]],
     type_index: dict[str, list[_TypeEntry]],
     member_types: dict[str, _MemberType],
     type_params: frozenset[str] = frozenset(),
@@ -771,7 +786,7 @@ def _resolve_call(
 def _bare_call_target(
     call: RawCall,
     caller: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     method_shapes: dict[str, _MethodShape],
     scope: _FileScope | None,
@@ -821,7 +836,7 @@ def _maybe_type_name(receiver: str, scope: _FileScope | None) -> bool:
 
 def _unique_method(
     target_types: list[_TypeEntry],
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     arg_count: int,
     method_shapes: dict[str, _MethodShape] | None,
@@ -947,7 +962,7 @@ def _generic_arity(type_text: str) -> int | None:
 
 def _unknown_receiver_target(
     call: RawCall,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     method_shapes: dict[str, _MethodShape] | None,
     from_type_id: str = "",
 ) -> tuple[str, str] | None:
@@ -977,10 +992,6 @@ def _parts(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_
     """Every declaration of `entry`'s type -- a `partial` type's members and bases are spread
     over its parts, possibly in several files."""
     return [m for m in type_index.get(entry.name, ()) if m.type_id == entry.type_id] or [entry]
-
-
-def _reading(entry: _TypeEntry) -> int:
-    return (entry.outermost or entry.raw_type).reading
 
 
 def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
@@ -1020,7 +1031,7 @@ def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]
 
 def _method_on_type(
     target: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     arg_count: int | None = None,
     method_shapes: dict[str, _MethodShape] | None = None,
@@ -1046,10 +1057,10 @@ def _method_on_type(
 
 def _nearest_fitting(
     target: _TypeEntry,
-    candidates: list[tuple[str, str, str]],
+    candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     accepts,
-) -> list[tuple[str, str, str]]:
+) -> list[_Candidate]:
     """The distinct candidates `accepts` admits on the NEAREST inheritance level of `target` that has
     any: `target` itself, else its project base classes (base interfaces only for an interface
     target), level by level -- every type at one distance competes (an interface's two base
@@ -1367,7 +1378,7 @@ _MAX_CALL_LINES = 20
 
 def _emit_calls(
     entry: _TypeEntry,
-    method_index: dict[str, list[tuple[str, str, str]]],
+    method_index: dict[str, list[_Candidate]],
     type_index: dict[str, list[_TypeEntry]],
     emitted_externs: set[str],
     entries_by_id: dict[str, _TypeEntry],

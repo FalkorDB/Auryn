@@ -500,8 +500,18 @@ def test_a_body_shared_by_two_declarations_belongs_to_both():
     assert _declared("#if A\nclass S\n#else\nclass T\n#endif\n{ void M() { N(); } int f; }\n") == {
         "S": {"M()": [("N", 6)], "f": None}, "T": {"M()": [("N", 6)], "f": None},
     }
-    raw_file = parse_source(b"#if A\nnamespace X\n#else\nnamespace Y\n#endif\n{ class S { void M() { } } }\n", "a.cs")
-    assert [(t.namespace, [m.name for m in t.methods]) for t in raw_file.types] == [("X", ["M"]), ("Y", ["M"])]
+
+
+
+def test_a_type_under_a_namespace_line_of_each_branch_is_one_type():
+    # one file built into several assemblies: the namespace of the first branch, and a member of a later one
+    raw_file = parse_source(
+        b"#if A\nnamespace X\n#else\nnamespace Y\n#endif\n{ class S { void M() { }\n#if B\n#else\nvoid N() { }\n#endif\n} }\n"
+        b"namespace Z { class S { } }\n"
+        b"#if A\nnamespace X\n#else\nnamespace Y\n#endif\n{\n#if A\npublic interface I\n#else\ninternal interface I\n#endif\n{ void Q(); } }\n",
+        "a.cs")
+    assert [(t.namespace, t.reading, [m.name for m in t.methods]) for t in raw_file.types] == [
+        ("X", 0, ["M"]), ("Z", 0, []), ("X", 0, ["Q"]), ("X", 1, ["N"]), ("X", 1, [])]
 
 
 def test_branches_that_do_not_go_together_are_not_read():

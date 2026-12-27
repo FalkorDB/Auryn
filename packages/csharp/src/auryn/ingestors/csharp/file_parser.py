@@ -85,6 +85,17 @@ def _is_new(node, seen: dict) -> bool:
     return True
 
 
+_NAMESPACE_AT = ("namespace at",)  # a key no namespace's name is
+
+
+def _first_namespace(node, namespace: str, seen: dict) -> str:
+    """The namespace of the first reading that had a type declared at this place, told by where its body starts
+    (a branch may change only its header). A namespace line in an `#if`, as when one file is built into several
+    assemblies, doesn't make the type another one."""
+    place = node.child_by_field_name("body") or node.child_by_field_name("name") or node
+    return seen.setdefault(_NAMESPACE_AT, {}).setdefault(place.start_byte, namespace)
+
+
 _OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n#]*(?:(elif)\b|else\b[^\r\n]*)")
 
 
@@ -149,8 +160,10 @@ def _read_file(root, source: bytes, path_label: str, seen: dict) -> RawFile:
             pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
             _walk_namespace(child, "", raw_file, source, seen, [], {}, [])
-        elif child.type in _TYPE_DECL_KINDS and _is_new(child, inside := seen.setdefault(current_namespace, {})):
-            raw_type = _build_type(child, current_namespace, source, inside)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, current_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
             raw_type.using_statics = list(statics) if current_namespace else []
             raw_file.types.append(raw_type)
 
@@ -181,8 +194,10 @@ def _walk_namespace(
             _record_using(child, raw_file, usings, aliases, statics)
         elif child.type == "namespace_declaration":
             _walk_namespace(child, full_namespace, raw_file, source, seen, usings, aliases, statics)
-        elif child.type in _TYPE_DECL_KINDS and _is_new(child, inside := seen.setdefault(full_namespace, {})):
-            raw_type = _build_type(child, full_namespace, source, inside)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, full_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
             raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
             raw_type.using_statics = list(statics)
             raw_file.types.append(raw_type)
