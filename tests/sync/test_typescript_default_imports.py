@@ -46,8 +46,13 @@ def test_every_way_to_export_a_default_is_linked(tmp_path, falkordb_connection, 
     "export default () => {};\n",
     "export default class { constructor() {} }\n",
     "export default 1;\n",
-    "function run() {}\nconst start = wrap(run);\nexport default start;\n",
-    'import { memo } from "./memo";\nfunction run() {}\nexport default memo(run);\n',  # not React's
+    "function start() {}\nexport default wrap(start);\n",  # `run` may not be `start`
+    "function start() {}\nconst run = wrap(start);\nexport default run;\n",
+    'import { memo } from "./memo";\nfunction start() {}\nexport default memo(start);\n',  # not React's
+    "function run() {}\nfunction start() {}\nexport default wrap(run)(start);\n",  # wraps `start`
+    "function run() {}\nexport default wrap({ run }, () => run);\n",
+    "const run = wrap(start);\nconst start = wrap(run);\nexport default run;\n",
+    'import run from "lib";\nexport default wrap(run);\n',
     "function run() {}\nlet start = run;\nexport default start;\n",  # it can be assigned again
     "function run() {}\nconst a = b;\nconst b = a;\nexport default a;\n",
     "function run() {}\nexport { run };\n",  # there is no default
@@ -58,6 +63,46 @@ def test_every_way_to_export_a_default_is_linked(tmp_path, falkordb_connection, 
 ])
 def test_a_default_without_a_declaration_is_not_linked(tmp_path, falkordb_connection, module):
     _check(falkordb_connection, tmp_path, {"a.ts": _GO, "b.ts": module, **_NAMESAKES}, set())
+
+
+_CARD = 'import Card from "./b";\nexport function Page() { return <Card />; }\n'
+_LIB = 'import { connect, observer, withRouter, styled } from "lib";\nfunction state() {}\nfunction Card() {}\n'
+_OTHER_CARD = {"z.tsx": "export function Card() {}\n"}
+
+
+@pytest.mark.parametrize("module", [
+    "export default observer(Card);\n",
+    "export default connect(state)(Card);\n",
+    "export default withRouter(connect(state)(Card));\n",
+    "export default withErrors(Card, Fallback);\n",
+    "export default styled(Card)`color: red`;\n",
+    "const Wrapped = observer(Card);\nexport default withRouter(Wrapped);\n",
+    "export { Wrapped as default };\nconst Wrapped = observer(Card);\n",
+    "module.exports = observer(Card);\n",
+])
+def test_a_wrapped_default_is_linked_under_its_own_name(tmp_path, falkordb_connection, module):
+    _check(falkordb_connection, tmp_path, {"a.tsx": _CARD, "b.tsx": _LIB + module, **_OTHER_CARD},
+           {("Page", "b.tsx.func.Card()")})
+
+
+def test_a_hook_made_from_a_callback_does_not_call_it(tmp_path, falkordb_connection):
+    _check(falkordb_connection, tmp_path, {
+        "a.ts": 'import useStyle from "./style";\nexport function go() { useStyle(); }\n',
+        "style.ts": 'import { genStyleHooks } from "lib";\nfunction prepareToken() {}\n'
+                    'export default genStyleHooks("Card", prepareToken);\n'}, set())
+
+
+@pytest.mark.parametrize("container", [
+    'import Card from "../ui/card";\nexport default connect(state)(Card);\n',
+    'import { Card } from "../ui";\nexport default connect(state)(Card);\n',
+    'const Card = require("../ui/card").default;\nmodule.exports = connect(state)(Card);\n',
+])
+def test_a_container_wraps_a_component_of_another_file(tmp_path, falkordb_connection, container):
+    _check(falkordb_connection, tmp_path, {
+        "a.tsx": _CARD.replace("./b", "./containers/card"), "containers/card.jsx": container,
+        "ui/card.tsx": "function CardView() {}\nexport default CardView;\n",
+        "ui/index.ts": 'export { default as Card } from "./card";\n', **_OTHER_CARD},
+           {("Page", "ui/card.tsx.func.CardView()")})
 
 
 def test_a_default_class_and_component(tmp_path, falkordb_connection):
@@ -164,3 +209,26 @@ def test_a_default_class_behind_an_index_file_changes(tmp_path, falkordb_connect
         for v in versions]
     _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, *reversed(refs)], project="app",
                                 label="TS default class"))
+
+
+@pytest.mark.parametrize("files", [
+    {"a.tsx": _CARD},
+    {"a.tsx": 'import { Card } from "./all";\nexport function Page() { return <Card />; }\n',
+      "all.ts": 'export { default as Card } from "./b";\n'},
+    {"a.tsx": _CARD.replace("./b", "./container"),
+      "container.ts": 'import Card from "./b";\nexport default connect(state)(Card);\n'},
+    {"a.tsx": 'export async function Page() { const { default: Card } = await import("./b"); Card(); }\n'},
+])
+def test_a_resync_follows_a_wrapper_added_and_removed(tmp_path, falkordb_connection, files):
+    repo = GitRepo.init(tmp_path / "repo")
+    b, card = "function Card() {}\nfunction View() {}\n", {("Page", "b.tsx.func.Card()")}
+    refs = {repo.write({**files, "b.tsx": b + "export default Card;\n", **_OTHER_CARD}).commit("plain"): card}
+    for module, expected in [
+        ("export default observer(Card);\n", card), ("export default observer(View);\n", set()),
+        ("export default connect(View)(Card);\n", card), ("export default View;\n", {("Page", "b.tsx.func.View()")}),
+        ("const Wrapped = observer(Card);\nexport default Wrapped;\n", card), ("export {};\n", set()),
+    ]:
+        refs[repo.write({"b.tsx": b + module}).commit(module)] = expected
+    walk = [*refs, *reversed(refs)]
+    _assert_ran(walk_and_assert(falkordb_connection, repo, tmp_path / "cache", walk, project="app", label="TS wrapper",
+                                check_hop=lambda graph, ref: _assert_calls(graph, refs[ref])))

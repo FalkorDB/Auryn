@@ -25,7 +25,7 @@ from auryn.ingestors.typescript.grammar import dialect_for
 from auryn.ingestors.typescript.plugin import EXCLUDED_DIR_NAMES as _EXCLUDED_DIR_NAMES
 from auryn.ingestors.typescript.plugin import FILE_SUFFIXES as _FILE_SUFFIXES
 from auryn.ingestors.typescript.schema import NODE_SCHEMAS
-from auryn.ingestors.typescript.scopes import DEFAULT, WHOLE
+from auryn.ingestors.typescript.scopes import DEFAULT, GIVEN, WHOLE
 
 __all__ = ["ChangeSet", "TS_SPEC", "read_graph_index"]
 
@@ -162,7 +162,7 @@ def read_graph_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], 
     more = names
     while more:  # what a default they import is called where it is declared, through the modules that pass it on
         more = {name for defaults in index.defaults.values() for exported, (_spec, name) in defaults.items()
-                if name and (exported in more or exported == WHOLE and DEFAULT in more)} - names
+                if name and (exported.removeprefix(GIVEN) in more or exported == WHOLE and DEFAULT in more)} - names
         names |= more
     name_list = list(names)
     if not name_list:

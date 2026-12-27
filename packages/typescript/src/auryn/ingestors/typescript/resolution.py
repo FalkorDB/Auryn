@@ -27,7 +27,7 @@ from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.ingestors.typescript import ids
 from auryn.ingestors.typescript.grammar import dialect_for, is_declaration
 from auryn.ingestors.typescript.raw_model import FUNCTION_VALUE_KINDS, RawFile, RawMethod
-from auryn.ingestors.typescript.scopes import DEFAULT, LOCAL, NAMESPACE, WHOLE
+from auryn.ingestors.typescript.scopes import DEFAULT, GIVEN, LOCAL, NAMESPACE, WHOLE
 
 _NAME = {"resolution": "name"}
 _NO_DEFAULTS: dict = {}
@@ -1158,7 +1158,7 @@ def _visible(name: str, scope: _Scope, file: _File, bound, kinds: tuple[str, ...
     spec, exported = bound
     target = _import_target(spec, file, scope)
     if target is not None:
-        found = _follow_default(target, exported, scope)
+        found = _follow_default(target, exported, name, scope)
         if found is None:
             return []
         imported = found[0] == target and spec in file.imported  # an IMPORTS edge leads there (METHOD_REF)
@@ -1204,12 +1204,16 @@ def declared_keys(files: list[RawFile], proj_id: str) -> set[tuple]:
     return index.declared_keys()
 
 
-def _follow_default(mid: str, exported: str, scope: _Scope) -> tuple[str, str, bool] | None:
+def _follow_default(mid: str, exported: str, name: str, scope: _Scope) -> tuple[str, str, bool] | None:
     """Where what the module `mid` exports as `exported` comes from, through the modules that pass a default on:
     (Module id, name there, whether that module declares it). None for a default that is no declaration of the
     project's, or that isn't there. A name that no default is behind comes back as it is, as does a default in a
-    module the graph has no default exports of (written before they were recorded)."""
+    module the graph has no default exports of (written before they were recorded).
+    A wrapper, `export default connect(state)(Card)`, leads to what it wraps only if the importer calls it `Card`
+    too: `name`, or `exported` if that names it. The name is the only sign that it stands for `Card`, and isn't a
+    hook made from a callback: `export default genStyleHooks("Card", prepareToken)`, imported as `useStyle`."""
     asked = mid, exported, False
+    wrapped = GIVEN + (name if exported in (DEFAULT, NAMESPACE, WHOLE) else exported)
     seen: set[tuple[str, str]] = set()
     while (mid, exported) not in seen:
         seen.add((mid, exported))
@@ -1223,6 +1227,8 @@ def _follow_default(mid: str, exported: str, scope: _Scope) -> tuple[str, str, b
         if exported not in defaults:
             return mid, exported, False
         spec, name = defaults[exported]
+        if not name:
+            spec, name = defaults.get(wrapped, LOCAL)
         if scope.path_of is None:
             scope.path_of = {m: path for path, m in scope.module_by_key.items()}
         path = scope.path_of[mid]
@@ -1419,7 +1425,7 @@ def _resolve_type(name: str, rf, mid: str, scope: _Scope, labels=("Class", "Inte
             exported = getattr(imp, "renamed", {}).get(name, name)
             target = _resolve_import(imp.module, rf.path, scope.module_by_key)
             if target is not None:
-                found = _follow_default(target, DEFAULT if binding == (imp.module, DEFAULT) else exported, scope)
+                found = _follow_default(target, DEFAULT if binding == (imp.module, DEFAULT) else exported, name, scope)
                 if found is None:
                     fallback = None
                     continue
