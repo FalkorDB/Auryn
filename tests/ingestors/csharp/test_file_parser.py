@@ -491,6 +491,21 @@ def test_a_later_reading_gives_only_what_was_not_there_before():
         "class V { string s = @\"\n#if A\n#else\n#endif\n\"; }\n#if A\n#else\n#endif\n"
     )
     types = parse_source(source.encode(), "a.cs").types
-    assert [(t.name, t.other_branch, [m.name for m in t.methods] + [f.name for f in t.fields]) for t in types] == [
-        ("S", False, ["M"]), ("S", False, ["N", "f"]), ("V", False, ["s"]), ("S", True, ["g"]),
+    assert [(t.name, t.reading, [m.name for m in t.methods] + [f.name for f in t.fields]) for t in types] == [
+        ("S", 0, ["M"]), ("S", 0, ["N", "f"]), ("V", 0, ["s"]), ("S", 1, ["f", "g"]),  # fields come each time
     ]
+
+
+def test_a_body_shared_by_two_declarations_belongs_to_both():
+    assert _declared("#if A\nclass S\n#else\nclass T\n#endif\n{ void M() { N(); } int f; }\n") == {
+        "S": {"M()": [("N", 6)], "f": None}, "T": {"M()": [("N", 6)], "f": None},
+    }
+    raw_file = parse_source(b"#if A\nnamespace X\n#else\nnamespace Y\n#endif\n{ class S { void M() { } } }\n", "a.cs")
+    assert [(t.namespace, [m.name for m in t.methods]) for t in raw_file.types] == [("X", ["M"]), ("Y", ["M"])]
+
+
+def test_branches_that_do_not_go_together_are_not_read():
+    # the `#else` of the first group with the `#if` of the second, on the same symbol, leaves a brace open
+    assert _declared(
+        "class S {\n  void M() {\n#if A\n    if (x) {\n#else\n    N();\n#endif\n    K();\n#if A\n    }\n#endif\n  }\n  void O() { }\n}\nclass T { }\n"
+    ) == {"S": {"M()": [("K", 8)], "O()": []}, "T": {}}

@@ -57,36 +57,31 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     the declarations whose text wasn't at that place before, as further parts of their types (as a `partial`
     type has several): each keeps the usings, type parameters and field types of its own branch."""
     root = new_parser().parse(source).root_node
-    if not _OTHER_BRANCH_RE.search(source):
-        return _read_file(root, source, path_label, None)
-    seen: set[tuple[int, bytes]] = set()
+    seen: dict = {}
     raw_file = _read_file(root, source, path_label, seen)
-    kinds = {_type_key(t): t.kind for t in raw_file.types}
+    parsed, reading = not root.has_error, 0
     while (next_branches := _with_next_branches(source, root)) is not None:
-        source = next_branches
+        source, reading = next_branches, reading + 1
         root = new_parser().parse(source).root_node
+        if parsed and root.has_error:
+            continue  # branches that don't go together, such as two groups on one symbol
         branch = _read_file(root, source, path_label, seen)
         for raw_type in branch.types:
-            raw_type.other_branch = True
-            raw_type.kind = kinds.setdefault(_type_key(raw_type), raw_type.kind)  # `class C` or `struct C`: one type
+            raw_type.reading = reading
             raw_type.using_namespaces = branch.using_namespaces + raw_type.using_namespaces
             raw_type.using_aliases = branch.using_aliases | raw_type.using_aliases
+            raw_type.using_statics = raw_type.using_statics + branch.using_statics
         raw_file.types.extend(branch.types)
     return raw_file
 
 
-def _type_key(raw_type: RawType) -> tuple[str, str, int]:
-    return raw_type.namespace, raw_type.name, len(raw_type.type_parameters)
-
-
-def _is_new(node, seen: set[tuple[int, bytes]] | None) -> bool:
-    """Whether no earlier reading of the file had this declaration, with this text, at this place."""
-    if seen is None:
-        return True
+def _is_new(node, seen: dict) -> bool:
+    """Whether no earlier reading of the file had this declaration, with this text, at this place. `seen` is
+    of the namespace or type around it, and holds the ones of the types and namespaces inside."""
     key = (node.start_byte, node.text)
     if key in seen:
         return False
-    seen.add(key)
+    seen[key] = True
     return True
 
 
@@ -133,7 +128,7 @@ def _with_next_branches(source: bytes, root) -> bytes | None:
     return bytes(text) if text != source else None
 
 
-def _read_file(root, source: bytes, path_label: str, seen: set[tuple[int, bytes]] | None) -> RawFile:
+def _read_file(root, source: bytes, path_label: str, seen: dict) -> RawFile:
     raw_file = RawFile(path=path_label)
 
     # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
@@ -154,8 +149,8 @@ def _read_file(root, source: bytes, path_label: str, seen: set[tuple[int, bytes]
             pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
             _walk_namespace(child, "", raw_file, source, seen, [], {}, [])
-        elif child.type in _TYPE_DECL_KINDS and _is_new(child, seen):
-            raw_type = _build_type(child, current_namespace, source, seen)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(child, inside := seen.setdefault(current_namespace, {})):
+            raw_type = _build_type(child, current_namespace, source, inside)
             raw_type.using_statics = list(statics) if current_namespace else []
             raw_file.types.append(raw_type)
 
@@ -163,7 +158,7 @@ def _read_file(root, source: bytes, path_label: str, seen: set[tuple[int, bytes]
 
 
 def _walk_namespace(
-    node, parent_namespace: str, raw_file: RawFile, source: bytes, seen: set[tuple[int, bytes]] | None,
+    node, parent_namespace: str, raw_file: RawFile, source: bytes, seen: dict,
     usings: list[str], aliases: dict[str, str], statics: list[str],
 ) -> None:
     """`usings`/`aliases`/`statics` are the enclosing namespace blocks' own using directives: a block's
@@ -186,8 +181,8 @@ def _walk_namespace(
             _record_using(child, raw_file, usings, aliases, statics)
         elif child.type == "namespace_declaration":
             _walk_namespace(child, full_namespace, raw_file, source, seen, usings, aliases, statics)
-        elif child.type in _TYPE_DECL_KINDS and _is_new(child, seen):
-            raw_type = _build_type(child, full_namespace, source, seen)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(child, inside := seen.setdefault(full_namespace, {})):
+            raw_type = _build_type(child, full_namespace, source, inside)
             raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
             raw_type.using_statics = list(statics)
             raw_file.types.append(raw_type)
@@ -224,7 +219,7 @@ def _record_using(
         raw_file.global_usings.append(target)
 
 
-def _build_type(node, namespace: str, source: bytes, seen: set[tuple[int, bytes]] | None) -> RawType:
+def _build_type(node, namespace: str, source: bytes, seen: dict) -> RawType:
     kind = _TYPE_DECL_KINDS[node.type]
     name_node = node.child_by_field_name("name")
     modifiers = _modifiers(node)
@@ -242,6 +237,9 @@ def _build_type(node, namespace: str, source: bytes, seen: set[tuple[int, bytes]
         line_start=node.start_point[0] + 1,
         line_end=node.end_point[0] + 1,
     )
+
+    seen = seen.setdefault((raw_type.name, len(raw_type.type_parameters)), {})
+    raw_type.kind = seen.setdefault("kind", kind)  # a `class C` that is a `struct C` in another branch: one type
 
     if kind == "Record":
         # "record struct"/"readonly record struct" has an extra positional `struct`
@@ -274,13 +272,14 @@ def _build_type(node, namespace: str, source: bytes, seen: set[tuple[int, bytes]
         return raw_type
 
     for member in body.children:
-        if _is_new(member, seen):
+        # a branch's calls are read with its own fields, also one that only its `using` lines change
+        if member.type in ("field_declaration", "property_declaration") or _is_new(member, seen):
             _dispatch_member(member, raw_type, source, seen)
 
     return raw_type
 
 
-def _dispatch_member(node, raw_type: RawType, source: bytes, seen: set[tuple[int, bytes]] | None) -> None:
+def _dispatch_member(node, raw_type: RawType, source: bytes, seen: dict) -> None:
     if node.type == "field_declaration":
         raw_type.fields.extend(_build_fields(node))
     elif node.type == "event_field_declaration":

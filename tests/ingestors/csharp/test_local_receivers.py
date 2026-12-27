@@ -1228,22 +1228,27 @@ def test_a_call_in_an_else_branch_is_read_with_that_branchs_fields_and_usings():
 #if A
 using R = Alpha.Service;
 using Alpha;
+using static Alpha.Service;
 #else
 using R = Beta.Service;
 using Beta;
+using static Beta.Service;
 #endif
 class S {
+    R shared;
 #if A
     R svc;
     void First() { svc.Go(); R.Run(); Service.Run(); }
 #else
     Beta.Service svc;
     void Second() { svc.Go(); R.Run(); }
+    void Third() { shared.Go(); Run(); }
     void Unclear() { Service.Run(); }
 #endif
 }""")
     assert _calls_from(items, "First") == [ALPHA + "go()", ALPHA + "run()"]
     assert _calls_from(items, "Second") == [BETA + "go()", BETA + "run()"]
+    assert _calls_from(items, "Third") == [BETA + "go()", BETA + "run()"]
     assert _calls_from(items, "Unclear") == []  # both imports are seen there: no guess
 
 
@@ -1274,6 +1279,18 @@ class S {
     items = _resolve("class S {\n#if A\n  void M() { }\n#else\n  static void M() { }\n#endif\n}\n")
     assert [(i.properties["line_start"], i.properties["is_static"]) for i in items
             if isinstance(i, GraphNode) and i.label == "Method"][-1] == (3, False)
+    items = _resolve("class S {\n#if A\n#elif B\n  void M() { }\n#else\n  void M() {  }\n#endif\n}\n")
+    assert [i.properties["line_start"] for i in items if isinstance(i, GraphNode) and i.label == "Method"][-1] == 4
+
+
+def test_an_outer_types_parameters_are_known_in_every_branch():
+    items = _resolve("""
+#if A
+class C<T> { class N { void M(T x) { x.ToString(); } } }
+#else
+class C<U> { class N { void Q(U x) { x.ToString(); } } }
+#endif""")
+    assert _calls_from(items, "M") == _calls_from(items, "Q") == []
 
 
 def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
@@ -1283,6 +1300,15 @@ def test_a_type_of_another_kind_in_an_else_branch_is_the_same_type():
 #else
     public struct C { public void F() { } public void G() { } }
 #endif
-    class U { void M(C c) { c.F(); c.G(); } }
+    class U {
+        void M(C c) { c.F(); c.G(); }
+#if A
+        class I { public void F() { } }
+#else
+        struct I { public void F() { } }
+#endif
+        void P(I i) { i.F(); }
+    }
 }""")
     assert _calls_from(items, "M") == ["csharp://demo/ns/n.class.c.method.f()", "csharp://demo/ns/n.class.c.method.g()"]
+    assert _calls_from(items, "P") == ["csharp://demo/ns/n.class.u.class.i.method.f()"]

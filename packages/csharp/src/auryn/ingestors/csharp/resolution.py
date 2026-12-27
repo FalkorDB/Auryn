@@ -186,8 +186,8 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     # HAS_NESTED_TYPE/DEFINED_IN/HAS_METHOD/etc.) -- so pass 2's cross-references
     # always have somewhere to land, same two-pass reasoning as the SQL/PL/SQL
     # ingestors' FK/DEPENDS_ON ordering fixes.
-    # A node written twice keeps the later properties: a file's first reading comes after its other branches.
-    for entry in sorted(entries, key=lambda e: not (e.outermost or e.raw_type).other_branch):
+    # A node written twice keeps the later properties, so a file's first reading comes last.
+    for entry in sorted(entries, key=lambda e: -(e.outermost or e.raw_type).reading):
         yield from _emit_type_and_members(entry, final_label_by_type_id)
 
     # Pass 2: cross-references (EXTENDS/IMPLEMENTS, DEPENDS_ON, API endpoints). `emitted_externs`
@@ -1094,13 +1094,15 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
     return member_types
 
 
-def _type_params_in_scope(entry: _TypeEntry, entries_by_id: dict[str, _TypeEntry]) -> frozenset[str]:
+def _type_params_in_scope(
+    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], entries_by_id: dict[str, _TypeEntry]
+) -> frozenset[str]:
     """Generic type parameters of `entry` and every type enclosing it -- a receiver typed `T` is a
     type variable, never an external type."""
     names: set[str] = set()
     current: _TypeEntry | None = entry
     while current is not None:
-        names.update(current.raw_type.type_parameters)
+        names.update(name for part in _parts(current, type_index) for name in part.raw_type.type_parameters)
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
     return frozenset(names)
 
@@ -1371,7 +1373,7 @@ def _emit_calls(
     (caller id, target id)) and their call-site lines to `call_lines`, for `resolve` to complete and yield."""
     scope = entry.scope
     member_types = _member_types(entry, type_index)
-    type_type_params = _type_params_in_scope(entry, entries_by_id)
+    type_type_params = _type_params_in_scope(entry, type_index, entries_by_id)
 
     for method in entry.raw_type.methods:
         method_id = _method_id(entry.type_id, method)
