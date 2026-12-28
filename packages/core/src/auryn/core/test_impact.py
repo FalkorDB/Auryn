@@ -4846,6 +4846,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # code selects its own tests -- a new file's declarations, all of them)
         old_words = set(_IDENT.findall(old_text)) if old_text else set()  # (no old side given: none is new)
         names = {n for n in (n.rsplit(".", 1)[-1] for n in names if n) if old_root is None or n in old_words} - _KEYWORDS
+        direct = set(names)  # (the rest derive from them, declared elsewhere: by their own words)
         if names:  # ...and what any file declares from one, in any file: `pub use search::DEPTH as LEVEL`,
             # `pub const LEVEL: usize = search::DEPTH;` -- and so on (a module no test runs between)
             kin = _language_of(path)  # (in its own language's files: another's names are another's)
@@ -4869,7 +4870,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # where the code also names this file's module: `vector::insert::Written`, `insert::*`
             shared = {n for (n,) in graph.ro_query(
                 "UNWIND $names AS n MATCH (f:File)-[:DEFINES]->(d:Entity {name: n}) "
-                "WHERE coalesce(f.path, f.file_path) <> $p RETURN DISTINCT n", {"names": sorted(names), "p": path}).result_set}
+                "WHERE coalesce(f.path, f.file_path) <> $p RETURN DISTINCT n", {"names": sorted(direct), "p": path}).result_set}
             stem = posixpath.splitext(posixpath.basename(path))[0]
             module = posixpath.basename(posixpath.dirname(path)) if stem in ("mod", "index", "__init__", "lib") else stem
             word = _words(names - shared)

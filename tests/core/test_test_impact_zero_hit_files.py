@@ -79,12 +79,12 @@ def _commit(repo, msg):
     return repo.head.commit.hexsha
 
 
-def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=()):
+def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES):
     root, reports = tmp_path / "proj", tmp_path / "lcov"
     reports.mkdir()
     for name, lines in lcov.items():
         (reports / f"{name}.info").write_text(_record(lines))
-    for rel, text in FILES.items():
+    for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     (root / ".auryn").mkdir()
@@ -235,6 +235,18 @@ def test_a_constant_renamed_or_derived_on_its_way_selects_the_tests_running_code
     sel = _tests_for(root, base, head)
     assert not sel["run_all"], sel
     assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_a.py")), sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
+
+
+def test_a_derived_constant_its_users_name_without_the_changed_module_selects_their_tests(graph, tmp_path, monkeypatch):
+    """`pub const WIDE = search::DEPTH * 2` in cold/mod.rs: code naming only `crate::cold::WIDE` (not
+    `search`) still uses DEPTH's value. WIDE is declared in another file than search.rs, so it isn't a
+    collision to disambiguate by search.rs's module."""
+    files = {**FILES, "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::WIDE;\n    a as u32\n}\n"}
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, runner_args=("--runner", "flow"), files=files)
+    head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
     assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
 
 
