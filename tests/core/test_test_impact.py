@@ -4302,3 +4302,17 @@ def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
     assert test_impact.select_tests(graph, {}, str(root)).tests == {lib: ["failed last run"]}
     test_impact.ingest_coverage(graph, ids, failed=[other], measured=list(ids))
     assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}
+
+
+def test_shared_state_findings_are_kept_on_the_project(graph, tmp_path):
+    """What a recording found about its runners' shared state is kept for delta re-recordings; a
+    later finding for a runner replaces its earlier one, the others stay."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    assert test_impact.shared_state_runners(graph) == {}
+    test_impact.update_shared_state(graph, {"sqlite": True, "main": False})
+    assert test_impact.shared_state_runners(graph) == {"sqlite": True, "main": False}
+    test_impact.update_shared_state(graph, {"sqlite": False})
+    assert test_impact.shared_state_runners(graph) == {"sqlite": False, "main": False}
+

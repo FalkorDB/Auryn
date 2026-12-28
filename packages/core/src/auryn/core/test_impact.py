@@ -1530,6 +1530,23 @@ def update_never_listed_tests(graph, listed: Iterable[str], project: str | None 
     return found
 
 
+def shared_state_runners(graph, project: str | None = None) -> dict[str, bool]:
+    """{runner name: whether its test classes share state across processes}, as the last recording
+    of each runner with repeat = "auto" found it (`Collected.shared_state`)."""
+    out: dict[str, bool] = {}
+    for entry in _project_tests(graph, project, "_shared_state"):
+        name, _, flag = entry.rpartition(":")
+        out[name] = out.get(name, False) or flag == "1"
+    return out
+
+
+def update_shared_state(graph, found: dict[str, bool], project: str | None = None) -> None:
+    """Keep what a recording found about its runners' shared state (`shared_state_runners`)."""
+    if found:
+        _update_project_tests(graph, project, "_shared_state", [f"{n}:{int(v)}" for n, v in found.items()],
+                              [f"{n}:{v}" for n in found for v in (0, 1)])
+
+
 def untested_files(graph, project: str | None = None) -> set[str]:
     """The files the last whole recording's runners all measured and ran no line of
     (`ingest_coverage`'s `untested_files`): code no test runs."""

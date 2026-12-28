@@ -97,8 +97,9 @@ class Runner:
     build: bool = True              # dotnet runners: build the projects first
     # dotnet runners: how many times each class runs (each pass after the whole previous one): a class
     # whose coverage depends on what the suite left behind (a database another class created or not)
-    # is recorded on both states, its coverage their union. 1: once
-    repeat: int = 2
+    # is recorded on both states, its coverage their union. None ("auto", the default): once, then the
+    # first DOTNET_PROBE classes again; if any covers other lines, a second pass for every class
+    repeat: int | None = None
 
     def describe(self) -> str:
         where = self.root or "."
@@ -149,6 +150,9 @@ class Collected:
     # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
     # whose coverage tells no such file (any but pytest) has an empty set.
     untested_files: dict[str, set[str]] = field(default_factory=dict)
+    # runner name -> whether its test classes share state across processes (recorded twice), for the
+    # runners with repeat = "auto": what the probe found, or what an earlier recording did
+    shared_state: dict[str, bool] = field(default_factory=dict)
     # the repository files a line of which ran (raw: a child's function header too), any runner's
     ran_files: set[str] = field(default_factory=set)
 
@@ -317,14 +321,20 @@ def runners(repo_root: str) -> list[Runner]:
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
                               args=r.get("args"), build=bool(r.get("build", True)),
-                              repeat=_repeat(r.get("repeat", 2), i), why=CONFIG))
+                              repeat=_repeat(r.get("repeat", "auto"), i), why=CONFIG))
         return out
     return detect(repo_root)
 
 
-def _repeat(value, i: int) -> int:
+DOTNET_PROBE = 10  # the classes a dotnet runner with repeat = "auto" runs again, to tell shared state
+
+
+def _repeat(value, i: int) -> int | None:
+    if value == "auto":
+        return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{CONFIG}: runner {i}: `repeat` is how many times each test class runs: 1 or more")
+        raise ValueError(f"{CONFIG}: runner {i}: `repeat` is how many times each test class runs: \"auto\" "
+                         f"(the default), or 1 or more")
     return value
 
 
@@ -633,16 +643,18 @@ def _wanted(tests: set[str] | None):
 
 
 def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False, jobs: int = 0,
-            log=lambda msg: None, tests: set[str] | None = None) -> Collected:
+            log=lambda msg: None, tests: set[str] | None = None,
+            shared_state: dict[str, bool] | None = None) -> Collected:
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
-    the coverage of every other test stays as recorded."""
+    the coverage of every other test stays as recorded. `shared_state`: what an earlier recording
+    found for runners with repeat = "auto" (`Collected.shared_state`), used instead of probing."""
     _static_skips.cache_clear()  # a recording reads the sources as they are now, once
     with _interruptible():
-        return _collect(repo_root, only, dry_run, jobs, log, tests)
+        return _collect(repo_root, only, dry_run, jobs, log, tests, shared_state or {})
 
 
-def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
+def _collect(repo_root, only, dry_run, jobs, log, tests, shared_state) -> Collected:
     repo_root = os.path.abspath(repo_root)
     out = Collected()
     for r in runners(repo_root):
@@ -653,6 +665,9 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
         r.tests = tests
         if jobs:
             r.jobs = jobs
+        if r.kind == "dotnet" and r.repeat is None and r.name in shared_state:  # decided before: no probe
+            out.shared_state[r.name] = shared_state[r.name]
+            r.repeat = 2 if shared_state[r.name] else 1
         log(f"{r.describe()}")
         start = len(out.commands)
         out.untested_files.setdefault(r.name, set())  # what it tells untested, if anything (its runner adds)
@@ -2531,11 +2546,22 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
     every_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
     any_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
     later: dict[str, list] = defaultdict(list)  # rid -> the later passes' (outcomes, code)
-    for pass_no in range(1, r.repeat):
+    passes = r.repeat or 1
+    if r.repeat is None and work:  # auto: do the first classes cover the same code on what the run left?
+        sample = work[:DOTNET_PROBE]
+        probe = _parallel(one, [(len(work) + i, w) for i, w in enumerate(sample)], r.jobs, log, "test classes (probe)")
+        first = {(k, rid): hits or {} for k, rid, hits, *_ in results}
+        shared = any((hits or {}) != first.get((k, rid), {}) for k, rid, hits, *_ in probe)
+        out.shared_state[r.name] = shared
+        if shared:
+            log("  test classes share state across processes; recording twice (set repeat = 1 to opt out, or "
+                "repeat = 2 to skip the probe)")
+            passes = 2
+    for pass_no in range(1, passes):
         if not work:
             break
-        log(f"  running each class again, on the state the previous run left (repeat = {r.repeat})")
-        again = _parallel(one, [(len(work) * pass_no + i, w) for i, w in enumerate(work)], r.jobs, log,
+        log(f"  running each class again, on the state the previous run left ({passes} passes)")
+        again = _parallel(one, [(len(work) * (pass_no + 1) + i, w) for i, w in enumerate(work)], r.jobs, log,
                           "test classes (again)")
         unwell = 0
         for k, rid, hits, outcomes, code, _text, _secs, whole in again:

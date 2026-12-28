@@ -221,6 +221,7 @@ def save(dest: str, saved: Saved) -> str:
         "all_runners": list(saved.all_runners), "listed_any": saved.listed_any,
         "listed": sorted(set(c.listed)), "measured": sorted(set(c.measured)),
         "unmeasured": sorted(set(c.unmeasured)), "unrecorded": sorted(set(c.unrecorded)),
+        "shared_state": dict(sorted(c.shared_state.items())),
         "skipped": sorted(set(c.skipped)), "errors": list(c.errors),
         "no_lines": sorted(rid for rid, files in c.coverage.items() if not any(files.values())),
         "untested_files": {r: sorted(fs) for r, fs in c.untested_files.items()},
@@ -257,6 +258,7 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
                                timing=timing, listed=list(doc.get("listed") or []),
                                measured=list(doc.get("measured") or []), unmeasured=list(doc.get("unmeasured") or []),
                                unrecorded=list(doc.get("unrecorded") or []), skipped=list(doc.get("skipped") or []),
+                               shared_state={str(k): bool(v) for k, v in (doc.get("shared_state") or {}).items()},
                                errors=list(doc.get("errors") or []), skipped_cases=skipped_cases)
     c.passed_cases = {rid for _, times in timing.values() for rid, _ in times}
     for rid in doc.get("no_lines") or []:
@@ -379,6 +381,9 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
         setattr(out, name, sorted({x for c in shards for x in getattr(c, name)}))
     # a case one shard skipped and another passed ran, as across a run's runners
     out.passed_cases = {x for c in shards for x in c.passed_cases}
+    for c in shards:  # one shard that found shared state decides for its runner
+        for name, shared in c.shared_state.items():
+            out.shared_state[name] = out.shared_state.get(name, False) or shared
     out.skipped_cases = [r for r in out.skipped_cases if r not in out.passed_cases]
     ran = {test_impact._PARAMS.sub("", r) for r in out.measured}
     out.unmeasured = [r for r in out.unmeasured if test_impact._PARAMS.sub("", r) not in ran]

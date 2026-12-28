@@ -489,3 +489,13 @@ def test_subset_shards_that_together_ran_every_listed_test_merge_as_a_whole_run(
     server = shard(["server"], listed=["T/A.cs::A", "T/B.cs::B"], coverage={"T/B.cs::B": {}})
     assert not cli._recorded_whole([sqlite, server])
     assert not cli._recorded_whole([shard(["r"])])
+
+
+def test_shared_state_is_saved_and_one_shard_that_found_it_decides(tmp_path):
+    """Whether a runner's classes share state (repeat = "auto") survives saving; merged, a shard
+    that found it decides for its runner."""
+    a = _shard(tmp_path, "a", listed=["T/A.cs::A"], shared_state={"sqlite": False, "main": False})
+    b = _shard(tmp_path, "b", listed=["T/B.cs::B"], shared_state={"sqlite": True})
+    assert a.collected.shared_state == {"sqlite": False, "main": False}
+    assert recording.merge([a, b]).shared_state == {"sqlite": True, "main": False}
+

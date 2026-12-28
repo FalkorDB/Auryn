@@ -1964,8 +1964,14 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
                 _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
                 _advance_coverage_commit(graph, root, project, since=since, clean=clean, head=started_at)
             return
+    shared = None
+    if since and not dry_run and not save_dir:  # a delta re-recording keeps the last full one's finding
+        from auryn.core import test_impact
+
+        _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+        shared = test_impact.shared_state_runners(graph, project)
     res = test_collect.collect(str(root), only=list(only) or None, dry_run=dry_run, jobs=jobs, log=log,
-                               tests=tests)
+                               tests=tests, shared_state=shared)
     if dry_run:
         return
     if res.failed:  # by name (also when the run errs): each reruns on every pull request until it passes
@@ -2093,6 +2099,7 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
                                       unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
                                       untested_files=test_collect.untested_everywhere(res) if complete else None,
                                       ran_files=res.ran_files)
+    test_impact.update_shared_state(graph, res.shared_state, project)  # delta re-recordings reuse it
     # every runner's whole list: the test classes the graph knows that none of them lists are never
     # recorded -- `tests-for` selects them on every change, and the recording says so (#1334)
     if unmark:

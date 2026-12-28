@@ -2566,7 +2566,7 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert restore.returncode == 0, restore.stdout + restore.stderr
     dll = next((proj / "Tests" / "bin").rglob("Tests.dll"))
     before = dll.read_bytes()
-    res = test_collect.collect(str(proj))
+    res = first = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
     assert sorted(res.listed) == [t + "AddTest", t + "AgainTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
@@ -2590,6 +2590,21 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 8
+    # repeat = "auto": the full run's probe found StateTest's other path and recorded twice; a run of
+    # AddTest alone, whose probe covers the same lines, records once
+    assert first.shared_state == {"dotnet0": True}
+    assert res.shared_state == {"dotnet0": False}
+    # what an earlier recording found is used without a probe (a delta re-recording)
+    logged: list[str] = []
+    res = test_collect.collect(str(proj), tests={t + "StateTest"}, shared_state={"dotnet0": False}, log=logged.append)
+    assert res.shared_state == {"dotnet0": False} and not any("probe" in m or "again" in m for m in logged)
+    # explicit overrides: repeat = 1 never probes, repeat = 2 always records twice
+    for given, again in (("1", False), ("2", True)):
+        _write(proj, {".auryn/tests.toml": f'[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\nrepeat = {given}\n'})
+        logged = []
+        res = test_collect.collect(str(proj), tests={t + "StateTest"}, log=logged.append)
+        assert res.shared_state == {} and not any("probe" in m for m in logged)
+        assert any("again" in m for m in logged) == again
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2972,4 +2987,10 @@ def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
     with pytest.raises(ValueError, match="repeat"):
         test_collect.runners(str(tmp_path))
     _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\n'})
-    assert test_collect.runners(str(tmp_path))[0].repeat == 2
+    assert test_collect.runners(str(tmp_path))[0].repeat is None  # "auto": probe, then decide
+    for given, want in (('"auto"', None), ("1", 1), ("2", 2)):
+        _write(tmp_path, {".auryn/tests.toml": f'[[runner]]\nkind = "dotnet"\nprojects = ["T"]\nrepeat = {given}\n'})
+        assert test_collect.runners(str(tmp_path))[0].repeat == want
+    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\nrepeat = "twice"\n'})
+    with pytest.raises(ValueError, match="auto"):
+        test_collect.runners(str(tmp_path))

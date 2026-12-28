@@ -558,6 +558,7 @@ args = "--max-threads 1"                 # optional: more arguments for each tes
 build = true                             # default: `dotnet build` each project first
 jobs = 4                                 # test classes at a time; 1 for a suite that shares a database
 timeout = 1800                           # seconds per test class
+repeat = "auto"                          # default: probe for shared state; 1 = once, 2 = always twice
 ```
 
 It builds each project (`dotnet build`, with the `dotnet` on `PATH`), lists its tests
@@ -586,6 +587,16 @@ base class defines runs, and is selected, under each class that extends it; a ne
 filtered out by the project's own arguments, such as another platform's tests) runs on every change,
 as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
 (VSTest projects and other frameworks are not yet).
+
+**Shared state (`repeat`).** Each class runs alone, but some suites keep state between processes: a
+database or a file named per fixture, which the first class to touch it creates and every later class
+finds (and cleans). Recorded once, the class that created it never covers the cleaning path, though in
+CI any class may take either. With `repeat = "auto"` (the default), after the run the first 10
+classes run again, on what the whole run left. If any covers other lines, the classes share state:
+every class runs a second time and its coverage is both runs' (a class that fails the second time is
+recorded as failed). If none does, the recording ends there, at the cost of those 10 runs. A delta
+re-recording (`--since`) uses what the last recording found instead of probing again. `repeat = 1`
+never runs a class twice; `repeat = 2` always does, without the probe.
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
 test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
