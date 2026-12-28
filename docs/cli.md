@@ -590,7 +590,7 @@ as a skipped test does. A project that builds for several target frameworks need
 built with `dotnet build -f` and that framework's application runs). With `query`, the runner lists
 only the tests the query's traits match and runs each class with `--filter-query
 /*/<namespace>/<class>/<traits>` (xUnit takes no simple filter beside a query, so a project whose own
-arguments use one is refused). Only xUnit v3 is supported (VSTest projects and other frameworks are
+arguments use one is refused). Runners whose queries split one class between them record it in parts: record them together (one recording, or shards merged with `--merge`), not each into the graph alone, which would keep only the last part. Only xUnit v3 is supported (VSTest projects and other frameworks are
 not yet).
 
 **Known limitation: state shared across processes.** Each class runs alone, once. Tests that share

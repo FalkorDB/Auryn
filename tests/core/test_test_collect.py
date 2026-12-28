@@ -2390,6 +2390,12 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     assert dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n",
                                       unnamed) == {"N.ATest": {"One"}}
     assert unnamed == ["adds two numbers"]
+    # ...and in a class's report, its outcome still counts (a skip leaves the class unmeasured)
+    report.write_text('<testsuites><testsuite name="t"><testcase classname="N.ATest" name="N.ATest.One" time="0"/>'
+                      '<testcase classname="N.ATest" name="adds two numbers" time="0"><skipped message="R"/>'
+                      '</testcase></testsuite></testsuites>')
+    got = dotnet_tools.read_junit(str(report))
+    assert (got.ran, got.skipped) == ({"One"}, {"adds two numbers"})
 
 
 def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):
@@ -2949,15 +2955,41 @@ def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_
         "<TargetFramework>net8.0</TargetFramework>", "<TargetFrameworks>net8.0;net9.0</TargetFrameworks>")
     # the query replaces the project's own trait filter (xUnit takes one or the other)
     files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace("--filter-not-trait category=failing ", "")
+    # a class the query cuts in two, one test of which skips at run time
+    files["Tests/SlicedTest.cs"] = """\
+using Xunit;
+
+namespace Demo.Tests;
+
+public class SlicedTest
+{
+    [Fact]
+    public void Runs() => Assert.Equal(1, Demo.Calc.Sub(3, 2));
+
+    [Fact]
+    public void Skips() { Assert.Skip("not here"); }
+
+    [Fact]
+    [Trait("category", "failing")]
+    public void Elsewhere() => Assert.Equal(0, Demo.Calc.Add(0, 0));
+}
+"""
     _write(proj, files)
     build = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
     if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
         pytest.skip("NuGet is unreachable")
+    if build.returncode != 0 and "NETSDK1045" in build.stdout + build.stderr:
+        pytest.skip("needs a .NET 9 SDK or later")
     assert build.returncode == 0, build.stdout + build.stderr
     t = "Tests/CalcTest.cs::"
-    res = test_collect.collect(str(proj), tests={t + "SubTest", t + "Outer::Inner"})
+    sliced = "Tests/SlicedTest.cs::SlicedTest"
+    res = test_collect.collect(str(proj), tests={t + "SubTest", t + "Outer::Inner", t + "DynamicTest", sliced})
     assert res.errors == []
     assert t + "SubTest" in res.measured  # OnlyElsewhere (category=failing) isn't this runner's
+    assert t + "SubTest" not in res.unrecorded
+    # a skip in a class another runner runs the rest of: another's whole run can't clear it (a merge)
+    assert sliced in res.unmeasured and sliced in res.unrecorded
+    assert t + "DynamicTest" in res.unmeasured and t + "DynamicTest" not in res.unrecorded  # not cut in two
     assert {11, 12, 13} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]  # a nested class, by its query
     # a query that matches none of a project's tests: the platform exits 8 and the project has nothing to
@@ -2966,6 +2998,11 @@ def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_
                                        'query = "[(category=nowhere)]"\n'})
     res = test_collect.collect(str(proj))
     assert res.errors == ["dotnet0: the runner lists no tests"]
+    # a filter in the runner's own arguments would widen the class's query (xUnit ORs two queries)
+    _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nframework = "net8.0"\n'
+                                       'query = "[(category!=failing)]"\nargs = "--filter-query /[(x=y)]"\n'})
+    res = test_collect.collect(str(proj))
+    assert len(res.errors) == 1 and "can't go with the runner's `query`" in res.errors[0]
     with pytest.raises(ValueError, match="query"):
         _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
         test_collect.runners(str(proj))

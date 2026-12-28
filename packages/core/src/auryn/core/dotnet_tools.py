@@ -591,10 +591,13 @@ def read_junit(path: str) -> Outcomes | None:
     except ET.ParseError:  # cut short (a timeout, a crash): no report
         return None
     for case in root.iter("testcase"):
-        got = test_name(case.get("name") or "", case.get("classname"))
-        if not got:
+        name = case.get("name") or ""
+        got = test_name(name, case.get("classname"))
+        # a test named by a display name without its class (only this class runs): by that name, so
+        # that its skip or failure counts
+        method = got[1] if got else name.split("(", 1)[0].strip() or name
+        if not method:
             continue
-        method = got[1]
         try:
             out.secs += float(case.get("time") or 0)
         except ValueError:

@@ -63,7 +63,7 @@ import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -2405,7 +2405,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     apps = [dotnet_tools.evaluate(dotnet, p, cwd, env, r.framework) for p in projects]
     tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
-    listed, work = _dotnet_list(r, out, apps, index, dotnet, env, log)  # before instrumenting
+    listed, work, sliced = _dotnet_list(r, out, apps, index, dotnet, env, log)  # before instrumenting
     # every assembly a test project builds, in each application's folder (each needs its symbols),
     # and any other there with symbols beside it: a library referenced as a file may be built from
     # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
@@ -2432,7 +2432,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         try:
             settings = dotnet_tools.write_settings(tmp)
             dotnet_tools.instrument(tool, files, backups, env, settings)
-            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings)
+            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings, sliced)
         finally:
             try:
                 dotnet_tools.restore(backups)
@@ -2463,8 +2463,10 @@ _MTP_ZERO_TESTS = 8  # Microsoft.Testing.Platform's exit code when no test match
 
 
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict, log=print):
-    """The test classes of every application, by runner id, and those to run (`want`)."""
+    """The test classes of every application, by runner id, those to run (`want`), and those `sliced`:
+    classes the runner's `query` lists some tests of, not all (another runner may run the rest)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
+    every: dict[str, set[str]] = {}             # with a query: runner id -> every method the project lists
     work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
     unplaced: list[str] = []
     unnamed: list[str] = []  # tests listed without their class (a DisplayName)
@@ -2472,17 +2474,34 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
         # every test the project has, its own filter aside: one it filters out here (a platform's)
         # may run in another job, so its class is marked to run on every change
         query = ["--filter-query", f"/{r.query}"] if r.query else []
-        simple = [a for a in app.args if a.startswith("--filter-") and a != "--filter-query"]
-        if r.query and simple:  # xUnit refuses a query filter next to them
-            raise ValueError(f"{app.project}: its own test arguments filter with {simple[0]}, which xUnit can't "
-                             f"combine with the runner's `query`: put that filter in the query instead")
+        # xUnit refuses a query next to a simple filter, and ORs two queries (one would widen the class's)
+        own = [a for a in (*app.args, *shlex.split(r.args or "")) if a.startswith("--filter-")]
+        if r.query and own:
+            raise ValueError(f"{app.project}: its test arguments filter with {own[0]}, which can't go with the "
+                             f"runner's `query`: put that filter in the query instead")
         res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
         classes = dotnet_tools.parse_listing(res.stdout, unnamed)
+        if r.query:  # a class in no namespace is queried by `*`: no other class may answer to its name
+            names = Counter(c.split("+", 1)[0].rpartition(".")[2] + c.partition("+")[1] + c.partition("+")[2]
+                            for c in classes)
+            clash = sorted(c for c in classes if "." not in c.split("+", 1)[0] and names[c] > 1)
+            if clash:
+                raise ValueError(f"{app.project}: test class {clash[0]} is in no namespace and another class has its "
+                                 f"name: a query can't run it alone")
         # 8: the platform found no test, as a query can match none of a project's: nothing to run here
         if res.returncode != 0 and not (res.returncode == _MTP_ZERO_TESTS and not classes):
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
+        if r.query and classes:  # the project's whole list: which classes the query cuts in two
+            whole = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
+                        os.path.dirname(app.path), env, r.timeout)
+            if whole.returncode != 0:
+                raise ValueError(f"{app.project}: --list-tests exited with code {whole.returncode}: "
+                                 f"{_tail(whole.stdout + whole.stderr)}")
+            for cls, methods in dotnet_tools.parse_listing(whole.stdout).items():
+                if cls in classes and (rid := dotnet_tools.test_id(index, cls, near)):
+                    every.setdefault(rid, set()).update(methods)
         for cls, methods in sorted(classes.items()):
             rid = dotnet_tools.test_id(index, cls, near)
             if rid is None:
@@ -2498,7 +2517,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
         raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
                          f"e.g. {unplaced[0]}")
     out.listed += sorted(listed)
-    return listed, work
+    return listed, work, frozenset(rid for rid, methods in every.items() if methods - listed[rid])
 
 
 @functools.lru_cache(maxsize=2)
@@ -2506,7 +2525,8 @@ def _static_skips(repo_root: str) -> dotnet_tools.StaticSkips:
     return dotnet_tools.StaticSkips(repo_root)  # once for every runner of a recording
 
 
-def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
+def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings,
+                sliced=frozenset()) -> None:
     paths = test_impact._RepoPaths(repo_root)
     # tests a source attribute skips everywhere (`Skip = "..."`, [Ignore]): they leave a class whole
     static = _static_skips(repo_root)
@@ -2595,10 +2615,10 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
         if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
             out.measured.append(rid)
-        elif not ran:  # every test of it skipped or filtered out here
-            out.unmeasured.append(rid)
-        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
-            out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
+        elif not ran or listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
+            out.unmeasured.append(rid)  # some (or none) ran: those that didn't (a platform's, a skip) may elsewhere
+            if rid in sliced:  # another runner measuring its other tests whole doesn't make it whole
+                out.unrecorded.append(rid)
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)
