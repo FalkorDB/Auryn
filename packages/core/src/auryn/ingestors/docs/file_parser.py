@@ -141,8 +141,9 @@ def _front_matter(lines: list[str]) -> tuple[int, str]:
                 return 0, ""
             title = ""
             for line in lines[1:j]:
-                if line.startswith("title:"):
-                    title = line.removeprefix("title:").strip(" \t").strip("\"'")
+                key = _YAML_KEY.match(line)
+                if key and key[1].strip().strip("\"'") == "title":
+                    title = line[key.end():].strip(" \t").strip("\"'")
                     break
             return j + 1, title
     return 0, ""  # an unclosed `---` is a thematic break, not front matter

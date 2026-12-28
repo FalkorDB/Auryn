@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.docs.build import build_graph
 from auryn.ingestors.docs.file_parser import parse_source
@@ -74,6 +76,12 @@ def test_front_matter_in_the_yaml_forms_a_parser_accepts():
     assert doc.title == "Guide" and [s.title for s in doc.sections] == ["Body"]
     # A comment and a key read as YAML: front matter, as GitHub, Jekyll and Hugo read it too.
     assert [s.title for s in parse_source("---\n# Intro\nStatus: stable\n---\n# Body\n").sections] == ["Body"]
+
+
+@pytest.mark.parametrize("line", ['"title": Guide', "'title': Guide", 'title : Guide', '"title": "Guide"'])
+def test_front_matter_title_is_read_however_its_key_is_written(line):
+    # Regression: only a bare `title:` was read, so these pages took their first heading as the title.
+    assert parse_source(f"---\nsubtitle: No\n{line}\n---\n# Body\n").title == "Guide"
 
 
 def test_title_falls_back_to_first_h1():
