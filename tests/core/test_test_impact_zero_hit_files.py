@@ -432,6 +432,9 @@ def test_a_windows_path_names_a_file_by_its_whole_path(text, named):
     ("pub const WIDE: usize = search::DEPTH * 2;", {"WIDE"}),
     ("use std::sync::Arc;", set()),  # (an import: nothing for other files)
     ("let x = foo as u8;", set()),
+    ("public const int LIMIT = 3;", {"LIMIT"}),  # C#: the declarator, not the type
+    ("pub struct Slot<T>", {"Slot"}),
+    ("static int helper(void) {", set()),  # a C function: its callers run its lines
 ])
 def test_the_names_a_line_declares(line, names):
     assert test_impact._declared_names(line) == names
@@ -476,3 +479,12 @@ def test_a_word_in_a_comment_is_not_a_use():
 ])
 def test_the_enum_or_struct_a_line_is_in(text, line, names):
     assert test_impact._enclosing_types(text, [(line, line)]) == names
+
+
+def test_a_changed_line_inside_a_wrapped_reexport_and_a_renamed_struct_name_what_they_declare():
+    old, new = "pub use search::{\n    DEPTH as LEVEL,\n    Hit,\n};\n", "pub use search::{\n    LIMIT as LEVEL,\n    Hit,\n};\n"
+    assert {"DEPTH", "LEVEL"} <= test_impact._removed_declarations(old, new)
+    assert {"LIMIT", "LEVEL"} <= test_impact._declared_in(new, [(2, 2)])
+    assert test_impact._removed_declarations("pub struct Slot {\n    pub at: u32,\n}\n",
+                                             "pub struct RenamedSlot {\n    pub at: u32,\n}\n") == {"Slot"}
+    assert test_impact._derivations(["const int WIDE = (int)Mode.A * 2;"])["Mode"] == {"WIDE"}

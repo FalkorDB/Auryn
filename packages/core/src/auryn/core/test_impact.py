@@ -4825,8 +4825,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         names |= _macro_names(new_text) ^ _macro_names(old_text)
         # what the changed lines declare, on both sides (a removed or renamed constant, an enum's
         # variant, a type, a re-export), by the text: the graph has the new side's, and not every kind
-        lines = (new_text or "").splitlines()
-        names |= {n for lo, hi in ranges for line in lines[max(lo, 1) - 1:max(hi, 0)] for n in _declared_names(line)}
+        names |= _declared_in(new_text, ranges)  # (a whole statement: a line inside a `pub use a::{` ... `};`)
         names |= _removed_declarations(old_text, new_text)
         outside = [(lo, hi) for lo, hi in ranges  # (lines outside every function: a function's own are its code)
                    if any(not any(sp.lo <= n <= sp.hi for sp in spans.get(path, ())) for n in range(lo, hi + 1))]
@@ -5830,9 +5829,11 @@ _TOKENS = {
     "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
 }
 _MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
+# a declaration's name: the word before its `=`, `:`, `;`, `{` or `<` (Rust's `const LIMIT: usize`, C#'s
+# `const int LIMIT = 3`, `struct Slot<T>`), or a macro's
 _DECLARES = re.compile(
-    r"\b(?:const|static|enum|type|typedef|define|macro_rules!)"
-    r"\s+(?:mut\s+)?([A-Za-z_]\w*)")
+    r"\b(?:const|static|enum|struct|union|type|typedef)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?([A-Za-z_]\w*)\s*(?=[=:;{<]|$)"
+    r"|\b(?:define|macro_rules!)\s*([A-Za-z_]\w*)")
 _REEXPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+use|export)\b")
 _RENAMES = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|export|import|from)\b")  # a line that may rename
 _NOT_NAMES = frozenset("use pub crate self super as mod export from default type".split())
@@ -5841,14 +5842,15 @@ _NOT_NAMES = frozenset("use pub crate self super as mod export from default type
 def _declared_names(line: str) -> set[str]:
     """The names a source line declares for other files: a constant, a type, a macro, and the names
     a re-export passes on (`pub use a::{B, C as D}`: B, C, D -- not the modules on the way)."""
-    out = set(_DECLARES.findall(line))
+    out = {a or b for a, b in _DECLARES.findall(line)}
     if _REEXPORT.match(line):
         out |= {m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)(?!\w|\s*::)", line)} - _NOT_NAMES
     return out
 
 
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
-_VALUE_DECL = re.compile(r"\b(?:const|static|define)\s+(?:mut\s+)?([A-Za-z_]\w*)")  # a value another derives from
+_VALUE_DECL = re.compile(  # a value another derives from (its name, as _DECLARES reads it)
+    r"\b(?:const|static)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?([A-Za-z_]\w*)\s*(?=[=:;])|\bdefine\s+([A-Za-z_]\w*)")
 # words no declaration is named: a language's keywords and placeholders
 _KEYWORDS = frozenset("_ fn dyn impl mut ref Self self super crate where as true false None Some Ok Err "
                       "new let var int char bool void auto unsigned signed long short float double usize isize "
@@ -5867,16 +5869,24 @@ def _language_of(path: str) -> str:
 
 
 def _statements(text: str, most: int = 40):
-    """A source's lines, with a declaration or an import/export that spans several (`pub use a::{` ...
-    `};`, `const W: usize =` / `    X * 2;`) joined into one: up to its `;`, or its brackets' close."""
+    """A source's lines, with a declaration or an import/export that spans several joined (`_spans`)."""
+    for _lo, _hi, joined in _spans(text, most):
+        yield joined
+
+
+def _spans(text: str, most: int = 40):
+    """(first line, last line, text) of a source's lines (1-based), with a declaration or an
+    import/export that spans several (`pub use a::{` ... `};`, `const W: usize =` / `    X * 2;`)
+    joined into one: up to its `;`, or its brackets' close."""
     lines = text.splitlines()
     i = 0
     while i < len(lines):
         line = lines[i]
         i += 1
         if not (_RENAMES.match(line) or _VALUE_DECL.search(line)):
-            yield line
+            yield i, i, line
             continue
+        first = i
         joined, n = line, 0
         while i < len(lines) and n < most:
             depth = sum(joined.count(c) for c in "({[") - sum(joined.count(c) for c in ")}]")
@@ -5886,7 +5896,7 @@ def _statements(text: str, most: int = 40):
             joined += " " + lines[i].strip()
             i += 1
             n += 1
-        yield joined
+        yield first, i, joined
 
 
 def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
@@ -5898,10 +5908,12 @@ def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
             if " as " in line and _RENAMES.match(line):
                 for a, b in _AS.findall(line):
                     out[a].add(b)
-            if (m := _VALUE_DECL.search(line)) and (eq := line.find("=", m.end())) >= 0:  # (its value: not its type)
-                for w in set(_IDENT.findall(line, eq + 1)) - _KEYWORDS:
-                    if w != m.group(1):
-                        out[w].add(m.group(1))
+            if m := _VALUE_DECL.search(line):
+                name = m.group(1) or m.group(2)
+                eq = line.find("=", m.end()) if m.group(1) else m.end()  # (its value: not its type)
+                for w in (set(_IDENT.findall(line, eq + 1)) - _KEYWORDS) if eq >= 0 else ():
+                    if w != name:
+                        out[w].add(name)
     return out
 
 
@@ -5943,14 +5955,16 @@ def _old_changed(old: str | None, new: str | None) -> list[tuple[int, int]]:
             difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal" and i2 > i1]
 
 
+def _declared_in(text: str | None, ranges: Iterable[tuple[int, int]]) -> set[str]:
+    """What the statements holding a line of `ranges` (1-based) declare (`_declared_names`)."""
+    ranges = list(ranges)
+    return {n for lo, hi, joined in _spans(text or "") if any(lo <= b and hi >= a for a, b in ranges)
+            for n in _declared_names(joined)} if ranges else set()
+
+
 def _removed_declarations(old: str | None, new: str | None) -> set[str]:
-    """What the old side's changed (replaced or deleted) lines of a file declared (`_declared_names`)."""
-    import difflib
-    if not old:
-        return set()
-    a, b = old.splitlines(), (new or "").splitlines()
-    return {n for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-            if tag != "equal" for line in a[i1:i2] for n in _declared_names(line)}
+    """What the statements holding the old side's changed (replaced or deleted) lines declared."""
+    return _declared_in(old, _old_changed(old, new)) if old else set()
 
 
 def _test_sources(graph, project: str | None) -> set[str]:
