@@ -310,3 +310,22 @@ def test_directed_traversals_cross_the_topic(graph):
 
     path = graph_queries.shortest_path(graph, checkout, listener, directed=True)
     assert path["found"] and [e["type"] for e in path["edges"]] == ["CALLS", "NOTIFIES"]
+
+
+def test_context_lists_the_hop_with_the_calls_not_the_neighbours(graph):
+    # the context view's callees/callers follow NOTIFIES, so its non-call neighbours must leave it
+    # out, as they leave out CALLS and INVOKES: the hop is listed once, not twice
+    w = GraphWriter(graph)
+    _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n")
+    _fn(w, "java://inv/Listener.on", "on", '@KafkaListener(topics = "orders")\nvoid on(String m) { }',
+        label="Method")
+    stitch(w)
+    ship, listener = "py://shop/ship", "java://inv/Listener.on"
+
+    ctx = graph_queries.context_view(graph, ship)
+    assert [e["to"] for e in ctx["callees"]] == [listener]
+    assert "NOTIFIES" not in {n["rel"] for n in ctx["neighbors"]}
+    assert "PUBLISHES_TO" in {n["rel"] for n in ctx["neighbors"]}
+    ctx = graph_queries.context_view(graph, listener)
+    assert [e["from"] for e in ctx["callers"]] == [ship]
+    assert "NOTIFIES" not in {n["rel"] for n in ctx["neighbors"]}

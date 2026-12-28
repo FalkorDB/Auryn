@@ -67,6 +67,7 @@ DEFAULT_QUERY_TIMEOUT_MS = 15000
 DEFAULT_IMPACT_EDGE_TYPES = ("CALLS", "INVOKES", "NOTIFIES", "DEPENDS_ON", "READS", "WRITES", "REFERENCES")
 DEFAULT_CLOSURE_CALL_EDGE_TYPES = ("CALLS", "INVOKES", "NOTIFIES")
 ASYNC_EDGE_TYPES = ("NOTIFIES",)
+_CALL_TYPES_LIST = ", ".join(f"'{t}'" for t in DEFAULT_CLOSURE_CALL_EDGE_TYPES)  # our constants: safe to interpolate
 DEFAULT_CLOSURE_DATA_EDGE_TYPES = ("READS", "WRITES")
 
 _SAFE_REL_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1631,7 +1632,8 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
 
     # Non-call neighbours (parameters, the containing class/module, endpoints, tables...), one entry
     # per relationship and direction (a procedure that reads AND writes one table lists both).
-    # CALLS/INVOKES are filtered in the query, before the limit, since callers/callees cover them.
+    # The call edges (CALLS/INVOKES/NOTIFIES) are filtered in the query, before the limit, since
+    # callers/callees cover them.
     hood = _context_neighbors(graph, node_id, _CONTEXT_NEIGHBORS)
     out["neighbors"] = hood["neighbors"]
     out["truncated"] = bool(hood["truncated"]
@@ -1642,14 +1644,14 @@ def context_view(graph: Graph, node_id: str, lines: str | None = None) -> dict |
 def _context_neighbors(graph: Graph, node_id: str, limit: int) -> dict:
     """Non-call 1-hop neighbours of `node_id` for get_context: `{neighbors, truncated}`, each entry
     `{id, label, name, rel, dir, properties}` -- one per relationship and direction, each direction
-    bounded at `limit` AFTER CALLS/INVOKES are excluded. Within a direction each edge TYPE is capped
-    at `_PER_TYPE_NEIGHBORS` first, so one hot relationship (a File's thousands of CHANGED commits)
-    can't crowd every structural neighbour out of the window."""
+    bounded at `limit` AFTER the call edges (DEFAULT_CLOSURE_CALL_EDGE_TYPES) are excluded. Within a
+    direction each edge TYPE is capped at `_PER_TYPE_NEIGHBORS` first, so one hot relationship (a
+    File's thousands of CHANGED commits) can't crowd every structural neighbour out of the window."""
     entries: list[dict] = []
     truncated = False
     for direction, pattern in (("out", "-[r]->"), ("in", "<-[r]-")):
         grouped = graph.ro_query(
-            f"MATCH (n:Entity {{id: $id}}){pattern}(m) WHERE NOT type(r) IN ['CALLS', 'INVOKES'] "
+            f"MATCH (n:Entity {{id: $id}}){pattern}(m) WHERE NOT type(r) IN [{_CALL_TYPES_LIST}] "
             "WITH type(r) AS rel, collect(m) AS ms RETURN rel, ms[0..$cap], size(ms) ORDER BY rel",
             {"id": node_id, "cap": _PER_TYPE_NEIGHBORS},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
