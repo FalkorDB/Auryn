@@ -13,10 +13,10 @@ parameter case covers every case). A test it doesn't know counts the median of t
 on a runner than recorded: REAL_PER_RECORDED scales it.
 
 `runners_for` sizes the run by that expected time, for the runner-minutes as much as the wait:
-every new runner costs ~STARTUP_SECONDS before its first test, so one more starts only when the
-runners already planned would each test for longer than RUNNER_SECONDS. A selection that fits one
-runner gets one (or runs in place, on the job that selected it, already set up); only a long one
-fans out, to at most MAX_RUNNERS. The whole suite (`-`) always takes MAX_RUNNERS.
+every new runner costs ~STARTUP_SECONDS before its first test, so the run gets one runner for each
+RUNNER_SECONDS of expected test time. A selection that fits one runner gets one (or runs in place,
+on the job that selected it, already set up); only a long one fans out, to at most MAX_RUNNERS.
+The whole suite (`-`) always takes MAX_RUNNERS.
 
 $IN_PLACE=false rules out running in place (at least one new runner): the selecting job then ends
 right after the selection, which matters when another job waiting on it (the bench) is the slower
@@ -25,6 +25,7 @@ path. The workflow decides; the plan's log says which mode it took and why.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
@@ -83,18 +84,18 @@ def in_place_allowed() -> bool:
 
 
 def runners_for(files: Weights, in_place: bool = True, whole: bool = False) -> int:
-    """How many new runners the tests get, by their expected time: the fewest that keep every runner's
-    share within RUNNER_SECONDS, never more than files; 0 (in place) when one would do and `in_place`
-    allows (MAX_RUNNERS when no count does). Either way a runner that can't shorten the slowest share
-    by more than its own start-up isn't started (one long test can set the time on any count). The
-    whole suite takes MAX_RUNNERS. None for no files."""
+    """How many new runners the tests get, by their expected time: one for each RUNNER_SECONDS of it
+    (on one runner), at most MAX_RUNNERS and never more than files; 0 (in place) when one does and
+    `in_place` allows. A runner that can't shorten the slowest share by more than its own start-up
+    isn't started (one long test can set the time on any count). The whole suite takes MAX_RUNNERS.
+    None for no files."""
     if not files:
         return 0
     most = min(MAX_RUNNERS, len(files))
     if whole:
         return most
     share = {k: max(_runner_seconds(files, part) for part in _split(files, k)) for k in range(1, most + 1)}
-    n = next((k for k in share if share[k] <= RUNNER_SECONDS), most)
+    n = min(most, max(1, math.ceil(share[1] / RUNNER_SECONDS)))  # a runner per RUNNER_SECONDS of the total
     while n > 1 and share[n - 1] <= share[n] + STARTUP_SECONDS:  # the last runner must earn its start-up
         n -= 1
     return 0 if n == 1 and in_place else n
@@ -162,7 +163,7 @@ def plan(selected: str) -> list[int]:
     files = _weights(_units(selected), whole)
     allowed = in_place_allowed()
     n = runners_for(files, allowed, whole)
-    rule = "the whole suite: every runner" if whole else f"another runner past ~{RUNNER_SECONDS} s each"
+    rule = "the whole suite: every runner" if whole else f"a runner per ~{RUNNER_SECONDS} s of it"
     print(f"expected test time: ~{_runner_seconds(files, list(files)):.0f} s on one runner ({rule})", file=sys.stderr)
     for k in range(0, min(MAX_RUNNERS, len(files)) + 1):  # the log says why
         note = "  <- chosen" if k == n else ("  (not allowed: IN_PLACE=false)" if k == 0 and not allowed else "")

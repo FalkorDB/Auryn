@@ -295,6 +295,11 @@ def test_the_whole_suite_always_takes_four_runners():
     assert shard_tests.runners_for(_files(1.0, 1.0), whole=True) == 2  # never more runners than files
 
 
+def test_uneven_files_are_sized_by_their_total():
+    # 500 s in three files: two runners (one tests ~330 s), not a third for the imbalance
+    assert shard_tests.runners_for(_files(170.0, 170.0, 160.0)) == 2
+
+
 def test_runners_that_cant_shorten_a_long_test_are_not_started():
     # one 600 s test sets the time on any count (past RUNNER_SECONDS); the rest runs beside it on the
     # runner's other worker, so more runners would only wait
@@ -324,7 +329,7 @@ def test_the_mode_line_names_the_runners_chosen(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("IN_PLACE", "false")
     assert shard_tests.plan("sel") == [1, 2]
     err = capsys.readouterr().err
-    assert "expected test time: ~400 s on one runner (another runner past ~300 s each)" in err
+    assert "expected test time: ~400 s on one runner (a runner per ~300 s of it)" in err
     assert "2 runner(s): ~220 s, ~440 runner-s  <- chosen" in err
 
 
