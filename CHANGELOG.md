@@ -7,7 +7,7 @@ All notable changes to Auryn are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- **Test impact (.NET): a dotnet runner can filter by traits, as a CI job does (`query`).** A repository whose test jobs split the suite by trait (`--filter-query "/[(Suite=BVT)&(Provider=None)]"`) records one runner per job, each with the trait part of that query: `query = "[(Suite=BVT)&(Provider=None)]"`. The runner lists only the tests it matches and runs each class with `--filter-query /*/<namespace>/<class>/<traits>`. xUnit can't combine a query with the simple filters (`--filter-trait`...), so a project whose own test arguments use one is refused with a message saying to move it into the query.
+- **Test impact (.NET): a dotnet runner can filter by traits, as a CI job does (`query`).** A repository whose test jobs split the suite by trait (`--filter-query "/[(Suite=BVT)&(Provider=None)]"`) records one runner per job, each with the trait part of that query: `query = "[(Suite=BVT)&(Provider=None)]"`. The runner lists only the tests it matches and runs each class with `--filter-query /*/<namespace>/<class>/<traits>`. xUnit can't combine a query with the simple filters (`--filter-trait`...), so a project whose own test arguments use one is refused with a message saying to move it into the query. A project whose tests the query matches none of (the platform exits 8) has nothing to run, and is not an error.
 - **Test impact (.NET): a dotnet runner can name the target framework (`framework`).** A test project that builds for several frameworks (`<TargetFrameworks>net10.0;net11.0</TargetFrameworks>`) was refused. `framework = "net10.0"` builds it with `dotnet build -f net10.0` and runs that framework's test application.
 
 ### Fixed

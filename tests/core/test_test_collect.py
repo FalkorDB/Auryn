@@ -2958,6 +2958,12 @@ def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_
     assert t + "SubTest" in res.measured  # OnlyElsewhere (category=failing) isn't this runner's
     assert {11, 12, 13} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]  # a nested class, by its query
+    # a query that matches none of a project's tests: the platform exits 8 and the project has nothing to
+    # run (one of a runner's many may be all filtered out); a runner that lists nothing at all still errs
+    _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nframework = "net8.0"\n'
+                                       'query = "[(category=nowhere)]"\n'})
+    res = test_collect.collect(str(proj))
+    assert res.errors == ["dotnet0: the runner lists no tests"]
     with pytest.raises(ValueError, match="query"):
         _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
         test_collect.runners(str(proj))

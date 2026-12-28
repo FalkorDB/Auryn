@@ -2459,6 +2459,9 @@ def _report_files(path: str) -> list[str]:
     return [f for f in seen if f]
 
 
+_MTP_ZERO_TESTS = 8  # Microsoft.Testing.Platform's exit code when no test matched
+
+
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
     """The test classes of every application, by runner id, and those to run (`want`)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
@@ -2474,9 +2477,10 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
                              f"combine with the runner's `query`: put that filter in the query instead")
         res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
-        if res.returncode != 0:
-            raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         classes = dotnet_tools.parse_listing(res.stdout)
+        # 8: the platform found no test, as a query can match none of a project's: nothing to run here
+        if res.returncode != 0 and not (res.returncode == _MTP_ZERO_TESTS and not classes):
+            raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
         for cls, methods in sorted(classes.items()):
             rid = dotnet_tools.test_id(index, cls, near)
