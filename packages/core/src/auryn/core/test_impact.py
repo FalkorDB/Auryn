@@ -4465,13 +4465,22 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         old_inert = inert_lines(path, old_text)
         changes = impact._translate(hunks, old, new, (old_inert, inert_lines(path, text)))
         if removed_outside is not None and path not in removed_outside:
-            held = [x for x in (*spans.get(path, ()), *decls.get(path, ())) if impact._project_of(x.id, projects) == pid]
-            for i in (i for h in hunks for i in range(h.start, h.start + h.count) if i not in (old_inert or ())):
-                c = old.change(i)
-                if isinstance(c, tuple) and not any(x.lo <= c[1] and x.hi >= c[0] for x in held) \
-                        and not _only_imports(old_root, renamed.get(path, path), i, i):
-                    removed_outside[path] = i
-                    break
+            held = [{"lo": x.lo, "hi": x.hi} for x in (*spans.get(path, ()), *decls.get(path, ()))
+                    if impact._project_of(x.id, projects) == pid]
+            # (only a line the graph's version has itself: one it lacks is placed by the lines around
+            # it or above it, a deleted method's by its class's header)
+            outside = [i for h in hunks for i in range(h.start, h.start + h.count) if i not in (old_inert or ())
+                       and i in old.held and (c := old.change(i)) and not any(impact._touches(x, c) for x in held)]
+            runs: list[list[int]] = []
+            for i in outside:
+                if runs and runs[-1][1] == i - 1:
+                    runs[-1][1] = i
+                else:
+                    runs.append([i, i])
+            # (an import a change to its functions needs, as on the new side; one parse per run)
+            first = next((lo for lo, hi in runs if not _only_imports(old_root, renamed.get(path, path), lo, hi)), None)
+            if first is not None:
+                removed_outside[path] = first
         for of in (spans, decls):
             moved = []
             for s in of.get(path, ()):
@@ -5090,6 +5099,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
+            if path in removed_outside and not outside:  # removed, by its old line (see _on_new_side)
+                outside = [(removed_outside[path], removed_outside[path])]
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT CASE WHEN t IS NULL THEN NULL "
