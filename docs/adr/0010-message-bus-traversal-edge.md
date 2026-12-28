@@ -34,8 +34,10 @@ The stitch also writes a distinct derived edge, **`publisher -NOTIFIES-> subscri
   publish or subscribe takes its edge with it. The raw `PUBLISHES_TO`/`SUBSCRIBES_TO` edges and the
   `Topic` node stay, for provenance and the viewer.
 
-Which traversals follow it (`who_calls`/`callees`/`impact_of`/`trace_entrypoint` are the core
-queries behind `ask`; the agent-facing MCP tools are `related` and `path_between`):
+Which traversals follow it (`who_calls`/`callees`/`impact_of`/`trace_entrypoint` are core queries;
+the agent-facing MCP tools are `related` and `path_between`, and `ask`'s traces and impact answers
+follow it through `trace_entrypoint` and the default impact edge set. `ask`'s caller and callee answers follow `CALLS` only, so
+they don't cross the hop):
 
 | Traversal | Follows `NOTIFIES`? | Why |
 |---|---|---|

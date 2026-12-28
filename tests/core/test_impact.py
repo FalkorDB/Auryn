@@ -431,7 +431,7 @@ def test_impact_of_diff_does_not_walk_back_over_an_async_hop(graph):
     publisher (or the callers above it) as broken, though impact_of follows the same NOTIFIES edge."""
     graph.query(
         "MATCH (place:Function {name:'place_order'}) "
-        "CREATE (on:Method {id:'inventory://inventory/Listener.on_order', name:'on_order', "
+        "CREATE (on:Method:Entity {id:'inventory://inventory/Listener.on_order', name:'on_order', "
         "file_path:'inventory/listener.py', line_start:3, line_end:9}), "
         "(place)-[:NOTIFIES {provenance:'message-bus', topics:['order.placed']}]->(on)"
     )
