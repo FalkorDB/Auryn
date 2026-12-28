@@ -4959,6 +4959,29 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not _is_doc(path) and (not importing or untested(path)):  # a process -- unless its own tests run
                 unreached.append((None, path, bool(importing)))
 
+    # a JavaScript lockfile whose root workspace's dependencies moved (a single-package repository,
+    # a bump of shared tooling): as a change to each file importing a moved package, where it does
+    # -- when every one of them is imported only by code the tests load
+    deps_moved: dict[str, set[str]] = {}  # lockfile -> its other workspaces whose dependencies moved
+    if old_root is not None:
+        changed = dict(changed)
+        for path in [p for p in changed if posixpath.basename(p) in lockfiles.LOCKFILES]:
+            moved = lockfiles.affected_dependencies(path, _read(old_root, path), _read(source_root, path))
+            if not moved or "" not in moved:
+                continue
+            base = posixpath.dirname(path)
+            at = _dependency_imports(graph, sorted(moved[""]), base, source_root, modules, project,
+                                     lambda f: measured(f) or test_module(f))
+            if at is None:  # a package no loaded code imports (a tool, a build step's): everything
+                continue
+            deps_moved[path] = {w for w in moved if w}
+            for f, lines in at.items():
+                changed[f] = sorted(set(changed.get(f, [])) | {(ln, ln) for ln in lines})
+            manifest = posixpath.join(base, "package.json") if base else "package.json"
+            if manifest in changed and _only_dependencies_changed(_read(old_root, manifest),
+                                                                  _read(source_root, manifest)):
+                del changed[manifest]  # the lockfile says what its new versions moved
+
     for path, why in _build_time_changes(changed, source_root, repo, sides).items():
         sel.run_all.append(f"{path} ({why})")
 
@@ -5107,7 +5130,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
-                    ws = lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path))
+                    ws = (deps_moved[path] if path in deps_moved else
+                          lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path)))
                     if ws is not None and "" not in ws:
                         base = os.path.dirname(path)
                         for w in sorted(ws):
@@ -5356,6 +5380,51 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return finish()
+
+
+_DECLARATION_FILE = re.compile(r"\.d\.[mc]?ts$")
+_DEPENDENCY_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+
+def _only_dependencies_changed(old: str | None, new: str | None) -> bool:
+    """Two versions of a package.json that differ only in the versions their dependency sections ask
+    for, or the packages they list: what that installs is the lockfile's to say."""
+    try:
+        a, b = json.loads(old or ""), json.loads(new or "")
+    except ValueError:
+        return False
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    rest = lambda d: {k: v for k, v in d.items() if k not in _DEPENDENCY_SECTIONS}  # noqa: E731
+    return rest(a) == rest(b)
+
+
+def _dependency_imports(graph, names: list[str], base: str, source_root, modules: dict[str, str],
+                        project: str | None, loaded) -> dict[str, set[int]] | None:
+    """The files (under the lockfile's folder `base`) importing each of the packages `names`, and
+    the lines that name it -- or None when one of them can't be followed so: imported by no file,
+    by one no test loads (`loaded`: a build script, a tool's config), or by name nowhere in the file.
+    A package no code imports may still run in every test (a test runner, a plugin a config names)."""
+    by_id = {m: p for p, m in modules.items() if in_project(m, project)}
+    out: dict[str, set[int]] = defaultdict(set)
+    for name in names:
+        specs = [f"extern://typescript/{name}", f"extern://typescript/{name}/"]
+        files = {by_id[m] for (m,) in _rows(
+            graph, "UNWIND $ids AS s MATCH (m)-[:IMPORTS]->(x) WHERE x.id = s OR "
+                   "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id", specs) if m in by_id}
+        files = {f for f in files if not base or f.startswith(base + "/")}
+        if not files:
+            return None
+        files = {f for f in files if not _DECLARATION_FILE.search(f)}  # types only: never runs
+        if not all(loaded(f) for f in files):
+            return None
+        quoted = re.compile(r"""["']""" + re.escape(name) + r"""(/[^"']*)?["']""")
+        for f in files:
+            lines = {k for k, x in enumerate((_read(source_root, f) or "").split("\n"), 1) if quoted.search(x)}
+            if not lines:
+                return None
+            out[f] |= lines
+    return dict(out)
 
 
 def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,

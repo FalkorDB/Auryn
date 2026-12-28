@@ -2049,6 +2049,115 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
     assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]
 
 
+SINGLE_YARN = """\
+__metadata:
+  version: 8
+  cacheKey: 10
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    "@types/pad": "npm:^1.0.0"
+    esbuild: "npm:^0.20.0"
+    jest: "npm:^30.0.0"
+    left-pad: "npm:^1.0.0"
+    lodash: "npm:^4.0.0"
+  languageName: unknown
+  linkType: soft
+
+"@types/pad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "@types/pad@npm:1.0.0"
+  checksum: 10/ttt
+  languageName: node
+  linkType: hard
+
+"esbuild@npm:^0.20.0":
+  version: 0.20.0
+  resolution: "esbuild@npm:0.20.0"
+  checksum: 10/eee
+  languageName: node
+  linkType: hard
+
+"jest@npm:^30.0.0":
+  version: 30.0.0
+  resolution: "jest@npm:30.0.0"
+  dependencies:
+    lodash: "npm:^4.0.0"
+  checksum: 10/jjj
+  languageName: node
+  linkType: hard
+
+"left-pad@npm:^1.0.0":
+  version: 1.3.0
+  resolution: "left-pad@npm:1.3.0"
+  checksum: 10/bbb
+  languageName: node
+  linkType: hard
+
+"lodash@npm:^4.0.0":
+  version: 4.17.21
+  resolution: "lodash@npm:4.17.21"
+  checksum: 10/ccc
+  languageName: node
+  linkType: hard
+"""
+
+
+def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_path):
+    """A single-package repository: a lockfile change moving its own dependencies runs the tests
+    that load a file importing a moved package, as a change to that import would -- package.json's
+    new versions with it. A package no file imports (a test runner), or one only a file no test loads
+    imports (a build script), runs every test; one only a declaration file imports runs none."""
+    root = tmp_path / "app"
+    (root / "src").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    files = {
+        "src/pad.ts": "import leftPad from 'left-pad';\nexport function pad(s: string) {\n  return leftPad(s, 2);\n}\n",
+        "src/ids.ts": "import { identity } from \"lodash/identity\";\nexport function id(s: string) {\n  return identity(s);\n}\n",
+        "src/types.d.ts": "import type { Pad } from '@types/pad';\nexport type P = Pad;\n",
+        "scripts/build.ts": "import { build } from 'esbuild';\nexport function run() {\n  return build({});\n}\n",
+        "src/pad.test.ts": "import { pad } from './pad';\n\nit('pads', () => {\n  expect(pad('x')).toBe(' x');\n});\n",
+        "src/ids.test.ts": "import { id } from './ids';\n\nit('ids', () => {\n  expect(id('x')).toBe('x');\n});\n",
+    }
+    for rel, text in files.items():
+        (root / rel).write_text(text)
+    deps = {"@types/pad": "^1.0.0", "esbuild": "^0.20.0", "jest": "^30.0.0", "left-pad": "^1.0.0", "lodash": "^4.0.0"}
+    manifest = {"name": "app", "scripts": {"test": "jest"}, "devDependencies": deps}
+    (root / "package.json").write_text(json.dumps(manifest))
+    (root / "yarn.lock").write_text(SINGLE_YARN)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "src/pad.test.ts": {"src/pad.ts": {1, 2, 3}},
+        "src/ids.test.ts": {"src/ids.ts": {1, 2, 3}},
+    }, source_root=str(root))
+
+    def sel(old_resolution, new_resolution, new_manifest=None):
+        new = SINGLE_YARN.replace(old_resolution, new_resolution)
+        (root / "yarn.lock").write_text(new)
+        (root / "package.json").write_text(json.dumps(new_manifest or manifest))
+        old = {"yarn.lock": SINGLE_YARN, "package.json": json.dumps(manifest)}
+        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)], "package.json": [(1, 1)]},
+                                        source_root=str(root), old_root=old.get)
+
+    bumped = {**manifest, "devDependencies": {**deps, "left-pad": "^1.3.1"}}
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped)
+    assert s.run_all == [] and sorted(s.tests) == ["src/pad.test.ts"]
+    # lodash moves under jest too, which no file imports: every test
+    s = sel('resolution: "lodash@npm:4.17.21"', 'resolution: "lodash@npm:4.18.0"')
+    assert sorted(s.run_all) == ["package.json", "yarn.lock"]
+    s = sel('resolution: "@types/pad@npm:1.0.0"', 'resolution: "@types/pad@npm:1.0.1"')
+    assert s.run_all == [] and s.tests == {}
+    assert sorted(sel('resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"').run_all) == [
+        "package.json", "yarn.lock"]
+    assert sorted(sel('resolution: "esbuild@npm:0.20.0"', 'resolution: "esbuild@npm:0.20.1"').run_all) == [
+        "package.json", "yarn.lock"]
+    # package.json changed beyond its dependencies: it runs every test, as before
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', {**bumped, "type": "module"})
+    assert s.run_all == ["package.json"] and "src/pad.test.ts" in s.tests
+
+
 # -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------
 JAVA_LIB = """\
 package org.ex;

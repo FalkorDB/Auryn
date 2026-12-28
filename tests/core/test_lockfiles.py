@@ -293,3 +293,17 @@ def test_pnpm_v6_aliases_with_a_leading_slash():
           "  /is-number@6.0.0:\n    resolution: {integrity: sha512-bbb}\n\n  /jest@30.0.0:\n    resolution: {integrity: sha512-ccc}\n")
     new = v6.replace("sha512-bbb", "sha512-bbb2")
     assert lockfiles.affected_workspaces("pnpm-lock.yaml", v6, new) == {"packages/a"}
+
+
+def test_yarn_the_dependencies_that_moved_per_workspace():
+    """Each affected workspace's own dependencies that moved: directly, through a package they
+    resolve to, or added to its list; a workspace it uses is not one."""
+    new = bump(bump(YARN, 'resolution: "supports-color@npm:9.0.0"', 'resolution: "supports-color@npm:9.1.0"'),
+               "checksum: 10/eee", "checksum: 10/fff")
+    assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"packages/b": {"chalk"}}
+    new = bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')
+    assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"": {"jest"}}
+    new = bump(YARN, '    lodash: "npm:^4.0.0"\n  languageName: unknown', '    lodash: "npm:^4.0.0"\n    ms: "npm:^2"\n  languageName: unknown')
+    assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"packages/c": {"ms"}}
+    assert lockfiles.affected_dependencies("yarn.lock", YARN, YARN) == {}
+    assert lockfiles.affected_dependencies("yarn.lock", "x", YARN) is None
