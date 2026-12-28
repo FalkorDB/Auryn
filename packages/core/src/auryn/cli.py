@@ -2400,7 +2400,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())
-        selected = known if sel.run_all else len(_selected_units(sel.tests, units))
+        if sel.run_all:
+            selected = known
+        else:
+            # a test the graph doesn't know yet (new, or never recorded) is one more of the suite's:
+            # counted in both, so the selection is never more tests than the suite has
+            picked = _selected_units(sel.tests, units)
+            selected = len(picked)
+            known += len(picked - {u for us in units.values() for u in us})
         doc = {"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
                "known_tests": known, "selected_tests": selected,
                "time": _selection_time(rows, sel, listed),
@@ -2434,15 +2441,17 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
     """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
     -- a test by its cases when selected by case, a file, class or folder by the known tests in
-    it -- each once. An id the graph doesn't know (a case, a new test) counts as itself."""
+    it -- each once. A case of a test counted whole counts as that test; an id the graph doesn't
+    know (a case no recording measured, a new test) counts as itself, and `known_tests` adds it."""
     from auryn.core import test_impact
 
     out: set[str] = set()
     for rid in selected:
         if rid in units:
             out.update(units[rid])
-        elif test_impact._PARAMS.sub("", rid) in units:  # a case
-            out.add(rid)
+        elif test_impact._PARAMS.sub("", rid) in units:  # a case: of a test counted whole, the test
+            whole = test_impact._PARAMS.sub("", rid)
+            out.add(whole if units[whole] == [whole] else rid)
         else:
             inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
             out.update(inside or [rid])

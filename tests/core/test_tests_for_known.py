@@ -133,3 +133,18 @@ def test_an_inherited_test_fails_by_its_class_not_by_every_class_that_runs_it(gr
     # the sibling passed then, fails now; the one that failed passes
     _record(graph, root, monkeypatch, "TestOne")
     assert _json(_run(root, base, "--json", "--known"))["failing_ids"] == [ONE]
+
+
+
+def test_a_new_test_counts_in_the_suite_so_the_selection_is_never_larger(graph, tmp_path, monkeypatch):
+    """A test added since the recording is selected, and counted in the suite too: every known test
+    selected plus the new one read "3 of 2" before."""
+    root, base = _setup(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    with open(root / "tests/test_a.py", "a") as fh:
+        fh.write("\n\ndef test_new():\n    assert f(0) == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("a new test", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    doc = _json(_run(root, base, "--json"))
+    assert set(doc["tests"]) == {"tests/test_a.py::test_f", "tests/test_a.py::test_g", "tests/test_a.py::test_new"}, doc
+    assert (doc["selected_tests"], doc["known_tests"]) == (3, 3), doc

@@ -297,7 +297,8 @@ def test_no_new_definitions_without_both_sides_or_in_a_conftest(tmp_path):
 
 def test_a_module_level_change_counts_a_never_recorded_test_once(monkeypatch, graph, project):
     """The module rule selects every test function the module defines, one no recording listed too
-    (conservative); `selected_tests` counts that bare id as one test."""
+    (conservative); `selected_tests` counts that bare id as one test, and `known_tests` counts it as
+    one more of the suite's."""
     root, repo, base, _ = project
     head = _change(root, repo, 'NAMES = ["a", "b"]\n', 'NAMES = ["a", "b"]\nLIMIT = 3\n')
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
@@ -306,7 +307,7 @@ def test_a_module_level_change_counts_a_never_recorded_test_once(monkeypatch, gr
     sel = json.loads(res.stdout)
     never = "tests/test_models.py::test_never"
     assert set(sel["tests"]) == MODULE_TESTS | {never}, sel
-    assert sel["selected_tests"] == len(MODULE_TESTS) + 1 and sel["known_tests"] == 4, sel
+    assert sel["selected_tests"] == len(MODULE_TESTS) + 1 and sel["known_tests"] == 5, sel
 
 
 @pytest.mark.parametrize("old, new", [

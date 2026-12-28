@@ -387,6 +387,9 @@ def test_selected_tests_counts_what_runs_once():
     assert len(cli._selected_units(["t/a.py", "t/a.py::test_p"], units)) == 4          # a file, and a test in it
     assert len(cli._selected_units(["t/a.py::test_p[2]", "t/b.py::test_r"], units)) == 2
     assert len(cli._selected_units(["t/c.py::test_new", "t"], units)) == 6
+    # cases of a test the graph counts whole are that one test
+    assert cli._selected_units(["t/a.py::test_q[x]", "t/a.py::test_q[y]"], units) == {"t/a.py::test_q"}
+    assert cli._selected_units(["t/a.py::test_p[9]"], units) == {"t/a.py::test_p[9]"}  # a case not measured
 
 
 def test_a_failed_case_skipped_by_a_full_recording_stays_failed(graph, tmp_path, monkeypatch):
