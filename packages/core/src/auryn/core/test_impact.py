@@ -2794,6 +2794,16 @@ def _only_comments(root: str | None, path: str, lo: int, hi: int) -> bool:
     return all(k in inert for k in range(lo, hi + 1))
 
 
+def _holds_code(root: str | None, path: str, lo: int, hi: int) -> bool:
+    """Whether new-side lines lo..hi hold a line of code: not blank, not inert. Without the source,
+    not known: they may be only the blank lines between two functions."""
+    lines = _new_lines(root, path, lo, hi)
+    if lines is None:
+        return False
+    inert = inert_lines(path, _read(root, path)) or set()
+    return any(line.strip() and lo + k not in inert for k, line in enumerate(lines))
+
+
 def _python_import_lines(text: str) -> set[int] | None:
     """Lines of a Python file's top-level import statements (a parenthesised import spans several)."""
     import ast
@@ -5140,7 +5150,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
-            for lo, hi in ([] if hit else not_own([(lo, hi)])):
+            # (a hunk through a function can hold code outside every function too: a class's
+            # header renamed above the methods it keeps, a constant beside a new function)
+            parts = [p for p in _outside_spans(lo, hi, file_spans) if _holds_code(source_root, path, *p)] \
+                if hit else [(lo, hi)]
+            for lo, hi in not_own(parts):
                 if _only_comments(source_root, path, lo, hi):
                     continue
                 # imports a change to this file's functions needs: those functions' tests are selected

@@ -393,6 +393,32 @@ def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, gra
     assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
 
 
+@pytest.mark.parametrize("synced", ["commit", "edit"])
+def test_tests_for_a_class_renamed_in_a_hunk_with_a_new_function(monkeypatch, graph, tmp_path, synced):
+    """C is renamed K, its methods' lines unchanged, and git puts the new header in one hunk with a
+    new function above it (#1369): the hunk touches a function, but C's header is code outside
+    every function, and test_c, which calls C().m, still runs once the graph is synced to it."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    (root / "lib.py").write_text("def a(x):\n    y = x + 0\n    return y\n\n\n"
+                                 "class C:\n    def m(self, x):\n        y = x + 1\n        return y\n")
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\ndef test_a():\n    assert a(0) == 0\n\n\n"
+                                                "def test_c():\n    assert C().m(0) == 1\n")
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"lib.py": {2, 3}},
+                                        "tests/test_lib.py::test_c": {"lib.py": {8, 9}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    text = (root / "lib.py").read_text()
+    (root / "lib.py").write_text(text.replace("class C:\n", "def new(x):\n    return x\n\n\nclass K:\n"))
+    if synced == "commit":
+        _commit_all(repo, "rename C, add new")
+    _sync(graph, root)
+    assert "c" in _tests_for(root)[0]
+
+
 def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, graph, tmp_path):
     """b's `return y` gives way to a new function below it, with the graph synced to the edit: git
     keeps that line as the new function's, so no changed line is b's, yet b changed."""
