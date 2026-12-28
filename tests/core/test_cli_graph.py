@@ -488,23 +488,26 @@ def test_tests_for_a_changed_import_selects_the_functions_reading_what_it_binds(
 
 
 @pytest.mark.parametrize("synced", [False, True])
-def test_tests_for_a_function_whose_decorator_a_moved_function_took(monkeypatch, graph, tmp_path, synced):
+@pytest.mark.parametrize("dec", ["@deco\n", "@deco(\n    1,\n)\n"])
+def test_tests_for_a_function_whose_decorator_a_moved_function_took(monkeypatch, graph, tmp_path, synced, dec):
     """Decorated c moves from above b to between d's decorator and d, which loses it: git
-    keeps d's decorator line, now c's, and adds c's other lines below it. No line of d changed, and
-    c's header is as it was, but d's decorator is gone."""
+    keeps d's decorator (its last line, of a decorator over lines), now c's, and adds c's other
+    lines below it. No line of d changed, and c's header is as it was, but d's decorator is gone."""
     root = tmp_path / "r"
     (root / "tests").mkdir(parents=True)
-    top, c = "def deco(f):\n    return f\n\n\n", "@deco\ndef c(x):\n    return x + 2\n\n\n"
+    top = "def deco(*a):\n    return a[0] if callable(a[0]) else lambda f: f\n\n\n"
+    c = dec + "def c(x):\n    return x + 2\n\n\n"
     b, d = "def b(x):\n    return x + 1\n\n\n", "def d(x):\n    return x + 3\n"
-    (root / "lib.py").write_text(top + c + b + "@deco\n" + d)
+    (root / "lib.py").write_text(top + c + b + dec + d)
+    old = (root / "lib.py").read_text().split("\n")
+    body = {n: old.index(f"    return x + {k}") + 1 for n, k in (("b", 1), ("c", 2), ("d", 3))}
     (root / "tests" / "test_lib.py").write_text("from lib import *\n" + "".join(
         f"\n\ndef test_{n}():\n    assert {n}(0)\n" for n in "bcd"))
     repo = _repo(root)
     _commit_all(repo, "recorded")
     _sync(graph, root)
-    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_c": {"lib.py": {7}},
-                                        "tests/test_lib.py::test_b": {"lib.py": {11}},
-                                        "tests/test_lib.py::test_d": {"lib.py": {16}}}, complete=True)
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {k}} for n, k in body.items()},
+                                complete=True)
     cli._advance_coverage_commit(graph, root, None)
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
     (root / "lib.py").write_text(top + b + c + d)

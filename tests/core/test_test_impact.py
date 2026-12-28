@@ -4721,7 +4721,11 @@ def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_
     ("a.ts", "import { a, b as c } from './m';\n", "import { a } from './m';\n", {"a", "c"}),
     ("a.ts", "import d from 'm';\n", "import * as d from 'm';\n", {"d"}),
     ("a.js", "import x from 'm';\n", "import 'm';\n", None),
-    ("a.go", 'import (\n\t"fmt"\n)\n', 'import (\n\tfmt "github.com/x/fmt/v2"\n)\n', {"fmt"}),
+    ("a.py", "from m import a\n", "from __future__ import annotations\nfrom m import a\n", None),
+    ("a.py", "from m import x\nfrom n import x\n", "from n import x\nfrom m import x\n", {"x"}),
+    ("a.ts", "import { a as\tb } from './m';\n", "import { a as\tb } from './n';\n", {"b"}),
+    ("a.go", 'import (\n\tf "fmt"\n)\n', 'import (\n\tf "github.com/x/fmt/v2"\n)\n', {"f"}),
+    ("a.go", 'import "example/first"\n', 'import "example/second"\n', None),
     ("a.go", 'import "os"\n', 'import . "os"\n', None),
     ("A.java", "import a.b.C;\n", "import a.d.C;\n", {"C"}),
     ("A.java", "import a.b.C;\n", "import a.b.*;\n", None),
@@ -4729,6 +4733,10 @@ def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_
     ("A.cs", "using X.Y;\n", "using X.Z;\n", None),
     ("a.rs", "use a::{b, c::d as e};\n", "use a::{b, c::d};\n", {"b", "d", "e"}),
     ("a.rs", "use a::b;\n", "use a::*;\n", None),
+    ("a.rs", "use old::foo as\tbar;\n", "use new::foo as\tbar;\n", {"bar"}),
+    ("a.rs", "use a::r#type;\n", "use b::r#type;\n", {"r#type"}),
+    ("a.rs", "use a::Ext as _;\n", "use b::Ext as _;\n", None),
+    ("a.rs", "use a::Trait;\n", "use b::Trait;\n", None),
     ("a.c", "#include \"a.h\"\n", "#include \"b.h\"\n", set()),
 ])
 def test_what_a_changed_import_binds(path, old, new, names):
@@ -4736,3 +4744,16 @@ def test_what_a_changed_import_binds(path, old, new, names):
     a star import, a namespace `using`, an import for what it runs, are None (anything)."""
     changed = set(range(1, new.count("\n") + 1))
     assert test_impact.changed_import_names(path, new, old, changed, set(range(1, old.count("\n") + 1))) == names
+
+
+@pytest.mark.parametrize("text, reads", [
+    ("def f(x=make()):\n    pass\n", True),
+    ("def f(x: Kind) -> Kind:\n    pass\n", True),
+    ("@make\ndef f():\n    pass\n", True),
+    ("class A(Base, meta=make):\n    pass\n", True),
+    ("def f(x):\n    return make(x)\n", False),  # (its body runs when called: a reader of its own)
+])
+def test_what_a_python_definition_runs_as_the_module_loads(text, reads):
+    """A changed import's name read by a definition's header -- a default, an annotation, a decorator,
+    a base -- is read as the module loads: the import is load-time code."""
+    assert test_impact._header_reads("a.py", text, {"make", "Kind", "Base"}) is reads
