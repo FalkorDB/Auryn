@@ -2514,7 +2514,8 @@ def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
     code = [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
     deps = [e for e in run_all if e not in code and _dependency_file(e)]
     if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id LIMIT 1000").result_set):
+            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id").result_set):  # (every one: a shared
+        # graph's other projects may have many)
         # dependencies, and code that runs once per process: its coverage names only the first test
         # to reach it, whatever a dependency changes in it (a manifest or a requirements file may
         # serve the whole repository, not only its folder)
