@@ -457,6 +457,14 @@ class StaticSkips:
             o = m.end() - 1
             bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(2) or "")]
             spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
+        # `#if` ... `#endif` regions: a type declared in one may not be compiled (its skips are unknown)
+        regions, depth_at = [], []
+        for m in re.finditer(r"^[ \t]*#[ \t]*(if|endif)\b", code, re.M):
+            if m.group(1) == "if":
+                depth_at.append(m.start())
+            elif depth_at:
+                regions.append((depth_at.pop(), m.start()))
+        regions += [(a, len(code)) for a in depth_at]
         owners = []
         for o, c, name, bases in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
@@ -488,6 +496,8 @@ class StaticSkips:
             if not decl.test and not decl.attributed and "override" not in m.group(2):
                 continue
             methods = self.types[owner[1]][1]
+            if any(a < owner_at < b for a, b in regions for owner_at in [m.start(3)]):
+                decl = _Decl(attributed=True, conditional=True)  # compiled or not by the build's symbols
             methods[m.group(3)] = _merge(methods.get(m.group(3)), decl)
 
     def _bind(self, project: str, simple: str, where: list[list[str]]) -> list[tuple[str, str, str]]:

@@ -2954,12 +2954,17 @@ public class Base
 }
 namespace Runtime { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
 namespace N.Support { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+#if false
+namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check() { } } }
+#endif
 """, "P/A.cs": "namespace M { using Runtime; public class A : Base { } }\n"
-                 "namespace N { using Support; public class B : Base { } }\n"})
+                 "namespace N { using Support; public class B : Base { } }\n"
+                 "namespace Q { public class C : Base { } }\n"})
     static = dotnet_tools.StaticSkips(str(tmp_path))
     out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"R": 1}})
     assert static.excused("P/A.cs::A", out) == set()
     assert static.excused("P/A.cs::B", out) == set()
+    assert static.excused("P/A.cs::C", out) == set()  # its base is in an `#if` region: maybe not compiled
 
 
 def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
