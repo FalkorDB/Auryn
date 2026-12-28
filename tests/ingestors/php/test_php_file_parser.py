@@ -257,3 +257,18 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
         """
     )
     assert next(f for f in rf.functions if f.name == "loose").doc == ""
+
+
+def test_use_kinds_and_groups():
+    rf = _parse("""<?php
+        namespace App;
+        use Lib\\Client;
+        use function Lib\\build;
+        use function Lib\\{a, b as c};
+        use Lib\\{Order, function g, const K};
+        """)
+    assert [(u.kind, u.name, u.alias) for u in rf.uses] == [
+        ("class", "Lib\\Client", None), ("function", "Lib\\build", None),
+        ("function", "Lib\\a", None), ("function", "Lib\\b", "c"),
+        ("class", "Lib\\Order", None), ("function", "Lib\\g", None), ("const", "Lib\\K", None),
+    ]

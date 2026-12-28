@@ -233,6 +233,44 @@ def test_doc_property_reaches_resolution_nodes():
     assert fn.properties["doc"] == "A top-level helper."
 
 
+@pytest.mark.parametrize("sep", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_non_ast_line_separators_do_not_shift_doc_or_call_code(sep):
+    # str.splitlines() treats these characters as line breaks, whereas Python's ast only breaks on
+    # \n, \r\n, and \r. Earlier separators must not shift later lines' doc comments or call.code.
+    m = _module(
+        f'MARKER = "a{sep}b"\n'
+        "\n"
+        "# Documented after separator.\n"
+        "def after():\n"
+        "    return 1\n"
+        "\n"
+        "after()\n"
+        "x = 1"
+    )
+    (fn,) = m.functions
+    assert fn.doc == "Documented after separator."
+    (call,) = m.calls
+    assert (call.line, call.code) == (7, "after()")
+
+
+def test_form_feed_page_break_and_cr_line_endings():
+    m = _module(
+        "# Section 1\r"
+        "\x0c\r\n"
+        "# Class doc.\r\n"
+        "class Widget:\r"
+        "    # Method doc.\r\n"
+        "    def draw(self):\r"
+        "        pass\r\n"
+        "Widget()"
+    )
+    (cls,) = m.classes
+    assert cls.doc == "Class doc."
+    assert cls.methods[0].doc == "Method doc."
+    (call,) = m.calls
+    assert (call.line, call.code) == (8, "Widget()")
+
+
 # -- instantiation -> constructor (a call resolving to a project class edges to its __init__) ---
 
 

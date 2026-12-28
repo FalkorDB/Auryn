@@ -41,7 +41,7 @@ def test_deep_async_falls_back_to_inline_without_local_dir(monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not enqueue")))
     ran = []
 
-    def _fake_run_phase(writer, source, target_sha, lang, fn, phase, *ctx):
+    def _fake_run_phase(writer, source, target_sha, lang, fn, phase, *ctx, **kw):
         ran.append(lang.language)
         return object(), None  # (result, error)
 
@@ -62,7 +62,7 @@ def test_deep_async_falls_back_to_inline_on_embedded_backend(monkeypatch, tmp_pa
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not enqueue on embedded")))
     ran = []
     monkeypatch.setattr(ingest_mod, "_run_phase",
-                        lambda w, s, t, lang, fn, ph, *c: (ran.append(lang.language), (object(), None))[1])
+                        lambda w, s, t, lang, fn, ph, *c, **k: (ran.append(lang.language), (object(), None))[1])
     src = type("S", (), {"_root": str(tmp_path)})()
     results, status = ingest_mod._run_deep_phase(
         _writer("g1", reachable=False), src, "sha", [_lang("python")], "async",

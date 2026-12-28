@@ -388,6 +388,21 @@ _FT_STOPWORDS = frozenset(
 )
 
 
+# The longest query a name is searched inside for, in words: 91-99% of the names in four repositories
+# have at most this many. Stopwords count: a longer query is a sentence, which names that share words only push down.
+_NAME_QUERY_WORDS = 4
+# How many names that hold a word are read and ranked: those the engine scores highest, then the shortest.
+_NAME_CANDIDATES = 1000
+_NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+
+
+def _words_in_name(name: str, words: list[str]) -> list[str]:
+    """Those of `words` (lowercase) that `name` holds from the start of a part: `open` is in
+    `open_url` and `KeepOpenFile`, not in `Popen` or `REOPEN`."""
+    low, starts = name.lower(), [m.start() for m in _NAME_PART.finditer(name)]
+    return [w for w in words if any(low.startswith(w, i) for i in starts)]
+
+
 def _fulltext_tokens(query: str) -> list[str]:
     """Content tokens for a full-text query: identifier/word runs, lowercased, stopwords and
     single chars dropped. Sanitizing to `[A-Za-z0-9_]` also makes the tokens safe to OR-join
@@ -461,10 +476,19 @@ _SHARED_LABELS = (SHARED_NODE_LABEL, SHARED_EMBEDDING_LABEL)
 # ingestor never re-emits (and a skipped hook could not restore them).
 INGESTOR_OWNED_TARGETS: dict[str, tuple[str, ...]] = {"CALLS_API": ("extern://http/",)}
 
+# Edge types between a project's own nodes that no language ingestor authors: test impact's COVERS
+# (test -> code it ran) is written by `coverage collect` and kept across a resync by the coverage
+# snapshot. A diff that claimed them would delete every one on each full recompute (C#: 729k edges,
+# 4 of a 4.5-minute sync) for the snapshot to write them back.
+LAYER_OWNED_EDGES: tuple[str, ...] = ("COVERS",)
+
 
 def ingestor_owns_edge(rel: str, to_id) -> bool:
-    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook)? True
-    for every type outside INGESTOR_OWNED_TARGETS; for a shared type, only into its owned namespaces."""
+    """Is an edge of type `rel` into `to_id` authored by the language ingestor (vs. a seam hook or a
+    layer such as test impact)? True for every type outside INGESTOR_OWNED_TARGETS and
+    LAYER_OWNED_EDGES; for a shared type, only into its owned namespaces."""
+    if rel in LAYER_OWNED_EDGES:
+        return False
     prefixes = INGESTOR_OWNED_TARGETS.get(rel)
     return prefixes is None or str(to_id).startswith(prefixes)
 
@@ -501,7 +525,7 @@ def _edge_fingerprint_query(from_label: str) -> str:
     the full-recompute diff never removes. Both the `extern://` and `image://` target NODES are shared
     and GC'd elsewhere (the linkage reconciler / the deploy stitch), not by this per-project diff.
 
-    Two kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
+    Three kinds of edge are deliberately still EXCLUDED: (1) a reconciled cross-repo edge (source here, target a
     DIFFERENT real project), owned by the linkage reconciler not this per-project diff; (2) every edge into
     an `extern://http/` endpoint (ADR 0006) EXCEPT `CALLS_API` (INGESTOR_OWNED_TARGETS). That namespace is a SEAM: a caller's
     `CALLS_API` is authored by its ingestor's resolve like any call placeholder, so it is diffed here (a
@@ -509,16 +533,17 @@ def _edge_fingerprint_query(from_label: str) -> str:
     http-endpoints hook's EXPOSES_ENDPOINT (rebuilt by its own clear/GC), the k8s stitch's SERVES/ROUTES,
     and a C# declared route's EXPOSES_ENDPOINT (see csharp git_sync._prune_stale_endpoint_edges). Diffing
     the hook-owned ones here would churn edges the target never emits (and drop them entirely if the hook
-    is disabled). The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
+    is disabled); (3) LAYER_OWNED_EDGES, such as test impact's COVERS, between the project's own nodes. The call-placeholder namespaces (c/csharp/python/go/rust/...) are each fully re-emitted
     by their ingestor's resolve, so are safe to diff."""
     return (
         f"MATCH (a:{from_label}) WHERE a.id = $own OR a.id STARTS WITH $sub OR a.id STARTS WITH $dot "
-        "MATCH (a)-[r]->(b) WHERE b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
+        "MATCH (a)-[r]->(b) WHERE (b.id = $own OR b.id STARTS WITH $sub OR b.id STARTS WITH $dot "
         "   OR (b.id STARTS WITH 'extern://' AND NOT b.id STARTS WITH 'extern://http/') "
         + "".join(f"   OR (b.id STARTS WITH '{p}' AND type(r) = '{rel}') "
                   for rel, prefixes in INGESTOR_OWNED_TARGETS.items() for p in prefixes)
-        + "   OR b.id STARTS WITH 'image://' "
-        f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
+        + "   OR b.id STARTS WITH 'image://') "
+        + "".join(f"AND type(r) <> '{rel}' " for rel in LAYER_OWNED_EDGES)
+        + f"RETURN type(r), {semantic_label('b')}, a.id, b.id, r._fingerprint"
     )
 
 
@@ -576,11 +601,61 @@ def _connect_embedded(db_path: str | None) -> FalkorDB:
 # provides it. Named here because two places ask for it: open_embedded on first use, and `install`,
 # which fetches it up front (cli._install_local_database).
 EMBEDDED_MODULE = "redislite.falkordb_client"
-EMBEDDED_PACKAGE = "falkordblite>=0.13.1"
+EMBEDDED_PACKAGE = "falkordblite>=1.0.0"
 
 # How long redislite may wait for its redis-server to answer once started. Loading the store is
 # what takes the time, and it grows with the graphs in it (a 400 MB store loads in ~18s).
 _EMBEDDED_START_TIMEOUT_S = 600
+
+
+def _backup_embedded_store(db_path: str) -> str | None:
+    """Back up a Redis-format store before the Valkey backend converts it.
+
+    The backend converts the store only when it saves, so until then a restart (a retry after a
+    failed start, or a new client on the same store) finds the store still Redis-format and its
+    backup already there. A backup with the store's exact bytes is that backup and is kept; any
+    other backup is not overwritten."""
+    import filecmp
+    import shutil
+    import tempfile
+
+    if not db_path or not os.path.exists(db_path):
+        return None
+    with open(db_path, "rb") as store:
+        if store.read(5) != b"REDIS":
+            return None
+    backup = f"{db_path}.pre-falkordblite-1.0.0.backup"
+    if os.path.exists(backup):
+        if filecmp.cmp(db_path, backup, shallow=False):
+            return backup
+        raise FileExistsError(
+            f"Cannot back up {db_path}: {backup} already exists. Move the existing backup aside "
+            "before starting the Valkey backend."
+        )
+    fd, temporary = tempfile.mkstemp(prefix=".auryn-store-backup-", dir=os.path.dirname(os.path.abspath(backup)))
+    os.close(fd)
+    try:
+        shutil.copy2(db_path, temporary)
+        os.link(temporary, backup)
+    finally:
+        os.unlink(temporary)
+    logging.warning("Backed up Redis-format embedded store before Valkey conversion: %s", backup)
+    return backup
+
+
+def _embedded_version_is_supported() -> bool:
+    import importlib.metadata
+
+    from auryn.core import plugins
+
+    floor = plugins._version_floor(EMBEDDED_PACKAGE)
+    if floor is None:
+        raise ValueError(f"Invalid embedded package requirement: {EMBEDDED_PACKAGE}")
+    name, minimum = floor
+    try:
+        return plugins._satisfies(importlib.metadata.version(name), minimum)
+    except importlib.metadata.PackageNotFoundError:
+        return False
 
 
 def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> FalkorDB:
@@ -597,7 +672,17 @@ def open_embedded(db_path: str | None, serverconfig: dict | None = None) -> Falk
     from auryn.core import embedded_watchdog
     from auryn.core.plugins import ensure_importable
 
+    import sys
+
+    if any(name == "redislite" or name.startswith("redislite.") for name in sys.modules):
+        if not _embedded_version_is_supported():
+            raise ImportError(f"The loaded embedded backend is older than {EMBEDDED_PACKAGE}; "
+                              "upgrade it and restart Auryn.")
     module = ensure_importable(EMBEDDED_MODULE, EMBEDDED_PACKAGE)
+    if not _embedded_version_is_supported():
+        raise ImportError(f"Auryn requires {EMBEDDED_PACKAGE}; install or upgrade it and restart Auryn.")
+    if db_path is not None:
+        _backup_embedded_store(db_path)
     # redislite reads the start timeout from a class attribute only; it is never lowered here.
     module.Redis.start_timeout = max(module.Redis.start_timeout, _EMBEDDED_START_TIMEOUT_S)
     throwaway_dir = ""
@@ -1678,8 +1763,14 @@ class GraphWriter:
         """Top-k embedded nodes by lexical (BM25) relevance to `query` -- the keyword half of
         hybrid retrieval. The query is reduced to content tokens (see `_fulltext_tokens`) and
         OR-joined, so a natural-language phrase matches on any term (FalkorDB's default AND would
-        over-filter). Same result shape as `knn_search` (`id`, `kind`, `score`, projected props),
-        best-first (`score` is relevance -- higher is better, opposite of the vector distance).
+        over-filter). The index keeps an identifier as one word, so for a query written in up to
+        `_NAME_QUERY_WORDS` words names are also searched inside: `strip ansi` finds `strip_ansi`,
+        `lazy` finds `LazyFile` (see _words_in_name). A name must hold two of the words that aren't
+        stopwords, or the only one; one that holds two of four only fills an answer short of `k`. The
+        engine picks the names, over its index's word list, and they are matched and ranked here:
+        nothing more is stored. Same result shape as `knn_search` (`id`,
+        `kind`, `score`, projected props), best-first (`score` is relevance -- higher is better,
+        opposite of the vector distance).
         Returns [] on an empty token set. Errors are treated as empty results by default so
         hybrid retrieval can fall back to the vector index."""
         tokens = _fulltext_tokens(query)
@@ -1687,16 +1778,52 @@ class GraphWriter:
             return []
         ft_query = "|".join(tokens)  # OR semantics for recall; tokens are sanitized to be operator-safe
         proj = "".join(f", n.{p} AS {p}" for p in return_properties)
-        cypher = (
-            f"CALL db.idx.fulltext.queryNodes('{self.SHARED_EMBEDDING_LABEL}', $q) YIELD node AS n, score "
-            f"RETURN n.id AS id, {semantic_label('n')} AS kind, "
-            f"score{proj} ORDER BY score DESC LIMIT $k"
-        )
+        call = f"CALL db.idx.fulltext.queryNodes('{self.SHARED_EMBEDDING_LABEL}', $q) YIELD node AS n, score "
+        ret = f"RETURN n.id AS id, {semantic_label('n')} AS kind, score{proj}"
+
+        def rows(cypher: str, params: dict) -> list[dict]:
+            result = self._graph.ro_query(cypher, params)
+            columns = [name for _, name in result.header]
+            return [dict(zip(columns, row)) for row in result.result_set]
+
         try:
-            result = self._graph.ro_query(cypher, {"q": ft_query, "k": k})
+            hits = rows(f"{call}{ret} ORDER BY score DESC LIMIT $k", {"q": ft_query, "k": k})
         except ResponseError:
             if raise_on_error:
                 raise
             return []
-        columns = [name for _, name in result.header]
-        return [dict(zip(columns, row)) for row in result.result_set]
+        written = re.findall(r"[a-z0-9_]+", query.lower())
+        words = [w for w in dict.fromkeys(t.strip("_") for t in tokens) if len(w) >= 2]
+        # A `*word*` reads the index's whole word list, so only as many as it takes are searched for: a
+        # name holding two of the words holds one of all but one. Two letters are inside too many names.
+        probes = sorted((w for w in words if len(w) >= 3), key=len, reverse=True)[:max(1, len(words) - 1)]
+        if not probes or len(written) > _NAME_QUERY_WORDS:
+            return hits
+        whole = "_".join(written), "".join(written)
+        named = []
+        try:
+            for c in rows(f"{call}RETURN id(n) AS node, n.name AS name, score ORDER BY score DESC, size(n.name) LIMIT $max",
+                          {"q": "@name:(" + "|".join(f"*{p}*" for p in probes) + ")", "max": _NAME_CANDIDATES}):
+                held, low = _words_in_name(c["name"], words), c["name"].lower()
+                scored = sum(w in probes for w in held)
+                if not scored or len(held) < min(len(words), 2):
+                    continue
+                # the name is the query, or is but for underscores; holds two thirds of the words; or fewer
+                tier = (0 if low in whole else 1 if low.replace("_", "") == whole[1].replace("_", "")
+                        else 2 if 3 * len(held) >= 2 * len(words) else 3)
+                # the score is of the words searched for: the others count the same
+                named.append((tier, -c["score"] * len(held) / scored, len(low), c["node"]))
+            best = [[node, tier, -score] for tier, score, _, node in sorted(named)[:k]]
+            # by UNWIND, which seeks each id: `id(n) IN $ids` scans every node
+            named = rows(f"UNWIND $best AS b MATCH (n) WHERE id(n) = b[0] WITH n, b[2] AS score, b[1] AS tier {ret}, tier",
+                         {"best": best}) if best else []
+        except ResponseError as e:
+            # an engine without `*word*` queries has a syntax error: whole words only. Any other error is
+            # raised only when there is no whole-word hit to answer with, so it never reads as "no match"
+            if raise_on_error and not hits and "syntax error" not in str(e).lower():
+                raise
+            return hits
+        found: dict[str, dict] = {}
+        for h in sorted(named + hits, key=lambda h: (h.pop("tier", 2), -h["score"])):
+            found.setdefault(h["id"], h)
+        return list(found.values())[:k]

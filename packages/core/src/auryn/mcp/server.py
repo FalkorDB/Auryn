@@ -42,6 +42,7 @@ from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
 from auryn.core import lifecycle
+from auryn.core import remote_guard
 from auryn.core import usage
 from auryn.core.embeddings import configured_model, embedder_identity, get_embedder, hybrid_search
 from auryn.core.graph_client import GraphWriter
@@ -459,7 +460,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _write_graph(graph)
         _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
         try:
-            report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name, deep=_deep, embed=embed)
+            # An agent's request: only https/ssh remotes on public hosts (see core/remote_guard.py)
+            with remote_guard.enforced():
+                report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name,
+                                                  deep=_deep, embed=embed)
         except git.GitCommandError as e:
             raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
         # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;

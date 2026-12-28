@@ -36,7 +36,7 @@ uv run auryn run csharp --path demo/csharp/src --project-name Widgets.Api --solu
 writes **83 nodes / 140 edges** (1 `Solution`, 1 `Project`, 5 `Namespace`, 4 `File`,
 5 `Class`, 2 `Interface`, 3 `DTO`, 1 `Enum`/2 `EnumMember`, 1 `Record`, 1 `Delegate`,
 16 `Method`, 11 `Property`, 4 `Field`, 23 `Parameter`, 3 `APIEndpoint`). A few things
-worth looking at directly in the [viewer](../../README.md#viewing-ingested-graphs)
+worth looking at directly in the [viewer](../../README.md#see-the-graph-yourself)
 or via Cypher:
 
 - **DTO classification, both ways it can happen**: `WidgetDto` is declared as a

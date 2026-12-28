@@ -69,12 +69,13 @@ jobs:
           fetch-depth: 2   # HEAD^1: main's tip for a PR's merge commit ("Pick the bench stages")
           persist-credentials: false
 
-      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
-      - name: Fetch the release tag the Claude Code plugin pins
+      # The plugin tests compare each plugin's skill with that of the release it pins.
+      - name: Fetch the release tags the plugins pin
         if: github.event.action != 'closed'
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         if: github.event.action != 'closed'
@@ -145,7 +146,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.11.0  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.12.1  # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
@@ -223,7 +224,7 @@ jobs:
       # long list into batches, each adding to the same data. Failed tests still wrote what ran: kept.
       - name: Keep the coverage for its upload
         if: "!cancelled() && steps.plan.outputs.shards == '[]' && (steps.plan.outputs.mode == 'all' || steps.plan.outputs.mode == 'some')"
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-1
           path: coverage.xml
@@ -269,11 +270,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
-      - name: Fetch the release tag the Claude Code plugin pins
+      # The plugin tests compare each plugin's skill with that of the release it pins.
+      - name: Fetch the release tags the plugins pin
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -301,7 +303,7 @@ jobs:
       # Failed tests still wrote what ran: kept, as the full suite does. Codecov adds up the runners'.
       - name: Keep the coverage for its upload
         if: "!cancelled()"
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-${{ matrix.shard }}
           path: coverage.xml
@@ -340,11 +342,11 @@ jobs:
       contents: read
       id-token: write   # Codecov authenticates with OIDC: no token secret
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/coverage

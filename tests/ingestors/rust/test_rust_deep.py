@@ -187,6 +187,19 @@ fn outer() {
     }
 
 
+def test_a_call_inside_a_macro_function_is_that_functions(monkeypatch):
+    """Also when only the enclosing function's own calls name the callee."""
+    lines = ["fn helper() {}", "fn register() {", "    reg!(fn inner() { assert!(helper()); });", "    helper();", "}"]
+    locs = resolution.callable_locations([parse_source("\n".join(lines).encode(), "src/a.rs")], project_id("p"))
+    monkeypatch.setattr(scip, "parse_index", lambda _: [scip.Document("src/a.rs", tuple(
+        scip.Occurrence("rust-analyzer cargo p 0.1.0 a/helper().", i, i == 0, lines[i].index("helper"))
+        for i in (0, 2, 3)))])
+    deep = resolve_calls(b"", locs)
+    name = {loc.id: loc.name for loc in locs}
+    assert {(name[e.from_key["id"]], name[e.to_key["id"]], tuple(e.properties["lines"])) for e in deep.edges} == {
+        ("inner", "helper", (3,)), ("register", "helper", (4,))}
+
+
 # -- rustup chooses the toolchain from the indexed workspace ------------------------------------
 
 def test_scip_uses_each_workspace_toolchain(tmp_path, monkeypatch):
@@ -362,7 +375,9 @@ def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     # depth short-circuit) rather than overwriting depth back to "fast" -- no rust-analyzer needed.
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="rank", deep="off")
     assert _depth(graph, "rank") == "fast"
-    graph.query("MATCH (p:Project {name:'rank'}) SET p.depth='deep'")
+    # as the deep pass leaves it: deep, by the installed deep engine (core/parser_version.py)
+    graph.query("MATCH (p:Project {name:'rank'}) SET p.depth='deep', p._deep_parse_version=$v",
+                {"v": ingest.discover_git_languages()["rust"].deep_parser_version()})
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="rank", deep="off")
     assert _depth(graph, "rank") == "deep"  # a fast pass must never downgrade a deep graph
 
