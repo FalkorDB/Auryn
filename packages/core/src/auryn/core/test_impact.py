@@ -4495,21 +4495,29 @@ def _repo_files(repo: str, rev: str | None) -> list[str]:
     return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
 
 
-def _moved_away(diff: str) -> list[str]:
+def _moved_away(diff: str) -> tuple[list[str], list[str]]:
     """The old paths of the files a diff deletes or renames (`--- a/x` then `+++ /dev/null` or
-    another path; `rename from x`, with or without a hunk)."""
-    out, old = [], None
+    another path; `rename from x`, with or without a hunk), and the new paths of those it renames."""
+    from auryn.core.impact import diff_header_path
+
+    def renamed(raw: str) -> str:  # no a/ b/ prefix here; quoted as a header path is
+        return diff_header_path('"a/' + raw[1:]) if raw.startswith('"') else raw.rstrip("\r")
+    gone, came, old = [], [], None
     for line in diff.splitlines():
         if line.startswith("rename from "):
-            out.append(line[len("rename from "):])
+            gone.append(renamed(line[len("rename from "):]))
+        elif line.startswith("rename to "):
+            came.append(renamed(line[len("rename to "):]))
         elif line.startswith("--- "):
-            old = line[6:].rstrip("\t") if line.startswith("--- a/") else None
+            old = diff_header_path(line[4:])
         elif line.startswith("+++ ") and old is not None:
-            new = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
+            new = diff_header_path(line[4:])
             if new != old:
-                out.append(old)
+                gone.append(old)
+                if new:
+                    came.append(new)
             old = None
-    return list(dict.fromkeys(out))
+    return list(dict.fromkeys(p for p in gone if p)), list(dict.fromkeys(p for p in came if p))
 
 
 def _git_reader(repo: str, rev: str):
@@ -4529,12 +4537,14 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
     file does. A file the diff deletes or moves away counts by its old path, against the old side's
     projects (a generator no longer compiling it changes too). Path -> why."""
     from auryn.core import dotnet_tools
-    gone = [p for p in _moved_away(sides.diff if sides else "") if p.endswith(_DOTNET_SOURCES)]
-    if not repo or not (gone or any(p.endswith(_DOTNET_SOURCES) for p in changed)):
+    gone, came = _moved_away(sides.diff if sides else "")
+    gone = [p for p in gone if p.endswith(_DOTNET_SOURCES)]
+    now = list(dict.fromkeys([*changed, *came]))  # (a rename with no hunk has no changed lines)
+    if not repo or not (gone or any(p.endswith(_DOTNET_SOURCES) for p in now)):
         return {}
     why = "a build-time code generator/analyzer"
     out: dict[str, str] = {}
-    for paths, rev, read in ((list(changed), sides.new if sides else None, lambda f: _read(source_root, f)),
+    for paths, rev, read in ((now, sides.new if sides else None, lambda f: _read(source_root, f)),
                              (gone, sides.old if sides else None, None)):
         paths = [p for p in paths if p.endswith(_DOTNET_SOURCES)]
         if not paths or (read is None and rev is None):

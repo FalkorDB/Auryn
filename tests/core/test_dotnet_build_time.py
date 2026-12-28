@@ -38,6 +38,14 @@ FILES = {
     "src/Common/One.cs": "class One {}\n",
     "src/Common/Two.cs": "class Two {}\n",
     "src/Glob/deep/G.cs": "class G {}\n",
+    "src/Glob/Top.cs": "class Top {}\n",
+    # two analyzers in one reference's item list
+    "src/Two/Two.csproj": "<Project><ItemGroup><ProjectReference Include=\"..\\X\\X.csproj;..\\Y\\Y.csproj\" "
+                          "OutputItemType=\"Analyzer\" /></ItemGroup></Project>",
+    "src/X/X.csproj": "<Project />",
+    "src/X/X.cs": "class X {}\n",
+    "src/Y/Y.csproj": "<Project />",
+    "src/Y/Y.cs": "class Y {}\n",
     # an ordinary library, and a project nested in a generator's folder
     "src/Lib/Lib.csproj": "<Project><ItemGroup><ProjectReference Include=\"..\\Gen\\Gen.csproj\" /></ItemGroup></Project>",
     "src/Lib/Calc.cs": "class Calc {}\n",
@@ -62,13 +70,14 @@ def test_build_time_projects_by_their_own_word_an_analyzer_reference_or_their_pa
     root = _repo(tmp_path)
     found, linked = dotnet_tools.build_time_files(sorted(FILES), lambda p: FILES.get(p))
     assert found == {"src/Gen/Gen.csproj", "src/Lint/Lint.csproj", "src/Pack/Pack.csproj", "src/Child/Child.csproj",
-                     "src/Ref/Ref.csproj", "src/Cond/Cond.csproj"}
-    assert linked == {"src/Shared/Names.cs", "src/Common/One.cs", "src/Common/Two.cs", "src/Glob/deep/G.cs"}
+                     "src/Ref/Ref.csproj", "src/Cond/Cond.csproj", "src/X/X.csproj", "src/Y/Y.csproj"}
+    assert linked == {"src/Shared/Names.cs", "src/Common/One.cs", "src/Common/Two.cs", "src/Glob/deep/G.cs",
+                      "src/Glob/Top.cs"}  # `**/` is no folder too
     changed = {p: [(1, 1)] for p in FILES if p.endswith(".cs")}
     got = test_impact._build_time_changes(changed, root, root, impact.DiffSides("", None, None, False))
     assert set(got) == {"src/Gen/Emit.cs", "src/Shared/Names.cs", "src/Lint/Rule.cs", "src/Pack/A.cs", "src/Child/C.cs",
                         "src/Ref/R.cs", "src/Cond/K.cs", "src/Common/One.cs", "src/Common/Two.cs",
-                        "src/Glob/deep/G.cs"}
+                        "src/Glob/deep/G.cs", "src/Glob/Top.cs", "src/X/X.cs", "src/Y/Y.cs"}
     assert set(got.values()) == {"a build-time code generator/analyzer"}
     # the ordinary library and the project nested in the generator's folder are compiled as usual
 
@@ -88,6 +97,10 @@ def test_a_source_moved_out_of_a_generator_counts_by_its_old_path(tmp_path):
     renamed = "diff --git a/src/Gen/Emit.cs b/src/Lib/Emit.cs\nsimilarity index 100%\nrename from src/Gen/Emit.cs\n" \
               "rename to src/Lib/Emit.cs\n"
     assert set(test_impact._build_time_changes({}, root, root, side(renamed))) == {"src/Gen/Emit.cs"}
+    # ...and one moved into a generator, hunk or not, by its new path
+    into = "diff --git a/src/Lib/Calc.cs b/src/Gen/Calc.cs\nsimilarity index 100%\nrename from src/Lib/Calc.cs\n" \
+           "rename to src/Gen/Calc.cs\n"
+    assert set(test_impact._build_time_changes({}, root, root, side(into))) == {"src/Gen/Calc.cs"}
     # a linked source deleted with its include: the old side's project compiled it
     (tmp_path / "src/Shared/Names.cs").unlink()
     (tmp_path / "src/Gen/Gen.csproj").write_text("<Project><PropertyGroup><IsRoslynComponent>true</IsRoslynComponent>"

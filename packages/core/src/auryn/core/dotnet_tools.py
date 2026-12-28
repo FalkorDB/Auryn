@@ -9,7 +9,6 @@ version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-co
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
 import os
@@ -876,6 +875,22 @@ _INCLUDE = re.compile(r"""\bInclude\s*=\s*["']([^"']+)["']""", re.I)
 _COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"']+)["']""", re.I)
 
 
+def _msbuild_glob(pattern: str) -> re.Pattern:
+    """An MSBuild item pattern as a regex: `**/` any folders (none too), `*` and `?` within one."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        else:
+            out.append({"*": "[^/]*", "?": "[^/]"}.get(pattern[i], re.escape(pattern[i])))
+            i += 1
+    return re.compile("".join(out), re.I)
+
+
 def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
     """The build-time projects among a repository's files (`paths`, from its top; `read(path)` their
     text): (the project files, the source files outside their folders they compile in, `<Compile
@@ -893,7 +908,9 @@ def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
         texts[p] = text
         for ref in _ANALYZER_REFERENCE.findall(text):
             if _AS_ANALYZER.search(ref) and (inc := _INCLUDE.search(ref)):
-                as_analyzer.add(posixpath.basename(inc.group(1).replace("\\", "/")).lower())
+                for one in inc.group(1).split(";"):  # an item list
+                    if one.strip():
+                        as_analyzer.add(posixpath.basename(one.strip().replace("\\", "/")).lower())
     found, linked = set(), set()
     for p in projects:
         text = texts.get(p, "")
@@ -908,7 +925,8 @@ def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
                         continue
                     target = posixpath.normpath(posixpath.join(here, inc))
                     if any(ch in inc for ch in "*?"):
-                        linked.update(f for f in paths if fnmatch.fnmatch(f, target))
+                        pattern = _msbuild_glob(target)
+                        linked.update(f for f in paths if pattern.fullmatch(f))
                     else:
                         linked.add(target)
     return found, linked
