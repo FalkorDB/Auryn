@@ -1435,8 +1435,14 @@ def _go_passed(name: str, output: str) -> bool:
 
 
 def _go_skipped(name: str, output: str) -> bool:
-    """Whether a `-test.v` run reports test `name` skipped (`t.Skip`, every subtest skipped)."""
-    return re.search(rf"^[ \t]*--- SKIP: {re.escape(name)} ", output, re.M) is not None
+    """Whether a `-test.v` run reports test `name` skipped: `t.Skip` (`--- SKIP: Name`), or a test
+    that passes having run no subtest but skipped ones (`--- PASS: Name` with only
+    `--- SKIP: Name/...` below it), as a suite whose every case skips here does."""
+    n = re.escape(name)
+    if re.search(rf"^[ \t]*--- SKIP: {n} ", output, re.M):
+        return True
+    return (re.search(rf"^[ \t]*--- SKIP: {n}/", output, re.M) is not None
+            and re.search(rf"^[ \t]*--- (?:PASS|FAIL): {n}/", output, re.M) is None)
 
 
 def _go_exec_name(import_path: str) -> str:
@@ -1463,15 +1469,20 @@ def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, os.path.basename(binary))
     bash = shutil.which("bash")
-    # bash's `exec -a` keeps argv[0]; a plain sh's exec can't, and then only the first level is counted
+    # bash's `exec -a` keeps argv[0]. A plain sh's exec can't, so a process the child starts the same
+    # way is not counted: there, each start is marked `?` (see _go_started), and the test counts as
+    # one whose children's coverage is incomplete
     run = f'exec -a "$0" {shlex.quote(binary)} "$@"' if bash else f'exec {shlex.quote(binary)} "$@"'
+    mark = "$$" if bash else "?"
     with open(path, "w") as f:
-        f.write(f"#!{bash or '/bin/sh'}\necho $$ >> {shlex.quote(tally)}\n{run}\n")
+        f.write(f"#!{bash or '/bin/sh'}\necho {mark} >> {shlex.quote(tally)}\n{run}\n")
     os.chmod(path, 0o755)
     return path
 
 
 def _go_started(tally: str) -> set[str]:
+    """The ids of the processes the relauncher started; `?` (no bash: a start whose own re-execs go
+    uncounted) never matches a process that wrote counters, so the test is unrecorded."""
     try:
         with open(tally) as f:
             return {ln.strip() for ln in f if ln.strip()}
@@ -1541,7 +1552,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 ok = res.returncode == 0
                 # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
                 passed = ok and _go_passed(name, res.stdout)
-                skipped = ok and not passed and _go_skipped(name, res.stdout)
+                skipped = ok and _go_skipped(name, res.stdout)
             except subprocess.TimeoutExpired:
                 ok = passed = skipped = False
             secs = time.monotonic() - start if passed else None

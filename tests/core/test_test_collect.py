@@ -142,10 +142,14 @@ def test_go_a_skipped_test_is_unmeasured(tmp_path):
         "go.mod": "module example.com/m\n\ngo 1.21\n",
         "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
         "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tOne()\n}\n\n'
-                       'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n',
+                       'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n\n'
+                       'func TestSuite(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n}\n\n'
+                       'func TestMixed(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n'
+                       '\tt.Run("b", func(t *testing.T) { One() })\n}\n',
     })
     res = test_collect.collect(str(tmp_path))
-    assert res.errors == [] and res.unmeasured == [".::TestSkip"] and res.measured == [".::TestOne"]
+    assert res.errors == [] and sorted(res.unmeasured) == [".::TestSkip", ".::TestSuite"]
+    assert sorted(res.measured) == [".::TestMixed", ".::TestOne"]
 
 
 _REEXEC_TEST = """package m
