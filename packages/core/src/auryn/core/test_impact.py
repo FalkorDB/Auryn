@@ -5173,8 +5173,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
             sel.add(live_importers(path), f"imports {path}, which changed")
-        if file_changed and untested(path):  # a constant changed beside a function changed (its tests: none)
-            select_users(path, macros=False)
+        if file_changed and untested(path):  # a constant (a macro) changed beside a function changed (its tests: none)
+            select_users(path, macros=any(not any(s.lo <= n <= s.hi for s in file_spans)
+                                          for (lo, hi), hit in hits.items() if hit for n in range(lo, hi + 1)))
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s

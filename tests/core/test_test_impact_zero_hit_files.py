@@ -210,6 +210,15 @@ def test_a_macro_of_a_file_no_test_ran_selects_the_tests_naming_it(graph, projec
     assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
 
 
+def test_a_macro_changed_with_a_function_beside_it_selects_the_tests_naming_it(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/insert.rs": (  # (one range: the function's end to the macro)
+        "    v.insert(at, x);\n}\n\n#[macro_export]\nmacro_rules! spare {\n    () => { 1 };",
+        "    v.insert(at, x + 1);\n} // insert\n// spare\n#[macro_export] // exported\nmacro_rules! spare { // one\n    () => { 2 };")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
+
+
 def test_a_new_file_a_test_names_selects_that_test(graph, project):
     """It may read the file (no module node yet): named by its path."""
     root, repo, base = project
