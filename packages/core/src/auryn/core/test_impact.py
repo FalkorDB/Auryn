@@ -4889,7 +4889,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         loaded = {where[i] for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
                                                     "WHERE n._import_time = true RETURN n.id", ids) if i in where}
         for f in readers:
-            if shared is not None and f in loaded:
+            if shared is not None and f in loaded and test_module(f):
+                # a test module's import-time code is credited to its own tests (selected above); a
+                # test module importing it reads it too
+                shared = shared + live_importers(f)
+            elif shared is not None and f in loaded:
                 using = users_of_module(f)
                 shared = shared + using if using else None
         if shared is None:
