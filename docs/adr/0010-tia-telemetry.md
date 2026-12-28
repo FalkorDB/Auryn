@@ -35,7 +35,9 @@ team dimension and no cross-org views. A team input can come later.
 
 **Never sent, at any level:** source code, file paths, function names, branch names, commit
 messages, people's names, logins or emails. The one exception is a miss at `dashboard`: its record
-carries the missed test ids (section 7), and a test id holds the test's file path and name. For anything else a page links to the GitHub run or PR, so GitHub enforces access and
+carries the missed test ids (section 7), and a test id holds the test's file path and name. The
+parameter label of a parametrized case (`[...]`) is cut off before sending: it can hold any value
+(an email, a code snippet). For anything else a page links to the GitHub run or PR, so GitHub enforces access and
 we store no further detail. The payload is printed in the job log before sending, so anyone can see
 exactly what left. No ids are hashed: a hash means nothing on a page and only looks anonymous.
 One exception the data-use page states: a repository owned by a personal account has the owner's
@@ -115,7 +117,7 @@ The two steps of one job are joined by a random `run_nonce`, which the main step
   covers several merges (a nightly run), the miss is counted once and linked to every PR in the
   window that skipped T.
 - *What is sent:* at `dashboard`, a miss record holds the PR number, the URL of the post-merge run
-  that found it, the number of missed tests, and the **missed test ids themselves**, shown only on
+  that found it, the number of missed tests, and the **missed test ids themselves** (without parameter labels), shown only on
   the repository page (org members only, or public if listed). A miss is rare and has to be
   actionable: without the names nobody can act on it. At `counts`, only the counts are sent.
 
@@ -134,7 +136,9 @@ third party, we would still need our own per-org access control, and the UI need
 aggregations. Sign-in to the UI uses a **GitHub App** with read-only `metadata` and `members`
 permissions, not an OAuth app, whose private-repository scope also grants write. An org (or a personal
 account, for its own repositories) installs the app to open its pages: its consent on the viewing side, as `telemetry: dashboard` is on the sending
-side. Each page load checks, with the viewer's token, that the viewer is a member of the owning org or is
+side. Visibility and owner are a snapshot of the last event, so each page load of a non-public page
+first re-reads the repository's current visibility and owner through the App, and refuses if either
+changed. Each page load checks, with the viewer's token, that the viewer is a member of the owning org or is
 the owning personal account.
 
 **Savings** are counted net of Auryn's own time: each run's `selection_s`, and the `recording_s`
@@ -198,7 +202,11 @@ check, whether checked or unchecked.
 with `PUBLIC_ONLY` (its production default): an event whose token's `repository_visibility` isn't
 `public` answers 403 and nothing of it is stored, not even counts. There is no sign-in and no org
 page, so no GitHub App yet. In a private or internal repository the action logs one notice and sends
-nothing (no token request), unless `telemetry-endpoint` names the team's own collector. Phase 2
+nothing (no token request), unless `telemetry-endpoint` names the team's own collector. Phase 1
+serves only listed public repositories (`telemetry-public: true`) and the public totals: a
+`dashboard` repository without it has its records kept but no page until phase 2, since public
+visibility alone isn't consent to publish. A repository that goes private is unlisted when its next
+event arrives (refused, nothing stored) or on its deletion request. Phase 2
 adds private repositories: the GitHub App sign-in and org pages of section 9, enabled by a flag
 (`PUBLIC_ONLY=0`) plus the App, with the data-use page updated first. The private-mode code ships
 in phase 1, switched off.
