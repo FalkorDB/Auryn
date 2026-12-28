@@ -194,6 +194,15 @@ check, whether checked or unchecked.
 
 ## Rollout
 
+**Phased: public repositories first.** Phase 1 accepts public repositories only. The collector runs
+with `PUBLIC_ONLY` (its production default): an event whose token's `repository_visibility` isn't
+`public` answers 403 and nothing of it is stored, not even counts. There is no sign-in and no org
+page, so no GitHub App yet. In a private or internal repository the action logs one notice and sends
+nothing (no token request), unless `telemetry-endpoint` names the team's own collector. Phase 2
+adds private repositories: the GitHub App sign-in and org pages of section 9, enabled by a flag
+(`PUBLIC_ONLY=0`) plus the App, with the data-use page updated first. The private-mode code ships
+in phase 1, switched off.
+
 1. The action ships `telemetry`, the report step and the selection artifact as **beta**, and they
    print the payload with no endpoint set.
 2. The collector goes up on Railway at `tia-telemetry.falkordb.com`, and the savings UI is wired to real data, replacing its sample
