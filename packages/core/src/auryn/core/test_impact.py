@@ -4665,7 +4665,8 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
-                 cases: bool = False, repo: str | None = None, sides=None) -> Selection:
+                 cases: bool = False, repo: str | None = None, sides=None,
+                 gone_in: set[str] | None = None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -4686,7 +4687,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     test is selected whole, as before.
 
     `repo`, the folder the diff was taken in, and `sides`, what it asked for (impact.DiffSides): with
-    both, the graph's lines are moved to the diff's new side first (see _on_new_side)."""
+    both, the graph's lines are moved to the diff's new side first (see _on_new_side).
+
+    `gone_in`: only the code removed from these files since the coverage (`_gone_ran`) selects the
+    tests that ran it -- the change's own files, when the base's changes since were tested where they
+    landed (`tests-for --own-changes`). None: from any file."""
     import fnmatch
 
     sel = Selection()
@@ -5103,6 +5108,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for tid, test_ids, entries in graph.ro_query(
             "MATCH (t:Entity) WHERE t.is_test = true AND t._gone_ran IS NOT NULL "
             "RETURN t.id, t.test_ids, t._gone_ran").result_set:
+        if entries and gone_in is not None:
+            entries = [e for e in entries if e.rpartition(GONE_SEP)[0] in gone_in]
         if entries and in_project(tid, project):
             path, _, fid = sorted(entries)[0].rpartition(GONE_SEP)
             sel.add([r for r in test_ids or () if live(r) and _runnable(r, listed)],

@@ -714,6 +714,21 @@ functions the graph has that no test runs is reported, with a note on stderr.
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
 
+The coverage is of the commit it was recorded at. When that isn't the base (the base branch moved on
+while its coverage was still being recorded), the change is counted from the coverage's commit by
+default, so the base branch's changes since count too: a lockfile or a workflow another pull request
+changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
+base..head. The base branch's changes since the coverage were tested where they landed; what they can
+still do is make the coverage say less than the code does (a function the base branch made call this
+change's code, a test it added). So of the tests they select, those run whose changed code can reach
+this change's code: over CALLS, from any distance (through the calls the base branch added too), or by
+name. By name means that the test's own code, or the lines the base branch changed for it, names
+something the change touches: a function or file it changes, deletes or renames, or a function that
+reaches its code and that no other function shares a name with. A test the change itself edits runs
+too, even when the graph doesn't know it yet, and so does a test whose reason names nothing it can be
+traced to. Code the base branch removed selects nothing: no test runs it there. `--json` reports it as `coverage_commit_lag`: the
+coverage's commit and how many of those tests were kept and left out.
+
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
 (`auryn_test_files.txt`), for a CI job that runs the tests in the project's environment, without
