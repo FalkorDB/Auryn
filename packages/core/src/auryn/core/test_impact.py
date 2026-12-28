@@ -5405,6 +5405,9 @@ def _only_dependencies_changed(old: str | None, new: str | None) -> bool:
 
 
 _JS_SOURCE = re.compile(r"\.[cm]?[jt]sx?$")
+# configuration whose values need no quotes: YAML, TOML, INI, and the dot-files tools read (.mocharc,
+# .npmrc, .babelrc), which may be any of those
+_UNQUOTED_CONFIG = re.compile(r"\.(?:ya?ml|toml|ini|cfg|conf)$|^\.[\w.-]+$")
 
 
 def _file_inventory(source_root, repo: str | None, sides) -> list[str]:
@@ -5446,15 +5449,19 @@ def _dependency_users(graph, names: list[str], base: str, source_root, files: li
                    "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id",
             [f"extern://typescript/{name}", f"extern://typescript/{name}/"]) if m in by_id}
     alt = "|".join(re.escape(n) for n in names)
-    quoted = re.compile(r"""["'](""" + alt + r""")(?:/[^"'\s]*)?["']""")
-    word = re.compile(r"(?<![\w@/.-])(" + alt + r")(?![\w-])")
+    quoted = re.compile(r"""["'`](""" + alt + r""")(?:/[^"'`\s]*)?["'`]""")
+    word = re.compile(r"(?<![\w@.-])(" + alt + r")(?![\w-])")  # (after a `/` too: node_modules/jest/bin)
     for f in files:
         base_name = posixpath.basename(f)
         if (not under(f) or "node_modules/" in f or base_name in lockfiles.LOCKFILES or _is_doc(f)):
             continue
         text = _read(source_root, f)
-        if not text or len(text) > 4_000_000:
-            continue
+        if text is None:  # can't be read: a use there can't be ruled out, unless it's no file (a submodule)
+            if isinstance(source_root, str) and not os.path.isfile(os.path.join(source_root, f)):
+                continue
+            return None
+        if _UNQUOTED_CONFIG.search(base_name) and word.search(text):  # YAML/TOML/rc: names go unquoted
+            return None
         if base_name == "package.json":  # its dependency lists are the lockfile's; anything else is a use
             try:
                 rest = {k: v for k, v in json.loads(text).items() if k not in _DEPENDENCY_SECTIONS}

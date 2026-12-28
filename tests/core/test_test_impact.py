@@ -2187,11 +2187,13 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
     # a package also used where the graph's code can't tell: everything -- a component the
     # ingestor doesn't read, a JSON config, a script of package.json's
     for rel, text in (("src/Pad.vue", "<script>\nimport leftPad from 'left-pad';\n</script>\n"),
-                      (".babelrc", '{"plugins": ["left-pad"]}\n')):
+                      (".babelrc", '{"plugins": ["left-pad"]}\n'), (".mocharc.yml", "require: [left-pad/register]\n"),
+                      ("scripts/build.cjs", "require(`left-pad`);\n")):
         (root / rel).write_text(text)
         assert "yarn.lock" in sel(*bump_pad).run_all, rel
         (root / rel).unlink()
-    assert "yarn.lock" in sel(*bump_pad[:2], {**bumped, "scripts": {"pad": "left-pad src"}}).run_all
+    for script in ("left-pad src", "node ./node_modules/left-pad/bin/pad.js"):
+        assert "yarn.lock" in sel(*bump_pad[:2], {**bumped, "scripts": {"pad": script}}).run_all, script
     assert sel(*bump_pad).run_all == []
     # ...a runner's config, which every test of its folder runs under, though a test loaded it
     (root / "vitest.config.ts").write_text("import ms from 'ms';\nexport default { timeout: ms('1s') };\n")
