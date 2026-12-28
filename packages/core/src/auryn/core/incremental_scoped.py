@@ -1773,13 +1773,14 @@ def _worktree_changeset(source, raw: dict, prev_dirty: set[str]) -> ChangeSet:
     return ChangeSet(modified=modified, deleted=deleted)
 
 
-def worktree_record(source, suffixes: tuple[str, ...]) -> dict[str, str]:
+def worktree_record(source, suffixes: tuple[str, ...]) -> dict[str, str | None]:
     """The Project properties the next save-triggered resync diffs against: base_commit (= current
     HEAD) and dirty_paths (files uncommitted now, as JSON; the dirty set makes a revert-to-committed
-    re-emit)."""
+    re-emit). While HEAD has no commit there is nothing to diff against: the base is None, which clears
+    it, so the next resync is a full recompute."""
     head = source.head()
     paths: set[str] = set()
-    for suffix in suffixes:
+    for suffix in suffixes if head else ():
         d = source.changed_since(head, suffix)
         paths |= set(d["modified"]) | set(d["added"]) | set(d["deleted"])
         paths |= {p for pair in d["renamed"] for p in pair}

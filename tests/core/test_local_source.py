@@ -279,7 +279,36 @@ def test_tree_sha_changes_when_a_file_is_renamed(tmp_path):
     assert before != after
 
 
-# -- WorkingTreeSource.changed_since (a real git working tree) ---------------------------------
+# -- WorkingTreeSource.head / .changed_since (a real git working tree) -------------------------
+
+
+def test_head_is_none_only_while_there_is_no_commit(tmp_path):
+    """A new repository has no commit to name. A branch or a repository git can't read is still an
+    error: taking it for one with no commit would hide what is wrong with it."""
+    root = tmp_path / "repo"
+    repo = git.Repo.init(str(root))
+    assert WorkingTreeSource(root).head() is None
+
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    _build(root, {"a.py": "x = 1\n"})
+    repo.index.add(["a.py"])
+    commit = repo.index.commit("first commit").hexsha
+    assert WorkingTreeSource(root).head() == commit
+
+    (root / ".git" / repo.head.reference.path).write_bytes(repo.head.commit.tree.hexsha.encode() + b"\n")  # a tree
+    with pytest.raises(ValueError, match="not a commit"):
+        WorkingTreeSource(root).head()
+
+    (root / ".git" / repo.head.reference.path).write_text("not a commit id\n")  # a damaged branch
+    with pytest.raises(git.GitCommandError):
+        WorkingTreeSource(root).head()
+
+    with repo.config_writer() as cw:
+        cw.set_value("core", "repositoryformatversion", "99")  # a format no git knows
+    with pytest.raises(git.GitCommandError):
+        WorkingTreeSource(root).head()
 
 
 def test_changed_since_never_runs_the_base_commit_as_an_option(tmp_path):

@@ -347,8 +347,8 @@ def _stitch_paths(pending: str | None, changes: ChangeSet) -> str | None:
 def _worktree_record(source) -> dict:
     """A working tree's base commit and saved-but-uncommitted files, for the next save-triggered sync
     to diff against. They go on the Project node with its commit stamp, in the same write: a stamp
-    without them would take a later revert for no change. When they can't be read (a repository with
-    no commit yet), the old ones are removed, so the next sync recomputes in full."""
+    without them would take a later revert for no change. With no commit yet there is no base, and when
+    they can't be read the old ones are removed: either way the next sync recomputes in full."""
     from auryn.core.incremental_scoped import worktree_record
     from auryn.core.local_source import WorkingTreeSource
 
