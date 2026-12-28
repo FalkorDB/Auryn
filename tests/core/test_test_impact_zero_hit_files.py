@@ -42,11 +42,12 @@ FILES = {
             v.insert(at, x);
         }
         """),
-    "src/cold/search.rs": "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n",
+    "src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n"
+                           "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n"),
     "src/cold/native.rs": "pub fn native() -> u32 {\n    let n = 7;\n    n\n}\n",  # no report has it
-    "tests/flow/test_a.py": "def test_a():\n    pass\n",
+    "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n",
     # names another file called mod.rs: not one of src/cold/
-    "tests/flow/test_b.py": "# see src/effects/mod.rs\ndef test_b():\n    pass\n",
+    "tests/flow/test_b.py": "# see src/effects/mod.rs\ndef test_b():\n    assert DEPTH\n",
 }
 
 
@@ -55,7 +56,7 @@ def _record(lines: dict[str, dict[int, int]]) -> str:
                    for p, ls in lines.items())
 
 
-COLD = {"src/cold/insert.rs": {4: 0, 5: 0, 6: 0}, "src/cold/search.rs": {2: 0, 3: 0}}
+COLD = {"src/cold/insert.rs": {4: 0, 5: 0, 6: 0}, "src/cold/search.rs": {4: 0, 5: 0}}
 LCOV = {
     "test_a": {"src/hot.rs": {4: 2, 5: 2}, **COLD},
     "test_b": {"src/effects/mod.rs": {2: 1, 3: 1}, **COLD},
@@ -128,6 +129,14 @@ def test_a_change_inside_a_function_no_test_ran_selects_nothing(graph, project):
     assert any("insert" in u for u in sel["uncovered"]), sel
 
 
+def test_a_struct_field_of_a_file_no_test_ran_selects_nothing(graph, project):
+    """A field is read through code of its type, which runs where it is used."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("pub fn search(", "pub struct Hit {\n    pub at: u32,\n}\n\npub fn search(")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and not sel["tests"], sel
+
+
 def test_a_new_file_and_its_mod_line_in_a_folder_no_test_runs_select_nothing(graph, project):
     """And the test naming `src/effects/mod.rs` is not one naming `src/cold/mod.rs`."""
     root, repo, base = project
@@ -157,7 +166,22 @@ def test_a_declaration_code_a_test_runs_imports_selects_those_tests(graph, proje
     root, repo, base = project
     head = _change(root, repo, {"src/cold/insert.rs": ("LIMIT: usize = 3", "LIMIT: usize = 4")})
     sel = _tests_for(root, base, head)
-    assert sel["run_all"] or "tests/flow/test_a.py" in sel["tests"], sel
+    assert sel["run_all"] or "tests/flow/test_a.py" in {t.split("::")[0] for t in sel["tests"]}, sel
+
+
+def test_a_constant_a_test_names_selects_that_test(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py"}, sel
+
+
+def test_a_new_file_a_test_names_selects_that_test(graph, project):
+    """It may read the file (no module node yet): named by its path."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/table.rs": "pub fn table() -> u32 {\n    1\n}\n"})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
 
 
 def test_a_file_no_report_has_still_runs_everything(graph, project):
@@ -214,10 +238,7 @@ def test_the_untested_accumulator():
               '<class filename="b.py"><lines><line number="1" hits="2"/></lines></class>'
               '<class filename="c.py"><lines/></class></classes></package></packages></coverage>',
      {"a.py": False, "b.py": True}),
-    ("t.json", '{{"{r}/a.js": {{"path": "{r}/a.js", "statementMap": {{"0": {{"start": {{"line": 1, "column": 0}}, '
-               '"end": {{"line": 1, "column": 5}}}}}}, "s": {{"0": 0}}, "fnMap": {{}}, "f": {{}}}}, '
-               '"{r}/b.js": {{"path": "{r}/b.js", "statementMap": {{"0": {{"start": {{"line": 1, "column": 0}}, '
-               '"end": {{"line": 1, "column": 5}}}}}}, "s": {{"0": 1}}, "fnMap": {{}}, "f": {{}}}}}}',
+    ("t.json", None,  # istanbul, built with json.dumps below (a Windows path holds backslashes)
      {"a.js": False, "b.js": True}),
     ("m.xml", '<?xml version="1.0"?><results><modules><module name="m"><functions><function>'
               '<ranges><range source_id="0" covered="no" start_line="1" end_line="1"/>'
@@ -233,7 +254,13 @@ def test_every_report_format_tells_the_files_it_measured(tmp_path, name, text, w
     for f in want:
         (root / f).write_text("x\n")
     report = tmp_path / name
-    report.write_text(text.format(r=root) if name != "t.json" else text.format(r=root))
+    if text is None:
+        stmt = {"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}}
+        text = json.dumps({str(root / f): {"path": str(root / f), "statementMap": stmt, "s": {"0": n},
+                                           "fnMap": {}, "f": {}} for f, n in (("a.js", 0), ("b.js", 1))})
+    else:
+        text = text.format(r=root)
+    report.write_text(text)
     files: dict[str, bool] = {}
     test_impact.read_coverage_file(str(report), test_impact._RepoPaths(str(root)), files)
     assert files == want
@@ -248,6 +275,7 @@ def test_every_report_format_tells_the_files_it_measured(tmp_path, name, text, w
     ("xmod.rs", False),
     ("mod.rsx", False),
     ("/elsewhere/mod.rs", False),
+    ("/checkout/src/cold/mod.rs", True),
 ])
 def test_a_file_is_named_by_its_path_or_its_name_alone(text, named):
     assert test_impact.names_file(text, "src/cold/mod.rs") is named

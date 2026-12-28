@@ -4685,33 +4685,45 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             tree = untested_files(graph, project)
         return path in tree and _may_be_untested(path)
 
-    measured_texts: dict[str, str] = {}  # the files tests ran code of, read once: for select_users
+    user_texts: dict[str, str] = {}  # the files tests ran code of, and the tests' own, read once: for select_users
 
-    def select_users(path: str, ranges: Iterable[tuple[int, int]] = ()) -> None:
-        """What a change to declarations of `path` (no line coverage measures them, and a compiled
-        language inlines a constant where it is used) may change though no line of `path` runs: the
-        code using them. The tests that ran code of the files importing `path`, and of those naming
-        a constant declared on a changed line (`ranges`) -- a word match, for a graph with no
-        imports between the files (Rust's `use`)."""
+    def select_users(path: str) -> None:
+        """What a change to declarations of `path` (a constant, a macro: no line coverage measures
+        them, and a compiled language puts them in the code that uses them) may change though no
+        line of `path` runs. The tests that ran code of the files importing or including `path`;
+        and, by a word match of the names of its constants and macros (a graph may have no imports
+        between the files: Rust's `use`), the tests that ran code naming one, and the tests whose
+        own files name one."""
         users: set[str] = set()
         if mid := modules.get(path):
             users |= {f for (m, f) in graph.ro_query(
-                f"MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
+                f"MATCH (m)-[:IMPORTS|INCLUDES*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
                 "RETURN DISTINCT m.id, coalesce(m.path, m.file_path)", {"id": mid}).result_set
                 if f and in_project(m, project) and f in measured_set()}
-        # (one with no line on the diff's new side is one the change touched: _on_new_side). A
-        # constant's value is compiled into the code reading it; a field's or a property's is read
-        # through the type's own code, which runs where it is used
-        touched_decls = {d.id: d for d in decl_spans.get(path, ())
-                         if d.lo < 0 or any(d.lo <= hi and d.hi >= lo for lo, hi in ranges)}
-        names = {touched_decls[i].name.rsplit(".", 1)[-1] for (i,) in _rows(
-            graph, "UNWIND $ids AS id MATCH (d:Const {id: id}) RETURN d.id", list(touched_decls))}
+        # the constants on a changed line, the graph's moved to the diff's new side (_on_new_side: one
+        # with no line there is one the change touched); every one when the lines can't be moved.
+        # Every macro (the graph's lines of one are its last sync's)
+        ranges = changed.get(path, ())
+        consts = [d for d in decl_spans.get(path, ()) if not (repo and sides) or d.lo < 0
+                  or any(d.lo <= hi and d.hi >= lo for lo, hi in ranges)]
+        consts_by_id = {d.id: d.name for d in consts}
+        names = {consts_by_id[i] for (i,) in _rows(
+            graph, "UNWIND $ids AS id MATCH (d:Const {id: id}) RETURN d.id", list(consts_by_id))}
+        names |= {n for (n,) in graph.ro_query(
+            "MATCH (f:File)-[:DEFINES]->(d:Macro) WHERE f.path = $p OR f.file_path = $p "
+            "RETURN DISTINCT d.name", {"p": path}).result_set if n}
+        names = {n.rsplit(".", 1)[-1] for n in names}
         if names:
-            if not measured_texts:
-                measured_texts.update((f, _read(source_root, f) or "") for f in sorted(set(spans) | set(modules))
-                                      if f in measured_set())
+            if not user_texts:
+                tests = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+                tests |= set(listed.by_file) if listed is not None else set()
+                user_texts.update((f, _read(source_root, f) or "") for f in sorted(
+                    tests | {f for f in set(spans) | set(modules) if f in measured_set()}))
             word = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])")
-            users |= {f for f, text in measured_texts.items() if word.search(text)}
+            naming = {f for f, text in user_texts.items() if f != path and word.search(text)}
+            users |= {f for f in naming if f in measured_set()}
+            sel.add([r for r in _tests_in_files(graph, spans, naming, listed, project) if live(r) and _runnable(r, listed)],
+                    f"names a constant of {path}, which no test runs")
         users.discard(path)
         ids = [x.id for f in sorted(users) for x in spans.get(f, ())] + [modules[f] for f in sorted(users) if f in modules]
         for rows in _chunks(ids, 500):
@@ -4741,11 +4753,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return False
         for f in cold + [path]:
             sel.add(live_importers(f), f"imports {f}, in {scope}/, which no test runs")
-        select_users(path, changed.get(path, ()))
-        if path in modules:
-            flag_untested(path)
-        elif path not in sel.uncovered:
-            sel.uncovered.append(path)
+        select_users(path)
+        flag_untested(path)
         return True
 
     named_in: dict[str, str] | None = None
@@ -4756,14 +4765,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
         naming it, the tests below the conftest."""
         nonlocal named_in, source_texts
-        node = fid or modules[path]
+        node = fid or modules.get(path) or path  # (a new file the graph doesn't have yet: its path)
         if node not in sel.uncovered:
             sel.uncovered.append(node)
         if named_in is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= set(listed.by_file) if listed is not None else set()
             files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
-            named_in = {f: _read(source_root, f) or "" for f in sorted(files) if f.endswith(".py")}
+            named_in = {f: _read(source_root, f) or "" for f in sorted(files)}  # any language's tests
         hits = [f for f, text in named_in.items() if names_file(text, path)]
         below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
         files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
@@ -4772,10 +4781,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 f"names {path}, which no test runs")
         # ...and the tests running code of a file that names it: a helper may read it for them
         # (`reader.read()` opening `schema.py`), and their own files never name it
-        if source_texts is None:
-            source_texts = {f: _read(source_root, f) or "" for f in sorted(set(spans) | set(modules))
-                            if f.endswith(".py") and f not in named_in}
-        readers = [f for f, text in source_texts.items() if f != path and names_file(text, path) and measured(f)]
+        if source_texts is None:  # the code tests run, in any language: its string literals (a path it
+            # opens), not its comments, which name files they describe
+            source_texts = {f: "\n".join(m.group(0) for m in _LITERAL.finditer(_read(source_root, f) or ""))
+                            for f in sorted(set(spans) | set(modules)) if f in measured_set() and f not in named_in}
+        readers = [f for f, text in source_texts.items() if f != path and names_file(text, path)]
         for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())], 500):
             for tids in graph.ro_query(
                     f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
@@ -5103,7 +5113,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if untested(path):  # measured, and no test ran it: code no test runs
                     flag_untested(path)
-                    select_users(path, ranges)
+                    select_users(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                 elif not untested(path) and not _is_doc(path):  # no importer: its folder's tests, or all at the top
@@ -5119,7 +5129,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if untested(path):  # measured, and no test ran it (a script): code no test runs
                     flag_untested(path)
-                    select_users(path, ranges)
+                    select_users(path)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     continue
                 if importing:
@@ -5171,7 +5181,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")
                 if untested(path):  # declarations of code no test runs: the code using them
-                    select_users(path, ranges)
+                    select_users(path)
                 header_at = None  # the file's load-time code is selected for, once
                 break
         if header_at is not None:  # the same, for the code a function's header runs at import
@@ -5472,6 +5482,8 @@ def _may_be_untested(path: str) -> bool:
 
 
 _PATH_CHAR = re.compile(r"[\w.\-/]")
+# a quoted string on one line (not a backquoted one: Markdown's code in a doc comment)
+_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
 
 
 def names_file(text: str, path: str) -> bool:
@@ -5481,7 +5493,7 @@ def names_file(text: str, path: str) -> bool:
     name: `graph/src/effects/mod.rs` does not name `graph/src/index/vector/mod.rs`, nor
     `xschema.py` `schema.py`."""
     base = posixpath.basename(path)
-    folder = "/" + posixpath.dirname(path) + "/"
+    folder = "/" + posixpath.dirname(path) + "/" if posixpath.dirname(path) else "/"
     i = text.find(base) if base else -1
     while i >= 0:
         end = i + len(base)
@@ -5494,8 +5506,8 @@ def names_file(text: str, path: str) -> bool:
             if not before or before.endswith("/"):
                 while before.startswith(("./", "../", "/")):
                     before = before[before.index("/") + 1:]
-                if not before or folder.endswith("/" + before):
-                    return True
+                if not before or folder.endswith("/" + before) or ("/" + before).endswith(folder):
+                    return True  # (a path ending in this one's whole path: a checkout's absolute one)
         i = text.find(base, i + 1)
     return False
 

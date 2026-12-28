@@ -1535,7 +1535,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
-            zero.add(seen, ok)
+            zero.add(seen, secs is not None)  # passed, not skipped: a `t.Skip` ran part of it, or none
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
@@ -1717,7 +1717,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         measured: list[tuple[str, float]] = []  # an id built into two binaries runs twice: both count
         zero = _Untested()
         for rid, cov, ok, secs, seen in _parallel(one, list(enumerate(jobs)), r.jobs, log):
-            zero.add(seen, ok)
+            zero.add(seen, secs is not None)  # passed, not `#[ignore]`d (exit 0 having run nothing)
             # an id built into two binaries (a module in a library and a binary): both runs' lines
             mine = out.coverage.setdefault(rid, {})
             for path, ls in cov.items():
@@ -1814,6 +1814,7 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         res = _sh(run, cwd, env, None)
         paths = test_impact._RepoPaths(repo_root)
         got: dict[str, dict] = {}  # a file `projects` runs twice: both runs' lines, failed if either did
+        zero = _Untested()
         for f in os.listdir(results):
             with open(os.path.join(results, f)) as fh:
                 d = json.load(fh)
@@ -1825,16 +1826,16 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # a file whose tests were all skipped ran none: its time is not the file's
             secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) and not d.get("skipped") \
                 and (d.get("passing") or 0) > 0 else None
+            # each run's report apart (a file two `projects` run: what one measured, the other may not)
+            zero.add(seen, not d["failed"] and not d.get("skipped") and (d.get("passing") or 0) > 0)
             if rid in got:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)
-                for p, ran in seen.items():
-                    got[rid]["seen"][p] = got[rid]["seen"].get(p, False) or ran
                 got[rid]["failed"] = got[rid]["failed"] or d["failed"]
                 # run twice (two `projects`): both runs' time, unknown if either's is
                 got[rid]["secs"] = None if got[rid]["secs"] is None or secs is None else got[rid]["secs"] + secs
             else:
-                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs, "seen": seen}
+                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs}
         if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
             raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
                              f"it listed: {_tail(res.stderr or res.stdout)}")
@@ -1843,10 +1844,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"jest reported no outcome for {len(missing)} of the {len(ids)} test files it listed "
                              f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
         failed = 0
-        zero = _Untested()
         for rid in ids:
             out.coverage[rid] = got[rid]["lines"]
-            zero.add(got[rid]["seen"], not got[rid]["failed"])
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
@@ -1939,7 +1938,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.skipped.append(rid)
                 zero.add(None)
                 continue
-            zero.add(seen_by.get(rid), ok)
+            zero.add(seen_by.get(rid), ok and secs is not None)  # a test of it passed
             if cov is None:
                 missing.append(rid)
             else:
@@ -2697,8 +2696,10 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
         if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
+            zero.add({}, False)  # it ran nothing: what it tests is unknown
             out.measured.append(rid)
         elif not ran or listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
+            zero.add({}, False)
             out.unmeasured.append(rid)  # some (or none) ran: those that didn't (a platform's, a skip) may elsewhere
             if rid in sliced:  # another runner measuring its other tests whole doesn't make it whole
                 out.unrecorded.append(rid)
