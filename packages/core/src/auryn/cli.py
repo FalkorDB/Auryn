@@ -2487,6 +2487,17 @@ def _environment_only(path: str) -> bool:
                                                                             "pnpm-lock.yaml"))
 
 
+def _dependency_file(path: str) -> bool:
+    """A dependency declaration or lockfile (`pyproject.toml`, `package.json`, `uv.lock`,
+    `requirements.txt`...)."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    return (name in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "go.sum", "Gemfile", "composer.json",
+                     "yarn.lock", "package-lock.json", "pnpm-lock.yaml")
+            or bool(test_impact._DEPENDENCY_NAME.search(name)))
+
+
 def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
     """`tests-for --json`'s "run_all_code": the entries of `run_all` that may change which functions a
     test runs, and so its recorded coverage -- all but the files that only change how the suite runs
@@ -2500,7 +2511,15 @@ def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
     if not run_all:
         return []
     modules = test_impact.module_nodes(graph, project)
-    return [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
+    code = [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
+    deps = [e for e in run_all if e not in code and _dependency_file(e)]
+    if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id LIMIT 1000").result_set):
+        # dependencies, and code that runs once per process: its coverage names only the first test
+        # to reach it, whatever a dependency changes in it (a manifest or a requirements file may
+        # serve the whole repository, not only its folder)
+        code += deps
+    return [e for e in run_all if e in code]
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:

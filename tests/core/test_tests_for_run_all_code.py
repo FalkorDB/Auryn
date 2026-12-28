@@ -127,3 +127,18 @@ def test_the_rest_counts_new_tests_in_the_suite(graph, tmp_path, monkeypatch):
     repo.index.commit("bump", author=ACTOR, committer=ACTOR)
     rest = _json(root, base)["run_all_rest"]
     assert rest["selected_tests"] <= rest["known_tests"] and rest["known_tests"] == 2, rest
+
+
+def test_a_manifest_anywhere_counts_as_code_when_code_runs_once_per_process(graph, tmp_path, monkeypatch):
+    """A dependency manifest or requirements file may serve the whole repository: with code that
+    runs once per process anywhere, it counts as code, wherever it is."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    graph.query("MATCH (f {name: 'f'}) SET f._order_dependent = true")
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    (root / "ci").mkdir()
+    (root / "ci" / "requirements.txt").write_text("pytest\n")
+    repo.git.add(A=True)
+    repo.index.commit("deps", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all"] and doc["run_all_rest"] is None, doc
+    assert all(e in doc["run_all_code"] for e in doc["run_all"]), doc

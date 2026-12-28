@@ -685,7 +685,8 @@ touches a function no test runs. When the change needs every test (`run_all` in 
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
 the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
-graph holds, a file with a reason (`uv.lock (its code runs once per process)`), the coverage's commit
+graph holds, a file with a reason (`uv.lock (its code runs once per process)`), a dependency
+file when any of the repository's code runs once per process, the coverage's commit
 missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
 read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
 (`.github/`, `.gitlab-ci.yml`, `codecov.yml`), dependency declarations and lockfiles, plugin
