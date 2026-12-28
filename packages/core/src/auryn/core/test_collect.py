@@ -63,7 +63,7 @@ import threading
 import time
 import tomllib
 import xml.etree.ElementTree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -95,6 +95,12 @@ class Runner:
     exclude: list[str] = field(default_factory=lambda: [])   # ... and those left out (globs)
     args: str | None = None         # dotnet runners: more arguments for each test application
     build: bool = True              # dotnet runners: build the projects first
+    # dotnet runners: the trait part of an xUnit v3 query filter (`[(Suite=BVT)&(Provider=None)]`): the
+    # runner lists and runs only the tests it matches, as a CI job filtering by trait does
+    query: str | None = None
+    # dotnet runners: the target framework to build and run, for test projects that build for several
+    # (`<TargetFrameworks>net10.0;net11.0</TargetFrameworks>`): `dotnet build -f` / `dotnet test -f`
+    framework: str | None = None
 
     def describe(self) -> str:
         where = self.root or "."
@@ -312,9 +318,30 @@ def runners(repo_root: str) -> list[Runner]:
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
-                              args=r.get("args"), build=bool(r.get("build", True)), why=CONFIG))
+                              args=r.get("args"), build=bool(r.get("build", True)),
+                              query=_query(r.get("query"), i),
+                              framework=str(r["framework"]).strip() if r.get("framework") else None,
+                              why=CONFIG))
         return out
     return detect(repo_root)
+
+
+def _query(value, i: int) -> str | None:
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        raise ValueError(f"{CONFIG}: runner {i}: `query` is the trait part of an xUnit query filter, in "
+                         f"brackets: [(Suite=BVT)&(Provider=None)]")
+    return value
+
+
+def _class_query(cls: str, traits: str) -> str:
+    """An xUnit v3 query filter for one class (`Ns.Outer+Inner`) and `traits`:
+    /assembly/namespace/class/<traits>."""
+    outer, plus, nested = cls.partition("+")
+    ns, _, name = outer.rpartition(".")
+    return f"/*/{ns or '*'}/{name}{plus}{nested}/{traits}"
 
 
 def _walk(repo_root: str):
@@ -2360,7 +2387,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     projects = _dotnet_projects(cwd, r)
     extra = shlex.split(r.args or "")
     if r.build:
-        out.commands += [f"dotnet build {p}" for p in projects]
+        out.commands += [f"dotnet build {p}" + (f" -f {r.framework}" if r.framework else "") for p in projects]
     out.commands += ["dotnet-coverage instrument <each assembly with symbols>",
                      "dotnet-coverage collect -f coverage -- dotnet exec <test application> --filter-class <class>"
                      "  # each test class alone",
@@ -2371,13 +2398,14 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         raise ValueError(f"no project file matches {r.projects}" + (f" (less {r.exclude})" if r.exclude else ""))
     dotnet = dotnet_tools.find_dotnet(env)
     for p in projects if r.build else ():
-        res = _sh([dotnet, "build", p, "-nologo", "-v:q", "-nr:false"], cwd, env, None)
+        res = _sh([dotnet, "build", p, "-nologo", "-v:q", "-nr:false", *(["-f", r.framework] if r.framework else [])],
+                  cwd, env, None)
         if res.returncode != 0:
             raise ValueError(f"dotnet build {p} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
-    apps = [dotnet_tools.evaluate(dotnet, p, cwd, env) for p in projects]
+    apps = [dotnet_tools.evaluate(dotnet, p, cwd, env, r.framework) for p in projects]
     tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
-    listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting
+    listed, work, sliced = _dotnet_list(r, out, apps, index, dotnet, env, log)  # before instrumenting
     # every assembly a test project builds, in each application's folder (each needs its symbols),
     # and any other there with symbols beside it: a library referenced as a file may be built from
     # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
@@ -2404,7 +2432,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         try:
             settings = dotnet_tools.write_settings(tmp)
             dotnet_tools.instrument(tool, files, backups, env, settings)
-            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings)
+            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings, sliced)
         finally:
             try:
                 dotnet_tools.restore(backups)
@@ -2431,20 +2459,57 @@ def _report_files(path: str) -> list[str]:
     return [f for f in seen if f]
 
 
-def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
-    """The test classes of every application, by runner id, and those to run (`want`)."""
+_MTP_ZERO_TESTS = 8  # Microsoft.Testing.Platform's exit code when no test matched
+
+
+def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict, log=print):
+    """The test classes of every application, by runner id, those to run (`want`), and those `sliced`:
+    classes the runner's `query` lists some tests of, not all (another runner may run the rest)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
+    sliced: set[str] = set()                    # with a query: classes it lists part of, in some application
     work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
     unplaced: list[str] = []
+    unnamed: list[str] = []  # tests listed without their class (a DisplayName)
     for k, app in enumerate(apps):
         # every test the project has, its own filter aside: one it filters out here (a platform's)
         # may run in another job, so its class is marked to run on every change
-        res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
+        query = ["--filter-query", f"/{r.query}"] if r.query else []
+        # xUnit refuses a query next to a simple filter, and ORs two queries (one would widen the class's)
+        own = [a for a in (*app.args, *shlex.split(r.args or "")) if a.startswith("--filter-")]
+        if r.query and own:
+            raise ValueError(f"{app.project}: its test arguments filter with {own[0]}, which can't go with the "
+                             f"runner's `query`: put that filter in the query instead")
+        res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
-        if res.returncode != 0:
+        before = len(unnamed)
+        classes = dotnet_tools.parse_listing(res.stdout, unnamed)
+        if r.query:  # a class in no namespace is queried by `*`: no other class may answer to its name
+            names = Counter(c.split("+", 1)[0].rpartition(".")[2] + c.partition("+")[1] + c.partition("+")[2]
+                            for c in classes)
+            clash = sorted(c for c in classes if "." not in c.split("+", 1)[0] and names[c] > 1)
+            if clash:
+                raise ValueError(f"{app.project}: test class {clash[0]} is in no namespace and another class has its "
+                                 f"name: a query can't run it alone")
+        # 8: the platform found no test, as a query can match none of a project's: nothing to run here
+        if res.returncode != 0 and not (res.returncode == _MTP_ZERO_TESTS and not classes):
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
-        classes = dotnet_tools.parse_listing(res.stdout)
         near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
+        if r.query and classes:  # the application's whole list: which classes the query cuts in two
+            whole = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
+                        os.path.dirname(app.path), env, r.timeout)
+            if whole.returncode != 0:
+                raise ValueError(f"{app.project}: --list-tests exited with code {whole.returncode}: "
+                                 f"{_tail(whole.stdout + whole.stderr)}")
+            unnamed_all: list[str] = []
+            every = dotnet_tools.parse_listing(whole.stdout, unnamed_all)
+            rows, rows_all = dotnet_tools.listing_rows(res.stdout), dotnet_tools.listing_rows(whole.stdout)
+            # a test the query left out that has no class of its own (a DisplayName): any class may be cut
+            blind = len(unnamed_all) > len(unnamed) - before
+            for cls, methods in classes.items():
+                # by rows: a query may take some of a theory's rows (a trait on a data row)
+                if blind or every.get(cls, set()) - methods or rows_all[cls] != rows[cls]:
+                    if rid := dotnet_tools.test_id(index, cls, near):
+                        sliced.add(rid)
         for cls, methods in sorted(classes.items()):
             rid = dotnet_tools.test_id(index, cls, near)
             if rid is None:
@@ -2453,11 +2518,14 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
             listed.setdefault(rid, set()).update(methods)
             if r.want(rid):
                 work.append((k, cls, rid, frozenset(methods)))
+    if unnamed:
+        log(f"  {r.name}: {len(unnamed)} tests listed by a display name without their class (e.g. `{unnamed[0]}`): "
+            f"their classes run whole with their other tests, or count as unlisted")
     if unplaced:  # their tests would never be selected
         raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
                          f"e.g. {unplaced[0]}")
     out.listed += sorted(listed)
-    return listed, work
+    return listed, work, frozenset(sliced)
 
 
 @functools.lru_cache(maxsize=2)
@@ -2465,7 +2533,8 @@ def _static_skips(repo_root: str) -> dotnet_tools.StaticSkips:
     return dotnet_tools.StaticSkips(repo_root)  # once for every runner of a recording
 
 
-def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
+def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings,
+                sliced=frozenset()) -> None:
     paths = test_impact._RepoPaths(repo_root)
     # tests a source attribute skips everywhere (`Skip = "..."`, [Ignore]): they leave a class whole
     static = _static_skips(repo_root)
@@ -2479,7 +2548,9 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         # the binary report, converted after to Microsoft's XML format (`merge -f xml`): Cobertura holds
         # the same lines but takes ~3.5 times as long to write (`collect -f cobertura` far longer still)
         cmd = [tool, "collect", "--nologo", "-s", settings, "-f", "coverage", "-o", report, "--",
-               dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
+               dotnet, "exec", app.path, *app.args,
+               *(["--filter-query", _class_query(cls, r.query)] if r.query else ["--filter-class", cls]),
+               "--report-xunit-junit",
                "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
         start = time.monotonic()
         try:
@@ -2510,7 +2581,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
-        excused = static.excused(rid, outcomes) if outcomes is not None else set()
+        # (in a class the query cuts in two, a row it left out may be the one a source attribute skips)
+        excused = static.excused(rid, outcomes) if outcomes is not None and rid not in sliced else set()
         whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
         return k, rid, cov, outcomes, code, text, secs, whole
 
@@ -2543,7 +2615,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
-                excused |= static.excused(rid, outcomes)
+                excused |= static.excused(rid, outcomes) if rid not in sliced else set()
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
@@ -2552,10 +2624,10 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
         if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
             out.measured.append(rid)
-        elif not ran:  # every test of it skipped or filtered out here
-            out.unmeasured.append(rid)
-        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
-            out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
+        elif not ran or listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
+            out.unmeasured.append(rid)  # some (or none) ran: those that didn't (a platform's, a skip) may elsewhere
+            if rid in sliced:  # another runner measuring its other tests whole doesn't make it whole
+                out.unrecorded.append(rid)
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)

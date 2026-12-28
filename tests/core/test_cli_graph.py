@@ -370,6 +370,109 @@ def test_tests_for_a_function_with_no_line_in_the_edit(monkeypatch, graph, tmp_p
     assert "c" in _tests_for(root)[0]
 
 
+@pytest.mark.parametrize("synced", ["commit", "edit"])
+def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, graph, tmp_path, synced):
+    """b is deleted and c renamed with new code, then the graph is synced past that (#1342): it has
+    neither any more, but their tests still call them -- they run, also after a later sync and a
+    later edit of only d, and no longer once coverage is recorded again."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, ("cc", "    y = x * 2\n    return y\n"), d))
+    if synced == "commit":
+        _commit_all(repo, "drop b, rename c")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b", "c"}
+    (root / "lib.py").write_text((root / "lib.py").read_text().replace("y = x + 3", "y = 3 + x"))
+    _commit_all(repo, "edit d")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b", "c", "d"}
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"tests/test_lib.py": {4 + 4 * i}}
+                                         for i, n in enumerate("abcd")}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
+
+
+def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, graph, tmp_path):
+    """b's `return y` gives way to a new function below it, with the graph synced to the edit: git
+    keeps that line as the new function's, so no changed line is b's, yet b changed."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    text = (root / "lib.py").read_text()
+    (root / "lib.py").write_text(text.replace("    y = x + 1\n    return y\n",
+                                              "    y = x + 1\n\n\ndef new(x):\n    y = x * 9\n    return y\n"))
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b"}
+
+
+def test_tests_for_a_function_removed_after_its_file_moved(monkeypatch, graph, tmp_path):
+    """lib.py moves to core.py, b is deleted there, and core.py moves on to app.py, a sync after
+    each: the diff from the coverage names neither core.py nor b, yet test_b still calls b."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    for old, new, text in (("lib.py", "core.py", _lib(*_BODIES)), ("core.py", "core.py", _lib(a, c, d)),
+                           ("core.py", "app.py", _lib(a, c, d))):
+        (root / old).unlink()
+        (root / new).write_text(text)
+        _commit_all(repo, f"{old} -> {new}")
+        _sync(graph, root)
+    assert "b" in _tests_for(root)[0]
+
+
+def test_tests_for_a_test_another_test_calls_removed(monkeypatch, graph, tmp_path):
+    """test_c also calls test_d's helper test function, which a later sync removes with its file."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    (root / "tests" / "helpers_test.py").write_text("from lib import d\n\n\ndef test_helper():\n    assert d(0) == 3\n")
+    repo = git.Repo(str(root))
+    _commit_all(repo, "helper")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {5 * i + 2, 5 * i + 3}}
+                                         for i, n in enumerate("abcd")}
+                                | {"tests/helpers_test.py::test_helper": {"tests/helpers_test.py": {5}},
+                                   "tests/test_lib.py::test_c": {"lib.py": {12, 13}, "tests/helpers_test.py": {5}}},
+                                complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    (root / "tests" / "helpers_test.py").unlink()
+    _commit_all(repo, "drop the helper")
+    _sync(graph, root)
+    assert "c" in _tests_for(root)[0]
+
+
+@pytest.mark.parametrize("flag", ["n._order_scope = ['tests/test_lib.py']", "n._order_dependent = true"])
+def test_tests_for_removed_setup_shared_by_tests(monkeypatch, graph, tmp_path, flag):
+    """b is setup its file's tests share (or code that runs once per process), its coverage only the
+    first test's: once a sync removes it, every test it ran for still runs."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    graph.query(f"MATCH (n:Entity) WHERE n.name = 'b' AND n.is_test IS NULL SET {flag}, n.is_test = false")
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, c, d))
+    _commit_all(git.Repo(str(root)), "drop b")
+    _sync(graph, root)
+    gone = dict(graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.name, t._gone_ran").result_set)
+    assert set(gone) == {f"test_{n}" for n in "abcd"}
+    assert _tests_for(root)[0] == set("abcd")
+
+
+def test_a_rebuilt_test_keeps_what_it_ran_that_a_sync_removed(monkeypatch, graph, tmp_path):
+    """The test file changes in a later sync, which rebuilds its tests: the removed code they ran
+    is still theirs, and a test deleted since takes its own with it."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, c, d))
+    _commit_all(repo, "drop b")
+    _sync(graph, root)
+    path = root / "tests" / "test_lib.py"
+    path.write_text(path.read_text().replace("== 0", "== 0 + 0"))
+    _commit_all(repo, "edit test_a")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"a", "b"}
+    path.write_text(path.read_text().replace("def test_b():\n    assert b(0) == 1\n\n\n", ""))
+    _commit_all(repo, "drop test_b")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"a"}
+
+
 def test_tests_for_a_deleted_test_the_graph_still_has(monkeypatch, graph, tmp_path):
     root = _recorded(graph, tmp_path, monkeypatch)
     path = root / "tests" / "test_lib.py"
