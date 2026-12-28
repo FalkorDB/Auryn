@@ -3213,9 +3213,9 @@ def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_usi
 
 
 def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of_the_package_users(graph, tmp_path):
-    """A package's __init__.py re-exporting a dataclass module (`from . import parts as exposed`) has
-    no edge to it: the package's users read it through the package, and their tests are selected
-    with those importing the module directly -- the latter don't stand for every user."""
+    """A package's __init__.py re-exporting a dataclass module (`from . import parts as exposed`), and
+    a `from parts import *`, leave no edge to it: the users read it through them, and their tests
+    are selected with those importing the module directly -- the latter don't stand for every user."""
     root, repo = _repo(tmp_path)
     (root / "pkg" / "kit").mkdir()
     (root / "pkg" / "kit" / "__init__.py").write_text("from . import parts as exposed  # noqa: F401\n")
@@ -3226,15 +3226,21 @@ def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of
                                                          "    assert count() == 1\n")
     (root / "pkg" / "tests" / "test_parts.py").write_text("from pkg.kit.parts import Part\n\n\ndef test_part():\n"
                                                         "    assert Part().n == 1\n")
+    (root / "pkg" / "star.py").write_text("from pkg.kit.parts import *  # noqa: F403\n\n\ndef made():\n"
+                                          "    return Part()  # noqa: F405\n")  # no IMPORTS edge for `*`
+    (root / "pkg" / "tests" / "test_star.py").write_text("from pkg.star import made\n\n\ndef test_made():\n"
+                                                       "    assert made()\n")
     repo.git.add(A=True)
     repo.index.commit("kit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     _ingest(graph, root)
     count, part = "pkg/tests/test_kitapp.py::test_count", "pkg/tests/test_parts.py::test_part"
+    made = "pkg/tests/test_star.py::test_made"
     test_impact.ingest_coverage(graph, {**COVERAGE, count: {"pkg/kitapp.py": {5}, "pkg/tests/test_kitapp.py": {5}},
+                                        made: {"pkg/star.py": {5}, "pkg/tests/test_star.py": {5}},
                                         part: {"pkg/tests/test_parts.py": {5}}},
                                 everywhere={"pkg/kit/parts.py": {1, 4, 5, 6}, "pkg/kit/__init__.py": {1}}, complete=True)
     sel = test_impact.select_tests(graph, {"pkg/kit/parts.py": [(6, 6)]}, source_root=str(root))
-    assert (sorted(sel.tests), sel.run_all) == ([count, part], [])
+    assert (sorted(sel.tests), sel.run_all) == ([count, part, made], [])
 
 
 @pytest.mark.parametrize("path", [

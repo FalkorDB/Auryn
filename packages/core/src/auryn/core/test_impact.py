@@ -5016,9 +5016,26 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     stem = posixpath.basename(posixpath.dirname(by_id[mid_]))
                 if f and in_project(m, project) and names_module(f, stem):
                     found.add(f)
+            # `from mod import *` binds names but leaves no IMPORTS edge: by the importer's text
+            stars = star_importers()
+            for p in by_id.values():
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if stem == "__init__":
+                    stem = posixpath.basename(posixpath.dirname(p))
+                pattern = re.compile(rf"^\s*from\s+[\w.]*\b{re.escape(stem)}\s+import\s+\*", re.MULTILINE)
+                found |= {f for f in stars if f != p and pattern.search(text_of(f))}
             frontier = found - seen
             seen |= found
         return seen - set(paths)
+
+    star_files: list[str] | None = None
+
+    def star_importers() -> list[str]:
+        """The Python files holding a `from ... import *`."""
+        nonlocal star_files
+        if star_files is None:
+            star_files = [f for f in sorted(set(spans) | set(modules)) if f.endswith(".py") and "import *" in text_of(f)]
+        return star_files
 
     def recorded_tests_in(path: str) -> bool:
         """A test of `path` the recording knows: a test module, not one that only looks like it."""
