@@ -135,6 +135,83 @@ def test_go_a_skipped_test_has_no_time(tmp_path):
     assert list(res.durations) == [".::TestOne"]
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_skipped_test_is_unmeasured(tmp_path):
+    """A test that skips here (a flag, a platform) never ran what it tests: it runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tOne()\n}\n\n'
+                       'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.unmeasured == [".::TestSkip"] and res.measured == [".::TestOne"]
+
+
+_REEXEC_TEST = """package m
+
+import (
+	"bufio"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AS_TOOL") != "" {
+		Two()
+		if os.Getenv("AS_TOOL") == "hang" {
+			os.Stdout.WriteString("ready\\n")
+			select {}
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// the test binary started again as the program under test, which exits
+func TestTool(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=1")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ... which the test kills: what it ran is lost
+func TestKilled(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=hang")
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	bufio.NewReader(out).ReadString('\\n')  // it ran Two()
+	cmd.Process.Kill()
+	cmd.Wait()
+}
+
+func TestPlain(t *testing.T) { One() }
+"""
+
+
+@pytest.mark.skipif(not shutil.which("go") or os.name == "nt", reason="needs go and a POSIX shell")
+def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
+    """A test that starts its own test binary again as the program under test (a TestMain that runs
+    main()): what the child ran is the test's; a child the test killed wrote nothing, so the test
+    runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n",
+        "lib_test.go": _REEXEC_TEST,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.failed == []
+    assert {7, 8} <= res.coverage[".::TestTool"]["lib.go"]       # Two(), run by the child
+    assert not {7, 8} & res.coverage[".::TestPlain"].get("lib.go", set())
+    assert res.unrecorded == [".::TestKilled"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library

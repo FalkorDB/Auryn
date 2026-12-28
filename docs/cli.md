@@ -461,7 +461,11 @@ Runs the whole test suite with each test's coverage recorded apart, then ingests
 normally runs (its dependencies installed), on the commit the graph is at. Runners come from
 `.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
-`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+`go.mod`; each package's test binary built once, each test run alone; a test that starts its own
+test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
+in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
+it ran is lost and the test runs on every change; a test that skips here (`t.Skip`: a flag, a
+platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
