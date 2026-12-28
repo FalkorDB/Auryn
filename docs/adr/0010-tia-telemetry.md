@@ -57,7 +57,7 @@ no run id.
 **3. Transport: OpenTelemetry (OTLP/HTTP, JSON).** Each step sends one OTLP **log record (event)**,
 not metrics: a run carries high-cardinality values (PR number) that would break a metrics backend.
 The counters (tests selected, seconds saved) are derived on the server side. `telemetry-endpoint`
-(default: our collector) and `telemetry-headers` let a team send the same events to its own OTel
+(default: our collector, `https://tia-telemetry.falkordb.com`) and `telemetry-headers` let a team send the same events to its own OTel
 collector instead, with no change to the schema.
 
 **4. Auth: GitHub OIDC.** The job needs `id-token: write`. The action requests a token with audience
@@ -126,7 +126,9 @@ versioned in the action. Only the category is sent, never the login or the marke
 
 **9. Hosting: Railway, one small collector service plus managed Postgres**, in the project that
 already serves code-graph.falkordb.com: one bill, TLS and a custom domain built in, and a load of
-about one event per CI step. Why not a hosted observability vendor: identified data would sit with a
+about one event per CI step. The collector and the UI live in the private repository
+`FalkorDB/auryn-tia-telemetry` and are served at `https://tia-telemetry.falkordb.com`; the OIDC
+audience is that origin. Why not a hosted observability vendor: identified data would sit with a
 third party, we would still need our own per-org access control, and the UI needs plain SQL
 aggregations. Sign-in to the UI uses a **GitHub App** with read-only `metadata` and `members`
 permissions, not an OAuth app, whose private-repository scope also grants write. An org installs the
@@ -136,9 +138,11 @@ side. Each page load checks repository access or org membership with the viewer'
 **Savings** are counted net of Auryn's own time: each run's `selection_s`, and the `recording_s`
 of the default branch's push recordings, which are subtracted from the repository's total.
 
-**10. Data handling.** A public data-use page lists every field below and what we do with it. We
+**10. Data handling.** A public data-use page (`https://tia-telemetry.falkordb.com/data-use`) lists
+every field below and what we do with it. We
 keep records 13 months, so a year can be compared with the previous one. Deletion: an org admin
-deletes the org's data from the UI's Setup page, or by an issue or an email. A repository's `counts`
+deletes the org's data from the UI's Setup page, or by an email to info@falkordb.com (the contact
+for any question about the data). A repository's `counts`
 records are found through its internal key and deleted too. We hold no personal data. A PR number of a
 private repository is shown only to the org's members.
 
@@ -189,7 +193,7 @@ check, whether checked or unchecked.
 
 1. The action ships `telemetry`, the report step and the selection artifact as **beta**, and they
    print the payload with no endpoint set.
-2. The collector goes up on Railway, and the savings UI is wired to real data, replacing its sample
+2. The collector goes up on Railway at `tia-telemetry.falkordb.com`, and the savings UI is wired to real data, replacing its sample
    data.
 3. Our own repositories and our upstream forks turn on `dashboard`. This retires today's scraping
    scripts.
