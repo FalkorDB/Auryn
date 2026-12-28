@@ -123,6 +123,10 @@ def test_another_deep_engine_re_parses_a_deep_graph_only(falkordb_connection, tm
         _deep(GraphWriter(synced), repo, sha, tmp_path)
         assert_graphs_equal(dump(full), dump(synced), "python (another deep engine)")
         assert _stamp(synced, pid, parser_version.DEEP_PARSE_VERSION) == deep_v
+        # a sync without a deep pass leaves a deep graph deep, whatever its deep stamp
+        synced.query("MATCH (p:Project {id: $id}) SET p._deep_parse_version = 'old'", {"id": pid})
+        _deep(GraphWriter(synced), repo, sha, tmp_path, deep="off")
+        assert synced.query("MATCH (p:Project {id: $id}) RETURN p.depth", {"id": pid}).result_set[0][0] == "deep"
         # a fast-only graph with another deep stamp: no re-parse
         _deep(GraphWriter(shallow), repo, sha, tmp_path, deep="off")
         shallow.query(_GUT)

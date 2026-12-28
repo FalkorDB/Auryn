@@ -143,17 +143,18 @@ def files_digest(paths: Iterable[Path]) -> str:
     return h.hexdigest()[:12]
 
 
-def stale(lang, row: tuple | None) -> bool:
+def stale(lang, row: tuple | None, deep_runs: bool = True) -> bool:
     """Whether `lang`'s subgraph (its Project `row`: depth, _parse_version, _deep_parse_version) was
     made by another parser than the one installed. No row: nothing was made yet. A language that
-    declares no version is never stale."""
+    declares no version is never stale. Another deep engine counts only when a deep pass will run
+    (`deep_runs`): a sync without one would only replace a deep graph with a fast one."""
     if row is None:
         return False
     depth, fast_v, deep_v = row
     fast, deep = getattr(lang, "parser_version", None), getattr(lang, "deep_parser_version", None)
     if fast is not None and fast_v != fast():
         return True
-    return deep is not None and depth == "deep" and deep_v != deep()
+    return deep_runs and deep is not None and depth == "deep" and deep_v != deep()
 
 
 def forget_commits(writer, project_ids: list[str]) -> None:

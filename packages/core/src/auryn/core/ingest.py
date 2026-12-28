@@ -448,7 +448,7 @@ def _ingest_from_source(
     current = schema_migration.check_graph(writer, project_name, rows=projects)
     # A language another parser made is re-parsed whatever the commit (core/parser_version.py): its
     # nodes may be rebuilt under other ids, so the coverage of every file is kept, not just the diff's.
-    reparsed = _forget_stale_parsers(writer, projects, project_name, solution_name)
+    reparsed = _forget_stale_parsers(writer, projects, project_name, solution_name, deep_runs=deep != "off")
     coverage = coverage_graph.snapshot_coverage(
         writer, None if reparsed else _changed_paths(source, target_sha, projects))
     try:
@@ -499,14 +499,16 @@ def _changed_paths(source, target_sha: str, projects: list | None) -> set[str] |
     return paths
 
 
-def _forget_stale_parsers(writer, projects: list | None, project_name: str, solution_name: str | None) -> list[str]:
+def _forget_stale_parsers(writer, projects: list | None, project_name: str, solution_name: str | None,
+                          deep_runs: bool = True) -> list[str]:
     """Forget the commit of each language's Project that another parser made (parser_version.stale),
     so its sync re-parses every file of it. Returns those Project ids."""
     if not projects:
         return []
     rows = {str(pid): tuple(rest) for pid, _, _, _, *rest in projects}
     ids = [pid for lang in discover_git_languages().values()
-           if parser_version.stale(lang, rows.get(pid := _project_id(lang.language, project_name, solution_name)))]
+           if parser_version.stale(lang, rows.get(pid := _project_id(lang.language, project_name, solution_name)),
+                                   deep_runs)]
     if ids:
         logger.info("Parser changed since the last sync -- re-parsing every file of %s", ", ".join(ids))
         parser_version.forget_commits(writer, ids)
@@ -528,9 +530,14 @@ def _stamp_parser(writer, phase: str, result, project_id: str, reparsed: bool, v
     """After a phase that wrote the language's subgraph, or re-parsed it for a parser change (which a
     parse cache can make look like a no-op), record the parser that made it. A no-op sync with an
     unchanged parser writes nothing."""
-    if version is None or (_no_delta(result) and not reparsed):
+    if version is None:
         return
-    prop = parser_version.DEEP_PARSE_VERSION if phase.startswith("deep") else parser_version.PARSE_VERSION
+    deep = phase.startswith("deep")
+    prop = parser_version.DEEP_PARSE_VERSION if deep else parser_version.PARSE_VERSION
+    if _no_delta(result) and not reparsed:
+        # a deep pass that changed nothing may still have made the graph deep (cached parses): one read
+        if not deep or writer.get_property("Project", {"id": project_id}, prop) == version:
+            return
     parser_version.stamp(writer, project_id, prop, version)
 
 

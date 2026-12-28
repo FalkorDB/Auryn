@@ -403,7 +403,7 @@ def cache_version() -> str:
     re-parses a graph already at the indexed commit."""
     from auryn.core.parser_version import installed
 
-    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}"
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}-c{installed('auryn-core')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:

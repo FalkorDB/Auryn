@@ -122,7 +122,7 @@ def sync_at(
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
     workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}-a{installed('auryn-oracle')}-x{installed('auryn-plsql-accel')}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}-a{installed('auryn-oracle')}-c{installed('auryn-core')}-x{installed('auryn-plsql-accel')}"
 
     # Parse-and-cache every file (streaming: parsed files are cached and dropped, never
     # accumulated in one list), then resolve from the cache one entity at a time. This is
