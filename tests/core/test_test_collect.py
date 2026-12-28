@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
-from auryn.core import auryn_select, test_collect
+from auryn.core import auryn_select, dotnet_tools, test_collect
 
 
 def _write(root, files):
@@ -2113,6 +2113,40 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     assert len(test_collect.runners(str(tmp_path))) == 1
 
 
+def test_the_recording_warns_of_tests_no_runner_lists_by_test_project(tmp_path):
+    """#1334: the test classes no runner listed, counted by test project (the folder of the nearest
+    build file, else the top folder), with examples; `unrecorded` patterns in tests.toml silence the
+    ones another job runs, and nothing else."""
+    (tmp_path / "test/Unit.Tests/Sub").mkdir(parents=True)
+    (tmp_path / "test/Unit.Tests/Unit.Tests.csproj").write_text("<Project />\n")
+    (tmp_path / "test/Java/src/test").mkdir(parents=True)
+    (tmp_path / "test/Java/pom.xml").write_text("<project />\n")
+    ids = ["test/Unit.Tests/Sub/ATest.cs::ATest", "test/Unit.Tests/BTest.cs::BTest",
+           "test/Java/src/test/CTest.java::CTest::works", "loose/DTest.cs::DTest"]
+    assert test_collect.project_folder(str(tmp_path), "test/Unit.Tests/Sub/ATest.cs") == "test/Unit.Tests"
+    assert test_collect.project_folder(str(tmp_path), "loose/DTest.cs") == "loose"
+    assert test_collect.project_folder(str(tmp_path), "Top.cs") == "."
+    text = test_collect.unrecorded_warning(str(tmp_path), ids)
+    assert text.splitlines()[0].startswith("4 tests in 3 test project(s) no runner lists")
+    assert text.splitlines()[1:] == ["  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)",
+                                     "  loose: 1 (e.g. loose/DTest.cs::DTest)",
+                                     "  test/Java: 1 (e.g. test/Java/src/test/CTest.java::CTest::works)"]
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, examples=1).splitlines()[1:] == [
+        "  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)", "  ... and 2 more test projects"]
+    # acknowledged by id or by file
+    (tmp_path / ".auryn").mkdir()
+    (tmp_path / ".auryn/tests.toml").write_text('unrecorded = ["test/Unit.Tests/*", "*::DTest"]\n')
+    acked = test_collect.acknowledged_unrecorded(str(tmp_path))
+    assert acked == ["test/Unit.Tests/*", "*::DTest"]
+    text = test_collect.unrecorded_warning(str(tmp_path), ids, acked)
+    assert text.splitlines()[0].startswith("1 tests in 1 test project(s)") and "test/Java: 1" in text
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, ["*"]) is None
+    assert test_collect.unrecorded_warning(str(tmp_path), []) is None
+    (tmp_path / ".auryn/tests.toml").write_text("unrecorded = [1]\n")
+    with pytest.raises(ValueError, match="unrecorded"):
+        test_collect.acknowledged_unrecorded(str(tmp_path))
+
+
 def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
     """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
     jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
@@ -2469,6 +2503,21 @@ public class PartlyTest
     [InlineData(1)]
     [InlineData(2, Skip = "not here")]
     public void Some(int x) => Assert.Equal(x, Calc.Add(x, 0));
+
+    [Fact(Skip = "Issue#123")]
+    public void Later() => Calc.Sub(1, 1);
+}
+
+public class DynamicTest
+{
+    [Fact]
+    public void Runs() => Assert.Equal(2, Calc.Add(1, 1));
+
+    [Fact]
+    public void SometimesSkips()
+    {
+        Assert.Skip("Issue#123");
+    }
 }
 """,
     ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
@@ -2478,8 +2527,8 @@ public class PartlyTest
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
 def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
-    with a test filtered out or skipped here runs on every change, a failing one is marked; the build
-    is left as it was."""
+    with a test filtered out or skipped at run time runs on every change, a failing one is marked; the
+    build is left as it was."""
     proj = tmp_path / "proj"
     _write(proj, _DOTNET)
     restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
@@ -2491,20 +2540,23 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
+                                  t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
-    # one filtered out here, one skipped, one with a skipped case
-    assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    # one filtered out here, one skipped at run time (with a reason a static Skip elsewhere gives too);
+    # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
+    assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
+    assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2637,3 +2689,245 @@ def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
 def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set):
     """Maven's `target/classes` holds `src/main`, not a `src/classes`; an unknown layout names none."""
     assert test_collect._jvm_source_set(classdir) == source_set
+
+
+def test_dotnet_static_skips_are_read_from_test_attributes(tmp_path):
+    """`Skip = "..."` and [Ignore] skip a test everywhere, by class and what it inherits; a skip
+    decided at run time doesn't count, nor does a reported reason other than the attribute's, a
+    commented-out attribute, another class's method of the same name, or more skipped cases than
+    the attribute skips."""
+    _write(tmp_path, {"T/A.cs": r"""
+namespace N;
+
+public abstract class Base(int x)
+{
+    [Theory(Skip = "Issue#1"), MemberData(nameof(IsAsyncData))]
+    public virtual Task Inherited(bool async) => Task.CompletedTask;
+
+    [Fact(Skip = "Issue#1")]
+    public virtual void Redeclared() { }
+}
+
+public class A(int x) : Base(x)
+{
+    [Fact(Skip = "Issue#1")]
+    public void Off() { }
+
+    [ConditionalTheory(Skip = @"Issue ""2"" [x]"), MemberData(nameof(IsAsyncData))]
+    public async Task Verbatim(bool async) { }
+
+    [Fact(Skip = "Issue#3\t")]
+    public void Escaped() { }
+
+    [Test, Ignore("flaky")]
+    public void NUnitOff() { }
+
+    [Fact(Skip = "Issue#1", SkipUnless = nameof(Supported))]
+    public void Conditional() { }
+
+    // [Fact(Skip = "Issue#1")]
+    [Fact]
+    public void Commented() { Assert.Skip("Issue#1"); }
+
+    [Fact /* Skip = "Issue#1" */]
+    public void InlineComment() { Assert.Skip("Issue#1"); }
+
+    [Theory]
+    [InlineData(1, Skip = "Issue#1")]
+    [InlineData(2)]
+    public void OneCase(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+
+    public override Task Inherited(bool async) => base.Inherited(async);
+
+    [ConditionalFact]
+    public override void Redeclared() { Assert.Skip("Issue#1"); }
+
+    public class Inner
+    {
+        [Fact]
+        public void Off() { Assert.Skip("Issue#1"); }
+    }
+}
+
+public class B
+{
+    [Fact]
+    public void Off() { Assert.Skip("Issue#1"); }
+}
+
+public partial class P : External.Base
+{
+    [Theory, MemberData(nameof(Rows), Skip = "Issue#1"), MemberData(nameof(More))]
+    public void FromSources(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+}
+""", "T/P.More.cs": """
+namespace N;
+
+public partial class P
+{
+    [Fact(Skip = "Issue#4")]
+    public void InAnotherFile() { }
+}
+""", "T/Other.cs": """
+namespace Other
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+
+    def excused(rid, **reasons):
+        out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped=set(reasons), secs=0, reasons=reasons)
+        return static.excused(rid, out)
+
+    a = "T/A.cs::A"
+    assert excused(a, Off={"Issue#1": 1}, Verbatim={'Issue "2" [x]': 2}, Escaped={"Issue#3": 1},
+                   NUnitOff={"flaky": 1}, Inherited={"Issue#1": 2}) == {
+        "Off", "Verbatim", "Escaped", "NUnitOff", "Inherited"}
+    assert excused(a, Off={"another reason": 1}) == set()
+    assert excused(a, Conditional={"Issue#1": 1}, Commented={"Issue#1": 1}, InlineComment={"Issue#1": 1}) == set()
+    assert excused(a, OneCase={"Issue#1": 1}) == {"OneCase"}
+    assert excused(a, OneCase={"Issue#1": 2}) == set()  # case 2 skipped at run time
+    assert excused(a, Redeclared={"Issue#1": 1}) == set()  # its own attributes, without the Skip
+    assert excused("T/A.cs::A::Inner", Off={"Issue#1": 1}) == set()
+    assert excused("T/A.cs::B", Off={"Issue#1": 1}) == set()
+    # a partial class's other file counts; a base of another namespace (another assembly's) doesn't
+    assert excused("T/A.cs::P", InAnotherFile={"Issue#4": 1}, Check={"same": 1}) == {"InAnotherFile"}
+    assert excused("T/A.cs::P", FromSources={"Issue#1": 3}) == set()  # a data source's skip: rows unknown
+
+
+def test_dotnet_static_skip_bases_bind_as_the_compiler_binds_them(tmp_path):
+    """Another project's type of the same name, a sibling namespace's `using`, or a global base a
+    namespace's own `using` hides lends no static skip; a theory's Skip covers its data sources."""
+    _write(tmp_path, {"P1/P1.csproj": "<Project/>", "P1/A.cs": r"""
+namespace N;
+
+public class A
+{
+    [Fact(Skip = "same")]
+    public void Check() { }
+}
+""", "P2/P2.csproj": "<Project/>", "P2/A.cs": r"""
+namespace First
+{
+    using AStatic;
+}
+
+namespace N
+{
+    using ZRuntime;
+
+    public class A : Base
+    {
+        [Theory(Skip = "Issue#1"), MemberData(nameof(Rows), Skip = "Issue#1")]
+        public void Both(int x) { }
+    }
+}
+""", "P2/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace AStatic
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+
+namespace ZRuntime
+{
+    public class Base
+    {
+        [Fact]
+        public virtual void Check() { Assert.Skip("same"); }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check", "Both"}, secs=0,
+                                reasons={"Check": {"same": 1}, "Both": {"Issue#1": 2}})
+    assert static.excused("P2/A.cs::A", out) == {"Both"}
+    assert static.excused("P1/A.cs::A", out) == {"Check"}
+
+
+def test_dotnet_static_skips_left_unknown_when_the_sources_alone_cant_tell(tmp_path):
+    """A base named through an alias, a `using` of a namespace nested in the class's, or a skip
+    behind a preprocessor directive: not resolved, so nothing excused."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace Static
+{
+    public class Inner
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+""", "P/A.cs": r"""
+using Base = Runtime.Base;
+
+public class Aliased : Base { }
+
+namespace N
+{
+    namespace Sibling
+    {
+        using Static;
+    }
+
+    public class Nested : Inner { }
+
+    public class Directive
+    {
+#if NET
+        [Fact]
+#else
+        [Fact(Skip = "same")]
+#endif
+        public void Check() { }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"same": 1}})
+    assert static.excused("P/A.cs::Aliased", out) == set()
+    assert static.excused("P/A.cs::Nested", out) == set()
+    assert static.excused("P/A.cs::Directive", out) == set()
+
+
+def test_dotnet_static_skip_usings_on_one_line_and_relative_to_their_namespace(tmp_path):
+    """`namespace N { using Runtime; class A : Base {} }` imports Runtime; `using Support;` inside
+    namespace N may name N.Support: either way the static global `Base` isn't the only candidate."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "R")]
+    public virtual void Check() { }
+}
+namespace Runtime { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+namespace N.Support { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+#if false
+namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check() { } } }
+#endif
+""", "P/A.cs": "namespace M { using Runtime; public class A : Base { } }\n"
+                 "namespace N { using Support; public class B : Base { } }\n"
+                 "namespace Q { public class C : Base { } }\n"})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"R": 1}})
+    assert static.excused("P/A.cs::A", out) == set()
+    assert static.excused("P/A.cs::B", out) == set()
+    assert static.excused("P/A.cs::C", out) == set()  # its base is in an `#if` region: maybe not compiled

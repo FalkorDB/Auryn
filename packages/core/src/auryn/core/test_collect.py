@@ -48,6 +48,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import glob
+import functools
 import json
 import os
 import posixpath
@@ -218,6 +219,76 @@ def runner_patterns(text: str, key: str) -> list[str]:
 def always_patterns(text: str) -> list[str]:
     """Every runner's `always` patterns (see runner_patterns)."""
     return runner_patterns(text, "always")
+
+
+def acknowledged_unrecorded(repo_root: str) -> list[str]:
+    """`.auryn/tests.toml`'s top-level `unrecorded`: patterns (fnmatch, on a test's runner id or its
+    file) of the tests no runner lists on purpose -- a project only another CI job runs. They only
+    silence `unrecorded_warning`: `tests-for` still selects them on every change."""
+    cfg = os.path.join(repo_root, CONFIG)
+    if not os.path.exists(cfg):
+        return []
+    with open(cfg, "rb") as f:
+        try:
+            value = tomllib.load(f).get("unrecorded", [])
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"{CONFIG}: {e}") from e
+    value = [value] if isinstance(value, str) else value
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{CONFIG}: `unrecorded` is a list of test-id or file patterns")
+    return value
+
+
+# the files that make a folder a project of tests (its build), nearest first
+_PROJECT_FILES = ("pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "build.xml", "package.json",
+                  "pyproject.toml", "setup.py", "Cargo.toml", "go.mod")
+_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj")
+
+
+def project_folder(repo_root: str, path: str) -> str:
+    """The test project a repository file is in: the nearest folder above it holding a build file
+    (a `.csproj`, a `pom.xml`, ...) below the repository root, else its top folder ("." for a file
+    at the root)."""
+    parts = path.split("/")[:-1]
+    for n in range(len(parts), 0, -1):
+        folder = "/".join(parts[:n])
+        try:
+            names = os.listdir(os.path.join(repo_root, folder))
+        except OSError:
+            continue
+        if any(x in _PROJECT_FILES or x.endswith(_PROJECT_SUFFIXES) for x in names):
+            return folder
+    return parts[0] if parts else "."
+
+
+def unrecorded_warning(repo_root: str, ids: list[str], acknowledged: list[str] = (), examples: int = 5) -> str | None:
+    """The recording's warning about the test classes no runner listed (`ids`,
+    test_impact.update_never_listed_tests), less those `acknowledged` matches by id or file: how many,
+    by test project (`project_folder`), with examples. None: nothing to say."""
+    def acked(rid: str) -> bool:
+        where = rid.split("::", 1)[0]
+        return any(fnmatch.fnmatch(rid, p) or fnmatch.fnmatch(where, p) for p in acknowledged)
+    shown = [r for r in ids if not acked(r)]
+    if not shown:
+        return None
+    by_project: dict[str, list[str]] = defaultdict(list)
+    folders: dict[str, str] = {}  # a file's folder -> its project: each folder looked at once
+    for rid in shown:
+        where = rid.split("::", 1)[0]
+        here = posixpath.dirname(where)
+        if here not in folders:
+            folders[here] = project_folder(repo_root, where)
+        by_project[folders[here]].append(rid)
+    order = sorted(by_project, key=lambda f: (-len(by_project[f]), f))
+    lines = [f"{len(shown)} tests in {len(by_project)} test project(s) no runner lists: nothing records them, "
+             f"so `tests-for` selects every one on every change. Add them to a runner in {CONFIG} (check its "
+             "`exclude`), or acknowledge the ones another job runs (`unrecorded = [patterns]`)"]
+    for folder in order[:examples]:
+        tids = by_project[folder]
+        lines.append(f"  {folder}: {len(tids)} (e.g. {tids[0]})")
+    if len(order) > examples:
+        lines.append(f"  ... and {len(order) - examples} more test projects")
+    return "\n".join(lines)
 
 
 def runners(repo_root: str) -> list[Runner]:
@@ -555,6 +626,7 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
     the coverage of every other test stays as recorded."""
+    _static_skips.cache_clear()  # a recording reads the sources as they are now, once
     with _interruptible():
         return _collect(repo_root, only, dry_run, jobs, log, tests)
 
@@ -2388,8 +2460,15 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
     return listed, work
 
 
+@functools.lru_cache(maxsize=2)
+def _static_skips(repo_root: str) -> dotnet_tools.StaticSkips:
+    return dotnet_tools.StaticSkips(repo_root)  # once for every runner of a recording
+
+
 def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
     paths = test_impact._RepoPaths(repo_root)
+    # tests a source attribute skips everywhere (`Skip = "..."`, [Ignore]): they leave a class whole
+    static = _static_skips(repo_root)
 
     def one(item):
         n, (k, cls, rid, methods) = item
@@ -2431,7 +2510,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
-        whole = outcomes is not None and not (methods - outcomes.ran) and not outcomes.skipped
+        excused = static.excused(rid, outcomes) if outcomes is not None else set()
+        whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
         return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
@@ -2445,6 +2525,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
         skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
+        excused: set[str] = set()  # ...but not one a source attribute skips everywhere
         bad = False
         for k, hits, outcomes, code, text, secs, _ in runs:
             for path, ls in (hits or {}).items():
@@ -2462,15 +2543,18 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
+                excused |= static.excused(rid, outcomes)
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
-        if not ran:  # every test of it skipped or filtered out here
+        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
+            out.measured.append(rid)
+        elif not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):
+        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
             out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)

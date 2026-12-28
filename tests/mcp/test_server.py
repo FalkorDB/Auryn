@@ -761,6 +761,40 @@ def test_ingest_repository_bad_repo_surfaces_as_a_tool_error(falkordb_connection
     assert result.is_error is True
 
 
+@pytest.mark.parametrize("repo_uri", ["file:///etc", "http://example.com/a.git", "https://169.254.169.254/latest",
+                                      "https://127.0.0.1/a.git", "https://[::1]/a.git", "ext::sh -c id"])
+def test_ingest_repository_refuses_remotes_outside_the_policy(falkordb_connection, graph, tmp_path, monkeypatch,
+                                                              repo_uri):
+    """An agent's ingest clones only https/ssh remotes on public hosts (core/remote_guard.py)."""
+    monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "cache"))
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    result = _call_tool(server, "ingest_repository", {"repo_uri": repo_uri})
+
+    assert result.is_error is True
+    assert "allowed" in str(result.content) or "resolves to" in str(result.content)
+    assert not (tmp_path / "cache" / "repos").exists() or not any((tmp_path / "cache" / "repos").iterdir())
+
+
+def test_ingest_repository_names_the_opt_in_for_an_internal_git_server(falkordb_connection, graph, tmp_path,
+                                                                     monkeypatch):
+    """A clone from a company's own git server (a private address) fails saying how to allow it."""
+    import socket
+
+    from auryn.core import remote_guard
+
+    monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv(remote_guard.ALLOW_PRIVATE_ENV, raising=False)
+    monkeypatch.setattr(remote_guard.socket, "getaddrinfo", lambda host, port, *a, **k: (
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", port))]))
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    result = _call_tool(server, "ingest_repository", {"repo_uri": "https://git.corp.example/team/repo.git"})
+
+    assert result.is_error is True
+    assert "AURYN_GIT_ALLOW_PRIVATE_HOSTS=1" in str(result.content)
+
+
 def _make_mixed_dir(root):
     """A plain directory (no git) spanning two ingestable languages."""
     (root / "src").mkdir(parents=True)

@@ -375,7 +375,9 @@ def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     # depth short-circuit) rather than overwriting depth back to "fast" -- no rust-analyzer needed.
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="rank", deep="off")
     assert _depth(graph, "rank") == "fast"
-    graph.query("MATCH (p:Project {name:'rank'}) SET p.depth='deep'")
+    # as the deep pass leaves it: deep, by the installed deep engine (core/parser_version.py)
+    graph.query("MATCH (p:Project {name:'rank'}) SET p.depth='deep', p._deep_parse_version=$v",
+                {"v": ingest.discover_git_languages()["rust"].deep_parser_version()})
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="rank", deep="off")
     assert _depth(graph, "rank") == "deep"  # a fast pass must never downgrade a deep graph
 
