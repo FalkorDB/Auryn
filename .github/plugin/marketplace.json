@@ -12,7 +12,7 @@
       "name": "auryn",
       "source": "./copilot-plugin",
       "description": "Auryn: the codegraph for GitHub Copilot and VS Code. Where is X, who calls it, what breaks if it changes, in one call instead of many searches.",
-      "version": "1.14.0",
+      "version": "1.15.0",
       "homepage": "https://github.com/FalkorDB/Auryn"
     }
   ]
