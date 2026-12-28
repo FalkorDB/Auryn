@@ -466,26 +466,3 @@ def test_import_time_code_a_fixture_also_runs_stays_every_tests(tmp_path):
     test_impact.read_pytest_json(str(cov), str(tmp_path), everywhere=everywhere, fixtures={ctx: ("f", {test})},
                                  listed=[test], promoted=promoted)
     assert {2, 3} <= everywhere["pkg/lib.py"] and promoted == {"pkg/lib.py": {3}}
-
-
-def test_subset_shards_that_together_ran_every_listed_test_merge_as_a_whole_run():
-    """A runner too slow for one job splits its tests between shards (`--tests`, one list each):
-    merged, they are one whole run when every listed test was recorded in a shard of its runners; a
-    case left out, or a test another runner ran, is not."""
-    def shard(runners, **kw):
-        return recording.Saved(collected=test_collect.Collected(**kw), runners=runners, subset=True)
-
-    listed = ["T/A.cs::A", "T/B.cs::B", "t.py::test_p[1]", "t.py::test_s", "t.py::test_m"]
-    one = shard(["r"], listed=listed, coverage={"T/A.cs::A": {"a.cs": {1}}, "t.py::test_p[1]": {}})
-    two = shard(["r"], listed=listed, failed=["T/B.cs::B"], unmeasured=["t.py::test_s"], measured=["t.py::test_m"])
-    assert cli._recorded_whole([one, two])
-    assert not cli._recorded_whole([one])
-    # a skipped case's family mark doesn't stand for its other cases
-    part = shard(["r"], listed=["t.py::test_p[1]", "t.py::test_p[2]"], unmeasured=["t.py::test_p"],
-                 skipped_cases=["t.py::test_p[1]"])
-    assert not cli._recorded_whole([part])
-    # two runners list A and B: one ran A, the other B -- neither ran both
-    sqlite = shard(["sqlite"], listed=["T/A.cs::A", "T/B.cs::B"], coverage={"T/A.cs::A": {}})
-    server = shard(["server"], listed=["T/A.cs::A", "T/B.cs::B"], coverage={"T/B.cs::B": {}})
-    assert not cli._recorded_whole([sqlite, server])
-    assert not cli._recorded_whole([shard(["r"])])

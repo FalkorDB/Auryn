@@ -10,6 +10,7 @@ git_sync imports them back.
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, python_tag
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "python"
@@ -45,5 +46,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-python", tag=python_tag),
+        deep_parser_version=parser_version("auryn-python", "jedi", "parso"),
     )
 )

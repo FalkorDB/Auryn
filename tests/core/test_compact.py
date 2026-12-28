@@ -237,6 +237,105 @@ def test_locate_ranks_exact_callables_first_and_hides_parameters_last(graph):
     assert "1 in tests hidden" in text.splitlines()[0]
 
 
+def _seed_names(graph, *names: tuple[str, str]) -> None:
+    """One Function or Class per (label, name), each defined at line 1 of its own file."""
+    for i, (label, name) in enumerate(names):
+        graph.query(
+            f"CREATE (:File {{id:'f{i}', path:'src/f{i}.ts'}})"
+            f"-[:DEFINES]->(:{label} {{id:'n{i}', name:$name, line_start:1}})",
+            {"name": name},
+        )
+
+
+@pytest.mark.parametrize("name", ["search_and_geocode_tool", "search-and-geocode-tool"])
+def test_locate_finds_a_name_written_with_underscores_or_dashes(graph, name):
+    # Regression: the match ignored case but not `_` or `-`, so a name written in another style
+    # found nothing, and the agent took the empty answer to mean the code was not indexed.
+    _seed_names(graph, ("Class", "SearchAndGeocodeTool"), ("Function", "searchPoi"))
+    lines = compact.locate(graph, name).splitlines()
+    assert lines[0].startswith(f"1 symbol(s) named like {name!r}; 1 exact;")
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  SearchAndGeocodeTool  Class"]
+
+
+def test_locate_finds_a_snake_case_name_written_in_camel_case(graph):
+    _seed_names(graph, ("Function", "search_and_geocode"), ("Function", "search_poi"))
+    lines = compact.locate(graph, "SearchAndGeocode").splitlines()
+    assert lines[0].startswith("1 symbol(s) named like 'SearchAndGeocode'; 1 exact;")
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  search_and_geocode  Function"]
+
+
+def test_locate_finds_an_owned_name_written_in_another_style(graph):
+    # the second try leaves `_` and `-` out of the owner's qualified name too
+    graph.query("CREATE (:File {id:'f0', path:'src/store.ts'})-[:DEFINES]->"
+                "(:Method {id:'m0', name:'searchAndGeocode', qualified_name:'pkg.Store.searchAndGeocode', line_start:1})")
+    lines = compact.locate(graph, "Store.search_and_geocode").splitlines()
+    assert lines[0].startswith("1 symbol(s) named like 'Store.search_and_geocode'; 1 exact;")
+
+
+def test_locate_answers_a_name_some_symbol_holds_as_typed(graph):
+    # The separator-free match is only a second try: a name that matches as typed keeps its answer
+    # and its order. `SearchAndGeocode` stays a prefix of `SearchAndGeocodeTool` alone, and
+    # `__init__` stays a substring match behind the prefix match `init_db`.
+    _seed_names(graph, ("Class", "SearchAndGeocodeTool"), ("Function", "search_and_geocode"),
+                ("Method", "__init__"), ("Function", "init_db"))
+    lines = compact.locate(graph, "SearchAndGeocode").splitlines()
+    assert lines[0].startswith("1 symbol(s) named like 'SearchAndGeocode'; pass a name")
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  SearchAndGeocodeTool  Class"]
+    lines = compact.locate(graph, "init").splitlines()
+    assert lines[0].startswith("2 symbol(s) named like 'init'; pass a name")
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  init_db  Function",
+                                                                 "  L1  __init__  Method"]
+
+
+@pytest.mark.parametrize(("q", "name", "match"), [
+    ("search_and_geocode_tool", "SearchAndGeocodeTool", 0),
+    ("search-and-geocode-tool", "SearchAndGeocodeTool", 0),
+    ("SearchAndGeocode", "search_and_geocode", 0),
+    ("search_and_geocode", "SearchAndGeocodeTool", 1),
+    ("geocode_tool", "SearchAndGeocodeTool", 2),
+    ("init", "init_db", 1),
+    ("init", "__init__", 2),  # holds `init` as typed: compared as written
+])
+def test_name_match_leaves_out_separators_only_for_a_name_that_lacks_q(q, name, match):
+    assert gq.name_match(q, {"name": name}) == match
+
+
+def test_name_match_keeps_an_owner_made_of_separators():
+    # `_.save_item` reads `.saveitem` without `_`: its owner is gone, but it is still an owned lookup
+    props = {"name": "saveItem", "qualified_name": "pkg._.saveItem"}
+    assert gq.name_match("_.save_item", props) == 0
+    assert gq.name_match("_.save_item", {"name": "saveItemExtra", "qualified_name": "pkg._.saveItemExtra"}) == 1
+
+
+def test_name_match_reads_a_module_holding_q_as_no_match_as_typed():
+    # The module `search_and_geocode` holds the bare lookup, but name_search's typed match never reads
+    # a bare lookup's qualified name: the class is found by the second try and is its exact name.
+    props = {"name": "SearchAndGeocode", "qualified_name": "pkg.search_and_geocode.SearchAndGeocode"}
+    assert gq.name_match("search_and_geocode", props) == 0
+
+
+def test_locate_ranks_the_exact_loose_name_first_when_its_module_holds_q(graph):
+    for i, (name, qualified) in enumerate([("SearchAndGeocodeTool", "pkg.tools.SearchAndGeocodeTool"),
+                                           ("SearchAndGeocode", "pkg.search_and_geocode.SearchAndGeocode")]):
+        graph.query(f"CREATE (:File {{id:'f{i}', path:'src/f{i}.py'}})-[:DEFINES]->"
+                    f"(:Class {{id:'c{i}', name:$name, qualified_name:$qn, line_start:1}})",
+                    {"name": name, "qn": qualified})
+    lines = compact.locate(graph, "search_and_geocode", kind="Class", limit=1).splitlines()
+    assert "1 exact" in lines[0]
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  pkg.search_and_geocode.SearchAndGeocode  Class"]
+
+
+def test_locate_does_not_retry_an_owned_name_whose_last_part_is_only_separators(graph):
+    # `Store.__` left without `_` reads `store.`: every member of Store would match the second try.
+    graph.query("CREATE (:File {id:'f0', path:'src/store.py'})-[:DEFINES]->"
+                "(:Method {id:'m0', name:'save', qualified_name:'pkg.Store.save', line_start:1})")
+    assert compact.locate(graph, "Store.__").startswith("0 symbol(s)")
+
+
+def test_loose_name_keeps_the_qualifying_separators():
+    assert gq.loose_name("Geo.search_and::geocode-tool") == "geo.searchand::geocodetool"
+
+
 def test_locate_shows_an_id_only_where_the_printed_name_is_not_enough(graph):
     # Regression: the header said "pass an id below", but no line showed one.
     graph.query(

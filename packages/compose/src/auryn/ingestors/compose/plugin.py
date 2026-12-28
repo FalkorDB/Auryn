@@ -11,6 +11,7 @@ non-compose name that slips through the glob produces nothing."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, match_patterns, register_git_language
 
 LANGUAGE = "compose"
@@ -33,5 +34,6 @@ register_git_language(
         file_globs=FILE_GLOBS,
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
+        parser_version=parser_version("auryn-compose", "pyyaml"),
     )
 )

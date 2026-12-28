@@ -15,6 +15,7 @@ import pytest
 
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphNode
+from auryn.core.registry import discover_git_languages
 from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
 
 _WIDGET_CS = """
@@ -262,8 +263,10 @@ class TestTwoPhaseDepth:
         _, first_commit, _ = origin_repo
         writer = GraphWriter(graph)
         sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
-        # Simulate a completed deep (Roslyn) pass without needing the .NET SDK in this environment.
-        graph.query("MATCH (p:Project {id:'csharp://Widgets'}) SET p.depth='deep'")
+        # Simulate a completed deep (Roslyn) pass without needing the .NET SDK in this environment:
+        # deep, by the installed extractor (core/parser_version.py)
+        graph.query("MATCH (p:Project {id:'csharp://Widgets'}) SET p.depth='deep', p._deep_parse_version=$v",
+                    {"v": discover_git_languages()["csharp"].deep_parser_version()})
         stats = sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
         # deep >= fast, so the fast re-run short-circuits to a no-op and leaves the deep graph intact
         assert stats == type(stats)(commit_sha=first_commit, elapsed_seconds=stats.elapsed_seconds)
@@ -271,6 +274,7 @@ class TestTwoPhaseDepth:
 
     def test_a_fast_graph_another_parser_made_is_redone_at_the_same_commit(self, origin_repo, graph, tmp_path,
                                                                            config):
+        """`auryn git-sync csharp` and the viewer call sync() directly: the parser check applies there too."""
         _, first_commit, _ = origin_repo
         writer = GraphWriter(graph)
         sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
@@ -282,3 +286,4 @@ class TestTwoPhaseDepth:
         redone = sync(writer, config, ref=first_commit, cache_root=tmp_path / "c", engine="treesitter")
         assert redone.files_parsed + redone.files_cached > 0
         assert graph.query("MATCH (n:Class) RETURN count(n)").result_set[0][0] > 0
+        assert graph.query("MATCH (p:Project {id:'csharp://Widgets'}) RETURN p._parse_version").result_set[0][0] != "7"

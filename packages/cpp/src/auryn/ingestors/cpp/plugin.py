@@ -17,6 +17,7 @@ using `.hpp`/`.hh`/... for headers are fully covered."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "cpp"
@@ -48,5 +49,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-cpp", "tree-sitter", "tree-sitter-cpp"),
+        deep_parser_version=parser_version("auryn-cpp", tag=lambda: tool_stamp("AURYN_SCIP_CLANG")),
     )
 )

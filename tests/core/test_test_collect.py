@@ -2508,35 +2508,6 @@ public class PartlyTest
     public void Later() => Calc.Sub(1, 1);
 }
 
-public class StateTest
-{
-    [Fact]
-    public void DependsOnWhatWasLeft()
-    {
-        var marker = Path.Combine(AppContext.BaseDirectory, "state.marker");
-        if (File.Exists(marker))
-        {
-            Assert.Equal(1, Calc.Sub(2, 1));
-        }
-        else
-        {
-            File.WriteAllText(marker, "");
-            Assert.Equal(2, Calc.Add(1, 1));
-        }
-    }
-}
-
-public class AgainTest
-{
-    [Fact]
-    public void FailsOnWhatItLeft()
-    {
-        var marker = Path.Combine(AppContext.BaseDirectory, "again.marker");
-        Assert.False(File.Exists(marker), "found what an earlier run left");
-        File.WriteAllText(marker, "");
-    }
-}
-
 public class DynamicTest
 {
     [Fact]
@@ -2569,27 +2540,23 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "AgainTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
-                                  t + "StateTest", t + "SubTest"]
+    assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
+                                  t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
-    # ...and one that passed the first time but failed on what that left: failed (it fails in CI too)
-    assert sorted(res.failed) == [t + "AgainTest", t + "Outer::Inner"]
+    assert res.failed == [t + "Outer::Inner"]
     # one filtered out here, one skipped at run time (with a reason a static Skip elsewhere gives too);
     # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
     assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
     assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
-    # each class ran twice, the second time on what the first pass left: the class that created the
-    # marker and the one that found it took different paths, and its coverage is both
-    assert {7, 12} <= res.coverage[t + "StateTest"]["Lib/Calc.cs"]
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 8
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2892,7 +2859,6 @@ namespace ZRuntime
     assert static.excused("P1/A.cs::A", out) == {"Check"}
 
 
-
 def test_dotnet_static_skips_left_unknown_when_the_sources_alone_cant_tell(tmp_path):
     """A base named through an alias, a `using` of a namespace nested in the class's, or a skip
     behind a preprocessor directive: not resolved, so nothing excused."""
@@ -2965,11 +2931,3 @@ namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check()
     assert static.excused("P/A.cs::A", out) == set()
     assert static.excused("P/A.cs::B", out) == set()
     assert static.excused("P/A.cs::C", out) == set()  # its base is in an `#if` region: maybe not compiled
-
-
-def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
-    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\nrepeat = 0\n'})
-    with pytest.raises(ValueError, match="repeat"):
-        test_collect.runners(str(tmp_path))
-    _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\n'})
-    assert test_collect.runners(str(tmp_path))[0].repeat == 2

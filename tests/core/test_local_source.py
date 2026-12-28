@@ -358,3 +358,71 @@ def test_changed_since_leaves_out_the_root_auryn_folder(tmp_path):
     assert changes["renamed"] == []
     assert sorted(changes["added"]) == ["moved.py", "sub/.auryn/task.py"]
     assert changes["deleted"] == ["out.py"]
+
+
+def _symlink(link, target) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):  # Windows without the symlink privilege
+        pytest.skip("this system can't create symlinks")
+
+
+def test_a_symlink_to_a_file_outside_the_directory_is_never_listed_or_read(tmp_path):
+    """A repo's `notes.md` that links to a file elsewhere on the machine would put that file's text in the
+    graph as the repo's: it is skipped. A link to a file inside the directory reads as before."""
+    root, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
+    _build(root, {"docs/index.md": "# Index\n"})
+    _build(elsewhere, {"private.txt": "not the repo's\n"})
+    _symlink(root / "notes.md", elsewhere / "private.txt")
+    _symlink(root / "README.md", root / "docs/index.md")
+    _symlink(root / "rel.md", "../elsewhere/private.txt")
+    source = LocalDirectorySource(root)
+
+    listed = dict(source.list_files(_SHA, ".md", set()))
+
+    assert set(listed) == {"docs/index.md", "README.md"}
+    assert source.read_blob(listed["README.md"]) == (root / "docs/index.md").read_bytes()
+
+
+def test_a_committed_symlink_out_of_the_working_tree_is_never_listed(tmp_path):
+    root, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
+    _build(root, {"docs/index.md": "# Index\n"})
+    _build(elsewhere, {"private.txt": "not the repo's\n"})
+    _symlink(root / "notes.md", elsewhere / "private.txt")
+    repo = git.Repo.init(str(root))
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    repo.git.add(A=True)
+    repo.git.commit("-qm", "c")
+
+    listed = {rel for rel, _ in WorkingTreeSource(root).list_files(_SHA, ".md", set())}
+
+    assert listed == {"docs/index.md"}
+
+
+def test_a_tracked_file_under_a_folder_linked_out_of_the_working_tree_is_never_listed(tmp_path):
+    """`git ls-files` still lists `docs/notes.md` after `docs/` is replaced by a link to a folder elsewhere:
+    the file itself is no symlink, but it resolves outside the repo, so it is skipped. A folder linked to
+    another folder inside the repo reads as before."""
+    root, elsewhere = tmp_path / "repo", tmp_path / "elsewhere"
+    _build(root, {"docs/notes.md": "# Notes\n", "guide/a.md": "# A\n", "inside/a.md": "# A, moved\n"})
+    _build(elsewhere, {"notes.md": "not the repo's\n"})
+    repo = git.Repo.init(str(root))
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "test@example.com")
+        cw.set_value("user", "name", "Test")
+    repo.git.add(A=True)
+    repo.git.commit("-qm", "c")
+    for folder, target in (("docs", elsewhere), ("guide", root / "inside")):
+        for f in (root / folder).iterdir():
+            f.unlink()
+        (root / folder).rmdir()
+        _symlink(root / folder, target)
+    source = WorkingTreeSource(root)
+
+    listed = dict(source.list_files(_SHA, ".md", set()))
+
+    assert set(listed) == {"guide/a.md", "inside/a.md"}
+    assert source.read_blob(listed["guide/a.md"]) == (root / "inside/a.md").read_bytes()
