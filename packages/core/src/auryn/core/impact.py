@@ -461,10 +461,16 @@ _CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
 
 def _closes_block(line: str) -> bool:
     """Whether `line` ends with a `}` (and maybe `;`), comments after it or not."""
-    rest = line.split("//", 1)[0].rstrip()
-    while rest.endswith("*/") and "/*" in rest:
-        rest = rest[:rest.rindex("/*")].rstrip()
-    return rest.removesuffix(";").rstrip().endswith("}")
+    at = len(line)
+    while (at := line.rfind("}", 0, at)) >= 0:
+        rest = line[at + 1:].strip().removeprefix(";").lstrip()
+        while rest.startswith("/*") and (end := rest.find("*/", 2)) >= 0:
+            rest = rest[end + 2:].lstrip()
+        if not rest or rest.startswith("//"):
+            return True
+    return False
+
+
 _ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
 # a declaration up to its parameters; a Go method has its receiver before its name
 _DECLARED = re.compile(r"(?:\s*func\s*\([^)]*\)\s*)?[^(]*(?=\()")
@@ -594,6 +600,9 @@ class _Side:
             return first, end  # its closing brace is still its last line: what follows isn't in it
         for i in range(first + 1, len(self.lines) + 1):
             text = self.lines[i - 1]
+            if not self.python and text.lstrip().startswith("}") and _depth(text) == depth + 1 and _closes_block(text) \
+                    and not lo <= self.held.get(i, 0) < hi:
+                return first, i  # its closing brace, rewritten: what follows isn't in it
             if not self.no_code.match(text):
                 # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
                 block = text.lstrip().startswith("{") and _closes_block(self.lines[last - 1])  # `int one() { return 1; }` too

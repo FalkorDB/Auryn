@@ -4417,7 +4417,7 @@ def _redeclared(d: Span, lines: list[str]) -> Span:
         return d
     named = _declares(d)
     found = [i for i, line in enumerate(lines, 1) if named.search(line)]
-    return replace(d, lo=found[0], hi=found[0]) if len(found) == 1 else d
+    return replace(d, lo=found[0], hi=found[0] + d.hi - d.lo) if len(found) == 1 else d
 
 
 def _declared_on(d: Span, lines: list[str]) -> bool:

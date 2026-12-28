@@ -1545,6 +1545,13 @@ def test_a_file_without_line_spans_stays_unmapped(tmp_path):
     ("class A {\n    int one() { return 1; } /* end */ // note\n    int v;\n}\n",
      "// c\nclass A {\n    int one() { return 1; } /* end */ // note\n    {\n        v = 2;\n    }\n    int v;\n}\n",
      "A.java", (3, 3)),
+    # a string with `//` in it before the brace
+    ("class A {\n    String one() { return \"https://x\"; }\n    int v;\n}\n",
+     "// c\nclass A {\n    String one() { return \"https://x\"; }\n    {\n        v = 2;\n    }\n    int v;\n}\n",
+     "A.java", (3, 3)),
+    # its closing line rewritten, a statement added below it
+    ("function a() {\n  return 0;\n} // old\n\nfunction b() {\n  return limit;\n}\n",
+     "// c\nfunction a() {\n  return 0;\n} // updated\n  limit = 2;\n\nfunction b() {\n  return limit;\n}\n", "a.js", (2, 4)),
 ])
 def test_a_brace_delimited_function_ends_at_its_closing_brace(tmp_path, old, new, path, at):
     (tmp_path / "a").write_text(old)
