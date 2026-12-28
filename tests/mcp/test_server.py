@@ -146,22 +146,37 @@ def test_json_locate_uses_the_text_ranking_before_the_limit(falkordb_connection,
         assert [r["id"] for r in got["results"]] == [expected]
 
 
-def _seed_probe_flood(graph, tests: int) -> None:
-    """`tests` test Functions named `probe`, then one production `probe` (a later id)."""
+@pytest.mark.parametrize("name", ["search_and_geocode_tool", "search-and-geocode-tool"])
+def test_json_locate_matches_a_name_without_its_underscores_or_dashes(falkordb_connection, graph, name):
+    # Regression: the match ignored case but not `_` or `-`, so this found nothing.
+    graph.query(
+        """
+        CREATE (:Class {id: 'ts://tools/SearchAndGeocodeTool', name: 'SearchAndGeocodeTool'}),
+               (:Function {id: 'ts://tools/searchPoi', name: 'searchPoi'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    got = _call_tool(server, "locate", {"name": name, "format": "json"}).structured_content
+    assert [r["id"] for r in got["results"]] == ["ts://tools/SearchAndGeocodeTool"]
+
+
+def _seed_probe_flood(graph, tests: int, name: str = "probe") -> None:
+    """`tests` test Functions named `name`, then one production `name` (a later id)."""
     graph.query(
         """
         CREATE (f:File {id:'test-file', path:'tests/probe.rs'})
         WITH f
         UNWIND range(1, $n) AS i
-        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:'probe'})
+        CREATE (f)-[:DEFINES]->(:Function {id:'test-probe-' + toString(i), name:$name})
         """,
-        {"n": tests},
+        {"n": tests, "name": name},
     )
     graph.query(
         """
         CREATE (f:File {id:'source-file', path:'src/probe.rs'})
-               -[:DEFINES]->(:Function {id:'source-probe', name:'probe'})
-        """
+               -[:DEFINES]->(:Function {id:'source-probe', name:$name})
+        """,
+        {"name": name},
     )
 
 
@@ -186,6 +201,42 @@ def test_locate_filters_tests_before_applying_limit(falkordb_connection, graph, 
     assert not visible.is_error
     files = [n["properties"]["file_path"] for n in visible.structured_content["results"]]
     assert sorted(files) == ["src/probe.rs"] + ["tests/probe.rs"] * tests
+
+
+def test_locate_reads_past_tests_in_the_separator_free_match(falkordb_connection, graph):
+    # No name holds `probe_x`, so the second try matches `ProbeX`. Its 105 test matches fill the
+    # first read, and the next read must stay in that try to reach src/probe.rs.
+    _seed_probe_flood(graph, 105, name="ProbeX")
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "probe_x", "kind": "Function", "limit": 1}
+
+    hidden = _call_tool(server, "locate", {**params, "format": "json"})
+    assert [n["id"] for n in hidden.structured_content["results"]] == ["source-probe"]
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "105 in tests hidden" in text and "src/probe.rs" in text
+
+
+def test_locate_tries_again_when_only_a_hidden_test_holds_the_name(falkordb_connection, graph):
+    # A test holds `search_and_geocode` as typed, and tests are hidden by default: the second try
+    # (without `_` and `-`) still runs and finds the class, on both answers.
+    graph.query(
+        """
+        CREATE (:File {id:'test-file', path:'tests/test_geo.py'})
+               -[:DEFINES]->(:Function {id:'test-fn', name:'test_search_and_geocode_works'}),
+               (:File {id:'source-file', path:'src/geo.ts'})
+               -[:DEFINES]->(:Class {id:'source-class', name:'SearchAndGeocode'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+    params = {"name": "search_and_geocode"}
+
+    got = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+    assert [r["id"] for r in got["results"]] == ["source-class"]
+    text = _call_tool(server, "locate", params).content[0].text
+    assert "1 exact; 1 in tests hidden" in text and "SearchAndGeocode  Class" in text
+    # With tests shown, the test is a match to show: the name is answered as typed.
+    shown = _call_tool(server, "locate", {**params, "format": "json", "include_tests": True})
+    assert [r["id"] for r in shown.structured_content["results"]] == ["test-fn"]
 
 
 def test_locate_partial_answer_is_one_read(falkordb_connection, graph, monkeypatch):
@@ -774,6 +825,25 @@ def test_ingest_repository_refuses_remotes_outside_the_policy(falkordb_connectio
     assert result.is_error is True
     assert "allowed" in str(result.content) or "resolves to" in str(result.content)
     assert not (tmp_path / "cache" / "repos").exists() or not any((tmp_path / "cache" / "repos").iterdir())
+
+
+def test_ingest_repository_names_the_opt_in_for_an_internal_git_server(falkordb_connection, graph, tmp_path,
+                                                                     monkeypatch):
+    """A clone from a company's own git server (a private address) fails saying how to allow it."""
+    import socket
+
+    from auryn.core import remote_guard
+
+    monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv(remote_guard.ALLOW_PRIVATE_ENV, raising=False)
+    monkeypatch.setattr(remote_guard.socket, "getaddrinfo", lambda host, port, *a, **k: (
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", port))]))
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    result = _call_tool(server, "ingest_repository", {"repo_uri": "https://git.corp.example/team/repo.git"})
+
+    assert result.is_error is True
+    assert "AURYN_GIT_ALLOW_PRIVATE_HOSTS=1" in str(result.content)
 
 
 def _make_mixed_dir(root):
