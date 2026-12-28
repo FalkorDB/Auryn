@@ -2454,29 +2454,53 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
 def _run_all_rest(rows, sel, listed, units: dict[str, list[str]], code: list[str]) -> dict | None:
     """`tests-for --json`'s "run_all_rest": when every file needing the whole suite is no code
     (`run_all_code` empty), the selection without them -- `selected_tests` counted as `known_tests`
-    is (each parameter case), and its `time` -- for a recording that keeps the other tests'
-    coverage. None otherwise."""
+    is (each parameter case), the suite's `known_tests` with the new tests it selects, and its `time`
+    -- for a recording that keeps the other tests' coverage. None otherwise."""
     if not sel.run_all or code:
         return None
     import dataclasses
 
     rest = dataclasses.replace(sel, run_all=[])
-    return {"selected_tests": len(_selected_units(rest.tests, units)), "time": _selection_time(rows, rest, listed)}
+    picked = _selected_units(rest.tests, units)
+    known = sum(len(u) for u in units.values()) + len(picked - {u for us in units.values() for u in us})
+    return {"selected_tests": len(picked), "known_tests": known, "time": _selection_time(rows, rest, listed)}
+
+
+# files that change how a suite is run, built or deployed, not what a test's functions do: CI and
+# deployment configuration, dependency declarations and lockfiles, plugin manifests
+_ENV_FOLDERS = (".github/", ".gitlab/", ".circleci/", ".buildkite/", ".claude-plugin/")
+_ENV_NAMES = re.compile(
+    r"^(\.gitlab-ci\.ya?ml|Jenkinsfile|azure-pipelines\.ya?ml|\.travis\.ya?ml|bitbucket-pipelines\.yml"
+    r"|\.?codecov\.ya?ml|\.pre-commit-config\.yaml|railway\.(json|toml)|vercel\.json|netlify\.toml|fly\.toml"
+    r"|Procfile|marketplace\.json|plugin\.json|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|go\.sum|Gemfile"
+    r"|composer\.json)$")
+
+
+def _environment_only(path: str) -> bool:
+    """A path whose change alters how the suite runs (CI, deployment, dependencies), not which of the
+    project's functions a test runs."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
+                                                                            "pnpm-lock.yaml"))
 
 
 def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
-    """`tests-for --json`'s "run_all_code": the entries of `run_all` that are code the graph holds (a
-    module's code that runs once per process, or what a build runs), or no file (the coverage's
-    commit missing). A change to those can change which functions a test runs, and so its recorded
-    coverage; the others (a lockfile, a workflow, a manifest, a submodule's commit) change how the
-    suite runs, not the project's code: a recording can keep the coverage of the tests they don't
-    otherwise select (the GitHub Action's `full-recording: code`)."""
+    """`tests-for --json`'s "run_all_code": the entries of `run_all` that may change which functions a
+    test runs, and so its recorded coverage -- all but the files that only change how the suite runs
+    (`_environment_only`: a workflow, a lockfile, a manifest) and aren't code the graph holds. An
+    entry with a reason (`path (its code runs once per process)`) or no file (the coverage's commit
+    missing) counts as code; so does any other file (a data or configuration file the code may
+    read). A recording can keep the coverage of the tests the others don't otherwise select (the
+    GitHub Action's `full-recording: code`)."""
     from auryn.core import test_impact
 
     if not run_all:
         return []
     modules = test_impact.module_nodes(graph, project)
-    return [e for e in run_all if e.startswith("(") or " (" in e or e in modules]
+    return [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:

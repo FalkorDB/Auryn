@@ -5158,7 +5158,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
                         or (_DEPENDENCY_NAME.search(os.path.basename(path))
                             and os.path.basename(path) not in lockfiles.LOCKFILES)):
-                    sel.run_all.append(path)  # the root's, a submodule's new commit, dependencies: anything
+                    # the root's, a submodule's new commit, dependencies: anything. Dependencies of
+                    # code under their folder that runs once per process: named as code, as
+                    # _select_workspace does (`tests-for`'s run_all_code)
+                    name = os.path.basename(path)
+                    if (_DEPENDENCY_NAME.search(name) or name in lockfiles.LOCKFILES) and _runs_once_under(
+                            graph, spans, modules, os.path.dirname(path), project):
+                        sel.run_all.append(f"{path} (its code runs once per process)")
+                    else:
+                        sel.run_all.append(path)
                     continue
                 by_folder(path, scope)
             continue
@@ -5399,6 +5407,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return finish()
+
+
+def _runs_once_under(graph, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
+                     project: str | None) -> bool:
+    """Whether code under `folder` (the repository's root: "") runs once per process."""
+    inside = (lambda p: True) if not folder else (lambda p: p.startswith(folder + "/"))  # noqa: E731
+    ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+    return any(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                            "RETURN n.id LIMIT 1", chunk) for chunk in _chunks(ids, 5000))
 
 
 _DECLARATION_FILE = re.compile(r"\.d\.[mc]?ts$")

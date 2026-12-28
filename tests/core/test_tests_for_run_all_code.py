@@ -92,3 +92,38 @@ def test_a_lockfile_leaves_the_rest_of_the_selection_complete(graph, tmp_path, m
     assert doc["run_all"] == ["uv.lock"] and doc["run_all_code"] == [], doc
     assert doc["run_all_rest"]["selected_tests"] >= 2, doc  # (test_f, the new file: a count of its own)
     assert {"tests/test_docstrings.py", "tests/test_new.py"} <= {t.split("::")[0] for t in doc["tests"]}, doc
+
+
+def test_a_file_the_code_may_read_counts_as_code(graph, tmp_path, monkeypatch):
+    """A root `settings.json` needs every test, and the code may read it at run time: what a test runs
+    may change, so it is no lockfile or workflow."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    (root / "settings.json").write_text('{"mode": "fast"}\n')
+    (root / "uv.lock").write_text("version = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("settings", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all_code"] == ["settings.json"] and doc["run_all_rest"] is None, doc
+
+
+def test_a_root_lockfile_of_code_that_runs_once_per_process_counts_as_code(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    graph.query("MATCH (f {name: 'f'}) SET f._order_dependent = true")
+    (root / "uv.lock").write_text("version = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("bump", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all_code"] == ["uv.lock (its code runs once per process)"], doc
+
+
+def test_the_rest_counts_new_tests_in_the_suite(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    (root / "uv.lock").write_text("version = 2\n")
+    (root / "lib.py").write_text("def f(x):\n    return x + 1 + 0\n")
+    (root / "tests" / "test_new.py").write_text("def test_new():\n    pass\n")
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text('[[runner]]\nkind = "pytest"\ntests = ["tests/test_*.py"]\n')
+    repo.git.add(A=True)
+    repo.index.commit("bump", author=ACTOR, committer=ACTOR)
+    rest = _json(root, base)["run_all_rest"]
+    assert rest["selected_tests"] <= rest["known_tests"] and rest["known_tests"] == 2, rest

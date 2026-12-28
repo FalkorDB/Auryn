@@ -684,13 +684,15 @@ for `test_x[1]`), with the time of all its cases. A test never timed is absent. 
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
-the empty output as "no tests". `run_all_code` in `--json` lists those of them that are code the graph
-holds (once-per-process code, a build-time generator) or no file (the coverage's commit missing): a
-change to them can change which functions a test runs. The others (a lockfile, a workflow, a manifest)
-change how the suite runs, so a coverage recording can still keep the coverage of the tests they don't
-otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still the
-complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`,
-counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
+the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
+graph holds, a file with a reason (`uv.lock (its code runs once per process)`), the coverage's commit
+missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
+read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
+(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), dependency declarations and lockfiles, plugin
+manifests. When those are all there is, a coverage recording can keep the coverage of the tests they
+don't otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still
+the complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`
+and the suite's `known_tests`, counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
