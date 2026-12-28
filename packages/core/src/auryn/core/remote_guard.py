@@ -17,9 +17,9 @@ Inside :func:`enforced`, every network operation of a :class:`~auryn.core.git_so
   SSH with the host's key still checked under its name), so a name that resolves differently a moment
   later can't move it; through no proxy, which would resolve the name itself; following no redirect
   (`http.followRedirects=false`); and speaking no other protocol, a submodule's or a redirect's
-  included (`GIT_ALLOW_PROTOCOL`). The HTTPS pin is passed as environment configuration, which git
-  reads from 2.31 on: an older git would ignore it, so an `https://` remote is refused there (an SSH
-  remote's pin is in its ssh command, which every git honours).
+  included (`GIT_ALLOW_PROTOCOL`). The HTTPS pin is `http.curloptResolve` (git 2.37+) passed as
+  environment configuration (git 2.31+): an older git would ignore it, so an `https://` remote is
+  refused there (an SSH remote's pin is in its ssh command, which every git honours).
 
 A per-URL `http.<url>.curloptResolve` in the user's own git config is the user's choice and is left as is.
 
@@ -165,9 +165,17 @@ def refusal(uri: object) -> str | None:
     return verdict if isinstance(verdict, str) else None
 
 
+def _git_executable() -> str:
+    """The git GitPython runs (`GIT_PYTHON_GIT_EXECUTABLE`, else `git`): the one whose config and
+    version count, since it's the one that clones and fetches."""
+    import git  # GitPython; imported here, as this module is imported by the one that wraps it
+
+    return git.Git.GIT_PYTHON_GIT_EXECUTABLE or "git"
+
+
 def _git_out(args: list[str], cwd: str | None) -> str | None:
     try:
-        run = subprocess.run(["git", *args], capture_output=True, text=True, timeout=10, check=False, cwd=cwd,
+        run = subprocess.run([_git_executable(), *args], capture_output=True, text=True, timeout=10, check=False, cwd=cwd,
                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.SubprocessError):
         return None
@@ -186,7 +194,8 @@ def _effective_url(uri: str, repo_dir: str | None) -> str:
     return effective
 
 
-_PIN_MIN_GIT = (2, 31)  # GIT_CONFIG_COUNT/KEY/VALUE: older gits ignore configuration in the environment
+# http.curloptResolve arrived in 2.37 (GIT_CONFIG_COUNT/KEY/VALUE in 2.31): an older git ignores the pin
+_PIN_MIN_GIT = (2, 37)
 
 
 @functools.lru_cache(maxsize=1)
@@ -210,20 +219,26 @@ def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
         argv = shlex.split(command)  # git runs it through a POSIX shell, Git for Windows' too
     except ValueError:
         argv = []
-    first, rest = _split_first_word(command)
+    rest, compound = _scan(command)
     program = os.path.expanduser(os.path.expandvars(argv[0])) if argv else ""
-    if not argv or not _OPENSSH.search(program) or re.search(r"[$`]", program):
-        raise RemoteRefused("an ssh remote needs OpenSSH here: the configured ssh command can't be pinned")
+    if not argv or compound or not _OPENSSH.search(program) or re.search(r"[$`\s]", program):
+        raise RemoteRefused("an ssh remote needs a plain OpenSSH command here: "
+                            "the configured ssh command can't be pinned")
     pin = ["-o", f"HostName={address}", "-o", f"HostKeyAlias={host}", "-o", "ProxyCommand=none",
            "-o", "ProxyJump=none"]
-    # the command's own words stay as written, so the shell still expands `$HOME`, `~` and the like
-    return " ".join([first, *(shlex.quote(a) for a in pin)]) + rest
+    # the program as checked, then the pin, then the command's own arguments as written, so the shell
+    # still expands `$HOME`, `~` and the like in them (and nothing they expand to comes before the pin)
+    return " ".join(shlex.quote(a) for a in [program, *pin]) + rest
 
 
-def _split_first_word(command: str) -> tuple[str, str]:
-    """`command`'s first shell word as written, and the rest of it as written (with its leading space)."""
-    start = i = len(command) - len(command.lstrip())
+def _scan(command: str) -> tuple[str, bool]:
+    """The text after `command`'s first shell word, as written (with its leading space), and whether the
+    command holds a shell operator outside quotes (`;`, `&`, `|`, a parenthesis, a newline) that
+    could run a second, unpinned command."""
+    i = len(command) - len(command.lstrip())
+    end = None
     quote = None
+    compound = False
     while i < len(command):
         c = command[i]
         if quote == "'":
@@ -234,10 +249,12 @@ def _split_first_word(command: str) -> tuple[str, str]:
             quote = None if c == '"' else quote
         elif c in "'\"":
             quote = c
-        elif c.isspace():
-            break
+        elif c in ";&|()\n\r":
+            compound = True
+        elif c.isspace() and end is None:
+            end = i
         i += 1
-    return command[start:i], command[i:]
+    return (command[end:] if end is not None else ""), compound
 
 
 def git_env(uri: str, repo_dir: str | None = None, remote: str | None = None) -> dict[str, str]:

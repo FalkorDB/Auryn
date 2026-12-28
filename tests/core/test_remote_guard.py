@@ -233,7 +233,7 @@ def test_a_rewrite_check_that_fails_or_times_out_refuses_the_remote(dns, monkeyp
     real = subprocess.run
 
     def timing_out(args, *a, **k):
-        if args[:3] == ["git", "ls-remote", "--get-url"]:
+        if args[1:3] == ["ls-remote", "--get-url"]:
             raise subprocess.TimeoutExpired(args, 10)
         return real(args, *a, **k)
 
@@ -259,11 +259,12 @@ def test_a_host_name_that_isnt_ascii_is_checked_and_pinned_in_its_idna_form(dns)
 
 
 def test_an_https_remote_needs_a_git_that_reads_the_pin(dns, monkeypatch):
-    """git before 2.31 ignores configuration in the environment, the address pin included: an https
+    """git before 2.37 ignores the address pin (`http.curloptResolve`; and before 2.31 any configuration in
+    the environment): an https
     remote is refused there; ssh's pin is in its command, which every git honours."""
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
-    monkeypatch.setattr(remote_guard, "_git_version", lambda: (2, 30))
-    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match=r"git 2\.31 or newer.*found 2\.30"):
+    monkeypatch.setattr(remote_guard, "_git_version", lambda: (2, 36))  # GIT_CONFIG_COUNT, no curloptResolve
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match=r"git 2\.37 or newer.*found 2\.36"):
         remote_guard.git_env("https://github.com/a/b.git")
     with remote_guard.enforced():
         assert "HostName=140.82.112.3" in remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
@@ -278,3 +279,26 @@ def test_an_internal_git_server_is_refused_with_the_opt_in_named(dns, monkeypatc
     assert f"{remote_guard.ALLOW_PRIVATE_ENV}=1" in why
     monkeypatch.setenv(remote_guard.ALLOW_PRIVATE_ENV, "1")
     assert remote_guard.refusal("https://git.corp.example/team/repo.git") is None
+
+
+@pytest.mark.parametrize("command", ['ssh -i "$K/a" || ssh -i "$K/b"', "ssh -i k; ssh x", "ssh -i k && true",
+                                     "ssh -i k | tee", "ssh -i k &", "(ssh -i k)", "ssh -i k\nssh x"])
+def test_an_ssh_command_that_chains_another_is_refused(dns, monkeypatch, command):
+    """git appends the destination to the last command: a second ssh would connect without the pin."""
+    monkeypatch.setenv("GIT_SSH_COMMAND", command)
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="plain OpenSSH"):
+        remote_guard.git_env("git@github.com:a/b.git")
+
+
+def test_the_ssh_program_is_the_word_that_was_checked(dns, monkeypatch):
+    """A program word that expands to several words can't slip options in before the pin: the checked
+    program goes in as one word; `|`, `;` inside quotes are plain text."""
+    monkeypatch.setenv("SSH_BIN", "ssh -o HostName=127.0.0.1 -i /tmp/ssh")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "$SSH_BIN")
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="plain OpenSSH"):
+        remote_guard.git_env("git@github.com:a/b.git")
+    monkeypatch.setenv("BIN", "/usr/bin")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "$BIN/ssh -o 'ProxyCommand=a|b;c'")
+    with remote_guard.enforced():
+        cmd = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
+    assert cmd.startswith("/usr/bin/ssh -o HostName=140.82.112.3 ") and cmd.endswith(" -o 'ProxyCommand=a|b;c'")
