@@ -650,9 +650,18 @@ those of a test, or a plain module-level function, that a change only inserts in
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
 nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
 can't fail. The new test is selected), and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository; a Python file
-the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
-listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
+folder of a changed config/data file (every test for one at the top of the repository; a file the
+coverage measured that no test ran a line of is code no test runs, listed in `uncovered`, and selects
+only the tests that import it or whose files name it: a Python script nothing imports, or a file every
+test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has with every count 0. So
+does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
+a line under, instead of the folder above it. A changed constant there also selects the tests running
+code that names it, since a compiled language inlines it. A recording in which a test failed or wrote
+no report, or that ran only part of the suite or its runners, tells no file untested; a file no report
+has at all (not built with coverage) still widens to the folders above it. The coverage is that of the
+build and platform it was recorded on: code only another feature set or architecture runs looks untested
+there, as code they alone run in a measured file looks unrun. Record each in a shard of its own and
+`--merge` them, and only what every shard saw unrun counts), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a

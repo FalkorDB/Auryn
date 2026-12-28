@@ -1985,7 +1985,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
         _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None, since=since)
         return
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
-    _ingest_collected(graph, root, project, res, unmark=not only, whole_runners=not only, subset=tests is not None,
+    whole = {r.name for r in found} <= set(only) if only else True  # --runner naming every runner: all of them
+    _ingest_collected(graph, root, project, res, unmark=whole, whole_runners=whole, subset=tests is not None,
                       since=since, clean=clean, started_at=started_at)
 
 

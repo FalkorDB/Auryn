@@ -148,11 +148,43 @@ class Collected:
     # every shard's tests used it too (#1232)
     fixture_everywhere: dict[str, set[int]] = field(default_factory=dict)
     # by runner run, the repository files its coverage measured and no line of which ran: coverage.py
-    # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240). A runner
-    # whose coverage tells no such file (any but pytest) has an empty set.
+    # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240); a per-test
+    # report (LCOV, Cobertura, Go, istanbul, Microsoft XML) has it with every count 0 in every test's
+    # report (`_Untested`). A runner whose coverage tells no such file (JUnit Platform), or one a test
+    # of which failed or wrote no report, has an empty set.
     untested_files: dict[str, set[str]] = field(default_factory=dict)
     # the repository files a line of which ran (raw: a child's function header too), any runner's
     ran_files: set[str] = field(default_factory=set)
+
+
+class _Untested:
+    """The files a runner's per-test reports tell no test ran: every test's report measured the file
+    (an instrumented line of it, hit or not), and none ran a line of it. Only when the run is whole:
+    a test that failed (it stopped part way) or wrote no report leaves the set empty -- what it would
+    have run is unknown. A file some report lacks may run there unmeasured (another binary, a
+    module that test never loaded): not in the set. `add` each test's `files` (as
+    `test_impact.read_coverage_file` fills them), or None for a test with no report."""
+
+    def __init__(self) -> None:
+        self.common: set[str] | None = None
+        self.ran: set[str] = set()
+        self.whole = True
+
+    def add(self, files: dict[str, bool] | None, ok: bool = True) -> None:
+        if files is None or not ok:
+            self.whole = False
+        for f, ran in (files or {}).items():
+            if ran:
+                self.ran.add(f)
+        if files is not None:
+            self.common = set(files) if self.common is None else self.common & set(files)
+
+    def files(self) -> set[str]:
+        return (self.common or set()) - self.ran if self.whole else set()
+
+    def into(self, out: Collected, r: Runner, root: str = "") -> None:
+        out.ran_files.update(_prefix(root, p) for p in self.ran)
+        out.untested_files.setdefault(r.name, set()).update(_prefix(root, p) for p in self.files())
 
 
 def untested_everywhere(c: Collected) -> set[str]:
@@ -1491,19 +1523,26 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         paths = test_impact._RepoPaths(cwd)
         failed = 0
         measured: dict[str, float] = {}
+        zero = _Untested()
         for rid, prof, ok, secs in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
+            seen: dict[str, bool] | None = None
             if os.path.exists(prof):
-                cov = test_impact.read_coverage_file(prof, paths)
+                seen = {}
+                cov = test_impact.read_coverage_file(prof, paths, seen)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
                 if secs is not None:  # its own run of the package's test binary, passed
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
+            zero.add(seen, ok)
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
+        if len(jobs) < len(ids):  # a package whose test binary didn't build: its tests ran nothing
+            zero.add(None)
+        zero.into(out, r, r.root)
         _record_times(out, r.name, [_prefix(r.root, f"{p}::{n}") for p, n in jobs], measured)
         _check_runs(r, len(ids), failed, out)
 
@@ -1657,7 +1696,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not raws:
                 if ok:  # it passed but wrote no profile: empty coverage would replace what it covered
                     raise ValueError(f"{rid} passed but wrote no coverage profile")
-                return rid, {}, ok, secs
+                return rid, {}, ok, secs, None
             merged = os.path.join(d, "t.profdata")
             # either step failing leaves no coverage: an error, not a test that ran nothing
             merge = _sh([profdata, "merge", "-sparse", *raws, "-o", merged], d, env, r.timeout)
@@ -1669,13 +1708,16 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             f = os.path.join(d, "t.info")
             with open(f, "w") as fh:
                 fh.write(lcov.stdout)
-            cov = test_impact.read_coverage_file(f, paths) if lcov.stdout.strip() else {}
+            seen: dict[str, bool] = {}
+            cov = test_impact.read_coverage_file(f, paths, seen) if lcov.stdout.strip() else {}
             shutil.rmtree(d, ignore_errors=True)
-            return rid, cov, ok, secs
+            return rid, cov, ok, secs, seen
 
         failed = 0
         measured: list[tuple[str, float]] = []  # an id built into two binaries runs twice: both count
-        for rid, cov, ok, secs in _parallel(one, list(enumerate(jobs)), r.jobs, log):
+        zero = _Untested()
+        for rid, cov, ok, secs, seen in _parallel(one, list(enumerate(jobs)), r.jobs, log):
+            zero.add(seen, ok)
             # an id built into two binaries (a module in a library and a binary): both runs' lines
             mine = out.coverage.setdefault(rid, {})
             for path, ls in cov.items():
@@ -1685,6 +1727,7 @@ def _cargo(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(rid)
                 failed += 1
+        zero.into(out, r)
         _record_times(out, r.name, [j[0] for j in jobs], measured)
     _check_runs(r, len(jobs), failed, out)
 
@@ -1777,18 +1820,21 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             rid = next(iter(_js_tests([d["test"]], repo_root, cwd)), None)
             if rid is None:  # a test file outside the repository (a `roots` entry): not ours to record
                 continue
-            lines = test_impact.istanbul_lines(d["coverage"], paths)
+            seen: dict[str, bool] = {}
+            lines = test_impact.istanbul_lines(d["coverage"], paths, seen)
             # a file whose tests were all skipped ran none: its time is not the file's
             secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) and not d.get("skipped") \
                 and (d.get("passing") or 0) > 0 else None
             if rid in got:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)
+                for p, ran in seen.items():
+                    got[rid]["seen"][p] = got[rid]["seen"].get(p, False) or ran
                 got[rid]["failed"] = got[rid]["failed"] or d["failed"]
                 # run twice (two `projects`): both runs' time, unknown if either's is
                 got[rid]["secs"] = None if got[rid]["secs"] is None or secs is None else got[rid]["secs"] + secs
             else:
-                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs}
+                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs, "seen": seen}
         if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
             raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
                              f"it listed: {_tail(res.stderr or res.stdout)}")
@@ -1797,11 +1843,14 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             raise ValueError(f"jest reported no outcome for {len(missing)} of the {len(ids)} test files it listed "
                              f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
         failed = 0
+        zero = _Untested()
         for rid in ids:
             out.coverage[rid] = got[rid]["lines"]
+            zero.add(got[rid]["seen"], not got[rid]["failed"])
             if got[rid]["failed"]:
                 out.failed.append(rid)
                 failed += 1
+        zero.into(out, r)
         # each passing file's own run time, as Jest reports it
         _record_times(out, r.name, ids, {rid: got[rid]["secs"] for rid in ids
                                                  if not got[rid]["failed"] and got[rid]["secs"] is not None})
@@ -1876,16 +1925,21 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             f = os.path.join(dest, "coverage-final.json")
             if not os.path.exists(f):
                 return rid, None if ok else {}, ok, res.stdout + res.stderr, secs
+            seen_by[rid] = {}
             with open(f) as fh:
-                return rid, test_impact.istanbul_lines(json.load(fh), paths), ok, "", secs
+                return rid, test_impact.istanbul_lines(json.load(fh), paths, seen_by[rid]), ok, "", secs
 
         failed, missing, why = 0, [], ""
         measured: dict[str, float] = {}
+        seen_by: dict[str, dict[str, bool]] = {}  # each test file's report's files (read_coverage_file)
+        zero = _Untested()
         for rid, cov, ok, text, secs in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
             if text == "gone":
                 log(f"  {rid}: not run (removed, or a prefix sibling ran); its coverage is left as it was")
                 out.skipped.append(rid)
+                zero.add(None)
                 continue
+            zero.add(seen_by.get(rid), ok)
             if cov is None:
                 missing.append(rid)
             else:
@@ -1896,6 +1950,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.failed.append(rid)
                 failed += 1
                 why = why or text
+        zero.into(out, r)
     _record_times(out, r.name, ids, measured)
     if missing:
         out.errors.append(f"{r.name}: {len(missing)} test files passed but wrote no coverage (e.g. {missing[0]})")
@@ -1932,14 +1987,17 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 ok = False
             secs = time.monotonic() - start
             if not os.path.exists(f):  # failed: added to nothing (still marked failed); passed: a broken `run`
-                return rid, {} if not ok else None, ok, secs
-            return rid, test_impact.read_coverage_file(f, paths), ok, secs
+                return rid, {} if not ok else None, ok, secs, None
+            seen: dict[str, bool] = {}
+            return rid, test_impact.read_coverage_file(f, paths, seen), ok, secs, seen
 
         failed = 0
         missing = []
         measured: dict[str, float] = {}
-        for rid, cov, ok, secs in _parallel(one, list(enumerate(ids)), r.jobs, log):
+        zero = _Untested()
+        for rid, cov, ok, secs, seen in _parallel(one, list(enumerate(ids)), r.jobs, log):
             full = _prefix(r.root, rid)
+            zero.add(seen, ok)
             if cov is None:
                 missing.append(full)
             else:
@@ -1949,6 +2007,7 @@ def _command(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             if not ok:
                 out.failed.append(full)
                 failed += 1
+        zero.into(out, r, r.root)
     _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
     if missing:  # empty coverage would replace what these tests covered
         out.errors.append(f"{r.name}: {len(missing)} tests passed but wrote no {{coverage_out}} (e.g. {missing[0]})")
@@ -2569,7 +2628,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         secs = time.monotonic() - start
         junit = os.path.join(folder, "junit.xml")
         outcomes = dotnet_tools.read_junit(junit) if os.path.exists(junit) else None
-        cov = None
+        cov = seen = None
         if os.path.exists(report):
             try:
                 conv = _sh([tool, "merge", "--nologo", report, "-f", COVERAGE_FORMAT, "-o", converted], folder,
@@ -2579,7 +2638,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             except subprocess.TimeoutExpired:
                 why = f"timed out after {r.timeout} s"
             if why is None:
-                cov = test_impact.read_coverage_file(converted, paths)
+                seen = {}
+                cov = test_impact.read_coverage_file(converted, paths, seen)
                 if not cov:  # say what it named instead: sources outside the repository, or none
                     names = _report_files(converted)
                     text += f"\nits report names {len(names)} source files" + (f", e.g. {names[0]}" if names else "")
@@ -2592,9 +2652,14 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         # (in a class the query cuts in two, a row it left out may be the one a source attribute skips)
         excused = static.excused(rid, outcomes) if outcomes is not None and rid not in sliced else set()
         whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
+        seen_by[n] = seen
         return k, rid, cov, outcomes, code, text, secs, whole
 
+    seen_by: dict[int, dict[str, bool] | None] = {}  # each class run's report's files (read_coverage_file)
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
+    zero = _Untested()
+    for n in range(len(work)):
+        zero.add(seen_by.get(n))
     measured: dict[str, float] = {}
     by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
     for k, rid, hits, outcomes, code, text, secs, whole in results:
@@ -2626,6 +2691,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 excused |= static.excused(rid, outcomes) if rid not in sliced else set()
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
+            zero.add({}, False)
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
@@ -2638,6 +2704,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 out.unrecorded.append(rid)
         else:
             out.measured.append(rid)
+    zero.into(out, r)
     _record_times(out, r.name, sorted(by_id), measured)
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "

@@ -1,0 +1,260 @@
+"""A file every test's coverage report measured -- an LCOV, Cobertura, Go or istanbul record of it --
+with no line of it run in any, is code no test runs, whatever the runner: a change inside its
+functions selects nothing and is flagged `uncovered`, not every test above its folder. So is a new
+file, or one of declarations only (a Rust `mod.rs`), in a folder of such code that no test runs a
+line under. A recording with a test that failed or wrote no report tells no file untested; a file
+no report has (not built with coverage) runs everything, as before. A test naming another file of
+the same name (`effects/mod.rs`) does not run for this one. Recorded by `coverage collect` with a
+`command` runner whose "run" copies each test's LCOV, as FalkorDB's flow tests are recorded."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, test_collect, test_impact
+from auryn.core.graph_client import GraphWriter
+
+FILES = {
+    "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub mod cold;\npub mod effects;\npub mod hot;\n",
+    "src/hot.rs": textwrap.dedent("""\
+        use crate::cold::insert::LIMIT;
+
+        pub fn hot(x: usize) -> usize {
+            let y = x + 1;
+            y.min(LIMIT)
+        }
+        """),
+    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = 1;\n    a + 1\n}\n",
+    "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n",
+    "src/cold/insert.rs": textwrap.dedent("""\
+        pub const LIMIT: usize = 3;
+
+        pub fn insert(v: &mut Vec<u32>, x: u32) {
+            let at = v.len();
+            v.insert(at, x);
+        }
+        """),
+    "src/cold/search.rs": "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n",
+    "src/cold/native.rs": "pub fn native() -> u32 {\n    let n = 7;\n    n\n}\n",  # no report has it
+    "tests/flow/test_a.py": "def test_a():\n    pass\n",
+    # names another file called mod.rs: not one of src/cold/
+    "tests/flow/test_b.py": "# see src/effects/mod.rs\ndef test_b():\n    pass\n",
+}
+
+
+def _record(lines: dict[str, dict[int, int]]) -> str:
+    return "".join(f"SF:{p}\n" + "".join(f"DA:{n},{c}\n" for n, c in sorted(ls.items())) + "end_of_record\n"
+                   for p, ls in lines.items())
+
+
+COLD = {"src/cold/insert.rs": {4: 0, 5: 0, 6: 0}, "src/cold/search.rs": {2: 0, 3: 0}}
+LCOV = {
+    "test_a": {"src/hot.rs": {4: 2, 5: 2}, **COLD},
+    "test_b": {"src/effects/mod.rs": {2: 1, 3: 1}, **COLD},
+}
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=()):
+    root, reports = tmp_path / "proj", tmp_path / "lcov"
+    reports.mkdir()
+    for name, lines in lcov.items():
+        (reports / f"{name}.info").write_text(_record(lines))
+    for rel, text in FILES.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nname = "flow"\nkind = "command"\n'
+        "list = \"printf 'tests/flow/test_a.py\\\\ntests/flow/test_b.py\\\\n'\"\n"
+        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}"\nformat = "lcov"\n')
+    repo = git.Repo.init(str(root), initial_branch="main")
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root), "--jobs", "1", *runner_args])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    return root, repo, base
+
+
+@pytest.fixture
+def project(graph, tmp_path, monkeypatch):
+    return _setup(graph, tmp_path, monkeypatch, runner_args=("--runner", "flow"))
+
+
+def _tests_for(root, base, head):
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    return json.loads(res.stdout)
+
+
+def _change(root, repo, edits: dict[str, tuple[str, str] | str]):
+    for rel, edit in edits.items():
+        path = root / rel
+        if isinstance(edit, str):  # a new file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(edit)
+            continue
+        old, new = edit
+        text = path.read_text()
+        assert text.count(old) == 1, old
+        path.write_text(text.replace(old, new))
+    return _commit(repo, "change")
+
+
+def test_files_every_report_measured_and_none_ran_are_untested(graph, project):
+    """`--runner` naming every runner is the whole suite: what it measured is kept."""
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
+
+
+def test_a_change_inside_a_function_no_test_ran_selects_nothing(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and not sel["tests"], sel
+    assert any("insert" in u for u in sel["uncovered"]), sel
+
+
+def test_a_new_file_and_its_mod_line_in_a_folder_no_test_runs_select_nothing(graph, project):
+    """And the test naming `src/effects/mod.rs` is not one naming `src/cold/mod.rs`."""
+    root, repo, base = project
+    head = _change(root, repo, {
+        "src/cold/fold.rs": "pub fn fold() -> u32 {\n    1\n}\n",
+        "src/cold/mod.rs": ("pub mod insert;\n", "pub mod fold;\n\npub mod insert;\n"),
+        "src/cold/search.rs": ("let found = v.contains(&x);", "let found = v.contains(&x) || x == 0;")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and not sel["tests"], sel
+    assert {"src/cold/fold.rs"} <= set(sel["uncovered"]), sel
+
+
+def test_a_new_file_selects_nothing_with_the_graph_synced_to_it(graph, project):
+    """The graph then has its functions, which no recording measured: new, not unmeasured."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/fold.rs": "pub fn fold() -> u32 {\n    let a = 1;\n    a\n}\n",
+                                "src/cold/mod.rs": ("pub mod insert;\n", "pub mod fold;\n\npub mod insert;\n")})
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and not sel["tests"], sel
+    assert sel["uncovered"], sel
+
+
+def test_a_declaration_code_a_test_runs_imports_selects_those_tests(graph, project):
+    """A constant (no line coverage measures it; inlined where it is used) of a file no test ran
+    a line of changes the code using it."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/insert.rs": ("LIMIT: usize = 3", "LIMIT: usize = 4")})
+    sel = _tests_for(root, base, head)
+    assert sel["run_all"] or "tests/flow/test_a.py" in sel["tests"], sel
+
+
+def test_a_file_no_report_has_still_runs_everything(graph, project):
+    """Not instrumented (built without coverage): what runs it is unknown, folder or not."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/native.rs": ("let n = 7;", "let n = 8;")})
+    sel = _tests_for(root, base, head)
+    assert sel["run_all"] == ["src/cold/native.rs"], sel
+
+
+def test_a_new_file_beside_no_untested_code_still_runs_everything(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/fresh/x.rs": "pub fn x() -> u32 {\n    1\n}\n"})
+    assert _tests_for(root, base, head)["run_all"] == ["src/fresh/x.rs"]
+
+
+def test_a_recording_missing_a_report_tells_no_file_untested(graph, tmp_path, monkeypatch):
+    """test_b's coverage job failed (no report): what it would have run is unknown."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, lcov={"test_a": LCOV["test_a"]})
+    assert test_impact.untested_files(graph) == set()
+    head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
+    assert _tests_for(root, base, head)["run_all"], "a change there runs everything, as before"
+
+
+def test_a_file_one_report_lacks_is_not_untested(graph, tmp_path, monkeypatch):
+    """test_b's binary didn't build search.rs in: it may run it there, unmeasured."""
+    lcov = {"test_a": LCOV["test_a"], "test_b": {"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0}}}
+    _setup(graph, tmp_path, monkeypatch, lcov=lcov)
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs"}
+
+
+def test_the_untested_accumulator():
+    u = test_collect._Untested()
+    u.add({"a.rs": False, "b.rs": True, "c.rs": False})
+    u.add({"a.rs": False, "b.rs": False, "d.rs": False})
+    assert u.files() == {"a.rs"} and u.ran == {"b.rs"}
+    u.add({"a.rs": False}, ok=False)  # a failed test stopped part way
+    assert u.files() == set()
+    v = test_collect._Untested()
+    v.add({"a.rs": False})
+    v.add(None)  # no report
+    assert v.files() == set()
+    assert test_collect._Untested().files() == set()
+
+
+@pytest.mark.parametrize("name, text, want", [
+    ("t.info", "SF:{r}/a.c\nDA:1,0\nDA:2,0\nend_of_record\nSF:{r}/b.c\nDA:1,0\nDA:2,3\nend_of_record\n"
+               "SF:{r}/c.c\nDA:1,-\nend_of_record\nSF:/elsewhere/d.c\nDA:1,0\nend_of_record\n",
+     {"a.c": False, "b.c": True}),
+    ("t.cov", "mode: set\nexample.com/m/a.go:3.1,4.2 1 0\nexample.com/m/b.go:3.1,4.2 1 1\n",
+     {"a.go": False, "b.go": True}),
+    ("t.xml", '<?xml version="1.0"?><coverage><sources><source>{r}</source></sources><packages><package><classes>'
+              '<class filename="a.py"><lines><line number="1" hits="0"/></lines></class>'
+              '<class filename="b.py"><lines><line number="1" hits="2"/></lines></class>'
+              '<class filename="c.py"><lines/></class></classes></package></packages></coverage>',
+     {"a.py": False, "b.py": True}),
+    ("t.json", '{{"{r}/a.js": {{"path": "{r}/a.js", "statementMap": {{"0": {{"start": {{"line": 1, "column": 0}}, '
+               '"end": {{"line": 1, "column": 5}}}}}}, "s": {{"0": 0}}, "fnMap": {{}}, "f": {{}}}}, '
+               '"{r}/b.js": {{"path": "{r}/b.js", "statementMap": {{"0": {{"start": {{"line": 1, "column": 0}}, '
+               '"end": {{"line": 1, "column": 5}}}}}}, "s": {{"0": 1}}, "fnMap": {{}}, "f": {{}}}}}}',
+     {"a.js": False, "b.js": True}),
+    ("m.xml", '<?xml version="1.0"?><results><modules><module name="m"><functions><function>'
+              '<ranges><range source_id="0" covered="no" start_line="1" end_line="1"/>'
+              '<range source_id="1" covered="yes" start_line="1" end_line="1"/></ranges></function></functions>'
+              '<source_files><source_file id="0" path="{r}/A.cs"/><source_file id="1" path="{r}/B.cs"/>'
+              '</source_files></module></modules></results>',
+     {"A.cs": False, "B.cs": True}),
+])
+def test_every_report_format_tells_the_files_it_measured(tmp_path, name, text, want):
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "go.mod").write_text("module example.com/m\n")
+    for f in want:
+        (root / f).write_text("x\n")
+    report = tmp_path / name
+    report.write_text(text.format(r=root) if name != "t.json" else text.format(r=root))
+    files: dict[str, bool] = {}
+    test_impact.read_coverage_file(str(report), test_impact._RepoPaths(str(root)), files)
+    assert files == want
+
+
+@pytest.mark.parametrize("text, named", [
+    ("see src/effects/mod.rs", False),
+    ("src/cold/mod.rs", True),
+    ('open("mod.rs")', True),
+    ("../cold/mod.rs", True),
+    ("cold/mod.rs.", True),
+    ("xmod.rs", False),
+    ("mod.rsx", False),
+    ("/elsewhere/mod.rs", False),
+])
+def test_a_file_is_named_by_its_path_or_its_name_alone(text, named):
+    assert test_impact.names_file(text, "src/cold/mod.rs") is named
+
+
+def test_a_runner_list_naming_every_runner_is_the_whole_suite(graph, tmp_path, monkeypatch):
+    """Without --runner too."""
+    _setup(graph, tmp_path, monkeypatch)
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
+    shutil.rmtree(tmp_path / "proj")

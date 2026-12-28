@@ -1850,22 +1850,25 @@ def _sniff(text: str) -> str:
                      "istanbul JSON or a Go coverprofile)")
 
 
-def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
+def istanbul_lines(data: dict, paths: _RepoPaths, files: dict[str, bool] | None = None) -> dict[str, set[int]]:
     """An istanbul coverage map (`coverage-final.json`, what Jest and Vitest record) as {repo-relative
     path: executed lines}: each statement that ran, by its first line (as istanbul's own LCOV
     report counts it; a statement's last line can be deep inside a function it defines). The lines
     of a function that never ran are not: V8's coverage (Vitest's default) counts the line that
     declares it as run when the module loads, which would credit every function of an imported
     module to the test. Coverage recorded on transformed code (`inputSourceMap` set) is moved back
-    to its source files first."""
+    to its source files first. `files`, when given, gets the report's files (see `read_coverage_file`)."""
     out: dict[str, set[int]] = defaultdict(set)
     for name, fc in data.items():
-        files = _remapped(fc, name) if (fc or {}).get("inputSourceMap") is not None else [fc]
-        for fc in files:
+        parts = _remapped(fc, name) if (fc or {}).get("inputSourceMap") is not None else [fc]
+        for fc in parts:
             rel = paths.rel((fc or {}).get("path") or name)
             if not rel:
                 continue
             smap, fmap = fc.get("statementMap") or {}, fc.get("fnMap") or {}
+            if files is not None and (smap or fmap):  # raw: a count V8 gives a declaring line too
+                files[rel] = files.get(rel, False) or any(
+                    n for k in ("s", "f") for n in (fc.get(k) or {}).values())
             never = [_span(fn.get("loc") or {}, fn.get("decl")) for k, n in (fc.get("f") or {}).items()
                      if not n and (fn := fmap.get(k)) and fn.get("loc")]
             for k, n in (fc.get("f") or {}).items():  # a function entered (an empty one has no statement)
@@ -1968,10 +1971,14 @@ def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple
     return (int(start["line"]), col(start, 0.0)), (int(end["line"]), col(end, float("inf")))
 
 
-def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+def read_coverage_file(path: str, paths: _RepoPaths, files: dict[str, bool] | None = None) -> dict[str, set[int]]:
     """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), Microsoft's XML
     coverage (`<range covered>`), istanbul JSON or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
-    outside the repository are dropped; a Go block counts every line it spans."""
+    outside the repository are dropped; a Go block counts every line it spans.
+
+    `files`, when given, gets every repository file the report measured -- one it has a line record
+    of, hit or not -- each True when a line of it ran: a file the report has with every count 0 was
+    instrumented, and no line of it ran (`test_collect.Collected.untested_files`)."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         head = fh.read(4096)
         while head and not head.strip():  # leading blank space: the format shows after it
@@ -1981,20 +1988,22 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
             head = more
         kind = _sniff(head + fh.read(4096))
         if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
-            return _cobertura_lines(path, paths)
+            return _cobertura_lines(path, paths, files)
         if kind == "msxml":
-            return _msxml_lines(path, paths)
+            return _msxml_lines(path, paths, files)
         fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
     if kind == "istanbul":
-        return istanbul_lines(json.loads(text), paths)
+        return istanbul_lines(json.loads(text), paths, files)
     if kind == "go":
         for line in text.splitlines()[1:]:
             m = _GO_BLOCK.match(line)
-            if m and m.group(4) != "0":
+            if m and (m.group(4) != "0" or files is not None):
                 rel = paths.rel(m.group(1))
-                if rel:
+                if rel and files is not None:
+                    files[rel] = files.get(rel, False) or m.group(4) != "0"
+                if rel and m.group(4) != "0":
                     out[rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
     elif kind == "lcov":
         rel = None
@@ -2003,6 +2012,8 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 rel = paths.rel(line[3:].strip())
             elif line.startswith("DA:") and rel:
                 parts = line[3:].split(",")
+                if files is not None and len(parts) >= 2 and parts[1].strip() != "-":
+                    files[rel] = files.get(rel, False) or parts[1].strip() != "0"
                 if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
                     try:
                         out[rel].add(int(parts[0]))
@@ -2013,7 +2024,7 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
     return {k: v for k, v in out.items() if v}
 
 
-def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+def _cobertura_lines(path: str, paths: _RepoPaths, files: dict[str, bool] | None = None) -> dict[str, set[int]]:
     """A Cobertura report's executed lines by repo-relative path, read as a stream: each `<class>` is
     dropped once read, so a report of any size takes little memory."""
     import xml.etree.ElementTree as ET
@@ -2029,6 +2040,8 @@ def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
             if rel:
                 for ln in el.iter("line"):
                     try:
+                        if files is not None:
+                            files[rel] = files.get(rel, False) or int(ln.get("hits") or 0) > 0
                         if int(ln.get("hits") or 0) > 0:
                             out[rel].add(int(ln.get("number")))
                     except ValueError:  # a malformed <line>: skip it, the class's other lines still count
@@ -2043,7 +2056,7 @@ _MSXML_TAG = re.compile(r"<(range|source_file|module)\b([^>]*)>")
 _XML_ATTR = re.compile(r'(\w+)="([^"]*)"')
 
 
-def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+def _msxml_lines(path: str, paths: _RepoPaths, files: dict[str, bool] | None = None) -> dict[str, set[int]]:
     """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
     Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
     (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
@@ -2055,14 +2068,18 @@ def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
     hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
+    seen: set[str] = set()  # this module's source ids with a range, run or not
     for m in _MSXML_TAG.finditer(text):
         tag, attrs = m.group(1), m.group(2)
         if tag == "range":
             if 'covered="no"' in attrs:
+                if files is not None:
+                    seen.add(dict(_XML_ATTR.findall(attrs)).get("source_id", ""))
                 continue
             a = dict(_XML_ATTR.findall(attrs))
             if a.get("covered") not in ("yes", "partial"):
                 continue
+            seen.add(a.get("source_id", ""))
             try:
                 lo, hi = int(a["start_line"]), int(a["end_line"])
             except (KeyError, ValueError):  # a malformed range: the function's others still count
@@ -2072,11 +2089,14 @@ def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
         elif tag == "source_file":
             a = dict(_XML_ATTR.findall(attrs))
             lines = hit.pop(a.get("id", ""), None)
+            if files is not None and a.get("id", "") in seen and (rel := paths.rel(html.unescape(a.get("path", "")))):
+                files[rel] = files.get(rel, False) or bool(lines)
             rel = paths.rel(html.unescape(a.get("path", ""))) if lines else None
             if rel:
                 out[rel] |= lines
         else:  # a new module: its source ids start over
             hit.clear()
+            seen.clear()
     return {k: v for k, v in out.items() if v}
 
 
@@ -4663,9 +4683,70 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return False
         if tree is None:
             tree = untested_files(graph, project)
-        base = posixpath.basename(path)
-        return (path in tree and base not in _LOADED_UNMEASURED and not _DEPENDENCY_NAME.search(base)
-                and not _RUNNER_CONFIG.search(base))
+        return path in tree and _may_be_untested(path)
+
+    measured_texts: dict[str, str] = {}  # the files tests ran code of, read once: for select_users
+
+    def select_users(path: str, ranges: Iterable[tuple[int, int]] = ()) -> None:
+        """What a change to declarations of `path` (no line coverage measures them, and a compiled
+        language inlines a constant where it is used) may change though no line of `path` runs: the
+        code using them. The tests that ran code of the files importing `path`, and of those naming
+        a constant declared on a changed line (`ranges`) -- a word match, for a graph with no
+        imports between the files (Rust's `use`)."""
+        users: set[str] = set()
+        if mid := modules.get(path):
+            users |= {f for (m, f) in graph.ro_query(
+                f"MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: $id}}) "
+                "RETURN DISTINCT m.id, coalesce(m.path, m.file_path)", {"id": mid}).result_set
+                if f and in_project(m, project) and f in measured_set()}
+        # (one with no line on the diff's new side is one the change touched: _on_new_side). A
+        # constant's value is compiled into the code reading it; a field's or a property's is read
+        # through the type's own code, which runs where it is used
+        touched_decls = {d.id: d for d in decl_spans.get(path, ())
+                         if d.lo < 0 or any(d.lo <= hi and d.hi >= lo for lo, hi in ranges)}
+        names = {touched_decls[i].name.rsplit(".", 1)[-1] for (i,) in _rows(
+            graph, "UNWIND $ids AS id MATCH (d:Const {id: id}) RETURN d.id", list(touched_decls))}
+        if names:
+            if not measured_texts:
+                measured_texts.update((f, _read(source_root, f) or "") for f in sorted(set(spans) | set(modules))
+                                      if f in measured_set())
+            word = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])")
+            users |= {f for f, text in measured_texts.items() if word.search(text)}
+        users.discard(path)
+        ids = [x.id for f in sorted(users) for x in spans.get(f, ())] + [modules[f] for f in sorted(users) if f in modules]
+        for rows in _chunks(ids, 500):
+            for (tids,) in graph.ro_query(
+                    f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
+                    {"ids": rows}).result_set:
+                sel.add([r for r in tids or () if live(r)], f"runs code using {path}, which no test runs")
+
+    def cold_folder(path: str, scope: str) -> bool:
+        """A file new in the change, or with no function the graph knows of (declarations only: a Rust `mod.rs`),
+        in a folder the coverage measured code of -- files of its kind, of which no test ran a line
+        (`untested`) -- and no test ran any code under: no test runs that folder's code, so neither
+        this file's, which only that code, or a change elsewhere in the diff, can reach (which
+        selects its own tests). Flagged (`uncovered`), and the tests importing the folder's code or
+        naming the file run, as for an untested file -- not every test above it. A file with
+        functions no recording measured (built without coverage) is not: what runs it is unknown."""
+        nonlocal tree
+        new = old_root is not None and _read(old_root, path) is None  # (a graph synced since has its functions)
+        if ((spans.get(path) and not new) or posixpath.dirname(path) != scope or scope in measured_set()
+                or not _may_be_untested(path)):
+            return False
+        if tree is None:
+            tree = untested_files(graph, project)
+        ext = posixpath.splitext(path)[1]
+        cold = [f for f in tree if posixpath.dirname(f) == scope and posixpath.splitext(f)[1] == ext]
+        if not ext or not cold:
+            return False
+        for f in cold + [path]:
+            sel.add(live_importers(f), f"imports {f}, in {scope}/, which no test runs")
+        select_users(path, changed.get(path, ()))
+        if path in modules:
+            flag_untested(path)
+        elif path not in sel.uncovered:
+            sel.uncovered.append(path)
+        return True
 
     named_in: dict[str, str] | None = None
     source_texts: dict[str, str] | None = None  # the other Python files, for flag_untested
@@ -4683,8 +4764,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             files |= set(listed.by_file) if listed is not None else set()
             files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
             named_in = {f: _read(source_root, f) or "" for f in sorted(files) if f.endswith(".py")}
-        base = posixpath.basename(path)
-        hits = [f for f, text in named_in.items() if base in text]
+        hits = [f for f, text in named_in.items() if names_file(text, path)]
         below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
         files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
                              if any(not d or p.startswith(d + "/") for d in below)}
@@ -4695,7 +4775,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if source_texts is None:
             source_texts = {f: _read(source_root, f) or "" for f in sorted(set(spans) | set(modules))
                             if f.endswith(".py") and f not in named_in}
-        readers = [f for f, text in source_texts.items() if f != path and base in text and measured(f)]
+        readers = [f for f, text in source_texts.items() if f != path and names_file(text, path) and measured(f)]
         for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())], 500):
             for tids in graph.ro_query(
                     f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
@@ -4754,6 +4834,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                      listed, project)
             found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
                      if live(r) and _runnable(r, listed)]
+            if not found and cold_folder(path, scope):
+                return True
             if found:
                 sel.add(found, f"{path} changed")
                 if scope in measured_set():
@@ -5021,6 +5103,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if untested(path):  # measured, and no test ran it: code no test runs
                     flag_untested(path)
+                    select_users(path, ranges)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                 elif not untested(path) and not _is_doc(path):  # no importer: its folder's tests, or all at the top
@@ -5036,6 +5119,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 importing = live_importers(path)
                 if untested(path):  # measured, and no test ran it (a script): code no test runs
                     flag_untested(path)
+                    select_users(path, ranges)
                     sel.add(importing, f"imports {path}, which no coverage run measured")
                     continue
                 if importing:
@@ -5086,6 +5170,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     continue
                 # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")
+                if untested(path):  # declarations of code no test runs: the code using them
+                    select_users(path, ranges)
                 header_at = None  # the file's load-time code is selected for, once
                 break
         if header_at is not None:  # the same, for the code a function's header runs at import
@@ -5376,6 +5462,42 @@ _RUNNER_CONFIG = re.compile(r"\.config\.[cm]?[jt]sx?$")
 # the runner as it starts (a conftest, though its import is measured), or by the build and the tools
 # that set the tests up -- never "no test runs it" (#1240)
 _LOADED_UNMEASURED = {"conftest.py", "sitecustomize.py", "usercustomize.py", "setup.py", "noxfile.py"}
+
+
+def _may_be_untested(path: str) -> bool:
+    """Not a file run where coverage doesn't see it (`_LOADED_UNMEASURED`), nor a dependency
+    manifest or a runner's config: such a file is never "code no test runs"."""
+    base = posixpath.basename(path)
+    return base not in _LOADED_UNMEASURED and not _DEPENDENCY_NAME.search(base) and not _RUNNER_CONFIG.search(base)
+
+
+_PATH_CHAR = re.compile(r"[\w.\-/]")
+
+
+def names_file(text: str, path: str) -> bool:
+    """Whether `text` names the repository file `path`: by its name alone (`open("schema.py")`,
+    `HERE / "schema.py"`), or by a path ending in it, relative or from the repository's root
+    (`tools/schema.py`, `../tools/schema.py`). Not by another file's path that only shares its
+    name: `graph/src/effects/mod.rs` does not name `graph/src/index/vector/mod.rs`, nor
+    `xschema.py` `schema.py`."""
+    base = posixpath.basename(path)
+    folder = "/" + posixpath.dirname(path) + "/"
+    i = text.find(base) if base else -1
+    while i >= 0:
+        end = i + len(base)
+        after = text[end:end + 2]  # (a full stop ending a sentence is not part of a name)
+        if not after or not (after[0].isalnum() or after[0] in "_-" or (after[0] == "." and after[1:].isalnum())):
+            j = i
+            while j > 0 and _PATH_CHAR.match(text[j - 1]):
+                j -= 1
+            before = text[j:i]
+            if not before or before.endswith("/"):
+                while before.startswith(("./", "../", "/")):
+                    before = before[before.index("/") + 1:]
+                if not before or folder.endswith("/" + before):
+                    return True
+        i = text.find(base, i + 1)
+    return False
 
 
 def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
