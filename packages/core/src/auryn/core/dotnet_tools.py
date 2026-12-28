@@ -840,8 +840,11 @@ def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str, near: str =
 _PROJECT_FILES = (".csproj", ".vbproj", ".fsproj")
 _MSBUILD_FILES = _PROJECT_FILES + (".props", ".targets")
 _ROSLYN_COMPONENT = re.compile(r"<IsRoslynComponent>\s*true\s*</IsRoslynComponent>", re.I)
-_PACKED_AS_ANALYZER = re.compile(r"""PackagePath\s*=\s*["']analyzers[/\\]""", re.I)
-_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*>", re.I | re.S)
+_PACKED_AS_ANALYZER = re.compile(r"""PackagePath\s*(?:=\s*["']|>\s*)analyzers[/\\]""", re.I)
+# a reference, its metadata as attributes or as child elements
+_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*?(?:/>|>.*?</ProjectReference\s*>)", re.I | re.S)
+_AS_ANALYZER = re.compile(r"""OutputItemType\s*(?:=\s*["']|>\s*)Analyzer\b""", re.I)
+_XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 _INCLUDE = re.compile(r"""\bInclude\s*=\s*["']([^"']+)["']""", re.I)
 _COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"'*?$;]+)["']""", re.I)
 
@@ -859,10 +862,10 @@ def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
     for p in paths:
         if not p.endswith(_MSBUILD_FILES):
             continue
-        text = read(p) or ""
+        text = _XML_COMMENT.sub("", read(p) or "")  # a commented-out marker says nothing
         texts[p] = text
         for ref in _ANALYZER_REFERENCE.findall(text):
-            if re.search(r"""OutputItemType\s*=\s*["']Analyzer["']""", ref, re.I) and (inc := _INCLUDE.search(ref)):
+            if _AS_ANALYZER.search(ref) and (inc := _INCLUDE.search(ref)):
                 as_analyzer.add(posixpath.basename(inc.group(1).replace("\\", "/")).lower())
     found, linked = set(), set()
     for p in projects:

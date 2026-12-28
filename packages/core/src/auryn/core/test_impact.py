@@ -4444,7 +4444,10 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
     (dotnet_tools.build_time_files): code the compiler runs, so no test's coverage names it, though
     it changes what every project using it compiles to. Each forces the whole suite, as a build
     file does. Path -> why."""
-    if not repo or not any(p.endswith(_DOTNET_SOURCES) for p in changed):
+    # and the old paths of those the diff deletes or moves away (one a generator no longer compiles)
+    gone = [m.group(1) for m in re.finditer(r"^--- a/(.+?)\t?$", sides.diff if sides else "", re.M)]
+    paths = list(dict.fromkeys([*changed, *gone]))
+    if not repo or not any(p.endswith(_DOTNET_SOURCES) for p in paths):
         return {}
     from auryn.core import dotnet_tools
     files = _repo_files(repo, sides.new if sides else None)
@@ -4454,7 +4457,7 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
     found, linked = dotnet_tools.build_time_files(files, lambda f: _read(source_root, f))
     if not found:
         return {}
-    return {p: "a build-time code generator/analyzer" for p in changed if p.endswith(_DOTNET_SOURCES)
+    return {p: "a build-time code generator/analyzer" for p in paths if p.endswith(_DOTNET_SOURCES)
             and dotnet_tools.build_time_project(p, found, projects, linked)}
 
 
