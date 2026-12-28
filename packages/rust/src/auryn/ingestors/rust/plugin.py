@@ -42,7 +42,7 @@ def _analyzer_tag() -> str:
     if os.environ.get("AURYN_RUST_ANALYZER"):
         return tag
     home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
-    return f"{tag} rustup={folder_stamp(home / 'update-hash')}"
+    return f"{tag} rustup={folder_stamp(home / 'update-hashes')}"
 
 register_git_language(
     GitLanguage(

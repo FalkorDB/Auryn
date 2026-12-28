@@ -136,3 +136,21 @@ def test_another_deep_engine_re_parses_a_deep_graph_only(falkordb_connection, tm
         assert_graphs_equal(gutted, dump(shallow), "python (fast graph, another deep engine)")
     finally:
         drop(synced, full, shallow)
+
+
+def test_a_fast_only_sync_keeps_a_deep_graph_and_a_faulty_version_reads_as_another():
+    class Lang:
+        language = "x"
+        parser_version = staticmethod(lambda: "new")
+        deep_parser_version = staticmethod(lambda: "deep-new")
+
+    assert parser_version.stale(Lang, ("deep", None, None), deep_runs=False) is False  # a pre-stamp deep graph
+    assert parser_version.stale(Lang, ("deep", "new", "deep-old"), deep_runs=True) is True
+    assert parser_version.stale(Lang, ("fast", "old", None), deep_runs=False) is True
+
+    class Faulty(Lang):
+        @staticmethod
+        def parser_version():
+            raise RuntimeError("broken metadata")
+
+    assert parser_version.stale(Faulty, ("fast", "new", None)) is True

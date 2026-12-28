@@ -24,6 +24,7 @@ The cost to a no-op sync is the versions themselves: package metadata, read once
 
 from __future__ import annotations
 
+import logging
 import functools
 import hashlib
 import os
@@ -34,6 +35,8 @@ import sys
 from collections.abc import Callable, Iterable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 PARSE_VERSION = "_parse_version"
 DEEP_PARSE_VERSION = "_deep_parse_version"
@@ -147,14 +150,21 @@ def stale(lang, row: tuple | None, deep_runs: bool = True) -> bool:
     """Whether `lang`'s subgraph (its Project `row`: depth, _parse_version, _deep_parse_version) was
     made by another parser than the one installed. No row: nothing was made yet. A language that
     declares no version is never stale. Another deep engine counts only when a deep pass will run
-    (`deep_runs`): a sync without one would only replace a deep graph with a fast one."""
+    (`deep_runs`): a sync without one would only replace a deep graph with a fast one, so a deep graph
+    waits for the next deep sync. A version that can't be read counts as another: a full re-parse."""
     if row is None:
         return False
     depth, fast_v, deep_v = row
+    if depth == "deep" and not deep_runs:
+        return False
     fast, deep = getattr(lang, "parser_version", None), getattr(lang, "deep_parser_version", None)
-    if fast is not None and fast_v != fast():
+    try:
+        if fast is not None and fast_v != fast():
+            return True
+        return deep is not None and depth == "deep" and deep_v != deep()
+    except Exception:  # noqa: BLE001 -- one language's fault mustn't stop the ingest
+        log.warning("Could not read the parser version of %s", getattr(lang, "language", lang), exc_info=True)
         return True
-    return deep_runs and deep is not None and depth == "deep" and deep_v != deep()
 
 
 def forget_commits(writer, project_ids: list[str]) -> None:
@@ -177,7 +187,7 @@ def no_delta(stats) -> bool:
         "edges_removed"))
 
 
-def standalone(writer, language: str, project_id: str, run: Callable[[], object]):
+def standalone(writer, language: str, project_id: str, run: Callable[[], object], deep_runs: bool = True):
     """The same check and stamps around a language's own sync entry point, which core ingest doesn't
     wrap (`auryn git-sync csharp`, the viewer's sync): returns `run()`'s stats. A graph only this entry
     point made has its fast stamp too, so a deep graph from it isn't taken for stale."""
@@ -191,7 +201,7 @@ def standalone(writer, language: str, project_id: str, run: Callable[[], object]
                                {"id": project_id}).result_set
     except Exception:  # noqa: BLE001 -- no graph yet: nothing was made
         rows = []
-    reparsed = bool(rows) and stale(lang, tuple(rows[0]))
+    reparsed = bool(rows) and stale(lang, tuple(rows[0]), deep_runs)
     if reparsed:
         forget_commits(writer, [project_id])
     # read before the run: the parser that made the graph, even if an upgrade lands while it runs

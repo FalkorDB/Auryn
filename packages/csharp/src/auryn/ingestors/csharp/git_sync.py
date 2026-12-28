@@ -142,7 +142,8 @@ def sync(
     from auryn.core import parser_version
 
     return parser_version.standalone(writer, "csharp", project_id(config.project_name, config.solution_name),
-                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root, engine))
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root, engine),
+                                     deep_runs=engine == "roslyn")
 
 
 def sync_at(
@@ -403,7 +404,7 @@ def cache_version() -> str:
     re-parses a graph already at the indexed commit."""
     from auryn.core.parser_version import installed
 
-    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}-c{installed('auryn-core')}"
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}-c{installed('auryn-core')}-t{installed('tree-sitter')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:
