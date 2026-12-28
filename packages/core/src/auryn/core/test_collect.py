@@ -2502,10 +2502,12 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
                                  f"{_tail(whole.stdout + whole.stderr)}")
             unnamed_all: list[str] = []
             every = dotnet_tools.parse_listing(whole.stdout, unnamed_all)
+            rows, rows_all = dotnet_tools.listing_rows(res.stdout), dotnet_tools.listing_rows(whole.stdout)
             # a test the query left out that has no class of its own (a DisplayName): any class may be cut
             blind = len(unnamed_all) > len(unnamed) - before
             for cls, methods in classes.items():
-                if blind or every.get(cls, set()) - methods:
+                # by rows: a query may take some of a theory's rows (a trait on a data row)
+                if blind or every.get(cls, set()) - methods or rows_all[cls] != rows[cls]:
                     if rid := dotnet_tools.test_id(index, cls, near):
                         sliced.add(rid)
         for cls, methods in sorted(classes.items()):
@@ -2579,7 +2581,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
-        excused = static.excused(rid, outcomes) if outcomes is not None else set()
+        # (in a class the query cuts in two, a row it left out may be the one a source attribute skips)
+        excused = static.excused(rid, outcomes) if outcomes is not None and rid not in sliced else set()
         whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
         return k, rid, cov, outcomes, code, text, secs, whole
 
@@ -2612,7 +2615,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
-                excused |= static.excused(rid, outcomes)
+                excused |= static.excused(rid, outcomes) if rid not in sliced else set()
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)

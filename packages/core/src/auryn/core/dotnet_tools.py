@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -200,6 +201,19 @@ def parse_listing(text: str, unnamed: list[str] | None = None) -> dict[str, set[
                 unnamed.append(line.strip())
             continue
         out.setdefault(got[0], set()).add(got[1])
+    return out
+
+
+def listing_rows(text: str) -> Counter:
+    """How many tests (a theory's data rows each) `--list-tests` lists per class."""
+    out: Counter = Counter()
+    for line in text.splitlines():
+        line = _ANSI.sub("", line).rstrip("\r")
+        if line.lstrip().startswith(("Test discovery summary", "Test run summary")):
+            break
+        if line.startswith("  ") and not line.startswith("   ") and line.strip() and not _SUMMARY_LINE.match(line):
+            if got := test_name(line):
+                out[got[0]] += 1
     return out
 
 

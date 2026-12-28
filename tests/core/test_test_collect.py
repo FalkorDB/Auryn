@@ -2385,6 +2385,9 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
     report.write_text('<testsuites><testsuite name="t"><testcase name="N.ATest.One"')  # cut short
     assert dotnet_tools.read_junit(str(report)) is None
+    # rows per class: a query may take some rows of a theory, which the method sets can't show
+    assert dotnet_tools.listing_rows("  N.ATest.One(x: 1)\n  N.ATest.One(x: 2)\n  N.BTest.Two\n  adds\n") == {
+        "N.ATest": 2, "N.BTest": 1}
     # a test named otherwise (a DisplayName) has no class: set aside, the rest still parse
     unnamed: list[str] = []
     assert dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n",
