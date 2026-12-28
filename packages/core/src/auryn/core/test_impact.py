@@ -2006,22 +2006,79 @@ def read_coverage_file(path: str, paths: _RepoPaths, files: dict[str, bool] | No
                 if rel and m.group(4) != "0":
                     out[rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
     elif kind == "lcov":
-        rel = None
-        for line in text.splitlines():
-            if line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
-            elif line.startswith("DA:") and rel:
-                parts = line[3:].split(",")
-                if files is not None and len(parts) >= 2 and parts[1].strip() != "-":
-                    files[rel] = files.get(rel, False) or parts[1].strip() != "0"
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
-                    try:
-                        out[rel].add(int(parts[0]))
-                    except ValueError:  # a malformed DA line: skip it, the record's other lines still count
-                        pass
-            elif line.startswith("end_of_record"):
-                rel = None
+        for _tn, rel, lines in _lcov_records(text.splitlines(), paths, files):
+            out[rel] |= lines
     return {k: v for k, v in out.items() if v}
+
+
+# v8-to-istanbul's stand-in function for a file the run never loaded (c8 --all, Vitest's
+# coverage.all): the record's lines are not executions -- the lines a `c8 ignore` comment covers
+# come out as hit, in every test's report
+_LCOV_UNLOADED = "(empty-report)"
+# the sources V8's coverage measures (c8, Vitest's default), whose reports count the line declaring a
+# function as run when its module loads; elsewhere (Python's nested `def`) that line runs in its
+# enclosing function, which is left to own it
+_V8_SOURCE = re.compile(r"\.(?:[cm]?[jt]sx?|vue|svelte)$")
+
+
+def _lcov_records(lines, paths: _RepoPaths, files: dict[str, bool] | None = None):
+    """(test name, repo-relative path, executed lines) for each record of an LCOV file with any line
+    executed. A file outside the repository is dropped, and so is a file the run never loaded
+    (`_LCOV_UNLOADED`). In a JavaScript/TypeScript file (`_V8_SOURCE`), the line a function that never
+    ran starts on is not executed either, unless a function that ran starts there too: V8's coverage
+    (c8, Vitest) counts the line declaring a function as run when its module loads, which would
+    credit every function of an imported module to the test (as istanbul_lines leaves out).
+    `files` (read_coverage_file's) gets each file a record measured (a DA line with a count), and
+    whether a line of it ran: one the run never loaded ran none."""
+    tn, rel, hit, unloaded, counted = "", None, set(), False, False
+    starts: dict[str, list[int]] = {}  # function name -> the lines its functions start on, in order
+    ran: dict[int, bool] = {}    # a line functions start on -> whether any of them ran
+
+    def record():
+        if not rel:
+            return None
+        lines_hit = {ln for ln in hit if ran.get(ln, True)} if not unloaded else set()
+        if files is not None and counted:
+            files[rel] = files.get(rel, False) or bool(lines_hit)
+        return (tn, rel, lines_hit) if lines_hit else None
+
+    for line in lines:
+        line = line.rstrip("\n")
+        if line.startswith("TN:"):
+            tn = line[3:].strip()
+        elif line.startswith("SF:"):
+            rel, hit, unloaded, counted = paths.rel(line[3:].strip()), set(), False, False
+            starts, ran = {}, {}
+        elif line.startswith("FN:"):
+            # FN:<start>,<name>, or LCOV 2's FN:<start>,<end>,<name>
+            start, _, rest = line[3:].partition(",")
+            end, _, after = rest.partition(",")
+            name = after if after and end.strip().isdigit() else rest  # (a name may hold commas)
+            if start.strip().isdigit() and rel and _V8_SOURCE.search(rel):
+                starts.setdefault(name.strip(), []).append(int(start))
+        elif line.startswith("FNDA:"):
+            count, _, name = line[5:].partition(",")
+            name, count = name.strip(), count.strip()
+            if name == _LCOV_UNLOADED and count in ("0", "-"):
+                unloaded = True
+            if starts.get(name):  # (two functions of one name: their FNDA lines come in FN's order)
+                ln = starts[name].pop(0)
+                ran[ln] = ran.get(ln, False) or count not in ("0", "-", "")
+        elif line.startswith("DA:") and rel:
+            parts = line[3:].split(",")
+            counted = counted or (len(parts) >= 2 and parts[1].strip() != "-")
+            if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
+                try:
+                    hit.add(int(parts[0]))
+                except ValueError:  # a malformed DA line: skip it, the record's other lines still count
+                    pass
+        elif line.startswith("end_of_record"):
+            if (got := record()) is not None:
+                yield got
+            tn, rel, hit, unloaded, counted = "", None, set(), False, False  # each record names its own test
+            starts, ran = {}, {}
+    if (got := record()) is not None:  # a last record without its end_of_record
+        yield got
 
 
 def _cobertura_lines(path: str, paths: _RepoPaths, files: dict[str, bool] | None = None) -> dict[str, set[int]]:
@@ -2106,21 +2163,29 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
     say nothing about which test ran what."""
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    tn, rel, unnamed = "", None, 0
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    unnamed = 0
+
+    def named(fh):
+        """The file's lines, streamed, counting the records without a test name and registering
+        every test named: one whose records ran nothing in the repository still ran (it replaces
+        the coverage a re-import had of it)."""
+        nonlocal unnamed
+        tn = ""
         for line in fh:
-            line = line.rstrip("\n")
             if line.startswith("TN:"):
                 tn = line[3:].strip()
             elif line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
                 unnamed += not tn
-            elif line.startswith("DA:") and rel and tn:
-                parts = line[3:].split(",")
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
-                    out[tn][rel].add(int(parts[0]))
+                if tn:
+                    out[tn]  # noqa: B018 -- registered, though nothing of it may count
             elif line.startswith("end_of_record"):
-                tn, rel = "", None  # each record names its own test
+                tn = ""
+            yield line
+
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for name, rel, hit in _lcov_records(named(fh), paths):
+            if name:
+                out[name][rel] |= hit
     if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
         raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}

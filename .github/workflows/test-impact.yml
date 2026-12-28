@@ -2,8 +2,9 @@ name: PR tests (Auryn-selected)
 
 # Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request (and in
 # the merge queue) `select-tests` selects, `run-tests` runs them -- on one runner, or split across
-# four when there are many (every test when Auryn can't decide, except the Docker/.NET/server tests
-# excluded below) -- and `selected-tests`, the required check, passes when they all did. The
+# up to four when their expected time is long (every test, on four, when Auryn can't decide, except
+# the Docker/.NET/server tests excluded below) -- and `selected-tests`, the required check, passes
+# when they all did (none run, and it passes, when nothing was affected). The
 # `full suite` workflow (tests.yml) runs the whole suite, those included, on every commit landing
 # on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
@@ -189,11 +190,11 @@ jobs:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           # {test id: seconds}: each test's time as main's coverage recording measured it
           DURATIONS: ${{ steps.auryn.outputs.durations-file }}
-          # In place or on a runner: a few tests run in place here (no ~40 s runner start-up) only when
-          # the bench measures nothing (or runs no stages: off PRs, the merge queue) -- the tests are then
-          # the critical path. When it measures
-          # something, bench is the slowest gate and starts only once this job ends, so even a few
-          # tests go to one runner of their own and this job ends right after the selection.
+          # In place or on a runner: tests that fit one runner run in place here (no ~20 s runner
+          # start-up) only when the bench measures nothing (or runs no stages: off PRs, the merge
+          # queue) -- the tests are then the critical path. When it measures something, bench is the
+          # slowest gate and starts only once this job ends, so even a few tests go to one runner of
+          # their own and this job ends right after the selection.
           IN_PLACE: ${{ github.event_name != 'pull_request' || steps.bench.outputs.stages == '[]' }}
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
@@ -259,9 +260,9 @@ jobs:
             exit 1
           fi
 
-  # The tests selected, when not run in place: on as many runners as their expected run time
-  # (main's timings) makes fastest, at most four, split by file and balanced by time
-  # (.github/scripts/shard_tests.py).
+  # The tests selected, when not run in place: one runner, and another only for each ~5 minutes of
+  # expected test time (main's timings), at most four (the whole suite: four), split by file and
+  # balanced by time (.github/scripts/shard_tests.py).
   run-tests:
     needs: test-impact
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none' && needs.test-impact.outputs.shards != '[]'

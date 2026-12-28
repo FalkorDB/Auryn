@@ -10,7 +10,10 @@ detected from build files:
     `[tool.pytest.ini_options]` in pyproject.toml, `[tool:pytest]`, tox's `[pytest]`) or a top-level
     `conftest.py`: one run with `--cov-context=test`;
   * go -- every `go.mod` (a module): each package's test binary is built once with coverage, then
-    each test runs alone (`-test.run '^Name$'`), in parallel;
+    each test runs alone (`-test.run '^Name$'`), in parallel. A process the test starts from its own
+    test binary (a TestMain that runs main()) writes its coverage to $GOCOVERDIR as it exits, and
+    that counts as the test's; one it kills first leaves the test unrecorded. A skipped test is
+    unmeasured;
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
     once with `-C instrument-coverage` (in their own target folder), each test runs alone
     (`--exact`), and its profile is exported as LCOV;
@@ -506,7 +509,7 @@ _stopping = threading.Event()
 
 
 def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
-        pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess:
+        pass_fds: tuple[int, ...] = (), executable: str | None = None) -> subprocess.CompletedProcess:
     """Run `cmd` to the end; its output read from files, not pipes. A process the command leaves
     running (a server or a worker pool a test started) keeps any pipe it inherited open, and
     reading a pipe to its end would wait for that process too -- for ever, if it never exits.
@@ -519,7 +522,7 @@ def _sh(cmd: list[str] | str, cwd: str, env: dict, timeout: int | None = None,
     with tempfile.TemporaryFile("w+", errors="replace") as out, tempfile.TemporaryFile("w+", errors="replace") as err:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 text=True, shell=isinstance(cmd, str), pass_fds=pass_fds,
-                                start_new_session=os.name != "nt")
+                                executable=executable, start_new_session=os.name != "nt")
         try:  # from here on the command is ours to stop, an interrupt included
             with _running_lock:
                 _running.add(proc)
@@ -1463,6 +1466,19 @@ def _go_passed(name: str, output: str) -> bool:
     return re.search(rf"^[ \t]*--- PASS: {re.escape(name)} ", output, re.M) is not None
 
 
+def _go_skipped(name: str, output: str) -> bool:
+    """Whether a `-test.v` run reports test `name` skipped: `t.Skip` (`--- SKIP: Name`), or a test
+    every leaf subtest of which skipped (go reports the test, and a group whose cases all skipped,
+    as `--- PASS`), as a suite whose every case skips here does."""
+    n = re.escape(name)
+    if re.search(rf"^[ \t]*--- SKIP: {n} ", output, re.M):
+        return True
+    subs = {m.group(2): m.group(1)
+            for m in re.finditer(rf"^[ \t]*--- (PASS|FAIL|SKIP): ({n}/\S+) ", output, re.M)}
+    leaves = [o for sub, o in subs.items() if not any(other.startswith(sub + "/") for other in subs)]
+    return bool(leaves) and all(o == "SKIP" for o in leaves)
+
+
 def _go_exec_name(import_path: str) -> str:
     """The name go gives a package's test binary: the import path's last element, or the one
     before it when the last is a major version, v2 or later, as go's isVersionElement has it
@@ -1471,6 +1487,59 @@ def _go_exec_name(import_path: str) -> str:
     if len(parts) > 1 and re.fullmatch(r"v([2-9]|[1-9][0-9]+)", parts[-1]):
         return parts[-2]
     return parts[-1]
+
+
+def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
+    """A script that stands for a package's test binary as the name it runs under (its argv[0], which
+    is what `os.Args[0]` re-execs use): a test that starts its own binary again as the program under
+    test (`exec.Command(os.Args[0], ...)` with a TestMain that runs main()) goes through it, which
+    writes the process id to `tally` and execs the binary in place, under the script's name again (so
+    a process that child starts the same way is counted too). Such a child is the coverage-built test
+    binary, so it writes its coverage to $GOCOVERDIR when it exits -- unless it is killed, which
+    `tally` tells apart. One per test (tests run side by side), in `folder`, under the binary's own
+    name. None where there is no POSIX shell (Windows)."""
+    if os.name == "nt":
+        return None
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, os.path.basename(binary))
+    bash = shutil.which("bash")
+    # bash's `exec -a` keeps argv[0]. A plain sh's exec can't, so a process the child starts the same
+    # way is not counted: there, each start is marked `?` (see _go_started), and the test counts as
+    # one whose children's coverage is incomplete
+    run = f'exec -a "$0" {shlex.quote(binary)} "$@"' if bash else f'exec {shlex.quote(binary)} "$@"'
+    mark = "$$" if bash else "?"
+    with open(path, "w") as f:
+        f.write(f"#!{bash or '/bin/sh'}\necho {mark} >> {shlex.quote(tally)}\n{run}\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _go_started(tally: str) -> set[str]:
+    """The ids of the processes the relauncher started; `?` (no bash: a start whose own re-execs go
+    uncounted) never matches a process that wrote counters, so the test is unrecorded."""
+    try:
+        with open(tally) as f:
+            return {ln.strip() for ln in f if ln.strip()}
+    except OSError:
+        return set()
+
+
+def _go_child_profile(go: list[str], covdir: str, out_file: str, cwd: str, env: dict) -> tuple[set[str], str | None, bool]:
+    """What processes a test started wrote to its $GOCOVERDIR (a coverage-built binary writes there
+    as it exits, `covcounters.<hash>.<pid>.<time>`): (the ids of the processes that wrote counters,
+    the merged profile in the coverprofile text format or None, whether it could be read)."""
+    pids = {n.split(".")[2] for n in os.listdir(covdir) if n.startswith("covcounters.") and n.count(".") >= 3}
+    if not pids:
+        return pids, None, True
+    res = _sh(go + ["tool", "covdata", "textfmt", f"-i={covdir}", f"-o={out_file}"], cwd, env)
+    # counters without their meta-data convert to an empty profile (the `mode:` line alone)
+    ok = res.returncode == 0 and os.path.exists(out_file) and _has_blocks(out_file)
+    return pids, (out_file if ok else None), ok
+
+
+def _has_blocks(profile: str) -> bool:
+    with open(profile, errors="replace") as f:
+        return any(ln.strip() and not ln.startswith("mode:") for ln in f)
 
 
 def _go_arg(pkg: str) -> str:
@@ -1506,32 +1575,54 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
 
+        index = {job: i for i, job in enumerate(jobs)}
+
         def one(job):
             pkg, name = job
-            prof = os.path.join(tmp, f"{re.sub(r'\W', '_', pkg)}.{name}.cov")
+            # its own folder: two packages whose names differ only in what \W folds (a-b, a_b)
+            # with a test of the same name must not share a relauncher or a profile
+            base = os.path.join(tmp, f"t{index[job]}", f"{re.sub(r'\W', '_', pkg)}.{name}")
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            prof, covdir, tally = base + ".cov", base + ".covdir", base + ".started"
+            os.makedirs(covdir, exist_ok=True)
+            # a process the test starts from a coverage-built binary (its own test binary started
+            # again as the program under test) writes its coverage there as it exits
+            env = _env(r, {"GOCOVERDIR": covdir})
+            relaunch = _go_relauncher(bins[pkg], tally, base + ".bin")
             start = time.monotonic()
             try:
-                res = _sh([bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
-                           f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), _env(r), r.timeout)
+                res = _sh([relaunch or bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
+                           f"-test.coverprofile={prof}"], os.path.join(cwd, pkg), env, r.timeout,
+                          executable=bins[pkg])
                 ok = res.returncode == 0
                 # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
                 passed = ok and _go_passed(name, res.stdout)
+                skipped = ok and _go_skipped(name, res.stdout)
                 # ...and none of its subtests skipped: then every part of it ran (for _Untested)
-                whole = passed and re.search(r"^[ \t]*--- SKIP: ", res.stdout, re.M) is None
+                whole = passed and not skipped and re.search(r"^[ \t]*--- SKIP: ", res.stdout, re.M) is None
             except subprocess.TimeoutExpired:
-                ok = passed = whole = False
-            return f"{pkg}::{name}", prof, ok, time.monotonic() - start if passed else None, whole
+                ok = passed = skipped = whole = False
+            secs = time.monotonic() - start if passed and not skipped else None
+            started = _go_started(tally)
+            exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
+            # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
+            # are no better: what it ran is unknown
+            lost = bool(started - exited) or not readable
+            return f"{pkg}::{name}", prof, ok, secs, child, lost, skipped, whole and not lost
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
         measured: dict[str, float] = {}
         zero = _Untested()
-        for rid, prof, ok, secs, whole in _parallel(one, jobs, r.jobs, log):
+        for rid, prof, ok, secs, child, lost, skipped, whole in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
             seen: dict[str, bool] | None = None
             if os.path.exists(prof):
                 seen = {}
                 cov = test_impact.read_coverage_file(prof, paths, seen)
+                if child:  # what the processes it started ran is the test's too
+                    for p, ls in test_impact.read_coverage_file(child, paths, seen).items():
+                        cov.setdefault(p, set()).update(ls)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
                 if secs is not None:  # its own run of the package's test binary, passed
                     measured[full] = secs
@@ -1542,6 +1633,12 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
+            if lost:  # with a profile of its own or not (one that ran out of time)
+                out.unrecorded.append(full)
+            # skipped here (`t.Skip`: a flag, a platform, a missing service): what it tests never
+            # ran, and it may run in a CI job that has them -- it runs on every change until a
+            # recording sees it run
+            (out.unmeasured if skipped else out.measured).append(full)
         if len(jobs) < len(ids):  # a package whose test binary didn't build: its tests ran nothing
             zero.add(None)
         zero.into(out, r, r.root)

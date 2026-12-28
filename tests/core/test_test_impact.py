@@ -1312,6 +1312,52 @@ def test_ids_the_runner_does_not_list_are_left_out(graph, tmp_path):
                                                  ["pkg/tests/test_lib.py::TestShapes::test_perimeter"])
 
 
+def test_lcov_drops_files_the_run_never_loaded(tmp_path):
+    """c8 --all (v8-to-istanbul) reports every file the run never loaded under one stand-in function,
+    `(empty-report)`, never run; the lines a `c8 ignore` comment covers still come out as hit. Those
+    are no executions: the file is dropped, from one test's file and from a per-test LCOV file."""
+    (tmp_path / "src").mkdir()
+    for name in ("used.js", "unused.js"):
+        (tmp_path / "src" / name).write_text("x\n" * 20)
+    report = (f"TN:{{t}}\nSF:{tmp_path}/src/unused.js\nFN:1,(empty-report)\nFNF:1\nFNH:0\n"
+              "FNDA:0,(empty-report)\nDA:1,0\nDA:7,1\nDA:8,1\nLF:3\nLH:2\nend_of_record\n"
+              f"TN:{{t}}\nSF:{tmp_path}/src/used.js\nFN:2,f\nFNDA:1,f\nDA:2,1\nDA:3,1\nDA:4,0\nend_of_record\n")
+    one = tmp_path / "one.info"
+    one.write_text(report.format(t=""))
+    assert test_impact.read_coverage_file(str(one), test_impact._RepoPaths(str(tmp_path))) == {"src/used.js": {2, 3}}
+    named = tmp_path / "named.info"
+    named.write_text(report.format(t="t1") + report.format(t="t2").removesuffix("end_of_record\n"))
+    assert test_impact.read_lcov_tests(str(named), str(tmp_path)) == {
+        "t1": {"src/used.js": {2, 3}}, "t2": {"src/used.js": {2, 3}}}  # (t2's record has no end_of_record)
+    # a test that loaded none of the repository's files still ran: it is there, with nothing
+    only = tmp_path / "only.info"
+    only.write_text(report.format(t="t3").split("TN:t3\nSF:" + str(tmp_path) + "/src/used.js")[0])
+    assert test_impact.read_lcov_tests(str(only), str(tmp_path)) == {"t3": {}}
+
+
+def test_lcov_the_line_declaring_a_function_that_never_ran_is_not_run(tmp_path):
+    """V8's coverage (c8) counts the line declaring a function as run when its module loads: a test
+    that never called `mul` doesn't run it. A line where a function that ran starts too still
+    counts, and two functions of one name are told apart by their order."""
+    (tmp_path / "lib.js").write_text("x\n" * 20)
+    f = tmp_path / "c8.info"
+    f.write_text(f"TN:\nSF:{tmp_path}/lib.js\nFN:1,add\nFN:4,mul\nFN:7,print\nFN:9,print\nFN:12,a\nFN:12,b\n"
+                 "FNDA:1,add\nFNDA:0,mul\nFNDA:0,print\nFNDA:3,print\nFNDA:0,a\nFNDA:1,b\n"
+                 "DA:1,1\nDA:2,1\nDA:4,1\nDA:5,0\nDA:7,1\nDA:8,0\nDA:9,1\nDA:10,3\nDA:12,1\nDA:15,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {
+        "lib.js": {1, 2, 9, 10, 12, 15}}
+    # a name holding a comma (and LCOV 2's end line): matched whole
+    g = tmp_path / "comma.info"
+    g.write_text(f"SF:{tmp_path}/lib.js\nFN:1,3,a,b\nFN:4,b\nFNDA:1,a,b\nFNDA:0,b\nDA:1,1\nDA:4,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(g), test_impact._RepoPaths(str(tmp_path))) == {"lib.js": {1}}
+    # Python: a nested `def` line runs in its enclosing function, whether or not the nested one ran
+    (tmp_path / "lib.py").write_text("x\n" * 20)
+    h = tmp_path / "py.info"
+    h.write_text(f"SF:{tmp_path}/lib.py\nFN:1,outer\nFN:2,inner\nFNDA:1,outer\nFNDA:0,inner\nDA:1,1\nDA:2,1\nDA:3,0\n"
+                 "DA:4,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(h), test_impact._RepoPaths(str(tmp_path))) == {"lib.py": {1, 2, 4}}
+
+
 def test_one_lcov_file_with_test_names(tmp_path):
     (tmp_path / "a.py").write_text("x\n" * 9)
     f = tmp_path / "all.info"
