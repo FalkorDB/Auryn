@@ -1764,6 +1764,25 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
 
 
 @_POSIX_ONLY
+def test_jest_that_records_no_coverage_at_all_is_an_error(tmp_path):
+    """Every file passed and none recorded a line (jest-light-runner: Jest's coverage never reaches
+    the tests): not ingested, with the way out named. A failed file's empty coverage doesn't count."""
+    blank = _FAKE_JEST.replace('"coverage": {src: {\n            "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}',
+                               '"coverage": {src: {"path": src, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}}}')
+    assert blank != _FAKE_JEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": blank})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    with pytest.raises(ValueError, match="recorded no coverage for any of them.*Jest without its coverage"):
+        test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    # only the failing file ran: its empty coverage is no sign of a setup that records nothing
+    runner.want, runner.subset = (lambda rid: rid == "src/b.test.js"), True
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
+
+
+@_POSIX_ONLY
 def test_jest_an_exit_the_files_dont_explain_is_an_error(tmp_path):
     """Every file passed but jest exited non-zero (a globalTeardown that threw): not ingested."""
     exit_line = 'sys.exit(1 if any(t.endswith("b.test.js") for t in run) else 0)'

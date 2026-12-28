@@ -475,7 +475,22 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+`__tests__/`). A Jest run that records no coverage for any test file that passed stops the recording
+with an error. That is a setup where Jest's coverage doesn't reach the tests: a custom `runner`
+(`jest-light-runner` runs native ESM without Jest's instrumentation) or a `transform` that skips
+babel-jest. **Jest without its coverage:** record each test file under c8 (Node's own V8 coverage,
+written as LCOV) with a command runner:
+
+```toml
+[[runner]]
+name = "jest"
+kind = "command"
+list = "npx jest --listTests | sed \"s|^$(pwd -P)/||\""   # repository-relative test files
+run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
+format = "lcov"
+```
+
+**Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
 the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
 engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
 test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of

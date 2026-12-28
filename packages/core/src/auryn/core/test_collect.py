@@ -1818,6 +1818,14 @@ module.exports = AurynReporter;
 """
 
 
+_JEST_NO_COVERAGE = (
+    "jest ran {n} test files that passed and recorded no coverage for any of them: Jest's coverage "
+    "doesn't reach the tests in this setup -- a custom `runner` (jest-light-runner runs native ESM "
+    "without Jest's instrumentation), or a `transform` that skips babel-jest. Record each test file "
+    "under c8 instead (Node's own V8 coverage, as LCOV) with a command runner in .auryn/tests.toml: "
+    "see \"Jest without its coverage\" in https://github.com/FalkorDB/Auryn/blob/main/docs/cli.md")
+
+
 def _js_tests(paths: list[str], repo_root: str, cwd: str) -> list[str]:
     """Test files a runner listed (absolute, or relative to its folder) -> repository-relative paths."""
     out = []
@@ -1892,6 +1900,11 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if missing:
             raise ValueError(f"jest reported no outcome for {len(missing)} of the {len(ids)} test files it listed "
                              f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
+        passed = [rid for rid in ids if not got[rid]["failed"]]
+        if passed and not any(got[rid]["lines"] for rid in passed):
+            # every file ran and none recorded a line: Jest's coverage doesn't reach the tests here,
+            # and a graph built from this would select nothing for any change
+            raise ValueError(_JEST_NO_COVERAGE.format(n=len(passed)))
         failed = 0
         for rid in ids:
             out.coverage[rid] = got[rid]["lines"]
