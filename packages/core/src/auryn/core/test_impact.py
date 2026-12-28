@@ -2833,56 +2833,6 @@ def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
     return all(lo + k in inert or _IMPORT.match(x) for k, x in enumerate(lines))
 
 
-# C, C++, CUDA and Objective-C: `#include` / `#import` directives (a header name in <> or "", or a
-# macro naming one). code_changes collects the hunks that change only these (`imports`).
-_C_FAMILY = (".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".ipp", ".inl", ".tpp",
-             ".cu", ".cuh", ".m", ".mm")
-_C_INCLUDE = re.compile(r"[ \t]*#[ \t]*(include|include_next|import)\b")
-_C_DIGIT_SEPARATOR = re.compile(r"(?<![\w.'])\.?\d[\w.']*$")  # a number literal ends just before
-_C_TOKEN = re.compile(r'//|/\*|R"([^()\\\s"]{0,16})\(|"|\'|\n')
-
-
-def _c_include_lines(text: str) -> set[int]:
-    """The 1-based lines of `text` that are include directives: a line that starts one, outside a
-    comment, a string or a raw string, and not continuing the line before (a `\\` at its end)."""
-    text = text.replace("\r\n", "\n")  # a `\\` before CRLF continues the line too
-    starts = {1}  # lines that start in code
-    line, pos = 1, 0
-    while (m := _C_TOKEN.search(text, pos)) is not None:
-        tok = m.group(0)
-        if tok == "\n":
-            line += 1
-            if not text.endswith("\\", 0, m.start()):
-                starts.add(line)
-            pos = m.end()
-            continue
-        if tok == "//":  # to the line's end (a `\\` there carries it on: the next line is no start)
-            end = m.end()
-            while (nl := text.find("\n", end)) >= 0 and text.endswith("\\", 0, nl):
-                line += 1
-                end = nl + 1
-            pos = len(text) if nl < 0 else nl
-            continue
-        if tok == "/*":
-            end = text.find("*/", m.end())
-            end = len(text) if end < 0 else end + 2
-        elif tok == "'" and _C_DIGIT_SEPARATOR.search(text, 0, m.start()) and text[m.end():m.end() + 1].isalnum():
-            pos = m.end()  # a digit separator (1'000, 0x1'F): no quote
-            continue
-        elif tok in ('"', "'"):  # to the closing quote, past escapes; never past the line
-            k = m.end()
-            while k < len(text) and text[k] not in (tok, "\n"):
-                k += 2 if text[k] == "\\" else 1
-            end = min(k + 1, len(text)) if k < len(text) and text[k] == tok else k
-        else:  # R"x( ... )x"
-            end = text.find(")" + m.group(1) + '"', m.end())
-            end = len(text) if end < 0 else end + len(m.group(1)) + 2
-        line += text.count("\n", m.end(), end)
-        pos = end
-    lines = text.split("\n")
-    return {n for n in starts if n <= len(lines) and _C_INCLUDE.match(lines[n - 1])}
-
-
 # Import statements that end at a `;` and may span lines: Rust `use a::{b, c};`, Java `import`,
 # C# `using X;` (a using *statement*, `using (...)`/`using var`, lives in a function body).
 _STATEMENT_IMPORT = {
@@ -4017,19 +3967,15 @@ def _cython_docstring_lines(text: str) -> set[int]:
     return out
 
 
-def code_changes(diff_text: str, read_old, read_new, docs: set[str] | None = None,
-                 imports: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, list[tuple[int, int]]]:
+def code_changes(diff_text: str, read_old, read_new,
+                 docs: set[str] | None = None) -> dict[str, list[tuple[int, int]]]:
     """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
     lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
     sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
     file's text before / after the change (None if absent). Deleted files keep their full-span range.
 
     `docs`, when given, collects the files where a changed line that is not blank is inert (a
-    docstring, a comment), code beside it or not: what tests checking the documentation need.
-
-    `imports`, when given, collects the kept ranges of C-family files whose changed lines, removed
-    and added, are all `#include` directives (or inert): what select_tests may leave out beside a
-    changed function, as it does Python's imports."""
+    docstring, a comment), code beside it or not: what tests checking the documentation need."""
     from auryn.core.impact import _FULL_SPAN, diff_header_path
 
     keep: dict[str, list[tuple[int, int]]] = {}
@@ -4067,23 +4013,10 @@ def code_changes(diff_text: str, read_old, read_new, docs: set[str] | None = Non
             return any(not _inert_line(path or "", t, first + k) for k, t in enumerate(texts))
         return any(first + k not in lines for k in range(len(texts)))
 
-    include_of: dict[tuple[str, str], set[int]] = {}
-
-    def includes_only(side: str, path: str, at: list[int], texts: list[str]) -> bool:
-        """Every changed line of one side (at its own number) is an include directive or inert."""
-        if (side, path) not in include_of:
-            include_of[(side, path)] = _c_include_lines((read_old if side == "old" else read_new)(path) or "")
-        lines, inert_set = include_of[(side, path)], inert(side, path) or set()
-        return all(n in lines or n in inert_set or not t.strip() for n, t in zip(at, texts))
-
     def flush():
         if hunk is None:
             return
         a, c, d, removed, added = hunk[:5]
-        if (imports is not None and new_path and old_path and new_path.lower().endswith(_C_FAMILY)
-                and (removed or added) and includes_only("old", old_path, hunk[8], removed)
-                and includes_only("new", new_path, hunk[9], added)):
-            imports.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
         if docs is not None and (touches_docs("old", old_path, hunk[8], removed)
                                  or touches_docs("new", new_path, hunk[9], added)):
             docs.add(new_path or old_path)  # a deleted file's documentation went too
@@ -4723,8 +4656,7 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
-                 cases: bool = False, repo: str | None = None, sides=None,
-                 imports: dict[str, list[tuple[int, int]]] | None = None) -> Selection:
+                 cases: bool = False, repo: str | None = None, sides=None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -4745,9 +4677,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     test is selected whole, as before.
 
     `repo`, the folder the diff was taken in, and `sides`, what it asked for (impact.DiffSides): with
-    both, the graph's lines are moved to the diff's new side first (see _on_new_side). `imports`:
-    code_changes' ranges of C-family files that change only `#include` lines -- without it, no C
-    include counts as an import."""
+    both, the graph's lines are moved to the diff's new side first (see _on_new_side)."""
     import fnmatch
 
     sel = Selection()
@@ -4868,12 +4798,6 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
                     {"ids": rows}).result_set:
                 sel.add([r for r in tids[0] or () if live(r)], f"run code naming {path}, which no test runs")
-
-    def only_imports(path: str, lo: int, hi: int) -> bool:
-        """Lines lo..hi only import (inert lines aside): judged on the diff's both sides for C."""
-        if path.lower().endswith(_C_FAMILY):
-            return any(a <= lo and hi <= b for a, b in (imports or {}).get(path, ()))
-        return _only_imports(source_root, path, lo, hi)
 
     def live(rid: str) -> bool:
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
@@ -5172,7 +5096,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
             # (a range of only comments now held code before -- code_changes kept it -- so it stays)
             outside = [(lo, hi) for lo, hi in not_own(outside) if not (
-                touches and only_imports(path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
+                touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
             if path in removed_outside and not outside:  # removed, by its old line (see _on_new_side)
@@ -5298,7 +5222,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if _only_comments(source_root, path, lo, hi):
                     continue
                 # imports a change to this file's functions needs: those functions' tests are selected
-                if file_changed and only_imports(path, lo, hi):
+                if file_changed and _only_imports(source_root, path, lo, hi):
                     continue
                 # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")
