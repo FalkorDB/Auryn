@@ -633,20 +633,29 @@ def read_junit(path: str) -> Outcomes | None:
 _SKIP_DIRS = {"node_modules", "obj"}  # (and hidden folders: .git, .vs)
 
 
+def _app_framework(path: str) -> str | None:
+    """The target framework an application's `*.runtimeconfig.json` names (`runtimeOptions.tfm`)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            tfm = json.load(f).get("runtimeOptions", {}).get("tfm")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tfm if isinstance(tfm, str) else None
+
+
 def app_folders(root: str, framework: str | None = None) -> list[str]:
     """The output folders of every application the repository builds, a test project's or not: those
     under a project's `bin/` holding a `*.runtimeconfig.json` (`bin/Debug/net8.0/`), of `framework`
-    when it is named. A test may start one as a process of its own (a server, a second version of
-    a service), which then runs the repository's code from that folder's copies of its assemblies."""
+    when it is named (the file's own `tfm`; one that names none is kept). A test may start one as a
+    process of its own (a server, a second version of a service), which then runs the repository's
+    code from that folder's copies of its assemblies."""
     out: set[str] = set()
     for here, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
         if "bin" in dirs and any(f.endswith((".csproj", ".vbproj", ".fsproj")) for f in files):
-            bin_dir = os.path.join(here, "bin")
-            for sub, _, names in os.walk(bin_dir):
-                # (the framework anywhere below bin/: bin/Debug/net8.0/linux-x64/publish/)
-                if any(n.endswith(".runtimeconfig.json") for n in names) and (
-                        framework is None or framework in os.path.relpath(sub, bin_dir).split(os.sep)):
+            for sub, _, names in os.walk(os.path.join(here, "bin")):
+                configs = [os.path.join(sub, n) for n in names if n.endswith(".runtimeconfig.json")]
+                if configs and (framework is None or any(_app_framework(c) in (framework, None) for c in configs)):
                     out.add(sub)
             dirs.remove("bin")
     return sorted(out)

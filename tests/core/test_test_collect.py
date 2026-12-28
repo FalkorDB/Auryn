@@ -3067,12 +3067,16 @@ public class SlicedTest
 
 
 def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
-    for f in ("packages/Server/Server.csproj", "packages/Server/bin/Debug/net8.0/Server.runtimeconfig.json",
-              "src/Svc/Svc.csproj", "src/Svc/bin/Release/net8.0/linux-x64/publish/Svc.runtimeconfig.json",
-              "src/Svc/bin/Release/net9.0/Svc.runtimeconfig.json", "src/Lib/Lib.csproj", "src/Lib/bin/Debug/net8.0/Lib.dll",
-              "node_modules/X/X.csproj", "node_modules/X/bin/Debug/net8.0/X.runtimeconfig.json"):
+    """Every application's output folder below a project's bin/, of the framework its runtimeconfig names."""
+    cfg = lambda tfm: '{"runtimeOptions": {"tfm": "%s"}}' % tfm
+    for f, text in (("packages/Server/Server.csproj", ""), ("packages/Server/bin/Debug/net8.0/Server.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/Svc.csproj", ""), ("src/Svc/bin/Release/net8.0/linux-x64/publish/Svc.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/bin/Release/net9.0/Svc.runtimeconfig.json", cfg("net9.0")),
+                    ("src/Flat/Flat.csproj", ""), ("src/Flat/bin/Debug/Flat.runtimeconfig.json", cfg("net8.0")),  # no framework folder
+                    ("src/Lib/Lib.csproj", ""), ("src/Lib/bin/Debug/net8.0/Lib.dll", ""),
+                    ("node_modules/X/X.csproj", ""), ("node_modules/X/bin/Debug/net8.0/X.runtimeconfig.json", cfg("net8.0"))):
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / f).write_text("")
+        (tmp_path / f).write_text(text)
     rel = lambda fw: sorted(os.path.relpath(p, tmp_path).replace(os.sep, "/") for p in dotnet_tools.app_folders(str(tmp_path), fw))
-    assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
-    assert len(rel(None)) == 3  # every framework; a library's folder (no runtimeconfig) is none
+    assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
+    assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
