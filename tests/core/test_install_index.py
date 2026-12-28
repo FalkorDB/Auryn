@@ -1273,6 +1273,7 @@ def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
                                FalkorDB=lambda path, **options: SimpleNamespace(path=path, connection=None))
 
     monkeypatch.setattr(plugins, "ensure_importable", importable)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: True)  # no falkordblite here
     monkeypatch.setattr(embedded_watchdog, "watch", lambda *args: None)  # no server starts here: none to stop
 
     assert graph_client.open_embedded("store.db").path == "store.db"

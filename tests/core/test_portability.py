@@ -99,8 +99,14 @@ def test_embedded_store_upgrade_backs_up_redis_store(tmp_path):
     backup = tmp_path / "store.db.pre-falkordblite-1.0.0.backup"
     assert graph_client._backup_embedded_store(str(db)) == str(backup)
     assert backup.read_bytes() == db.read_bytes() == b"REDIS0011"
+    # a restart before the backend saved (still Redis-format): the backup of these bytes is kept
+    assert graph_client._backup_embedded_store(str(db)) == str(backup)
+    assert backup.read_bytes() == b"REDIS0011"
+    # a backup of other bytes is never overwritten
+    db.write_bytes(b"REDIS0012")
     with pytest.raises(FileExistsError, match="already exists"):
         graph_client._backup_embedded_store(str(db))
+    assert backup.read_bytes() == b"REDIS0011"
 
 
 def test_failed_backup_is_not_published(tmp_path, monkeypatch):

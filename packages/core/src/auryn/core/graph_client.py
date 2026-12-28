@@ -609,7 +609,13 @@ _EMBEDDED_START_TIMEOUT_S = 600
 
 
 def _backup_embedded_store(db_path: str) -> str | None:
-    """Back up a Redis-format store before the Valkey backend converts it."""
+    """Back up a Redis-format store before the Valkey backend converts it.
+
+    The backend converts the store only when it saves, so until then a restart (a retry after a
+    failed start, or a new client on the same store) finds the store still Redis-format and its
+    backup already there. A backup with the store's exact bytes is that backup and is kept; any
+    other backup is not overwritten."""
+    import filecmp
     import shutil
     import tempfile
 
@@ -620,6 +626,8 @@ def _backup_embedded_store(db_path: str) -> str | None:
             return None
     backup = f"{db_path}.pre-falkordblite-1.0.0.backup"
     if os.path.exists(backup):
+        if filecmp.cmp(db_path, backup, shallow=False):
+            return backup
         raise FileExistsError(
             f"Cannot back up {db_path}: {backup} already exists. Move the existing backup aside "
             "before starting the Valkey backend."
