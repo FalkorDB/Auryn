@@ -297,6 +297,10 @@ def test_head_is_none_only_while_there_is_no_commit(tmp_path):
     commit = repo.index.commit("first commit").hexsha
     assert WorkingTreeSource(root).head() == commit
 
+    (root / ".git" / repo.head.reference.path).write_bytes(repo.head.commit.tree.hexsha.encode() + b"\n")  # a tree
+    with pytest.raises(ValueError, match="not a commit"):
+        WorkingTreeSource(root).head()
+
     (root / ".git" / repo.head.reference.path).write_text("not a commit id\n")  # a damaged branch
     with pytest.raises(git.GitCommandError):
         WorkingTreeSource(root).head()
