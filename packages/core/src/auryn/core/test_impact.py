@@ -5918,10 +5918,18 @@ def _enclosing_types(text: str | None, ranges: Iterable[tuple[int, int]], most: 
             for k in range(n - 1, max(n - 1 - most, -1), -1):
                 line = lines[k] if k != n - 1 else ""
                 depth += line.count("}") - line.count("{")
-                if depth < 0:  # the block this line is in opens here
-                    if m := _TYPE_HEAD.search(line):
+                if depth < 0:  # the block this line is in opens here: its header may start lines above
+                    head = line
+                    for j in range(k - 1, max(k - 6, -1), -1):  # (`pub struct Slot<T>` / `where ...` / `{`)
+                        if _TYPE_HEAD.search(head) or lines[j].rstrip().endswith((";", "}", "{")):
+                            break
+                        head = lines[j] + " " + head
+                    if m := _TYPE_HEAD.search(head):
                         out.add(m.group(1))
-                    break
+                        break
+                    if re.search(r"\bfn\b|\)\s*(?:->[^{]*)?\{?\s*$", head):  # a function's body: no type's field
+                        break
+                    depth = 0  # a block inside the type (a variant's fields): go on out
     return out
 
 

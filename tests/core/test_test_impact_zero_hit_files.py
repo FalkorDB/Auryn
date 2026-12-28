@@ -465,3 +465,14 @@ def test_an_unclosed_raw_string_reads_in_linear_time():
 def test_a_word_in_a_comment_is_not_a_use():
     text = '/// Written as a copy\nlet w = Written::default(); // Written\nlet s = "# Written";'
     assert test_impact._without_comments(text, "a.rs") == ' \nlet w = Written::default();  \nlet s = "# Written";'
+
+
+@pytest.mark.parametrize("text, line, names", [
+    ("pub enum Mode {\n    A = 1,\n}\n", 2, {"Mode"}),
+    ("pub struct Slot\n{\n    pub at: u32,\n}\n", 3, {"Slot"}),  # the brace on a line of its own
+    ("pub struct S<T>\nwhere\n    T: Copy,\n{\n    pub at: T,\n}\n", 5, {"S"}),
+    ("pub enum Mode {\n    A {\n        at: u32,\n    },\n}\n", 3, {"Mode"}),  # a variant's fields
+    ("impl S {\n    fn f(&self) -> u32 {\n        let x = 1;\n    }\n}\n", 3, set()),  # a function's body
+])
+def test_the_enum_or_struct_a_line_is_in(text, line, names):
+    assert test_impact._enclosing_types(text, [(line, line)]) == names
