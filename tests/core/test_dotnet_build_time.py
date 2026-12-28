@@ -29,6 +29,15 @@ FILES = {
                           "<OutputItemType>Analyzer</OutputItemType></ProjectReference></ItemGroup></Project>",
     "src/Old/Old.csproj": "<Project><!-- <IsRoslynComponent>true</IsRoslynComponent> --></Project>",
     "src/Old/O.cs": "class O {}\n",
+    # a marker with attributes; linked sources as a list and as a pattern
+    "src/Cond/Cond.csproj": "<Project><PropertyGroup><IsRoslynComponent Condition=\"'$(X)' == ''\">true"
+                            "</IsRoslynComponent></PropertyGroup><ItemGroup>"
+                            "<Compile Include=\"..\\Common\\One.cs;..\\Common\\Two.cs\" />"
+                            "<Compile Include=\"..\\Glob\\**\\*.cs\" /></ItemGroup></Project>",
+    "src/Cond/K.cs": "class K {}\n",
+    "src/Common/One.cs": "class One {}\n",
+    "src/Common/Two.cs": "class Two {}\n",
+    "src/Glob/deep/G.cs": "class G {}\n",
     # an ordinary library, and a project nested in a generator's folder
     "src/Lib/Lib.csproj": "<Project><ItemGroup><ProjectReference Include=\"..\\Gen\\Gen.csproj\" /></ItemGroup></Project>",
     "src/Lib/Calc.cs": "class Calc {}\n",
@@ -44,6 +53,8 @@ def _repo(tmp_path):
         f.write_text(text)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"],
+                   check=True)
     return str(tmp_path)
 
 
@@ -51,12 +62,13 @@ def test_build_time_projects_by_their_own_word_an_analyzer_reference_or_their_pa
     root = _repo(tmp_path)
     found, linked = dotnet_tools.build_time_files(sorted(FILES), lambda p: FILES.get(p))
     assert found == {"src/Gen/Gen.csproj", "src/Lint/Lint.csproj", "src/Pack/Pack.csproj", "src/Child/Child.csproj",
-                     "src/Ref/Ref.csproj"}
-    assert linked == {"src/Shared/Names.cs"}
+                     "src/Ref/Ref.csproj", "src/Cond/Cond.csproj"}
+    assert linked == {"src/Shared/Names.cs", "src/Common/One.cs", "src/Common/Two.cs", "src/Glob/deep/G.cs"}
     changed = {p: [(1, 1)] for p in FILES if p.endswith(".cs")}
     got = test_impact._build_time_changes(changed, root, root, impact.DiffSides("", None, None, False))
     assert set(got) == {"src/Gen/Emit.cs", "src/Shared/Names.cs", "src/Lint/Rule.cs", "src/Pack/A.cs", "src/Child/C.cs",
-                        "src/Ref/R.cs"}
+                        "src/Ref/R.cs", "src/Cond/K.cs", "src/Common/One.cs", "src/Common/Two.cs",
+                        "src/Glob/deep/G.cs"}
     assert set(got.values()) == {"a build-time code generator/analyzer"}
     # the ordinary library and the project nested in the generator's folder are compiled as usual
 
@@ -69,6 +81,19 @@ def test_no_dotnet_change_or_no_repository_looks_no_further(tmp_path):
 
 def test_a_source_moved_out_of_a_generator_counts_by_its_old_path(tmp_path):
     root = _repo(tmp_path)
-    diff = "diff --git a/src/Gen/Emit.cs b/src/Lib/Emit.cs\n--- a/src/Gen/Emit.cs\n+++ b/src/Lib/Emit.cs\n"
-    got = test_impact._build_time_changes({"src/Lib/Emit.cs": [(1, 1)]}, root, root, impact.DiffSides(diff))
-    assert set(got) == {"src/Gen/Emit.cs"}
+    side = lambda diff: impact.DiffSides(diff)  # base HEAD: the old side's projects
+    moved = "diff --git a/src/Gen/Emit.cs b/src/Lib/Emit.cs\n--- a/src/Gen/Emit.cs\n+++ b/src/Lib/Emit.cs\n"
+    assert set(test_impact._build_time_changes({"src/Lib/Emit.cs": [(1, 1)]}, root, root, side(moved))) == {
+        "src/Gen/Emit.cs"}
+    renamed = "diff --git a/src/Gen/Emit.cs b/src/Lib/Emit.cs\nsimilarity index 100%\nrename from src/Gen/Emit.cs\n" \
+              "rename to src/Lib/Emit.cs\n"
+    assert set(test_impact._build_time_changes({}, root, root, side(renamed))) == {"src/Gen/Emit.cs"}
+    # a linked source deleted with its include: the old side's project compiled it
+    (tmp_path / "src/Shared/Names.cs").unlink()
+    (tmp_path / "src/Gen/Gen.csproj").write_text("<Project><PropertyGroup><IsRoslynComponent>true</IsRoslynComponent>"
+                                                 "</PropertyGroup></Project>")
+    deleted = "diff --git a/src/Shared/Names.cs b/src/Shared/Names.cs\n--- a/src/Shared/Names.cs\n+++ /dev/null\n"
+    assert set(test_impact._build_time_changes({}, root, root, side(deleted))) == {"src/Shared/Names.cs"}
+    # a file edited in place that the selection left out (only comments) isn't brought back
+    edited = "diff --git a/src/Gen/Emit.cs b/src/Gen/Emit.cs\n--- a/src/Gen/Emit.cs\n+++ b/src/Gen/Emit.cs\n"
+    assert test_impact._build_time_changes({}, root, root, side(edited)) == {}

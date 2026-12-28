@@ -9,6 +9,7 @@ version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-co
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -839,14 +840,16 @@ def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str, near: str =
 # no coverage names it, yet a change to it changes what every project using it compiles to.
 _PROJECT_FILES = (".csproj", ".vbproj", ".fsproj")
 _MSBUILD_FILES = _PROJECT_FILES + (".props", ".targets")
-_ROSLYN_COMPONENT = re.compile(r"<IsRoslynComponent>\s*true\s*</IsRoslynComponent>", re.I)
+_ROSLYN_COMPONENT = re.compile(r"<IsRoslynComponent\b[^>]*>\s*true\s*</IsRoslynComponent>", re.I)
 _PACKED_AS_ANALYZER = re.compile(r"""PackagePath\s*(?:=\s*["']|>\s*)analyzers[/\\]""", re.I)
 # a reference, its metadata as attributes or as child elements
-_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*?(?:/>|>.*?</ProjectReference\s*>)", re.I | re.S)
+# (its body stops at the next reference: an unclosed one costs one scan, not one per reference after it)
+_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*?(?:/>|>(?:(?!<ProjectReference\b).)*?</ProjectReference\s*>)",
+                                 re.I | re.S)
 _AS_ANALYZER = re.compile(r"""OutputItemType\s*(?:=\s*["']|>\s*)Analyzer\b""", re.I)
 _XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 _INCLUDE = re.compile(r"""\bInclude\s*=\s*["']([^"']+)["']""", re.I)
-_COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"'*?$;]+)["']""", re.I)
+_COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"']+)["']""", re.I)
 
 
 def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
@@ -874,8 +877,16 @@ def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
                 or posixpath.basename(p).lower() in as_analyzer):
             found.add(p)
             here = posixpath.dirname(p)
-            for inc in _COMPILE_LINK.findall(text):
-                linked.add(posixpath.normpath(posixpath.join(here, inc.replace("\\", "/"))))
+            for items in _COMPILE_LINK.findall(text):
+                for inc in items.split(";"):  # a list; a pattern (`../Shared/**/*.cs`) matched to the files
+                    inc = inc.strip().replace("\\", "/")
+                    if not inc or "$(" in inc or "@(" in inc:
+                        continue
+                    target = posixpath.normpath(posixpath.join(here, inc))
+                    if any(ch in inc for ch in "*?"):
+                        linked.update(f for f in paths if fnmatch.fnmatch(f, target))
+                    else:
+                        linked.add(target)
     return found, linked
 
 

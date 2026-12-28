@@ -4439,26 +4439,57 @@ def _repo_files(repo: str, rev: str | None) -> list[str]:
     return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
 
 
+def _moved_away(diff: str) -> list[str]:
+    """The old paths of the files a diff deletes or renames (`--- a/x` then `+++ /dev/null` or
+    another path; `rename from x`, with or without a hunk)."""
+    out, old = [], None
+    for line in diff.splitlines():
+        if line.startswith("rename from "):
+            out.append(line[len("rename from "):])
+        elif line.startswith("--- "):
+            old = line[6:].rstrip("\t") if line.startswith("--- a/") else None
+        elif line.startswith("+++ ") and old is not None:
+            new = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
+            if new != old:
+                out.append(old)
+            old = None
+    return list(dict.fromkeys(out))
+
+
+def _git_reader(repo: str, rev: str):
+    def read(path: str) -> str | None:
+        try:
+            return subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True,
+                                  check=True).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    return read
+
+
 def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[str, str]:
     """The changed .NET sources compiled into a Roslyn source generator or analyzer
     (dotnet_tools.build_time_files): code the compiler runs, so no test's coverage names it, though
     it changes what every project using it compiles to. Each forces the whole suite, as a build
-    file does. Path -> why."""
-    # and the old paths of those the diff deletes or moves away (one a generator no longer compiles)
-    gone = [m.group(1) for m in re.finditer(r"^--- a/(.+?)\t?$", sides.diff if sides else "", re.M)]
-    paths = list(dict.fromkeys([*changed, *gone]))
-    if not repo or not any(p.endswith(_DOTNET_SOURCES) for p in paths):
-        return {}
+    file does. A file the diff deletes or moves away counts by its old path, against the old side's
+    projects (a generator no longer compiling it changes too). Path -> why."""
     from auryn.core import dotnet_tools
-    files = _repo_files(repo, sides.new if sides else None)
-    projects = [f for f in files if f.endswith(dotnet_tools._PROJECT_FILES)]
-    if not projects:
+    gone = [p for p in _moved_away(sides.diff if sides else "") if p.endswith(_DOTNET_SOURCES)]
+    if not repo or not (gone or any(p.endswith(_DOTNET_SOURCES) for p in changed)):
         return {}
-    found, linked = dotnet_tools.build_time_files(files, lambda f: _read(source_root, f))
-    if not found:
-        return {}
-    return {p: "a build-time code generator/analyzer" for p in paths if p.endswith(_DOTNET_SOURCES)
-            and dotnet_tools.build_time_project(p, found, projects, linked)}
+    why = "a build-time code generator/analyzer"
+    out: dict[str, str] = {}
+    for paths, rev, read in ((list(changed), sides.new if sides else None, lambda f: _read(source_root, f)),
+                             (gone, sides.old if sides else None, None)):
+        paths = [p for p in paths if p.endswith(_DOTNET_SOURCES)]
+        if not paths or (read is None and rev is None):
+            continue
+        files = _repo_files(repo, rev)
+        projects = [f for f in files if f.endswith(dotnet_tools._PROJECT_FILES)]
+        if not projects:
+            continue
+        found, linked = dotnet_tools.build_time_files(files, read or _git_reader(repo, rev))
+        out.update({p: why for p in paths if found and dotnet_tools.build_time_project(p, found, projects, linked)})
+    return out
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
