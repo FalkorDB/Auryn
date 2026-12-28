@@ -182,9 +182,11 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _SUMMARY_LINE = re.compile(r"^  [a-z][a-z ]*: \S")  # the summary's `  duration: 373ms`, `  total: 5`
 
 
-def parse_listing(text: str) -> dict[str, set[str]]:
+def parse_listing(text: str, unnamed: list[str] | None = None) -> dict[str, set[str]]:
     """{class: methods} from `--list-tests`: one display name with its class per indented line,
-    up to the discovery summary."""
+    up to the discovery summary. A test named otherwise (a `DisplayName`, a theory row's
+    `TestDisplayName`) has no class: it goes to `unnamed`. Its class still runs whole when another of
+    its tests is listed, and one listed by none is a class no runner lists, selected on every change."""
     out: dict[str, set[str]] = {}
     for line in text.splitlines():
         line = _ANSI.sub("", line).rstrip("\r")
@@ -193,8 +195,10 @@ def parse_listing(text: str) -> dict[str, set[str]]:
         if not line.startswith("  ") or line.startswith("   ") or not line.strip() or _SUMMARY_LINE.match(line):
             continue
         got = test_name(line)
-        if not got:  # its class unknown, it could never be selected
-            raise ValueError(f"test `{line.strip()}` isn't named Class.Method (a custom DisplayName?): not supported")
+        if not got:
+            if unnamed is not None:
+                unnamed.append(line.strip())
+            continue
         out.setdefault(got[0], set()).add(got[1])
     return out
 

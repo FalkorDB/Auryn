@@ -2385,9 +2385,11 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
     report.write_text('<testsuites><testsuite name="t"><testcase name="N.ATest.One"')  # cut short
     assert dotnet_tools.read_junit(str(report)) is None
-    # a test named otherwise (a DisplayName) has no class: refused, not dropped
-    with pytest.raises(ValueError, match="DisplayName"):
-        dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n")
+    # a test named otherwise (a DisplayName) has no class: set aside, the rest still parse
+    unnamed: list[str] = []
+    assert dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n",
+                                      unnamed) == {"N.ATest": {"One"}}
+    assert unnamed == ["adds two numbers"]
 
 
 def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):

@@ -2405,7 +2405,7 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     apps = [dotnet_tools.evaluate(dotnet, p, cwd, env, r.framework) for p in projects]
     tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
-    listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting
+    listed, work = _dotnet_list(r, out, apps, index, dotnet, env, log)  # before instrumenting
     # every assembly a test project builds, in each application's folder (each needs its symbols),
     # and any other there with symbols beside it: a library referenced as a file may be built from
     # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
@@ -2462,11 +2462,12 @@ def _report_files(path: str) -> list[str]:
 _MTP_ZERO_TESTS = 8  # Microsoft.Testing.Platform's exit code when no test matched
 
 
-def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
+def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict, log=print):
     """The test classes of every application, by runner id, and those to run (`want`)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
     work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
     unplaced: list[str] = []
+    unnamed: list[str] = []  # tests listed without their class (a DisplayName)
     for k, app in enumerate(apps):
         # every test the project has, its own filter aside: one it filters out here (a platform's)
         # may run in another job, so its class is marked to run on every change
@@ -2477,7 +2478,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
                              f"combine with the runner's `query`: put that filter in the query instead")
         res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
-        classes = dotnet_tools.parse_listing(res.stdout)
+        classes = dotnet_tools.parse_listing(res.stdout, unnamed)
         # 8: the platform found no test, as a query can match none of a project's: nothing to run here
         if res.returncode != 0 and not (res.returncode == _MTP_ZERO_TESTS and not classes):
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
@@ -2490,6 +2491,9 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
             listed.setdefault(rid, set()).update(methods)
             if r.want(rid):
                 work.append((k, cls, rid, frozenset(methods)))
+    if unnamed:
+        log(f"  {r.name}: {len(unnamed)} tests listed by a display name without their class (e.g. `{unnamed[0]}`): "
+            f"their classes run whole with their other tests, or count as unlisted")
     if unplaced:  # their tests would never be selected
         raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
                          f"e.g. {unplaced[0]}")
