@@ -4687,13 +4687,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     user_texts: dict[str, str] = {}  # the files tests ran code of, and the tests' own, read once: for select_users
 
-    def select_users(path: str) -> None:
+    def select_users(path: str, macros: bool = True) -> None:
         """What a change to declarations of `path` (a constant, a macro: no line coverage measures
         them, and a compiled language puts them in the code that uses them) may change though no
         line of `path` runs. The tests that ran code of the files importing or including `path`;
         and, by a word match of the names of its constants and macros (a graph may have no imports
         between the files: Rust's `use`), the tests that ran code naming one, and the tests whose
-        own files name one."""
+        own files name one. `macros`: a change outside its functions, where a macro is defined."""
         users: set[str] = set()
         if mid := modules.get(path):
             users |= {f for (m, f) in graph.ro_query(
@@ -4707,11 +4707,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         consts = [d for d in decl_spans.get(path, ()) if not (repo and sides) or d.lo < 0
                   or any(d.lo <= hi and d.hi >= lo for lo, hi in ranges)]
         consts_by_id = {d.id: d.name for d in consts}
-        names = {consts_by_id[i] for (i,) in _rows(
-            graph, "UNWIND $ids AS id MATCH (d:Const {id: id}) RETURN d.id", list(consts_by_id))}
-        names |= {n for (n,) in graph.ro_query(
-            "MATCH (f:File)-[:DEFINES]->(d:Macro) WHERE f.path = $p OR f.file_path = $p "
-            "RETURN DISTINCT d.name", {"p": path}).result_set if n}
+        names = {consts_by_id[i] for (i,) in _rows(  # (a C# `const` is a Field that is_const)
+            graph, "UNWIND $ids AS id MATCH (d:Entity {id: id}) WHERE d:Const OR d.is_const = true RETURN d.id",
+            list(consts_by_id))}
+        if macros:  # the graph's (C's), and by the source (a Rust `macro_rules!`, which the graph lacks)
+            names |= {n for (n,) in graph.ro_query(
+                "MATCH (f:File)-[:DEFINES]->(d:Macro) WHERE f.path = $p OR f.file_path = $p "
+                "RETURN DISTINCT d.name", {"p": path}).result_set if n}
+            names |= {a or b for a, b in _MACRO_DEF.findall(_read(source_root, path) or _read(old_root, path) or "")}
         names = {n.rsplit(".", 1)[-1] for n in names}
         if names:
             if not user_texts:
@@ -5170,6 +5173,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
             sel.add(live_importers(path), f"imports {path}, which changed")
+        if file_changed and untested(path):  # a constant changed beside a function changed (its tests: none)
+            select_users(path, macros=False)
         for (lo, hi), hit in hits.items():
             for s in hit:
                 changed_spans[s.id] = s
@@ -5489,7 +5494,7 @@ _DQ, _SQ, _BQ = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'", r"`(?:\\.|[^`\\]
 _TRIPLE = r'"""(?:\\.|[^\\])*?"""' + "|" + r"'''(?:\\.|[^\\])*?'''"  # a Python docstring, whole
 _CHAR = r"'(?:\\.|[^'\\\n])'"  # a C-like character ('"'), not a string; a Rust lifetime ('a) isn't closed
 # a JavaScript regex ("/"/), where an expression starts -- not a division
-_REGEX = r"(?<=[(,=:\[!&|?{};])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/"
+_REGEX = r"(?<=[(,=:\[!&|?{};])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/"  # (no overlap: linear)
 _C_COMMENTS, _HASH_COMMENT = r"//[^\n]*|/\*.*?\*/", r"#[^\n]*"
 _TOKENS = {
     "c": re.compile("|".join((_C_COMMENTS, _CHAR, _DQ, _BQ)), re.S),
@@ -5497,6 +5502,7 @@ _TOKENS = {
     "hash": re.compile("|".join((_TRIPLE, _DQ, _SQ, _BQ, _HASH_COMMENT)), re.S),
     "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
 }
+_MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
 _TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cu", ".cuh", ".go", ".java",
                                   ".kt", ".kts", ".scala", ".cs", ".swift", ".groovy"), "c"),
                  **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".dart"), "js"),

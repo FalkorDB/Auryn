@@ -43,11 +43,16 @@ FILES = {
             let at = v.len();
             v.insert(at, x);
         }
+
+        #[macro_export]
+        macro_rules! spare {
+            () => { 1 };
+        }
         """),
     "src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n"
                            "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n"),
     "src/cold/native.rs": "pub fn native() -> u32 {\n    let n = 7;\n    n\n}\n",  # no report has it
-    "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n",
+    "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n    # spare!() too\n",
     # names another file called mod.rs: not one of src/cold/
     "tests/flow/test_b.py": "# see src/effects/mod.rs\ndef test_b():\n    assert DEPTH\n",
 }
@@ -184,6 +189,25 @@ def test_a_constant_a_test_names_selects_that_test(graph, project):
     sel = _tests_for(root, base, head)
     assert not sel["run_all"], sel
     assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py", "src/checks.rs"}, sel
+
+
+def test_a_constant_changed_with_a_function_beside_it_selects_the_tests_naming_it(graph, project):
+    """One hunk: the function's tests (none) do not stand in for the constant's."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": (  # (lines 1-3: the constant to the function's header)
+        "DEPTH: usize = 2;\n\npub fn search(v: &[u32], x: u32) -> bool {",
+        "DEPTH: usize = 3;\n// searched to DEPTH\npub fn search(v: &[u32], x: u32) -> bool  {")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
+    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py", "src/checks.rs"}, sel
+
+
+def test_a_macro_of_a_file_no_test_ran_selects_the_tests_naming_it(graph, project):
+    """A Rust `macro_rules!` (no graph node): expanded where it is used, as a constant is."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/insert.rs": ("() => { 1 };", "() => { 2 };")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
 
 
 def test_a_new_file_a_test_names_selects_that_test(graph, project):
