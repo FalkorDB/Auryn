@@ -180,7 +180,7 @@ def record(stage: str, out: str | Path) -> None:
         if stage == "startup":  # the whole hook process is the measurement (run.py)
             env = _recording(_env(tmp / "home", tmp / "work"), cov_dir)
             env["BENCH_COV_STAGE"] = "1"
-            subprocess.run([sys.executable, "-c", run._HOOK_CODE], input=run._HOOK_EVENT, text=True, env=env,
+            subprocess.run([sys.executable, *run._HOOK_ARGS], input=run._HOOK_EVENT, text=True, env=env,
                            cwd=tmp, stdout=subprocess.DEVNULL, check=True)
         else:
             parts = segment(stage)
