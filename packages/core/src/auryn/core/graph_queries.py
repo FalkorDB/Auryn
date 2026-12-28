@@ -543,7 +543,10 @@ def locate_matches(
     size = locate_candidates(limit)
     found = read_past_tests(read(False), classify, limit, size, include_tests=include_tests)
     kept, _hidden, capped = found
-    if kept or capped or not loose_name(q):  # a `q` of only `_` and `-` would match every name
+    # A `q` of only `_` and `-` would match every name; an owned `q` whose last part is only `_` and
+    # `-` (`Store.__`) would match every member of its owner.
+    bare = owned_name(q)
+    if kept or capped or not loose_name(q) or (bare is not None and not loose_name(bare)):
         return found
     return read_past_tests(read(True), classify, limit, size, include_tests=include_tests)
 
@@ -2242,6 +2245,15 @@ def loose_name(name: str) -> str:
     return name.lower().replace("_", "").replace("-", "")
 
 
+def _holds_as_typed(low: str, name: str, qualified: str) -> bool:
+    """name_search's match as typed, on lower-cased values: the name holds `low`, or, for a `low` with
+    an owner in front, the name holds its last part and the qualified name holds `low`. A qualified
+    name that holds a bare `low` (the module `search_and_geocode` of a class `SearchAndGeocode`) is no
+    match as typed."""
+    bare = owned_name(low)
+    return low in name or bool(bare and bare in name and low in qualified)
+
+
 def name_match(q: str, props: dict) -> int:
     """How a `locate` match answers `q`, ignoring case: 0 its name (or the end of its qualified name,
     when `q` has an owner in front), 1 a name starting with `q`, 2 one holding it. A match that holds
@@ -2249,7 +2261,7 @@ def name_match(q: str, props: dict) -> int:
     `SearchAndGeocodeTool` is the same name as `search_and_geocode_tool`."""
     name, low = str(props.get("name") or "").lower(), q.lower()
     qualified = str(props.get("qualified_name") or "").lower()
-    if low not in name and low not in qualified:
+    if not _holds_as_typed(low, name, qualified):
         name, qualified, low = loose_name(name), loose_name(qualified), loose_name(low)
     bare = owned_name(low)
     if name == low or (bare and (qualified == low or qualified.endswith(("." + low, ":" + low)))):

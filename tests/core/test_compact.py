@@ -300,6 +300,31 @@ def test_name_match_leaves_out_separators_only_for_a_name_that_lacks_q(q, name, 
     assert gq.name_match(q, {"name": name}) == match
 
 
+def test_name_match_reads_a_module_holding_q_as_no_match_as_typed():
+    # The module `search_and_geocode` holds the bare lookup, but name_search's typed match never reads
+    # a bare lookup's qualified name: the class is found by the second try and is its exact name.
+    props = {"name": "SearchAndGeocode", "qualified_name": "pkg.search_and_geocode.SearchAndGeocode"}
+    assert gq.name_match("search_and_geocode", props) == 0
+
+
+def test_locate_ranks_the_exact_loose_name_first_when_its_module_holds_q(graph):
+    for i, (name, qualified) in enumerate([("SearchAndGeocodeTool", "pkg.tools.SearchAndGeocodeTool"),
+                                           ("SearchAndGeocode", "pkg.search_and_geocode.SearchAndGeocode")]):
+        graph.query(f"CREATE (:File {{id:'f{i}', path:'src/f{i}.py'}})-[:DEFINES]->"
+                    f"(:Class {{id:'c{i}', name:$name, qualified_name:$qn, line_start:1}})",
+                    {"name": name, "qn": qualified})
+    lines = compact.locate(graph, "search_and_geocode", kind="Class", limit=1).splitlines()
+    assert "1 exact" in lines[0]
+    assert [line for line in lines if line.startswith("  ")] == ["  L1  pkg.search_and_geocode.SearchAndGeocode  Class"]
+
+
+def test_locate_does_not_retry_an_owned_name_whose_last_part_is_only_separators(graph):
+    # `Store.__` left without `_` reads `store.`: every member of Store would match the second try.
+    graph.query("CREATE (:File {id:'f0', path:'src/store.py'})-[:DEFINES]->"
+                "(:Method {id:'m0', name:'save', qualified_name:'pkg.Store.save', line_start:1})")
+    assert compact.locate(graph, "Store.__").startswith("0 symbol(s)")
+
+
 def test_loose_name_keeps_the_qualifying_separators():
     assert gq.loose_name("Geo.search_and::geocode-tool") == "geo.searchand::geocodetool"
 
