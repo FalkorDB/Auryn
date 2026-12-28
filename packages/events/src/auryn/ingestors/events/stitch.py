@@ -14,14 +14,14 @@ call.
 Golden path:
 
     publisher -PUBLISHES_TO-> Topic <-SUBSCRIBES_TO- subscriber
-    publisher -NOTIFIES-> subscriber                              (derived, ADR 0010)
+    publisher -INVOKES {via: "message-bus", topics}-> subscriber   (derived, like the HTTP seam's)
 
 Reads each callable's stored `source` (no file I/O, like auryn-orm). Comments are stripped first (a
 commented-out publish must not mint an edge), only a COMPLETE string literal is accepted as a topic (a
 concatenated `"orders." + tenant` is ignored, not captured as `orders.`), and a multi-topic
 `subscribe(['a','b'])` / `@KafkaListener(topics={'a','b'})` links to EVERY topic. Idempotent +
 order-independent (owns its whole Topic + PUBLISHES_TO/SUBSCRIBES_TO layer and its `message-bus`
-NOTIFIES edges). Heuristic by nature: only a string-literal topic is resolved (a topic held in a
+INVOKES edges). Heuristic by nature: only a string-literal topic is resolved (a topic held in a
 variable/constant is not)."""
 
 from __future__ import annotations
@@ -321,7 +321,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     topics: set[str] = set()
     edges: list[GraphEdge] = []
     n_pub = n_sub = 0
-    # topic -> the (id, label) of every callable that publishes / subscribes to it, for NOTIFIES
+    # topic -> the (id, label) of every callable that publishes / subscribes to it, for INVOKES
     ends = {"PUBLISHES_TO": defaultdict(set), "SUBSCRIBES_TO": defaultdict(set)}
     for cid, clabel, src in callables:
         pubs, subs = _extract(src, go=cid.startswith("go://"))
@@ -336,25 +336,26 @@ def stitch(writer: GraphWriter) -> dict | None:
     if not edges:
         return None
 
-    notifies = _notifies_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"])
+    invokes = _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"])
     writer.setup_schema(_SCHEMA)
     writer.merge_nodes([GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
                         for t in sorted(topics)])
-    writer.merge_edges(edges + notifies)
+    writer.merge_edges(edges + invokes)
     report = {"topics": len(topics), "publishes_edges": n_pub, "subscribes_edges": n_sub,
-              "notifies_edges": len(notifies)}
+              "invokes_edges": len(invokes)}
     logger.info("message-bus stitch: %s", report)
     return report
 
 
-def _notifies_edges(publishers: dict[str, set[tuple[str, str]]],
+def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
                     subscribers: dict[str, set[tuple[str, str]]]) -> list[GraphEdge]:
-    """A direct, traversable `publisher -[:NOTIFIES]-> subscriber` edge for every pair that shares a
-    topic (ADR 0010). The Topic node forms a "V" -- both sides point INTO it -- so a single-direction
-    walk (who_calls, callees, impact_of, trace_entrypoint) stops at the topic. This collapses the V into
-    one edge, the async sibling of the HTTP stitch's INVOKES: a separate type because the publisher
-    never waits on, or depends on, its subscribers, so a dependency walk (impact_of_diff) can leave it
-    out while the reachability walks follow it.
+    """A direct, traversable `publisher -[:INVOKES {via: "message-bus"}]-> subscriber` edge for every
+    pair that shares a topic. The Topic node forms a "V" -- both sides point INTO it -- so a
+    single-direction walk (`related`, `path_between`, traces, impact) stops at the topic. This collapses
+    the V into one edge, as the HTTP and GraphQL seams do with their `INVOKES`. `via` tells it apart:
+    the publisher never waits on, or depends on, its subscribers, so a dependency walk (impact_of_diff)
+    leaves `via: "message-bus"` out (graph_queries.ASYNC_VIA) while the reachability walks follow it.
+    Where an HTTP or GraphQL call also links the pair, those stitches run later and own the one edge.
 
     One edge per pair, `topics` lists every topic they share. A callable that subscribes to its own
     topic gets no self-loop. Built from the same extraction as the raw edges, so it is a pure function
@@ -366,8 +367,8 @@ def _notifies_edges(publishers: dict[str, set[tuple[str, str]]],
                 if pub[0] != sub[0]:
                     shared[(pub, sub)].add(topic)
     return [
-        GraphEdge("NOTIFIES", pub_label, {"id": pub_id}, sub_label, {"id": sub_id},
-                  {"provenance": "message-bus", "topics": sorted(found)})
+        GraphEdge("INVOKES", pub_label, {"id": pub_id}, sub_label, {"id": sub_id},
+                  {"provenance": "message-bus", "via": "message-bus", "topics": sorted(found)})
         for ((pub_id, pub_label), (sub_id, sub_label)), found in sorted(shared.items())
     ]
 
@@ -390,8 +391,8 @@ def _read_callables(writer: GraphWriter):
 def _clear_prior_layer(writer: GraphWriter) -> None:
     """Drop this hook's whole layer so a re-run rebuilds from the current graph (idempotent). Runs
     before the early returns, so the last publish or subscribe removed from the code takes its
-    derived NOTIFIES edges with it."""
+    derived INVOKES edges with it."""
     writer.query("MATCH ()-[r:PUBLISHES_TO]->() DELETE r")
     writer.query("MATCH ()-[r:SUBSCRIBES_TO]->() DELETE r")
-    writer.query("MATCH ()-[r:NOTIFIES]->() WHERE r.provenance = 'message-bus' DELETE r")
+    writer.query("MATCH ()-[r:INVOKES]->() WHERE r.provenance = 'message-bus' DELETE r")
     writer.query("MATCH (n:Topic) DETACH DELETE n")

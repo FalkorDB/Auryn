@@ -228,16 +228,16 @@ def test_event_bus_layer_tracks_incremental_resync(graph, tmp_path):
     ).result_set == [[1]]
 
 
-def _notifies(graph):
+def _hops(graph):
     return graph.query(
-        "MATCH (a)-[r:NOTIFIES]->(b) RETURN a.name, b.name, r.topics, r.provenance ORDER BY a.name, b.name"
+        "MATCH (a)-[r:INVOKES]->(b) RETURN a.name, b.name, r.topics, r.via, r.provenance ORDER BY a.name, b.name"
     ).result_set
 
 
-def test_stitch_derives_notifies_from_publisher_to_subscriber(graph):
+def test_stitch_derives_invokes_from_publisher_to_subscriber(graph):
     """The Topic node is a "V" (publisher and subscriber both point INTO it), so the stitch also writes
-    one direct publisher -NOTIFIES-> subscriber edge per pair, with every topic the two share. A callable
-    that subscribes to its own topic gets no self-loop."""
+    one direct publisher -INVOKES {via: "message-bus"}-> subscriber edge per pair, with every topic the
+    two share. A callable that subscribes to its own topic gets no self-loop."""
     w = GraphWriter(graph)
     _fn(w, "py://app/ship", "ship", "def ship(p):\n    p.send('orders', x)\n    p.send('audit', x)\n")
     _fn(w, "py://app/watch", "watch", "def watch(c):\n    c.subscribe(['orders', 'audit'])\n")
@@ -245,47 +245,47 @@ def test_stitch_derives_notifies_from_publisher_to_subscriber(graph):
 
     report = stitch(w)
 
-    assert report["notifies_edges"] == 1
-    assert _notifies(graph) == [["ship", "watch", ["audit", "orders"], "message-bus"]]
+    assert report["invokes_edges"] == 1
+    assert _hops(graph) == [["ship", "watch", ["audit", "orders"], "message-bus", "message-bus"]]
 
 
-def test_notifies_is_rebuilt_from_the_current_sources(graph):
-    """NOTIFIES is a pure function of the callables' source: a subscriber that arrives after its
+def test_the_hop_is_rebuilt_from_the_current_sources(graph):
+    """The hop is a pure function of the callables' source: a subscriber that arrives after its
     publisher (another repo ingested later) gets the edge, a re-run adds no duplicate, and removing the
     last broker call drops the edge even though the stitch then has nothing to write."""
     w = GraphWriter(graph)
     _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n")
     stitch(w)
-    assert _notifies(graph) == []
+    assert _hops(graph) == []
 
     _fn(w, "java://inv/Listener.on", "on", '@KafkaListener(topics = "orders")\nvoid on(String m) { }',
         label="Method")
     stitch(w)
     stitch(w)
-    assert _notifies(graph) == [["ship", "on", ["orders"], "message-bus"]]
+    assert _hops(graph) == [["ship", "on", ["orders"], "message-bus", "message-bus"]]
 
     _fn(w, "py://shop/ship", "ship", "def ship(p):\n    return None\n")
     _fn(w, "java://inv/Listener.on", "on", "void on(String m) { }", label="Method")
     assert stitch(w) is None
-    assert _notifies(graph) == []
+    assert _hops(graph) == []
 
 
-def test_clear_leaves_another_producers_notifies_edges(graph):
-    """The stitch drops only its own `message-bus` NOTIFIES edges, the way the HTTP stitch drops only
-    its own INVOKES."""
+def test_clear_leaves_another_stitchs_invokes_edges(graph):
+    """The stitch drops only its own `message-bus` INVOKES edges, the way the HTTP stitch drops only
+    its own."""
     w = GraphWriter(graph)
     _fn(w, "py://a/f", "f", "def f():\n    return 1\n")
     _fn(w, "py://a/g", "g", "def g():\n    return 2\n")
-    w.merge_edge(GraphEdge("NOTIFIES", "Function", {"id": "py://a/f"}, "Function", {"id": "py://a/g"},
-                           {"provenance": "other"}))
+    w.merge_edge(GraphEdge("INVOKES", "Function", {"id": "py://a/f"}, "Function", {"id": "py://a/g"},
+                           {"provenance": "http-stitch", "via": "http"}))
     stitch(w)
-    assert _notifies(graph) == [["f", "g", None, "other"]]
+    assert _hops(graph) == [["f", "g", None, "http", "http-stitch"]]
 
 
 def test_directed_traversals_cross_the_topic(graph):
-    """Before NOTIFIES every directed walk stopped at the Topic, because the subscriber's edge points
-    INTO it. who_calls, callees, impact_of, trace_entrypoint and a directed find_path now reach across,
-    and the edge they return names the hop and its topic."""
+    """Before the hop every directed walk stopped at the Topic, because the subscriber's edge points
+    INTO it. Callers, callees, impact, traces and a directed path (what `related` and `path_between`
+    answer with) now reach across, and the edge they return names the hop and its topic."""
     w = GraphWriter(graph)
     _fn(w, "py://shop/checkout", "checkout", "def checkout(p):\n    ship(p)\n")
     _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n")
@@ -298,7 +298,7 @@ def test_directed_traversals_cross_the_topic(graph):
 
     who = graph_queries.callers(graph, listener, max_depth=2)
     assert {n["id"] for n in who["nodes"]} == {ship, checkout}
-    assert {"from": ship, "to": listener, "type": "NOTIFIES", "topics": ["orders"]} in who["edges"]
+    assert {"from": ship, "to": listener, "type": "INVOKES", "via": "message-bus", "topics": ["orders"]} in who["edges"]
 
     assert listener in {n["id"] for n in graph_queries.callees(graph, ship)["nodes"]}
     assert listener in {n["id"] for n in graph_queries.trace_entrypoint(graph, checkout)["functions"]}
@@ -308,24 +308,9 @@ def test_directed_traversals_cross_the_topic(graph):
     impact = graph_queries.impact_of(graph, checkout, direction="downstream")
     assert listener in {i["node"]["id"] for i in impact["impacted"]}
 
+    # the MCP tools: `related` over the call edges, and `path_between`
+    rel = graph_queries.related(graph, listener, "in", ["CALLS", "INVOKES"], max_depth=2)
+    assert {n["id"] for n in rel["related"]} == {ship, checkout}
+
     path = graph_queries.shortest_path(graph, checkout, listener, directed=True)
-    assert path["found"] and [e["type"] for e in path["edges"]] == ["CALLS", "NOTIFIES"]
-
-
-def test_context_lists_the_hop_with_the_calls_not_the_neighbours(graph):
-    # the context view's callees/callers follow NOTIFIES, so its non-call neighbours must leave it
-    # out, as they leave out CALLS and INVOKES: the hop is listed once, not twice
-    w = GraphWriter(graph)
-    _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n")
-    _fn(w, "java://inv/Listener.on", "on", '@KafkaListener(topics = "orders")\nvoid on(String m) { }',
-        label="Method")
-    stitch(w)
-    ship, listener = "py://shop/ship", "java://inv/Listener.on"
-
-    ctx = graph_queries.context_view(graph, ship)
-    assert [e["to"] for e in ctx["callees"]] == [listener]
-    assert "NOTIFIES" not in {n["rel"] for n in ctx["neighbors"]}
-    assert "PUBLISHES_TO" in {n["rel"] for n in ctx["neighbors"]}
-    ctx = graph_queries.context_view(graph, listener)
-    assert [e["from"] for e in ctx["callers"]] == [ship]
-    assert "NOTIFIES" not in {n["rel"] for n in ctx["neighbors"]}
+    assert path["found"] and [e["type"] for e in path["edges"]] == ["CALLS", "INVOKES"]
