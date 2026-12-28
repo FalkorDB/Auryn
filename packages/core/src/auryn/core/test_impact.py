@@ -2865,6 +2865,206 @@ def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
     return all(lo + k in inert or _IMPORT.match(x) for k, x in enumerate(lines))
 
 
+# -- what a changed import binds ---------------------------------------------------------------------
+# A changed import line can rebind names the file's unchanged functions read: those functions changed.
+# Each import statement: its lines and the names it binds; None for names that aren't known (a star
+# import, a namespace `using`, an import run only for what it does at load): every function may read
+# them.
+_JS_IMPORT = re.compile(r"""\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"][^'"]*['"]\s*;?\s*$""")
+_GO_IMPORT = re.compile(r'\s*(?:import\s+)?([\w.]+\s+)?"([^"]*)"\s*$')
+_WORD = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _js_import_names(clause: str) -> set[str] | None:
+    """`a`, `{b, c as d}`, `* as ns`, or `a, {b}`: the names bound."""
+    names: set[str] = set()
+    braced = re.search(r"\{([^}]*)\}", clause)
+    rest = clause[:braced.start()] + clause[braced.end():] if braced else clause
+    for part in (braced.group(1).split(",") if braced else []):
+        part = re.sub(r"^\s*type\s+", "", part).strip()
+        if part:
+            names.add(part.split(" as ")[-1].strip())
+    for part in rest.split(","):
+        part = part.strip()
+        if part.startswith("*"):
+            m = re.match(r"\*\s+as\s+([\w$]+)$", part)
+            if not m:
+                return None
+            names.add(m.group(1))
+        elif part:
+            if not re.fullmatch(r"[\w$]+", part):
+                return None
+            names.add(part)
+    return {n for n in names if _WORD.fullmatch(n)} if names else None
+
+
+def _go_import_names(alias: str | None, path: str) -> set[str] | None:
+    """A Go import's package name: its alias, else the last part of its path (as written: the
+    package clause may differ, so `yaml.v2` and `go-yaml` give their pieces too); None for `.`
+    and `_`."""
+    alias = (alias or "").strip()
+    if alias in (".", "_"):
+        return None
+    if alias:
+        return {alias}
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return None
+    last = parts[-1]
+    if re.fullmatch(r"v\d+", last) and len(parts) > 1:
+        last = parts[-2]
+    return {last} | {w for w in re.split(r"[.\-]", last) if _WORD.fullmatch(w)}
+
+
+def _statement_names(path: str, text: str) -> set[str] | None:
+    """The names a `;`-ended import statement binds (Rust, Java, C#)."""
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S).strip().rstrip(";").strip()
+    if path.endswith(".java"):
+        m = re.fullmatch(r"import\s+(?:static\s+)?([\w.]+?)(\.\*)?", body)
+        return None if not m or m.group(2) else {m.group(1).rsplit(".", 1)[-1]}
+    if path.endswith(".cs"):
+        m = re.fullmatch(r"(?:global\s+)?using\s+(\w+)\s*=\s*[\w.<>,\s]+", body)
+        return {m.group(1)} if m else None  # a namespace's every type, or `using static`
+    m = re.fullmatch(r"(?:pub(?:\([^)]*\))?\s+)?(use|extern\s+crate)\s+(.+)", body, flags=re.S)
+    if not m:
+        return None
+    if m.group(1) != "use":
+        name = m.group(2).split(" as ")[-1].strip()
+        return {name} if _WORD.fullmatch(name) else None
+    names: set[str] = set()
+
+    def walk(tree: str, last: str) -> bool:
+        tree = tree.strip()
+        brace = tree.find("{")
+        if brace < 0:
+            leaf = tree.split(" as ")[-1].strip() if " as " in tree else tree.rsplit("::", 1)[-1].strip()
+            if leaf == "*" or not leaf:
+                return False
+            names.add(last if leaf == "self" else leaf)
+            return True
+        prefix = tree[:brace].rstrip(":").rsplit("::", 1)[-1].strip() or last
+        inner, depth, parts, cur = tree[brace + 1:tree.rfind("}")], 0, [], ""
+        for c in inner:
+            depth += (c == "{") - (c == "}")
+            if c == "," and depth == 0:
+                parts.append(cur)
+                cur = ""
+            else:
+                cur += c
+        parts.append(cur)
+        return all(walk(x, prefix) for x in parts if x.strip())
+    return {n for n in names if _WORD.fullmatch(n)} if walk(m.group(2), "") else None
+
+
+_JS_FAMILY = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+_IMPORT_RULES = (".py", ".pyi", ".rs", ".java", ".cs", ".go", *_JS_FAMILY)
+
+
+def import_statements(path: str, text: str | None) -> list[tuple[int, int, dict[str, str] | None]] | None:
+    """The file's import statements: (first line, last line, what each binds: name -> what it is
+    bound to, or None); None for a file whose imports have no rule here (or that doesn't parse).
+    Python's says what each name is (`from os import sep`); the others', the whole statement."""
+    out = _import_statements(path, text)
+    if out is None or path.endswith((".py", ".pyi")):
+        return out  # type: ignore[return-value]  # (Python's are its own)
+    lines = (text or "").split("\n")
+    return [(lo, hi, None if names is None else {n: " ".join(" ".join(lines[lo - 1:hi]).split()) for n in names})
+            for lo, hi, names in out]
+
+
+def _import_statements(path: str, text: str | None) -> list[tuple[int, int, object]] | None:
+    if text is None:
+        return None
+    lines = text.split("\n")
+    if path.endswith((".py", ".pyi")):
+        import ast
+
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            return None
+        out = []
+        for st in tree.body:
+            if isinstance(st, ast.Import):
+                names: dict[str, str] | None = {a.asname or a.name.split(".")[0]: f"import {a.name}" for a in st.names}
+            elif isinstance(st, ast.ImportFrom):
+                where = "." * st.level + (st.module or "")
+                names = None if any(a.name == "*" for a in st.names) else {
+                    a.asname or a.name: f"from {where} import {a.name}" for a in st.names}
+            else:
+                continue
+            out.append((st.lineno, st.end_lineno or st.lineno, names))
+        return out
+    inert = inert_lines(path, text) or set()
+    if any(path.endswith(k) for k in _STATEMENT_IMPORT):
+        out = []
+        pattern = next(v for k, v in _STATEMENT_IMPORT.items() if path.endswith(k))
+        k = 0
+        while k < len(lines):
+            if k + 1 not in inert and pattern.match(lines[k]):
+                j = k
+                while j < len(lines) and ";" not in lines[j].split("//")[0]:
+                    j += 1
+                if j == len(lines):
+                    break
+                out.append((k + 1, j + 1, _statement_names(path, "\n".join(lines[k:j + 1]))))
+                k = j + 1
+            else:
+                k += 1
+        return out
+    if path.endswith(".go"):
+        out = []
+        for i, ln in enumerate(lines, 1):
+            if i not in inert and (m := _GO_IMPORT.match(ln.split("//")[0])) and _IMPORT.match(ln):
+                out.append((i, i, _go_import_names(m.group(1), m.group(2))))
+        return out
+    if path.endswith(_JS_FAMILY):
+        out = []
+        for i, ln in enumerate(lines, 1):
+            if i in inert or not re.match(r"\s*import\b", ln):
+                continue
+            m = _JS_IMPORT.match(ln.split("//")[0])
+            out.append((i, i, _js_import_names(m.group(1)) if m else None))  # `import 'x'`: for what it runs
+        return out
+    return None
+
+
+def changed_import_names(path: str, new_text: str | None, old_text: str | None, new_lines: set[int],
+                         old_lines: set[int]) -> set[str] | None:
+    """The names the import statements on the changed lines bind, bound differently on the other
+    side (or not at all); None when that isn't known (a star import, a file that doesn't parse).
+    A file whose imports have no rule here binds nothing (its imports stay as they were)."""
+    if not path.endswith(_IMPORT_RULES):
+        return set()
+    maps: list[dict[str, set[str]]] = []
+    names: set[str] = set()
+    for text, touched in ((new_text, new_lines), (old_text, old_lines)):
+        statements = import_statements(path, text) if text is not None else []
+        if statements is None:
+            return None
+        bound: dict[str, set[str]] = defaultdict(set)
+        for lo, hi, binds in statements:
+            hit = any(lo <= k <= hi for k in touched)
+            if binds is None:
+                if hit:
+                    return None
+                continue
+            for n, what in binds.items():
+                bound[n].add(what)
+            if hit:
+                names |= set(binds)
+        maps.append(bound)
+    if new_text is None or old_text is None:  # no other side to compare with
+        return names
+    return {n for n in names if maps[0].get(n) != maps[1].get(n)}
+
+
+def reads_name(text: str, names: set[str]) -> bool:
+    """Whether `text` holds one of `names` as a word."""
+    return bool(names) and re.search(r"(?<![\w$])(" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])",
+                                     text) is not None
+
+
 # Import statements that end at a `;` and may span lines: Rust `use a::{b, c};`, Java `import`,
 # C# `using X;` (a using *statement*, `using (...)`/`using var`, lives in a function body).
 _STATEMENT_IMPORT = {
@@ -4537,6 +4737,42 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+# a line that starts a decorator, an annotation or an attribute of the declaration below it
+_DECORATOR_LINE = re.compile(r"\s*(@|#\[|\[)")
+
+
+def _moved_decorators(changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]], sides, source_root,
+                      skip: set[str]) -> set[str]:
+    """The functions whose decorators a hunk between them and the function moved to another (#1377):
+    a function added just above a decorated one, between its decorator and its `def`, which git
+    pairs with the new function's own decorator -- or one removed from there, giving its decorator to
+    the function below. No line of the function changed, but its header did. On the new side, the
+    code line just above the hunk is a decorator, and the first one below it starts a function."""
+    from auryn.core import impact
+
+    out: set[str] = set()
+    for path, hunks in impact._hunks(sides.diff).items():
+        if path not in changed or path in skip or not spans.get(path):
+            continue
+        text = _read(source_root, path)
+        if text is None:
+            continue
+        lines, inert = text.split("\n"), inert_lines(path, text) or frozenset()
+        starts: dict[int, list[Span]] = defaultdict(list)
+        for sp in spans[path]:
+            starts[sp.lo].append(sp)
+        for h in hunks:
+            above = h.new_start - 1 if h.new_count else h.new_start
+            below = h.new_start + h.new_count if h.new_count else h.new_start + 1
+            while above > 0 and (above in inert or not lines[above - 1].strip()):
+                above -= 1
+            while below <= len(lines) and (below in inert or not lines[below - 1].strip()):
+                below += 1
+            if above > 0 and below in starts and _DECORATOR_LINE.match(lines[above - 1]):
+                out.update(sp.id for sp in starts[below])
+    return out
+
+
 def _lost_tails(changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]], sides, source_root,
                 old_root, skip: set[str]) -> set[str]:
     """The functions that lost their last lines to a hunk just below them, none of whose new lines
@@ -4743,6 +4979,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                                   removed_outside)
         sel.stale_files = sorted(unknown)
         touched |= _lost_tails(changed, spans, sides, source_root, old_root, unknown)
+        touched |= _moved_decorators(changed, spans, sides, source_root, unknown)
         # which of their lines changed isn't known: all of them did, for every rule below (setup, a
         # test's base class, code no test runs), each function as the graph has it
         # (a Go file's build-constraints marker stays: its package's tests run too)
@@ -5007,6 +5244,52 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """Whether file `f` names module `stem` as a word -- or can't be read, so may."""
         text = raw_text(f)
         return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
+
+    import_names_of: dict[str, set[str] | None] = {}
+
+    def import_names(path: str) -> set[str] | None:
+        """What the file's changed import statements bind, on either side (changed_import_names)."""
+        if path not in import_names_of:
+            from auryn.core import impact
+
+            new_lines = {k for r in changed.get(path, ()) if isinstance(r, tuple) for k in range(r[0], r[1] + 1)}
+            old_lines: set[int] = set()
+            old_path = path
+            if sides is not None:  # (by the diff's own hunks: a deletion's anchor is no changed line)
+                old_path = impact._old_paths(sides.diff).get(path, path)
+                hunks = impact._hunks(sides.diff).get(path, ())
+                if hunks:
+                    old_lines = {k for h in hunks for k in range(h.start, h.start + h.count)}
+                    new_lines = {k for h in hunks for k in range(h.new_start, h.new_start + h.new_count)}
+            import_names_of[path] = changed_import_names(path, _read(source_root, path), _read(old_root, old_path),
+                                                         new_lines, old_lines)
+        return import_names_of[path]
+
+    def keeps_import(path: str, file_spans: list[Span] | None) -> bool:
+        """Whether a changed import of `path` is a change to its load-time code: what it binds isn't
+        known (a star import), or code outside every function reads it. Else the functions that read
+        it changed (import_readers), and the import selects nothing more."""
+        names = import_names(path)
+        if names is None:
+            return True
+        if not names:
+            return False
+        text = _read(source_root, path) or ""
+        statements = import_statements(path, text) or []
+        skip = {k for lo, hi, _ in statements for k in range(lo, hi + 1)} | set(inert_lines(path, text) or ())
+        lines = text.split("\n")
+        held = [(s.lo, s.hi) for s in file_spans or ()]
+        return any(k not in skip and not any(lo <= k <= hi for lo, hi in held) and reads_name(ln, names)
+                   for k, ln in enumerate(lines, 1))
+
+    def import_readers(path: str, file_spans: list[Span] | None) -> list[Span]:
+        """The functions reading a name a changed import of `path` binds or unbinds."""
+        names = import_names(path)
+        if not names or not file_spans:
+            return []
+        lines = (_read(source_root, path) or "").split("\n")
+        return [s for s in file_spans if 0 < s.lo <= s.hi <= len(lines)
+                and reads_name("\n".join(lines[s.lo - 1:s.hi]), names)]
 
     def live(rid: str) -> bool:
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
@@ -5414,7 +5697,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
             # (a range of only comments now held code before -- code_changes kept it -- so it stays)
             outside = [(lo, hi) for lo, hi in not_own(outside) if not (
-                touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
+                touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi)
+                and not keeps_import(path, file_spans))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
             if path in removed_outside and not outside:  # removed, by its old line (see _on_new_side)
@@ -5540,6 +5824,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if path.endswith(".rs"):
             hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
+        # a changed import rebinds what the file's functions read: those that read it changed
+        for s in import_readers(path, file_spans):
+            changed_spans[s.id] = s
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
@@ -5559,8 +5846,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for lo, hi in not_own(parts):
                 if _only_comments(source_root, path, lo, hi):
                     continue
-                # imports a change to this file's functions needs: those functions' tests are selected
-                if file_changed and _only_imports(source_root, path, lo, hi):
+                # imports a change to this file's functions needs: those functions' tests are selected,
+                # with those reading what the imports bind (below)
+                if file_changed and _only_imports(source_root, path, lo, hi) and not keeps_import(path, file_spans):
                     continue
                 # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")

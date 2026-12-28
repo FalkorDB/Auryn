@@ -4712,3 +4712,27 @@ def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_
     changed = test_impact.code_changes(diff, lambda p: _C_SRC, lambda p: new)
     sel = test_impact.select_tests(graph, changed, source_root=str(root))
     assert sorted(sel.tests) == ["f_test.cc", "g_test.cc", "h_test.cc"]
+
+
+@pytest.mark.parametrize("path, old, new, names", [
+    ("a.py", "from m import a, b\n", "from m import a, b, c\n", {"c"}),
+    ("a.py", "import m.x as y\n", "from m import x as y\n", {"y"}),
+    ("a.py", "from m import a\n", "from m import *\n", None),
+    ("a.ts", "import { a, b as c } from './m';\n", "import { a } from './m';\n", {"a", "c"}),
+    ("a.ts", "import d from 'm';\n", "import * as d from 'm';\n", {"d"}),
+    ("a.js", "import x from 'm';\n", "import 'm';\n", None),
+    ("a.go", 'import (\n\t"fmt"\n)\n', 'import (\n\tfmt "github.com/x/fmt/v2"\n)\n', {"fmt"}),
+    ("a.go", 'import "os"\n', 'import . "os"\n', None),
+    ("A.java", "import a.b.C;\n", "import a.d.C;\n", {"C"}),
+    ("A.java", "import a.b.C;\n", "import a.b.*;\n", None),
+    ("A.cs", "using A = X.Y;\n", "using A = X.Z;\n", {"A"}),
+    ("A.cs", "using X.Y;\n", "using X.Z;\n", None),
+    ("a.rs", "use a::{b, c::d as e};\n", "use a::{b, c::d};\n", {"b", "d", "e"}),
+    ("a.rs", "use a::b;\n", "use a::*;\n", None),
+    ("a.c", "#include \"a.h\"\n", "#include \"b.h\"\n", set()),
+])
+def test_what_a_changed_import_binds(path, old, new, names):
+    """The names a changed import statement binds, on either side, bound differently on the other
+    (#1377): a star import, a namespace `using`, an import for what it runs, are None (anything)."""
+    changed = set(range(1, new.count("\n") + 1))
+    assert test_impact.changed_import_names(path, new, old, changed, set(range(1, old.count("\n") + 1))) == names
