@@ -5824,8 +5824,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if path.endswith(".rs"):
             hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
-        # a changed import rebinds what the file's functions read: those that read it changed
-        for s in import_readers(path, file_spans):
+        # a changed import rebinds what the file's functions read: those that read it changed (when a
+        # function changed too: else the import is load-time code, below, which selects them all)
+        for s in import_readers(path, file_spans) if file_changed else ():
             changed_spans[s.id] = s
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
