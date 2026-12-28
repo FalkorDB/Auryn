@@ -284,7 +284,7 @@ def test_an_internal_git_server_is_refused_with_the_opt_in_named(dns, monkeypatc
 @pytest.mark.parametrize("command", ['ssh -i "$K/a" || ssh -i "$K/b"', "ssh -i k; ssh x", "ssh -i k && true",
                                      "ssh -i k | tee", "ssh -i k &", "(ssh -i k)", "ssh -i k\nssh x",
                                      'ssh -i "$(ssh 127.0.0.1)"', "ssh -i `ssh 127.0.0.1`",
-                                     'ssh -o ProxyCommand="$(ssh other cmd)"'])
+                                     'ssh -o ProxyCommand="$(ssh other cmd)"', 'ssh -i "$\\\n(ssh 127.0.0.1)"'])
 def test_an_ssh_command_that_chains_another_is_refused(dns, monkeypatch, command):
     """git appends the destination to the last command: a second ssh would connect without the pin."""
     monkeypatch.setenv("GIT_SSH_COMMAND", command)

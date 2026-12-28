@@ -264,7 +264,8 @@ def _scan(command: str) -> tuple[str, bool]:
         if quote == "'":
             quote = None if c == "'" else quote
         elif c == "\\":
-            i += 1
+            compound = compound or command[i + 1:i + 2] in ("\n", "\r")  # a line continuation: the shell
+            i += 1                                                          # joins it before reading `$(`
         elif c == "`" or command.startswith("$(", i):
             compound = True
         elif quote == '"':
