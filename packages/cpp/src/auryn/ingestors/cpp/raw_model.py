@@ -25,6 +25,14 @@ class RawParameter:
     position: int
 
 
+# (fewest, most) arguments a call may pass, as ONE declaration of a callable says: a default value lowers the
+# fewest, `...` or a parameter pack lifts the most (None = no limit). What the callable takes is all its
+# declarations' ranges together (resolution.widest), since a default usually stands in the header only. A definition
+# that has none but may be declared elsewhere gives no fewest (None): the header may, even one that didn't parse.
+ArgRange = tuple[int | None, int | None]
+ANY_ARGS: ArgRange = (None, None)  # the parameter list couldn't be read
+
+
 @dataclass
 class RawCall:
     name: str  # the callee's simple name (function/method name, or the created type for `new`)
@@ -51,6 +59,8 @@ class RawCall:
     """`receiver_type` came from `auto x = Foo(..)`, which is a constructor only if `Foo` is a type (it
     may be a function). Resolution trusts it only when it names a project type."""
     arrow: bool = False  # the member call was made through `->` (pointer / smart-pointer receiver)
+    args: int | None = None  # how many arguments the call passes (picks among overloads); None = unknown
+    is_braced: bool = False  # `Widget w{..}` / `new Widget{..}`: a constructor may take the whole list as one
     ambiguous_args: tuple[str, ...] = ()
     """For a constructor call read off the most vexing parse (`Widget w(buf);`): the bare or qualified
     names in its `(..)` that are not locals. Each may be a value (a construction) or a type (`Widget
@@ -75,6 +85,7 @@ class RawMethod:
     is_virtual: bool = False
     is_const: bool = False
     is_definition: bool = False  # True = has a body (inline, or an out-of-line def)
+    takes: ArgRange = ANY_ARGS
     calls: list[RawCall] = field(default_factory=list)  # from the body (definitions only)
     # For an out-of-line `ReturnT Owner::method(...) {..}`: the owning type's simple name and the
     # full written scope chain (["A","B"] for A::B::method). Empty/None for an in-class member.
@@ -159,6 +170,7 @@ class RawFunction:
     return_type: str = ""
     params: list[RawParameter] = field(default_factory=list)
     is_definition: bool = False  # True = has a body; False = prototype
+    takes: ArgRange = ANY_ARGS
     calls: list[RawCall] = field(default_factory=list)
     signature: str = ""
     source: str = ""

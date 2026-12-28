@@ -21,8 +21,9 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 0. **Load the tools if needed.** If the `auryn_*` tools aren't in your tool list, they're
    deferred — call the `ToolSearch` tool (query "auryn", or `select:` with the exact name:
    `mcp__auryn__related` after `auryn install`, `mcp__plugin_auryn_auryn__related` with the
-   Claude Code plugin) to load them first. In GitHub Copilot that tool is `tool_search_tool`, and
-   the names look like `auryn-related`.
+   Claude Code plugin) to load them first. In Codex that tool is `tool_search`. In GitHub Copilot
+   it is `tool_search_tool`, and the names look like `auryn-related`. In Cursor, call them on the
+   `user-auryn` server.
 1. **FIND a node → its id.** **`locate(name=...)`** by name (a line has the file, `L<line>` and
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
@@ -55,7 +56,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
 - The graph is honest about confidence: call/inheritance edges carry `resolution`
   (resolved | inferred | external). Trust `resolved` over `inferred`, and say so when it
   matters. Check `truncated` on traversal results before calling them complete.
-- If `ask` is in your tool list (Codex and GitHub Copilot have it), call it first for a question about a symbol you can
+- If `ask` is in your tool list (Codex, GitHub Copilot and Cursor have it), call it first for a question about a symbol you can
   name: one call in plain words returns the lines and code. For subtypes, use `related`.
 - `AURYN_MCP_TOOLS=all` adds `ask` where it's missing, and the admin/escape-hatch tools
   (`list_graphs`, `use_graph`, `impact_of_diff`, `ingest_repository`).

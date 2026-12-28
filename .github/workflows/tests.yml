@@ -64,12 +64,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # tests/test_claude_plugin.py compares the plugin's skill with the skill of the release the
-      # plugin pins, so fetch that one tag (the checkout above is shallow and has no tags).
-      - name: Fetch the release tag the Claude Code plugin pins
+      # tests/test_claude_plugin.py, test_codex_plugin.py, test_copilot_plugin.py and test_cursor_plugin.py compare each
+      # plugin's skill with the skill of the release it pins, so fetch those tags (the checkout above is shallow and has none).
+      - name: Fetch the release tags the plugins pin
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -297,12 +298,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Same as the Linux `test` job: tests/test_claude_plugin.py needs the tag the plugin pins.
-      - name: Fetch the release tag the Claude Code plugin pins
+      # Same as the Linux `test` job: the plugin tests need the tags the plugins pin.
+      - name: Fetch the release tags the plugins pin
         shell: bash
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2

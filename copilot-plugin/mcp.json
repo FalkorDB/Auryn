@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "auryn": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--python",
+        "3.12",
+        "--from",
+        "falkordb-auryn[embedded]==1.12.1",
+        "python",
+        "-P",
+        "-c",
+        "import os, runpy, sys; os.chdir(os.environ.get('COPILOT_SESSION_CWD') or '.'); sys.argv = ['auryn', 'mcp']; runpy.run_module('auryn', run_name='__main__')"
+      ],
+      "env": {
+        "AURYN_MCP_TOOLS": "ask"
+      }
+    }
+  }
+}

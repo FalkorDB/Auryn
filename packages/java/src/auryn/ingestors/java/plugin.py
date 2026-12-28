@@ -13,6 +13,7 @@ subsequent fast ingest)."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "java"
@@ -43,5 +44,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-java", "tree-sitter", "tree-sitter-java"),
+        deep_parser_version=parser_version("auryn-java", tag=lambda: tool_stamp("AURYN_SCIP_JAVA")),
     )
 )

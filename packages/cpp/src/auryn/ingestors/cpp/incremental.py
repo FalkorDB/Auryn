@@ -238,6 +238,10 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         existing one's callers re-pick; or with a placeholder (`extern://cpp/helper`): its callers bind it; or
         with a class whose constructor a `Widget(1)` bound for want of a function (`constructor_name_key`). A
         qualified definition whose owner is no class (`void app::f() {}`) counts as a new free function.
+      - an existing function or method TAKES other arguments than before: a default value or a `...` was added to
+        or removed from one of its declarations (often a header's, whose .cc is untouched). Its id is the same,
+        yet it may win or lose calls to any overload, so it counts as new, a class with such a method as grown.
+      - the last free function a call named but didn't fit goes (`misfit_name_key`): the call names a placeholder.
       - a NEW class takes over a call that named no class of its name: a `Q::f()` bound to namespace Q's
         function, a vexing-parse `Widget w(Q);` read as a construction (`type_name_key`).
     Each refs lookup (core `resolution_ref_caller_files`) runs only when the emit set adds or drops such a symbol."""
@@ -245,7 +249,12 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
     methods_by_type: dict[str, set[str]] = {}
     type_names: dict[str, str] = {}
     function_names: dict[str, str] = {}
+    takes: dict[str, tuple] = {}  # callable id -> the arguments it takes, by the set's declarations
     set_fids = sorted({ids.file_id(proj_id, raw.path) for raw in raws} | {str(f) for f in removed_file_ids})
+
+    def note_takes(callable_id: str, arg_range) -> None:
+        takes[callable_id] = resolution.widest(takes.get(callable_id), arg_range)
+
     owner_index: dict[str, list] = {}  # the emit set's classes + every surviving one an out-of-line def may name
     for raw in raws:
         entries: list = []
@@ -254,10 +263,15 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         for e in entries:
             type_names[e.type_id] = e.name
             owner_index.setdefault(e.name, []).append(e)
-            methods_by_type.setdefault(e.type_id, set()).update(
-                ids.method_id(e.type_id, m.name, [p.type for p in m.params]) for m in e.raw_type.methods)
+            methods = methods_by_type.setdefault(e.type_id, set())
+            for m in e.raw_type.methods:
+                mid = ids.method_id(e.type_id, m.name, [p.type for p in m.params])
+                methods.add(mid)
+                note_takes(mid, m.takes)
         for fn in raw.functions:
-            function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
+            fnid = resolution._make_func_rec(fn, proj_id).function_id
+            function_names[fnid] = fn.name
+            note_takes(fnid, fn.takes)
     # Out-of-line definitions, classified exactly as resolution does (`resolution.owner_type`): a method of the
     # class its WHOLE owner scope names -- it may be new (`Foo::later()` added in a .cc: Foo GROWS) -- or, when
     # that scope is a namespace (`void app::Widget2(int) {}`), a free function. Classes only the emit set or
@@ -297,17 +311,21 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         for md in raw.member_defs:
             owner = resolution.owner_type(md, owner_index)
             if owner is not None:
-                methods_by_type.setdefault(owner.type_id, set()).add(
-                    ids.method_id(owner.type_id, md.name, [p.type for p in md.params]))
+                mid = ids.method_id(owner.type_id, md.name, [p.type for p in md.params])
+                methods_by_type.setdefault(owner.type_id, set()).add(mid)
+                note_takes(mid, md.takes)
             else:
                 fn = resolution.owner_function(md, owner_index, proj_id, known_ns)[0]
-                function_names[resolution._make_func_rec(fn, proj_id).function_id] = fn.name
+                fnid = resolution._make_func_rec(fn, proj_id).function_id
+                function_names[fnid] = fn.name
+                note_takes(fnid, fn.takes)
     wanted = sorted(set(type_names) | set(methods_by_type) | set(function_names)
                     | {m for ms in methods_by_type.values() for m in ms})
     existing = {str(nid) for (nid,) in ro_rows_chunked(
         writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids RETURN n.id", {"ids": wanted}, "ids")}
 
-    grown = {t for t, ms in methods_by_type.items() if t in existing and ms - existing}
+    changed = _callables_taking_other_arguments(writer, takes, set(set_fids))
+    grown = {t for t, ms in methods_by_type.items() if t in existing and (ms - existing or ms & changed)}
 
     # Types the emit set's files (or the removed files) held that no longer exist anywhere: gone from the parse
     # and from every file outside the set.
@@ -351,10 +369,17 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
                 out.update(str(fid) for (fid,) in ro_rows_chunked(
                     writer, f"MATCH (t:{SHARED_NODE_LABEL}) WHERE t.id IN $ids " + q, {"ids": rivals}, "ids"))
 
-    new_functions = sorted(f for f in function_names if f not in existing)
-    if new_functions:
-        fn_names = sorted({function_names[f] for f in new_functions})
-        new_set = set(new_functions)
+    new_set = {f for f in function_names if f not in existing}
+    fn_names = sorted({function_names[f] for f in function_names if f in new_set or f in changed})
+    gone_names = {str(name) for gid, name in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES|DECLARES]->(g:Function) WHERE f.id IN $fids RETURN DISTINCT g.id, g.name",
+        {"fids": set_fids}, "fids") if str(gid) not in function_names}
+    out |= resolution_ref_caller_files(
+        writer, proj_id, keys={resolution.misfit_name_key(n) for n in gone_names | set(fn_names)}
+        # ...and a `Foo(..)` that bound a project constructor only because no function named Foo took it: a full
+        # resolve now prefers the function (the class itself didn't change, so nothing else revisits it).
+        | {resolution.constructor_name_key(n) for n in fn_names})
+    if fn_names:
         out.update(str(fid) for gid, fid in ro_rows_chunked(
             writer,
             "MATCH (gf:File)-[:DEFINES|DECLARES]->(g:Function) WHERE g.name IN $names AND gf.id >= $flo "
@@ -365,9 +390,6 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
         # takes over a bare `helper()` placeholder (`extern://cpp/helper`) and an `x::helper()` one -- keys
         # `satisfied_linkage_keys` (the exact `app::helper`) can't name. Pull every same-named placeholder's
         # callers; a member placeholder of that name (`std::string::size`) is over-pulled, harmlessly.
-        # ...and a `Foo(..)` that bound a project constructor only because no function was named Foo: a full
-        # resolve now prefers the function (the class itself didn't change, so nothing else revisits it).
-        out |= resolution_ref_caller_files(writer, proj_id, keys={resolution.constructor_name_key(n) for n in fn_names})
         plo = ids.extern_function_key("")
         out.update(str(fid) for (fid,) in ro_rows_chunked(
             writer,
@@ -376,6 +398,21 @@ def _rebinding_caller_files(writer: GraphWriter, proj_id: str, raws, removed_fil
             {"plo": plo, "phi": plo + chr(0xFFFF), "names": fn_names}, "names",
         ))
     return out
+
+
+def _callables_taking_other_arguments(writer: GraphWriter, takes: dict[str, tuple], set_fids: set[str]) -> set[str]:
+    """The callables already in the graph that take other arguments now that the emit set's declarations (`takes`)
+    replace those the graph holds for its files (`set_fids`)."""
+    before: dict[str, tuple] = {}
+    after = dict(takes)
+    for cid, fid, fewest, most in ro_rows_chunked(
+            writer, f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids MATCH (f:File)-[r:DEFINES|DECLARES]->(c) "
+            "WHERE r.resolution IS NULL RETURN c.id, f.id, r._min_args, r._max_args", {"ids": sorted(takes)}, "ids"):
+        cid, was = str(cid), (fewest, most)  # (neither, on an edge from before they were stored: ANY_ARGS)
+        before[cid] = resolution.widest(before.get(cid), was)
+        if str(fid) not in set_fids:
+            after[cid] = resolution.widest(after[cid], was)
+    return {cid for cid, was in before.items() if was != after[cid]}
 
 
 def _type_placeholder_keys(raw, proj_id: str) -> dict[str, set[str]]:
@@ -479,24 +516,29 @@ def read_cpp_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], na
             resolution._TypeStub(str(tid), str(label), tname, _namespace_of(qn, tname)))
 
     # Method entries (name -> [_MethodIndexEntry], incl constructors) for CALLS / `new X()` resolution.
-    for mname, owner_id, mid, kind, owner_qn in _distinct_rows(ro_rows_chunked(
+    for mname, owner_id, mid, kind, owner_qn, fewest, most in _distinct_rows(ro_rows_chunked(
         writer,
-        "MATCH (file:File)-[:DEFINES|DECLARES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
-        "WHERE file.id IN $fids RETURN DISTINCT m.name, t.id, m.id, m.kind, t.qualified_name",
+        "MATCH (file:File)-[r:DEFINES|DECLARES]->(m:Method), (t)-[:HAS_METHOD]->(m) "
+        "WHERE file.id IN $fids "
+        "RETURN DISTINCT m.name, t.id, m.id, m.kind, t.qualified_name, r._min_args, r._max_args",
         {"fids": seed_file_ids}, "fids",
     )):
         idx.method_index.setdefault(str(mname), []).append(
             resolution._MethodIndexEntry(str(owner_id), str(mid), str(kind), _namespace_of(owner_qn, "")))
+        idx.takes[str(mid)] = resolution.widest(idx.takes.get(str(mid)), (fewest, most))
 
     # Free-function stubs (name -> [_FuncStub]) for free-function CALLS resolution.
-    for fname, fnid, qn in _distinct_rows(ro_rows_chunked(
+    for fname, fnid, qn, fewest, most, folded in _distinct_rows(ro_rows_chunked(
         writer,
-        "MATCH (file:File)-[:DEFINES|DECLARES]->(fn:Function) WHERE file.id IN $fids "
-        "RETURN DISTINCT fn.name, fn.id, fn.qualified_name", {"fids": seed_file_ids}, "fids",
+        "MATCH (file:File)-[r:DEFINES|DECLARES]->(fn:Function) WHERE file.id IN $fids "
+        "RETURN DISTINCT fn.name, fn.id, fn.qualified_name, r._min_args, r._max_args, r.resolution IS NOT NULL",
+        {"fids": seed_file_ids}, "fids",
     )):
         fname = str(fname)
         idx.function_index.setdefault(fname, []).append(
-            resolution._FuncStub(str(fnid), _namespace_of(qn, fname)))
+            resolution._FuncStub(str(fnid), _namespace_of(qn, fname), (fewest, most) if folded else None))
+        if not folded:  # (core.linkage._absorb: the linker moved a declaration's edge here)
+            idx.takes[str(fnid)] = resolution.widest(idx.takes.get(str(fnid)), (fewest, most))
 
     # ids DEFINED (not merely declared) by a surviving file: a forward-decl / prototype in the emit set
     # for one of these emits only its DECLARES provenance, never a sparse node (ADR 0005 ownership).

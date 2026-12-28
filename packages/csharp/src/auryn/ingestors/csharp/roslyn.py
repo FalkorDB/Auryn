@@ -55,6 +55,20 @@ def _bundled_project() -> Path | None:
     return candidate if candidate.exists() else None
 
 
+def engine_tag() -> str:
+    """The extractor the deep pass runs, for its parser version (core/parser_version.py): the prebuilt
+    one's file (AURYN_ROSLYN_EXTRACTOR), else a digest of the source it is built from, as
+    `_tool_command` picks it. The source pins the Roslyn packages, so an upgrade changes it too."""
+    from auryn.core.parser_version import files_digest, tool_stamp
+
+    if os.environ.get(_ENV_OVERRIDE):
+        return tool_stamp(_ENV_OVERRIDE)
+    project = _find_dev_project() or _bundled_project()
+    if project is None:
+        return "roslyn=none"
+    return "roslyn=" + files_digest(f for f in project.parent.glob("*") if f.suffix in (".cs", ".csproj"))
+
+
 def _ensure_bundled_built(project: Path) -> Path:
     """Publish the bundled extractor once into a cache under ~/.auryn (keyed by a hash of
     its source, so a package upgrade rebuilds) and return the resulting .dll. Keeps build output
