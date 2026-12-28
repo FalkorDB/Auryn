@@ -23,7 +23,9 @@ from auryn.core.graph_client import GraphWriter
 
 FILES = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod cold;\npub mod effects;\npub mod hot;\n",
+    "src/lib.rs": "pub mod checks;\npub mod cold;\npub mod effects;\npub mod hot;\n",
+    # a Rust test that reads a constant of code no test runs, and runs none of it
+    "src/checks.rs": "#[test]\nfn depth_is_two() {\n    assert_eq!(crate::cold::search::DEPTH, 2);\n}\n",
     "src/hot.rs": textwrap.dedent("""\
         use crate::cold::insert::LIMIT;
 
@@ -60,6 +62,7 @@ COLD = {"src/cold/insert.rs": {4: 0, 5: 0, 6: 0}, "src/cold/search.rs": {4: 0, 5
 LCOV = {
     "test_a": {"src/hot.rs": {4: 2, 5: 2}, **COLD},
     "test_b": {"src/effects/mod.rs": {2: 1, 3: 1}, **COLD},
+    "checks.rs::depth_is_two": {"src/checks.rs": {3: 1}, **COLD},
 }
 
 
@@ -80,7 +83,7 @@ def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=()):
     (root / ".auryn").mkdir()
     (root / ".auryn" / "tests.toml").write_text(
         '[[runner]]\nname = "flow"\nkind = "command"\n'
-        "list = \"printf 'tests/flow/test_a.py\\\\ntests/flow/test_b.py\\\\n'\"\n"
+        "list = \"printf 'tests/flow/test_a.py\\\\ntests/flow/test_b.py\\\\nsrc/checks.rs::depth_is_two\\\\n'\"\n"
         f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}"\nformat = "lcov"\n')
     repo = git.Repo.init(str(root), initial_branch="main")
     base = _commit(repo, "base")
@@ -94,6 +97,11 @@ def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=()):
 @pytest.fixture
 def project(graph, tmp_path, monkeypatch):
     return _setup(graph, tmp_path, monkeypatch, runner_args=("--runner", "flow"))
+
+
+def _widened(sel) -> bool:
+    """Selected as before this fix: the folders above it, up to the nearest holding tests (src/)."""
+    return bool(sel["run_all"]) or "src/checks.rs::depth_is_two" in sel["tests"]
 
 
 def _tests_for(root, base, head):
@@ -170,10 +178,12 @@ def test_a_declaration_code_a_test_runs_imports_selects_those_tests(graph, proje
 
 
 def test_a_constant_a_test_names_selects_that_test(graph, project):
+    """A Python test naming it, and a Rust test reading it (no coverage edge to its own code)."""
     root, repo, base = project
     head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
     sel = _tests_for(root, base, head)
-    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py"}, sel
+    assert not sel["run_all"], sel
+    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py", "src/checks.rs"}, sel
 
 
 def test_a_new_file_a_test_names_selects_that_test(graph, project):
@@ -189,26 +199,27 @@ def test_a_file_no_report_has_still_runs_everything(graph, project):
     root, repo, base = project
     head = _change(root, repo, {"src/cold/native.rs": ("let n = 7;", "let n = 8;")})
     sel = _tests_for(root, base, head)
-    assert sel["run_all"] == ["src/cold/native.rs"], sel
+    assert _widened(sel), sel
 
 
 def test_a_new_file_beside_no_untested_code_still_runs_everything(graph, project):
     root, repo, base = project
     head = _change(root, repo, {"src/fresh/x.rs": "pub fn x() -> u32 {\n    1\n}\n"})
-    assert _tests_for(root, base, head)["run_all"] == ["src/fresh/x.rs"]
+    sel = _tests_for(root, base, head)
+    assert _widened(sel), sel
 
 
 def test_a_recording_missing_a_report_tells_no_file_untested(graph, tmp_path, monkeypatch):
     """test_b's coverage job failed (no report): what it would have run is unknown."""
-    root, repo, base = _setup(graph, tmp_path, monkeypatch, lcov={"test_a": LCOV["test_a"]})
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, lcov={k: v for k, v in LCOV.items() if k != "test_b"})
     assert test_impact.untested_files(graph) == set()
     head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
-    assert _tests_for(root, base, head)["run_all"], "a change there runs everything, as before"
+    assert _widened(_tests_for(root, base, head)), "a change there widens, as before"
 
 
 def test_a_file_one_report_lacks_is_not_untested(graph, tmp_path, monkeypatch):
     """test_b's binary didn't build search.rs in: it may run it there, unmeasured."""
-    lcov = {"test_a": LCOV["test_a"], "test_b": {"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0}}}
+    lcov = {**LCOV, "test_b": {"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0}}}
     _setup(graph, tmp_path, monkeypatch, lcov=lcov)
     assert test_impact.untested_files(graph) == {"src/cold/insert.rs"}
 

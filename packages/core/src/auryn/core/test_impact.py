@@ -4783,10 +4783,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # (`reader.read()` opening `schema.py`), and their own files never name it
         if source_texts is None:  # the code tests run, in any language: its string literals (a path it
             # opens), not its comments, which name files they describe
-            source_texts = {f: "\n".join(m.group(0) for m in _LITERAL.finditer(_read(source_root, f) or ""))
+            source_texts = {f: "\n".join(_string_literals(_read(source_root, f) or "", f))
                             for f in sorted(set(spans) | set(modules)) if f in measured_set() and f not in named_in}
         readers = [f for f, text in source_texts.items() if f != path and names_file(text, path)]
-        for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())], 500):
+        # (its functions, and its own node: a module may read the file as it loads)
+        for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules], 500):
             for tids in graph.ro_query(
                     f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
                     {"ids": rows}).result_set:
@@ -5482,8 +5483,27 @@ def _may_be_untested(path: str) -> bool:
 
 
 _PATH_CHAR = re.compile(r"[\w.\-/]")
-# a quoted string on one line (not a backquoted one: Markdown's code in a doc comment)
-_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+# String literals and comments, by a language's syntax (`_string_literals`): C-like languages, whose
+# single quotes are characters and lifetimes, JavaScript-like ones, and those commented with `#`
+_DQ, _SQ, _BQ = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'", r"`[^`]*`"
+_C_COMMENTS, _HASH_COMMENT = r"//[^\n]*|/\*.*?\*/", r"#[^\n]*"
+_TOKENS = {
+    "c": re.compile("|".join((_DQ, _BQ, _C_COMMENTS)), re.S),
+    "js": re.compile("|".join((_DQ, _SQ, _BQ, _C_COMMENTS)), re.S),
+    "hash": re.compile("|".join((_DQ, _SQ, _BQ, _HASH_COMMENT)), re.S),
+    "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
+}
+_TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cu", ".cuh", ".go", ".java",
+                                  ".kt", ".kts", ".scala", ".cs", ".swift", ".groovy"), "c"),
+                 **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".dart"), "js"),
+                 **dict.fromkeys((".py", ".rb", ".sh", ".bash", ".pl", ".r", ".jl", ".tcl", ".php"), "hash")}
+
+
+def _string_literals(text: str, path: str) -> list[str]:
+    """The string literals of a source file -- a path the code opens is one -- leaving out its
+    comments, which name the files they describe (a Rust doc comment's `mod.rs`)."""
+    tokens = _TOKENS[_TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")]
+    return [t for m in tokens.finditer(text) if (t := m.group(0))[0] in "\"'`"]
 
 
 def names_file(text: str, path: str) -> bool:

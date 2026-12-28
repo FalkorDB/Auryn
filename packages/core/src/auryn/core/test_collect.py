@@ -1516,15 +1516,17 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 ok = res.returncode == 0
                 # passed, not skipped (`t.Skip`: exit 0 too) -- only then is the time the test's
                 passed = ok and _go_passed(name, res.stdout)
+                # ...and none of its subtests skipped: then every part of it ran (for _Untested)
+                whole = passed and re.search(r"^[ \t]*--- SKIP: ", res.stdout, re.M) is None
             except subprocess.TimeoutExpired:
-                ok = passed = False
-            return f"{pkg}::{name}", prof, ok, time.monotonic() - start if passed else None
+                ok = passed = whole = False
+            return f"{pkg}::{name}", prof, ok, time.monotonic() - start if passed else None, whole
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0
         measured: dict[str, float] = {}
         zero = _Untested()
-        for rid, prof, ok, secs in _parallel(one, jobs, r.jobs, log):
+        for rid, prof, ok, secs, whole in _parallel(one, jobs, r.jobs, log):
             full = _prefix(r.root, rid)
             seen: dict[str, bool] | None = None
             if os.path.exists(prof):
@@ -1535,7 +1537,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
                 raise ValueError(f"{full} passed but wrote no coverage profile")
-            zero.add(seen, secs is not None)  # passed, not skipped: a `t.Skip` ran part of it, or none
+            zero.add(seen, whole)  # passed, nothing skipped: a `t.Skip` ran part of it, or none
             if not ok:  # also with no profile: empty coverage carries the failure, the old edges stay
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
@@ -1758,7 +1760,8 @@ class AurynReporter {
     fs.writeFileSync(path.join(this.dir, `${this.n++}.json`), JSON.stringify({
       test: r.testFilePath, failed: !!(r.numFailingTests || r.testExecError), coverage: r.coverage || {},
       secs: r.perfStats && r.perfStats.runtime != null ? r.perfStats.runtime / 1000 : null,
-      skipped: !!r.skipped, passing: r.numPassingTests || 0}));
+      skipped: !!r.skipped, passing: r.numPassingTests || 0,
+      pending: (r.numPendingTests || 0) + (r.numTodoTests || 0)}));
   }
 }
 module.exports = AurynReporter;
@@ -1827,7 +1830,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) and not d.get("skipped") \
                 and (d.get("passing") or 0) > 0 else None
             # each run's report apart (a file two `projects` run: what one measured, the other may not)
-            zero.add(seen, not d["failed"] and not d.get("skipped") and (d.get("passing") or 0) > 0)
+            zero.add(seen, not d["failed"] and not d.get("skipped") and (d.get("passing") or 0) > 0
+                     and d.get("pending") == 0)  # (a reporter that doesn't count them: not whole)
             if rid in got:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)
@@ -1918,6 +1922,9 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                     return rid, None, True, "gone", None
                 # the file's own run, as Vitest reports it (start to end, in ms); not the process's
                 # only when a test of it passed: a file whose tests were all skipped ran none
+                # every test of it ran and passed, none skipped or todo (for _Untested)
+                statuses = [a.get("status") for t in mine for a in t.get("assertionResults") or ()]
+                whole_by[rid] = bool(statuses) and all(x == "passed" for x in statuses)
                 if mine and all(isinstance(t.get(k), (int, float)) for t in mine for k in ("startTime", "endTime")) \
                         and any(a.get("status") == "passed" for t in mine for a in t.get("assertionResults") or ()):
                     secs = sum(t["endTime"] - t["startTime"] for t in mine) / 1000
@@ -1931,6 +1938,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         failed, missing, why = 0, [], ""
         measured: dict[str, float] = {}
         seen_by: dict[str, dict[str, bool]] = {}  # each test file's report's files (read_coverage_file)
+        whole_by: dict[str, bool] = {}  # ...and whether every test of it ran and passed
         zero = _Untested()
         for rid, cov, ok, text, secs in _parallel(one, list(enumerate(ids)), r.jobs, log, what="test files"):
             if text == "gone":
@@ -1938,7 +1946,7 @@ def _vitest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.skipped.append(rid)
                 zero.add(None)
                 continue
-            zero.add(seen_by.get(rid), ok and secs is not None)  # a test of it passed
+            zero.add(seen_by.get(rid), ok and whole_by.get(rid, False))
             if cov is None:
                 missing.append(rid)
             else:
