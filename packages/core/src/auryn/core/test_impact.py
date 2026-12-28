@@ -4365,8 +4365,10 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         if not known:
             mine = [d for d in decls.get(path, ()) if impact._project_of(d.id, projects) == pid]
             if not (impact._in_place(graph, path, pid, projects, lines) and all(_declared_on(d, lines) for d in mine)):
-                if path in changed:  # (only comments changed: nothing to select)
+                if path in changed:
                     unknown.add(path)  # its lines stay the graph's: select_tests counts all of them as changed
+                else:  # only comments changed: nothing to select, but a constant is read where it is now
+                    decls[path] = [_redeclared(d, lines) if d in mine else d for d in decls.get(path, ())]
                 continue
             from_new = []  # its symbols are where the graph has them: it holds the new side
         hunks = asked.get(path, [])
@@ -4407,6 +4409,15 @@ def _declared_at(d: Span, lines: list[str], hunks) -> tuple[int, int] | None:
     named = _declares(d)
     return next(((i, i) for h in hunks if h.start <= d.lo < h.start + h.count
                  for i in range(h.new_start, h.new_start + h.new_count) if named.search(lines[i - 1])), None)
+
+
+def _redeclared(d: Span, lines: list[str]) -> Span:
+    """`d` on the one line of `lines` that declares it, where that isn't the graph's line."""
+    if _declared_on(d, lines):
+        return d
+    named = _declares(d)
+    found = [i for i, line in enumerate(lines, 1) if named.search(line)]
+    return replace(d, lo=found[0], hi=found[0]) if len(found) == 1 else d
 
 
 def _declared_on(d: Span, lines: list[str]) -> bool:
