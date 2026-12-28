@@ -63,7 +63,10 @@ jobs:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
       pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
-      id-token: write         # telemetry: an OIDC token proves the repository and run (this job only)
+      # Telemetry: an OIDC token proves the repository and run. It reaches this job's steps, the tests
+      # run in place included. GitHub gives a fork's PR no token; of what trusts this repo's tokens,
+      # PyPI takes release.yml in the `pypi` environment only, and Codecov a coverage upload.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -327,8 +330,8 @@ jobs:
       stages: ${{ github.event_name == 'merge_group' && '[]' || needs.test-impact.outputs.bench-stages || 'all' }}
 
   # Sends the tests' coverage to Codecov: every runner's (or the one run in place), as one upload. A
-  # job of its own, the only one that can ask for an OIDC token, so neither the tests nor their
-  # dependencies can. A selection goes under `tests-selected`, and Codecov carries main's `tests`
+  # job of its own, so the run-tests runners can't ask for an OIDC token (test-impact can: telemetry,
+  # above). A selection goes under `tests-selected`, and Codecov carries main's `tests`
   # forward for the tests it skipped; a run of every test (`all`: run-all, or the action failed) goes
   # under `tests`. No tests selected: nothing to send, and Codecov posts no status on the commit (an
   # empty upload fails both statuses when code changed; an empty report gets none either). A runner's
