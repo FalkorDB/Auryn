@@ -1997,20 +1997,45 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                 if rel:
                     out[rel].update(range(int(m.group(2)), int(m.group(3)) + 1))
     elif kind == "lcov":
-        rel = None
-        for line in text.splitlines():
-            if line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
-            elif line.startswith("DA:") and rel:
-                parts = line[3:].split(",")
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
-                    try:
-                        out[rel].add(int(parts[0]))
-                    except ValueError:  # a malformed DA line: skip it, the record's other lines still count
-                        pass
-            elif line.startswith("end_of_record"):
-                rel = None
+        for _tn, rel, lines in _lcov_records(text.splitlines(), paths):
+            out[rel] |= lines
     return {k: v for k, v in out.items() if v}
+
+
+# v8-to-istanbul's stand-in function for a file the run never loaded (c8 --all, Vitest's
+# coverage.all): the record's lines are not executions -- the lines a `c8 ignore` comment covers
+# come out as hit, in every test's report
+_LCOV_UNLOADED = "(empty-report)"
+
+
+def _lcov_records(lines, paths: _RepoPaths):
+    """(test name, repo-relative path, executed lines) for each record of an LCOV file with any line
+    executed. A file outside the repository is dropped, and so is a file the run never loaded
+    (`_LCOV_UNLOADED`)."""
+    tn, rel, hit, unloaded = "", None, set(), False
+    for line in lines:
+        line = line.rstrip("\n")
+        if line.startswith("TN:"):
+            tn = line[3:].strip()
+        elif line.startswith("SF:"):
+            rel, hit, unloaded = paths.rel(line[3:].strip()), set(), False
+        elif line.startswith("FNDA:"):
+            count, _, name = line[5:].partition(",")
+            if name.strip() == _LCOV_UNLOADED and count.strip() in ("0", "-"):
+                unloaded = True
+        elif line.startswith("DA:") and rel:
+            parts = line[3:].split(",")
+            if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
+                try:
+                    hit.add(int(parts[0]))
+                except ValueError:  # a malformed DA line: skip it, the record's other lines still count
+                    pass
+        elif line.startswith("end_of_record"):
+            if rel and hit and not unloaded:
+                yield tn, rel, hit
+            tn, rel, hit, unloaded = "", None, set(), False  # each record names its own test
+    if rel and hit and not unloaded:  # a last record without its end_of_record
+        yield tn, rel, hit
 
 
 def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -2086,21 +2111,19 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
     say nothing about which test ran what."""
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
-    tn, rel, unnamed = "", None, 0
     with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.rstrip("\n")
-            if line.startswith("TN:"):
-                tn = line[3:].strip()
-            elif line.startswith("SF:"):
-                rel = paths.rel(line[3:].strip())
-                unnamed += not tn
-            elif line.startswith("DA:") and rel and tn:
-                parts = line[3:].split(",")
-                if len(parts) >= 2 and parts[1].strip() not in ("0", "-") and parts[0].isdigit():
-                    out[tn][rel].add(int(parts[0]))
-            elif line.startswith("end_of_record"):
-                tn, rel = "", None  # each record names its own test
+        lines = fh.readlines()
+    tn, unnamed = "", 0
+    for line in lines:
+        if line.startswith("TN:"):
+            tn = line[3:].strip()
+        elif line.startswith("SF:"):
+            unnamed += not tn
+        elif line.startswith("end_of_record"):
+            tn = ""
+    for name, rel, hit in _lcov_records(lines, paths):
+        if name:
+            out[name][rel] |= hit
     if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
         raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}
