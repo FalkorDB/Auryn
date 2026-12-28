@@ -84,3 +84,52 @@ def test_known_needs_json(graph, tmp_path, monkeypatch):
     root, base = _setup(graph, tmp_path, monkeypatch)
     res = _run(root, base, "--known")
     assert res.exit_code == 2 and "--json" in res.output
+
+
+INHERITED = {
+    "pkg/__init__.py": "",
+    "pkg/a.py": "def f(x):\n    return x + 1\n",
+    "tests/__init__.py": "",
+    "tests/test_c.py": (
+        "import os\n\nfrom pkg.a import f\n\n\n"
+        "class Contract:  # an abstract base: its test runs under each class that extends it\n"
+        "    def test_f(self):\n        assert f(1) == 2 and type(self).__name__ != os.environ.get('BREAK')\n\n\n"
+        "class TestOne(Contract):\n    pass\n\n\nclass TestTwo(Contract):\n    pass\n"
+    ),
+}
+ONE, TWO = "tests/test_c.py::TestOne::test_f", "tests/test_c.py::TestTwo::test_f"
+
+
+def _record(graph, root, monkeypatch, broken):
+    monkeypatch.setenv("BREAK", broken)
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    assert not out.errors and out.failed, (out.errors, out.failed)
+    test_impact.mark_tests(graph, out.listed, str(root))
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True, failed=out.failed,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded,
+                                durations=out.durations, skipped_cases=out.skipped_cases)
+
+
+def test_an_inherited_test_fails_by_its_class_not_by_every_class_that_runs_it(graph, tmp_path, monkeypatch):
+    """One test method, run under two classes: one node, two ids. The class whose run failed is
+    failing, not its sibling, so a sibling that passed then and fails later is a new failure."""
+    root = tmp_path / "proj"
+    for rel, text in INHERITED.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    base = repo.index.commit("base", author=actor, committer=actor).hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    _record(graph, root, monkeypatch, "TestTwo")
+    doc = _json(_run(root, base, "--json", "--known"))
+    assert doc["known_ids"] == [ONE, TWO]
+    assert doc["failing_ids"] == [TWO]
+    assert doc["tests"] == {TWO: ["failed last run"]}  # that class only
+    # the sibling passed then, fails now; the one that failed passes
+    _record(graph, root, monkeypatch, "TestOne")
+    assert _json(_run(root, base, "--json", "--known"))["failing_ids"] == [ONE]
