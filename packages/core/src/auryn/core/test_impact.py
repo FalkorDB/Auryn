@@ -5518,8 +5518,11 @@ def _select_files(graph, sel: Selection, spans: dict[str, list[Span]], modules: 
         sel.add(sorted({rid for f, rids in listed.by_file.items() if f in inside for rid in rids}), why)
     ids = [s.id for p in files for s in spans.get(p, ())] + [modules[p] for p in files if p in modules]
     if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true RETURN n.id LIMIT 1", ids):
-        if lockfile not in sel.run_all:  # run once per process: its coverage names only the first test
-            sel.run_all.append(lockfile)
+        # run once per process: its coverage names only the first test. Named as the code it locks
+        # (`tests-for`'s run_all_code): a recording can't keep the coverage of the tests it doesn't select
+        why_all = f"{lockfile} (its code runs once per process)"
+        if why_all not in sel.run_all:
+            sel.run_all.append(why_all)
     for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                     "RETURN n.id, n._order_scope", ids):
         prefixes = tuple(f + "::" for f in scope)

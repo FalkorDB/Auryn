@@ -2353,13 +2353,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
         click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
                           "it holds: all its code counts as changed (`auryn sync` first selects fewer)"), err=True)
-    if sel.run_all:
+    # the whole suite only for paths that aren't the project's code (a lockfile, a workflow): the
+    # selection is still completed as if they hadn't changed, for a recording that keeps the coverage
+    # of the tests it doesn't select (`run_all_code`, the GitHub Action's `full-recording: code`)
+    full_run = list(sel.run_all)
+    run_all_code = _run_all_code(graph, project, full_run)
+    if full_run and (run_all_code or config_error is not None):
         always, docs, test_files = [], [], []
+        if not run_all_code:  # its test config unreadable: no complete selection to keep coverage by
+            run_all_code = [f"({config_path} couldn't be read)"]
     elif config_error is not None:
         why = str(config_error)
         if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
             why = f"{config_path}: {why}"
         raise click.ClickException(why) from config_error
+    if full_run and not run_all_code:
+        sel.run_all = []
     test_impact.add_always(graph, sel, always, listed, project)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
@@ -2368,6 +2377,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not sel.run_all:  # a test the change deleted: the runner would refuse its id
         test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
                                        known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
+    sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
@@ -2413,7 +2423,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
-               "run_all_code": _run_all_code(graph, project, sel.run_all),
+               "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
                "diffed_from": _commit(root, old_rev) if old_rev else None,
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,

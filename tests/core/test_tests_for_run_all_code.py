@@ -69,3 +69,24 @@ def test_no_run_all_no_code(graph, tmp_path, monkeypatch):
     repo.index.commit("edit", author=ACTOR, committer=ACTOR)
     doc = _json(root, base)
     assert doc["run_all"] == [] and doc["run_all_code"] == [], doc
+
+
+def test_a_lockfile_leaves_the_rest_of_the_selection_complete(graph, tmp_path, monkeypatch):
+    """A recording keeps the coverage of the tests the selection leaves out: what a lockfile's change
+    stops short (a new declared test file, a docstring's documentation tests) is still selected."""
+    (tmp_path / "proj" / ".auryn").mkdir(parents=True)
+    (tmp_path / "proj" / ".auryn" / "tests.toml").write_text(
+        '[[runner]]\nkind = "pytest"\ntests = ["tests/test_*.py"]\ndocs = ["tests/test_docstrings.py"]\n')
+    (tmp_path / "proj" / "tests").mkdir()
+    (tmp_path / "proj" / "tests" / "test_docstrings.py").write_text("def test_docstrings():\n    pass\n")
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact.mark_tests(graph, ["tests/test_docstrings.py::test_docstrings"], str(root))
+    test_impact.ingest_coverage(graph, {"tests/test_docstrings.py::test_docstrings": {}})
+    (root / "uv.lock").write_text("version = 2\n")
+    (root / "lib.py").write_text('def f(x):\n    """Add one."""\n    return x + 1\n')
+    (root / "tests" / "test_new.py").write_text("def test_new():\n    pass\n")
+    repo.git.add(A=True)
+    repo.index.commit("bump", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all"] == ["uv.lock"] and doc["run_all_code"] == [], doc
+    assert {"tests/test_docstrings.py", "tests/test_new.py"} <= {t.split("::")[0] for t in doc["tests"]}, doc

@@ -2043,7 +2043,8 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
         "packages/a/src/a.test.ts", "packages/a/src/more.test.ts", "packages/b/src/b.test.ts"]
     # a function of the workspace runs once per process: its coverage names one test, so every test
     graph.query("MATCH (f {name: 'pad'}) SET f._order_dependent = true")
-    assert sel(pad).run_all == ["yarn.lock"]
+    # (named as code: a recording can't keep the coverage of the tests it doesn't select)
+    assert sel(pad).run_all == ["yarn.lock (its code runs once per process)"]
     graph.query("MATCH (f {name: 'pad'}) REMOVE f._order_dependent")
     assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
     assert sel(YARN, old=None).run_all == ["yarn.lock"]
@@ -3528,7 +3529,7 @@ def test_a_folders_build_file_runs_everything_when_its_code_runs_once_per_proces
     test_impact.ingest_coverage(graph, COVERAGE)
     graph.query("MATCH (n {name: 'area'}) SET n._order_dependent = true, n._import_time = true")
     sel = test_impact.select_tests(graph, {"pkg/Makefile": [(1, 2)]}, source_root=str(root))
-    assert sel.run_all == ["pkg/Makefile"], (sel.run_all, sel.tests)
+    assert sel.run_all == ["pkg/Makefile (its code runs once per process)"], (sel.run_all, sel.tests)
 
 
 AREA, PERIM = "pkg/tests/test_lib.py::test_area", "pkg/tests/test_lib.py::TestShapes::test_perimeter"
