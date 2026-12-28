@@ -314,3 +314,18 @@ def test_directed_traversals_cross_the_topic(graph):
 
     path = graph_queries.shortest_path(graph, checkout, listener, directed=True)
     assert path["found"] and [e["type"] for e in path["edges"]] == ["CALLS", "INVOKES"]
+
+
+def test_a_pair_another_stitch_links_keeps_its_edge(graph):
+    # An HTTP call between the same publisher and subscriber: the pair keeps the HTTP stitch's INVOKES
+    # (a dependency), also when only this stitch runs (`auryn enrich --only message-bus`), and a re-run
+    # neither takes it over nor deletes it.
+    w = GraphWriter(graph)
+    _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n")
+    _fn(w, "java://inv/Listener.on", "on", '@KafkaListener(topics = "orders")\nvoid on(String m) { }',
+        label="Method")
+    w.merge_edge(GraphEdge("INVOKES", "Function", {"id": "py://shop/ship"}, "Method",
+                           {"id": "java://inv/Listener.on"}, {"provenance": "http-stitch", "via": "http"}))
+    assert stitch(w)["invokes_edges"] == 0
+    stitch(w)
+    assert _hops(graph) == [["ship", "on", None, "http", "http-stitch"]]

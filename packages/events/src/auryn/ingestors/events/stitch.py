@@ -30,7 +30,7 @@ import logging
 import re
 from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 
 logger = logging.getLogger("auryn.events")
@@ -336,7 +336,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     if not edges:
         return None
 
-    invokes = _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"])
+    invokes = _without_other_stitches_pairs(writer, _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"]))
     writer.setup_schema(_SCHEMA)
     writer.merge_nodes([GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
                         for t in sorted(topics)])
@@ -355,7 +355,7 @@ def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
     the V into one edge, as the HTTP and GraphQL seams do with their `INVOKES`. `via` tells it apart:
     the publisher never waits on, or depends on, its subscribers, so a dependency walk (impact_of_diff)
     leaves `via: "message-bus"` out (graph_queries.ASYNC_VIA) while the reachability walks follow it.
-    Where an HTTP or GraphQL call also links the pair, those stitches run later and own the one edge.
+    Where an HTTP or GraphQL call also links the pair, the pair keeps that stitch's edge.
 
     One edge per pair, `topics` lists every topic they share. A callable that subscribes to its own
     topic gets no self-loop. Built from the same extraction as the raw edges, so it is a pure function
@@ -371,6 +371,24 @@ def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
                   {"provenance": "message-bus", "via": "message-bus", "topics": sorted(found)})
         for ((pub_id, pub_label), (sub_id, sub_label)), found in sorted(shared.items())
     ]
+
+
+def _without_other_stitches_pairs(writer: GraphWriter, invokes: list[GraphEdge]) -> list[GraphEdge]:
+    """`invokes` less the pairs another stitch already links with its own INVOKES (an HTTP or GraphQL
+    call between the same two callables). Those stitches run before this one (order), and a merge would
+    take their edge over: its `via` would read "message-bus", so impact_of_diff would stop treating the
+    call as a dependency, and this stitch's next clear would delete it. The pair keeps their edge."""
+    if not invokes:
+        return invokes
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (a:{SHARED_NODE_LABEL})-[r:INVOKES]->(b) WHERE a.id IN $ids "
+        "AND coalesce(r.provenance, '') <> 'message-bus' RETURN DISTINCT a.id, b.id",
+        {"ids": sorted({e.from_key["id"] for e in invokes})},
+        "ids",
+    )
+    taken = {(a, b) for a, b in rows}
+    return [e for e in invokes if (e.from_key["id"], e.to_key["id"]) not in taken]
 
 
 def _read_callables(writer: GraphWriter):
