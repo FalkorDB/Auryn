@@ -2305,7 +2305,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             raise click.ClickException(f"--test-list {one} names no tests (format {test_list_format})")
         listed = (listed or []) + ids
     doc_files: set[str] = set()  # files where a docstring or a comment changed
-    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files) if not missing else {}
+    c_imports: dict[str, list[tuple[int, int]]] = {}  # C-family ranges changing only #include lines
+    changed = test_impact.code_changes(diff, read(old_rev), read(new_rev), docs=doc_files,
+                                       imports=c_imports) if not missing else {}
     # the new side's files: head's, through git, when it's a commit -- not whatever is checked out
     # (the index's, with --staged: a staged lockfile bump must be read from there)
     # a runner's `always` tests join every selection, its `docs` tests one that changes a docstring
@@ -2348,7 +2350,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
                                    declared_tests=declared, test_patterns=test_files, cases=by_case,
-                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
+                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged),
+                                   imports=c_imports)
     if sel.stale_files:
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
         click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
