@@ -1329,6 +1329,10 @@ def test_lcov_drops_files_the_run_never_loaded(tmp_path):
     named.write_text(report.format(t="t1") + report.format(t="t2").removesuffix("end_of_record\n"))
     assert test_impact.read_lcov_tests(str(named), str(tmp_path)) == {
         "t1": {"src/used.js": {2, 3}}, "t2": {"src/used.js": {2, 3}}}  # (t2's record has no end_of_record)
+    # a test that loaded none of the repository's files still ran: it is there, with nothing
+    only = tmp_path / "only.info"
+    only.write_text(report.format(t="t3").split("TN:t3\nSF:" + str(tmp_path) + "/src/used.js")[0])
+    assert test_impact.read_lcov_tests(str(only), str(tmp_path)) == {"t3": {}}
 
 
 def test_lcov_the_line_declaring_a_function_that_never_ran_is_not_run(tmp_path):

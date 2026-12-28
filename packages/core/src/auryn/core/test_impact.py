@@ -2134,19 +2134,29 @@ def read_lcov_tests(path: str, repo_root: str) -> dict[str, dict[str, set[int]]]
     say nothing about which test ran what."""
     paths = _RepoPaths(repo_root)
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+    unnamed = 0
+
+    def named(fh):
+        """The file's lines, streamed, counting the records without a test name and registering
+        every test named: one whose records ran nothing in the repository still ran (it replaces
+        the coverage a re-import had of it)."""
+        nonlocal unnamed
+        tn = ""
+        for line in fh:
+            if line.startswith("TN:"):
+                tn = line[3:].strip()
+            elif line.startswith("SF:"):
+                unnamed += not tn
+                if tn:
+                    out[tn]  # noqa: B018 -- registered, though nothing of it may count
+            elif line.startswith("end_of_record"):
+                tn = ""
+            yield line
+
     with open(path, encoding="utf-8", errors="replace") as fh:
-        lines = fh.readlines()
-    tn, unnamed = "", 0
-    for line in lines:
-        if line.startswith("TN:"):
-            tn = line[3:].strip()
-        elif line.startswith("SF:"):
-            unnamed += not tn
-        elif line.startswith("end_of_record"):
-            tn = ""
-    for name, rel, hit in _lcov_records(lines, paths):
-        if name:
-            out[name][rel] |= hit
+        for name, rel, hit in _lcov_records(named(fh), paths):
+            if name:
+                out[name][rel] |= hit
     if unnamed:  # even beside named ones: what an unnamed record ran would be missing from some test
         raise ValueError(f"{path}: {unnamed} LCOV records carry no test name (TN:); use a manifest instead")
     return {t: dict(v) for t, v in out.items()}
