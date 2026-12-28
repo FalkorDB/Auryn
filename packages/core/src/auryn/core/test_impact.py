@@ -6011,7 +6011,8 @@ _MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ 
 # `const int LIMIT = 3`, `struct Slot<T>`), or a macro's
 _DECLARES = re.compile(
     r"\b(?:const|static|enum|struct|union|type|typedef)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?([A-Za-z_]\w*)\s*(?=[=:;{<]|$)"
-    r"|\b(?:define|macro_rules!)\s*([A-Za-z_]\w*)")
+    r"|\b(?:define|macro_rules!)\s*([A-Za-z_]\w*)"
+    r"|\b(?:struct|union)\s+([A-Za-z_]\w*)\s*\(")  # (a tuple struct: `struct Slot(pub u32);`)
 _REEXPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+use|export)\b")
 _RENAMES = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|export|import|from)\b")  # a line that may rename
 _NOT_NAMES = frozenset("use pub crate self super as mod export from default type".split())
@@ -6020,7 +6021,7 @@ _NOT_NAMES = frozenset("use pub crate self super as mod export from default type
 def _declared_names(line: str) -> set[str]:
     """The names a source line declares for other files: a constant, a type, a macro, and the names
     a re-export passes on (`pub use a::{B, C as D}`: B, C, D -- not the modules on the way)."""
-    out = {a or b for a, b in _DECLARES.findall(line)}
+    out = {a or b or c for a, b, c in _DECLARES.findall(line)}
     if _REEXPORT.match(line):
         out |= {m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)(?!\w|\s*::)", line)} - _NOT_NAMES
     return out
@@ -6106,8 +6107,8 @@ def _enclosing_types(text: str | None, ranges: Iterable[tuple[int, int]], most: 
         for n in range(max(lo, 1), min(hi, len(lines)) + 1):
             depth = 0
             for k in range(n - 1, max(n - 1 - most, -1), -1):
-                line = lines[k] if k != n - 1 else ""
-                depth += line.count("}") - line.count("{")
+                line = lines[k] if k != n - 1 else ""  # (a tuple struct's fields: in parentheses)
+                depth += line.count("}") + line.count(")") - line.count("{") - line.count("(")
                 if depth < 0:  # the block this line is in opens here: its header may start lines above
                     head = line
                     for j in range(k - 1, max(k - 6, -1), -1):  # (`pub struct Slot<T>` / `where ...` / `{`)

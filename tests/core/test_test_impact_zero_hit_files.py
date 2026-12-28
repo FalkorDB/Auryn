@@ -435,6 +435,7 @@ def test_a_windows_path_names_a_file_by_its_whole_path(text, named):
     ("public const int LIMIT = 3;", {"LIMIT"}),  # C#: the declarator, not the type
     ("pub struct Slot<T>", {"Slot"}),
     ("static int helper(void) {", set()),  # a C function: its callers run its lines
+    ("pub struct Slot(pub u32);", {"Slot"}),  # a tuple struct
 ])
 def test_the_names_a_line_declares(line, names):
     assert test_impact._declared_names(line) == names
@@ -476,6 +477,8 @@ def test_a_word_in_a_comment_is_not_a_use():
     ("pub struct S<T>\nwhere\n    T: Copy,\n{\n    pub at: T,\n}\n", 5, {"S"}),
     ("pub enum Mode {\n    A {\n        at: u32,\n    },\n}\n", 3, {"Mode"}),  # a variant's fields
     ("impl S {\n    fn f(&self) -> u32 {\n        let x = 1;\n    }\n}\n", 3, set()),  # a function's body
+    ("pub struct Slot(\n    pub u32,\n);\n", 2, {"Slot"}),  # a wrapped tuple struct
+    ("fn f(\n    a: u32,\n) {\n}\n", 2, set()),  # a function's parameters
 ])
 def test_the_enum_or_struct_a_line_is_in(text, line, names):
     assert test_impact._enclosing_types(text, [(line, line)]) == names
