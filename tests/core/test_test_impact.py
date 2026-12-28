@@ -4682,76 +4682,33 @@ def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
     assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}
 
 
-def _c_diff(old: str, new: str, path: str = "x.cc") -> str:
+_C_SRC = ("#include <a.h>\n\nint f() {\n  return 1;\n}\n\nint g() {\n  return twice(1);\n}\n\n"
+          "int h() {\n  return Pick<int>::value;\n}\n")
+
+
+@pytest.mark.parametrize("header", [
+    pytest.param('#include "macros.h"', id="a macro rewriting g's code (#define twice(x) 0)"),
+    pytest.param('#include "overloads.h"', id="an overload of twice that wins resolution"),
+    pytest.param('#include "pick_int.h"', id="a specialization Pick<int> changing h"),
+])
+def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_file(graph, tmp_path, header):
+    """An added header can define a macro that rewrites an unchanged function, add an overload that
+    wins its calls, or specialize a template it uses: what the file's other functions do changes
+    with no line of theirs changed. So an include beside a change to one function still selects the
+    tests of every function of the file, as any change outside a function does."""
     import difflib
-    return "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{path}", f"b/{path}",
-                                           n=0, lineterm=""))
-
-
-def test_a_cpp_include_a_changed_function_needs_selects_only_that_functions_tests(graph, tmp_path):
-    """An `#include` added beside a change to a function is what that function needs, as an import
-    is: only the function's tests run. Alone, it changes what the file compiles to: every test that
-    ran the file's code."""
     root = tmp_path / "c"
     root.mkdir()
-    src = "#include <a.h>\n\nint f() {\n  return 1;\n}\n\nint g() {\n  return 1;\n}\n"
-    (root / "x.cc").write_text(src)
-    for t in "fg":
+    (root / "x.cc").write_text(_C_SRC)
+    for t, line in (("f", 4), ("g", 8), ("h", 12)):
         (root / f"{t}_test.cc").write_text(f"int {t}();\nint main() {{ return {t}() - 1; }}\n")
     _ingest(graph, root)
-    test_impact.ingest_coverage(graph, {"f_test.cc": {"x.cc": {4}, "f_test.cc": {2}},
-                                        "g_test.cc": {"x.cc": {8}, "g_test.cc": {2}}})
-    new = src.replace("<a.h>\n", "<a.h>\n#include \"b.h\"\n").replace("return 1;\n}\n\nint g", "return 2;\n}\n\nint g")
+    test_impact.ingest_coverage(graph, {f"{t}_test.cc": {"x.cc": {line}, f"{t}_test.cc": {2}}
+                                        for t, line in (("f", 4), ("g", 8), ("h", 12))})
+    new = _C_SRC.replace("<a.h>\n", f"<a.h>\n{header}\n").replace("return 1;\n}\n\nint g", "return 2;\n}\n\nint g")
     (root / "x.cc").write_text(new)
     _ingest(graph, root)
-
-    def select(old, new):
-        imports: dict = {}
-        changed = test_impact.code_changes(_c_diff(old, new), lambda p: old, lambda p: new, imports=imports)
-        return sorted(test_impact.select_tests(graph, changed, source_root=str(root), imports=imports).tests)
-
-    assert select(src, new) == ["f_test.cc"]
-    only = src.replace("<a.h>\n", "<a.h>\n#include \"b.h\"\n")
-    assert select(src, only) == ["f_test.cc", "g_test.cc"]  # alone: every test that ran the file
-    # without code_changes' judgement (another caller), an include is code, as before
-    changed = test_impact.code_changes(_c_diff(src, new), lambda p: src, lambda p: new)
-    assert sorted(test_impact.select_tests(graph, changed, source_root=str(root)).tests) == ["f_test.cc", "g_test.cc"]
-
-
-def test_c_include_hunks_are_judged_on_both_sides():
-    """A hunk counts as include-only by its removed lines as well as its added ones, each at its own
-    line: a removed `#undef` beside a kept include, or a `#define` replaced by an include, is code.
-    Text that looks like an include in a raw string, a block comment or a macro's continuation is
-    code too, however a comment or a string before it is written."""
-    from auryn.core.test_impact import _c_include_lines, code_changes
-
-    def imports(old, new, path="x.cc"):
-        out: dict = {}
-        code_changes(_c_diff(old, new, path), lambda p: old, lambda p: new, imports=out)
-        return out
-
-    base = '#include "config.h"\n#undef FEATURE\nint f() { return 1; }\n'
-    assert imports(base, base.replace('#undef FEATURE\n', "")) == {}
-    assert imports('#define A 1\nint f();\n', '#include <a.h>\nint f();\n') == {}
-    assert imports(base, base.replace('"config.h"', "<config.h>  // moved")) == {"x.cc": [(1, 1)]}
-    assert imports(base, '#include <b.h>\n' + base) == {"x.cc": [(1, 1)]}
-    assert imports(base, base.replace('"config.h"\n', '"config.h"\n#include CONFIG2\n'), "x.h") == {"x.h": [(2, 2)]}
-    assert imports(base, base.replace("1", "2")) == {}
-    text = ('#include <a.h>\n'                       # 1
-            '// R"( a comment, not a raw string\n'    # 2
-            'const char* s = R"x(\n'                 # 3
-            '#include <in_raw.h>\n'                  # 4
-            ')x";\n'                                 # 5
-            '/* #include <in_comment.h>\n'           # 6
-            '#include <still_comment.h> */\n'        # 7
-            'const char* q = "R\\"(";\n'           # 8
-            '#define M \\\n'                       # 9
-            '#include <continued.h>\n'               # 10
-            '  #  import <c.h>\n'                    # 11
-            "char c = '\"';\n"                      # 12
-            '#include_next <d.h>\n')                 # 13
-    assert sorted(_c_include_lines(text)) == [1, 11, 13]
-    # a continuation before CRLF, a digit separator before a raw string, a prefixed char literal
-    assert sorted(_c_include_lines('#define M \\\r\n#include <x.h>\r\n#include <y.h>\r\n')) == [3]
-    assert sorted(_c_include_lines('int n = 1\'000 ? 1 : 0; const char* s = R"(\n#include <x.h>\n)";\n')) == []
-    assert sorted(_c_include_lines("char c = u8'\"';\n#include <x.h>\n")) == [2]
+    diff = "\n".join(difflib.unified_diff(_C_SRC.splitlines(), new.splitlines(), "a/x.cc", "b/x.cc", n=0, lineterm=""))
+    changed = test_impact.code_changes(diff, lambda p: _C_SRC, lambda p: new)
+    sel = test_impact.select_tests(graph, changed, source_root=str(root))
+    assert sorted(sel.tests) == ["f_test.cc", "g_test.cc", "h_test.cc"]
