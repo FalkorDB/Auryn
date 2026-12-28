@@ -3477,7 +3477,10 @@ def ingest_repo(
     if not os.path.isdir(repo_uri):
         # Remote URI: clone into CWD (like `git clone`), then ingest the working checkout (ADR 0003).
         dest = Path.cwd() / _repo_basename(repo_uri)
-        if dest.exists():
+        if dest.resolve().parent != Path.cwd().resolve() or dest.name in ("", ".", ".."):
+            raise click.ClickException(f"can't clone {repo_uri!r} into the current directory: "
+                                       "its last path segment isn't a folder name")
+        if dest.exists() or dest.is_symlink():
             raise click.ClickException(f"destination path {dest.name!r} already exists")
         try:
             subprocess.run(["git", "clone", repo_uri, str(dest)], check=True)
