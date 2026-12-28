@@ -22,7 +22,7 @@ this ADR decides what the action sends to feed it, and the promise we make about
 - `dashboard`: the same numbers with the PR number and author type, stored under the repository and
   its org. Every repository, public or private, gets the same **repository page**. The page of a
   private repository, and of a public one that didn't ask to be listed, is visible only to members
-  of its GitHub org. A further input, `telemetry-public: true`, lists a public repository: anyone can
+  of its GitHub org, or, for a repository owned by a personal account, to that account. A further input, `telemetry-public: true`, lists a public repository: anyone can
   see its page, and it counts in the public totals. The collector honours this input only when the
   token's `repository_visibility` claim is `public`.
 
@@ -34,16 +34,17 @@ over that org's own repositories, visible only to its members ("all FalkorDB pri
 team dimension and no cross-org views. A team input can come later.
 
 **Never sent, at any level:** source code, file paths, function names, branch names, commit
-messages, people's names, logins or emails. Test names are sent only for misses at `dashboard`
-(section 7). For anything else a page links to the GitHub run or PR, so GitHub enforces access and
+messages, people's names, logins or emails. The one exception is a miss at `dashboard`: its record
+carries the missed test ids (section 7), and a test id holds the test's file path and name. For anything else a page links to the GitHub run or PR, so GitHub enforces access and
 we store no further detail. The payload is printed in the job log before sending, so anyone can see
 exactly what left. No ids are hashed: a hash means nothing on a page and only looks anonymous.
 One exception the data-use page states: a repository owned by a personal account has the owner's
 login in its display name (`owner/repo`). That name is public on GitHub, and the owner opted in.
 
 **2. Keys.** The collector reads identity from the OIDC token's claims and ignores any identity the
-payload claims. At `dashboard`, records are keyed by `repository_id` and `repository_owner_id`. These
-are numeric, so renames and transfers don't split history. At `counts`, the collector stores an
+payload claims. At `dashboard`, records are keyed by `repository_id`, which is numeric, so renames and
+transfers don't split history. `repository_owner_id` is kept as the repository's current owner,
+updated by each event, for the org grouping and access. At `counts`, the collector stores an
 **opaque internal key** in place of the repository: a random id assigned the first time it sees a
 `repository_id`, in a mapping table that is never displayed or exported. The key is needed for two
 things only: counting distinct unlisted repositories, and deleting a repository's records on request.
@@ -131,19 +132,21 @@ about one event per CI step. The collector and the UI live in the private reposi
 audience is that origin. Why not a hosted observability vendor: identified data would sit with a
 third party, we would still need our own per-org access control, and the UI needs plain SQL
 aggregations. Sign-in to the UI uses a **GitHub App** with read-only `metadata` and `members`
-permissions, not an OAuth app, whose private-repository scope also grants write. An org installs the
-app to open its pages: its consent on the viewing side, as `telemetry: dashboard` is on the sending
-side. Each page load checks repository access or org membership with the viewer's token.
+permissions, not an OAuth app, whose private-repository scope also grants write. An org (or a personal
+account, for its own repositories) installs the app to open its pages: its consent on the viewing side, as `telemetry: dashboard` is on the sending
+side. Each page load checks, with the viewer's token, that the viewer is a member of the owning org or is
+the owning personal account.
 
 **Savings** are counted net of Auryn's own time: each run's `selection_s`, and the `recording_s`
 of the default branch's push recordings, which are subtracted from the repository's total.
 
 **10. Data handling.** A public data-use page (`https://tia-telemetry.falkordb.com/data-use`) lists
 every field below and what we do with it. We
-keep records 13 months, so a year can be compared with the previous one. Deletion: an org admin
+keep records 13 months, so a month can be compared with the same month a year before. Deletion: an org admin
 deletes the org's data from the UI's Setup page, or by an email to info@falkordb.com (the contact
 for any question about the data). A repository's `counts`
-records are found through its internal key and deleted too. We hold no personal data. A PR number of a
+records are found through its internal key and deleted too. We hold no personal data beyond the
+owner's login in a personal repository's display name (section 1). A PR number of a
 private repository is shown only to the org's members.
 
 ## Payload schema (v1)
