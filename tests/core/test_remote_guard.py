@@ -282,7 +282,9 @@ def test_an_internal_git_server_is_refused_with_the_opt_in_named(dns, monkeypatc
 
 
 @pytest.mark.parametrize("command", ['ssh -i "$K/a" || ssh -i "$K/b"', "ssh -i k; ssh x", "ssh -i k && true",
-                                     "ssh -i k | tee", "ssh -i k &", "(ssh -i k)", "ssh -i k\nssh x"])
+                                     "ssh -i k | tee", "ssh -i k &", "(ssh -i k)", "ssh -i k\nssh x",
+                                     'ssh -i "$(ssh 127.0.0.1)"', "ssh -i `ssh 127.0.0.1`",
+                                     'ssh -o ProxyCommand="$(ssh other cmd)"'])
 def test_an_ssh_command_that_chains_another_is_refused(dns, monkeypatch, command):
     """git appends the destination to the last command: a second ssh would connect without the pin."""
     monkeypatch.setenv("GIT_SSH_COMMAND", command)
@@ -302,3 +304,34 @@ def test_the_ssh_program_is_the_word_that_was_checked(dns, monkeypatch):
     with remote_guard.enforced():
         cmd = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
     assert cmd.startswith("/usr/bin/ssh -o HostName=140.82.112.3 ") and cmd.endswith(" -o 'ProxyCommand=a|b;c'")
+
+
+def test_a_quoted_ssh_path_with_spaces_and_a_literal_git_ssh_are_kept(dns, monkeypatch, tmp_path):
+    """A program path with spaces (quoted, or a NBSP inside it) stays one word; GIT_SSH is a path, not a
+    shell command, so a `$` in it is literal."""
+    monkeypatch.setenv("GIT_SSH_COMMAND", '"C:/Program Files/Git/usr/bin/ssh.exe" -i "$HOME/.ssh/key"')
+    with remote_guard.enforced():
+        cmd = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
+    assert cmd.startswith("'C:/Program Files/Git/usr/bin/ssh.exe' -o HostName=") and cmd.endswith(' -i "$HOME/.ssh/key"')
+    monkeypatch.setenv("GIT_SSH_COMMAND", "/opt/non\u00a0breaking/ssh -i k")
+    with remote_guard.enforced():
+        cmd = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
+    assert cmd.startswith("'/opt/non\u00a0breaking/ssh' -o HostName=") and cmd.endswith(" -i k")
+    monkeypatch.delenv("GIT_SSH_COMMAND")
+    monkeypatch.setenv("BIN", "plain")
+    monkeypatch.setenv("GIT_SSH", "/tmp/$BIN/ssh")
+    monkeypatch.setattr(remote_guard, "_git_out", lambda args, cwd: "ssh://git@github.com/a/b.git"
+                        if "ls-remote" in args else None)  # no core.sshCommand from the machine's config
+    with remote_guard.enforced():
+        cmd = remote_guard.git_env("ssh://git@github.com/a/b.git")["GIT_SSH_COMMAND"]
+    assert cmd.startswith("'/tmp/$BIN/ssh' -o HostName=")
+
+
+def test_a_failed_git_version_probe_is_asked_again(monkeypatch):
+    """One failed or timed-out `git --version` mustn't refuse https remotes until the process restarts."""
+    monkeypatch.setattr(remote_guard, "_GIT_VERSIONS", {})
+    answers = iter([None, "git version 2.45.1"])
+    monkeypatch.setattr(remote_guard, "_git_out", lambda args, cwd: next(answers))
+    assert remote_guard._git_version() is None
+    assert remote_guard._git_version() == (2, 45)
+    assert remote_guard._git_version() == (2, 45)  # cached once known

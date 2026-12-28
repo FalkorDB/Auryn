@@ -28,7 +28,6 @@ Outside :func:`enforced` (the CLI) nothing changes: the user's own command reach
 
 from __future__ import annotations
 
-import functools
 import ipaddress
 import os
 import re
@@ -200,11 +199,24 @@ def _effective_url(uri: str, repo_dir: str | None) -> str:
 _PIN_MIN_GIT = (2, 37)
 
 
-@functools.lru_cache(maxsize=1)
 def _git_version() -> tuple[int, int] | None:
-    """(major, minor) of the git on PATH, or None when it can't be told."""
+    """(major, minor) of the git GitPython runs, or None when it can't be told (asked again next time)."""
+    return _known_git_version(_git_executable()) or _read_git_version()
+
+
+_GIT_VERSIONS: dict[str, tuple[int, int]] = {}
+
+
+def _known_git_version(executable: str) -> tuple[int, int] | None:
+    return _GIT_VERSIONS.get(executable)
+
+
+def _read_git_version() -> tuple[int, int] | None:
     m = re.search(r"(\d+)\.(\d+)", _git_out(["--version"], None) or "")
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    if not m:
+        return None  # not cached: a failed or timed-out probe doesn't refuse every later https remote
+    version = _GIT_VERSIONS[_git_executable()] = (int(m.group(1)), int(m.group(2)))
+    return version
 
 
 _OPENSSH = re.compile(r"(?:^|[\\/])ssh(?:\.exe)?$", re.IGNORECASE)
@@ -215,15 +227,21 @@ def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
     options kept -- with the pin's options FIRST: OpenSSH takes the first value it reads for an option,
     so nothing in the command or in an ssh config file can point it elsewhere. A command that isn't
     OpenSSH can't be pinned this way: refused."""
-    command = (os.environ.get("GIT_SSH_COMMAND") or _git_out(["config", "core.sshCommand"], repo_dir)
-               or shlex.quote(os.environ.get("GIT_SSH") or "ssh"))
-    try:
-        argv = shlex.split(command)  # git runs it through a POSIX shell, Git for Windows' too
-    except ValueError:
-        argv = []
-    rest, compound = _scan(command)
-    program = os.path.expanduser(os.path.expandvars(argv[0])) if argv else ""
-    if not argv or compound or not _OPENSSH.search(program) or re.search(r"[$`\s]", program):
+    command = os.environ.get("GIT_SSH_COMMAND") or _git_out(["config", "core.sshCommand"], repo_dir)
+    if not command:  # GIT_SSH names a program, not a shell command: taken literally, as git does
+        program = os.environ.get("GIT_SSH") or "ssh"
+        argv, rest, compound = [program], "", False
+    else:
+        try:
+            argv = shlex.split(command)  # git runs it through a POSIX shell, Git for Windows' too
+        except ValueError:
+            argv = []
+        rest, compound = _scan(command)
+        word = argv[0] if argv else ""
+        program = os.path.expanduser(os.path.expandvars(word))
+        if program != word and re.search(r"[\s$`]", program):  # expanded into several words, or not at all
+            program = ""
+    if not argv or compound or not program or not _OPENSSH.search(program):
         raise RemoteRefused("an ssh remote needs a plain OpenSSH command here: "
                             "the configured ssh command can't be pinned")
     pin = ["-o", f"HostName={address}", "-o", f"HostKeyAlias={host}", "-o", "ProxyCommand=none",
@@ -235,9 +253,9 @@ def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
 
 def _scan(command: str) -> tuple[str, bool]:
     """The text after `command`'s first shell word, as written (with its leading space), and whether the
-    command holds a shell operator outside quotes (`;`, `&`, `|`, a parenthesis, a newline) that
-    could run a second, unpinned command."""
-    i = len(command) - len(command.lstrip())
+    command holds a shell operator outside quotes (`;`, `&`, `|`, a parenthesis, a newline) or a command
+    substitution (`$(...)`, backticks; inside double quotes too) that could run a second, unpinned ssh."""
+    i = len(command) - len(command.lstrip(" \t"))
     end = None
     quote = None
     compound = False
@@ -247,13 +265,15 @@ def _scan(command: str) -> tuple[str, bool]:
             quote = None if c == "'" else quote
         elif c == "\\":
             i += 1
+        elif c == "`" or command.startswith("$(", i):
+            compound = True
         elif quote == '"':
             quote = None if c == '"' else quote
         elif c in "'\"":
             quote = c
         elif c in ";&|()\n\r":
             compound = True
-        elif c.isspace() and end is None:
+        elif c in " \t" and end is None:  # the shell's word separators (not every Unicode space)
             end = i
         i += 1
     return (command[end:] if end is not None else ""), compound
