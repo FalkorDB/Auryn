@@ -3226,7 +3226,7 @@ def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of
                                                          "    assert count() == 1\n")
     (root / "pkg" / "tests" / "test_parts.py").write_text("from pkg.kit.parts import Part\n\n\ndef test_part():\n"
                                                         "    assert Part().n == 1\n")
-    (root / "pkg" / "star.py").write_text("from pkg.kit.parts import *  # noqa: F403\n\n\ndef made():\n"
+    (root / "pkg" / "star.py").write_text("from pkg.kit.parts import\t*  # noqa: F403\n\n\ndef made():\n"
                                           "    return Part()  # noqa: F405\n")  # no IMPORTS edge for `*`
     (root / "pkg" / "tests" / "test_star.py").write_text("from pkg.star import made\n\n\ndef test_made():\n"
                                                        "    assert made()\n")

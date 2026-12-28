@@ -4889,9 +4889,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         loaded = {where[i] for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
                                                     "WHERE n._import_time = true RETURN n.id", ids) if i in where}
         for f in readers:
-            if shared is not None and f in loaded and test_module(f):
-                # a test module's import-time code is credited to its own tests (selected above); a
-                # test module importing it reads it too
+            if shared is not None and test_module(f):
+                # a test module's own code is credited to its own tests (selected above); a test
+                # module importing it may read what it computed as it loaded
                 shared = shared + live_importers(f)
             elif shared is not None and f in loaded:
                 using = users_of_module(f)
@@ -4990,11 +4990,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         subpackage's `__init__.py` as `from pkg import sub`, under any
         local name -- the edge keeps the local one, so the importer's text is checked for the
         module's; one whose text can't be read counts)."""
-        seen = set(paths)
-        for p in paths:  # importing a package's module runs the package's __init__.py first
-            if posixpath.basename(p) == "__init__.py":
-                folder = posixpath.dirname(p)
-                seen |= {m for m in modules if m.startswith(folder + "/" if folder else "")}
+        def with_package(files: set[str]) -> set[str]:
+            """`files` and, for a package's __init__.py, every module under its folder: importing
+            one of them runs the __init__.py first."""
+            out = set(files)
+            for p in files:
+                if posixpath.basename(p) == "__init__.py":
+                    folder = posixpath.dirname(p)
+                    out |= {m for m in modules if m.startswith(folder + "/" if folder else "")}
+            return out
+
+        seen = with_package(set(paths))
         frontier = set(seen)
         for _ in range(_STATIC_DEPTH):
             # a package's __init__.py re-exporting the module (`from . import mod as m`), which no
@@ -5004,8 +5010,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 stem = posixpath.splitext(posixpath.basename(p))[0]
                 if (init != p and init in modules and init not in seen
                         and names_module(init, stem)):
-                    frontier.add(init)
-                    seen.add(init)
+                    grown = with_package({init}) - seen
+                    frontier |= grown
+                    seen |= grown
             by_id = {modules[p]: p for p in frontier if p in modules}
             if not by_id:
                 break
@@ -5026,8 +5033,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 stem = posixpath.splitext(posixpath.basename(p))[0]
                 if stem == "__init__":
                     stem = posixpath.basename(posixpath.dirname(p))
-                pattern = re.compile(rf"^\s*from\s+[\w.]*\b{re.escape(stem)}\s+import\s+\*", re.MULTILINE)
+                pattern = re.compile(rf"^\s*from\s+[\w.]*\b{re.escape(stem)}\s+import\s*\*", re.MULTILINE)
                 found |= {f for f in stars if f != p and pattern.search(text_of(f))}
+            found = with_package(found)
             frontier = found - seen
             seen |= found
         return seen - set(paths)
@@ -5038,7 +5046,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The Python files holding a `from ... import *`."""
         nonlocal star_files
         if star_files is None:
-            star_files = [f for f in sorted(set(spans) | set(modules)) if f.endswith(".py") and "import *" in text_of(f)]
+            star = re.compile(r"\bimport\s*\*")
+            star_files = [f for f in sorted(set(spans) | set(modules)) if f.endswith(".py") and star.search(text_of(f))]
         return star_files
 
     def recorded_tests_in(path: str) -> bool:
