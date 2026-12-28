@@ -3080,3 +3080,4 @@ def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
     rel = lambda fw: sorted(os.path.relpath(p, tmp_path).replace(os.sep, "/") for p in dotnet_tools.app_folders(str(tmp_path), fw))
     assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
     assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
+    assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0

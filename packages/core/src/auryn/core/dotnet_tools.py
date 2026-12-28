@@ -655,7 +655,9 @@ def app_folders(root: str, framework: str | None = None) -> list[str]:
         if "bin" in dirs and any(f.endswith((".csproj", ".vbproj", ".fsproj")) for f in files):
             for sub, _, names in os.walk(os.path.join(here, "bin")):
                 configs = [os.path.join(sub, n) for n in names if n.endswith(".runtimeconfig.json")]
-                if configs and (framework is None or any(_app_framework(c) in (framework, None) for c in configs)):
+                # (a runtimeconfig names the base framework: net8.0 for net8.0-windows)
+                if configs and (framework is None or any(_app_framework(c) in (framework.split("-")[0], None)
+                                                         for c in configs)):
                     out.add(sub)
             dirs.remove("bin")
     return sorted(out)
