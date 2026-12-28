@@ -2038,8 +2038,8 @@ def _lcov_records(lines, paths: _RepoPaths, files: dict[str, bool] | None = None
         if not rel:
             return None
         lines_hit = {ln for ln in hit if ran.get(ln, True)} if not unloaded else set()
-        if files is not None and counted:
-            files[rel] = files.get(rel, False) or bool(lines_hit)
+        if files is not None and counted:  # (any count, a declaring line's too: only an unloaded file ran none)
+            files[rel] = files.get(rel, False) or (bool(hit) and not unloaded)
         return (tn, rel, lines_hit) if lines_hit else None
 
     for line in lines:
@@ -4751,9 +4751,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return path in tree and _may_be_untested(path)
 
     user_texts: dict[str, str] = {}  # the files tests ran code of, and the tests' own, read once: for select_users
-    alias_texts: dict[str, str] = {}  # every source file's text, read once: a constant's aliases (select_users)
+    users_done: set[tuple[str, bool]] = set()
+    derived: dict[str, dict[str, set[str]]] = {}  # a language -> {a name -> the names declared from it} (select_users)
 
     def select_users(path: str, macros: bool = True) -> None:
+        if (path, macros) in users_done or (path, True) in users_done:  # (once a file: the same answer)
+            return
+        users_done.add((path, macros))
         """What a change to declarations of `path` (a constant, a macro: no line coverage measures
         them, and a compiled language puts them in the code that uses them) may change though no
         line of `path` runs. The tests that ran code of the files importing or including `path`;
@@ -4781,20 +4785,42 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 "MATCH (f:File)-[:DEFINES]->(d:Macro) WHERE f.path = $p OR f.file_path = $p "
                 "RETURN DISTINCT d.name", {"p": path}).result_set if n}
             names |= _macro_names(_read(source_root, path)) | _macro_names(_read(old_root, path))
+        new_text, old_text = _read(source_root, path), _read(old_root, path)
         # one added or removed (its users: tests still naming a removed one), wherever the change is
-        names |= _macro_names(_read(source_root, path)) ^ _macro_names(_read(old_root, path))
-        names = {n.rsplit(".", 1)[-1] for n in names}
-        if names:  # ...and what any file renames one to (`pub use search::DEPTH as LEVEL`), and so on
-            if not alias_texts:
-                alias_texts.update((f, _read(source_root, f) or "") for f in sorted(set(spans) | set(modules)))
-            seen_names: set[str] = set()
-            while fresh := names - seen_names:
-                seen_names |= fresh
-                alias = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(fresh))) + r")\s+as\s+([A-Za-z_$][\w$]*)")
-                names |= {a for text in alias_texts.values() for a in alias.findall(text)}
+        names |= _macro_names(new_text) ^ _macro_names(old_text)
+        # what the changed lines declare, on both sides (a removed or renamed constant, an enum's
+        # variant, a type, a re-export), by the text: the graph has the new side's, and not every kind
+        lines = (new_text or "").splitlines()
+        names |= {n for lo, hi in ranges for line in lines[max(lo, 1) - 1:max(hi, 0)] for n in _declared_names(line)}
+        names |= _removed_declarations(old_text, new_text)
+        outside = [(lo, hi) for lo, hi in ranges  # (lines outside every function: a function's own are its code)
+                   if any(not any(sp.lo <= n <= sp.hi for sp in spans.get(path, ())) for n in range(lo, hi + 1))]
+        if outside:  # ...and the enum a changed line outside a function is inside (a discriminant)
+            names |= {n for n, lo, hi in graph.ro_query(
+                "MATCH (f:File)-[:DEFINES]->(d:Enum) WHERE (f.path = $p OR f.file_path = $p) "
+                "AND d.line_start > 0 RETURN d.name, d.line_start, d.line_end",
+                {"p": path}).result_set
+                if n and lo is not None and hi is not None and any(lo <= b and hi >= a for a, b in outside)}
+        # (one the old side lacks is new: no code the change left alone can name it, and the changed
+        # code selects its own tests -- a new file's declarations, all of them)
+        old_words = set(_IDENT.findall(old_text)) if old_text else set()
+        names = {n for n in (n.rsplit(".", 1)[-1] for n in names if n) if n in old_words} - _KEYWORDS
+        if names:  # ...and what any file declares from one, in any file: `pub use search::DEPTH as LEVEL`,
+            # `pub const LEVEL: usize = search::DEPTH;` -- and so on (a module no test runs between)
+            kin = _language_of(path)  # (in its own language's files: another's names are another's)
+            if kin not in derived:
+                derived[kin] = _derivations(_read(source_root, f) or "" for f in sorted(set(spans) | set(modules))
+                                            if _language_of(f) == kin)
+            todo = list(names)
+            while todo:
+                for d in derived[kin].get(todo.pop(), ()):
+                    if d not in names:
+                        names.add(d)
+                        todo.append(d)
         if names:
             if not user_texts:
                 tests = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+                tests |= _test_sources(graph, project)
                 tests |= set(listed.by_file) if listed is not None else set()
                 user_texts.update((f, _read(source_root, f) or "") for f in sorted(
                     tests | {f for f in set(spans) | set(modules) if f in measured_set()}))
@@ -4849,6 +4875,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.uncovered.append(node)
         if named_in is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+            files |= _test_sources(graph, project)  # (a Go test's id names its package, not its file)
             files |= set(listed.by_file) if listed is not None else set()
             files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
             named_in = {f: _read(source_root, f) or "" for f in sorted(files)}  # any language's tests
@@ -5249,8 +5276,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
             sel.add(live_importers(path), f"imports {path}, which changed")
-        if untested(path) and (file_changed or _macro_names(_read(source_root, path)) != _macro_names(_read(old_root, path))):
-            # a constant (a macro) changed beside a function changed (its tests: none), a macro removed
+        if untested(path) and (file_changed or _macro_names(_read(source_root, path)) != _macro_names(_read(old_root, path))
+                               or _removed_declarations(_read(old_root, path), _read(source_root, path))):
+            # a constant (a macro) changed beside a function changed (its tests: none), one removed
             select_users(path, macros=any(not any(s.lo <= n <= s.hi for s in file_spans)
                                           for (lo, hi), hit in hits.items() if hit for n in range(lo, hi + 1)))
         for (lo, hi), hit in hits.items():
@@ -5574,13 +5602,85 @@ _CHAR = r"'(?:\\.|[^'\\\n])'"  # a C-like character ('"'), not a string; a Rust 
 # a JavaScript regex ("/"/), where an expression starts -- not a division
 _REGEX = r"(?<=[(,=:\[!&|?{};])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/"  # (no overlap: linear)
 _C_COMMENTS, _HASH_COMMENT = r"//[^\n]*|/\*.*?\*/", r"#[^\n]*"
+# raw strings, read whole before a quoted one: C#'s `"""..."""` and `@"..."`, Rust's `r#"..."#`
+_RAW = r'"""(?:.|\n)*?"""|@"(?:""|[^"])*"|\br(?P<h>#*)"(?:.|\n)*?"(?P=h)'
+
 _TOKENS = {
-    "c": re.compile("|".join((_C_COMMENTS, _CHAR, _DQ, _BQ)), re.S),
+    "c": re.compile("|".join((_C_COMMENTS, _RAW, _CHAR, _DQ, _BQ)), re.S),
     "js": re.compile("|".join((_C_COMMENTS, _REGEX, _DQ, _SQ, _BQ)), re.S),
     "hash": re.compile("|".join((_TRIPLE, _DQ, _SQ, _BQ, _HASH_COMMENT)), re.S),
     "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
 }
 _MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
+_DECLARES = re.compile(
+    r"\b(?:const|static|enum|type|typedef|define|macro_rules!)"
+    r"\s+(?:mut\s+)?([A-Za-z_]\w*)")
+_REEXPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+use|export)\b")
+_RENAMES = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|export|import|from)\b")  # a line that may rename
+_NOT_NAMES = frozenset("use pub crate self super as mod export from default type".split())
+
+
+def _declared_names(line: str) -> set[str]:
+    """The names a source line declares for other files: a constant, a type, a macro, and the names
+    a re-export passes on (`pub use a::{B, C as D}`: B, C, D -- not the modules on the way)."""
+    out = set(_DECLARES.findall(line))
+    if _REEXPORT.match(line):
+        out |= {m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)(?!\w|\s*::)", line)} - _NOT_NAMES
+    return out
+
+
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+_VALUE_DECL = re.compile(r"\b(?:const|static|define)\s+(?:mut\s+)?([A-Za-z_]\w*)")  # a value another derives from
+# words no declaration is named: a language's keywords and placeholders
+_KEYWORDS = frozenset("_ fn dyn impl mut ref Self self super crate where as true false None Some Ok Err "
+                      "new let var int char bool void auto unsigned signed long short float double usize isize "
+                      "u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 str String sizeof struct enum".split())
+_AS = re.compile(r"([\w$]+)\s+as\s+([A-Za-z_]\w*)")
+
+
+_LANGUAGES = {**dict.fromkeys((".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cu", ".cuh"), "c"),
+              **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"), "js")}
+
+
+def _language_of(path: str) -> str:
+    """A file's language, for which files share names: C and C++ (headers), JavaScript and TypeScript."""
+    ext = posixpath.splitext(path)[1].lower()
+    return _LANGUAGES.get(ext, ext)
+
+
+def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
+    """{a name: the names lines declare from it}: `X as Y` on an import or export line (Y, from X),
+    `const Y: T = X * 2` (Y, from X) -- what changing X may change, by another name."""
+    out: dict[str, set[str]] = defaultdict(set)
+    for text in texts:
+        for line in text.splitlines():
+            if " as " in line and _RENAMES.match(line):
+                for a, b in _AS.findall(line):
+                    out[a].add(b)
+            if (m := _VALUE_DECL.search(line)) and (eq := line.find("=", m.end())) >= 0:  # (its value: not its type)
+                for w in set(_IDENT.findall(line, eq + 1)) - _KEYWORDS:
+                    if w != m.group(1):
+                        out[w].add(m.group(1))
+    return out
+
+
+def _removed_declarations(old: str | None, new: str | None) -> set[str]:
+    """What the old side's changed (replaced or deleted) lines of a file declared (`_declared_names`)."""
+    import difflib
+    if not old:
+        return set()
+    a, b = old.splitlines(), (new or "").splitlines()
+    return {n for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+            if tag != "equal" for line in a[i1:i2] for n in _declared_names(line)}
+
+
+def _test_sources(graph, project: str | None) -> set[str]:
+    """The files the graph's tests are written in (a Go test's runner id names its package)."""
+    return {f for tid, f in graph.ro_query(
+        "MATCH (t:Entity) WHERE t.is_test = true RETURN t.id, coalesce(t.file_path, t.path)").result_set
+        if f and in_project(tid, project)}
+
+
 def _macro_names(text: str | None) -> set[str]:
     """The macros a source defines by its text (`_MACRO_DEF`)."""
     return {a or b for a, b in _MACRO_DEF.findall(text or "")}
@@ -5597,7 +5697,7 @@ def _string_literals(text: str, path: str) -> list[str]:
     comments, which name the files they describe (a Rust doc comment's `mod.rs`)."""
     family = _TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")
     quotes = "\"`" if family == "c" else "\"'`"  # (in C-like languages, single quotes are a character)
-    return [t for m in _TOKENS[family].finditer(text) if (t := m.group(0))[0] in quotes]
+    return [t for m in _TOKENS[family].finditer(text) if (t := m.group(0)).lstrip("@r#")[:1] in quotes and t[:1] in quotes + "@r"]
 
 
 def names_file(text: str, path: str) -> bool:
@@ -5606,6 +5706,7 @@ def names_file(text: str, path: str) -> bool:
     (`tools/schema.py`, `../tools/schema.py`). Not by another file's path that only shares its
     name: `graph/src/effects/mod.rs` does not name `graph/src/index/vector/mod.rs`, nor
     `xschema.py` `schema.py`."""
+    text = text.replace("\\\\", "/").replace("\\", "/")  # a Windows path's separators (escaped or not)
     base = posixpath.basename(path)
     folder = "/" + posixpath.dirname(path) + "/" if posixpath.dirname(path) else "/"
     i = text.find(base) if base else -1

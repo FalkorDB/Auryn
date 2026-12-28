@@ -31,11 +31,12 @@ FILES = {
 
         pub fn hot(x: usize) -> usize {
             let y = x + 1;
-            y.min(LIMIT)
+            y.min(LIMIT).min(crate::cold::LEVEL)
         }
         """),
-    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::LEVEL;\n    a + 1\n}\n",
-    "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n\npub use search::DEPTH as LEVEL;\n",
+    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::WIDE;\n    a + crate::cold::search::Mode::A as u32\n}\n",
+    "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n\npub use search::DEPTH as LEVEL;\n\n"
+                       "pub const WIDE: usize = search::DEPTH * 2;\n",
     "src/cold/insert.rs": textwrap.dedent("""\
         pub const LIMIT: usize = 3;
 
@@ -50,7 +51,8 @@ FILES = {
         }
         """),
     "src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n"
-                           "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n"),
+                           "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n\n"
+                           "pub enum Mode {\n    A = 1,\n}\n"),
     "src/cold/native.rs": "pub fn native() -> u32 {\n    let n = 7;\n    n\n}\n",  # no report has it
     "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n    # spare!() too\n",
     # names another file called mod.rs: not one of src/cold/
@@ -188,7 +190,8 @@ def test_a_constant_a_test_names_selects_that_test(graph, project):
     head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
     sel = _tests_for(root, base, head)
     assert not sel["run_all"], sel
-    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py", "src/checks.rs"}, sel
+    # (and test_a's hot.rs, which names LEVEL: `pub use search::DEPTH as LEVEL`)
+    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py", "tests/flow/test_b.py", "src/checks.rs"}, sel
 
 
 def test_a_constant_changed_with_a_function_beside_it_selects_the_tests_naming_it(graph, project):
@@ -199,7 +202,8 @@ def test_a_constant_changed_with_a_function_beside_it_selects_the_tests_naming_i
         "DEPTH: usize = 3;\n// searched to DEPTH\npub fn search(v: &[u32], x: u32) -> bool  {")})
     sel = _tests_for(root, base, head)
     assert not sel["run_all"], sel
-    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_b.py", "src/checks.rs"}, sel
+    # (and test_a's hot.rs, which names LEVEL: `pub use search::DEPTH as LEVEL`)
+    assert {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py", "tests/flow/test_b.py", "src/checks.rs"}, sel
 
 
 def test_a_macro_of_a_file_no_test_ran_selects_the_tests_naming_it(graph, project):
@@ -219,14 +223,42 @@ def test_a_macro_changed_with_a_function_beside_it_selects_the_tests_naming_it(g
     assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
 
 
-def test_a_constant_renamed_on_its_way_selects_the_tests_running_code_naming_the_new_name(graph, project):
-    """`pub use search::DEPTH as LEVEL` in a module no test runs; effects/mod.rs (test_b's) uses LEVEL."""
+def _why(sel, test: str) -> list[str]:
+    return [w for t, why in sel["tests"].items() if t.split("::")[0] == test for w in why]
+
+
+def test_a_constant_renamed_or_derived_on_its_way_selects_the_tests_running_code_naming_the_new_name(graph, project):
+    """In a module no test runs: `pub use search::DEPTH as LEVEL` (hot.rs, test_a's, uses LEVEL), and
+    `pub const WIDE: usize = search::DEPTH * 2` (effects/mod.rs, test_b's, uses WIDE)."""
     root, repo, base = project
     head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
     sel = _tests_for(root, base, head)
     assert not sel["run_all"], sel
-    assert any("runs code using src/cold/search.rs" in w
-               for t, why in sel["tests"].items() if t.startswith("tests/flow/test_b.py") for w in why), sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_a.py")), sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
+
+
+def test_an_enum_discriminant_selects_the_tests_running_code_naming_the_enum(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("    A = 1,", "    A = 2,")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
+
+
+def test_a_removed_constant_selects_the_tests_naming_it(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n", "")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and "src/checks.rs::depth_is_two" in sel["tests"], sel
+
+
+def test_a_changed_reexport_selects_the_tests_running_code_naming_it(graph, project):
+    """`pub use search::DEPTH as LEVEL` turned `pub use insert::LIMIT as LEVEL`, in a mod.rs of declarations."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/mod.rs": ("search::DEPTH as LEVEL", "insert::LIMIT as LEVEL")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and "tests/flow/test_a.py" in {t.split("::")[0] for t in sel["tests"]}, sel
 
 
 def test_a_removed_macro_selects_the_tests_naming_it(graph, project):
@@ -357,7 +389,38 @@ def test_a_runner_list_naming_every_runner_is_the_whole_suite(graph, tmp_path, m
     ("a.py", '# "no.py"\nDOC = """\nopen(\'in_doc.py\')\n"""\nopen(\'schema.py\')  # x',
      ['"""\nopen(\'in_doc.py\')\n"""', "\'schema.py\'"]),
     ("a.go", 'p := `raw/path.go` // `no.go`\nc := \'"\'; s := "x.go"', ["`raw/path.go`", '"x.go"']),
+    ("a.cs", 'var p = @"C:\\tools\\"; var q = "tools/schema.py"; var r = """\n  src/s.cs\n  """;',
+     ['@"C:\\tools\\"', '"tools/schema.py"', '"""\n  src/s.cs\n  """']),
+    ("a.rs", 'let a = r#"x\\"#; let b = "src/x.rs"; let c = r"y\\"; let d = "z.rs";',
+     ['r#"x\\"#', '"src/x.rs"', 'r"y\\"', '"z.rs"']),
 ])
 def test_string_literals_by_language(path, text, want):
     """A path in a string counts, by the language's syntax; one in a comment doesn't."""
     assert test_impact._string_literals(text, path) == want
+
+
+@pytest.mark.parametrize("text, named", [
+    (r"src\effects\mod.rs", False), (r"src\cold\mod.rs", True), ("src\\\\cold\\\\mod.rs", True),
+])
+def test_a_windows_path_names_a_file_by_its_whole_path(text, named):
+    assert test_impact.names_file(text, "src/cold/mod.rs") is named
+
+
+@pytest.mark.parametrize("line, names", [
+    ("pub use search::{DEPTH as LEVEL, Hit};", {"DEPTH", "LEVEL", "Hit"}),
+    ("pub const WIDE: usize = search::DEPTH * 2;", {"WIDE"}),
+    ("use std::sync::Arc;", set()),  # (an import: nothing for other files)
+    ("let x = foo as u8;", set()),
+])
+def test_the_names_a_line_declares(line, names):
+    assert test_impact._declared_names(line) == names
+
+
+def test_a_declaring_line_v8_counts_is_a_file_some_test_ran(tmp_path):
+    """V8 counts the line declaring a function never run as run: not an executed line of the test, but
+    the file was loaded -- not one no test ran."""
+    p = tmp_path / "r.info"
+    p.write_text("SF:src/a.js\nFN:1,f\nFNDA:0,f\nDA:1,1\nDA:2,0\nend_of_record\n")
+    files: dict[str, bool] = {}
+    lines = test_impact.read_coverage_file(str(p), test_impact._RepoPaths(str(tmp_path)), files)
+    assert lines == {} and files == {"src/a.js": True}
