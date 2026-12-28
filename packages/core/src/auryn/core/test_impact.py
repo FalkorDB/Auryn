@@ -6010,9 +6010,11 @@ _MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ 
 # a declaration's name: the word before its `=`, `:`, `;`, `{` or `<` (Rust's `const LIMIT: usize`, C#'s
 # `const int LIMIT = 3`, `struct Slot<T>`), or a macro's
 _DECLARES = re.compile(
-    r"\b(?:const|static|enum|struct|union|type|typedef)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?([A-Za-z_]\w*)\s*(?=[=:;{<]|$)"
+    r"\btype\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b"  # (Go's `type Slot struct {`)
+    r"|\b(?:const|static|enum|struct|union|type|typedef)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?[*&]*([A-Za-z_]\w*)\s*(?=[=:;{<\[]|$)"
     r"|\b(?:define|macro_rules!)\s*([A-Za-z_]\w*)"
     r"|\b(?:struct|union)\s+([A-Za-z_]\w*)\s*\(")  # (a tuple struct: `struct Slot(pub u32);`)
+_GO_VALUE = re.compile(r"\b(?:var|const)\s+([A-Za-z_]\w*)\b(?:\s+([A-Za-z_]\w*)(?=\s*=))?(?=\s*=|\s+[\w*\[]|\s*$)")
 _REEXPORT = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+use|export)\b")
 _RENAMES = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|export|import|from)\b")  # a line that may rename
 _NOT_NAMES = frozenset("use pub crate self super as mod export from default type".split())
@@ -6021,7 +6023,9 @@ _NOT_NAMES = frozenset("use pub crate self super as mod export from default type
 def _declared_names(line: str) -> set[str]:
     """The names a source line declares for other files: a constant, a type, a macro, and the names
     a re-export passes on (`pub use a::{B, C as D}`: B, C, D -- not the modules on the way)."""
-    out = {a or b or c for a, b, c in _DECLARES.findall(line)}
+    out = {next(g for g in m if g) for m in _DECLARES.findall(line)}
+    # Go's `var Limit = 3`, `var x int = 3`, `const Limit int = 3` (and C#'s `const int LIMIT = 3`: both words)
+    out |= {w for m in _GO_VALUE.findall(line) for w in m if w} - _KEYWORDS
     if _REEXPORT.match(line):
         out |= {m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)(?!\w|\s*::)", line)} - _NOT_NAMES
     return out
@@ -6029,7 +6033,7 @@ def _declared_names(line: str) -> set[str]:
 
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 _VALUE_DECL = re.compile(  # a value another derives from (its name, as _DECLARES reads it)
-    r"\b(?:const|static)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?([A-Za-z_]\w*)\s*(?=[=:;])|\bdefine\s+([A-Za-z_]\w*)")
+    r"\b(?:const|static)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?[*&]*([A-Za-z_]\w*)\s*(?=[=:;\[])|\bdefine\s+([A-Za-z_]\w*)")
 # words no declaration is named: a language's keywords and placeholders
 _KEYWORDS = frozenset("_ fn dyn impl mut ref Self self super crate where as true false None Some Ok Err "
                       "new let var int char bool void auto unsigned signed long short float double usize isize "
@@ -6096,7 +6100,9 @@ def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
     return out
 
 
-_TYPE_HEAD = re.compile(r"\b(?:enum|struct|union)\s+([A-Za-z_]\w*)")
+_TYPE_HEAD = re.compile(r"\b(?:enum|struct|union)\s+([A-Za-z_]\w*)|\btype\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")
+_VALUE_BLOCK = re.compile(r"^\s*(?:var|const)\s*\(\s*$")  # Go's `var (` ... `)`: each line declares one
+_ATTRIBUTE = re.compile(r"^\s*(?:#!?\[|@[A-Za-z]|\[[A-Za-z])")  # Rust's `#[repr(C)]`, Java's `@Ann`, C#'s `[Flags]`
 
 
 def _enclosing_types(text: str | None, ranges: Iterable[tuple[int, int]], most: int = 400) -> set[str]:
@@ -6116,7 +6122,11 @@ def _enclosing_types(text: str | None, ranges: Iterable[tuple[int, int]], most: 
                             break
                         head = lines[j] + " " + head
                     if m := _TYPE_HEAD.search(head):
-                        out.add(m.group(1))
+                        out.add(m.group(1) or m.group(2))
+                        break
+                    if _VALUE_BLOCK.match(line):
+                        if w := re.match(r"\s*([A-Za-z_]\w*)", lines[n - 1]):
+                            out.add(w.group(1))
                         break
                     if re.search(r"\bfn\b|\)\s*(?:->[^{]*)?\{?\s*$", head):  # a function's body: no type's field
                         break
@@ -6134,9 +6144,20 @@ def _old_changed(old: str | None, new: str | None) -> list[tuple[int, int]]:
             difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal" and i2 > i1]
 
 
+def _past_attributes(lines: list[str], lo: int, hi: int, most: int = 12) -> int:
+    """`hi`, or past it to the declaration an attribute among lines lo..hi (1-based) is on."""
+    if not any(_ATTRIBUTE.match(x) for x in lines[max(lo, 1) - 1:hi]):
+        return hi
+    k = hi
+    while k < len(lines) and k - hi < most and (_ATTRIBUTE.match(lines[k - 1]) or not lines[k - 1].strip()):
+        k += 1
+    return k
+
+
 def _declared_in(text: str | None, ranges: Iterable[tuple[int, int]]) -> set[str]:
     """What the statements holding a line of `ranges` (1-based) declare (`_declared_names`)."""
-    ranges = list(ranges)
+    lines = (text or "").splitlines()
+    ranges = [(lo, _past_attributes(lines, lo, hi)) for lo, hi in ranges]
     return {n for lo, hi, joined in _spans(text or "") if any(lo <= b and hi >= a for a, b in ranges)
             for n in _declared_names(joined)} if ranges else set()
 

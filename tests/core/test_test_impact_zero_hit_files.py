@@ -436,6 +436,11 @@ def test_a_windows_path_names_a_file_by_its_whole_path(text, named):
     ("pub struct Slot<T>", {"Slot"}),
     ("static int helper(void) {", set()),  # a C function: its callers run its lines
     ("pub struct Slot(pub u32);", {"Slot"}),  # a tuple struct
+    ("var Limit = 3", {"Limit"}),  # Go
+    ('static const char *NAME = "x";', {"NAME"}),  # C: a pointer
+    ("static const int SIZES[] = {1, 2};", {"SIZES"}),
+    ("type Slot struct {", {"Slot"}),
+    ("pub const LIMIT: usize = 3;", {"LIMIT"}),
 ])
 def test_the_names_a_line_declares(line, names):
     assert test_impact._declared_names(line) == names
@@ -479,6 +484,8 @@ def test_a_word_in_a_comment_is_not_a_use():
     ("impl S {\n    fn f(&self) -> u32 {\n        let x = 1;\n    }\n}\n", 3, set()),  # a function's body
     ("pub struct Slot(\n    pub u32,\n);\n", 2, {"Slot"}),  # a wrapped tuple struct
     ("fn f(\n    a: u32,\n) {\n}\n", 2, set()),  # a function's parameters
+    ("type Slot struct {\n\tAt uint32\n}\n", 2, {"Slot"}),  # Go
+    ("var (\n\tLimit = 3\n\tOther = 4\n)\n", 2, {"Limit"}),  # a Go block of values
 ])
 def test_the_enum_or_struct_a_line_is_in(text, line, names):
     assert test_impact._enclosing_types(text, [(line, line)]) == names
@@ -491,3 +498,8 @@ def test_a_changed_line_inside_a_wrapped_reexport_and_a_renamed_struct_name_what
     assert test_impact._removed_declarations("pub struct Slot {\n    pub at: u32,\n}\n",
                                              "pub struct RenamedSlot {\n    pub at: u32,\n}\n") == {"Slot"}
     assert test_impact._derivations(["const int WIDE = (int)Mode.A * 2;"])["Mode"] == {"WIDE"}
+
+
+def test_a_changed_attribute_names_the_declaration_it_is_on():
+    assert test_impact._declared_in("#[derive(Clone)]\n#[repr(packed)]\npub struct Slot {\n    pub at: u32,\n}\n",
+                                    [(2, 2)]) == {"Slot"}
