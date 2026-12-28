@@ -558,6 +558,8 @@ args = "--max-threads 1"                 # optional: more arguments for each tes
 build = true                             # default: `dotnet build` each project first
 jobs = 4                                 # test classes at a time; 1 for a suite that shares a database
 timeout = 1800                           # seconds per test class
+query = "[(Suite=BVT)&(Provider=None)]"  # optional: the traits of an xUnit query filter, as a CI job filters
+framework = "net10.0"                    # optional: the target framework of projects that build for several
 ```
 
 It builds each project (`dotnet build`, with the `dotnet` on `PATH`), lists its tests
@@ -584,8 +586,12 @@ base class defines runs, and is selected, under each class that extends it; a ne
 `[TestMethod]`) selects those classes, whatever the coverage saw, and so does a new constructor,
 `Dispose` or `InitializeAsync` of a base class. A class some of whose tests didn't run (skipped, or
 filtered out by the project's own arguments, such as another platform's tests) runs on every change,
-as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
-(VSTest projects and other frameworks are not yet).
+as a skipped test does. A project that builds for several target frameworks needs `framework` (it is
+built with `dotnet build -f` and that framework's application runs). With `query`, the runner lists
+only the tests the query's traits match and runs each class with `--filter-query
+/*/<namespace>/<class>/<traits>` (xUnit takes no simple filter beside a query, so a project whose own
+arguments use one is refused). Only xUnit v3 is supported (VSTest projects and other frameworks are
+not yet).
 
 **Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
 state across processes through a persistent store (a database or file that whichever class runs
