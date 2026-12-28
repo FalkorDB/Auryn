@@ -1346,6 +1346,16 @@ def test_lcov_the_line_declaring_a_function_that_never_ran_is_not_run(tmp_path):
                  "DA:1,1\nDA:2,1\nDA:4,1\nDA:5,0\nDA:7,1\nDA:8,0\nDA:9,1\nDA:10,3\nDA:12,1\nDA:15,1\nend_of_record\n")
     assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {
         "lib.js": {1, 2, 9, 10, 12, 15}}
+    # a name holding a comma (and LCOV 2's end line): matched whole
+    g = tmp_path / "comma.info"
+    g.write_text(f"SF:{tmp_path}/lib.js\nFN:1,3,a,b\nFN:4,b\nFNDA:1,a,b\nFNDA:0,b\nDA:1,1\nDA:4,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(g), test_impact._RepoPaths(str(tmp_path))) == {"lib.js": {1}}
+    # Python: a nested `def` line runs in its enclosing function, whether or not the nested one ran
+    (tmp_path / "lib.py").write_text("x\n" * 20)
+    h = tmp_path / "py.info"
+    h.write_text(f"SF:{tmp_path}/lib.py\nFN:1,outer\nFN:2,inner\nFNDA:1,outer\nFNDA:0,inner\nDA:1,1\nDA:2,1\nDA:3,0\n"
+                 "DA:4,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(h), test_impact._RepoPaths(str(tmp_path))) == {"lib.py": {1, 2, 4}}
 
 
 def test_one_lcov_file_with_test_names(tmp_path):

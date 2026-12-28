@@ -2006,15 +2006,19 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
 # coverage.all): the record's lines are not executions -- the lines a `c8 ignore` comment covers
 # come out as hit, in every test's report
 _LCOV_UNLOADED = "(empty-report)"
+# the sources V8's coverage measures (c8, Vitest's default), whose reports count the line declaring a
+# function as run when its module loads; elsewhere (Python's nested `def`) that line runs in its
+# enclosing function, which is left to own it
+_V8_SOURCE = re.compile(r"\.(?:[cm]?[jt]sx?|vue|svelte)$")
 
 
 def _lcov_records(lines, paths: _RepoPaths):
     """(test name, repo-relative path, executed lines) for each record of an LCOV file with any line
     executed. A file outside the repository is dropped, and so is a file the run never loaded
-    (`_LCOV_UNLOADED`). The line a function that never ran starts on is not executed either, unless
-    a function that ran starts there too: V8's coverage (c8, Vitest) counts the line declaring a
-    function as run when its module loads, which would credit every function of an imported module
-    to the test (as istanbul_lines leaves out)."""
+    (`_LCOV_UNLOADED`). In a JavaScript/TypeScript file (`_V8_SOURCE`), the line a function that never
+    ran starts on is not executed either, unless a function that ran starts there too: V8's coverage
+    (c8, Vitest) counts the line declaring a function as run when its module loads, which would
+    credit every function of an imported module to the test (as istanbul_lines leaves out)."""
     tn, rel, hit, unloaded = "", None, set(), False
     starts: dict[str, list[int]] = {}  # function name -> the lines its functions start on, in order
     ran: dict[int, bool] = {}    # a line functions start on -> whether any of them ran
@@ -2034,9 +2038,11 @@ def _lcov_records(lines, paths: _RepoPaths):
             starts, ran = {}, {}
         elif line.startswith("FN:"):
             # FN:<start>,<name>, or LCOV 2's FN:<start>,<end>,<name>
-            parts = line[3:].split(",")
-            if len(parts) >= 2 and parts[0].strip().isdigit():
-                starts.setdefault(parts[-1].strip(), []).append(int(parts[0]))
+            start, _, rest = line[3:].partition(",")
+            end, _, after = rest.partition(",")
+            name = after if after and end.strip().isdigit() else rest  # (a name may hold commas)
+            if start.strip().isdigit() and rel and _V8_SOURCE.search(rel):
+                starts.setdefault(name.strip(), []).append(int(start))
         elif line.startswith("FNDA:"):
             count, _, name = line[5:].partition(",")
             name, count = name.strip(), count.strip()
