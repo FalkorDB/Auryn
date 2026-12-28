@@ -80,7 +80,7 @@ def test_drop_vector_index_then_search_degrades(writer):
     # a moment later, and a vector query in between still reads the dropped index. Wait for that
     # job -- bounded, so a drop that never lands still fails here.
     deadline = time.monotonic() + 5.0
-    while writer.knn_search([1.0, 0.0, 0.0], 5) and time.monotonic() < deadline:
+    while time.monotonic() < deadline and writer.knn_search([1.0, 0.0, 0.0], 5):
         time.sleep(0.01)
     assert writer.knn_search([1.0, 0.0, 0.0], 5) == []
     writer.drop_vector_index(writer.SHARED_EMBEDDING_LABEL, writer.EMBEDDING_PROPERTY)  # idempotent
