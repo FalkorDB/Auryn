@@ -457,7 +457,14 @@ def _touches(s: dict, change) -> bool:
 _NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*(?!\w)|--|$)")
 _NO_CODE_JS = re.compile(r"\s*(//|/\*|\*(?!\w)|$)")
 _CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
-_CLOSED = re.compile(r"}\s*;?\s*(/\*.*?\*/\s*)*(//.*)?$")  # a line that ends a block, a comment after it or not
+
+
+def _closes_block(line: str) -> bool:
+    """Whether `line` ends with a `}` (and maybe `;`), comments after it or not."""
+    rest = line.split("//", 1)[0].rstrip()
+    while rest.endswith("*/") and "/*" in rest:
+        rest = rest[:rest.rindex("/*")].rstrip()
+    return rest.removesuffix(";").rstrip().endswith("}")
 _ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
 # a declaration up to its parameters; a Go method has its receiver before its name
 _DECLARED = re.compile(r"(?:\s*func\s*\([^)]*\)\s*)?[^(]*(?=\()")
@@ -583,13 +590,13 @@ class _Side:
         # up to the last of those at least: a line edited at the margin between them is in it too
         last, depth = first, _depth(self.lines[first - 1])
         tail = max((i for at in range(lo, hi + 1) if (i := self.here.get(at))), default=first)
-        if (end := self.here.get(hi)) and end >= first and _CLOSED.search(self.lines[end - 1]):
+        if (end := self.here.get(hi)) and end >= first and _closes_block(self.lines[end - 1]):
             return first, end  # its closing brace is still its last line: what follows isn't in it
         for i in range(first + 1, len(self.lines) + 1):
             text = self.lines[i - 1]
             if not self.no_code.match(text):
                 # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
-                block = text.lstrip().startswith("{") and _CLOSED.search(self.lines[last - 1])  # `int one() { return 1; }` too
+                block = text.lstrip().startswith("{") and _closes_block(self.lines[last - 1])  # `int one() { return 1; }` too
                 if (block and _depth(text) == depth + 1 or i > tail and _depth(text) <= depth) \
                         and not lo <= self.held.get(i, 0) <= hi:
                     break
