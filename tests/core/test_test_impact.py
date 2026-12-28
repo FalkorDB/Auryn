@@ -4611,3 +4611,7 @@ def test_c_include_hunks_are_judged_on_both_sides():
             "char c = '\"';\n"                      # 12
             '#include_next <d.h>\n')                 # 13
     assert sorted(_c_include_lines(text)) == [1, 11, 13]
+    # a continuation before CRLF, a digit separator before a raw string, a prefixed char literal
+    assert sorted(_c_include_lines('#define M \\\r\n#include <x.h>\r\n#include <y.h>\r\n')) == [3]
+    assert sorted(_c_include_lines('int n = 1\'000 ? 1 : 0; const char* s = R"(\n#include <x.h>\n)";\n')) == []
+    assert sorted(_c_include_lines("char c = u8'\"';\n#include <x.h>\n")) == [2]

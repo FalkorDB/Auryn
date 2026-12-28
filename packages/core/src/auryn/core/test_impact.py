@@ -2838,12 +2838,14 @@ def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
 _C_FAMILY = (".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".ipp", ".inl", ".tpp",
              ".cu", ".cuh", ".m", ".mm")
 _C_INCLUDE = re.compile(r"[ \t]*#[ \t]*(include|include_next|import)\b")
+_C_DIGIT_SEPARATOR = re.compile(r"(?<![\w.'])\.?\d[\w.']*$")  # a number literal ends just before
 _C_TOKEN = re.compile(r'//|/\*|R"([^()\\\s"]{0,16})\(|"|\'|\n')
 
 
 def _c_include_lines(text: str) -> set[int]:
     """The 1-based lines of `text` that are include directives: a line that starts one, outside a
     comment, a string or a raw string, and not continuing the line before (a `\\` at its end)."""
+    text = text.replace("\r\n", "\n")  # a `\\` before CRLF continues the line too
     starts = {1}  # lines that start in code
     line, pos = 1, 0
     while (m := _C_TOKEN.search(text, pos)) is not None:
@@ -2864,6 +2866,9 @@ def _c_include_lines(text: str) -> set[int]:
         if tok == "/*":
             end = text.find("*/", m.end())
             end = len(text) if end < 0 else end + 2
+        elif tok == "'" and _C_DIGIT_SEPARATOR.search(text, 0, m.start()) and text[m.end():m.end() + 1].isalnum():
+            pos = m.end()  # a digit separator (1'000, 0x1'F): no quote
+            continue
         elif tok in ('"', "'"):  # to the closing quote, past escapes; never past the line
             k = m.end()
             while k < len(text) and text[k] not in (tok, "\n"):
