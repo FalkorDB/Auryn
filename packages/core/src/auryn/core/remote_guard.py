@@ -253,7 +253,7 @@ def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
 
 def _scan(command: str) -> tuple[str, bool]:
     """The text after `command`'s first shell word, as written (with its leading space), and whether the
-    command holds a shell operator outside quotes (`;`, `&`, `|`, a parenthesis, a newline) or a command
+    command holds a shell operator outside quotes (`;`, `&`, `|`, a parenthesis, a newline, a comment) or a command
     substitution (`$(...)`, backticks; inside double quotes too) that could run a second, unpinned ssh."""
     i = len(command) - len(command.lstrip(" \t"))
     end = None
@@ -272,8 +272,8 @@ def _scan(command: str) -> tuple[str, bool]:
             quote = None if c == '"' else quote
         elif c in "'\"":
             quote = c
-        elif c in ";&|()\n\r":
-            compound = True
+        elif c in ";&|()\n\r" or (c == "#" and (i == 0 or command[i - 1] in " \t")):  # `#`: a comment
+            compound = True                                     # could hide a quote, then a newline
         elif c in " \t" and end is None:  # the shell's word separators (not every Unicode space)
             end = i
         i += 1
