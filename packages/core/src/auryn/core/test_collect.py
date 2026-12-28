@@ -1392,14 +1392,6 @@ def _junit_failures(path: str, cwd: str) -> list[str]:
     return out
 
 
-def _count_lines(path: str) -> int:
-    try:
-        with open(path) as f:
-            return sum(1 for _ in f)
-    except OSError:
-        return 0
-
-
 # go: per package, build the test binary once, then each test alone
 def _go_build_tests(go, module, pkgs, cwd, env, timeout, tmp, errors, runner) -> dict[str, str]:
     """Each package's test binary, built with coverage: {pkg: binary}. One `go test -c -o DIR`
@@ -1459,31 +1451,44 @@ def _go_exec_name(import_path: str) -> str:
 
 def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
     """A script that stands for a package's test binary as the name it runs under (its argv[0], which
-    is what `os.Args[0]` and `os.Executable`-less re-execs use): a test that starts its own binary
-    again as the program under test (`exec.Command(os.Args[0], ...)` with a TestMain that runs
-    main()) goes through it, which counts the start in `tally` and execs the binary. Such a child is
-    the coverage-built test binary, so it writes its coverage to $GOCOVERDIR when it exits -- unless
-    it is killed, which `tally` tells apart. One per test (tests run side by side), in `folder`,
-    under the binary's own name. None where there is no POSIX shell (Windows)."""
+    is what `os.Args[0]` re-execs use): a test that starts its own binary again as the program under
+    test (`exec.Command(os.Args[0], ...)` with a TestMain that runs main()) goes through it, which
+    writes the process id to `tally` and execs the binary in place, under the script's name again (so
+    a process that child starts the same way is counted too). Such a child is the coverage-built test
+    binary, so it writes its coverage to $GOCOVERDIR when it exits -- unless it is killed, which
+    `tally` tells apart. One per test (tests run side by side), in `folder`, under the binary's own
+    name. None where there is no POSIX shell (Windows)."""
     if os.name == "nt":
         return None
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, os.path.basename(binary))
+    bash = shutil.which("bash")
+    # bash's `exec -a` keeps argv[0]; a plain sh's exec can't, and then only the first level is counted
+    run = f'exec -a "$0" {shlex.quote(binary)} "$@"' if bash else f'exec {shlex.quote(binary)} "$@"'
     with open(path, "w") as f:
-        f.write(f"#!/bin/sh\necho started >> {shlex.quote(tally)}\nexec {shlex.quote(binary)} \"$@\"\n")
+        f.write(f"#!{bash or '/bin/sh'}\necho $$ >> {shlex.quote(tally)}\n{run}\n")
     os.chmod(path, 0o755)
     return path
 
 
-def _go_child_profile(go: list[str], covdir: str, out_file: str, cwd: str, env: dict) -> tuple[int, str | None]:
+def _go_started(tally: str) -> set[str]:
+    try:
+        with open(tally) as f:
+            return {ln.strip() for ln in f if ln.strip()}
+    except OSError:
+        return set()
+
+
+def _go_child_profile(go: list[str], covdir: str, out_file: str, cwd: str, env: dict) -> tuple[set[str], str | None, bool]:
     """What processes a test started wrote to its $GOCOVERDIR (a coverage-built binary writes there
-    as it exits): (how many exited and wrote counters, the merged profile in the coverprofile text
-    format or None)."""
-    exited = sum(1 for n in os.listdir(covdir) if n.startswith("covcounters."))
-    if not exited:
-        return 0, None
+    as it exits, `covcounters.<hash>.<pid>.<time>`): (the ids of the processes that wrote counters,
+    the merged profile in the coverprofile text format or None, whether it could be read)."""
+    pids = {n.split(".")[2] for n in os.listdir(covdir) if n.startswith("covcounters.") and n.count(".") >= 3}
+    if not pids:
+        return pids, None, True
     res = _sh(go + ["tool", "covdata", "textfmt", f"-i={covdir}", f"-o={out_file}"], cwd, env)
-    return exited, (out_file if res.returncode == 0 and os.path.exists(out_file) else None)
+    ok = res.returncode == 0 and os.path.exists(out_file)
+    return pids, (out_file if ok else None), ok
 
 
 def _go_arg(pkg: str) -> str:
@@ -1540,10 +1545,11 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             except subprocess.TimeoutExpired:
                 ok = passed = skipped = False
             secs = time.monotonic() - start if passed else None
-            started = _count_lines(tally)
-            exited, child = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
-            # a child killed before it exited (SIGKILL) wrote nothing: what it ran is unknown
-            return f"{pkg}::{name}", prof, ok, secs, child, started > exited, skipped
+            started = _go_started(tally)
+            exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
+            # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
+            # are no better: what it ran is unknown
+            return f"{pkg}::{name}", prof, ok, secs, child, bool(started - exited) or not readable, skipped
 
         paths = test_impact._RepoPaths(cwd)
         failed = 0

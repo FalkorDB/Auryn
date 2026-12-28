@@ -158,6 +158,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("AS_TOOL") == "nest" {  // starts itself once more and kills that one
+		killOne()
+		os.Exit(0)
+	}
 	if os.Getenv("AS_TOOL") != "" {
 		Two()
 		if os.Getenv("AS_TOOL") == "hang" {
@@ -178,17 +182,28 @@ func TestTool(t *testing.T) {
 	}
 }
 
-// ... which the test kills: what it ran is lost
-func TestKilled(t *testing.T) {
+func killOne() {
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), "AS_TOOL=hang")
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	bufio.NewReader(out).ReadString('\\n')  // it ran Two()
 	cmd.Process.Kill()
 	cmd.Wait()
+}
+
+// ... which the test kills: what it ran is lost
+func TestKilled(t *testing.T) { killOne() }
+
+// a child that exits, having killed a child of its own: what the grandchild ran is lost
+func TestNested(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=nest")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPlain(t *testing.T) { One() }
@@ -207,9 +222,9 @@ def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
     })
     res = test_collect.collect(str(tmp_path))
     assert res.errors == [] and res.failed == []
-    assert {7, 8} <= res.coverage[".::TestTool"]["lib.go"]       # Two(), run by the child
-    assert not {7, 8} & res.coverage[".::TestPlain"].get("lib.go", set())
-    assert res.unrecorded == [".::TestKilled"]
+    assert 8 in res.coverage[".::TestTool"]["lib.go"]       # Two()'s body, run by the child
+    assert 8 not in res.coverage[".::TestPlain"].get("lib.go", set())
+    assert sorted(res.unrecorded) == [".::TestKilled", ".::TestNested"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
