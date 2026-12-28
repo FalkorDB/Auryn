@@ -48,6 +48,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import glob
+import functools
 import json
 import os
 import posixpath
@@ -625,6 +626,7 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
     the coverage of every other test stays as recorded."""
+    _static_skips.cache_clear()  # a recording reads the sources as they are now, once
     with _interruptible():
         return _collect(repo_root, only, dry_run, jobs, log, tests)
 
@@ -2458,8 +2460,15 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
     return listed, work
 
 
+@functools.lru_cache(maxsize=2)
+def _static_skips(repo_root: str) -> dotnet_tools.StaticSkips:
+    return dotnet_tools.StaticSkips(repo_root)  # once for every runner of a recording
+
+
 def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
     paths = test_impact._RepoPaths(repo_root)
+    # tests a source attribute skips everywhere (`Skip = "..."`, [Ignore]): they leave a class whole
+    static = _static_skips(repo_root)
 
     def one(item):
         n, (k, cls, rid, methods) = item
@@ -2501,7 +2510,8 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
-        whole = outcomes is not None and not (methods - outcomes.ran) and not outcomes.skipped
+        excused = static.excused(rid, outcomes) if outcomes is not None else set()
+        whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
         return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
@@ -2515,6 +2525,7 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
         skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
+        excused: set[str] = set()  # ...but not one a source attribute skips everywhere
         bad = False
         for k, hits, outcomes, code, text, secs, _ in runs:
             for path, ls in (hits or {}).items():
@@ -2532,15 +2543,18 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
+                excused |= static.excused(rid, outcomes)
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
-        if not ran:  # every test of it skipped or filtered out here
+        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
+            out.measured.append(rid)
+        elif not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):
+        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
             out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)
