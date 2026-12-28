@@ -2462,6 +2462,143 @@ def test_xunit_kinds_of_fact_are_test_attributes():
     assert not test_impact._jvm_test_annotated(["Obsolete", "InlineData"])
 
 
+CS_UNIT_TESTS = """\
+namespace Ex.Unit;
+
+public class UnitTest
+{
+    [Fact]
+    public void Plain()
+    {
+        Lib.Other(1);
+    }
+}
+
+public class Derived : Ex.Tests.LibTest
+{
+}
+
+public abstract class AbstractUnitTest
+{
+    [Fact]
+    public void Never()
+    {
+    }
+}
+"""
+
+
+def test_a_csharp_test_class_no_runner_lists_runs_on_every_change(graph, tmp_path, capsys, monkeypatch):
+    """#1334: a test project no runner records (an `exclude` glob caught it) has no coverage, yet
+    CI runs it. A whole recording finds its classes in the graph, warns, and `tests-for` selects
+    them on every change -- even when the runner's own list, which lacks them, is given."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    from auryn import cli
+    from auryn.core import test_collect
+
+    root = _cs_repo(tmp_path)
+    (root / "unit").mkdir()
+    (root / "unit/Unit.Tests.csproj").write_text("<Project />\n")
+    (root / "unit/UnitTest.cs").write_text(CS_UNIT_TESTS)
+    _ingest(graph, root)
+    res0 = test_collect.Collected(coverage={k: {p: set(v) for p, v in f.items()} for k, f in CS_IDS.items()},
+                                  listed=sorted(CS_IDS))
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    never = ["unit/UnitTest.cs::Derived", "unit/UnitTest.cs::UnitTest"]  # not the abstract class
+    assert test_impact.never_listed_tests(graph) == never
+    err = capsys.readouterr().err
+    assert "2 tests in 1 test project(s) no runner lists" in err and "unit: 2 (e.g. unit/UnitTest.cs::Derived)" in err
+    # any change, one no recorded test reaches included, selects them, with the reason
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root))
+    assert {r: sel.tests[r] for r in never} == {r: [test_impact.NEVER_LISTED] for r in never}
+    sel = test_impact.select_tests(graph, {"src/Lib.cs": [(7, 7)]}, str(root), test_list=sorted(CS_IDS))
+    assert set(never) <= set(sel.tests) and not sel.not_listed
+    # through the CLI: the reason in `tests`, the ids in `unrecorded_tests`, a note in the plain output
+    from click.testing import CliRunner
+    repo = git.Repo.init(str(root), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    base = repo.index.commit("base", author=actor, committer=actor).hexsha
+    (root / "src/Lib.cs").write_text(CS_LIB.replace("return x;", "return x + 0;"))
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=actor, committer=actor)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    args = ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD"]
+    res = CliRunner().invoke(cli.cli, [*args, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    doc = json.loads(res.stdout[res.stdout.index("{"):])
+    assert doc["unrecorded_tests"] == never and all(doc["tests"][r] == [test_impact.NEVER_LISTED] for r in never)
+    res = CliRunner().invoke(cli.cli, args)
+    assert res.exit_code == 0 and "2 selected tests are in no runner's list" in res.output  # (stderr)
+    assert set(never) <= set(res.output.split())
+    # a malformed acknowledgement only costs its silence: the warning is given in full
+    (root / ".auryn").mkdir()
+    (root / ".auryn/tests.toml").write_text("unrecorded = 1\n")
+    capsys.readouterr()
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    err = capsys.readouterr().err
+    assert "`unrecorded` is a list" in err and "2 tests in 1 test project(s)" in err
+    # a recording that lists them (the project added to a runner) clears them
+    res0.listed = sorted([*CS_IDS, *never])
+    cli._ingest_collected(graph, root, None, res0, unmark=True, whole_runners=True, subset=False, since=None,
+                          clean=False, started_at=None)
+    assert test_impact.never_listed_tests(graph) == []
+    assert not test_impact.select_tests(graph, {"src/Lib.cs": [(12, 12)]}, str(root)).tests
+
+
+def test_no_runner_of_a_language_lists_none_of_its_test_classes(graph, tmp_path):
+    """A repository whose runners list no C# test gets no C# ids: it has no runner to name them."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = _cs_repo(tmp_path)
+    _ingest(graph, root)
+    assert test_impact.update_never_listed_tests(graph, ["pkg/tests/test_lib.py::test_area"]) == []
+    assert test_impact.update_never_listed_tests(graph, ["tests/LibTest.cs::LibTest::Inner"]) == [
+        "tests/LibTest.cs::LibTest"]
+
+
+def test_a_junit_class_no_runner_lists_is_named_by_its_methods(graph, tmp_path):
+    """The JVM's ids name methods: a class none of whose methods the runners list is never recorded,
+    each of its tests (inherited ones too) by id; an abstract class runs none of its own."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    _ingest(graph, root)
+    ids = test_impact.class_test_ids(graph)
+    assert sorted(i for v in ids.values() for i in v) == sorted(JAVA_IDS)
+    assert test_impact.update_never_listed_tests(graph, ["src/test/java/org/ex/LibTest.java::LibTest::doubles"]) == [
+        "src/test/java/org/ex/LibTest.java::LibTest::Inner::deep"]
+    assert test_impact.update_never_listed_tests(graph, sorted(JAVA_IDS)) == []
+
+
+
+def test_unlisted_junit_classes_through_interfaces_and_disabled_bases(graph, tmp_path):
+    """A default test reaches a class through an interface extending another; a `@Disabled` abstract
+    base doesn't disable the enabled class running its tests (JUnit doesn't inherit the mark), a
+    disabled class runs none."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    more = {"Contract.java": "package org.ex;\n\nimport org.junit.jupiter.api.Test;\n\npublic interface Contract {\n"
+                             "    @Test\n    default void holds() {\n    }\n}\n",
+            "SubContract.java": "package org.ex;\n\npublic interface SubContract extends Contract {\n}\n",
+            "ContractTest.java": "package org.ex;\n\nclass ContractTest implements SubContract {\n}\n",
+            "OffBase.java": "package org.ex;\n\nimport org.junit.jupiter.api.Disabled;\nimport org.junit.jupiter.api.Test;\n\n"
+                            "@Disabled\npublic abstract class OffBase {\n    @Test\n    void base() {\n    }\n}\n",
+            "OnTest.java": "package org.ex;\n\nclass OnTest extends OffBase {\n}\n",
+            "OffTest.java": "package org.ex;\n\nimport org.junit.jupiter.api.Disabled;\n\n@Disabled\nclass OffTest extends OnTest {\n}\n"}
+    for name, text in more.items():
+        (root / "src/test/java/org/ex" / name).write_text(text)
+    _ingest(graph, root)
+    t = "src/test/java/org/ex/"
+    assert test_impact.update_never_listed_tests(graph, sorted(JAVA_IDS)) == [
+        f"{t}ContractTest.java::ContractTest::holds", f"{t}OnTest.java::OnTest::base"]
+    # one whose file the change deletes isn't selected
+    (root / "src/test/java/org/ex/OnTest.java").unlink()
+    sel = test_impact.select_tests(graph, {"src/main/java/org/ex/Lib.java": [(5, 5)]}, str(root))
+    assert sel.tests[f"{t}ContractTest.java::ContractTest::holds"] == [test_impact.NEVER_LISTED]
+    assert f"{t}OnTest.java::OnTest::base" not in sel.tests
+
+
 JAVA_INIT = """\
 package org.ex;
 
@@ -3895,3 +4032,273 @@ def test_supertypes_walk_a_diamond_once_and_stop_at_the_depth(graph, monkeypatch
     expanded = [i for _, ids in asked for i in ids]
     assert sorted(expanded) == sorted(set(expanded)) == ["A", "B", "C", "D", "K"]  # each type once
     assert test_impact._supertypes(graph, ["K"], depth=1) == {"K": {"A", "B", "D"}}
+
+
+def test_coverage_paths_of_a_deterministic_build_map_to_the_checkout(tmp_path):
+    """.NET's PathMap names sources `/_/src/A.cs` in a CI build: they are the checkout's files,
+    beside sources named by their real paths in the same report."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "A.cs").write_text("class A {}\n")
+    (tmp_path / "src" / "B.cs").write_text("class B {}\n")
+    paths = test_impact._RepoPaths(str(tmp_path))
+    assert paths.rel("/_/src/A.cs") == "src/A.cs"
+    assert paths.rel(str(tmp_path / "src" / "B.cs")) == "src/B.cs"
+    assert paths.rel("/_/src/Gone.cs") is None  # not in the checkout
+    report = tmp_path / "c.xml"
+    report.write_text('<?xml version="1.0"?><coverage><packages><package><classes>'
+                      '<class filename="/_/src/A.cs"><lines><line number="1" hits="2"/></lines></class>'
+                      f'<class filename="{tmp_path / "src" / "B.cs"}"><lines><line number="1" hits="1"/></lines></class>'
+                      '</classes></package></packages></coverage>')
+    assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}, "src/B.cs": {1}}
+    report.write_text('<?xml version="1.0"?><coverage><sources><source>/_/src</source></sources><packages><package>'
+                      '<classes><class filename="A.cs"><lines><line number="1" hits="1"/></lines></class>'
+                      '</classes></package></packages></coverage>')  # a mapped source root
+    assert test_impact.read_coverage_file(str(report), paths) == {"src/A.cs": {1}}
+
+
+def test_mapped_coverage_paths_stay_inside_the_checkout_and_reports_may_start_blank(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "Outside.cs").write_text("class O {}\n")
+    paths = test_impact._RepoPaths(str(repo))
+    assert paths.rel("/_/../Outside.cs") is None
+    blank = tmp_path / "cov.json"
+    blank.write_text(" " * 5000 + "{}")
+    assert test_impact.read_coverage_file(str(blank), paths) == {}
+
+
+_MSXML = """<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<results>
+  <modules>
+    <module id="1" name="Tests.dll" path="Tests.dll">
+      <functions>
+        <function id="1" name="Add(int, int)" namespace="Demo" type_name="Calc">
+          <ranges>
+            <range source_id="1" start_line="5" end_line="5" start_column="5" end_column="6" covered="yes" />
+            <range source_id="1" start_line="7" end_line="8" start_column="9" end_column="10" covered="no" />
+            <range source_id="1" start_line="10" end_line="11" start_column="9" end_column="22" covered="partial" />
+          </ranges>
+        </function>
+        <function id="2" name="Adds()" namespace="Demo.Tests" type_name="AddTest">
+          <ranges>
+            <range source_id="2" start_line="6" end_line="6" start_column="27" end_column="58" covered="yes" />
+            <range source_id="3" start_line="1" end_line="1" start_column="1" end_column="2" covered="yes" />
+          </ranges>
+        </function>
+      </functions>
+      <source_files>
+        <source_file id="1" path="{root}/Lib/Calc.cs" checksum_type="SHA256" checksum="F9" />
+        <source_file id="2" path="/_/Tests/CalcTest.cs" checksum_type="SHA256" checksum="CB" />
+        <source_file id="3" path="/elsewhere/Dep.cs" checksum_type="SHA256" checksum="00" />
+      </source_files>
+    </module>
+    <module id="2" name="Other.dll" path="Other.dll">
+      <functions>
+        <function id="1" name="F()" namespace="O" type_name="O">
+          <ranges><range source_id="1" start_line="3" end_line="3" covered="yes" /></ranges>
+        </function>
+      </functions>
+      <source_files><source_file id="1" path="{root}/Lib/Other.cs" /></source_files>
+    </module>
+  </modules>
+</results>
+"""
+
+
+def test_microsofts_xml_coverage_format_is_read_by_module(tmp_path):
+    """`dotnet-coverage merge -f xml`: each module's ranges name its own source ids (the same id is
+    another file in the next module); covered yes or partial counts, no doesn't; files outside the
+    repository are dropped, deterministic `/_/` paths map to it."""
+    for f in ("Lib/Calc.cs", "Lib/Other.cs", "Tests/CalcTest.cs"):
+        (tmp_path / f).parent.mkdir(exist_ok=True)
+        (tmp_path / f).write_text("x\n")
+    report = tmp_path / "c.xml"
+    report.write_text(_MSXML.replace("{root}", tmp_path.as_posix()), encoding="utf-8-sig")  # it writes a BOM
+    got = test_impact.read_coverage_file(str(report), test_impact._RepoPaths(str(tmp_path)))
+    assert got == {"Lib/Calc.cs": {5, 10, 11}, "Tests/CalcTest.cs": {6}, "Lib/Other.cs": {3}}
+
+
+def test_microsoft_xml_detection_needs_xml_and_ranges_stay_bounded(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.js").write_text("x\n")
+    lcov = tmp_path / "lcov.info"
+    lcov.write_text("TN:\nSF:src/a.js\nDA:1,1\nend_of_record\n# <results>\n")  # LCOV, whatever it names
+    paths = test_impact._RepoPaths(str(tmp_path))
+    assert test_impact.read_coverage_file(str(lcov), paths) == {"src/a.js": {1}}
+    huge = tmp_path / "c.xml"
+    huge.write_text(f'<?xml version="1.0"?><results><modules><module><functions><function><ranges>'
+                    f'<range source_id="1" start_line="1" end_line="999999999" covered="yes" />'
+                    f'<range source_id="1" start_line="1" end_line="1" covered="yes" /></ranges></function>'
+                    f'</functions><source_files><source_file id="1" path="{(tmp_path / "src" / "a.js").as_posix()}" />'
+                    f'</source_files></module></modules></results>')
+    assert test_impact.read_coverage_file(str(huge), paths) == {"src/a.js": {1}}
+
+
+def test_coverage_of_unchanged_files_survives_a_csharp_commit_resync(graph, tmp_path, monkeypatch):
+    """C# recomputes the whole project on a resync and diffs it against the graph: COVERS, which
+    test impact writes, is not the ingestor's to diff, so the edges of files the commit didn't touch
+    stay as they are (the snapshot reads back only the changed files')."""
+    pytest.importorskip("auryn.ingestors.csharp")
+    root = tmp_path / "cs"
+    (root / "Lib").mkdir(parents=True)
+    (root / "Tests").mkdir()
+    (root / "Lib" / "Lib.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"></Project>\n')
+    (root / "Lib" / "Calc.cs").write_text(
+        "namespace Demo;\npublic static class Calc\n{\n    public static int Add(int a, int b)\n    {\n"
+        "        return a + b;\n    }\n}\n")
+    (root / "Lib" / "Other.cs").write_text(
+        "namespace Demo;\npublic static class Other\n{\n    public static int One()\n    {\n        return 1;\n"
+        "    }\n}\n")
+    (root / "Tests" / "CalcTest.cs").write_text(
+        "namespace Demo.Tests;\npublic class CalcTest\n{\n    [Fact]\n    public void Adds() { }\n}\n")
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    _commit(repo, "init")
+    writer, cache = GraphWriter(graph), tmp_path / "cache"
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    test_impact.ingest_coverage(graph, {"Tests/CalcTest.cs::CalcTest": {"Lib/Calc.cs": {6}, "Lib/Other.cs": {6}}})
+    before = _covers(graph)
+    assert before == [["CalcTest", "Add"], ["CalcTest", "One"]]
+    (root / "Lib" / "Calc.cs").write_text((root / "Lib" / "Calc.cs").read_text().replace("a + b", "b + a"))
+    _commit(repo, "edit")
+    seen, deleted = [], []
+    real = coverage_graph.snapshot_coverage
+    monkeypatch.setattr(coverage_graph, "snapshot_coverage", lambda g, paths=None: seen.append(paths) or real(g, paths))
+    real_delete = GraphWriter.delete_edges
+    monkeypatch.setattr(GraphWriter, "delete_edges",
+                        lambda self, edges, *a, **k: deleted.extend(e[0] for e in edges) or real_delete(self, edges, *a, **k))
+    ingest.ingest_repository(writer, str(root), project_name="proj", deep="off", embed="off", cache_root=cache)
+    assert seen == [{"Lib/Calc.cs"}]
+    assert "COVERS" not in deleted  # not deleted for the snapshot to write back
+    assert _covers(graph) == before
+
+
+# -- the outcome of an inherited test, per class (#1328) -----------------------------------------
+ABSTRACT_TESTS = TESTS + '''
+
+class Contract:
+    def test_contract(self):
+        assert area(1, 1) == 2
+
+
+class TestCircle(Contract):
+    pass
+
+
+class TestSquare(Contract):
+    pass
+'''
+
+
+def test_an_abstract_bases_test_keeps_an_outcome_per_class_that_runs_it(graph, tmp_path):
+    """A test of an abstract base (xUnit, NUnit and MSTest run one under each concrete class, as
+    unittest does) is one node with an id per class. Each id's outcome is its own: a class whose
+    run failed reruns, not its siblings; a sibling that passed then and fails later is failing; an
+    id this run didn't run keeps its last outcome."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(ABSTRACT_TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("abstract", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    circle, square = "pkg/tests/test_lib.py::TestCircle::test_contract", "pkg/tests/test_lib.py::TestSquare::test_contract"
+    ran = {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {17}}
+
+    def failing():
+        return test_impact.select_tests(graph, {}).tests
+
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[square], measured=[circle, square])
+    assert graph.query("MATCH (t {name: 'test_contract'}) RETURN t.test_ids").result_set == [[[circle, square]]]
+    assert failing() == {square: ["failed last run"]}
+    # the sibling fails now, the other passes
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[circle], measured=[circle, square])
+    assert failing() == {circle: ["failed last run"]}
+    # a run of the other class only: the one that failed, not run, still failed
+    test_impact.ingest_coverage(graph, {square: ran}, measured=[square])
+    assert failing() == {circle: ["failed last run"]}
+    # ... and a resync rebuilding the file keeps it so
+    snap = test_impact.snapshot_coverage(graph)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_failed, t._failed_ids")
+    test_impact.restore_coverage(graph, snap)
+    assert failing() == {circle: ["failed last run"]}
+    test_impact.ingest_coverage(graph, {circle: ran}, measured=[circle])
+    assert failing() == {}
+
+
+def _abstract(graph, tmp_path):
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "tests" / "test_lib.py").write_text(ABSTRACT_TESTS)
+    repo.git.add(A=True)
+    repo.index.commit("abstract", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    circle, square = "pkg/tests/test_lib.py::TestCircle::test_contract", "pkg/tests/test_lib.py::TestSquare::test_contract"
+    ran = {"pkg/lib.py": {2, 6}, "pkg/tests/test_lib.py": {17}}
+    test_impact.ingest_coverage(graph, {circle: ran, square: ran}, failed=[square], measured=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {square: ["failed last run"]}
+    return root, circle, square, ran
+
+
+def test_an_inherited_class_that_passes_without_coverage_of_its_own_passed(graph, tmp_path):
+    """Seen to run (junit) with no coverage context: its outcome is still this run's."""
+    _, circle, square, _ = _abstract(graph, tmp_path)
+    test_impact.ingest_coverage(graph, {}, measured=[square])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_failure_of_a_class_the_runner_no_longer_lists_is_not_its_siblings(graph, tmp_path):
+    root, circle, square, _ = _abstract(graph, tmp_path)
+    test_impact.mark_tests(graph, [circle], str(root))  # TestSquare is gone
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_an_inherited_test_disabled_outright_is_no_longer_failing(graph, tmp_path):
+    _, circle, square, _ = _abstract(graph, tmp_path)
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_contract' SET t.decorators = ['pytest.mark.skip']")
+    test_impact.ingest_coverage(graph, {circle: {}, square: {}}, unmeasured=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_sibling_that_failed_with_no_coverage_of_its_own_is_failing(graph, tmp_path):
+    """Both classes failed, one before any code ran (no coverage context): both rerun."""
+    _, circle, square, ran = _abstract(graph, tmp_path)
+    test_impact.ingest_coverage(graph, {circle: ran}, failed=[circle, square])
+    assert test_impact.select_tests(graph, {}).tests == {circle: ["failed last run"], square: ["failed last run"]}
+
+
+def test_a_failed_case_of_a_class_the_runner_no_longer_lists_is_not_its_replacements(graph, tmp_path):
+    _, circle, square, ran = _abstract(graph, tmp_path)
+    # the node now stands for TestCircle only (the runner's list replaced TestSquare's id), with a
+    # case of TestSquare's still recorded as failed
+    graph.query("MATCH (t:Entity) WHERE t.name = 'test_contract' SET t.test_ids = [$c], t._failed_ids = [$s], "
+                "t.last_failed = true, t._cases = ['a', 'b'], t._failed_cases = ['b']", {"c": circle, "s": square})
+    test_impact.ingest_coverage(graph, {circle + "[a]": ran})
+    assert test_impact.select_tests(graph, {}).tests == {}
+
+
+def test_a_graph_without_per_id_outcomes_reruns_every_id_of_a_failed_test(graph, tmp_path):
+    """A graph recorded before the outcome was kept per id has `last_failed` alone: every id reruns."""
+    root, _ = _repo(tmp_path)
+    _ingest(graph, root)
+    area = "pkg/tests/test_lib.py::test_area"
+    test_impact.ingest_coverage(graph, COVERAGE)
+    graph.query("MATCH (t {name: 'test_area'}) SET t.test_ids = [$a, $b], t.last_failed = true",
+                {"a": area, "b": area + "_gpu"})
+    assert test_impact.select_tests(graph, {}).tests == {area: ["failed last run"], area + "_gpu": ["failed last run"]}
+
+
+def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
+    """JUnit runs an abstract base's test under each concrete class: the class whose run failed
+    reruns, and a sibling that passed then and fails later is failing in its turn."""
+    pytest.importorskip("auryn.ingestors.java")
+    root = _java_repo(tmp_path)
+    (root / "src/test/java/org/ex/OtherTest.java").write_text(
+        "package org.ex;\n\nclass OtherTest extends BaseTest {\n}\n")
+    _ingest(graph, root)
+    lib, other = "src/test/java/org/ex/LibTest.java::LibTest::inherited", "src/test/java/org/ex/OtherTest.java::OtherTest::inherited"
+    ids = {**JAVA_IDS, other: JAVA_IDS[lib]}
+    rep = test_impact.ingest_coverage(graph, ids, failed=[lib], measured=list(ids))
+    assert rep.unresolved == []
+    assert sorted(graph.query("MATCH (t {name: 'inherited'}) RETURN t.test_ids").result_set[0][0]) == [lib, other]
+    assert test_impact.select_tests(graph, {}, str(root)).tests == {lib: ["failed last run"]}
+    test_impact.ingest_coverage(graph, ids, failed=[other], measured=list(ids))
+    assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}

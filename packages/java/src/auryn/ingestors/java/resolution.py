@@ -8,8 +8,10 @@ tier is `Package`; EXTENDS vs IMPLEMENTS needs no naming heuristic because Java 
 single `superclass` separately from the `interfaces` list; and the C# DTO/APIEndpoint layer is
 dropped (a Spring enrichment is the future analog).
 
-Name-based only -- this is the fast tree-sitter engine, so every CALLS edge is stamped
-`resolution="name"`. A future deep JDT/javac pass would re-emit the same node ids with a
+Name-based only -- this is the fast tree-sitter engine, so every CALLS edge to a project method is
+stamped `resolution="name"`. A call follows the file's imports (single-type and single-static ones; a
+name a library import gives is never a project namesake) and reaches only an overload that takes its
+number of arguments; argument types aren't compared. A future deep JDT/javac pass would re-emit the same node ids with a
 stronger provenance (the two-phase model). Ambiguous or unresolved references produce no edge
 rather than a wrong guess -- the same trade-off as the C#/PL/SQL ingestors."""
 
@@ -104,11 +106,12 @@ class JavaGraphIndex:
 
 
 def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str,
-                   superclass: str | None = None, interfaces: list[str] | None = None) -> _Entry:
+                   superclass: str | None = None, interfaces: list[str] | None = None, accessibility: str = "package") -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
     are needed to point a resolved edge at it (module biases same-module resolution); the supertype
-    names let a typed receiver find a method the type inherits."""
-    raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []))
+    names let a typed receiver find a method the type inherits, and a private type isn't inherited."""
+    raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []),
+                  accessibility=accessibility)
     return _Entry(type_id, kind, name, package, raw,
                   file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module)
 
@@ -174,6 +177,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
 
     file_ids: dict[str, str] = {}
     imports_by_file: dict[str, dict[str, str]] = {}  # file_id -> {simple type name -> fqcn}
+    static_imports_by_file: dict[str, dict[str, list[str]]] = {}  # file_id -> {member name -> owner fqcns}
     modules_by_path: dict[str, str] = {}  # rf.path -> Maven/Gradle module (path-derived scope root)
     file_modules: list[tuple[str, str]] = []  # (file_id, module): File-DEFINES-Module provenance
     file_packages: list[tuple[str, str, str]] = []  # (file_id, module, package): File-DEFINES-Package provenance
@@ -181,6 +185,7 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
         imports_by_file[fid] = _import_index(rf)
+        static_imports_by_file[fid] = _static_import_index(rf)
         module = javamod.module_for_path(rf.path)
         modules_by_path[rf.path] = module
         file_modules.append((fid, module))
@@ -238,7 +243,8 @@ def _resolve(raw_files: list[RawFile], project_id: str, seed: "JavaGraphIndex | 
 
     # Calls resolve first: each Method node records the receiver types its calls were decided by.
     by_id = {t.type_id: t for entries in type_index.values() for t in entries}
-    calls = {e.type_id: _resolve_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}), by_id)
+    calls = {e.type_id: _resolve_calls(e, type_index, method_index, imports_by_file.get(e.file_id, {}), by_id,
+                                       static_imports_by_file.get(e.file_id, {}))
              for e in emit_entries}
     # Pass 1: nodes + structural edges (so pass 2's cross-refs always have a landing node). EMIT ONLY
     # the emit entries; seed entries exist purely as resolution targets.
@@ -563,18 +569,22 @@ _QUOTED_RE = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")
 
 def _parameter_count(c: _Candidate) -> int:
     """How many parameters the signature in a candidate's id lists, splitting at the commas outside
-    `<...>`, `(...)` and `[...]` (`f(map<k,v>,int)` -> 2) and outside an annotation's quotes. Read from the id because a graph-seeded method
-    has no parsed parameters."""
+    `<...>` and outside an annotation (`f(map<k,v>,int)` -> 2). Read from the id because a graph-seeded
+    method has no parsed parameters."""
     signature = c.method_id[len(c.owner_id):].partition("(")[2][:-1]
     if not signature:
         return 0
-    depth, count = 0, 1
+    angles, brackets, count = 0, 0, 1
     for ch in _QUOTED_RE.sub("", signature):
-        if ch in "<([{":
-            depth += 1
-        elif ch in ">)]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
+        if ch in "([{":
+            brackets += 1
+        elif ch in ")]}":
+            brackets -= 1
+        elif brackets:  # `@A(1 < 2)`: a comparison, not a type argument
+            continue
+        elif ch in "<>":
+            angles += 1 if ch == "<" else -1
+        elif ch == "," and angles == 0:
             count += 1
     return count
 
@@ -607,7 +617,8 @@ def _pick_method(candidates: list[_Candidate], e: _Entry) -> str:
 
 def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], imports: dict[str, str],
                   type_index: dict[str, list[_Entry]], method_index: dict[str, list[_Candidate]],
-                  refs: set[str] | None = None, by_id: dict[str, _Entry] | None = None):
+                  refs: set[str] | None = None, by_id: dict[str, _Entry] | None = None,
+                  static_imports: dict[str, list[str]] | None = None):
     """Resolve one call to one of:
       * ``("local", target_method_id, extra_props)`` -- binds to a project Method (as before);
       * ``("extern", _Extern)`` -- a callee we can NAME but that isn't defined here (a JDK/stdlib
@@ -617,16 +628,22 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         left dropped, so an incremental resync leaves no stale `extern://` behind).
 
     A call binds only to a method or constructor its argument count fits (_taking); of several, _pick
-    decides (their parameter types aren't compared). `new X()` -> X's constructor. An identifier
+    decides (their parameter types aren't compared). `new X()` -> the constructor of
+    the X in scope: a member type, else the imported one, else a package-wide lookup. An identifier
     receiver is typed, in Java's own lookup order: a local variable / parameter in scope (its
-    declared type -- an untyped one binds NOTHING rather than a same-named guess), else a field declared on the calling type (its declared type), else a type name
-    (a static `Type.m()`); the call then resolves on that type or the nearest project supertype that
-    declares the member. A bare / `this` call prefers the same type, then same package, then anywhere;
-    an identifier receiver none of the above can type (an inherited field) keeps that best-effort name
-    match. `refs` collects the `Type#member` keys a typed receiver was decided by (see _emit_method)."""
+    declared type -- an untyped one binds NOTHING rather than a same-named guess), else a field declared
+    on the calling type (its declared type), else a type name (a static `Type.m()`); the call then
+    resolves on that type or the nearest project supertype that declares the member. A bare / `this` call
+    prefers the same type, then (bare only) a type a static import names for it -- and no other when there
+    is one, unless a supertype or enclosing type has the method -- then same package, then anywhere; an identifier receiver none of the above can type (an
+    inherited field) keeps that best-effort name match. `refs` collects the `Type#member` keys the call
+    was decided by (see _emit_method)."""
     refs = refs if refs is not None else set()
     by_id = by_id if by_id is not None else {t.type_id: t for entries in type_index.values() for t in entries}
     if call.is_new:
+        # a type of this name added or removed anywhere (a nearer one, say), or a constructor this one
+        # gains or loses, re-decides the call; a dropped call has no other tie to the type
+        refs.add(f"{call.name}#{call.name}")
         head = _receiver_head(call.receiver_type) if call.receiver_type else None
         if head is not None and head[1] is not None:  # `new Outer.Inner()` / `new p.Foo()`: as written
             consulted = {call.name}
@@ -639,12 +656,13 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
             target = found
             if target is None:
                 return None
-        else:
-            target = _resolve_target(call.name, type_index, e.package, e.module)
+        else:  # a member type in scope, else the type the file imports, else a package-wide lookup
+            consulted = set()
+            kind, target = _written_type(call.name, None, imports, e, type_index, by_id, consulted)
+            refs.update(f"{n}#{call.name}" for n in consulted)
+            if kind == "extern":
+                return _extern_result(call.name, call.name, imports, receiver_type=None, fqcn=target)
         if target is not None:
-            # Any constructor the type gains or loses can re-decide which one this binds to, and with no
-            # edge nothing else ties the caller to the type: this key pulls it.
-            refs.add(f"{call.name}#{call.name}")
             ctors = [c for c in method_index.get(call.name) or () if c.owner_id == target.type_id and c.is_ctor]
             fits = _taking(ctors, call.args)
             # none (an implicit constructor, a record's canonical one) -> intra-project, drop
@@ -652,7 +670,7 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
         # `new` of a type not in this project -> external constructor (member = the type's name).
         return _extern_result(call.name, call.name, imports, receiver_type=None)
 
-    candidates = _taking(method_index.get(call.name) or [], call.args)
+    candidates = _taking([c for c in method_index.get(call.name) or () if not c.is_ctor], call.args)
     recv = call.receiver
     if recv is not None and recv != "this":
         if call.receiver_local:  # a local/parameter shadows any same-named field
@@ -679,11 +697,38 @@ def _resolve_call(call: RawCall, e: _Entry, member_types: dict[str, str], import
     same_type = [c for c in candidates if c.owner_id == e.type_id]  # same-module already (type_id is module-scoped)
     if same_type:
         return "local", _pick(same_type), {}
+    owners = (static_imports or {}).get(call.name) if recv is None and not call.chained else None
+    if owners:  # `import static p.Util.build`: that type's method (or its supertype's), no other
+        consulted: set[str] = set()
+        inherited = _member_in_scope(call.name, call.args, e, method_index, type_index, by_id, consulted)
+        refs.update(f"{n}#{call.name}" for n in consulted)
+        if inherited is not None:  # an inherited or enclosing type's method hides the import
+            return ("local", _pick(inherited), {}) if inherited else None
+        hits = [_resolve_on_type(o, call.name, e, candidates, imports, type_index, refs, by_id) for o in owners]
+        # overloads imported from several types: a project one that takes the arguments, else a library's
+        return next((h for h in hits if h and h[0] == "local"), next((h for h in hits if h), None))
     # Not the calling type's own method: decided by every project method of the name (`*#name`).
     refs.add(f"*#{call.name}")
     if not candidates:
         return None  # unqualified / inherited call with no project method -- can't name the owner
     return "local", _pick_method(candidates, e), {}
+
+
+def _member_in_scope(name: str, args: int | None, e: _Entry, method_index: dict[str, list[_Candidate]],
+                     type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry],
+                     consulted: set[str]) -> list[_Candidate] | None:
+    """The methods a bare `name(...)` in `e` reaches as a member: of `e` or the innermost enclosing type
+    that has or inherits a method of that name (Java looks no further, whatever its parameters), those of
+    the nearest type that take the arguments. None when no type in scope has one."""
+    named = [c for c in method_index.get(name) or () if not c.is_ctor]
+    scope: _Entry | None = e
+    while scope is not None:
+        members = [[c for c in named if c.owner_id == owner.type_id and (owner is scope or not c.is_private)]
+                   for owner, _ in _supertypes(scope, type_index, consulted)]
+        if any(members):
+            return next((fits for m in members if (fits := _taking(m, args))), [])
+        scope = by_id.get(scope.type_id.rsplit(".", 2)[0])
+    return None
 
 
 def _is_constant_case(name: str) -> bool:
@@ -817,16 +862,19 @@ def _interface_ancestors(t: _Entry, type_index: dict[str, list[_Entry]]) -> set[
     return out
 
 
-def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry]) -> _Entry | None:
-    """A type named `simple` that is a member of the caller's type or of a type enclosing it -- what an
-    unqualified name means there before any package-wide lookup (`Z.run(Inner x)` -> `Z.Inner`), the
-    innermost first. Inherited member types are not considered."""
+def _member_type(simple: str, e: _Entry, type_index: dict[str, list[_Entry]], by_id: dict[str, _Entry],
+                 consulted: set[str]) -> _Entry | None:
+    """A type named `simple` that the caller's type or a type enclosing it declares or inherits -- what an
+    unqualified name means there before any import or package-wide lookup (`Z.run(Inner x)` -> `Z.Inner`),
+    the innermost first. `consulted` gets the supertype names looked up."""
     named = type_index.get(simple) or ()
     scope: _Entry | None = e
     while scope is not None and named:
-        members = [t for t in named if t.type_id.rsplit(".", 2)[0] == scope.type_id]
-        if members:
-            return sorted(members, key=lambda t: t.type_id)[0]
+        for owner, _ in _supertypes(scope, type_index, consulted):
+            members = [t for t in named if t.type_id.rsplit(".", 2)[0] == owner.type_id
+                       and (owner is scope or t.raw_type.accessibility != "private")]
+            if members:
+                return min(members, key=lambda t: t.type_id)
         scope = by_id.get(scope.type_id.rsplit(".", 2)[0])
     return None
 
@@ -839,7 +887,7 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
     member type in scope first, then an import, then the package-wide lookup; a pinned fqcn (written
     qualified, or imported) only the project type of that fqcn; an unpinned nested `Outer.Inner` only a
     type whose enclosing chain ends that way. `consulted` gets the names that decided it."""
-    member = _member_type(simple, e, type_index, by_id) if written is None else None
+    member = _member_type(simple, e, type_index, by_id, consulted) if written is None else None
     if member is not None:
         return "project", member
     pinned = _pinned_fqcn(simple, written, imports)
@@ -853,7 +901,7 @@ def _written_type(simple: str, written: str | None, imports: dict[str, str], e: 
         outer, rest = written.split(".", 1)
         segments = written.split(".")
         consulted.update(segments)
-        owner = _member_type(outer, e, type_index, by_id)
+        owner = _member_type(outer, e, type_index, by_id, consulted)
         if owner is None:
             named = type_index.get(outer) or []
             top = [t for t in named if t.type_id.rsplit(".", 2)[0] not in by_id]
@@ -940,14 +988,15 @@ def _extern_result(type_simple: str, member: str, imports: dict[str, str], recei
 
 
 def _resolve_calls(e: _Entry, type_index: dict[str, list[_Entry]], method_index: dict[str, list[_Candidate]],
-                   imports: dict[str, str], by_id: dict[str, _Entry]) -> dict[str, tuple[list, set[str], list[int]]]:
+                   imports: dict[str, str], by_id: dict[str, _Entry],
+                   static_imports: dict[str, list[str]]) -> dict[str, tuple[list, set[str], list[int]]]:
     """method id -> (each call's resolution, in source order; the `Type#member` keys its typed receivers
     were decided by; each call's line, parallel to the resolutions)."""
     member_types = {f.name: f.type for f in e.raw_type.fields if f.type}
     out: dict[str, tuple[list, set[str], list[int]]] = {}
     for m in e.raw_type.methods:
         refs: set[str] = set()
-        hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs, by_id)
+        hits = [_resolve_call(call, e, member_types, imports, type_index, method_index, refs, by_id, static_imports)
                 for call in m.calls]
         lines = [call.line for call in m.calls]
         mid = _method_id(e.type_id, m)
@@ -1017,6 +1066,17 @@ def _import_index(rf: RawFile) -> dict[str, str]:
         if imp.is_wildcard or imp.is_static:
             continue
         idx.setdefault(imp.name.rsplit(".", 1)[-1], imp.name)
+    return idx
+
+
+def _static_import_index(rf: RawFile) -> dict[str, list[str]]:
+    """Member name -> the types this file statically imports it from (`import static p.Util.build` ->
+    `{"build": ["p.Util"]}`; Java allows several). A static wildcard names no member, so it's skipped."""
+    idx: dict[str, list[str]] = {}
+    for imp in rf.imports:
+        if imp.is_static and not imp.is_wildcard and "." in imp.name:
+            owner, member = imp.name.rsplit(".", 1)
+            idx.setdefault(member, []).append(owner)
     return idx
 
 

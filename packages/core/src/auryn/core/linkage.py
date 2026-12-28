@@ -21,6 +21,7 @@ import logging
 import re
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, write_chunked
@@ -287,12 +288,12 @@ def _alias_placeholder(writer: GraphWriter, caller: str, target: str, label: str
     """Give `caller` an unresolved `alias` placeholder edge carrying `lines` (the alias's call
     sites), the way demote_node keeps a cross-repo reference retryable: a later ingest that brings
     the re-export back reconciles it again."""
-    qname = alias.split("/", 3)[-1]
+    label, named = _placeholder(alias, label, alias.rsplit("::", 1)[-1])
     writer.query(
         f"""
         MATCH (c:{SHARED_NODE_LABEL} {{id: $c}})-[e:CALLS]->(:{SHARED_NODE_LABEL} {{id: $t}})
         MERGE (ph:{label} {{id: $lk}})
-          ON CREATE SET ph.name = $name, ph.qualified_name = $qname, ph.linkage_key = $lk,
+          ON CREATE SET ph += $named, ph.linkage_key = $lk,
                         ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
         MERGE (c)-[e2:CALLS]->(ph)
           ON CREATE SET e2 = e
@@ -301,8 +302,7 @@ def _alias_placeholder(writer: GraphWriter, caller: str, target: str, label: str
             e2.lines = $lines, e2._via_alias = NULL,
             e2._alias_lines = NULL, e2._alias_pkgs = NULL, e2._alias_exact = NULL
         """,
-        {"c": caller, "t": target, "lk": alias, "name": alias.rsplit("::", 1)[-1], "qname": qname,
-         "lines": lines},
+        {"c": caller, "t": target, "lk": alias, "named": named, "lines": lines},
     )
 
 
@@ -759,17 +759,52 @@ def demote_cross_repo(graph, project_prefixes: list[str], nested: list[str] = ()
                     )
 
 
+def _outside(proj_prefix: str, child_sep: str, nested: tuple[str, ...]) -> tuple[str, dict]:
+    """(Cypher test, its parameters): the caller `c` isn't this project's. Most languages key every entity
+    under `<proj>/…`, so the `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout)
+    hangs crate-root items directly off the Project node -- `rust://p.fn.x` -- where the char after the
+    project id is the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE
+    `[lo, hi)`. Such an intra-crate caller would be misclassified as cross-repo and its removed callee
+    spuriously demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH
+    proj+child_sep` catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't
+    match a sibling project (`rust://p2` does not start with `rust://p.`). `nested` is the other projects
+    whose ids continue this one's (GraphWriter._nested_projects): theirs are outside all the same."""
+    test = "NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)"
+    params: dict = {"proj": proj_prefix, "lo": proj_prefix + "/", "hi": proj_prefix + "/" + chr(0xFFFF),
+                    "projsep": proj_prefix + child_sep}
+    if nested:
+        return f"({test} OR {in_projects('c', 'nested')})", {**params, "nested": list(nested)}
+    return test, params
+
+
 def referenced_from_outside(writer: GraphWriter, proj_prefix: str, label: str, node_ids: list[str],
-                            child_sep: str = ".") -> set[str]:
+                            child_sep: str = ".", nested: tuple[str, ...] = ()) -> set[str]:
     """Those of `node_ids` (one `label`) that demote_node would keep a placeholder for: they have a linkage
     key and an inbound reference edge from another project (its test, over a whole list at once)."""
+    outside, scope = _outside(proj_prefix, child_sep, nested)
     return {str(nid) for (nid,) in ro_rows_chunked(
         writer,
         f"MATCH (n:{label}) WHERE n.id IN $ids AND n.linkage_key IS NOT NULL WITH n MATCH (n)<-[e]-(c) "
-        "WHERE type(e) IN $rels AND NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep) "
-        "RETURN DISTINCT n.id",
-        {"ids": list(node_ids), "rels": list(_REF_RELS), "proj": proj_prefix, "lo": proj_prefix + "/",
-         "hi": proj_prefix + "/" + chr(0xFFFF), "projsep": proj_prefix + child_sep}, "ids")}
+        f"WHERE type(e) IN $rels AND {outside} RETURN DISTINCT n.id",
+        {"ids": list(node_ids), "rels": list(_REF_RELS), **scope}, "ids")}
+
+
+def demote_removed(writer: GraphWriter, proj_prefix: str, nodes: Iterable[tuple[str, str]],
+                   child_sep: str = ".") -> list[str]:
+    """For the (label, id) `nodes` a sync is about to delete: other projects' references to them go back to
+    their `extern://` placeholders (demote_node), which the delete would otherwise take along. Runs BEFORE
+    the delete. Returns the demoted keys for `reconcile_linkages`: this version may define the symbol under
+    another id, or another project may define it. One id-seeking read per linkable label."""
+    linkable: dict[str, list[str]] = {}
+    for label, nid in nodes:
+        if label in LINKABLE_LABELS:
+            linkable.setdefault(label, []).append(nid)
+    if not linkable:
+        return []
+    nested = writer._nested_projects(proj_prefix)
+    return [lk for label, ids in linkable.items()
+            for nid in sorted(referenced_from_outside(writer, proj_prefix, label, ids, child_sep, nested))
+            for lk in demote_node(writer, proj_prefix, label, nid, child_sep, nested)]
 
 
 # The label a language gives the placeholder of ANY callable another project defines, where the
@@ -800,22 +835,41 @@ def release_linkages(writer: GraphWriter, proj_prefix: str, nodes, child_sep: st
         return []
     nested = writer._nested_projects(proj_prefix)
     demoted = [lk for nid, _, label in stale
-               if (lk := demote_node(writer, proj_prefix, label, nid, child_sep, nested))]
+               for lk in demote_node(writer, proj_prefix, label, nid, child_sep, nested)]
     write_chunked(writer, f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids "
                   "SET n.linkage_key = NULL, n._fingerprint = NULL",
                   {"ids": [nid for nid, dropped, _ in stale if dropped]}, "ids")
     return demoted
 
 
+def _placeholder(linkage_key: str, label: str, name: str) -> tuple[str, dict]:
+    """(label, naming properties) of the placeholder the key's own ingestor writes for it, so that a demoted
+    one is the same as in a from-scratch ingest. `label` and `name` are the definition's. Most name it by the
+    key's tail (`extern://<lang>/<qualified>`; C: the bare name, Go: `pkg.Name`), not by the definition's
+    qualified_name, which some don't set on callables (Go)."""
+    lang, _, tail = linkage_key.removeprefix("extern://").partition("/")
+    if lang == "python":  # what a missing name is can't be told: a call to a class or a method is a Function too
+        qualifier, member, symbol = tail.partition("::")
+        if member:
+            return "Function", {"name": symbol, "qualified_name": f"{qualifier}.{symbol}", "module": qualifier}
+        return "Module", {"name": tail.rsplit(".", 1)[-1], "dotted_path": tail}
+    if label == "Module":
+        return label, {"name": name}
+    if label in ("Function", "Method"):
+        label = _CALL_PLACEHOLDER_LABEL.get(lang, label)
+    return label, {"name": name, "qualified_name": tail}
+
+
 def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str, child_sep: str = ".",
-                nested: tuple[str, ...] = ()) -> str | None:
+                nested: tuple[str, ...] = ()) -> list[str]:
     """Per-node reverse of `_absorb`, for the incremental delete path (ADR 0005) and for a node that
     loses its key (release_linkages). A linkable node about to be deleted that still has inbound reference edges from *outside* this project is
     re-materialized as its `extern://` placeholder, and only those cross-repo edges are repointed
     onto it (intra-project edges die with the node -- their sources are in the emit set and
-    re-resolve). Returns the placeholder's linkage key if one was materialized (so the caller can
-    feed it to `reconcile_linkages` -- a *third* repo may define the same symbol, in which case the
-    consumer must re-point onto that real definition, not the placeholder), else None. `nested` is
+    re-resolve). A call that came through a re-export goes back to the name it used, not the definition's.
+    Returns the linkage keys of the placeholders materialized (so the caller can
+    feed them to `reconcile_linkages` -- a *third* repo may define the same symbol, in which case the
+    consumer must re-point onto that real definition, not the placeholder). `nested` is
     the other projects whose ids continue `proj_prefix` (`Acme.Core.Tests` next to `Acme.Core`).
 
     FalkorDB removes ALL of a node's edges when the node is deleted (no DETACH/plain distinction),
@@ -824,42 +878,23 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
         f"MATCH (n:{label} {{id: $id}}) RETURN n.linkage_key, n.name", {"id": node_id}
     ).result_set
     if not rows or not rows[0][0]:
-        return None  # no cross-repo identity -> nothing to preserve (e.g. a file-local static)
+        return []  # no cross-repo identity -> nothing to preserve (e.g. a file-local static)
     linkage_key, name = str(rows[0][0]), rows[0][1]
-    # The placeholder's qualified_name is the linkage-key tail (`extern://<lang>/<qualified>`), which
-    # is exactly what each ingestor's own external-placeholder emitter writes (C: the bare name; Go:
-    # `pkg.Name`). Deriving it here -- rather than from the real node's qualified_name, which some
-    # ingestors don't set on callables (Go) -- keeps a demoted placeholder byte-identical to a
-    # from-scratch one across languages.
-    qname = linkage_key.split("/", 3)[-1] if linkage_key.startswith("extern://") else name
-    ph_label = label
-    if label in ("Function", "Method"):
-        ph_label = _CALL_PLACEHOLDER_LABEL.get(linkage_key.removeprefix("extern://").split("/", 1)[0], label)
-    lo, hi = proj_prefix + "/", proj_prefix + "/" + chr(0xFFFF)
-    # Intra-project test for the caller `c`. Most languages key every entity under `<proj>/…`, so the
-    # `[lo, hi)` range suffices. Rust (and any future crate-root-collapse layout) hangs crate-root
-    # items directly off the Project node -- `rust://p.fn.x` -- where the char after the project id is
-    # the child separator `.` (0x2E), which sorts *below* `/` (0x2F) and so falls OUTSIDE `[lo, hi)`.
-    # Such an intra-crate caller would be misclassified as cross-repo and its removed callee spuriously
-    # demoted to an `extern://` placeholder a full recompute never has. `STARTS WITH proj+child_sep`
-    # catches those; it's a no-op for `/`-only layouts (nothing keys at `<proj>.`) and can't match a
-    # sibling project (`rust://p2` does not start with `rust://p.`). Same class of fix as Go's demote.
-    projsep = proj_prefix + child_sep
-    outside = "NOT (c.id = $proj OR (c.id >= $lo AND c.id < $hi) OR c.id STARTS WITH $projsep)"
-    scope: dict = {"proj": proj_prefix, "lo": lo, "hi": hi, "projsep": projsep}
-    if nested:
-        outside = f"({outside} OR {in_projects('c', 'nested')})"
-        scope["nested"] = list(nested)
+    ph_label, named = _placeholder(linkage_key, label, name)
+    outside, scope = _outside(proj_prefix, child_sep, nested)
     # Seed on the id-bound node's index then expand INBOUND to the caller `c`: the two-stage
     # `MATCH (n {id}) WITH n MATCH (n)<-[e]-(c)` form plans as Node By Index Scan(n) + Conditional
     # Traverse (verified via GRAPH.EXPLAIN); a single combined pattern all-node-scans the unlabeled c.
     ext = writer.ro_query(
         f"MATCH (n:{label} {{id: $id}}) WITH n MATCH (n)<-[e]-(c) WHERE type(e) IN $rels "
-        f"AND {outside} RETURN count(e)",
+        f"AND {outside} RETURN DISTINCT e._via_alias",
         {"id": node_id, "rels": list(_REF_RELS), **scope},
     ).result_set
-    if not ext or not ext[0][0]:
-        return None  # only intra-project (emit-set) callers -> they re-resolve; plain delete is fine
+    if not ext:
+        return []  # only intra-project (emit-set) callers -> they re-resolve; plain delete is fine
+    aliases = sorted(str(a) for (a,) in ext if a is not None)
+    if aliases:
+        _demote_aliases(writer, label, node_id, outside, scope)
     for rel in _REF_RELS:
         writer.query(
             f"""
@@ -867,16 +902,33 @@ def demote_node(writer: GraphWriter, proj_prefix: str, label: str, node_id: str,
             MATCH (real)<-[e:{rel}]-(c)
             WHERE {outside}
             MERGE (ph:{ph_label} {{id: $lk}})
-              ON CREATE SET ph.name = $name, ph.qualified_name = $qname, ph.linkage_key = $lk,
+              ON CREATE SET ph += $named, ph.linkage_key = $lk,
                             ph.resolved = false, ph.origin = 'external', ph:{SHARED_NODE_LABEL}
             MERGE (c)-[e2:{rel}]->(ph)
               ON CREATE SET e2 = e, e2.resolution = {_DEMOTED_RESOLUTION}
               ON MATCH SET e2.resolution = {_MERGED_DEMOTED_RESOLUTION}
             DELETE e
             """,
-            {"id": node_id, "lk": linkage_key, "name": name, "qname": qname, **scope},
+            {"id": node_id, "lk": linkage_key, "named": named, **scope},
         )
-    return linkage_key
+    return [linkage_key, *aliases]
+
+
+def _demote_aliases(writer: GraphWriter, label: str, node_id: str, outside: str, scope: dict) -> None:
+    """Move the calls healed THROUGH a re-export alias off a node demote_node is about to demote, each to a
+    placeholder of its alias. An edge that also carries an exact call keeps that call's lines."""
+    for c, alias, exact, lines, alias_lines in writer.ro_query(
+        f"MATCH (n:{label} {{id: $id}}) WITH n MATCH (n)<-[e:CALLS]-(c) WHERE e._via_alias IS NOT NULL AND {outside} "
+        "RETURN c.id, e._via_alias, e._alias_exact, e.lines, e._alias_lines", {"id": node_id, **scope},
+    ).result_set:
+        own = sorted(alias_lines if alias_lines is not None else lines or [])
+        _alias_placeholder(writer, c, node_id, label, alias, own)
+        writer.query(
+            f"MATCH (:{SHARED_NODE_LABEL} {{id: $c}})-[e:CALLS]->(:{SHARED_NODE_LABEL} {{id: $id}}) "
+            + ("SET e.lines = $rest, e._via_alias = NULL, e._alias_lines = NULL, e._alias_pkgs = NULL, "
+               "e._alias_exact = NULL" if exact else "DELETE e"),
+            {"c": c, "id": node_id, **({"rest": sorted(set(lines or []) - set(own))} if exact else {})},
+        )
 
 
 # Containment edges whose child nodes an absorbed declaration owns (a C `extern` prototype brings

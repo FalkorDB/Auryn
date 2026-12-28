@@ -336,6 +336,27 @@ def test_multi_repo_isolated(cross_repo, falkordb_connection):
     _walk_multi(falkordb_connection, cache, projects, steps, label=f"{lang} multi-repo")
 
 
+def test_a_project_whose_name_continues_this_ones_keeps_its_calls(cross_repo, falkordb_connection):
+    """Repo B's ids continue `app`'s (`c://app.copy/..`), yet its calls are another project's: when `app`
+    deletes what they reach, they go back to a placeholder, not with the symbol."""
+    lang, a, a_shas, b, b_sha, cache, order = cross_repo
+    if lang == "rust":  # a Rust call names the crate it goes to
+        b_sha = b.write({"b.rs": (b.root / "b.rs").read_text().replace("rust_repo_a::", "app::")}).commit("call app")
+    steps = [{"app": a_shas[i], "app.copy": b_sha} for i in order]
+    _walk_multi(falkordb_connection, cache, [(a, "app"), (b, "app.copy")], steps, label=f"{lang} app + app.copy")
+
+
+@pytest.mark.parametrize("neighbour", ["app.copy", "app/lib"])
+def test_a_deleted_functions_callers_in_a_nested_project_stay(neighbour, tmp_path, falkordb_connection):
+    a, b = GitRepo.init(tmp_path / "a"), GitRepo.init(tmp_path / "b")
+    b_sha = b.write({"b.c": "int go(void) { return pay(); }\n"}).commit("b")
+    kept = {"a.c": "int other(void) { return 1; }\n"}
+    both = a.write({"a.c": "int pay(void) { return 2; }\n" + kept["a.c"]}).commit("pay")
+    gone = a.write(kept).commit("no pay")
+    _walk_multi(falkordb_connection, tmp_path / "cache", [(a, "app"), (b, neighbour)],
+                [{"app": sha, neighbour: b_sha} for sha in (both, gone, both)], label=f"C app + {neighbour}")
+
+
 # ── a local definition takes over a link folded onto another repo's ──────────────────────
 _FOLDED = {  # lang -> (B's definitions, A's untouched declaration + caller, A's own definitions)
     "c": ({"b.c": "int f(void) { return 1; }\nvoid proto_fn(void) {}\n"},

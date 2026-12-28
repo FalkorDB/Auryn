@@ -1,7 +1,7 @@
 """Unit tests for the project-wide Java resolution pass (no FalkorDB): RawFile list -> graph
 nodes/edges. Exercises the package tier, EXTENDS/IMPLEMENTS to project types only, DEPENDS_ON
 type references, and CALLS resolution (receiver-typed field method, bare same-type, `new` ->
-constructor)."""
+constructor, imports, overloads by argument count)."""
 
 from __future__ import annotations
 
@@ -835,7 +835,125 @@ def test_a_second_declaration_under_one_id_adds_no_varargs():
 def test_comments_and_quotes_in_a_parameter_type_do_not_change_its_count():
     _, edges = _resolve({"A.java": (
         "class N { void f(java.util.List</* > */ String> xs, int n) {}\n"
-        "  void g(java.util.List<@A(\">\") String> xs, int n) {} }\n"
-        "class T { void go(N n) { n.f(null, 1); n.g(null, 1); } }\n")})
+        "  void g(java.util.List<@A(\">\") String> xs, int n) {} void h(java.util.List<@A(1 < 2) String> xs, int n) {} }\n"
+        "class T { void go(N n) { n.f(null, 1); n.g(null, 1); n.h(null, 1); } }\n")})
     assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go(n)")} == {
-        "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)'}
+        "f(java.util.list< string>,int)", 'g(java.util.list<@a(">") string>,int)', "h(java.util.list<@a(1 < 2) string>,int)"}
+
+
+def test_a_method_named_like_its_class_is_not_the_constructor():
+    _, edges = _resolve({"A.java": "class N { N(String a, String b) {} void N(int... xs) {} void go() { N(1, 2); new N(null, null); } }\n"})
+    assert {t.split(".method.")[1] for t in _calls_from(edges, ".method.go()")} == {"n(int)", "n(string,string)"}
+
+
+_UTIL = "package app; public class Util { public static void build(int n) {} public static void own() {} }"
+
+
+def test_statically_imported_method_is_the_named_types_not_a_namesake():
+    _, edges = _resolve({
+        "app/Util.java": _UTIL,
+        "app/Base.java": "package app; public class Base { public static void inherited() {} }",
+        "app/Kid.java": "package app; public class Kid extends Base {}",
+        "app/Main.java": (
+            "package app; import static org.lib.Tools.build; import static app.Util.own;"
+            " import static app.Kid.inherited; import static org.lib.Tools.mine;"
+            " class Main { void run() { build(1); own(); inherited(); mine(); } void mine() {}"
+            " void chain(Object o) { o.toString().build(2); } }"
+        ),
+    })
+    assert set(_calls_from(edges, "main.method.run()")) == {
+        "extern://java/org.lib.Tools#build",     # not app.Util.build
+        "app.class.util.method.own()",
+        "app.class.base.method.inherited()",     # imported through a subtype
+        "app.class.main.method.mine()",          # the class's own method shadows the import
+    }
+    # a member of an expression is not the imported function: still the name guess
+    assert "app.class.util.method.build(int)" in _calls_from(edges, "main.method.chain(object)")
+
+
+def test_new_of_an_imported_or_member_type_is_that_type_not_a_namesake():
+    _, edges = _resolve({
+        "app/Client.java": "package app; public class Client { public Client() {} }",
+        "model/Order.java": "package model; public class Order { public Order() {} }",
+        "app/Other.java": "package app; public class Other { static class Foo { Foo() {} } }",
+        "web/Main.java": (
+            "package web; import org.lib.Client; import model.Order;"
+            " class Main { static class Foo { Foo() {} } void run() { new Client(); new Order(); new Foo(); } }"
+        ),
+        "web/Wild.java": "package web; import model.*; class Wild { void run() { new Order(); } }",
+    })
+    assert set(_calls_from(edges, "main.method.run()")) == {
+        "extern://java/org.lib.Client#Client",
+        "model.class.order.method.order()",
+        "web.class.main.class.foo.method.foo()",
+    }
+    assert set(_calls_from(edges, "wild.method.run()")) == {"model.class.order.method.order()"}
+
+
+def test_an_import_reaches_only_an_overload_that_takes_the_arguments():
+    _, edges = _resolve({
+        "lib/Tools.java": (
+            "package lib; public class Tools { public static void f(int a) {} public static void f(int a, int b) {}"
+            " public static void all(int... a) {} }"
+        ),
+        "lib/More.java": "package lib; public class More { public static void f(int a, int b, int c) {} }",
+        "lib/Client.java": "package lib; public class Client { public Client(boolean b, int a) {} public Client(int a) {} }",
+        "app/Util.java": "package app; public class Util { static void f(int a, int b, int c, int d) {} }",
+        "app/Main.java": (
+            "package app; import static lib.Tools.f; import static lib.More.f; import static lib.Tools.all;"
+            " import static org.x.Lib.g; import static lib.Tools.g; import lib.Client;"
+            " class Main { void one() { f(1); } void two() { f(1, 2); } void three() { f(1, 2, 3); }"
+            " void four() { f(1, 2, 3, 4); } void many() { all(1, 2, 3); } void lib() { g(1); }"
+            " void make() { new Client(1); } void unfit() { new Client(); } }"
+        ),
+    })
+    got = {m: list(_calls_from(edges, f"main.method.{m}()"))
+           for m in ("one", "two", "three", "four", "many", "lib", "make", "unfit")}
+    tools = "lib.class.tools.method."
+    assert got == {
+        "one": [tools + "f(int)"], "two": [tools + "f(int,int)"],
+        "three": ["lib.class.more.method.f(int,int,int)"],  # one name imported from two types
+        "four": [],  # not app.Util.f, which would take them
+        "many": [tools + "all(int)"],
+        "lib": ["extern://java/org.x.Lib#g"],  # lib.Tools has no g, so it's the library's
+        "make": ["lib.class.client.method.client(int)"], "unfit": [],
+    }
+
+
+def test_an_inherited_or_enclosing_member_comes_before_an_import():
+    _, edges = _resolve({
+        "app/Root.java": "package app; public class Root { public void deep() {} public static class Part { public Part() {} } }",
+        "app/Base.java": "package app; public class Base extends Root { public void build() {} private void own() {} }",
+        "app/Main.java": (
+            "package app; import org.lib.Part; import static org.lib.Tools.build; import static org.lib.Tools.deep;"
+            " import static org.lib.Tools.own; import static org.lib.Tools.outer; import static org.lib.Tools.free;"
+            " class Main extends Base { void run() { build(); deep(); own(); free(); new Part(); } void outer(int n) {}"
+            " class In { void fits() { outer(1); build(); } void unfit() { outer(); } } }"
+        ),
+    })
+    got = {m: set(_calls_from(edges, f".method.{m}()")) for m in ("run", "fits", "unfit")}
+    x = "extern://java/org.lib.Tools#"
+    assert got == {
+        "run": {"app.class.base.method.build()", "app.class.root.method.deep()", "app.class.root.class.part.method.part()",
+                x + "own", x + "free"},  # Base.own is private, so it isn't inherited
+        "fits": {"app.class.main.method.outer(int)", "app.class.base.method.build()"},
+        "unfit": set(),  # the enclosing class's `outer` hides the import, whatever it takes
+    }
+
+
+def test_a_supertypes_private_type_and_its_constructor_are_not_inherited():
+    _, edges = _resolve({
+        "lib/Base.java": (
+            "package lib; public class Base { public Base() {} void own() { new Part(); }"
+            " private static class Part { Part() {} } private static class Foo { Foo() {} } }"
+        ),
+        "app/Part.java": "package app; class Part { Part() {} }",
+        "app/Util.java": "package app; public class Util { public static void Base() {} }",
+        "app/Main.java": (
+            "package app; import lib.Base; import vendor.Foo; import static app.Util.Base;"
+            " class Main extends Base { void run() { new Part(); new Foo(); Base(); } }"
+        ),
+    })
+    assert set(_calls_from(edges, "main.method.run()")) == {
+        "app.class.part.method.part()", "extern://java/vendor.Foo#Foo", "app.class.util.method.base()"}
+    assert list(_calls_from(edges, "base.method.own()")) == ["lib.class.base.class.part.method.part()"]

@@ -7,6 +7,10 @@ the C-family INCLUDES/macro edges."""
 
 from __future__ import annotations
 
+import re
+
+import pytest
+
 from auryn.core.incremental_scoped import RESOLUTION_REFS
 from auryn.ingestors.cpp import resolution
 from auryn.ingestors.cpp.file_parser import parse_source
@@ -212,7 +216,7 @@ def test_doc_property_reaches_nodes():
 
 _LIB = (
     "namespace p {"
-    " struct Store { Store(); void put(); };"
+    " struct Store { Store(...); void put(); };"
     " Store makeStore();"
     "}"
 )
@@ -876,3 +880,160 @@ def test_unnamed_array_declaration_and_named_definition_are_one_node():
         "s.cpp": '#include "s.hpp"\nvoid f(int values[N]) {}\nvoid g(void (*cb)(int values[3])) {}\n',
     })
     assert [fn.properties["defined"] for fn in _nodes(nodes, "Function")] == [True, True]
+
+
+# -- overloads: the arguments a call passes ------------------------------------------------
+
+def _callees(files: dict[str, str]) -> dict[str, str]:
+    """{caller's name: the ids it calls, their scope left out}; one that calls nothing is absent."""
+    _, edges = _resolve(files)
+    out: dict[str, list[str]] = {}
+    for caller, callee in _edges(edges, "CALLS"):
+        out.setdefault(caller.split("(")[0].rsplit(".", 1)[-1], []).append(re.split(r"\.(?:func|method)\.", callee)[-1])
+    return {k: ", ".join(sorted(v)) for k, v in out.items()}
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_free_call_binds_the_overload_that_takes_its_arguments(order):
+    overloads = ["void f(int a, int b) {}", "void f(int a) {}", "void f() {}"][::order]
+    assert _callees({"a.cpp": "\n".join(overloads) + """
+        void one() { f(1); }
+        void two() { f(1, 2); }
+        void none() { f(); }
+        void three() { f(1, 2, 3); }"""}) == {"one": "f(int)", "two": "f(int,int)", "none": "f()"}
+
+
+def test_a_method_call_binds_the_overload_that_takes_its_arguments():
+    assert _callees({"a.cpp": """
+        struct N {
+            void f(int a, int b) {}
+            void f(int a) {}
+            static void s(int a) {}
+            static void s(int a, int b) {}
+            void bare() { f(1, 2); }
+            void self() { this->f(1, 2); }
+            void hidden() { g(1, 2); }
+            void g(int a) {}
+        };
+        void g(int a, int b) {}
+        void one(N n) { n.f(1); }
+        void two(N* n) { n->f(1, 2); }
+        void stat() { N::s(1, 2); }
+        void three(N n) { n.f(1, 2, 3); }"""}) == {
+        "bare": "f(int,int)", "self": "f(int,int)", "one": "f(int)", "two": "f(int,int)", "stat": "s(int,int)"}
+
+
+def test_a_construction_binds_the_constructor_that_takes_its_arguments():
+    assert _callees({"a.cpp": """
+        struct N { N(int a, int b) {} N(int a) {} N() {} };
+        struct L { L(std::initializer_list<int> xs) {} L(int a, int b, int c) {} L() {} };
+        struct P { P(int a, int b) {} };
+        struct Q { Q(std::initializer_list <int> xs) {} };
+        struct R { R(std::initializer_list<int> xs, int a, int b) {} R(std::string a, std::string b) {} };
+        struct S { S(char a, std::initializer_list<int> xs = {}) {} S(int a, int b, int c) {} };
+        void second_is_a_list() { S s{1, 2, 3}; }
+        void parens() { N n(1, 2); }
+        void braces() { N n{1, 2}; }
+        void heap() { auto* p = new N(1, 2); }
+        void heap0() { auto* p = new N; }
+        void temporary() { use(N(1, 2)); }
+        void list() { L l{1, 2, 3, 4}; }
+        void empty() { L l{}; }
+        void empty_list() { Q q{}; }
+        void not_a_list() { R r{"a", "b"}; }
+        void copy(P& p) { P q(p); }"""}) == {
+        "parens": "n(int,int)", "braces": "n(int,int)", "heap": "n(int,int)", "heap0": "n()",
+        "temporary": "extern://cpp/use, n(int,int)", "list": "l(std::initializer_list<int>)", "empty": "l()",
+        "empty_list": "q(std::initializer_list <int>)", "not_a_list": "r(std::string,std::string)",
+        "second_is_a_list": "s(int,int,int)",
+    }  # (`P q(p)` is the implicit copy constructor)
+
+
+def test_a_declaration_that_cannot_be_read_may_have_any_default():
+    assert _callees({
+        "a.hpp": "#pragma once\nclass K;\nvoid f(int a, int b = 2 MACRO);\n",
+        "b.hpp": "#pragma once\nclass K;\nvoid f(int a, int b);\n",
+        "a.cpp": "void f(int a, int b) {}\nvoid one() { f(1); }\n"}) == {"one": "f(int,int)"}
+
+
+def test_a_namespace_whose_function_does_not_fit_still_hides_the_outer_one():
+    assert _callees({"a.cpp": """
+        namespace api { void f(int a) {} }
+        namespace app {
+            namespace api { void f() {} }
+            void inner() { api::f(); }
+            void misfit() { api::f(1); }
+            void outer() { ::api::f(1); }
+        }"""}) == {"inner": "f()", "outer": "f(int)"}
+
+
+def test_default_arguments_and_open_ended_overloads_count():
+    assert _callees({"a.cpp": """
+        void f(int a, int b, int c) {}
+        void f(int a, int b = 2) {}
+        void log(const char* fmt, ...) {}
+        template <class... A> void all(int x, A&&... rest) {}
+        void one() { f(1); }
+        void three() { f(1, 2, 3); }
+        void c_style() { log("a", 1, 2, 3); }
+        void too_few() { log(); }
+        void pack() { all(1, 2, 3); }
+        template <class... A> void expansion(A... args) { all(args...); }"""}) == {
+        "one": "f(int,int)", "three": "f(int,int,int)", "c_style": "log(const char*)",
+        "pack": "all(int)", "expansion": "all(int)"}
+
+
+def test_a_default_argument_may_stand_on_the_headers_declaration_only():
+    header = """
+        namespace app {
+        void f(int a, int b = 2);
+        void f(int a, int b, int c);
+        class N { public: N(int a, int b = 2); void m(int a, int b = 2); void m(int a, int b, int c); };
+        }"""
+    source = """
+        namespace app {
+        void f(int a, int b) {}
+        void f(int a, int b, int c) {}
+        N::N(int a, int b) {}
+        void N::m(int a, int b) {}
+        void N::m(int a, int b, int c) {}
+        }"""
+    use = """
+        void go() { app::f(1); }
+        void make() { app::N n(1); }
+        void call(app::N& n) { n.m(1); }"""
+    assert _callees({"n.hpp": header, "n.cpp": source, "use.cpp": use}) == {
+        "go": "f(int,int)", "make": "n(int,int)", "call": "m(int,int)"}
+
+
+def test_a_definition_whose_header_was_not_read_may_have_defaults():
+    """The macro hides the class body and the prototype, and with them the defaults."""
+    assert _callees({"a.cpp": """
+        class State;
+        State::State(int a, int b) {}
+        void f(int a, int b) {}
+        static void g(int a, int b) {}
+        void make() { State s(1); }
+        void fewer() { f(1); }
+        void more() { f(1, 2, 3); }
+        void local() { g(1); }"""}) == {"make": "state(int,int)", "fewer": "f(int,int)"}
+    assert _callees({"a.cpp": """
+        void f(int a) {}
+        void f(int a, int b) {}
+        void one() { f(1); }"""}) == {"one": "f(int)"}  # only when no overload fits as written
+
+
+def test_a_call_no_overload_takes_names_no_placeholder():
+    """`extern://cpp/f` is the project's own f's linkage key: the linker would bind the call to it."""
+    nodes, edges = _resolve({"a.hpp": "namespace n { void f(int a); }",
+                             "b.cpp": "void f(); void go() { f(1, 2); n::f(1, 2); }"})
+    assert not _edges(edges, "CALLS")
+    assert not [n for n in nodes if n.properties.get("resolved") is False]
+
+
+def test_a_class_is_constructed_when_no_function_of_its_name_takes_the_arguments():
+    assert _callees({"a.cpp": """
+        struct Box { Box(int a) {} };
+        namespace other { void Box(int a, int b); }
+        void one() { Box(1); }
+        void two() { Box(1, 2); }"""}) == {"one": "box(int)", "two": "box(int,int)"}

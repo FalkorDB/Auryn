@@ -51,6 +51,9 @@ class RawCall:
     receiver_type_variable: bool = False
     """The local receiver is typed with a generic type parameter of an enclosing LOCAL function
     (`void L<T>(T x) { x.M(); }`) -- a type variable, so neither a project nor an external type."""
+    chained: bool = False
+    """The receiver is an expression too complex to name (`a.B().C()`): `receiver` is None as for a
+    bare `C()`, but the call is a member of something other than the caller's own type."""
     arg_count: int = 0
     """Arguments at the call site -- disambiguates an untyped-receiver call by arity."""
     http_url: str | None = None  # request URL/route when this is an HttpClient call (ADR 0006)
@@ -144,6 +147,9 @@ class RawType:
     """base_list as written (namespace/alias qualifier and generic arguments kept), same order --
     so a receiver lookup can resolve `Alpha.Base<int>` in the declaring file's scope, by arity."""
     is_value_type: bool = False  # "record struct" / "readonly record struct"
+    reading: int = 0
+    """Which reading of the file this is from: above 0, what an `#else` or `#elif` adds to the earlier ones,
+    whose properties the graph keeps. Set on top-level types only."""
     line_start: int = 0  # the declaration's lines, 1-based (0: unknown)
     line_end: int = 0
     underlying_type: str | None = None  # Enum only
@@ -160,6 +166,8 @@ class RawType:
     Set on top-level types only (a nested type sees its outermost type's)."""
     using_aliases: dict[str, str] = field(default_factory=dict)
     """`using Alias = Target;` directives of the enclosing namespace block(s), as using_namespaces."""
+    using_statics: list[str] = field(default_factory=list)
+    """`using static T;` types of the enclosing namespace block(s), as using_namespaces."""
     nested_types: list[RawType] = field(default_factory=list)
     methods: list[RawMethod] = field(default_factory=list)
     properties: list[RawProperty] = field(default_factory=list)
@@ -177,8 +185,12 @@ class RawFile:
     live on its types (RawType.using_namespaces)."""
     using_aliases: dict[str, str] = field(default_factory=dict)
     """Top-level `using Alias = Target;` -> {"Alias": "Target"}."""
+    using_statics: list[str] = field(default_factory=list)
+    """Types of the top-level `using static T;` directives: their static methods are called bare."""
     global_usings: list[str] = field(default_factory=list)
     """The subset of using_namespaces declared `global using` -- visible in every file of the project."""
     global_aliases: dict[str, str] = field(default_factory=dict)
     """`global using Alias = Target;` -- an alias visible in every file of the project."""
+    global_statics: list[str] = field(default_factory=list)
+    """The subset of using_statics declared `global using static` -- visible in every file."""
     types: list[RawType] = field(default_factory=list)

@@ -15,6 +15,7 @@ them back."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "go"
@@ -47,5 +48,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-go", "tree-sitter", "tree-sitter-go"),
+        deep_parser_version=parser_version("auryn-go", tag=lambda: tool_stamp("AURYN_SCIP_GO", "scip-go")),
     )
 )

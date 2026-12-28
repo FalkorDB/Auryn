@@ -7,6 +7,9 @@ test into a surprise network install -- the importorskip already gates presence.
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("redislite.falkordb_client", reason="falkordblite (embedded extra) not installed")
@@ -44,6 +47,23 @@ def test_embedded_persists_across_reconnect(tmp_path, monkeypatch):
     # A fresh client on the same file (same process) still sees the node.
     rows = connect_client(config).select_graph(config.graph_name).ro_query("MATCH (n:Widget) RETURN n.id").result_set
     assert rows == [["w1"]]
+
+
+@pytest.mark.parametrize("auto_install", ["0", "1"])
+def test_embedded_rejects_old_driver_after_disabled_or_failed_upgrade(tmp_path, monkeypatch, auto_install):
+    import importlib.metadata
+
+    from auryn.core import graph_client, plugins
+
+    for name in list(sys.modules):
+        if name == "redislite" or name.startswith("redislite."):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("AURYN_AUTO_INSTALL", auto_install)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.14.0")
+    monkeypatch.setattr(plugins, "install_plugin", lambda *args, **kwargs: False)
+    monkeypatch.setattr(plugins.importlib, "import_module", lambda name: SimpleNamespace())
+    with pytest.raises(ImportError, match="requires falkordblite>=1.0.0"):
+        graph_client.open_embedded(str(tmp_path / "store.db"))
 
 
 def test_embedded_client_waits_out_a_server_that_is_silent_for_seconds(tmp_path, monkeypatch):

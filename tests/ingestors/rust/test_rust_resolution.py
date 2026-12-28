@@ -2384,3 +2384,83 @@ def test_definitions_sharing_a_node_share_one_test_role(one, other, role):
     for first, second in ((one, other), (other, one)):
         nodes, _ = _resolve({"lib.rs": f"{first} fn now() {{}}\n{second} fn now() {{}}"})
         assert [n.properties["test_role"] for n in nodes if n.label == "Function"] == [role]
+
+
+def test_a_function_inside_a_macro_call_is_a_node_under_the_enclosing_one():
+    nodes, edges = _resolve({
+        "src/a.rs": """pub fn helper() {}
+            pub fn register() { reg!(pub fn id(rt, args) { helper(); }); }
+            pub struct S;
+            impl S { pub fn m(&self) { reg!(fn inner() {}); } }""",
+        "src/b.rs": "pub fn caller() { id(1, 2); }",
+    })
+    fns = {n.properties["name"]: n for n in nodes if n.label == "Function"}
+    register, inner_id = fns["register"].key["id"], fns["id"].key["id"]
+    assert inner_id == f"{register}.fn.id(,)"
+    assert fns["id"].properties["qualified_name"].endswith("::register::id")
+    assert "linkage_key" not in fns["id"].properties  # `pub` or not, no other crate can name it
+    nested = {(e.from_label, e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "HAS_NESTED_FUNCTION"}
+    assert ("Function", register, inner_id) in nested
+    assert [x[0] for x in nested if x[2] == fns["inner"].key["id"]] == ["Method"]
+    assert not [e for e in edges if e.rel_type == "HAS_FUNCTION" and e.to_key["id"] == inner_id]
+    calls = {(e.from_key["id"], e.to_key["id"]) for e in edges if e.rel_type == "CALLS"}
+    assert (inner_id, fns["helper"].key["id"]) in calls and (register, fns["helper"].key["id"]) not in calls
+    assert not [c for c in calls if c[1] == inner_id]  # a local name: `id()` elsewhere is not it
+
+
+def test_a_function_inside_a_macro_call_has_a_location_for_the_deep_pass():
+    raw = parse_source(b"fn register() {\n    reg!(fn id() { x(); });\n}\n", "src/a.rs")
+    locs = {loc.name: loc for loc in resolution.callable_locations([raw], _PROJ)}
+    nodes, _ = _resolve({"src/a.rs": "fn register() {\n    reg!(fn id() { x(); });\n}\n"})
+    assert {loc.id for loc in locs.values()} == {n.key["id"] for n in nodes if n.label == "Function"}
+    assert locs["id"].called_names == {"x"} and locs["id"].source_range == ((1, 9), (1, 25))
+
+
+def test_a_macro_function_calling_itself_does_not_bind_to_a_module_function():
+    nodes, edges = _resolve({"src/a.rs": "pub fn f() {}\npub fn register() { reg!(fn f() { f(); }); }"})
+    assert not [e for e in edges if e.rel_type == "CALLS"]
+
+
+def test_a_macro_functions_call_of_a_name_its_enclosing_block_binds_is_left_unlinked():
+    """The block's `helper` is the one meant, not the crate root's; it is not looked for."""
+    for block in ("use crate::a::helper;", "use crate::a::{other as helper};", "fn helper() {}"):
+        nodes, edges = _resolve({
+            "src/lib.rs": f"""mod a;
+                pub fn helper() {{}}
+                pub fn free() {{}}
+                pub fn outer() {{ {block} reg!(fn f() {{ helper(); free(); reg!(fn g() {{ helper(); }}); }}); }}""",
+            "src/a.rs": "pub fn helper() {}\npub fn other() {}"})
+        names = {n.key["id"]: n.properties["name"] for n in nodes if n.label == "Function"}
+        calls = [(names[e.from_key["id"]], names[e.to_key["id"]]) for e in edges if e.rel_type == "CALLS"]
+        assert calls == [("f", "free")], block
+
+
+def test_only_names_visible_at_a_macro_function_keep_its_calls_from_the_module():
+    def calls(body):
+        nodes, edges = _resolve({"src/a.rs": f"fn helper() {{}}\nfn outer() {{ {body} }}"})
+        return [e.to_key["id"].rsplit(".", 1)[-1] for e in edges if e.rel_type == "CALLS"]
+    assert calls("reg!(fn helper() {} fn f() { helper(); });") == []  # one macro call's own two
+    assert calls("fn helper() {} { reg!(fn f() { helper(); }); }") == []
+    assert calls("{ fn helper() {} } reg!(fn f() { helper(); });") == ["helper()"]
+    assert calls("{ reg!(fn helper() {}); } reg!(fn f() { helper(); });") == ["helper()"]
+    # another macro call of the same block, or of one around it, may leave its function there
+    assert calls("reg!(fn helper() {}); reg!(fn f() { helper(); });") == []
+    assert calls("reg!(fn helper() {}); { reg!(fn f() { helper(); }) }") == []
+    # two groups of one macro call are apart; a group sees what is around it
+    assert calls("m!({ fn helper() {} } { fn f() { helper(); } });") == ["helper()"]
+    assert calls("m!(fn helper() {} { fn f() { helper(); } });") == []
+
+
+def test_a_block_use_says_which_of_several_functions_a_bare_call_means():
+    def callee(body):
+        nodes, edges = _resolve({
+            "src/lib.rs": f"mod a;\npub fn helper() {{}}\npub fn outer() {{ {body} }}",
+            "src/a.rs": "pub fn helper() {}\npub fn other() {}"})
+        where = {n.key["id"]: n.properties["qualified_name"] for n in nodes if n.label == "Function"}
+        return [where[e.to_key["id"]].split("::", 1)[1] for e in edges if e.rel_type == "CALLS"]
+    assert callee("use crate::a::helper; helper();") == ["a::helper"]
+    assert callee("use crate::a::helper; { helper(); }") == ["a::helper"]
+    assert callee("{ use crate::a::helper; } helper();") == ["helper"]
+    assert callee("use crate::a::other as helper; helper();") == []
+    assert callee("use crate::a::helper; { #[cfg(all())] use crate::helper; helper(); }") == []  # either
+    assert callee("use crate::a::helper; let helper = || (); helper();") == []

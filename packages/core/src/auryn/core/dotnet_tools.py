@@ -1,10 +1,10 @@
-"""The .NET side of the `dotnet` runner (test_collect): two small programs, built here from the
-sources in `dotnet/` with the SDK that builds the tests, and cached in `~/.auryn/cache/dotnet`:
-
-  * the instrumenter -- rewrites the project's assemblies (Mono.Cecil, from NuGet) so that each
-    method notes, when it starts, that it ran; it writes which source lines each method has;
-  * the tracker -- a startup hook (`DOTNET_STARTUP_HOOKS`) the instrumented methods call, which
-    writes the methods that ran when the process exits.
+"""The .NET side of the `dotnet` runner (test_collect). Coverage comes from Microsoft's own
+`dotnet-coverage` tool: the assemblies are instrumented beforehand (`dotnet-coverage instrument`,
+which needs no profiler, so it works on every platform the SDK runs on), each test class runs under
+`dotnet-coverage collect`, and each class's report is
+converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, which Visual Studio
+exports too), read by test_impact like any other runner's report. The tool is the one on PATH, else a pinned
+version installed once with `dotnet tool install` into `~/.auryn/cache/dotnet-coverage`.
 """
 
 from __future__ import annotations
@@ -16,23 +16,27 @@ import posixpath
 import re
 import shlex
 import shutil
-import struct
 import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from pathlib import Path
+from collections import defaultdict
+from dataclasses import dataclass, field
 
 from auryn.core.home import home_dir
 
-_SOURCES = Path(__file__).with_name("dotnet")
-
-
-@dataclass
-class Tools:
-    dotnet: str          # the SDK's `dotnet`
-    instrument: str      # the instrumenter's .dll, run with `dotnet exec`
-    tracker: str         # the startup hook's .dll
+COVERAGE_VERSION = "18.12.0"  # dotnet-coverage, when none is on PATH
+COVERAGE_ENV = {"DOTNET_COVERAGE_NOLOGO": "1", "DOTNET_COVERAGE_TELEMETRY_OPTOUT": "1"}
+# Settings for `instrument` and `collect`: no attribute is excluded. The tool's defaults leave out
+# methods marked [ExcludeFromCodeCoverage], [DebuggerNonUserCode], [GeneratedCode] and the like, and
+# a change to one would then select none of the tests that run it.
+COVERAGE_SETTINGS = """<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <CodeCoverage>
+    <Attributes mergeDefaults="False">
+      <Exclude />
+    </Attributes>
+  </CodeCoverage>
+</Configuration>
+"""
 
 
 def find_dotnet(env: dict[str, str]) -> str:
@@ -46,48 +50,83 @@ def find_dotnet(env: dict[str, str]) -> str:
     return found
 
 
-def tools(env: dict[str, str], log=lambda msg: None) -> Tools:
-    """Both programs, built once per version of their sources and per SDK, then cached."""
-    dotnet = find_dotnet(env)
-    sdk = subprocess.run([dotnet, "--version"], capture_output=True, text=True, env=env, timeout=120)
-    if sdk.returncode != 0:
-        raise ValueError(f"`{dotnet} --version` failed: {(sdk.stderr or sdk.stdout).strip()[-1000:]}")
-    sources = sorted(p for p in _SOURCES.rglob("*") if p.suffix in (".cs", ".csproj"))
-    digest = hashlib.sha256(sdk.stdout.strip().encode())
-    for f in sources:
-        digest.update(f.relative_to(_SOURCES).as_posix().encode() + b"\0" + f.read_bytes())
-    built = home_dir() / "cache" / "dotnet" / f"build-{digest.hexdigest()[:16]}"
-    instrument = built / "instrument" / "Auryn.Coverage.Instrument.dll"
-    tracker = built / "tracker" / "Auryn.Coverage.Tracker.dll"
-    if not (instrument.exists() and tracker.exists()):
-        log(f"  building Auryn's .NET instrumenter with {dotnet} (SDK {sdk.stdout.strip()})")
-        _build(built, dotnet, env)
-    return Tools(dotnet=dotnet, instrument=str(instrument), tracker=str(tracker))
+def coverage_tool(dotnet: str, env: dict[str, str], log=lambda msg: None) -> str:
+    """`dotnet-coverage`: the one on PATH, else version COVERAGE_VERSION, installed once."""
+    found = shutil.which("dotnet-coverage", path=env.get("PATH"))
+    if found:  # absolute: it runs from each test application's folder
+        return os.path.abspath(found)
+    where = home_dir() / "cache" / "dotnet-coverage" / COVERAGE_VERSION
+    exe = where / ("dotnet-coverage" + (".exe" if os.name == "nt" else ""))
+    if not exe.exists():
+        log(f"  installing dotnet-coverage {COVERAGE_VERSION} (dotnet tool install)")
+        res = subprocess.run([dotnet, "tool", "install", "dotnet-coverage", "--version", COVERAGE_VERSION,
+                              "--tool-path", str(where)], capture_output=True, text=True, env=env, timeout=900)
+        if res.returncode != 0 and not exe.exists():  # another run may have installed it first
+            raise ValueError(f"couldn't install dotnet-coverage {COVERAGE_VERSION}: "
+                             f"{(res.stdout + res.stderr).strip()[-1500:]}")
+    return str(exe)
 
 
-def _build(dest: Path, dotnet: str, env: dict[str, str]) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        src = Path(tmp) / "src"
-        shutil.copytree(_SOURCES, src, ignore=shutil.ignore_patterns("bin", "obj", "__pycache__"))
-        # outside the repository: none of its Directory.Build.props, global.json or NuGet.config applies
-        (src / "Directory.Build.props").write_text("<Project />\n")
-        (src / "Directory.Build.targets").write_text("<Project />\n")
-        out = Path(tmp) / "out"
-        build_env = {**env, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
-                     "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"}
-        for name, project in (("tracker", "Tracker/Auryn.Coverage.Tracker.csproj"),
-                              ("instrument", "Instrument/Auryn.Coverage.Instrument.csproj")):
-            res = subprocess.run([dotnet, "build", str(src / project), "-c", "Release", "-o", str(out / name),
-                                  "-nologo", "-v:q"], capture_output=True, text=True, env=build_env, cwd=src,
-                                 timeout=900)
+def _digest(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_settings(folder: str) -> str:
+    path = os.path.join(folder, "auryn.coverage.config")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(COVERAGE_SETTINGS)
+    return path
+
+
+def instrument(tool: str, files: list[str], backups: str, env: dict[str, str], settings: str | None = None) -> None:
+    """Instruments each assembly in place with `dotnet-coverage instrument`, which rewrites its .pdb
+    too; copies of the originals of both are kept in `backups` (listed in its backups.txt for
+    `restore`). Identical copies (one library in several test applications' folders) are
+    instrumented once, and the result copied."""
+    left = [f + ".orig" for f in files if os.path.exists(f + ".orig")]
+    if left:  # an earlier recording was stopped before it put them back: these may be instrumented
+        raise ValueError(f"{left[0]} is left from an interrupted recording: rebuild the test projects "
+                         "(or put the .orig files back) first")
+    done: dict[str, str] = {}  # the original assembly's digest -> an instrumented copy of it
+    with open(os.path.join(backups, "backups.txt"), "a", encoding="utf-8") as index:
+        for n, f in enumerate(files):
+            pair = [f] + [p for p in [os.path.splitext(f)[0] + ".pdb"] if os.path.exists(p)]
+            for g in pair:
+                keep = os.path.join(backups, f"{n}-{os.path.basename(g)}")
+                shutil.copyfile(g, keep)
+                index.write(f"{keep}\t{g}\n")
+            index.flush()
+            key = _digest(f) + "".join(_digest(g) for g in pair[1:])
+            if key in done:
+                for src, dst in zip([done[key], os.path.splitext(done[key])[0] + ".pdb"], pair):
+                    shutil.copyfile(src, dst)
+                continue
+            res = subprocess.run([tool, "instrument", "--nologo", *(["-s", settings] if settings else []), f],
+                                 capture_output=True, text=True,
+                                 env={**env, **COVERAGE_ENV}, timeout=900)
             if res.returncode != 0:
-                raise ValueError(f"couldn't build Auryn's .NET {name}: {(res.stdout + res.stderr).strip()[-2000:]}")
-        try:
-            os.replace(out, dest)  # another run may have built it first: theirs is the same
-        except OSError:
-            if not (dest / "instrument" / "Auryn.Coverage.Instrument.dll").exists():
-                raise
+                raise ValueError(f"dotnet-coverage instrument {os.path.basename(f)} exited with code "
+                                 f"{res.returncode}: {(res.stdout + res.stderr).strip()[-1500:]}")
+            done[key] = f
+
+
+def restore(backups: str) -> None:
+    """Puts back every assembly `instrument` replaced (its backups.txt), last first, and removes the
+    `.orig` copies `dotnet-coverage instrument` leaves beside them."""
+    index = os.path.join(backups, "backups.txt")
+    if not os.path.exists(index):
+        return
+    with open(index, encoding="utf-8") as fh:
+        pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
+    for backup, original in reversed(pairs):
+        shutil.copyfile(backup, original)
+    for _, original in pairs:  # once every original is back
+        if os.path.exists(original + ".orig"):
+            os.remove(original + ".orig")
 
 
 # -- the test applications ------------------------------------------------------------------------
@@ -164,6 +203,378 @@ class Outcomes:
     failed: set[str]
     skipped: set[str]
     secs: float
+    reasons: dict[str, dict[str, int]] = field(default_factory=dict)  # skipped method -> reason -> cases
+
+
+# A test attribute that skips its method wherever it runs: xUnit's `Skip = "..."` on [Fact] / [Theory]
+# (and their subclasses, such as [ConditionalFact]) or on one [InlineData] case, NUnit's and MSTest's
+# [Ignore("...")]. Such a test never runs anywhere, so it leaves its class's coverage whole. A skip
+# decided at run time is not one: elsewhere the test may run (`Assert.Skip`, `Skip.If`, a condition
+# attribute, a platform filter, xUnit v3's `SkipWhen` / `SkipUnless`).
+_TEST_ATTR = re.compile(r"(?:Fact|Theory|Test|TestMethod|DataTestMethod|TestCase)(?:Attribute)?$")
+_CASE_ATTR = re.compile(r"(?:InlineData|TestCase|DataRow)(?:Attribute)?$")  # one case of a theory
+_CONDITIONAL = re.compile(r"\b(?:SkipWhen|SkipUnless|SkipType|SkipExceptions)\s*=")
+_SKIP_ARG = re.compile(r'\bSkip\s*=\s*\x00(\d+)\x00')
+_IGNORE_ARG = re.compile(r'^\s*\(\s*(?:\x00(\d+)\x00)?')
+_TYPE_DECL = re.compile(r"\b(?:class|record|struct)\s+(\w+)\s*(?:<[^{;()]*?>)?\s*(?:\([^)]*\))?\s*"
+                        r"(?::\s*([^{;]+?))?\s*(?:where\b[^{;]*)?\{")
+_METHOD_DECL = re.compile(
+    r"((?:\[[^\[\]]*\]\s*)*)"  # the attribute lists
+    r"((?:(?:public|protected|internal|private|static|virtual|override|abstract|async|sealed|new|unsafe|extern)\s+)+)"
+    r"[\w<>\[\],.?() ]*?\b(\w+)\s*(?:<[^>()]*>)?\s*\(")
+
+
+def _decode(raw: str) -> str:
+    """A regular C# string literal's text: its escapes decoded (`\"`, `\\`, `\n`, `#`, ...)."""
+    simple = {"'": "'", '"': '"', "\\": "\\", "0": "\0", "a": "\a", "b": "\b", "e": "\x1b", "f": "\f",
+              "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+    def one(m: re.Match) -> str:
+        e = m.group(1)
+        if e[0] in "uUx":
+            try:
+                return chr(int(e[1:], 16))
+            except (ValueError, OverflowError):
+                return m.group(0)
+        return simple.get(e, m.group(0))
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{1,4}|.)", one, raw)
+
+
+_INTERESTING = re.compile(r"//|/\*|[@$]+\"|\"|'|[@$]")
+
+
+def _scan(text: str) -> tuple[str, list[str]]:
+    """The source with its comments blanked and each string or char literal replaced by a same-length
+    `\0<n>\0...` token (the literal's text in the list at n), so that braces, brackets and names are
+    read outside them. Interpolated strings keep their text as written."""
+    out: list[str] = []
+    strings: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        nxt = _INTERESTING.search(text, i)
+        if nxt is None:
+            out.append(text[i:])
+            break
+        out.append(text[i:nxt.start()])
+        i = nxt.start()
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif c == '"' or (c in "@$" and text[i:i + 3].lstrip("@$").startswith('"')):
+            k = i
+            while text[k] in "@$":
+                k += 1
+            verbatim = "@" in text[i:k]
+            if text.startswith('"""', k):  # a raw string literal
+                q = len(re.match(r'"+', text[k:]).group(0))
+                j = text.find('"' * q, k + q)
+                j = n if j < 0 else j + q
+                body = text[k + q:j - q]
+            else:
+                j = k + 1
+                while j < n:
+                    if verbatim and text.startswith('""', j):
+                        j += 2
+                    elif not verbatim and text[j] == "\\":
+                        j += 2
+                    elif text[j] == '"' or (not verbatim and text[j] == "\n"):
+                        break
+                    else:
+                        j += 1
+                raw = text[k + 1:j]
+                j = min(j + 1, n)
+                body = raw.replace('""', '"') if verbatim else _decode(raw)
+            token = f"\x00{len(strings)}\x00"
+            strings.append(body)
+            out.append(token + re.sub(r"[^\n]", " ", text[i:j])[len(token):] if len(token) <= j - i else token)
+            i = j
+        elif c == "'":
+            m = re.match(r"'(?:\\.[^']*|[^'\\])'", text[i:])
+            j = i + (len(m.group(0)) if m else 1)
+            out.append(" " * (j - i))
+            i = j
+        else:  # a lone `@` or `$`
+            out.append(c)
+            i += 1
+    return "".join(out), strings
+
+
+def _attributes(lists: str) -> list[tuple[str, str]]:
+    """(name, arguments) of each attribute in `[A, B(x)] [C]` (comments and strings already tokens)."""
+    out = []
+    for body in re.findall(r"\[([^\[\]]*)\]", lists):
+        depth, start = 0, 0
+        for k, ch in enumerate(body + ","):
+            if ch in "(<":
+                depth += 1
+            elif ch in ")>":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                part = body[start:k].strip()
+                start = k + 1
+                m = re.match(r"(?:\w+\s*:\s*)?([\w.]+)\s*(.*)$", part, re.S)
+                if m:
+                    out.append((m.group(1).rsplit(".", 1)[-1], m.group(2)))
+    return out
+
+
+@dataclass
+class _Decl:
+    test: bool = False                                  # carries a test attribute
+    whole: set[str] = field(default_factory=set)        # reasons that skip every case of it
+    cases: dict[str, int] = field(default_factory=dict)  # reason -> how many of its cases it skips
+    conditional: bool = False                           # a skip decided at run time
+    attributed: bool = False                            # carries attributes (else it inherits its base's)
+
+
+def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
+    d = _Decl(attributed=bool(attrs))
+    sources = False
+    for name, args in attrs:
+        if _CONDITIONAL.search(args):
+            d.conditional = True
+        reasons = [strings[int(i)].strip() for i in _SKIP_ARG.findall(args)]
+        if re.match(r"Ignore(?:Attribute)?$", name):
+            m = _IGNORE_ARG.match(args)
+            reasons.append(strings[int(m.group(1))].strip() if m and m.group(1) else "")
+        if _TEST_ATTR.search(name) and not _CASE_ATTR.match(name):
+            d.test = True
+        if _CASE_ATTR.match(name):
+            for r in reasons:
+                d.cases[r] = d.cases.get(r, 0) + 1
+        elif _TEST_ATTR.search(name) or re.match(r"Ignore(?:Attribute)?$", name):  # every case of it
+            d.whole.update(reasons)
+        elif reasons:  # a data source's (`MemberData(..., Skip = "...")`): its rows, how many unknown
+            sources = True
+    if sources and not d.whole:  # (a test attribute's Skip skips the theory before any row is read)
+        d.conditional = True
+    return d
+
+
+_NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])")
+_USING = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
+_ALIAS = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(\w+)\s*=", re.M)
+
+
+def _parents(ns: str) -> list[str]:
+    """`A.B.C` -> [`A.B.C`, `A.B`, `A`, ``]: where a name used in namespace A.B.C is looked up."""
+    parts = ns.split(".") if ns else []
+    return [".".join(parts[:k]) for k in range(len(parts), -1, -1)]
+
+
+class StaticSkips:
+    """The C# test methods of a repository whose skips are static, by class: what they declare and
+    what each class extends, read from the sources (comments and string contents ignored). A type is
+    known by its project (the folder of the nearest `.csproj`), namespace and nesting, so a partial
+    class's files add up and another project's type of the same name stays apart. A base is resolved
+    the way the compiler looks it up: the enclosing types, then each enclosing namespace and the
+    `using`s declared in it, innermost first, then the global namespace with the file's top-level
+    `using`s and its project's global ones. A base found nowhere (another assembly's) adds nothing;
+    one that two other projects declare differently is not known."""
+
+    def __init__(self, root: str):
+        # (project, container, name) -> bases [(name, scopes)], {method: declaration}
+        self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]] | None]], dict[str, _Decl]]] = {}
+        self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+        self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
+        files = []
+        projects: dict[str, str] = {}  # folder -> its project's folder
+        for folder, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ("bin", "obj", "node_modules") and not d.startswith(".")]
+            rel = os.path.relpath(folder, root).replace(os.sep, "/")
+            rel = "" if rel == "." else rel
+            parent = rel.rpartition("/")[0] if "/" in rel else ""
+            projects[rel] = rel if any(n.endswith(".csproj") for n in names) else projects.get(parent, "")
+            for name in names:
+                if name.endswith(".cs"):
+                    path = os.path.join(folder, name)
+                    try:
+                        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+                            text = fh.read()
+                    except OSError:
+                        continue
+                    files.append((f"{rel}/{name}" if rel else name, projects[rel], *_scan(text)))
+        global_usings: dict[str, set[str]] = defaultdict(set)
+        global_aliases: dict[str, set[str]] = defaultdict(set)
+        for _, project, code, _ in files:
+            global_usings[project].update(m.group(2) for m in _USING.finditer(code) if m.group(1))
+            global_aliases[project].update(m.group(2) for m in _ALIAS.finditer(code) if m.group(1))
+        for path, project, code, strings in files:
+            aliases = global_aliases[project] | {m.group(2) for m in _ALIAS.finditer(code)}
+            self._read(path, project, code, strings, sorted(global_usings[project]), aliases)
+
+    def _read(self, path: str, project: str, code: str, strings: list[str], global_usings: list[str],
+              aliases: set[str] = frozenset()) -> None:
+        close: dict[int, int] = {}  # each `{`'s matching `}`
+        stack: list[int] = []
+        for k, ch in enumerate(code):
+            if ch == "{":
+                stack.append(k)
+            elif ch == "}" and stack:
+                close[stack.pop()] = k
+        # namespace declarations: (open, close, name); a file-scoped one spans the rest of the file
+        decls = []
+        for m in _NAMESPACE.finditer(code):
+            o = m.end() - 1
+            decls.append((o, close.get(o, len(code)) if m.group(2) == "{" else len(code), m.group(1)))
+        usings = [(m.start(), m.group(2)) for m in _USING.finditer(code) if not m.group(1)]
+
+        def lookup(at: int, nesting: tuple[str, ...]) -> tuple[str, list[list[str]]]:
+            """The namespace at `at`, and the scopes a name used there is looked up in, in order (one
+            list per step: the types of the namespaces in a step are searched together)."""
+            enclosing = sorted((d for d in decls if d[0] < at < d[1]), key=lambda d: d[0])
+            names = []
+            for _, _, n in enclosing:
+                names.append(f"{names[-1]}.{n}" if names else n)
+            ns = names[-1] if names else ""
+            steps: list[list[str]] = [[".".join(filter(None, [ns, *nesting[:k]]))] for k in range(len(nesting), 0, -1)]
+            for i in range(len(enclosing) - 1, -1, -1):
+                o, c, _ = enclosing[i]
+                parts = names[i].split(".")
+                outer = names[i - 1] if i else ""
+                # `namespace A.B` is A.B, then A, each before what encloses the declaration
+                for k in range(len(parts), len(outer.split(".")) if outer else 0, -1):
+                    steps.append([".".join(parts[:k])])
+                # the `using`s declared in this declaration itself, not in one nested in it
+                # (a name a `using` in `namespace N` imports may be N's own: `N.Support` before `Support`)
+                steps.append([f"{q}.{u}" if q else u for p, u in usings
+                              if o < p < c and not any(o < d[0] < p < d[1] for d in decls)
+                              for q in _parents(names[i])])
+            steps.append([""])
+            steps.append([u for p, u in usings if not any(d[0] < p < d[1] for d in decls)] + global_usings)
+            return ns, [s for s in steps if s]
+
+        spans = []  # (open, close, name, bases as written)
+        for m in _TYPE_DECL.finditer(code):
+            o = m.end() - 1
+            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(2) or "")]
+            spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
+        # `#if` ... `#endif` regions: a type declared in one may not be compiled (its skips are unknown)
+        regions, depth_at = [], []
+        for m in re.finditer(r"^[ \t]*#[ \t]*(if|endif)\b", code, re.M):
+            if m.group(1) == "if":
+                depth_at.append(m.start())
+            elif depth_at:
+                regions.append((depth_at.pop(), m.start()))
+        regions += [(a, len(code)) for a in depth_at]
+        owners = []
+        for o, c, name, bases in spans:
+            nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
+            ns, steps = lookup(o, nesting)
+            key = (project, ".".join(filter(None, [ns, *nesting])), name)
+            self.by_file[(path, (*nesting, name))] = key
+            self.by_name[name].add(key)
+            got = self.types.setdefault(key, ([], {}))
+            for written in bases:
+                qualifier, _, simple = written.rpartition(".")
+                if (qualifier.split(".")[0] if qualifier else simple) in aliases:  # `using Base = X.Base;`
+                    got[0].append((simple, None))  # not resolved: unknown
+                    continue
+                where = [[f"{s}.{qualifier}" if s else qualifier for s in step] for step in steps] if qualifier else steps
+                if (simple, where) not in got[0]:
+                    got[0].append((simple, where))
+            owners.append((o, c, key))
+        for m in _METHOD_DECL.finditer(code):
+            at = m.start(3)
+            owner = min(((c - o, key) for o, c, key in owners if o < at < c), default=None)
+            if owner is None:
+                continue
+            decl = _method_decl(_attributes(m.group(1)), strings)
+            start = max(code.rfind(ch, 0, m.start(1)) for ch in ";{}")
+            if "#" in code[start + 1:m.start(3)]:  # a preprocessor directive among its attributes: unknown
+                decl = _Decl(attributed=True, conditional=True)
+            if not m.group(1) and code[:m.start(2)].rstrip().endswith("]"):
+                decl = _Decl(attributed=True, conditional=True)  # attributes it couldn't read: unknown
+            if not decl.test and not decl.attributed and "override" not in m.group(2):
+                continue
+            methods = self.types[owner[1]][1]
+            if any(a < owner_at < b for a, b in regions for owner_at in [m.start(3)]):
+                decl = _Decl(attributed=True, conditional=True)  # compiled or not by the build's symbols
+            methods[m.group(3)] = _merge(methods.get(m.group(3)), decl)
+
+    def _bind(self, project: str, simple: str, where: list[list[str]]) -> list[tuple[str, str, str]]:
+        """The types a base named `simple` binds to: in the first step that has one, its own
+        project's if it has one there, else every other project's (they must agree)."""
+        candidates = self.by_name.get(simple, set())
+        for step in where:
+            found = [k for k in candidates if k[1] in step]
+            if found:
+                own = [k for k in found if k[0] == project]
+                return own or found
+        return []
+
+    def _declarations(self, key, method: str, seen: set) -> list[_Decl] | None:
+        """The declarations of `method` that a class runs: its own if it has a test attribute there,
+        else what it inherits, nearest first; None when that can't be told for sure."""
+        if key in seen:
+            return []
+        seen.add(key)
+        bases, methods = self.types[key]
+        decl = methods.get(method)
+        if decl is not None and (decl.test or decl.attributed):
+            return [decl] if decl.test else None  # attributes, none of them a test's: can't tell
+        found: list[_Decl] = []
+        for simple, where in bases:
+            if where is None:
+                return None
+            got = [self._declarations(k, method, seen) for k in self._bind(key[0], simple, where)]
+            if any(g is None for g in got):
+                return None
+            got = [g for g in got if g]
+            if len(got) > 1 and any(g != got[0] for g in got[1:]):
+                return None  # two types it may bind to answer differently
+            if got:
+                found += got[0]
+        return found
+
+    def excused(self, runner_id: str, outcomes: "Outcomes") -> set[str]:
+        """The methods of the class `runner_id` names (`path/File.cs::Outer::Inner`) whose every case
+        `outcomes` skipped is a static skip of that method, with the reason it reported."""
+        path, _, rest = runner_id.partition("::")
+        key = self.by_file.get((path, tuple(rest.split("::"))))
+        if key is None:
+            return set()
+        out = set()
+        for method, reasons in outcomes.reasons.items():
+            decls = self._declarations(key, method, set())
+            if not decls:
+                continue
+            d = decls[0]
+            if d.conditional:
+                continue
+            if all(r in d.whole or d.cases.get(r, 0) >= count for r, count in reasons.items()):
+                out.add(method)
+        return out
+
+
+def _split_top(text: str) -> list[str]:
+    parts, depth, start = [], 0, 0
+    for k, ch in enumerate(text + ","):
+        if ch in "<(":
+            depth += 1
+        elif ch in ">)":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:k])
+            start = k + 1
+    return parts
+
+
+def _merge(a: _Decl | None, b: _Decl) -> _Decl:
+    """Two declarations of one name in one class (overloads): a skip counts only if both agree."""
+    if a is None:
+        return b
+    if a == b:
+        return a
+    return _Decl(test=a.test or b.test, conditional=True, attributed=True)
 
 
 def read_junit(path: str) -> Outcomes | None:
@@ -182,8 +593,12 @@ def read_junit(path: str) -> Outcomes | None:
             out.secs += float(case.get("time") or 0)
         except ValueError:
             pass
-        if case.find("skipped") is not None:
+        skipped = case.find("skipped")
+        if skipped is not None:
             out.skipped.add(method)
+            reason = (skipped.get("message") or skipped.text or "").strip()
+            got = out.reasons.setdefault(method, {})
+            got[reason] = got.get(reason, 0) + 1
             continue
         out.ran.add(method)
         if case.find("failure") is not None or case.find("error") is not None:
@@ -206,44 +621,6 @@ def project_assemblies(app_path: str) -> set[str]:
             if key in projects:
                 out |= {posixpath.basename(f) for f in ((lib or {}).get("runtime") or {})}
     return out
-
-
-def load_manifest(path: str) -> tuple[list[str], list[list[int]]]:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    return data["docs"], data["probes"]
-
-
-def read_hits(folder: str) -> set[int] | None:
-    """The probe ids the processes that wrote to `folder` ran; None when none wrote."""
-    files = [f for f in os.listdir(folder) if f.endswith(".hits")] if os.path.isdir(folder) else []
-    if not files:
-        return None
-    ids: set[int] = set()
-    for f in files:
-        data = Path(folder, f).read_bytes()
-        ids.update(struct.unpack(f"<{len(data) // 4}i", data[:len(data) // 4 * 4]))
-    return ids
-
-
-def lines_of(ids: set[int], docs: list[str], probes: list[list[int]]) -> dict[str, set[int]]:
-    out: dict[str, set[int]] = {}
-    for i in ids:
-        if 0 <= i < len(probes):
-            p = probes[i]
-            out.setdefault(docs[p[0]], set()).update(p[1:])
-    return out
-
-
-def restore(backups: str) -> None:
-    """Puts back every file the instrumenter replaced (its backups.txt), last first."""
-    index = os.path.join(backups, "backups.txt")
-    if not os.path.exists(index):
-        return
-    with open(index, encoding="utf-8") as fh:
-        pairs = [ln.rstrip("\n").split("\t") for ln in fh if "\t" in ln]
-    for backup, original in reversed(pairs):
-        shutil.copyfile(backup, original)
 
 
 # -- test classes in the sources ------------------------------------------------------------------

@@ -48,6 +48,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import glob
+import functools
 import json
 import os
 import posixpath
@@ -218,6 +219,76 @@ def runner_patterns(text: str, key: str) -> list[str]:
 def always_patterns(text: str) -> list[str]:
     """Every runner's `always` patterns (see runner_patterns)."""
     return runner_patterns(text, "always")
+
+
+def acknowledged_unrecorded(repo_root: str) -> list[str]:
+    """`.auryn/tests.toml`'s top-level `unrecorded`: patterns (fnmatch, on a test's runner id or its
+    file) of the tests no runner lists on purpose -- a project only another CI job runs. They only
+    silence `unrecorded_warning`: `tests-for` still selects them on every change."""
+    cfg = os.path.join(repo_root, CONFIG)
+    if not os.path.exists(cfg):
+        return []
+    with open(cfg, "rb") as f:
+        try:
+            value = tomllib.load(f).get("unrecorded", [])
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"{CONFIG}: {e}") from e
+    value = [value] if isinstance(value, str) else value
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{CONFIG}: `unrecorded` is a list of test-id or file patterns")
+    return value
+
+
+# the files that make a folder a project of tests (its build), nearest first
+_PROJECT_FILES = ("pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "build.xml", "package.json",
+                  "pyproject.toml", "setup.py", "Cargo.toml", "go.mod")
+_PROJECT_SUFFIXES = (".csproj", ".fsproj", ".vbproj")
+
+
+def project_folder(repo_root: str, path: str) -> str:
+    """The test project a repository file is in: the nearest folder above it holding a build file
+    (a `.csproj`, a `pom.xml`, ...) below the repository root, else its top folder ("." for a file
+    at the root)."""
+    parts = path.split("/")[:-1]
+    for n in range(len(parts), 0, -1):
+        folder = "/".join(parts[:n])
+        try:
+            names = os.listdir(os.path.join(repo_root, folder))
+        except OSError:
+            continue
+        if any(x in _PROJECT_FILES or x.endswith(_PROJECT_SUFFIXES) for x in names):
+            return folder
+    return parts[0] if parts else "."
+
+
+def unrecorded_warning(repo_root: str, ids: list[str], acknowledged: list[str] = (), examples: int = 5) -> str | None:
+    """The recording's warning about the test classes no runner listed (`ids`,
+    test_impact.update_never_listed_tests), less those `acknowledged` matches by id or file: how many,
+    by test project (`project_folder`), with examples. None: nothing to say."""
+    def acked(rid: str) -> bool:
+        where = rid.split("::", 1)[0]
+        return any(fnmatch.fnmatch(rid, p) or fnmatch.fnmatch(where, p) for p in acknowledged)
+    shown = [r for r in ids if not acked(r)]
+    if not shown:
+        return None
+    by_project: dict[str, list[str]] = defaultdict(list)
+    folders: dict[str, str] = {}  # a file's folder -> its project: each folder looked at once
+    for rid in shown:
+        where = rid.split("::", 1)[0]
+        here = posixpath.dirname(where)
+        if here not in folders:
+            folders[here] = project_folder(repo_root, where)
+        by_project[folders[here]].append(rid)
+    order = sorted(by_project, key=lambda f: (-len(by_project[f]), f))
+    lines = [f"{len(shown)} tests in {len(by_project)} test project(s) no runner lists: nothing records them, "
+             f"so `tests-for` selects every one on every change. Add them to a runner in {CONFIG} (check its "
+             "`exclude`), or acknowledge the ones another job runs (`unrecorded = [patterns]`)"]
+    for folder in order[:examples]:
+        tids = by_project[folder]
+        lines.append(f"  {folder}: {len(tids)} (e.g. {tids[0]})")
+    if len(order) > examples:
+        lines.append(f"  ... and {len(order) - examples} more test projects")
+    return "\n".join(lines)
 
 
 def runners(repo_root: str) -> list[Runner]:
@@ -555,6 +626,7 @@ def collect(repo_root: str, only: list[str] | None = None, dry_run: bool = False
     """Run every runner (or the `only` ones, by name) and gather each test's coverage. With `tests`
     (repository-relative runner ids), each runner still lists all its tests but runs only those:
     the coverage of every other test stays as recorded."""
+    _static_skips.cache_clear()  # a recording reads the sources as they are now, once
     with _interruptible():
         return _collect(repo_root, only, dry_run, jobs, log, tests)
 
@@ -2052,6 +2124,9 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
     file isn't the project's. Raises when it can't tell which: dropping it would lose coverage."""
     classdir, _, rel = src.rpartition("!")
     paths = index.get(rel, [])
+    # a copy kept as a test resource (Kafka's test plugins copy real classes) is data, not what the
+    # build compiled: the real source wins
+    paths = [p for p in paths if not _jvm_resource(p, rel)] or paths
     if len(paths) <= 1 or not classdir:
         return paths[0] if len(paths) == 1 else None
     where = os.path.relpath(classdir, repo_root).replace(os.sep, "/").split("/")
@@ -2061,6 +2136,14 @@ def _jvm_source(src: str, index: dict[str, list[str]], repo_root: str = "") -> s
 
     best = max(shared(p) for p in paths)
     found = [p for p in paths if shared(p) == best]
+    if len(found) > 1:
+        # several modules under the same parent (Kafka's streams/upgrade-system-tests-NN/src/test/...
+        # beside streams/src/testFixtures/...): the build's source-set directory names the source set
+        # it compiled (build/classes/java/testFixtures -> src/testFixtures/)
+        source_set = _jvm_source_set(classdir)
+        sets = [_jvm_source_set_of(p, rel) for p in found]
+        named = [p for p, s in zip(found, sets) if s == source_set] if source_set and None not in sets else []
+        found = named or found
     if len(found) > 1:
         raise ValueError(f"{rel} (compiled into {classdir}) could be any of {', '.join(sorted(found))}")
     return found[0]
@@ -2127,8 +2210,48 @@ _JVM_GENERATED = re.compile(r"\$\$(?:SpringCGLIB|EnhancerBy\w*CGLIB|FastClassBy\
                             r"|\$ByteBuddy\$|\$HibernateProxy\$|\$MockitoMock\$")
 
 
-# a source kept as a resource is data: a test compiles it while it runs (Kafka's test plugins)
-_JVM_RESOURCE = re.compile(r"(^|/)src/[^/]+/resources/")
+# Where a JVM source sits: the first standard root above its package path (or anywhere in its path,
+# for a file outside its package's folders or found by name alone): src/<set>/<language>/ for a
+# source set's code, src/<set>/resources/ for data -- Kafka's test plugins keep copies of real
+# classes there, compiled while tests run. Folders below a root (a package's own, `org/src/main/`)
+# are never read as one. The source-set tie-break needs a language root right above the package
+# path: any other layout (a custom root) leaves the ambiguity.
+_JVM_SOURCE_LAYOUT = re.compile(r"(?:^|/)src/([^/]+)/(java|kotlin|scala|groovy|resources)/")
+_JVM_LANGUAGE_ROOT = re.compile(r"(?:^|/)src/([^/]+)/(?:java|kotlin|scala|groovy)/$")
+
+
+def _jvm_above_package(path: str, key: str) -> str | None:
+    if key.startswith("*/") or not (path == key or path.endswith("/" + key)):
+        return None
+    return path[:len(path) - len(key)]
+
+
+def _jvm_resource(path: str, key: str) -> bool:
+    """A copy kept as data: the first standard root above its package path is a resource folder."""
+    above = _jvm_above_package(path, key)
+    m = _JVM_SOURCE_LAYOUT.search(path if above is None else above)
+    return bool(m and m.group(2) == "resources")
+
+
+def _jvm_source_set_of(path: str, key: str) -> str | None:
+    above = _jvm_above_package(path, key)
+    m = _JVM_LANGUAGE_ROOT.search(above) if above is not None else None
+    return m.group(1) if m else None
+
+
+# the source set a class directory holds: Gradle's build/classes/<language>/<set>, Maven's
+# target/classes and target/test-classes
+_JVM_CLASSDIR_SET = re.compile(r"(?:^|/)build/classes/[^/]+/([^/]+)/?$")
+_MAVEN_CLASSDIR_SET = {"classes": "main", "test-classes": "test"}
+
+
+def _jvm_source_set(classdir: str) -> str | None:
+    norm = classdir.replace(os.sep, "/").rstrip("/")
+    m = _JVM_CLASSDIR_SET.search(norm)
+    if m:
+        return m.group(1)
+    parent, _, last = norm.rpartition("/")
+    return _MAVEN_CLASSDIR_SET.get(last) if parent.rpartition("/")[2] == "target" else None
 
 
 def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
@@ -2136,7 +2259,7 @@ def _jvm_unread_project_classes(unmatched, sources: dict) -> list[str]:
     not read, or changed since the run. Classes made at run time (see _JVM_GENERATED) aren't, nor
     those compiled at run time from sources kept as test resources."""
     def project(key):
-        return any(not _JVM_RESOURCE.search(p) for p in sources.get(key, ()))
+        return any(not _jvm_resource(p, key) for p in sources.get(key, ()))
     return sorted(n for n in unmatched if not _JVM_GENERATED.search(n) and (
         any(project(n.split("$")[0] + ext) for ext in (".java", ".kt", ".groovy", ".scala"))
         or (n.endswith("Kt") and project(n[:-2] + ".kt"))))
@@ -2206,6 +2329,7 @@ def _jvm_class_dirs(cwd: str) -> list[str]:
 
 # -- .NET: Microsoft.Testing.Platform test applications (xUnit v3) ---------------------------------
 _DOTNET_PROJECTS = (".csproj", ".fsproj", ".vbproj")
+COVERAGE_FORMAT = "xml"  # what each class's report becomes: Microsoft's XML coverage; "cobertura" works too
 
 
 def _dotnet_projects(cwd: str, r: Runner) -> list[str]:
@@ -2225,17 +2349,22 @@ def _dotnet_projects(cwd: str, r: Runner) -> list[str]:
 
 
 def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
-    """Each test class runs alone, in a process of its own, against assemblies Auryn's instrumenter
-    rewrote to note every method that starts: a class's coverage holds all it ran, its fixtures and
-    whatever the process sets up once (a cache, a singleton), so a class is the test. Its runner id is
-    `path/File.cs::Class` (`::Outer::Inner` for a nested class)."""
+    """Each test class runs alone, in a process of its own, under `dotnet-coverage collect`, against
+    assemblies `dotnet-coverage instrument` rewrote: a class's coverage holds all it ran, its fixtures
+    and whatever the process sets up once (a cache, a singleton), so a class is the test. Its report
+    is converted to Microsoft's XML coverage format. Its runner id is `path/File.cs::Class` (`::Outer::Inner` for a nested
+    class)."""
     cwd = os.path.join(repo_root, r.root)
-    env = _env(r, {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1"})
+    env = _env(r, {"DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1", "MSBUILDDISABLENODEREUSE": "1",
+                   **dotnet_tools.COVERAGE_ENV})
     projects = _dotnet_projects(cwd, r)
     extra = shlex.split(r.args or "")
     if r.build:
         out.commands += [f"dotnet build {p}" for p in projects]
-    out.commands.append("dotnet exec <test application> --filter-class <class>  # each test class alone, instrumented")
+    out.commands += ["dotnet-coverage instrument <each assembly with symbols>",
+                     "dotnet-coverage collect -f coverage -- dotnet exec <test application> --filter-class <class>"
+                     "  # each test class alone",
+                     f"dotnet-coverage merge -f {COVERAGE_FORMAT} <its report>"]
     if dry:
         return
     if not projects:
@@ -2246,33 +2375,36 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if res.returncode != 0:
             raise ValueError(f"dotnet build {p} exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
     apps = [dotnet_tools.evaluate(dotnet, p, cwd, env) for p in projects]
-    tools = dotnet_tools.tools(env, log)
+    tool = dotnet_tools.coverage_tool(dotnet, env, log)
     index = dotnet_tools.source_index(repo_root)
-    listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting: no tracker needed
-    log(f"  {len(listed)} test classes listed; running each alone, {r.jobs or os.cpu_count()} at a time")
+    listed, work = _dotnet_list(r, out, apps, index, dotnet, env)  # before instrumenting
+    # every assembly a test project builds, in each application's folder (each needs its symbols),
+    # and any other there with symbols beside it: a library referenced as a file may be built from
+    # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
+    files, missing = set(), set()
+    for a in apps:
+        folder = os.path.dirname(a.path)
+        built = {f for f in dotnet_tools.project_assemblies(a.path) if os.path.exists(os.path.join(folder, f))}
+        missing |= {f for f in built if not os.path.exists(os.path.join(folder, os.path.splitext(f)[0] + ".pdb"))}
+        files |= {os.path.join(folder, f) for f in built - missing}
+        files |= {os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".dll")
+                  and os.path.exists(os.path.join(folder, f[:-4] + ".pdb"))}
+    files, missing = sorted(files), sorted(missing)
+    if missing:  # a library with no symbols gets no coverage: no change to it would select its tests
+        raise ValueError(f"no debug symbols (.pdb) beside {', '.join(missing[:5])}{' and more' if len(missing) > 5 else ''}: "
+                         "build the projects with portable symbols (not DebugType=none or embedded)")
+    log(f"  {len(listed)} test classes listed; instrumenting {len(files)} assemblies, then running each "
+        f"class alone, {r.jobs or os.cpu_count()} at a time")
     # the originals of the assemblies it rewrites, kept apart: removed only once they are back
     backups = tempfile.mkdtemp(prefix="auryn-dotnet-originals-")
     with tempfile.TemporaryDirectory(prefix="auryn-cov-", ignore_cleanup_errors=True) as tmp:
-        manifest = os.path.join(tmp, "manifest.json")
+        # its long form: given a Windows 8.3 short name (C:\Users\RUNNER~1\...), `dotnet-coverage merge`
+        # writes an empty report
+        tmp = os.path.realpath(tmp)
         try:
-            folders = sorted({os.path.dirname(a.path) for a in apps})
-            res = _sh([dotnet, "exec", tools.instrument, repo_root, manifest, backups, *folders], cwd, env, None)
-            if res.returncode != 0:
-                raise ValueError(f"instrumenting the test assemblies failed: {_tail(res.stderr or res.stdout)}")
-            summary, _, names = res.stdout.strip().partition("\nwith symbols:\t")
-            log(f"  {summary}")
-            done = set(filter(None, names.split("\t")))
-            # a repository library the tests run with no probe in it: no change to it would select them
-            missing = sorted({a for app in apps for a in dotnet_tools.project_assemblies(app.path)} - done)
-            if missing:
-                raise ValueError(f"no debug symbols with sources in the repository in {', '.join(missing[:5])}"
-                                 f"{' and more' if len(missing) > 5 else ''}: build the projects with symbols "
-                                 "(a .pdb; not DebugType=none)")
-            docs, probes = dotnet_tools.load_manifest(manifest)
-            if not probes:  # every class would pass with nothing recorded: no test would ever be selected
-                raise ValueError("no method of the test applications has debug symbols with sources in the "
-                                 "repository: build them with symbols (a .pdb; not DebugType=none)")
-            _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp)
+            settings = dotnet_tools.write_settings(tmp)
+            dotnet_tools.instrument(tool, files, backups, env, settings)
+            _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings)
         finally:
             try:
                 dotnet_tools.restore(backups)
@@ -2280,6 +2412,23 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 raise ValueError(f"couldn't put the original test assemblies back ({e}): they are in {backups}, "
                                  "listed in its backups.txt (backup, original); or rebuild the projects") from e
             shutil.rmtree(backups, ignore_errors=True)
+
+
+def _report_files(path: str) -> list[str]:
+    """The source files a converted report names (with hits or not), for a diagnostic."""
+    import xml.etree.ElementTree as ET
+
+    seen: dict[str, None] = {}
+    try:
+        for _, el in ET.iterparse(path, events=("end",)):
+            if el.tag in ("class", "source_file"):  # Cobertura's, Microsoft XML's
+                seen.setdefault(el.get("filename") or el.get("path") or "", None)
+                el.clear()
+            elif el.tag == "function":
+                el.clear()
+    except ET.ParseError:
+        pass
+    return [f for f in seen if f]
 
 
 def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict):
@@ -2311,31 +2460,59 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict)
     return listed, work
 
 
-def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, env, extra, tmp) -> None:
-    hooks = os.pathsep.join(filter(None, [tools.tracker, env.get("DOTNET_STARTUP_HOOKS")]))
+@functools.lru_cache(maxsize=2)
+def _static_skips(repo_root: str) -> dotnet_tools.StaticSkips:
+    return dotnet_tools.StaticSkips(repo_root)  # once for every runner of a recording
+
+
+def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, repo_root, settings) -> None:
+    paths = test_impact._RepoPaths(repo_root)
+    # tests a source attribute skips everywhere (`Skip = "..."`, [Ignore]): they leave a class whole
+    static = _static_skips(repo_root)
 
     def one(item):
         n, (k, cls, rid, methods) = item
         app = apps[k]
         folder = os.path.join(tmp, f"c{n}")
         os.makedirs(folder)
-        cmd = [dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
+        report, converted = os.path.join(folder, "run.coverage"), os.path.join(folder, "coverage.xml")
+        # the binary report, converted after to Microsoft's XML format (`merge -f xml`): Cobertura holds
+        # the same lines but takes ~3.5 times as long to write (`collect -f cobertura` far longer still)
+        cmd = [tool, "collect", "--nologo", "-s", settings, "-f", "coverage", "-o", report, "--",
+               dotnet, "exec", app.path, *app.args, "--filter-class", cls, "--report-xunit-junit",
                "--report-xunit-junit-filename", "junit.xml", "--results-directory", folder, *extra]
         start = time.monotonic()
         try:
-            res = _sh(cmd, os.path.dirname(app.path),
-                      {**env, "DOTNET_STARTUP_HOOKS": hooks, "AURYN_DOTNET_HITS": folder,
-                       "AURYN_DOTNET_PROBES": str(len(probes))}, r.timeout)
+            res = _sh(cmd, os.path.dirname(app.path), env, r.timeout)
             code, text = res.returncode, res.stdout + res.stderr
         except subprocess.TimeoutExpired:
             code, text = None, f"timed out after {r.timeout} s"
         secs = time.monotonic() - start
-        report = os.path.join(folder, "junit.xml")
-        outcomes = dotnet_tools.read_junit(report) if os.path.exists(report) else None
+        junit = os.path.join(folder, "junit.xml")
+        outcomes = dotnet_tools.read_junit(junit) if os.path.exists(junit) else None
+        cov = None
+        if os.path.exists(report):
+            try:
+                conv = _sh([tool, "merge", "--nologo", report, "-f", COVERAGE_FORMAT, "-o", converted], folder,
+                           env, r.timeout)
+                why = None if conv.returncode == 0 and os.path.exists(converted) else \
+                    f"exited with code {conv.returncode}: {_tail(conv.stdout + conv.stderr)}"
+            except subprocess.TimeoutExpired:
+                why = f"timed out after {r.timeout} s"
+            if why is None:
+                cov = test_impact.read_coverage_file(converted, paths)
+                if not cov:  # say what it named instead: sources outside the repository, or none
+                    names = _report_files(converted)
+                    text += f"\nits report names {len(names)} source files" + (f", e.g. {names[0]}" if names else "")
+            else:  # no coverage: the class counts as failed, the others keep theirs
+                code = None
+                log(f"  {rid}: converting its coverage report (dotnet-coverage merge -f {COVERAGE_FORMAT}) {why}")
+        shutil.rmtree(folder, ignore_errors=True)  # reports run to tens of MB each
         # every test this application lists of the class ran here (another application's run of
         # one doesn't stand for this one's: a linked class may run other code in each)
-        whole = outcomes is not None and not (methods - outcomes.ran) and not outcomes.skipped
-        return k, rid, dotnet_tools.read_hits(folder), outcomes, code, text, secs, whole
+        excused = static.excused(rid, outcomes) if outcomes is not None else set()
+        whole = outcomes is not None and not (methods - outcomes.ran - excused) and not (outcomes.skipped - excused)
+        return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
     measured: dict[str, float] = {}
@@ -2343,40 +2520,46 @@ def _dotnet_run(r, out, log, apps, work, listed, docs, probes, tools, dotnet, en
     for k, rid, hits, outcomes, code, text, secs, whole in results:
         by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
     failed = blind = 0
+    hint = ""  # the first such class's last output lines
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
         ran: set[str] = set()
         skipped: set[str] = set()  # a method with a case skipped here (a theory's), which may run elsewhere
+        excused: set[str] = set()  # ...but not one a source attribute skips everywhere
         bad = False
         for k, hits, outcomes, code, text, secs, _ in runs:
-            if hits is not None:
-                for path, ls in dotnet_tools.lines_of(hits, docs, probes).items():
-                    lines.setdefault(path, set()).update(ls)
+            for path, ls in (hits or {}).items():
+                lines.setdefault(path, set()).update(ls)
             # exit code 8: no test ran (all skipped or filtered out here), which `ran` tells
             if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
                 bad = True  # a failing test, or a process that died or failed after its tests: partial coverage
                 if outcomes is None:
                     log(f"  {rid} ({apps[k].project}): no test report, exit code {code}:{_tail(text, 8)}")
-            elif hits is None and outcomes.ran:
-                blind += 1  # passed with no coverage: the tracker didn't load
+            elif not hits and outcomes.ran:
+                blind += 1  # passed with nothing covered in the repository: no report, or no symbols
+                hint = hint or _tail(text, 2)
+                log(f"  {rid}: tests ran but covered no line of the repository{_tail(text, 2)}")
                 log(f"  {rid}: tests ran but no coverage was written")
             if outcomes is not None:
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
+                excused |= static.excused(rid, outcomes)
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
-        if not ran:  # every test of it skipped or filtered out here
+        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
+            out.measured.append(rid)
+        elif not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran or skipped or not all(run[-1] for run in runs):
+        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
             out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)
     if blind:
-        out.errors.append(f"{r.name}: {blind} test classes ran but wrote no coverage (is DOTNET_STARTUP_HOOKS "
-                          "allowed in this environment?)")
+        out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
+                          f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")
     _check_runs(r, len(by_id), failed, out)
