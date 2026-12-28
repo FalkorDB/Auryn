@@ -488,11 +488,12 @@ def test_tests_for_what_java_has_beside_a_method(monkeypatch, graph, tmp_path, o
     assert needed <= {t.rpartition("::")[2] for t in out["tests"]}, out
 
 
-def test_tests_for_an_initializer_added_below_a_one_line_method(monkeypatch, graph, tmp_path):
+@pytest.mark.parametrize("end", ["", "  // one"])
+def test_tests_for_an_initializer_added_below_a_one_line_method(monkeypatch, graph, tmp_path, end):
     pytest.importorskip("auryn.ingestors.java")
     root = tmp_path / "r"
     root.mkdir()
-    conf = "class Conf {\n    int v;\n\n    int one() { return 1; }\n\n    int two() {\n        return v;\n    }\n}\n"
+    conf = f"class Conf {{\n    int v;\n\n    int one() {{ return 1; }}{end}\n\n    int two() {{\n        return v;\n    }}\n}}\n"
     (root / "Conf.java").write_text(conf)
     (root / "ConfTest.java").write_text("import org.junit.jupiter.api.Test;\n\nclass ConfTest {\n" + "\n".join(
         f"    @Test\n    void {n}() {{\n        run();\n    }}\n" for n in ("one", "two")) + "}\n")
@@ -501,7 +502,7 @@ def test_tests_for_an_initializer_added_below_a_one_line_method(monkeypatch, gra
     test_impact.ingest_coverage(graph, {"ConfTest.java::ConfTest::one": {"Conf.java": {4}},
                                         "ConfTest.java::ConfTest::two": {"Conf.java": {7}}}, complete=True)
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
-    (root / "Conf.java").write_text("// one\n" * 3 + conf.replace("return 1; }\n", "return 1; }\n\n    {\n        v = 2;\n    }\n"))
+    (root / "Conf.java").write_text("// one\n" * 3 + conf.replace(f"return 1; }}{end}\n", f"return 1; }}{end}\n\n    {{\n        v = 2;\n    }}\n"))
     out = json.loads(CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json"]).stdout)
     assert "ConfTest.java::ConfTest::two" in out["tests"], out
 

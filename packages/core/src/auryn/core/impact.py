@@ -457,6 +457,7 @@ def _touches(s: dict, change) -> bool:
 _NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*(?!\w)|--|$)")
 _NO_CODE_JS = re.compile(r"\s*(//|/\*|\*(?!\w)|$)")
 _CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
+_CLOSED = re.compile(r"}\s*;?\s*(//.*|/\*.*\*/\s*)?$")  # a line that ends a block, a comment after it or not
 _ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
 # a declaration up to its parameters; a Go method has its receiver before its name
 _DECLARED = re.compile(r"(?:\s*func\s*\([^)]*\)\s*)?[^(]*(?=\()")
@@ -586,7 +587,7 @@ class _Side:
             text = self.lines[i - 1]
             if not self.no_code.match(text):
                 # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
-                block = text.lstrip().startswith("{") and self.lines[last - 1].rstrip().endswith("}")  # `int one() { return 1; }` too
+                block = text.lstrip().startswith("{") and _CLOSED.search(self.lines[last - 1])  # `int one() { return 1; }` too
                 if (block and _depth(text) == depth + 1 or i > tail and _depth(text) <= depth) \
                         and not lo <= self.held.get(i, 0) <= hi:
                     break
