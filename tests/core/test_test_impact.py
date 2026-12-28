@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import textwrap
 
 import git
@@ -2202,6 +2203,38 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
                                 source_root=str(root))
     assert "yarn.lock" in sel('resolution: "ms@npm:2.1.3"', 'resolution: "ms@npm:2.1.4"').run_all
     (root / "vitest.config.ts").unlink()
+    # the runner's list: its tests of an importing file run, the list's own way of naming them
+    (root / "yarn.lock").write_text(SINGLE_YARN.replace(*bump_pad[:2]))
+    s = test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root),
+                                 old_root=lambda p: SINGLE_YARN if p == "yarn.lock" else _read(p),
+                                 test_list=["src/pad.test.ts", "src/dur.test.ts", "src/ids.test.ts"])
+    assert s.run_all == [] and "src/pad.test.ts" in s.tests and "src/ids.test.ts" not in s.tests
+    # a file that names it and can't be read, or a package.json that isn't JSON: everything; a path
+    # that is no file (a submodule's folder, a dangling link) names nothing
+    (root / "dangling.js").symlink_to(root / "missing.js")
+    assert sel(*bump_pad).run_all == []
+    (root / "dangling.js").unlink()
+    users = test_impact._dependency_users
+    modules = test_impact.module_nodes(graph, None)
+    assert users(graph, ["left-pad"], "", lambda p: None, ["src/pad.ts"], modules, None, lambda f: True) is None
+    assert users(graph, ["left-pad"], "", lambda p: "{", ["package.json"], modules, None, lambda f: True) is None
+    assert users(graph, ["left-pad"], "", str(root), None, modules, None, lambda f: True) is None  # no inventory
+    assert users(graph, ["unused"], "", str(root), ["src/pad.ts"], modules, None, lambda f: True) is None  # no user
+    assert not test_impact._only_dependencies_changed("{", "{}")
+    assert not test_impact._only_dependencies_changed("[]", "[]")
+    # the files of the new side: a checkout's (git's list, else its folders), a revision's, or none known
+    assert "src/pad.ts" in test_impact._file_inventory(str(root), None, None)
+    assert "node_modules/x/index.js" not in test_impact._file_inventory(str(root), None, None)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.js").write_text("1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"], check=True)
+    from auryn.core.impact import DiffSides
+    assert test_impact._file_inventory(lambda p: None, str(repo), DiffSides("", "HEAD", "HEAD")) == ["a.js"]
+    assert test_impact._file_inventory(str(repo), None, None) == ["a.js"]
+    assert test_impact._file_inventory(lambda p: None, None, None) == []
     # ...or a file no test loads (a tool's config, a build script)
     (root / "scripts" / "lint.config.js").write_text("export default { plugins: ['left-pad'] };\n")
     _ingest(graph, root)
