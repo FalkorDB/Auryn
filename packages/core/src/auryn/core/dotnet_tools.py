@@ -630,7 +630,7 @@ def read_junit(path: str) -> Outcomes | None:
     return out  # (a theory with a case skipped and one run is in both)
 
 
-_SKIP_DIRS = {".git", "node_modules", "obj", ".vs", ".idea", "packages", "artifacts-cache"}
+_SKIP_DIRS = {"node_modules", "obj"}  # (and hidden folders: .git, .vs)
 
 
 def app_folders(root: str, framework: str | None = None) -> list[str]:
@@ -642,10 +642,11 @@ def app_folders(root: str, framework: str | None = None) -> list[str]:
     for here, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
         if "bin" in dirs and any(f.endswith((".csproj", ".vbproj", ".fsproj")) for f in files):
-            for sub, _, names in os.walk(os.path.join(here, "bin")):
+            bin_dir = os.path.join(here, "bin")
+            for sub, _, names in os.walk(bin_dir):
+                # (the framework anywhere below bin/: bin/Debug/net8.0/linux-x64/publish/)
                 if any(n.endswith(".runtimeconfig.json") for n in names) and (
-                        framework is None or os.path.basename(sub) == framework
-                        or os.path.basename(os.path.dirname(sub)) == framework):  # (bin/Debug/net8.0/<rid>/)
+                        framework is None or framework in os.path.relpath(sub, bin_dir).split(os.sep)):
                     out.add(sub)
             dirs.remove("bin")
     return sorted(out)
