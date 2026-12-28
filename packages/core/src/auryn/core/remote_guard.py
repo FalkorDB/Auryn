@@ -175,7 +175,9 @@ def _git_executable() -> str:
 
 def _git_out(args: list[str], cwd: str | None) -> str | None:
     try:
-        run = subprocess.run([_git_executable(), *args], capture_output=True, text=True, timeout=10, check=False, cwd=cwd,
+        # git writes UTF-8 whatever the locale (Windows' code page would garble a non-ASCII URL)
+        run = subprocess.run([_git_executable(), *args], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=10, check=False, cwd=cwd,
                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.SubprocessError):
         return None
