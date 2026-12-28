@@ -678,11 +678,15 @@ a line under, instead of the folder above it. A changed constant there also sele
 code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
 which a test failed, was skipped or wrote no report, or one of only part of the suite or its runners,
 tells no file untested (pytest's coverage tells its own: the files of its `source` that no test ran a
-line of); a file no report
-has at all (not built with coverage) still widens to the folders above it. The coverage is that of the
-build and platform it was recorded on: code only another feature set or architecture runs looks untested
-there, as code they alone run in a measured file looks unrun. Record each in a shard of its own and
-`--merge` them, and only what every shard saw unrun counts), and every
+line of); a file no report has at all (not built with coverage) still widens to the folders above it.
+The coverage is that of the build and platform it was recorded on: code only another feature set or
+architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
+each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
+service's own config -- `.github/workflows/*.yml`, `.github/dependabot.yml`, `codecov.yml`,
+`.gitlab-ci.yml`, ... -- selects only the tests whose files, or the code they run, name it, even beside
+code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
+and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
+the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a

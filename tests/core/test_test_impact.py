@@ -3104,6 +3104,145 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
         assert (sel.tests, sel.run_all) == ({}, []), path
 
 
+def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming_it(graph, tmp_path):
+    """A workflow, Dependabot's or Codecov's config: the CI service reads it, not a test run. Code
+    the tests run beside it (.github/scripts) doesn't make its folder every test's: it selects the
+    tests naming it (one may read it as data) and the tests running code naming it -- not every
+    test. A script there the tests run is selected by its coverage, as any code."""
+    root, repo = _repo(tmp_path)
+    (root / ".github" / "scripts").mkdir(parents=True)
+    (root / ".github" / "workflows").mkdir()
+    (root / ".github" / "scripts" / "gate.py").write_text("def gate():\n    return open('labels.yml').read()\n")
+    (root / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    (root / ".github" / "dependabot.yml").write_text("version: 2\n")
+    (root / ".github" / "labels.yml").write_text("- bug\n")
+    (root / ".github" / "labeler.yml").write_text("x: y\n")
+    (root / "codecov.yml").write_text("comment: false\n")
+    (root / "pkg" / "tests" / "test_ci.py").write_text(
+        "def test_gate():\n    assert True\n\n\ndef test_release():\n    assert open('release.yml')\n\n\n"
+        "def test_show():\n    from pkg.show import show\n    assert show()\n")
+    (root / "pkg" / "badge.py").write_text("TEXT = open('labeler.yml').read()\n")  # read as it loads
+    (root / "pkg" / "banner.py").write_text("TEXT = open('banner.yml').read()\n")  # ...at import, before any test
+    (root / "pkg" / "show.py").write_text("from pkg.banner import TEXT\n\n\ndef show():\n    return TEXT\n")
+    (root / ".github" / "banner.yml").write_text("hi\n")
+    (root / ".github" / "environment.yml").write_text("dependencies: []\n")
+    (root / "web").mkdir()
+    (root / "web" / "badge.test.js").write_text("test('badge', () => require('fs').readFileSync('codecov.yml'));\n")
+    repo.git.add(A=True)
+    repo.index.commit("ci", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    gate, release = "pkg/tests/test_ci.py::test_gate", "pkg/tests/test_ci.py::test_release"
+    test_impact.ingest_coverage(graph, {**COVERAGE, gate: {".github/scripts/gate.py": {2}, "pkg/tests/test_ci.py": {2}},
+                                        release: {"pkg/tests/test_ci.py": {6}, "pkg/badge.py": {1}},
+                                        "web/badge.test.js": {"web/badge.test.js": {1}},
+                                        "pkg/tests/test_ci.py::test_show": {"pkg/show.py": {5}}},
+                                everywhere={"pkg/banner.py": {1}})
+    def sel(path):
+        return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=str(root))
+    for path in (".github/workflows/ci.yml", ".github/dependabot.yml"):
+        assert (sel(path).tests, sel(path).run_all) == ({}, []), path
+    assert (list(sel("codecov.yml").tests), sel("codecov.yml").run_all) == (["web/badge.test.js"], [])  # any language
+    assert list(sel(".github/labeler.yml").tests) == [release]  # module-level code naming it ran under it
+    assert list(sel(".github/banner.yml").tests) == ["pkg/tests/test_ci.py::test_show"]  # read at import: its users
+    assert sel(".github/environment.yml").run_all == [".github/environment.yml"]  # a dependency spec: every test
+    assert (list(sel(".github/labels.yml").tests), sel(".github/labels.yml").run_all) == ([gate], [])  # run code naming it
+    (root / ".github" / "workflows" / "release.yml").write_text("on: push\n")
+    assert sorted(sel(".github/workflows/release.yml").tests) == [gate, release, "pkg/tests/test_ci.py::test_show"]
+    # (the tests of a file naming it)
+    assert list(sel(".github/scripts/gate.py").tests) == [gate]           # loaded: its coverage
+
+
+def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_using_it(graph, tmp_path):
+    """A module of dataclasses runs at import, before any test, and has no function a test runs:
+    coverage can't say who reads it. The code using it does -- a file importing it (`from pkg import
+    model as m` too, or through a file re-exporting it) or naming a class of it -- so the tests
+    running that code, and the tests importing it, are selected, not every test. With no such
+    file, every test still runs."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "model.py").write_text(
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Shape:\n    sides: int = 4\n")
+    (root / "pkg" / "geo.py").write_text("from pkg import model as m\n\n\ndef corners():\n    return m.Shape().sides\n")
+    (root / "pkg" / "adapter.py").write_text("from pkg.model import Shape  # noqa: F401\n")  # re-exports it
+    (root / "pkg" / "facade.py").write_text("from pkg import adapter\n\n\ndef sides():\n    return adapter.Shape().sides\n")
+    (root / "pkg" / "tests" / "test_facade.py").write_text("from pkg.facade import sides\n\n\ndef test_sides():\n"
+                                                         "    assert sides() == 4\n")
+    (root / "pkg" / "plain.py").write_text("def one():\n    return 1\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("LIMIT = 3\n")
+    (root / "pkg" / "conf.py").write_text("from pkg import settings\n\n\ndef limit():\n    return settings.LIMIT\n")
+    (root / "pkg" / "tests" / "test_conf.py").write_text("from pkg.conf import limit\n\n\ndef test_limit():\n"
+                                                       "    assert limit() == 3\n")
+    (root / "pkg" / "tests" / "test_geo.py").write_text("from pkg.geo import corners\n\n\ndef test_corners():\n"
+                                                      "    assert corners() == 4\n")
+    (root / "pkg" / "tests" / "test_plain.py").write_text("from pkg.plain import one\n\n\ndef test_one():\n"
+                                                        "    assert one() == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("model", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    corners, one = "pkg/tests/test_geo.py::test_corners", "pkg/tests/test_plain.py::test_one"
+    sides, conf = "pkg/tests/test_facade.py::test_sides", "pkg/tests/test_conf.py::test_limit"
+    test_impact.ingest_coverage(graph, {**COVERAGE, corners: {"pkg/geo.py": {5}, "pkg/tests/test_geo.py": {5}},
+                                        one: {"pkg/plain.py": {2}, "pkg/tests/test_plain.py": {5}},
+                                        sides: {"pkg/facade.py": {5}, "pkg/tests/test_facade.py": {5}},
+                                        conf: {"pkg/conf.py": {5}, "pkg/tests/test_conf.py": {5}}},
+                                everywhere={"pkg/model.py": {1, 4, 5, 6}, "pkg/settings/__init__.py": {1}}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([sides, corners], [])
+    # the user's code is setup shared by a file's tests (its coverage names the first): all of them;
+    # or run once per process: any test
+    fid = next(s.id for s in test_impact.callable_spans(graph)["pkg/facade.py"])
+    graph.query("MATCH (n {id: $id}) SET n._order_scope = ['pkg/tests/test_plain.py']", {"id": fid})
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([sides, corners, one], [])
+    graph.query("MATCH (n {id: $id}) SET n._order_dependent = true", {"id": fid})
+    assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
+    graph.query("MATCH (n {id: $id}) SET n._import_time = true, n._order_check = true", {"id": fid})  # both runs saw it
+    assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
+    graph.query("MATCH (n {id: $id}) REMOVE n._order_scope, n._order_dependent, n._import_time, n._order_check",
+                {"id": fid})
+    # constants in a subpackage's __init__.py, imported as `from pkg import settings`
+    sel = test_impact.select_tests(graph, {"pkg/settings/__init__.py": [(1, 1)]}, source_root=str(root))
+    assert (list(sel.tests), sel.run_all) == ([conf], [])
+    for f in ("geo.py", "adapter.py", "facade.py"):  # nothing uses it now
+        (root / "pkg" / f).write_text("def corners():\n    return 4\n")
+    repo.git.add(A=True)
+    repo.index.commit("unused", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
+    assert sel.run_all == ["pkg/model.py"]
+
+
+def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of_the_package_users(graph, tmp_path):
+    """A package's __init__.py re-exporting a dataclass module (`from . import parts as exposed`), and
+    a `from parts import *`, leave no edge to it: the users read it through them, and their tests
+    are selected with those importing the module directly -- the latter don't stand for every user."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "kit").mkdir()
+    (root / "pkg" / "kit" / "__init__.py").write_text("from . import parts as exposed  # noqa: F401\n")
+    (root / "pkg" / "kit" / "parts.py").write_text(
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Part:\n    n: int = 1\n")
+    (root / "pkg" / "kitapp.py").write_text("import pkg.kit as kit\n\n\ndef count():\n    return kit.exposed.Part().n\n")
+    (root / "pkg" / "tests" / "test_kitapp.py").write_text("from pkg.kitapp import count\n\n\ndef test_count():\n"
+                                                         "    assert count() == 1\n")
+    (root / "pkg" / "tests" / "test_parts.py").write_text("from pkg.kit.parts import Part\n\n\ndef test_part():\n"
+                                                        "    assert Part().n == 1\n")
+    (root / "pkg" / "star.py").write_text("from pkg.kit.parts import\t*  # noqa: F403\n\n\ndef made():\n"
+                                          "    return Part()  # noqa: F405\n")  # no IMPORTS edge for `*`
+    (root / "pkg" / "tests" / "test_star.py").write_text("from pkg.star import made\n\n\ndef test_made():\n"
+                                                       "    assert made()\n")
+    repo.git.add(A=True)
+    repo.index.commit("kit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    count, part = "pkg/tests/test_kitapp.py::test_count", "pkg/tests/test_parts.py::test_part"
+    made = "pkg/tests/test_star.py::test_made"
+    test_impact.ingest_coverage(graph, {**COVERAGE, count: {"pkg/kitapp.py": {5}, "pkg/tests/test_kitapp.py": {5}},
+                                        made: {"pkg/star.py": {5}, "pkg/tests/test_star.py": {5}},
+                                        part: {"pkg/tests/test_parts.py": {5}}},
+                                everywhere={"pkg/kit/parts.py": {1, 4, 5, 6}, "pkg/kit/__init__.py": {1}}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/kit/parts.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([count, part, made], [])
+
+
 @pytest.mark.parametrize("path", [
     "build_tools/github/pylatest_conda_forge_mkl_linux-64_conda.lock", "build_tools/github/debian_32bit_lock.txt",
     "ci/requirements.txt", "ci/requirements-dev.in", "ci/test_requirements.txt", "ci/constraints.txt",
@@ -4541,3 +4680,78 @@ def test_a_junit_test_inherited_by_two_classes_fails_by_class(graph, tmp_path):
     assert test_impact.select_tests(graph, {}, str(root)).tests == {lib: ["failed last run"]}
     test_impact.ingest_coverage(graph, ids, failed=[other], measured=list(ids))
     assert test_impact.select_tests(graph, {}, str(root)).tests == {other: ["failed last run"]}
+
+
+def _c_diff(old: str, new: str, path: str = "x.cc") -> str:
+    import difflib
+    return "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{path}", f"b/{path}",
+                                           n=0, lineterm=""))
+
+
+def test_a_cpp_include_a_changed_function_needs_selects_only_that_functions_tests(graph, tmp_path):
+    """An `#include` added beside a change to a function is what that function needs, as an import
+    is: only the function's tests run. Alone, it changes what the file compiles to: every test that
+    ran the file's code."""
+    root = tmp_path / "c"
+    root.mkdir()
+    src = "#include <a.h>\n\nint f() {\n  return 1;\n}\n\nint g() {\n  return 1;\n}\n"
+    (root / "x.cc").write_text(src)
+    for t in "fg":
+        (root / f"{t}_test.cc").write_text(f"int {t}();\nint main() {{ return {t}() - 1; }}\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"f_test.cc": {"x.cc": {4}, "f_test.cc": {2}},
+                                        "g_test.cc": {"x.cc": {8}, "g_test.cc": {2}}})
+    new = src.replace("<a.h>\n", "<a.h>\n#include \"b.h\"\n").replace("return 1;\n}\n\nint g", "return 2;\n}\n\nint g")
+    (root / "x.cc").write_text(new)
+    _ingest(graph, root)
+
+    def select(old, new):
+        imports: dict = {}
+        changed = test_impact.code_changes(_c_diff(old, new), lambda p: old, lambda p: new, imports=imports)
+        return sorted(test_impact.select_tests(graph, changed, source_root=str(root), imports=imports).tests)
+
+    assert select(src, new) == ["f_test.cc"]
+    only = src.replace("<a.h>\n", "<a.h>\n#include \"b.h\"\n")
+    assert select(src, only) == ["f_test.cc", "g_test.cc"]  # alone: every test that ran the file
+    # without code_changes' judgement (another caller), an include is code, as before
+    changed = test_impact.code_changes(_c_diff(src, new), lambda p: src, lambda p: new)
+    assert sorted(test_impact.select_tests(graph, changed, source_root=str(root)).tests) == ["f_test.cc", "g_test.cc"]
+
+
+def test_c_include_hunks_are_judged_on_both_sides():
+    """A hunk counts as include-only by its removed lines as well as its added ones, each at its own
+    line: a removed `#undef` beside a kept include, or a `#define` replaced by an include, is code.
+    Text that looks like an include in a raw string, a block comment or a macro's continuation is
+    code too, however a comment or a string before it is written."""
+    from auryn.core.test_impact import _c_include_lines, code_changes
+
+    def imports(old, new, path="x.cc"):
+        out: dict = {}
+        code_changes(_c_diff(old, new, path), lambda p: old, lambda p: new, imports=out)
+        return out
+
+    base = '#include "config.h"\n#undef FEATURE\nint f() { return 1; }\n'
+    assert imports(base, base.replace('#undef FEATURE\n', "")) == {}
+    assert imports('#define A 1\nint f();\n', '#include <a.h>\nint f();\n') == {}
+    assert imports(base, base.replace('"config.h"', "<config.h>  // moved")) == {"x.cc": [(1, 1)]}
+    assert imports(base, '#include <b.h>\n' + base) == {"x.cc": [(1, 1)]}
+    assert imports(base, base.replace('"config.h"\n', '"config.h"\n#include CONFIG2\n'), "x.h") == {"x.h": [(2, 2)]}
+    assert imports(base, base.replace("1", "2")) == {}
+    text = ('#include <a.h>\n'                       # 1
+            '// R"( a comment, not a raw string\n'    # 2
+            'const char* s = R"x(\n'                 # 3
+            '#include <in_raw.h>\n'                  # 4
+            ')x";\n'                                 # 5
+            '/* #include <in_comment.h>\n'           # 6
+            '#include <still_comment.h> */\n'        # 7
+            'const char* q = "R\\"(";\n'           # 8
+            '#define M \\\n'                       # 9
+            '#include <continued.h>\n'               # 10
+            '  #  import <c.h>\n'                    # 11
+            "char c = '\"';\n"                      # 12
+            '#include_next <d.h>\n')                 # 13
+    assert sorted(_c_include_lines(text)) == [1, 11, 13]
+    # a continuation before CRLF, a digit separator before a raw string, a prefixed char literal
+    assert sorted(_c_include_lines('#define M \\\r\n#include <x.h>\r\n#include <y.h>\r\n')) == [3]
+    assert sorted(_c_include_lines('int n = 1\'000 ? 1 : 0; const char* s = R"(\n#include <x.h>\n)";\n')) == []
+    assert sorted(_c_include_lines("char c = u8'\"';\n#include <x.h>\n")) == [2]

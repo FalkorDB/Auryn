@@ -106,6 +106,15 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
+# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
+# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
+# test reads it as data, by its name.
+_CI_CONFIG = re.compile(
+    r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
+    r"|^\.travis\.ya?ml$|^appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^bitbucket-pipelines\.ya?ml$"
+    r"|^\.?codecov\.ya?ml$",
+    re.IGNORECASE)
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -2856,6 +2865,56 @@ def _only_imports(root: str | None, path: str, lo: int, hi: int) -> bool:
     return all(lo + k in inert or _IMPORT.match(x) for k, x in enumerate(lines))
 
 
+# C, C++, CUDA and Objective-C: `#include` / `#import` directives (a header name in <> or "", or a
+# macro naming one). code_changes collects the hunks that change only these (`imports`).
+_C_FAMILY = (".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".ipp", ".inl", ".tpp",
+             ".cu", ".cuh", ".m", ".mm")
+_C_INCLUDE = re.compile(r"[ \t]*#[ \t]*(include|include_next|import)\b")
+_C_DIGIT_SEPARATOR = re.compile(r"(?<![\w.'])\.?\d[\w.']*$")  # a number literal ends just before
+_C_TOKEN = re.compile(r'//|/\*|R"([^()\\\s"]{0,16})\(|"|\'|\n')
+
+
+def _c_include_lines(text: str) -> set[int]:
+    """The 1-based lines of `text` that are include directives: a line that starts one, outside a
+    comment, a string or a raw string, and not continuing the line before (a `\\` at its end)."""
+    text = text.replace("\r\n", "\n")  # a `\\` before CRLF continues the line too
+    starts = {1}  # lines that start in code
+    line, pos = 1, 0
+    while (m := _C_TOKEN.search(text, pos)) is not None:
+        tok = m.group(0)
+        if tok == "\n":
+            line += 1
+            if not text.endswith("\\", 0, m.start()):
+                starts.add(line)
+            pos = m.end()
+            continue
+        if tok == "//":  # to the line's end (a `\\` there carries it on: the next line is no start)
+            end = m.end()
+            while (nl := text.find("\n", end)) >= 0 and text.endswith("\\", 0, nl):
+                line += 1
+                end = nl + 1
+            pos = len(text) if nl < 0 else nl
+            continue
+        if tok == "/*":
+            end = text.find("*/", m.end())
+            end = len(text) if end < 0 else end + 2
+        elif tok == "'" and _C_DIGIT_SEPARATOR.search(text, 0, m.start()) and text[m.end():m.end() + 1].isalnum():
+            pos = m.end()  # a digit separator (1'000, 0x1'F): no quote
+            continue
+        elif tok in ('"', "'"):  # to the closing quote, past escapes; never past the line
+            k = m.end()
+            while k < len(text) and text[k] not in (tok, "\n"):
+                k += 2 if text[k] == "\\" else 1
+            end = min(k + 1, len(text)) if k < len(text) and text[k] == tok else k
+        else:  # R"x( ... )x"
+            end = text.find(")" + m.group(1) + '"', m.end())
+            end = len(text) if end < 0 else end + len(m.group(1)) + 2
+        line += text.count("\n", m.end(), end)
+        pos = end
+    lines = text.split("\n")
+    return {n for n in starts if n <= len(lines) and _C_INCLUDE.match(lines[n - 1])}
+
+
 # Import statements that end at a `;` and may span lines: Rust `use a::{b, c};`, Java `import`,
 # C# `using X;` (a using *statement*, `using (...)`/`using var`, lives in a function body).
 _STATEMENT_IMPORT = {
@@ -3990,15 +4049,19 @@ def _cython_docstring_lines(text: str) -> set[int]:
     return out
 
 
-def code_changes(diff_text: str, read_old, read_new,
-                 docs: set[str] | None = None) -> dict[str, list[tuple[int, int]]]:
+def code_changes(diff_text: str, read_old, read_new, docs: set[str] | None = None,
+                 imports: dict[str, list[tuple[int, int]]] | None = None) -> dict[str, list[tuple[int, int]]]:
     """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
     lines (comments, blank lines, docstrings, lint suppressions; see inert_lines) -- judged on both
     sides, so commenting code out still counts as code. `read_old(path)` / `read_new(path)` give a
     file's text before / after the change (None if absent). Deleted files keep their full-span range.
 
     `docs`, when given, collects the files where a changed line that is not blank is inert (a
-    docstring, a comment), code beside it or not: what tests checking the documentation need."""
+    docstring, a comment), code beside it or not: what tests checking the documentation need.
+
+    `imports`, when given, collects the kept ranges of C-family files whose changed lines, removed
+    and added, are all `#include` directives (or inert): what select_tests may leave out beside a
+    changed function, as it does Python's imports."""
     from auryn.core.impact import _FULL_SPAN, diff_header_path
 
     keep: dict[str, list[tuple[int, int]]] = {}
@@ -4036,10 +4099,23 @@ def code_changes(diff_text: str, read_old, read_new,
             return any(not _inert_line(path or "", t, first + k) for k, t in enumerate(texts))
         return any(first + k not in lines for k in range(len(texts)))
 
+    include_of: dict[tuple[str, str], set[int]] = {}
+
+    def includes_only(side: str, path: str, at: list[int], texts: list[str]) -> bool:
+        """Every changed line of one side (at its own number) is an include directive or inert."""
+        if (side, path) not in include_of:
+            include_of[(side, path)] = _c_include_lines((read_old if side == "old" else read_new)(path) or "")
+        lines, inert_set = include_of[(side, path)], inert(side, path) or set()
+        return all(n in lines or n in inert_set or not t.strip() for n, t in zip(at, texts))
+
     def flush():
         if hunk is None:
             return
         a, c, d, removed, added = hunk[:5]
+        if (imports is not None and new_path and old_path and new_path.lower().endswith(_C_FAMILY)
+                and (removed or added) and includes_only("old", old_path, hunk[8], removed)
+                and includes_only("new", new_path, hunk[9], added)):
+            imports.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
         if docs is not None and (touches_docs("old", old_path, hunk[8], removed)
                                  or touches_docs("new", new_path, hunk[9], added)):
             docs.add(new_path or old_path)  # a deleted file's documentation went too
@@ -4679,7 +4755,8 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
-                 cases: bool = False, repo: str | None = None, sides=None) -> Selection:
+                 cases: bool = False, repo: str | None = None, sides=None,
+                 imports: dict[str, list[tuple[int, int]]] | None = None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -4700,7 +4777,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     test is selected whole, as before.
 
     `repo`, the folder the diff was taken in, and `sides`, what it asked for (impact.DiffSides): with
-    both, the graph's lines are moved to the diff's new side first (see _on_new_side)."""
+    both, the graph's lines are moved to the diff's new side first (see _on_new_side). `imports`:
+    code_changes' ranges of C-family files that change only `#include` lines -- without it, no C
+    include counts as an import."""
     import fnmatch
 
     sel = Selection()
@@ -4905,42 +4984,99 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         flag_untested(path)
         return True
 
-    named_in: dict[str, str] | None = None
-    source_texts: dict[str, str] | None = None  # the other Python files, for flag_untested
+    test_texts: list[str] | None = None  # the files of tests, for select_naming
 
     def flag_untested(path: str, fid: str | None = None) -> None:
         """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
         naming it, the tests below the conftest."""
-        nonlocal named_in, source_texts
         node = fid or modules.get(path) or path  # (a new file the graph doesn't have yet: its path)
         if node not in sel.uncovered:
             sel.uncovered.append(node)
-        if named_in is None:
+        select_naming(path, f"names {path}, which no test runs", f"run code naming {path}, which no test runs",
+                      any_language=True)  # (any language's tests may read a file, of any language)
+
+    def select_naming(path: str, why: str, why_reader: str, any_language: bool = False) -> None:
+        """The tests whose files name `path` (by its file name), with those below a conftest naming
+        it, and the tests running code of a file that names it: what may read it as data. Python's
+        files only, or with `any_language` every test file and every file of code."""
+        nonlocal test_texts
+        if test_texts is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= _test_sources(graph, project)  # (a Go test's id names its package, not its file)
             files |= set(listed.by_file) if listed is not None else set()
             files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
-            named_in = {f: _read(source_root, f) or "" for f in sorted(files)}  # any language's tests
-        hits = [f for f, text in named_in.items() if names_file(text, path)]
+            test_texts = sorted(files)
+        wanted = (lambda f: True) if any_language else (lambda f: f.endswith(".py"))  # noqa: E731
+        named_in = [f for f in test_texts if wanted(f)]
+        base = posixpath.basename(path)
+        hits = [f for f in named_in if base in text_of(f) and names_file(text_of(f), path)]  # (by its path)
         below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
         files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
                              if any(not d or p.startswith(d + "/") for d in below)}
-        sel.add([r for r in _tests_in_files(graph, spans, files, listed, project) if live(r) and _runnable(r, listed)],
-                f"names {path}, which no test runs")
+        sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, files, listed, project))
+                 if live(r) and _runnable(r, listed)], why)
         # ...and the tests running code of a file that names it: a helper may read it for them
-        # (`reader.read()` opening `schema.py`), and their own files never name it
-        if source_texts is None:  # the code tests run, in any language: its string literals (a path it
-            # opens), not its comments, which name files they describe
-            source_texts = {f: "\n".join(_string_literals(_read(source_root, f) or "", f))
-                            for f in sorted(set(spans) | set(modules)) if f in measured_set() and f not in named_in}
-        readers = [f for f, text in source_texts.items() if f != path and names_file(text, path)]
-        # (its functions, and its own node: a module may read the file as it loads)
-        for rows in _chunks([sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules], 500):
-            for tids in graph.ro_query(
-                    f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
-                    {"ids": rows}).result_set:
-                sel.add([r for r in tids[0] or () if live(r)], f"run code naming {path}, which no test runs")
+        # (`reader.read()` opening `schema.py`), and their own files never name it -- in a function,
+        # or in its module-level code (`TEXT = open("release.yml").read()`)
+        # (another language's code by its string literals, a path it opens: not its comments, which
+        # name files they describe)
+        readers = [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f != path
+                   and base in text_of(f) and measured(f)
+                   and (f.endswith(".py") or names_file(literals_of(f), path))]
+        ids = [sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules]
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                    "RETURN DISTINCT t.test_ids", ids):
+            sel.add([r for r in tids or () if live(r)], why_reader)
+        # what they compute may reach other tests: shared setup, code run once per process, and a
+        # module reading it as it loads (at import, before any test), whose users read the value
+        shared = shared_by(ids)
+        where = {x.id: f for f in readers for x in spans.get(f, ())} | {modules[f]: f for f in readers if f in modules}
+        loaded = {where[i] for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                                    "WHERE n._import_time = true RETURN n.id", ids) if i in where}
+        for f in readers:
+            if shared is not None and test_module(f):
+                # a test module's own code is credited to its own tests (selected above); a test
+                # module importing it may read what it computed as it loaded
+                shared = shared + live_importers(f)
+            elif shared is not None and f in loaded:
+                using = users_of_module(f)
+                shared = shared + using if using else None
+        if shared is None:
+            if path not in sel.run_all:
+                sel.run_all.append(path)
+        else:
+            sel.add([r for r in dict.fromkeys(shared) if live(r) and _runnable(r, listed)], why_reader)
+
+    texts: dict[str, str | None] = {}
+
+    def raw_text(f: str) -> str | None:
+        """The file's text, None when it can't be read."""
+        if f not in texts:
+            texts[f] = _read(source_root, f)
+        return texts[f]
+
+    def text_of(f: str) -> str:
+        return raw_text(f) or ""
+
+    literals: dict[str, str] = {}
+
+    def literals_of(f: str) -> str:
+        """The file's string literals, one a line (`_string_literals`)."""
+        if f not in literals:
+            literals[f] = "\n".join(_string_literals(text_of(f), f))
+        return literals[f]
+
+    def names_module(f: str, stem: str) -> bool:
+        """Whether file `f` names module `stem` as a word -- or can't be read, so may."""
+        text = raw_text(f)
+        return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
+
+    def only_imports(path: str, lo: int, hi: int) -> bool:
+        """Lines lo..hi only import (inert lines aside): judged on the diff's both sides for C."""
+        if path.lower().endswith(_C_FAMILY):
+            return any(a <= lo and hi <= b for a, b in (imports or {}).get(path, ()))
+        return _only_imports(source_root, path, lo, hi)
 
     def live(rid: str) -> bool:
         """Not a test deleted in this change (by id, or by its file when known only by name)."""
@@ -4962,6 +5098,111 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The tests importing `path`, less those this change deletes: a deleted importer must
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
+
+    def users_of_module(path: str) -> list[str]:
+        """The tests that may read what a module defines: those whose files import it (directly or
+        through other files) or use a name it defines (a class, a function), and those running any
+        code of those files -- their module-level code or a function."""
+        mid = modules.get(path)
+        if not mid:
+            return []
+        # the files pointing at what it defines, and every file importing it or them
+        users = {f for (m, f) in graph.ro_query(
+            "MATCH (:Entity {id: $id})-[:HAS_TYPE|HAS_FUNCTION]->(s) MATCH (x)-[r]->(s) "
+            "WHERE NOT type(r) IN ['HAS_TYPE', 'HAS_FUNCTION', 'HAS_METHOD', 'DEFINES', 'CONTAINS'] "
+            "RETURN x.id, coalesce(x.path, x.file_path)", {"id": mid}).result_set if f and in_project(m, project)}
+        files = importing_files({path} | users) | users
+        files.discard(path)
+        out = _tests_in_files(graph, spans, files, listed, project) if files else []
+        ids = [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
+        out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+        shared = shared_by(ids)
+        if shared is None:
+            return []  # (none: every test)
+        return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
+
+    def shared_by(ids: list[str]) -> list[str] | None:
+        """The tests sharing what this code computes, beyond those its coverage names: every test of
+        the files a shared setup is credited to (`_order_scope`); None for code run once per process
+        that the order check flagged, whose coverage names only the first test (any test may read
+        it). Code merely run at import is no such flag: its readers are found by its users."""
+        if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                        "AND (n._import_time IS NULL OR n._order_check = true) RETURN n.id LIMIT 1", ids):
+            return None
+        out: list[str] = []
+        for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                                        "RETURN n.id, n._order_scope", ids):
+            prefixes = tuple(f + "::" for f in scope)
+            out += [t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+            out += _tests_in_files(graph, spans, scope, listed, project)
+        return out
+
+    def importing_files(paths: set[str]) -> set[str]:
+        """The files importing any of `paths`, directly or through other files (up to _STATIC_DEPTH):
+        by an import of the module, or of its package naming it (`from pkg import mod`, or a
+        subpackage's `__init__.py` as `from pkg import sub`, under any
+        local name -- the edge keeps the local one, so the importer's text is checked for the
+        module's; one whose text can't be read counts)."""
+        def with_package(files: set[str]) -> set[str]:
+            """`files` and, for a package's __init__.py, every module under its folder: importing
+            one of them runs the __init__.py first."""
+            out = set(files)
+            for p in files:
+                if posixpath.basename(p) == "__init__.py":
+                    folder = posixpath.dirname(p)
+                    out |= {m for m in modules if m.startswith(folder + "/" if folder else "")}
+            return out
+
+        seen = with_package(set(paths))
+        frontier = set(seen)
+        for _ in range(_STATIC_DEPTH):
+            # a package's __init__.py re-exporting the module (`from . import mod as m`), which no
+            # edge shows
+            for p in list(frontier):
+                init = posixpath.join(posixpath.dirname(p), "__init__.py")
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if (init != p and init in modules and init not in seen
+                        and names_module(init, stem)):
+                    grown = with_package({init}) - seen
+                    frontier |= grown
+                    seen |= grown
+            by_id = {modules[p]: p for p in frontier if p in modules}
+            if not by_id:
+                break
+            found = {f for (m, f) in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Entity {id: id}) "
+                                                  "RETURN DISTINCT x.id, coalesce(x.path, x.file_path)", list(by_id))
+                     if f and in_project(m, project)}
+            for mid_, m, f in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Package)-[:HAS_MODULE|HAS_SUBPACKAGE]->"
+                                           "(:Entity {id: id}) RETURN DISTINCT id, x.id, coalesce(x.path, x.file_path)",
+                                    list(by_id)):
+                stem = posixpath.splitext(posixpath.basename(by_id[mid_]))[0]
+                if stem == "__init__":  # a package: imported by its folder's name
+                    stem = posixpath.basename(posixpath.dirname(by_id[mid_]))
+                if f and in_project(m, project) and names_module(f, stem):
+                    found.add(f)
+            # `from mod import *` binds names but leaves no IMPORTS edge: by the importer's text
+            stars = star_importers()
+            for p in by_id.values():
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if stem == "__init__":
+                    stem = posixpath.basename(posixpath.dirname(p))
+                pattern = re.compile(rf"^\s*from\s+[\w.]*\b{re.escape(stem)}\s+import\s*\*", re.MULTILINE)
+                found |= {f for f in stars if f != p and pattern.search(text_of(f))}
+            found = with_package(found)
+            frontier = found - seen
+            seen |= found
+        return seen - set(paths)
+
+    star_files: list[str] | None = None
+
+    def star_importers() -> list[str]:
+        """The Python files holding a `from ... import *`."""
+        nonlocal star_files
+        if star_files is None:
+            star = re.compile(r"\bimport\s*\*")
+            star_files = [f for f in sorted(set(spans) | set(modules)) if f.endswith(".py") and star.search(text_of(f))]
+        return star_files
 
     def recorded_tests_in(path: str) -> bool:
         """A test of `path` the recording knows: a test module, not one that only looks like it."""
@@ -5241,7 +5482,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             touches = any(s.lo <= hi and s.hi >= lo for lo, hi in ranges for s in file_spans or ())
             # (a range of only comments now held code before -- code_changes kept it -- so it stays)
             outside = [(lo, hi) for lo, hi in not_own(outside) if not (
-                touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
+                touches and only_imports(path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
             if path in removed_outside and not outside:  # removed, by its old line (see _on_new_side)
@@ -5269,7 +5510,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
                 if not users:
-                    sel.run_all.append(path)
+                    # nothing of its own to run (dataclasses, constants): what uses it does -- the
+                    # tests importing it, and those running code of the files using it; with no
+                    # such file (loaded by name, a plugin), any test may
+                    using = users_of_module(path)
+                    sel.add(using, f"{path}:{outside[0][0]} outside any function, used by these tests' code")
+                    if not using:
+                        sel.run_all.append(path)
             if outside:
                 # (whole: a module's code runs once, under the first case that imports it -- the
                 # others read its values too)
@@ -5281,6 +5528,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
+            continue
+        if (file_spans is None and _CI_CONFIG.search(path) and not _DEPENDENCY_NAME.search(posixpath.basename(path))
+                and not _is_submodule(source_root, path)):
+            # a CI service's own config (a workflow, Dependabot's): the service reads it, not a test
+            # run -- the tests naming it, which may read it as data, and not its folder's: code the
+            # tests run beside it (.github/scripts) doesn't load it, and above that is every test
+            select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
@@ -5374,7 +5628,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if _only_comments(source_root, path, lo, hi):
                     continue
                 # imports a change to this file's functions needs: those functions' tests are selected
-                if file_changed and _only_imports(source_root, path, lo, hi):
+                if file_changed and only_imports(path, lo, hi):
                     continue
                 # module-level code, a Go var initializer, an import
                 at_load(path, file_spans, f"{path}:{lo} outside any function")
