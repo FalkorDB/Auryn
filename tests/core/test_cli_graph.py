@@ -438,6 +438,21 @@ def test_tests_for_a_test_another_test_calls_removed(monkeypatch, graph, tmp_pat
     assert "c" in _tests_for(root)[0]
 
 
+@pytest.mark.parametrize("flag", ["n._order_scope = ['tests/test_lib.py']", "n._order_dependent = true"])
+def test_tests_for_removed_setup_shared_by_tests(monkeypatch, graph, tmp_path, flag):
+    """b is setup its file's tests share (or code that runs once per process), its coverage only the
+    first test's: once a sync removes it, every test it ran for still runs."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    graph.query(f"MATCH (n:Entity) WHERE n.name = 'b' AND n.is_test IS NULL SET {flag}, n.is_test = false")
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, c, d))
+    _commit_all(git.Repo(str(root)), "drop b")
+    _sync(graph, root)
+    gone = dict(graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.name, t._gone_ran").result_set)
+    assert set(gone) == {f"test_{n}" for n in "abcd"}
+    assert _tests_for(root)[0] == set("abcd")
+
+
 def test_a_rebuilt_test_keeps_what_it_ran_that_a_sync_removed(monkeypatch, graph, tmp_path):
     """The test file changes in a later sync, which rebuilds its tests: the removed code they ran
     is still theirs, and a test deleted since takes its own with it."""
