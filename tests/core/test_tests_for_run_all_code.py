@@ -162,3 +162,12 @@ def test_a_lockfile_counts_as_code_with_shared_setup(graph, tmp_path, monkeypatc
     repo.index.commit("bump", author=ACTOR, committer=ACTOR)
     doc = _json(root, base)
     assert doc["run_all"] and all(e in doc["run_all_code"] for e in doc["run_all"]), doc
+
+
+def test_a_manifest_or_a_submodule_in_a_ci_folder_is_code():
+    """The CI folder's shortcut never hides a package manifest (its scripts can run code) or a
+    submodule (its code is outside the graph)."""
+    assert cli._environment_only(".github/workflows/ci.yml")
+    assert not cli._environment_only(".github/scripts/package.json")
+    assert not cli._environment_only(".github/vendor", frozenset({".github/vendor"}))
+    assert cli._environment_only("claude-plugin/uv.lock")

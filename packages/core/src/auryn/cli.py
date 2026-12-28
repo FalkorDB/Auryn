@@ -2357,7 +2357,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # selection is still completed as if they hadn't changed, for a recording that keeps the coverage
     # of the tests it doesn't select (`run_all_code`, the GitHub Action's `full-recording: code`)
     full_run = list(sel.run_all)
-    run_all_code = _run_all_code(graph, project, full_run)
+    run_all_code = _run_all_code(graph, project, full_run, _submodules(root, new_rev) if full_run else frozenset())
     if full_run and (run_all_code or config_error is not None):
         always, docs, test_files = [], [], []
         if not run_all_code:  # its test config unreadable: no complete selection to keep coverage by
@@ -2476,15 +2476,36 @@ _ENV_NAMES = re.compile(
     r"|Procfile|marketplace\.json|plugin\.json|go\.sum)$")
 
 
-def _environment_only(path: str) -> bool:
+_MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Gemfile", "composer.json", "setup.py",
+              "setup.cfg")
+
+
+def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bool:
     """A path whose change alters how the suite runs (CI, deployment, dependencies), not which of the
-    project's functions a test runs."""
+    project's functions a test runs. Never a package manifest, wherever it is, nor a submodule (its
+    code is outside the graph)."""
     from auryn.core import test_impact
 
     name = path.rpartition("/")[2]
+    if name in _MANIFESTS or path in submodules:
+        return False
     return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
             or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
                                                                             "pnpm-lock.yaml"))
+
+
+def _submodules(root, rev) -> frozenset[str]:
+    """The submodule paths at `rev` (the index's when it is "" or None)."""
+    import subprocess
+
+    cmd = ["ls-tree", "-r", "-z", rev] if rev else ["ls-files", "-s", "-z"]
+    p = subprocess.run(["git", "-C", str(root), *cmd], capture_output=True)
+    out = set()
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if meta.startswith("160000"):
+            out.add(path)
+    return frozenset(out)
 
 
 def _dependency_file(path: str) -> bool:
@@ -2498,7 +2519,7 @@ def _dependency_file(path: str) -> bool:
             or bool(test_impact._DEPENDENCY_NAME.search(name)))
 
 
-def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
+def _run_all_code(graph, project, run_all: list[str], submodules: frozenset[str] = frozenset()) -> list[str]:
     """`tests-for --json`'s "run_all_code": the entries of `run_all` that may change which functions a
     test runs, and so its recorded coverage -- all but the files that only change how the suite runs
     (`_environment_only`: a workflow, a lockfile, a manifest) and aren't code the graph holds. An
@@ -2511,7 +2532,8 @@ def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
     if not run_all:
         return []
     modules = test_impact.module_nodes(graph, project)
-    code = [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
+    code = [e for e in run_all
+            if e.startswith("(") or " (" in e or e in modules or not _environment_only(e, submodules)]
     deps = [e for e in run_all if e not in code and _dependency_file(e)]
     if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_dependent = true OR n._order_scope IS NOT NULL RETURN n.id").result_set):  # (every one: a shared
