@@ -419,6 +419,32 @@ def test_tests_for_a_class_renamed_in_a_hunk_with_a_new_function(monkeypatch, gr
     assert "c" in _tests_for(root)[0]
 
 
+@pytest.mark.parametrize("synced", [False, True])
+def test_tests_for_a_class_header_a_deletion_removed(monkeypatch, graph, tmp_path, synced):
+    """A.n, B's header and B.m are deleted: B.n's lines stay, unchanged, now A's (#1373). The hunk
+    removing them touches functions, but B's header was code outside every function, and test_b_n,
+    which calls B().n, still runs, with the graph synced to the edit or not."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    methods = "    def m(self, x):\n        y = x + {}\n        return y\n\n    def n(self, x):\n        return x{}\n"
+    (root / "lib.py").write_text("class A:\n" + methods.format(1, " + 1") + "\n\nclass B:\n" + methods.format(2, ""))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n" + "".join(
+        f"\n\ndef test_{c.lower()}_{m}():\n    assert {c}().{m}(0) is not None\n" for c in "AB" for m in "mn"))
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a_m": {"lib.py": {3, 4}},
+                                        "tests/test_lib.py::test_a_n": {"lib.py": {7}},
+                                        "tests/test_lib.py::test_b_m": {"lib.py": {12, 13}},
+                                        "tests/test_lib.py::test_b_n": {"lib.py": {16}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text("class A:\n" + methods.format(1, ""))  # A.m, then B.n
+    if synced:
+        _sync(graph, root)
+    assert {"b_m", "b_n"} <= {t.split("::")[-1][5:] for t in _tests_for(root)[1]["tests"]}
+
+
 def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, graph, tmp_path):
     """b's `return y` gives way to a new function below it, with the graph synced to the edit: git
     keeps that line as the new function's, so no changed line is b's, yet b changed."""

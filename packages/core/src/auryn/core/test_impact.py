@@ -4435,7 +4435,8 @@ _NOWHERE = 10**9  # more than a file's lines
 
 
 def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]],
-                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root) -> tuple[set[str], set[str], set[str]]:
+                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root,
+                 removed_outside: dict[str, int] | None = None) -> tuple[set[str], set[str], set[str]]:
     """Give the `spans` and `decls` of the changed files the lines they have on the diff's new side, which
     the changed lines and the text read from `source_root` are of: the graph has those of its last sync,
     so an uncommitted edit shifts every function below it (as impact._as_synced says, which turns the
@@ -4447,7 +4448,11 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     version of that isn't known (they had uncommitted edits at the sync, the sync recorded no commit,
     or this clone lacks it) and isn't the new side: their lines are left as the graph has them, and any
     of their code may have changed. A graph that holds the new side keeps its lines, and a change to a
-    function's code there is found by them too (a deleted last line, beside a comment, is on none)."""
+    function's code there is found by them too (a deleted last line, beside a comment, is on none).
+
+    `removed_outside` gets, by file, the first line of the old side a hunk removed that was code
+    outside every function and constant of the graph's version, an import aside (#1373): a class's
+    header deleted, its methods' lines kept under the class above."""
     from auryn.core import impact
 
     projects = impact._projects(graph)
@@ -4480,7 +4485,25 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         # no hunks to the new side: the graph holds it, and the old side is the diff's own hunks back
         old = impact._Side(old_text.split("\n"), from_old if from_new else [h.reversed() for h in hunks], path, starts)
         new = impact._Side(lines, from_new, path, starts)
-        changes = impact._translate(hunks, old, new, (inert_lines(path, old_text), inert_lines(path, text)))
+        old_inert = inert_lines(path, old_text)
+        changes = impact._translate(hunks, old, new, (old_inert, inert_lines(path, text)))
+        if removed_outside is not None and path not in removed_outside:
+            held = [{"lo": x.lo, "hi": x.hi} for x in (*spans.get(path, ()), *decls.get(path, ()))
+                    if impact._project_of(x.id, projects) == pid]
+            # (only a line the graph's version has itself: one it lacks is placed by the lines around
+            # it or above it, a deleted method's by its class's header)
+            outside = [i for h in hunks for i in range(h.start, h.start + h.count) if i not in (old_inert or ())
+                       and i in old.held and (c := old.change(i)) and not any(impact._touches(x, c) for x in held)]
+            runs: list[list[int]] = []
+            for i in outside:  # (one run across blank and comment lines: an import block is one)
+                if runs and all(k in (old_inert or ()) for k in range(runs[-1][1] + 1, i)):
+                    runs[-1][1] = i
+                else:
+                    runs.append([i, i])
+            # (an import a change to its functions needs, as on the new side; one parse per run)
+            first = next((lo for lo, hi in runs if not _only_imports(old_root, renamed.get(path, path), lo, hi)), None)
+            if first is not None:
+                removed_outside[path] = first
         for of in (spans, decls):
             moved = []
             for s in of.get(path, ()):
@@ -4700,8 +4723,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     touched: set[str] = set()  # changed, by the graph's own lines
     unplaced: set[str] = set()  # those of them with no sure line on the new side
     on_a_line: set[str] = set()  # the functions a changed line of the new side is in
+    removed_outside: dict[str, int] = {}  # see _on_new_side
     if repo and sides:
-        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
+        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root,
+                                                  removed_outside)
         sel.stale_files = sorted(unknown)
         touched |= _lost_tails(changed, spans, sides, source_root, old_root, unknown)
         # which of their lines changed isn't known: all of them did, for every rule below (setup, a
@@ -5223,6 +5248,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 touches and _only_imports(source_root, path, lo, hi) and not _only_comments(source_root, path, lo, hi))]
             if header_at is not None:
                 outside = sorted(outside + [(header_at, header_at)])
+            if path in removed_outside and not outside:  # removed, by its old line (see _on_new_side)
+                outside = [(removed_outside[path], removed_outside[path])]
             loaded_by = graph.ro_query(
                 f"MATCH (m:Entity {{id: $id}}) OPTIONAL MATCH (t)-[c:{COVERS}]->(m) "
                 "RETURN m._order_dependent, collect(DISTINCT CASE WHEN t IS NULL THEN NULL "
@@ -5309,7 +5336,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if (not scope or _is_submodule(source_root, path)  # (a JavaScript lockfile: its folder's tests)
                         or (_DEPENDENCY_NAME.search(os.path.basename(path))
                             and os.path.basename(path) not in lockfiles.LOCKFILES)):
-                    sel.run_all.append(path)  # the root's, a submodule's new commit, dependencies: anything
+                    # the root's, a submodule's new commit, dependencies: anything. Dependencies of
+                    # code under their folder that runs once per process: named as code, as
+                    # _select_workspace does (`tests-for`'s run_all_code)
+                    name = os.path.basename(path)
+                    if (_DEPENDENCY_NAME.search(name) or name in lockfiles.LOCKFILES) and _runs_once_under(
+                            graph, spans, modules, os.path.dirname(path), project):
+                        sel.run_all.append(f"{path} (its code runs once per process)")
+                    else:
+                        sel.run_all.append(path)
                     continue
                 by_folder(path, scope)
             continue
@@ -5353,6 +5388,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 break
         if header_at is not None:  # the same, for the code a function's header runs at import
             at_load(path, file_spans, f"{path}:{header_at} in a function's header, run at import")
+    # code outside any function the change removed, in a hunk through a function: as the same added (#1373)
+    for path, line in sorted(removed_outside.items()):
+        if path in changed:
+            at_load(path, spans.get(path, []), f"{path}: code outside any function removed (line {line} before)")
     # tests the change removed (deleted or renamed, read above), and the functions no test runs any more
     if lost_fns:
         for fid, rids in lost_fns.items():
@@ -5559,6 +5598,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     return finish()
 
 
+def _runs_once_under(graph, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
+                     project: str | None) -> bool:
+    """Whether code under `folder` (the repository's root: "") runs once per process, or is setup
+    shared by a class's or module's tests: either's coverage names only the first test to run it."""
+    inside = (lambda p: True) if not folder else (lambda p: p.startswith(folder + "/"))  # noqa: E731
+    ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+    return any(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                            "OR n._order_scope IS NOT NULL RETURN n.id LIMIT 1", chunk) for chunk in _chunks(ids, 5000))
+
+
 _DECLARATION_FILE = re.compile(r"\.d\.[mc]?ts$")
 _DEPENDENCY_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 
@@ -5676,8 +5725,11 @@ def _select_files(graph, sel: Selection, spans: dict[str, list[Span]], modules: 
         sel.add(sorted({rid for f, rids in listed.by_file.items() if f in inside for rid in rids}), why)
     ids = [s.id for p in files for s in spans.get(p, ())] + [modules[p] for p in files if p in modules]
     if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true RETURN n.id LIMIT 1", ids):
-        if lockfile not in sel.run_all:  # run once per process: its coverage names only the first test
-            sel.run_all.append(lockfile)
+        # run once per process: its coverage names only the first test. Named as the code it locks
+        # (`tests-for`'s run_all_code): a recording can't keep the coverage of the tests it doesn't select
+        why_all = f"{lockfile} (its code runs once per process)"
+        if why_all not in sel.run_all:
+            sel.run_all.append(why_all)
     for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                     "RETURN n.id, n._order_scope", ids):
         prefixes = tuple(f + "::" for f in scope)

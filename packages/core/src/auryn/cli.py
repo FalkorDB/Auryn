@@ -2354,13 +2354,22 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
         click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
                           "it holds: all its code counts as changed (`auryn sync` first selects fewer)"), err=True)
-    if sel.run_all:
+    # the whole suite only for paths that aren't the project's code (a lockfile, a workflow): the
+    # selection is still completed as if they hadn't changed, for a recording that keeps the coverage
+    # of the tests it doesn't select (`run_all_code`, the GitHub Action's `full-recording: code`)
+    full_run = list(sel.run_all)
+    run_all_code = _run_all_code(graph, project, full_run, _submodules(root, new_rev) if full_run else frozenset())
+    if full_run and (run_all_code or config_error is not None):
         always, docs, test_files = [], [], []
+        if not run_all_code:  # its test config unreadable: no complete selection to keep coverage by
+            run_all_code = [f"({config_path} couldn't be read)"]
     elif config_error is not None:
         why = str(config_error)
         if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
             why = f"{config_path}: {why}"
         raise click.ClickException(why) from config_error
+    if full_run and not run_all_code:
+        sel.run_all = []
     test_impact.add_always(graph, sel, always, listed, project)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
@@ -2369,6 +2378,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not sel.run_all:  # a test the change deleted: the runner would refuse its id
         test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
                                        known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
+    sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
@@ -2414,6 +2424,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
+               "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
+                                             + [e for e in sel.run_all if e not in full_run]),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
@@ -2437,6 +2450,100 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _run_all_rest(rows, sel, listed, units: dict[str, list[str]], code: list[str]) -> dict | None:
+    """`tests-for --json`'s "run_all_rest": when every file needing the whole suite is no code
+    (`run_all_code` empty), the selection without them -- `selected_tests` counted as `known_tests`
+    is (each parameter case), the suite's `known_tests` with the new tests it selects, and its `time`
+    -- for a recording that keeps the other tests' coverage. None otherwise."""
+    if not sel.run_all or code:
+        return None
+    import dataclasses
+
+    rest = dataclasses.replace(sel, run_all=[])
+    picked = _selected_units(rest.tests, units)
+    known = sum(len(u) for u in units.values()) + len(picked - {u for us in units.values() for u in us})
+    return {"selected_tests": len(picked), "known_tests": known, "time": _selection_time(rows, rest, listed)}
+
+
+# files that change how a suite is run, built or deployed, not what a test's functions do: CI and
+# deployment configuration, lockfiles and requirements, plugin manifests. Not a package manifest
+# (pyproject.toml, package.json): its entry points, scripts and settings can change what runs
+_ENV_FOLDERS = (".github/", ".gitlab/", ".circleci/", ".buildkite/", ".claude-plugin/")
+_ENV_NAMES = re.compile(
+    r"^(\.gitlab-ci\.ya?ml|Jenkinsfile|azure-pipelines\.ya?ml|\.travis\.ya?ml|bitbucket-pipelines\.yml"
+    r"|\.?codecov\.ya?ml|\.pre-commit-config\.yaml|railway\.(json|toml)|vercel\.json|netlify\.toml|fly\.toml"
+    r"|Procfile|marketplace\.json|plugin\.json|go\.sum)$")
+
+
+_MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Gemfile", "composer.json", "setup.py",
+              "setup.cfg")
+
+
+def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bool:
+    """A path whose change alters how the suite runs (CI, deployment, dependencies), not which of the
+    project's functions a test runs. Never a package manifest, wherever it is, nor a submodule (its
+    code is outside the graph)."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    if name in _MANIFESTS or path in submodules:
+        return False
+    return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
+                                                                            "pnpm-lock.yaml"))
+
+
+def _submodules(root, rev) -> frozenset[str]:
+    """The submodule paths at `rev` (the index's when it is "" or None)."""
+    import subprocess
+
+    cmd = ["ls-tree", "-r", "-z", rev] if rev else ["ls-files", "-s", "-z"]
+    p = subprocess.run(["git", "-C", str(root), *cmd], capture_output=True)
+    out = set()
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if meta.startswith("160000"):
+            out.add(path)
+    return frozenset(out)
+
+
+def _dependency_file(path: str) -> bool:
+    """A dependency declaration or lockfile (`pyproject.toml`, `package.json`, `uv.lock`,
+    `requirements.txt`...)."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    return (name in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "go.sum", "Gemfile", "composer.json",
+                     "yarn.lock", "package-lock.json", "pnpm-lock.yaml")
+            or bool(test_impact._DEPENDENCY_NAME.search(name)))
+
+
+def _run_all_code(graph, project, run_all: list[str], submodules: frozenset[str] = frozenset()) -> list[str]:
+    """`tests-for --json`'s "run_all_code": the entries of `run_all` that may change which functions a
+    test runs, and so its recorded coverage -- all but the files that only change how the suite runs
+    (`_environment_only`: a workflow, a lockfile, a manifest) and aren't code the graph holds. An
+    entry with a reason (`path (its code runs once per process)`) or no file (the coverage's commit
+    missing) counts as code; so does any other file (a data or configuration file the code may
+    read). A recording can keep the coverage of the tests the others don't otherwise select (the
+    GitHub Action's `full-recording: code`)."""
+    from auryn.core import test_impact
+
+    if not run_all:
+        return []
+    modules = test_impact.module_nodes(graph, project)
+    code = [e for e in run_all
+            if e.startswith("(") or " (" in e or e in modules or not _environment_only(e, submodules)]
+    deps = [e for e in run_all if e not in code and _dependency_file(e)]
+    if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true OR n._order_scope IS NOT NULL RETURN n.id").result_set):  # (every one: a shared
+        # graph's other projects may have many)
+        # dependencies, and code that runs once per process or is shared setup: its coverage names
+        # only the first test to reach it, whatever a dependency changes in it (a manifest or a requirements file may
+        # serve the whole repository, not only its folder)
+        code += deps
+    return [e for e in run_all if e in code]
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
