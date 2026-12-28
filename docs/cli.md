@@ -587,6 +587,8 @@ filtered out by the project's own arguments, such as another platform's tests) r
 as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
 (VSTest projects and other frameworks are not yet).
 
+**Build-time code.** A Roslyn source generator or analyzer runs inside the compiler, so no test's coverage names its code. A change to one runs the whole suite (`run_all`, "a build-time code generator/analyzer"), as a build file does. A project counts as one when it says `<IsRoslynComponent>true</IsRoslynComponent>`, when it packs its assembly under `analyzers/`, or when a project or MSBuild file references it with `OutputItemType="Analyzer"`. Sources it links in with `<Compile Include="../Shared/X.cs">` count too.
+
 **Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
 state across processes through a persistent store (a database or file that whichever class runs
 first creates, and the later ones find and clean) record only the path each class took in that run.

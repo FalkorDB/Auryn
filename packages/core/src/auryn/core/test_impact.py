@@ -4425,6 +4425,39 @@ def _declared_on(d: Span, lines: list[str]) -> bool:
     return 0 < d.lo <= len(lines) and bool(_declares(d).search(lines[d.lo - 1]))
 
 
+_DOTNET_SOURCES = (".cs", ".vb", ".fs")
+
+
+def _repo_files(repo: str, rev: str | None) -> list[str]:
+    """Every file of the repository at `rev` (None: the working tree, "": the index), from its top."""
+    cmd = (["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", rev] if rev
+           else ["git", "-C", repo, "ls-files", "-z", "--full-name", ":/"])
+    try:
+        out = subprocess.run(cmd, capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
+def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[str, str]:
+    """The changed .NET sources compiled into a Roslyn source generator or analyzer
+    (dotnet_tools.build_time_files): code the compiler runs, so no test's coverage names it, though
+    it changes what every project using it compiles to. Each forces the whole suite, as a build
+    file does. Path -> why."""
+    if not repo or not any(p.endswith(_DOTNET_SOURCES) for p in changed):
+        return {}
+    from auryn.core import dotnet_tools
+    files = _repo_files(repo, sides.new if sides else None)
+    projects = [f for f in files if f.endswith(dotnet_tools._PROJECT_FILES)]
+    if not projects:
+        return {}
+    found, linked = dotnet_tools.build_time_files(files, lambda f: _read(source_root, f))
+    if not found:
+        return {}
+    return {p: "a build-time code generator/analyzer" for p in changed if p.endswith(_DOTNET_SOURCES)
+            and dotnet_tools.build_time_project(p, found, projects, linked)}
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
@@ -4751,6 +4784,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(importing, f"imports {path}, which no coverage run measured")
             if not _is_doc(path) and (not importing or untested(path)):  # a process -- unless its own tests run
                 unreached.append((None, path, bool(importing)))
+
+    for path, why in _build_time_changes(changed, source_root, repo, sides).items():
+        sel.run_all.append(f"{path} ({why})")
 
     for path, ranges in changed.items():
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests

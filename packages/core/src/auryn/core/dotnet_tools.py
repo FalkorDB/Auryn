@@ -832,3 +832,63 @@ def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str, near: str =
     rel, chain = min(places, key=lambda p: (not p[0].startswith(inside),
                                             os.path.splitext(os.path.basename(p[0]))[0] != p[1][-1].split("`")[0], p))
     return "::".join([rel, *(c.split("`", 1)[0] for c in chain)])
+
+
+# ── code that runs at build time ─────────────────────────────────────────────────────────
+# A Roslyn source generator or analyzer runs inside the compiler: no test process runs its code, so
+# no coverage names it, yet a change to it changes what every project using it compiles to.
+_PROJECT_FILES = (".csproj", ".vbproj", ".fsproj")
+_MSBUILD_FILES = _PROJECT_FILES + (".props", ".targets")
+_ROSLYN_COMPONENT = re.compile(r"<IsRoslynComponent>\s*true\s*</IsRoslynComponent>", re.I)
+_PACKED_AS_ANALYZER = re.compile(r"""PackagePath\s*=\s*["']analyzers[/\\]""", re.I)
+_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*>", re.I | re.S)
+_INCLUDE = re.compile(r"""\bInclude\s*=\s*["']([^"']+)["']""", re.I)
+_COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"'*?$;]+)["']""", re.I)
+
+
+def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
+    """The build-time projects among a repository's files (`paths`, from its top; `read(path)` their
+    text): (the project files, the source files outside their folders they compile in, `<Compile
+    Include="../Shared/X.cs">`). A project is one when it says so (`<IsRoslynComponent>true`), when
+    it packs its assembly as an analyzer (`PackagePath="analyzers/..."`), or when a project or an
+    MSBuild file references it with `OutputItemType="Analyzer"` (matched by the referenced file's
+    name: the path may go through MSBuild properties)."""
+    projects = [p for p in paths if p.endswith(_PROJECT_FILES)]
+    as_analyzer: set[str] = set()  # file names of projects referenced as analyzers
+    texts: dict[str, str] = {}
+    for p in paths:
+        if not p.endswith(_MSBUILD_FILES):
+            continue
+        text = read(p) or ""
+        texts[p] = text
+        for ref in _ANALYZER_REFERENCE.findall(text):
+            if re.search(r"""OutputItemType\s*=\s*["']Analyzer["']""", ref, re.I) and (inc := _INCLUDE.search(ref)):
+                as_analyzer.add(posixpath.basename(inc.group(1).replace("\\", "/")).lower())
+    found, linked = set(), set()
+    for p in projects:
+        text = texts.get(p, "")
+        if (_ROSLYN_COMPONENT.search(text) or _PACKED_AS_ANALYZER.search(text)
+                or posixpath.basename(p).lower() in as_analyzer):
+            found.add(p)
+            here = posixpath.dirname(p)
+            for inc in _COMPILE_LINK.findall(text):
+                linked.add(posixpath.normpath(posixpath.join(here, inc.replace("\\", "/"))))
+    return found, linked
+
+
+def build_time_project(path: str, projects: set[str], all_projects: list[str], linked: set[str]) -> str | None:
+    """The build-time project (`build_time_files`) `path` is compiled into, if any: the nearest
+    project file above it, or one that links it in."""
+    if path in linked:
+        return path
+    by_dir: dict[str, list[str]] = {}
+    for p in all_projects:
+        by_dir.setdefault(posixpath.dirname(p), []).append(p)
+    d = posixpath.dirname(path)
+    while True:
+        if d in by_dir:
+            hit = [p for p in by_dir[d] if p in projects]
+            return hit[0] if hit else None
+        if not d:
+            return None
+        d = posixpath.dirname(d)
