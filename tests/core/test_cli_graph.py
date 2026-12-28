@@ -392,6 +392,17 @@ def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, gra
     assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
 
 
+def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, graph, tmp_path):
+    """b's `return y` gives way to a new function below it, with the graph synced to the edit: git
+    keeps that line as the new function's, so no changed line is b's, yet b changed."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    text = (root / "lib.py").read_text()
+    (root / "lib.py").write_text(text.replace("    y = x + 1\n    return y\n",
+                                              "    y = x + 1\n\n\ndef new(x):\n    y = x * 9\n    return y\n"))
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b"}
+
+
 def test_a_rebuilt_test_keeps_what_it_ran_that_a_sync_removed(monkeypatch, graph, tmp_path):
     """The test file changes in a later sync, which rebuilds its tests: the removed code they ran
     is still theirs, and a test deleted since takes its own with it."""
