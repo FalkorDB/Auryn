@@ -4412,7 +4412,8 @@ _NOWHERE = 10**9  # more than a file's lines
 
 
 def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]],
-                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root) -> tuple[set[str], set[str], set[str]]:
+                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root,
+                 removed_outside: dict[str, int] | None = None) -> tuple[set[str], set[str], set[str]]:
     """Give the `spans` and `decls` of the changed files the lines they have on the diff's new side, which
     the changed lines and the text read from `source_root` are of: the graph has those of its last sync,
     so an uncommitted edit shifts every function below it (as impact._as_synced says, which turns the
@@ -4424,7 +4425,11 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     version of that isn't known (they had uncommitted edits at the sync, the sync recorded no commit,
     or this clone lacks it) and isn't the new side: their lines are left as the graph has them, and any
     of their code may have changed. A graph that holds the new side keeps its lines, and a change to a
-    function's code there is found by them too (a deleted last line, beside a comment, is on none)."""
+    function's code there is found by them too (a deleted last line, beside a comment, is on none).
+
+    `removed_outside` gets, by file, the first line of the old side a hunk removed that was code
+    outside every function and constant of the graph's version, an import aside (#1373): a class's
+    header deleted, its methods' lines kept under the class above."""
     from auryn.core import impact
 
     projects = impact._projects(graph)
@@ -4457,7 +4462,16 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
         # no hunks to the new side: the graph holds it, and the old side is the diff's own hunks back
         old = impact._Side(old_text.split("\n"), from_old if from_new else [h.reversed() for h in hunks], path, starts)
         new = impact._Side(lines, from_new, path, starts)
-        changes = impact._translate(hunks, old, new, (inert_lines(path, old_text), inert_lines(path, text)))
+        old_inert = inert_lines(path, old_text)
+        changes = impact._translate(hunks, old, new, (old_inert, inert_lines(path, text)))
+        if removed_outside is not None and path not in removed_outside:
+            held = [x for x in (*spans.get(path, ()), *decls.get(path, ())) if impact._project_of(x.id, projects) == pid]
+            for i in (i for h in hunks for i in range(h.start, h.start + h.count) if i not in (old_inert or ())):
+                c = old.change(i)
+                if isinstance(c, tuple) and not any(x.lo <= c[1] and x.hi >= c[0] for x in held) \
+                        and not _only_imports(old_root, renamed.get(path, path), i, i):
+                    removed_outside[path] = i
+                    break
         for of in (spans, decls):
             moved = []
             for s in of.get(path, ()):
@@ -4677,8 +4691,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     touched: set[str] = set()  # changed, by the graph's own lines
     unplaced: set[str] = set()  # those of them with no sure line on the new side
     on_a_line: set[str] = set()  # the functions a changed line of the new side is in
+    removed_outside: dict[str, int] = {}  # see _on_new_side
     if repo and sides:
-        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
+        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root,
+                                                  removed_outside)
         sel.stale_files = sorted(unknown)
         touched |= _lost_tails(changed, spans, sides, source_root, old_root, unknown)
         # which of their lines changed isn't known: all of them did, for every rule below (setup, a
@@ -5195,6 +5211,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 break
         if header_at is not None:  # the same, for the code a function's header runs at import
             at_load(path, file_spans, f"{path}:{header_at} in a function's header, run at import")
+    # code outside any function the change removed, in a hunk through a function: as the same added (#1373)
+    for path, line in sorted(removed_outside.items()):
+        if path in changed:
+            at_load(path, spans.get(path, []), f"{path}: code outside any function removed (line {line} before)")
     # tests the change removed (deleted or renamed, read above), and the functions no test runs any more
     if lost_fns:
         for fid, rids in lost_fns.items():
