@@ -1,4 +1,4 @@
-"""Project-wide pass (phase 2): turn the per-file RawFile list into graph nodes/edges, applying
+"""Project-wide pass (phase 2) -- turn the per-file RawFile list into graph nodes/edges, applying
 the cross-scope decisions a single file can't -- materializing the module tier, grouping the
 concrete definitions that share a (scope, name) under one generic Function, resolving the
 subtype hierarchy (EXTENDS), multiple-dispatch targets (DISPATCHES_ON), type references
