@@ -450,6 +450,90 @@ def test_a_js_import_names_no_python_file_and_no_unexported_symbol(graph, tmp_pa
     assert _targets(graph, "Shown") == [("Class", "Shown", "import", "import")]
 
 
+def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp_path):
+    """`./a.js` is `a.ts`, the file it is built from; `./m` may be `m.mts`; and a folder is its `index.ts`,
+    which names what the modules it re-exports from define, `mid.ts` in between included. All of them were
+    marked `not_found`. With `both.js` next to `both.ts`, the import means the file it writes."""
+    imports = {
+        "Built": ("runIt", "../src/a.js"), "Folder": ("runIt", "../src"), "Esm": ("inEsm", "../src/m"),
+        "EsmBuilt": ("inEsm", "../src/m.mjs"), "CommonBuilt": ("inCommon", "../src/c.cjs"),
+        "Both": ("twice", "../src/both.js"),
+    }
+    _ingest(graph, tmp_path, {
+        "src/a.ts": "export function runIt(): number {\n  return 1;\n}\n",
+        "src/m.mts": "export function inEsm(): number {\n  return 1;\n}\n",
+        "src/c.cts": "export function inCommon(): number {\n  return 1;\n}\n",
+        "src/mid.ts": "export { runIt } from './a';\n",
+        "src/index.ts": "export * from './mid';\n",
+        "src/both.ts": "export function twice(): number {\n  return 1;\n}\n",
+        "src/both.js": "export function twice() {\n  return 1;\n}\n",
+        **{f"docs/{doc}.md": f"# {doc}\n```ts\nimport {{ {name} }} from '{module}';\n```\n"
+           for doc, (name, module) in imports.items()},
+    })
+    assert {doc: _linked_ids(graph, doc) for doc in imports} == {
+        "Built": ["ts://demo/module/src/a.ts.func.runIt()"],
+        "Folder": ["ts://demo/module/src/a.ts.func.runIt()"],
+        "Esm": ["ts://demo/module/src/m.mts.func.inEsm()"],
+        "EsmBuilt": ["ts://demo/module/src/m.mts.func.inEsm()"],
+        "CommonBuilt": ["ts://demo/module/src/c.cts.func.inCommon()"],
+        "Both": ["ts://demo/module/src/both.js.func.twice()"],
+    }
+
+
+def _linked_ids(graph, source_name):
+    """The ids of all a document or section links to, placeholders included."""
+    return [nid for nid, in graph.query(
+        "MATCH (d {name: $n})-[r:LINKS_TO {provenance: 'docs-stitch'}]->(t) RETURN t.id ORDER BY t.id",
+        {"n": source_name}).result_set]
+
+
+def test_a_js_name_the_graph_cant_tell_about_is_not_marked(graph, tmp_path):
+    """A module's constant is no node, a module that re-exports may do so under another name, and one may export
+    what it imports: held back, not a possible stale doc. A name a module without any of these lacks is one."""
+    _ingest(graph, tmp_path, {
+        "src/a.ts": "export function runIt(): number {\n  return 1;\n}\nexport const LIMIT = 5;\n",
+        "src/index.ts": "export { runIt as start } from './a';\n",
+        "src/outside.ts": "export * from 'lodash';\n",
+        "src/via.ts": "import { runIt } from './a';\nexport { runIt };\n",
+        "docs/known.md": "# Known\n```ts\nimport { LIMIT } from '../src/a';\nimport { start } from '../src';\n"
+                         "import { debounce } from '../src/outside';\nimport { runIt } from '../src/via';\n```\n",
+        "docs/gone.md": "# Gone\n```ts\nimport { stopIt } from '../src/a';\n"
+                        "import { stopIt } from '../src/via';\n```\n",
+    })
+    assert _linked_ids(graph, "Known") == []
+    assert _held_back(graph)["kind_off"] == 4
+    assert _placeholders(graph, "Gone") == [("stopIt", "not_found", "stopIt")] * 2
+
+
+def test_a_python_modules_constant_is_not_marked(graph, tmp_path):
+    """The Python ingestor makes no node of `MAX_N = 3`, so a doc naming it by its module is no sign of a stale
+    doc, in a code span or an import. A constant of a module or a class that doesn't exist is, and so is a
+    function the module lacks."""
+    _ingest(graph, tmp_path, {
+        "app/__init__.py": "__version__ = '1'\n",
+        "app/core.py": "MAX_N = 3\n\n\nclass Config:\n    DEPTH = 1\n",
+        "docs/known.md": "# Known\n`app.core.MAX_N`, `core.MAX_N` and `app.__version__`.\n"
+                         "```python\nfrom app.core import MAX_N\n```\n",
+        "docs/gone.md": "# Gone\n`app.gone.MAX_N`, `Config.WIDTH` and `app.core.settle`.\n",
+    })
+    assert _linked_ids(graph, "Known") == []
+    assert _held_back(graph)["kind_off"] == 4
+    assert [name for name, _reason, _text in _placeholders(graph, "Gone")] == [
+        "Config.WIDTH", "app.core.settle", "app.gone.MAX_N"]
+
+
+def test_a_document_is_found_by_its_path(graph, tmp_path):
+    """`docs/setup.md` names the document, as `docs/setup.md#setup` names its section: a file name alone is
+    often shared."""
+    from auryn.core.graph_queries import find_symbol, name_search
+
+    _ingest(graph, tmp_path, {"docs/setup.md": "# Setup\n", "api/setup.md": "# Setup\n"})
+    doc = "docs://demo/doc/docs/setup.md"
+    assert [n.properties["id"] for n in find_symbol(graph, "docs/setup.md")] == [doc]
+    assert [n.properties["id"] for n in find_symbol(graph, "docs/setup.md#setup")] == [f"{doc}#setup"]
+    assert doc in [n.properties["id"] for n, _key in name_search(graph, "docs/setup.md")]
+
+
 def test_a_line_link_into_a_file_names_only_a_symbol_defined_there(graph, tmp_path):
     """`types.go` L5 is a comment, but `Post`, a method of `Ledger` defined in `ops.go`, spans lines 3-5 by
     its own numbers: the link is the file, not a method of another file."""

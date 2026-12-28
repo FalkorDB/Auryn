@@ -24,6 +24,7 @@ to exactly one section, or to the preamble before the first heading.
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 
 from auryn.ingestors.docs.mkdocs import dedent_mkdocs
@@ -34,6 +35,9 @@ from auryn.ingestors.docs.model import ParsedDoc, between, build_sections, on_li
 # follow it: `*+` keeps a long run of them from being tried both ways.
 _YAML_KEY = re.compile(r"""^("[^"]*"|'[^']*'|[\w$][\w .$-]*+)[ \t]*+:(\s|$)""")
 _YAML_LINE = re.compile(r"""^([ \t]|-(\s|$)|#|[\]}])""")
+# A value written on the lines under its key: `title: >`, `title: |-`.
+_YAML_BLOCK = re.compile(r"^[>|][-+0-9]*(\s+#.*)?$")
+_ATX_HEADING = re.compile(r"^#{1,6}(\s|$)")
 _SLUG_DROP = re.compile(r"[^\w\- ]")
 
 # The pulldown-cmark link kinds that come from `[...]` syntax (an `<https://...>` autolink names a URL).
@@ -45,6 +49,7 @@ def parse_source(data: bytes | str) -> ParsedDoc:
     import pyromark
 
     text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+    text = text.removeprefix("\ufeff")  # a byte order mark, which is no part of the first line
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     start, title = _front_matter(lines)
     parsed = [""] * start + dedent_mkdocs(lines[start:])
@@ -130,7 +135,8 @@ def _slug(text: str) -> str:
 def _front_matter(lines: list[str]) -> tuple[int, str]:
     """The index of the first line after the front matter, and its `title:`; 0 and "" when there is none.
     A block is front matter only when it reads as YAML keys: a document may open with a `---` thematic
-    break and a section, which the Markdown parser reads."""
+    break and a section, which the Markdown parser reads. After a blank line a `# ...` line is that
+    section's heading, not a YAML comment; keys alone are still front matter there, as Hugo reads them."""
     if not lines or lines[0].strip() != "---":
         return 0, ""
     for j in range(1, len(lines)):
@@ -139,14 +145,24 @@ def _front_matter(lines: list[str]) -> tuple[int, str]:
             if body and not (any(_YAML_KEY.match(line) for line in body)
                              and all(_YAML_KEY.match(line) or _YAML_LINE.match(line) for line in body)):
                 return 0, ""
-            title = ""
-            for line in lines[1:j]:
-                key = _YAML_KEY.match(line)
-                if key and key[1].strip().strip("\"'") == "title":
-                    title = line[key.end():].strip(" \t").strip("\"'")
-                    break
-            return j + 1, title
+            if not lines[1].strip() and any(_ATX_HEADING.match(line) for line in body):
+                return 0, ""
+            return j + 1, _title(lines[1:j])
     return 0, ""  # an unclosed `---` is a thematic break, not front matter
+
+
+def _title(front: list[str]) -> str:
+    """The `title:` among the lines of a front matter, "" when it has none. One written as a block (`title: >`)
+    is the indented lines under it, on one line."""
+    for k, line in enumerate(front):
+        key = _YAML_KEY.match(line)
+        if key and key[1].strip().strip("\"'") == "title":
+            value = line[key.end():].strip(" \t")
+            if _YAML_BLOCK.match(value):
+                under = itertools.takewhile(lambda text: not text.strip() or text[0] in " \t", front[k + 1:])
+                return " ".join(" ".join(under).split())
+            return value.strip("\"'")
+    return ""
 
 
 _PY_INFO = frozenset({"python", "py", "python3", "pycon", "ipython", "pyi"})
@@ -156,10 +172,30 @@ _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s
 _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
 # The start of a JS import whose `{ ... }` list may run over several lines (`import {`, `import X, {`).
 _JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
+# A string, kept, or a comment: `// ...` or `/* ... */`, which may go on in the next line.
+_JS_COMMENT = re.compile(r"""("[^"]*"|'[^']*')|//.*|/\*.*?(\*/|$)""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
 _JS_OWN_PATHS = (".", "/", "@/", "~/")
+
+
+def _uncommented(line: str, inside: bool) -> tuple[str, bool]:
+    """A line of JavaScript less its comments, and whether it ends in an open `/* ... */`. `inside`: it starts in
+    one."""
+    if inside:
+        _comment, closed, line = line.partition("*/")
+        if not closed:
+            return "", True
+    is_open = False
+
+    def kept(m: re.Match) -> str:
+        nonlocal is_open
+        is_open = m[0].startswith("/*") and not m[2]
+        return m[1] or " "
+
+    line = _JS_COMMENT.sub(kept, line)
+    return line, is_open
 
 
 def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> tuple[str, ...]:
@@ -203,16 +239,19 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     if "." in module:
                         out.setdefault(module, None)
                 continue
+            inside = False
             if script:  # one space between words: the import patterns backtrack over a long run of them
+                line, inside = _uncommented(line, False)
                 line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 listed = [line]
                 while k < len(body) and "}" not in listed[-1]:
-                    listed.append(body[k])
+                    text, inside = _uncommented(body[k], inside)
+                    listed.append(text)
                     k += 1
                 line = " ".join(listed)
                 if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
-                    line += " " + body[k]
+                    line += " " + _uncommented(body[k], inside)[0]
                     k += 1
             m = _JS_IMPORT.match(" ".join(line.split())) if script else None
             if m:

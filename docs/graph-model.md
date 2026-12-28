@@ -316,7 +316,6 @@ CALL db.labels()               // every node label present
 CALL db.relationshipTypes()    // every edge type present
 MATCH (n) RETURN labels(n)[0] AS label, count(*) ORDER BY count(*) DESC
 ```
-</content>
 
 ### Documentation (Markdown)
 
@@ -340,5 +339,6 @@ code and placeholders (`provenance: docs-stitch`); the ingestor owns the links b
 A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`, `reason: not_found`) is a name the docs
 write as code that the code does not define: a possible stale doc. It links by itself when the code
 appears. A name held back by default (a bare name or one several symbols share, which link only with
-`AURYN_DOC_LINKS=all`), a library's name and a name more than 20 symbols share link to nothing and
-leave no node; the stitch log counts them.
+`AURYN_DOC_LINKS=all`, set for every sync), a constant written with its Python or JS/TS module, a
+library's name and a name more than 20 symbols share link to nothing and leave no node; the stitch log
+counts them.

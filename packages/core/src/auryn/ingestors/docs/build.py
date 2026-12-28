@@ -30,6 +30,7 @@ def build_graph(files: list[tuple[str, ParsedDoc]], proj_id: str,
         yield GraphNode("Document", {"id": fid}, {
             "path": rel_path,
             "name": posixpath.basename(rel_path),
+            "qualified_name": rel_path,
             "title": parsed.title,
             "doc": parsed.preamble,
             "doc_line": parsed.preamble_line,

@@ -77,14 +77,22 @@ Matching rules:
 - A qualified name (`Ledger.post`) matches the symbol whose qualified name or container chain ends
   with it; fields, properties and enum members match only this way.
 - A lower-case owner is read as a variable of that type: `request.form` → `Request.form`.
-- Exported constants (Go feature gates, `MAX_RETRIES`) match bare names; so do C and C++ macros
-  (`` `MAX_PATH` ``). A bare name that only a field, a module or an unexported constant has is held
-  back (`kind_off`), not `not_found`: the code exists.
+- Exported constants match bare names where the language's ingestor records them (Go feature gates, a
+  Rust `MAX_RETRIES`); so do C and C++ macros (`` `MAX_PATH` ``). A bare name that only a field, a
+  module or an unexported constant has is held back (`kind_off`), not `not_found`: the code exists.
+- The Python and TypeScript ingestors make no node of a module's constant, so nothing links to one. A
+  name in capitals (or `__version__`) under a Python module of the project (`app.core.MAX_RETRIES`,
+  `from app.core import MAX_RETRIES`), or one imported from a JS/TS module that has a value of that
+  name, is held back too.
 - An import matches by its full path. When that names nothing and its top module is one of the
   project's own packages, it falls back to its last name, but only to a symbol inside the module it
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
   elsewhere in the project, and `from typing import get_origin` never finds the project's own
   `get_origin` just because the project also has a `typing` module.
+- A JS/TS import names its symbol in the module it imports from, found as TypeScript finds it
+  (`./store.js` is `store.ts`, `./ui` may be `ui/index.ts`), or in one that module re-exports from.
+  The graph keeps which modules a module re-exports from, not the names, so a name a re-exporting
+  module seems to lack is held back, not `not_found`.
 - A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line. A range
   (`#L40-L52`) mentions the innermost symbol holding all of it, or the file when no one symbol does.
   The line of a macro, a constant or a field mentions that one where the graph has its lines and its
@@ -99,7 +107,9 @@ Two kinds of mention point at the wrong symbol too often to link by default:
 - **a name several symbols share**.
 
 They link to nothing and leave no node (`kind_off` in the stitch log); `AURYN_DOC_LINKS=all` links
-them as the table above says. The rest link when they match one symbol: paths and links to code files, qualified names, a variable's member
+them as the table above says. Like `AURYN_DOC_COPIES` below, it must be set for every sync, a git hook's
+and the MCP server's included (in your shell profile, say, not for one command): each sync builds the layer
+its own settings ask for, so one without it takes those links away again. The rest link when they match one symbol: paths and links to code files, qualified names, a variable's member
 and imports.
 
 The cut is measured, not guessed. Blind judges (who saw the passage and the linked code, never the
@@ -125,7 +135,8 @@ translations name the same code as the main docs, so they only repeat links, in 
 does not search in. A doc under a folder named with a non-English locale code (`docs/de/`, `zh-CN/`,
 `pt_BR/`), or whose file name ends in one (`README.zh-CN.md`, `index.fr.md`), is left out. The path
 alone decides, so a doc's status changes only when its path does. English and version folders
-(`versioned_docs/version-1.2/`) are read. `AURYN_DOC_COPIES=keep` reads every translation too.
+(`versioned_docs/version-1.2/`) are read. `AURYN_DOC_COPIES=keep` reads every translation too, while it
+is set: a later sync without it leaves them out again.
 
 ### Sync with git
 
@@ -140,7 +151,8 @@ alone decides, so a doc's status changes only when its path does. English and ve
   writes. The docs step records every path a sync changed, code too, on the docs `Project`. The
   stitch then reads the changed docs, plus the docs whose list holds a changed file, a changed file's
   name, or a name a changed file now defines, the packages it is in included. So a symbol added, removed
-  or renamed re-reads only the docs that name it or code beside it.
+  or renamed re-reads only the docs that name it or code beside it. A doc with a JS/TS import from a relative
+  path is read again when any JS/TS file changes: a module in between can decide what the import names.
 - It reads every doc again when the changed paths aren't known (a first sync, a full docs pass) or are
   more than 1,000, when a language was added (no path changes) or its sync didn't finish (its code may be
   anywhere), or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
@@ -188,7 +200,9 @@ No new tool. With main's tool set:
   of four or more nested packages one commit opens, in Kotlin, C# and PHP: the walk up from a symbol
   takes three levels.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
-  visible.
+  visible. Some marks are wrong: a bare constant of a Python or TypeScript module (`MAX_RETRIES` alone, with
+  no module to tell it by) and a Python module's variable in lower case (`from app.main import app`) are
+  marked too, as those ingestors record neither.
 - Projects in a shared graph may be named under one another (`app`, `app/library`), with one limit: a
   project named `app/doc` can't share a graph with `app`. Both own the ids under `docs://app/doc/`, so
   a full ingest of `app/doc` removes the docs of `app`. The same holds for code on main (`app/module`

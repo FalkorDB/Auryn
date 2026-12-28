@@ -84,6 +84,31 @@ def test_front_matter_title_is_read_however_its_key_is_written(line):
     assert parse_source(f"---\nsubtitle: No\n{line}\n---\n# Body\n").title == "Guide"
 
 
+def test_after_a_blank_line_a_heading_is_no_yaml_comment():
+    # Regression: `## Install` passed for a comment and `Note:` for a key, so the section was dropped.
+    doc = parse_source("---\n\n## Install\n\nNote: run `install_all`.\n\n---\n\n## Next\n")
+    assert [(s.title, s.code_spans) for s in doc.sections] == [("Install", ("install_all",)), ("Next", ())]
+    # Keys alone are front matter there too: Hugo reads them, and sites open their pages this way.
+    doc = parse_source('---\n\ntitle: "Tasks"\nweight: 6\n\n---\n\n# Body\n')
+    assert doc.title == "Tasks" and [s.title for s in doc.sections] == ["Body"]
+
+
+@pytest.mark.parametrize("value", [">", "|", ">-", "|2-", "> # folded"])
+def test_a_title_written_as_a_block_is_the_lines_under_it(value):
+    # Regression: the title was the indicator (`>`), and the first heading was not taken instead.
+    assert parse_source(f"---\ntitle: {value}\n  Big\n\n  guide\ntags: a\n---\n# Body\n").title == "Big guide"
+    assert parse_source(f"---\ntitle: {value}\ntags: a\n---\n# Body\n").title == "Body"
+
+
+@pytest.mark.parametrize("read", [lambda text: ("\ufeff" + text).encode(), lambda text: "\ufeff" + text])
+def test_a_byte_order_mark_is_no_part_of_the_first_line(read):
+    # Regression: the first heading was lost, and front matter became a section of its own.
+    doc = parse_source(read("# Setup\ntext\n"))
+    assert doc.title == "Setup" and [(s.title, s.line_start) for s in doc.sections] == [("Setup", 1)]
+    doc = parse_source(read("---\ntitle: Guide\n---\n# Body\n"))
+    assert doc.title == "Guide" and [s.title for s in doc.sections] == ["Body"]
+
+
 def test_title_falls_back_to_first_h1():
     assert parse_source("intro\n\n## Two\n# One\n").title == "One"
 
@@ -226,6 +251,27 @@ def test_a_js_import_over_several_lines_names_each_of_its_names():
     )
     (s,) = doc.sections
     assert s.imports == ("./store::Store", "./store::save", "./rows::Row")
+
+
+def test_comments_in_a_js_import_hide_none_of_its_names():
+    # Regression: the lines were joined with their comments, and only `A` and `D` were read.
+    doc = parse_source(
+        "# Usage\n"
+        "```js\n"
+        "import {\n"
+        "  A, // the } first\n"
+        "  B, /* } and\n"
+        "  more */ C /* c */,\n"
+        "  D\n"
+        "} // from here\n"
+        "  from './x//y' // done\n"
+        "import { E /* e */ } from './e';\n"
+        "```\n"
+    )
+    assert doc.sections[0].imports == ("./x//y::A", "./x//y::B", "./x//y::C", "./x//y::D", "./e::E")
+    # `/*` outside an import is no comment to read on from: a glob in an example with no language.
+    doc = parse_source("# Usage\n```\nrm -rf build/*\nimport { A } from './x'\n```\n")
+    assert doc.sections[0].imports == ("./x::A",)
 
 
 def test_a_js_import_from_a_package_names_none_of_the_projects_code():

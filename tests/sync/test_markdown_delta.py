@@ -292,6 +292,51 @@ def test_the_stitch_equals_a_full_recompute_across_code_changes(falkordb_connect
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache2", walk, project="demo", label="stitch, all kinds")
 
 
+def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_connection, tmp_path, monkeypatch):
+    """The names held back or found through another module follow it: a module between a barrel and the symbol
+    goes and comes back, a module with only a constant is added, in TypeScript and in Python, and a name two
+    files share becomes one file's."""
+    from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
+
+    def example(line):
+        return f"```ts\n{line}\n```\n"
+
+    repo = GitRepo.init(tmp_path / "repo")
+    refs = [repo.write({
+        "src/a.ts": "export function runIt(): number {\n  return 1;\n}\n",
+        "src/mid.ts": "export * from './a';\n",
+        "src/index.ts": "export * from './mid';\n",
+        "app/__init__.py": "",
+        "app/core.py": "MAX_N = 3\n\n\ndef settle_it():\n    return 1\n",
+        "app/other.py": "def settle_it():\n    return 2\n",
+        "docs/barrel.md": example("import { runIt } from '../src';"),
+        "docs/late.md": example("import { LIMIT } from '../src/late';"),
+        "docs/names.md": "`app.core.MAX_N` and `app.late.MAX_M`.\n",
+        "docs/shared.md": "Call `settle_it()`.\n",
+    }).commit("base")]
+    refs.append(repo.rm("src/mid.ts").rm("app/other.py").commit("the module between goes, and one settle_it"))
+    refs.append(repo.write({"src/late.ts": "export const LIMIT = 5;\n", "app/late.py": "MAX_M = 1\n"}).commit(
+        "a module with only a constant, in each language"))
+    refs.append(repo.write({"src/mid.ts": "export { runIt as go } from './a';\n"}).rm("app/core.py").commit(
+        "the module between comes back, and the constant's goes"))
+    marks = {}
+
+    def check(graph, ref):
+        marks[ref] = [n for n, in graph.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set]
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[1], refs[0]], project="demo",
+                    label="held back", check_hop=check)
+    assert [marks[ref] for ref in refs] == [
+        ["LIMIT", "app.late.MAX_M"],
+        ["LIMIT", "app.late.MAX_M", "runIt"],
+        ["runIt"],
+        ["app.core.MAX_N", "settle_it"],
+    ]
+    monkeypatch.setenv(ALL_LINKS_ENV, "all")  # `settle_it` links: its count goes with the second file
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache2", [refs[0], refs[1], refs[0]], project="demo",
+                    label="held back, all kinds")
+
+
 def test_the_stitch_reads_only_the_documents_a_change_reaches(falkordb_connection, tmp_path):
     repo, refs = _code_repo(tmp_path)
     g = fresh_graph(falkordb_connection, "stitch_reads")

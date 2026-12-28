@@ -96,7 +96,8 @@ All notable changes to Auryn are documented here. The format is based on
     from, never to a same-named one elsewhere (`from typing import get_origin` is not the project's
     own `get_origin`). On six repos not used to build this rule, 121 of 121 import links were right.
   - Translated docs, under a folder or with a file name ending in a non-English locale code
-    (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them.
+    (`docs/zh-CN/`, `README.ja.md`), are left out. `AURYN_DOC_COPIES=keep` reads them. It and
+    `AURYN_DOC_LINKS` must be set for every sync, a git hook's included.
   - Incremental: a commit re-reads the docs it changed and the docs that link into them. The stitch
     re-links only the docs the commit reaches (a doc that names a changed file's code, or a name the
     commit added), and writes only the edges and placeholders that changed. A commit that changes no
@@ -105,7 +106,8 @@ All notable changes to Auryn are documented here. The format is based on
     the code and docs a section points at (`out`).
   - A heading named like a symbol (`## Ledger`, `### Ledger.post`) never hides it: `related`,
     `path_between` and `ask` take the code, and `locate` lists code first. A name only a heading has
-    finds its section, and so does the section's own name (`docs/setup.md#install`).
+    finds its section, and so does the section's own name (`docs/setup.md#install`). A doc is found by
+    its path (`docs/setup.md`).
 
 ### Fixed
 - **Deleting a symbol no longer drops the calls to it from a project whose name continues this one's.** With `app` and `app.copy` (or `app/lib`) in one graph, a resync of `app` took the other project's callers for its own, so their `CALLS` edges went with the deleted symbol. They now go back to an `extern://` placeholder, as any other project's do.

@@ -31,8 +31,10 @@ MACRO_LABELS = ("Macro",)
 CONTAINER_LABELS = ("Module", "Package", "Namespace")
 # Members of a type, matched by qualified name only (`Route.name`, `request.form`): a bare `name` is a word.
 MEMBER_LABELS = ("Field", "Property", "EnumMember")
-# Constants: a member when qualified (`Config.DEFAULT`); bare, only an exported one -- a Go package-level
-# `BestEffortFIFO` or feature gate, a Python `MAX_RETRIES` -- not an unexported `nominalQuota` flag name.
+# Constants, where the ingestor makes them nodes (Go, Rust, Ruby, PHP): a member when qualified
+# (`Config.DEFAULT`); bare, only an exported one -- a Go package-level `BestEffortFIFO` or feature gate, a Rust
+# `MAX_RETRIES` -- not an unexported `nominalQuota` flag name. A Python or TypeScript module's constant is no
+# node: nothing links to it, and the stitch holds its name back when it knows the module (stitch._reconcile).
 CONST_LABELS = ("Const",)
 # Scopes rather than symbols: a walk down from a file must not pass through one (a Go/Rust/Java file
 # DEFINES its package, and the package HAS_FUNCTION every function of every file in it), and a symbol
@@ -238,10 +240,9 @@ def symbol_keys(pool: list[Candidate], containers: Containers) -> tuple[list[Can
 
 def edge(label: str, did: str, target: tuple[str, str], via: str, how: str, text: str,
          candidates: int | None = None) -> GraphEdge:
-    """A LINKS_TO edge of the stitch's layer, from a document or section to a target."""
-    props = {"provenance": PROVENANCE, "via": via, "resolution": how, "text": text}
-    if candidates is not None:
-        props["candidates"] = candidates
+    """A LINKS_TO edge of the stitch's layer, from a document or section to a target. `candidates` is always
+    set: a write adds to the edge's properties, and only None takes away the count of a name now one symbol's."""
+    props = {"provenance": PROVENANCE, "via": via, "resolution": how, "text": text, "candidates": candidates}
     return GraphEdge("LINKS_TO", label, {"id": did}, target[0], {"id": target[1]}, props)
 
 
