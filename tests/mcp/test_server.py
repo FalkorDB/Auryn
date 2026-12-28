@@ -776,6 +776,25 @@ def test_ingest_repository_refuses_remotes_outside_the_policy(falkordb_connectio
     assert not (tmp_path / "cache" / "repos").exists() or not any((tmp_path / "cache" / "repos").iterdir())
 
 
+def test_ingest_repository_names_the_opt_in_for_an_internal_git_server(falkordb_connection, graph, tmp_path,
+                                                                     monkeypatch):
+    """A clone from a company's own git server (a private address) fails saying how to allow it."""
+    import socket
+
+    from auryn.core import remote_guard
+
+    monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv(remote_guard.ALLOW_PRIVATE_ENV, raising=False)
+    monkeypatch.setattr(remote_guard.socket, "getaddrinfo", lambda host, port, *a, **k: (
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.2.3", port))]))
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    result = _call_tool(server, "ingest_repository", {"repo_uri": "https://git.corp.example/team/repo.git"})
+
+    assert result.is_error is True
+    assert "AURYN_GIT_ALLOW_PRIVATE_HOSTS=1" in str(result.content)
+
+
 def _make_mixed_dir(root):
     """A plain directory (no git) spanning two ingestable languages."""
     (root / "src").mkdir(parents=True)

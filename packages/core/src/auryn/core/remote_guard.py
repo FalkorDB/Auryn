@@ -10,18 +10,25 @@ Inside :func:`enforced`, every network operation of a :class:`~auryn.core.git_so
   endpoint), shared, reserved and multicast addresses are refused. `AURYN_GIT_ALLOW_PRIVATE_HOSTS=1`
   lifts the refusal for private and loopback addresses (a company's own git server), never for
   link-local ones;
-* a `url.<base>.insteadOf` rule in git's config can't swap the remote: the rewritten URL is checked too;
+* a `url.<base>.insteadOf` rule in git's config can't swap the remote: the rewritten URL is checked too,
+  and when git can't say what it rewrites the URL to, the remote is refused;
+* a host name that isn't ASCII is checked and pinned in its IDNA (`xn--`) form, the name curl looks up;
 * git then connects to the address that was checked (`http.curloptResolve` for HTTPS, `HostName` for
   SSH with the host's key still checked under its name), so a name that resolves differently a moment
   later can't move it; through no proxy, which would resolve the name itself; following no redirect
   (`http.followRedirects=false`); and speaking no other protocol, a submodule's or a redirect's
-  included (`GIT_ALLOW_PROTOCOL`).
+  included (`GIT_ALLOW_PROTOCOL`). The HTTPS pin is passed as environment configuration, which git
+  reads from 2.31 on: an older git would ignore it, so an `https://` remote is refused there (an SSH
+  remote's pin is in its ssh command, which every git honours).
+
+A per-URL `http.<url>.curloptResolve` in the user's own git config is the user's choice and is left as is.
 
 Outside :func:`enforced` (the CLI) nothing changes: the user's own command reaches what it names.
 """
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import os
 import re
@@ -113,6 +120,10 @@ def assess(uri: object) -> tuple[str, str, int, str] | str:
     scheme, host, port = split
     if not host or host.startswith("-"):
         return "the remote names no host"
+    ascii_host = _ascii_host(host)
+    if ascii_host is None:
+        return f"{host!r} has no single IDNA form: write it as its xn-- name"
+    host = ascii_host
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError):
@@ -128,6 +139,24 @@ def assess(uri: object) -> tuple[str, str, int, str] | str:
     if not addresses:
         return f"couldn't resolve {host!r}"
     return scheme, host, port, str(addresses[0])
+
+
+# the characters IDNA 2003 (Python's codec) and IDNA 2008 (libidn2, which curl uses) map differently
+_IDNA_DEVIATIONS = frozenset("\u00df\u03c2\u200c\u200d")
+
+
+def _ascii_host(host: str) -> str | None:
+    """`host` as the resolver and curl see it: a name that isn't ASCII in its IDNA (`xn--`) form, so
+    what's checked is what curl looks up and what the pin names. None when the two IDNA versions
+    would give it different forms (or none)."""
+    if host.isascii():
+        return host
+    if _IDNA_DEVIATIONS.intersection(host):
+        return None
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
 
 
 def refusal(uri: object) -> str | None:
@@ -148,8 +177,23 @@ def _git_out(args: list[str], cwd: str | None) -> str | None:
 def _effective_url(uri: str, repo_dir: str | None) -> str:
     """The URL git really connects to for `uri`, in the configuration the operation runs with (the
     cached repository's own, when there is one): a `url.<base>.insteadOf` rule rewrites it, and
-    `git ls-remote --get-url` applies the rules without connecting."""
-    return _git_out(["ls-remote", "--get-url", uri], repo_dir) or uri
+    `git ls-remote --get-url` applies the rules without connecting. When git can't tell (it failed or
+    timed out), the remote is refused: the operation itself might still rewrite it."""
+    effective = _git_out(["ls-remote", "--get-url", uri], repo_dir)
+    if not effective:
+        raise RemoteRefused("couldn't tell which URL git's config sends this remote to "
+                            "(`git ls-remote --get-url` failed or timed out)")
+    return effective
+
+
+_PIN_MIN_GIT = (2, 31)  # GIT_CONFIG_COUNT/KEY/VALUE: older gits ignore configuration in the environment
+
+
+@functools.lru_cache(maxsize=1)
+def _git_version() -> tuple[int, int] | None:
+    """(major, minor) of the git on PATH, or None when it can't be told."""
+    m = re.search(r"(\d+)\.(\d+)", _git_out(["--version"], None) or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 _OPENSSH = re.compile(r"(?:^|[\\/])ssh(?:\.exe)?$", re.IGNORECASE)
@@ -166,11 +210,34 @@ def _ssh_command(address: str, host: str, repo_dir: str | None) -> str:
         argv = shlex.split(command)  # git runs it through a POSIX shell, Git for Windows' too
     except ValueError:
         argv = []
-    if not argv or not _OPENSSH.search(argv[0]):
+    first, rest = _split_first_word(command)
+    program = os.path.expanduser(os.path.expandvars(argv[0])) if argv else ""
+    if not argv or not _OPENSSH.search(program) or re.search(r"[$`]", program):
         raise RemoteRefused("an ssh remote needs OpenSSH here: the configured ssh command can't be pinned")
     pin = ["-o", f"HostName={address}", "-o", f"HostKeyAlias={host}", "-o", "ProxyCommand=none",
            "-o", "ProxyJump=none"]
-    return " ".join(shlex.quote(a) for a in [argv[0], *pin, *argv[1:]])
+    # the command's own words stay as written, so the shell still expands `$HOME`, `~` and the like
+    return " ".join([first, *(shlex.quote(a) for a in pin)]) + rest
+
+
+def _split_first_word(command: str) -> tuple[str, str]:
+    """`command`'s first shell word as written, and the rest of it as written (with its leading space)."""
+    start = i = len(command) - len(command.lstrip())
+    quote = None
+    while i < len(command):
+        c = command[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c.isspace():
+            break
+        i += 1
+    return command[start:i], command[i:]
 
 
 def git_env(uri: str, repo_dir: str | None = None, remote: str | None = None) -> dict[str, str]:
@@ -193,6 +260,11 @@ def git_env(uri: str, repo_dir: str | None = None, remote: str | None = None) ->
         if isinstance(verdict, str):
             raise RemoteRefused(f"git's config rewrites the remote, and {verdict}")
     scheme, host, port, address = verdict
+    if scheme == "https" and (_git_version() or (0, 0)) < _PIN_MIN_GIT:
+        found = ".".join(map(str, _git_version() or ())) or "an unknown version"
+        raise RemoteRefused(f"an https:// remote needs git {'.'.join(map(str, _PIN_MIN_GIT))} or newer here "
+                            f"(found {found}): an older git ignores the address pin; use an ssh:// remote "
+                            "or upgrade git")
     config = [("protocol.allow", "never"), ("protocol.https.allow", "always"), ("protocol.ssh.allow", "always")]
     for scope in ("http", f"http.{effective}"):
         config += [(f"{scope}.followRedirects", "false"), (f"{scope}.proxy", "")]
@@ -201,7 +273,9 @@ def git_env(uri: str, repo_dir: str | None = None, remote: str | None = None) ->
         pinned = f"[{address}]" if ":" in address else address
         config.append(("http.curloptResolve", f"{host}:{port}:{pinned}"))
     else:
-        env["GIT_SSH_COMMAND"] = _ssh_command(address, host, repo_dir)
+        written = _split(effective)  # ssh resolves no name here (HostName is pinned): its key goes by the name as written
+        alias = written[1] if isinstance(written, tuple) and written[1] else host
+        env["GIT_SSH_COMMAND"] = _ssh_command(address, alias, repo_dir)
         env["GIT_SSH_VARIANT"] = "ssh"
     try:
         inherited = int(os.environ.get("GIT_CONFIG_COUNT", "0"))

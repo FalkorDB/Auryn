@@ -162,7 +162,7 @@ def test_ssh_is_pinned_to_the_checked_address_and_no_proxy_is_used(dns, monkeypa
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i ~/.ssh/k -o HostName=127.0.0.1")
     with remote_guard.enforced():
         own = remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
-    assert own.startswith("ssh -o HostName=140.82.112.3 ") and own.endswith("-i '~/.ssh/k' -o HostName=127.0.0.1")
+    assert own.startswith("ssh -o HostName=140.82.112.3 ") and own.endswith(" -i ~/.ssh/k -o HostName=127.0.0.1")
     monkeypatch.setenv("GIT_SSH_COMMAND", "plink -batch")  # can't be pinned: refused
     with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="OpenSSH"):
         remote_guard.git_env("git@github.com:a/b.git")
@@ -206,3 +206,75 @@ def test_an_insteadof_rewrite_is_checked_and_pinned_too(dns, monkeypatch, tmp_pa
     with remote_guard.enforced():
         env = remote_guard.git_env("https://github.com/a/b.git")
     assert "mirror.example:443:151.101.1.1" in env.values()
+
+
+def test_the_ssh_command_still_expands_its_environment_variables(dns, monkeypatch, tmp_path):
+    """`ssh -i "$KEYS/k"` reaches ssh with the variable expanded, as git's shell does without the guard;
+    the pin goes in front of the command's own words, which stay as written."""
+    fake = tmp_path / "bin" / "ssh"  # an OpenSSH stand-in: records its arguments, then fails the connection
+    fake.parent.mkdir()
+    seen = tmp_path / "args.txt"
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{seen.as_posix()}"\nexit 1\n', newline="\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("AURYN_TEST_KEYS", (tmp_path / "keys").as_posix())
+    monkeypatch.setenv("GIT_SSH_COMMAND", f'"{fake.as_posix()}" -i "$AURYN_TEST_KEYS/k"')
+    with remote_guard.enforced():
+        env = remote_guard.git_env("ssh://git@github.com/a/b.git")
+    subprocess.run(["git", "ls-remote", "ssh://git@github.com/a/b.git"], env={**os.environ, **env},
+                   capture_output=True, text=True, timeout=60, check=False)
+    args = seen.read_text().splitlines()
+    assert args[:2] == ["-o", "HostName=140.82.112.3"]
+    assert args[args.index("-i") + 1] == (tmp_path / "keys").as_posix() + "/k"
+
+
+def test_a_rewrite_check_that_fails_or_times_out_refuses_the_remote(dns, monkeypatch):
+    """When `git ls-remote --get-url` can't say where git's config sends the URL, the clone might still
+    be rewritten to an unchecked host: refused, not pinned to the URL as asked."""
+    real = subprocess.run
+
+    def timing_out(args, *a, **k):
+        if args[:3] == ["git", "ls-remote", "--get-url"]:
+            raise subprocess.TimeoutExpired(args, 10)
+        return real(args, *a, **k)
+
+    monkeypatch.setattr(remote_guard.subprocess, "run", timing_out)
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="couldn't tell which URL"):
+        remote_guard.git_env("https://github.com/a/b.git")
+    monkeypatch.setattr(remote_guard, "_git_out", lambda args, cwd: None)  # git failed outright
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="couldn't tell which URL"):
+        remote_guard.git_env("ssh://git@github.com/a/b.git")
+
+
+def test_a_host_name_that_isnt_ascii_is_checked_and_pinned_in_its_idna_form(dns):
+    """curl looks the name up as `xn--...`: that's the name resolved here and the one the pin names."""
+    dns["xn--bcher-kva.example"] = ["151.101.1.1"]
+    with remote_guard.enforced():
+        env = remote_guard.git_env("https://b\u00fccher.example/a.git")
+    config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+    assert config["http.curloptResolve"] == "xn--bcher-kva.example:443:151.101.1.1"
+    dns["xn--intrn-dsa.example"] = ["10.0.0.7"]  # the IDNA name resolves privately: refused
+    assert "resolves to a private" in remote_guard.refusal("https://int\u00e9rn.example/a.git")
+    # a name the two IDNA versions write differently (sharp s) can't be pinned for sure: refused
+    assert "IDNA" in remote_guard.refusal("https://stra\u00dfe.example/a.git")
+
+
+def test_an_https_remote_needs_a_git_that_reads_the_pin(dns, monkeypatch):
+    """git before 2.31 ignores configuration in the environment, the address pin included: an https
+    remote is refused there; ssh's pin is in its command, which every git honours."""
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.setattr(remote_guard, "_git_version", lambda: (2, 30))
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match=r"git 2\.31 or newer.*found 2\.30"):
+        remote_guard.git_env("https://github.com/a/b.git")
+    with remote_guard.enforced():
+        assert "HostName=140.82.112.3" in remote_guard.git_env("git@github.com:a/b.git")["GIT_SSH_COMMAND"]
+    monkeypatch.setattr(remote_guard, "_git_version", lambda: None)  # can't tell: refused too
+    with remote_guard.enforced(), pytest.raises(remote_guard.RemoteRefused, match="unknown version"):
+        remote_guard.git_env("https://github.com/a/b.git")
+
+
+def test_an_internal_git_server_is_refused_with_the_opt_in_named(dns, monkeypatch):
+    dns["git.corp.example"] = ["10.1.2.3"]
+    why = remote_guard.refusal("https://git.corp.example/team/repo.git")
+    assert f"{remote_guard.ALLOW_PRIVATE_ENV}=1" in why
+    monkeypatch.setenv(remote_guard.ALLOW_PRIVATE_ENV, "1")
+    assert remote_guard.refusal("https://git.corp.example/team/repo.git") is None
