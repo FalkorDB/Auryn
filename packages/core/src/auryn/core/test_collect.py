@@ -2466,7 +2466,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
     """The test classes of every application, by runner id, those to run (`want`), and those `sliced`:
     classes the runner's `query` lists some tests of, not all (another runner may run the rest)."""
     listed: dict[str, set[str]] = {}            # runner id -> the methods listed under it
-    every: dict[str, set[str]] = {}             # with a query: runner id -> every method the project lists
+    sliced: set[str] = set()                    # with a query: classes it lists part of, in some application
     work: list[tuple[int, str, str, frozenset]] = []  # (app, class, runner id, the methods it lists)
     unplaced: list[str] = []
     unnamed: list[str] = []  # tests listed without their class (a DisplayName)
@@ -2481,6 +2481,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
                              f"runner's `query`: put that filter in the query instead")
         res = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod", *query],
                   os.path.dirname(app.path), env, r.timeout)
+        before = len(unnamed)
         classes = dotnet_tools.parse_listing(res.stdout, unnamed)
         if r.query:  # a class in no namespace is queried by `*`: no other class may answer to its name
             names = Counter(c.split("+", 1)[0].rpartition(".")[2] + c.partition("+")[1] + c.partition("+")[2]
@@ -2493,15 +2494,20 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
         if res.returncode != 0 and not (res.returncode == _MTP_ZERO_TESTS and not classes):
             raise ValueError(f"{app.project}: --list-tests exited with code {res.returncode}: {_tail(res.stdout + res.stderr)}")
         near = posixpath.normpath(posixpath.join(r.root, posixpath.dirname(app.project)))
-        if r.query and classes:  # the project's whole list: which classes the query cuts in two
+        if r.query and classes:  # the application's whole list: which classes the query cuts in two
             whole = _sh([dotnet, "exec", app.path, "--list-tests", "--method-display", "classAndMethod"],
                         os.path.dirname(app.path), env, r.timeout)
             if whole.returncode != 0:
                 raise ValueError(f"{app.project}: --list-tests exited with code {whole.returncode}: "
                                  f"{_tail(whole.stdout + whole.stderr)}")
-            for cls, methods in dotnet_tools.parse_listing(whole.stdout).items():
-                if cls in classes and (rid := dotnet_tools.test_id(index, cls, near)):
-                    every.setdefault(rid, set()).update(methods)
+            unnamed_all: list[str] = []
+            every = dotnet_tools.parse_listing(whole.stdout, unnamed_all)
+            # a test the query left out that has no class of its own (a DisplayName): any class may be cut
+            blind = len(unnamed_all) > len(unnamed) - before
+            for cls, methods in classes.items():
+                if blind or every.get(cls, set()) - methods:
+                    if rid := dotnet_tools.test_id(index, cls, near):
+                        sliced.add(rid)
         for cls, methods in sorted(classes.items()):
             rid = dotnet_tools.test_id(index, cls, near)
             if rid is None:
@@ -2517,7 +2523,7 @@ def _dotnet_list(r: Runner, out: Collected, apps, index, dotnet: str, env: dict,
         raise ValueError(f"{len(unplaced)} test classes whose source file wasn't found (a generated class?), "
                          f"e.g. {unplaced[0]}")
     out.listed += sorted(listed)
-    return listed, work, frozenset(rid for rid, methods in every.items() if methods - listed[rid])
+    return listed, work, frozenset(sliced)
 
 
 @functools.lru_cache(maxsize=2)

@@ -583,6 +583,9 @@ def _merge(a: _Decl | None, b: _Decl) -> _Decl:
     return _Decl(test=a.test or b.test, conditional=True, attributed=True)
 
 
+UNNAMED = "display name: "  # the key of a test reported by a display name without its class
+
+
 def read_junit(path: str) -> Outcomes | None:
     """A JUnit XML report's methods by outcome (xUnit's --report-xunit-junit)."""
     out = Outcomes(set(), set(), set(), 0.0)
@@ -594,10 +597,8 @@ def read_junit(path: str) -> Outcomes | None:
         name = case.get("name") or ""
         got = test_name(name, case.get("classname"))
         # a test named by a display name without its class (only this class runs): by that name, so
-        # that its skip or failure counts
-        method = got[1] if got else name.split("(", 1)[0].strip() or name
-        if not method:
-            continue
+        # that its skip or failure counts; marked, so that no method's static skip excuses it
+        method = got[1] if got else f"{UNNAMED}{name.split('(', 1)[0].strip() or name}"
         try:
             out.secs += float(case.get("time") or 0)
         except ValueError:

@@ -2395,7 +2395,7 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
                       '<testcase classname="N.ATest" name="adds two numbers" time="0"><skipped message="R"/>'
                       '</testcase></testsuite></testsuites>')
     got = dotnet_tools.read_junit(str(report))
-    assert (got.ran, got.skipped) == ({"One"}, {"adds two numbers"})
+    assert (got.ran, got.skipped) == ({"One"}, {dotnet_tools.UNNAMED + "adds two numbers"})
 
 
 def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):
