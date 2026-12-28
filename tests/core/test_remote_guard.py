@@ -256,6 +256,8 @@ def test_a_host_name_that_isnt_ascii_is_checked_and_pinned_in_its_idna_form(dns)
     assert "resolves to a private" in remote_guard.refusal("https://int\u00e9rn.example/a.git")
     # a name the two IDNA versions write differently (sharp s) can't be pinned for sure: refused
     assert "IDNA" in remote_guard.refusal("https://stra\u00dfe.example/a.git")
+    # one that Unicode 3.2 (Python's codec) and today's Unicode normalize differently: refused too
+    assert "IDNA" in remote_guard.refusal("https://\U0002f868.example/a.git")
 
 
 def test_an_https_remote_needs_a_git_that_reads_the_pin(dns, monkeypatch):

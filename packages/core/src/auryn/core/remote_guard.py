@@ -34,6 +34,7 @@ import re
 import shlex
 import socket
 import subprocess
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -151,6 +152,10 @@ def _ascii_host(host: str) -> str | None:
     if host.isascii():
         return host
     if _IDNA_DEVIATIONS.intersection(host):
+        return None
+    # Python's codec normalizes with Unicode 3.2, curl with today's Unicode: a name the two normalize
+    # differently could be looked up under another name than the one checked
+    if unicodedata.ucd_3_2_0.normalize("NFKC", host) != unicodedata.normalize("NFKC", host):
         return None
     try:
         return host.encode("idna").decode("ascii").lower()
