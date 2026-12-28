@@ -63,6 +63,7 @@ jobs:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
       pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
+      id-token: write         # telemetry: an OIDC token proves the repository and run (this job only)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -141,7 +142,7 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
+        uses: FalkorDB/auryn-test-impact@ec19e878dd50240cf4a39c0ab5d1232835fd6e8e  # v1.14.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
@@ -149,6 +150,8 @@ jobs:
           auryn-version: 1.13.0  # bumped deliberately, with the plugin's pin
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
+          telemetry: dashboard   # opt-in (beta): the selection's numbers, never source or names
+          telemetry-public: true # listed on https://tia-telemetry.falkordb.com
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
           runners: ${{ (steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure') && 'pytest' || '' }}
 
