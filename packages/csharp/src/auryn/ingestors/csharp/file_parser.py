@@ -17,6 +17,8 @@ knowledge -- see grammar.py's docstring for why this parser was chosen.
 
 from __future__ import annotations
 
+import re
+from collections import deque
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
@@ -50,31 +52,131 @@ def parse_file(path: str) -> RawFile:
 
 
 def parse_source(source: bytes, path_label: str) -> RawFile:
-    tree = new_parser().parse(source)
+    """What the file declares in every branch of its `#if`s. The grammar reads a group's first branch and
+    skips the others, so a file with an `#else` or `#elif` is read again for them. A later reading gives only
+    the declarations whose text wasn't at that place before, as further parts of their types (as a `partial`
+    type has several): each keeps the usings, type parameters and field types of its own branch."""
+    root = new_parser().parse(source).root_node
+    seen: dict = {}
+    raw_file = _read_file(root, source, path_label, seen)
+    parsed, reading = not root.has_error, 0
+    while (next_branches := _with_next_branches(source, root)) is not None:
+        source, reading = next_branches, reading + 1
+        root = new_parser().parse(source).root_node
+        if parsed and root.has_error:
+            continue  # branches that don't go together, such as two groups on one symbol
+        branch = _read_file(root, source, path_label, seen)
+        for raw_type in branch.types:
+            raw_type.reading = reading
+            raw_type.using_namespaces = branch.using_namespaces + raw_type.using_namespaces
+            raw_type.using_aliases = branch.using_aliases | raw_type.using_aliases
+            raw_type.using_statics = raw_type.using_statics + branch.using_statics
+        raw_file.types.extend(branch.types)
+    return raw_file
+
+
+def _is_new(node, seen: dict) -> bool:
+    """Whether no earlier reading of the file had this declaration, with this text, at this place. `seen` is
+    of the namespace or type around it, and holds the ones of the types and namespaces inside."""
+    key = (node.start_byte, node.text)
+    if key in seen:
+        return False
+    seen[key] = True
+    return True
+
+
+_NAMESPACE_AT = ("namespace at",)  # a key no namespace's name is
+
+
+def _first_namespace(node, namespace: str, seen: dict) -> str:
+    """The namespace of the first reading that had a type declared at this place, told by where its body starts
+    (a branch may change only its header). A namespace line in an `#if`, as when one file is built into several
+    assemblies, doesn't make the type another one."""
+    place = node.child_by_field_name("body") or node.child_by_field_name("name") or node
+    return seen.setdefault(_NAMESPACE_AT, {}).setdefault(place.start_byte, namespace)
+
+
+_OTHER_BRANCH_RE = re.compile(rb"#[^\w\r\n#]*(?:(elif)\b|else\b[^\r\n]*)")
+
+
+def _blank(text: bytes) -> bytes:
+    return re.sub(rb"[^\r\n]", b" ", text)
+
+
+def _with_next_branches(source: bytes, root) -> bytes | None:
+    """`source` with the branch just read blanked out in each `#if` group, so that the next one is read:
+    `#elif X` becomes the group's `#if X`, and an `#else` branch stands without directives. Same length and
+    lines. A group inside a branch goes before that branch does. None when every branch has been read."""
+    if not _OTHER_BRANCH_RE.search(source):
+        return None
+    directives, pending = [], [root]
+    while pending:
+        node = pending.pop()
+        if node.type in ("preproc_if", "preproc_else", "preproc_endif"):  # `preproc_else`: all other branches
+            directives.append(node)
+        else:
+            pending.extend(node.children)
+    text = bytearray(source)
+    groups: list[list] = []  # the open ones: [its `#if`, its `preproc_else`, whether a group in it has one]
+    for node in sorted(directives, key=lambda n: n.start_byte):
+        if node.type == "preproc_if":
+            groups.append([node, None, False])
+        elif groups and node.type == "preproc_else":
+            groups[-1][1] = node
+        elif groups:
+            first, others, unread_inside = groups.pop()
+            if others is not None and not unread_inside:
+                # an `#if` or `#endif` node starts after its `#`
+                start, directive = source.rindex(b"#", 0, first.start_byte), _OTHER_BRANCH_RE.match(source, others.start_byte)
+                text[start:directive.end()] = _blank(source[start:directive.end()])
+                if directive[1]:
+                    text[directive.start():directive.start() + 3] = b"#if"
+                else:
+                    end = source.rindex(b"#", 0, node.start_byte)
+                    text[end:node.end_byte] = _blank(source[end:node.end_byte])
+            if groups and (others is not None or unread_inside):
+                groups[-1][2] = True
+    return bytes(text) if text != source else None
+
+
+def _read_file(root, source: bytes, path_label: str, seen: dict) -> RawFile:
     raw_file = RawFile(path=path_label)
 
-    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) doesn't wrap the rest of
-    # the file as AST children the way a block-scoped one does -- every declaration
-    # after it remains a flat sibling at the compilation_unit level, so its namespace
-    # has to be tracked as loop state instead of via recursion.
+    # A file-scoped namespace (`namespace Foo.Bar;`, C# 10+) names the namespace of everything
+    # after it. tree-sitter-c-sharp before 0.25 leaves those declarations as flat siblings at the
+    # compilation_unit level; 0.25 and later nest them inside the file_scoped_namespace_declaration.
+    # Both shapes are read: its children are walked as if they followed it.
     current_namespace = ""
-    for child in tree.root_node.children:
+    statics = raw_file.using_statics  # after a file-scoped namespace: that namespace's own
+    pending = deque(root.children)
+    while pending:
+        child = pending.popleft()
         if child.type == "using_directive":
-            ns = _using_namespace(child)
-            if ns:
-                raw_file.using_namespaces.append(ns)
+            _record_using(child, raw_file, raw_file.using_namespaces, raw_file.using_aliases, statics)
         elif child.type == "file_scoped_namespace_declaration":
             name_node = child.child_by_field_name("name")
             current_namespace = name_node.text.decode() if name_node is not None else ""
+            statics = []
+            pending.extendleft(reversed([c for c in child.named_children if name_node is None or c.id != name_node.id]))
         elif child.type == "namespace_declaration":
-            _walk_namespace(child, "", raw_file, source)
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_file.types.append(_build_type(child, current_namespace, source))
+            _walk_namespace(child, "", raw_file, source, seen, [], {}, [])
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, current_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
+            raw_type.using_statics = list(statics) if current_namespace else []
+            raw_file.types.append(raw_type)
 
     return raw_file
 
 
-def _walk_namespace(node, parent_namespace: str, raw_file: RawFile, source: bytes) -> None:
+def _walk_namespace(
+    node, parent_namespace: str, raw_file: RawFile, source: bytes, seen: dict,
+    usings: list[str], aliases: dict[str, str], statics: list[str],
+) -> None:
+    """`usings`/`aliases`/`statics` are the enclosing namespace blocks' own using directives: a block's
+    directives are visible only inside it (and its nested blocks), so they are attached to the
+    types declared there, never to the file -- two sibling blocks may import different types."""
     name_node = node.child_by_field_name("name")
     # A block-scoped namespace's name field is a single node whose own text is
     # already the full dotted segment (e.g. "Foo.Bar" as one qualified_name) --
@@ -86,23 +188,53 @@ def _walk_namespace(node, parent_namespace: str, raw_file: RawFile, source: byte
     body = node.child_by_field_name("body")
     if body is None:
         return
+    usings, aliases, statics = list(usings), dict(aliases), list(statics)  # this block's additions stay in this block
     for child in body.children:
-        if child.type == "namespace_declaration":
-            _walk_namespace(child, full_namespace, raw_file, source)
-        elif child.type in _TYPE_DECL_KINDS:
-            raw_file.types.append(_build_type(child, full_namespace, source))
+        if child.type == "using_directive":
+            _record_using(child, raw_file, usings, aliases, statics)
+        elif child.type == "namespace_declaration":
+            _walk_namespace(child, full_namespace, raw_file, source, seen, usings, aliases, statics)
+        elif child.type in _TYPE_DECL_KINDS and _is_new(
+            child, inside := seen.setdefault(namespace := _first_namespace(child, full_namespace, seen), {})
+        ):
+            raw_type = _build_type(child, namespace, source, inside)
+            raw_type.using_namespaces, raw_type.using_aliases = list(usings), dict(aliases)
+            raw_type.using_statics = list(statics)
+            raw_file.types.append(raw_type)
 
 
-def _using_namespace(node) -> str | None:
-    # No field name here (confirmed empirically) -- and for an alias form
-    # (`using Foo = System.Collections.Generic;`) there are two named children (the
-    # alias, then the real target), so the target is always the *last* one, not the
-    # first.
+def _record_using(
+    node, raw_file: RawFile, namespaces: list[str], aliases: dict[str, str], statics: list[str]
+) -> None:
+    """Sort one using_directive into the scope that declares it (`namespaces`/`aliases`/`statics`: the file's
+    top-level ones, or a namespace block's): an alias (`using Http = System.Net.Http;` -- the only
+    form with a `name` field) into `aliases`, a `using static T;` (imports a type's members, not a
+    namespace) into `statics`, and an ordinary namespace import into `namespaces`. A `global using` is
+    project-wide, so it is also recorded on the RawFile's global_usings/global_aliases/global_statics."""
     named = node.named_children
-    return named[-1].text.decode() if named else None
+    if not named:
+        return
+    # No field name on the target (confirmed empirically) -- for an alias there are two named
+    # children (the alias, then the real target), so the target is always the *last* one.
+    target = named[-1].text.decode()
+    is_global = any(c.type == "global" for c in node.children)
+    alias = node.child_by_field_name("name")
+    if alias is not None:
+        aliases[alias.text.decode()] = target
+        if is_global:
+            raw_file.global_aliases[alias.text.decode()] = target
+        return
+    if any(c.type == "static" for c in node.children):
+        statics.append(target)
+        if is_global:
+            raw_file.global_statics.append(target)
+        return
+    namespaces.append(target)
+    if is_global:
+        raw_file.global_usings.append(target)
 
 
-def _build_type(node, namespace: str, source: bytes) -> RawType:
+def _build_type(node, namespace: str, source: bytes, seen: dict) -> RawType:
     kind = _TYPE_DECL_KINDS[node.type]
     name_node = node.child_by_field_name("name")
     modifiers = _modifiers(node)
@@ -117,7 +249,12 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         attributes=_attributes(node),
         source=_type_text(node),
         doc=leading_comment(node, source),
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
     )
+
+    seen = seen.setdefault((raw_type.name, len(raw_type.type_parameters)), {})
+    raw_type.kind = seen.setdefault("kind", kind)  # a `class C` that is a `struct C` in another branch: one type
 
     if kind == "Record":
         # "record struct"/"readonly record struct" has an extra positional `struct`
@@ -128,6 +265,7 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         raw_type.underlying_type = _enum_underlying_type(node)
     else:
         raw_type.base_list = _base_list(node)
+        raw_type.base_refs = _base_list(node, qualified=True)
 
     if kind == "Delegate":
         raw_type.return_type = _type_text(node.child_by_field_name("type"))
@@ -149,12 +287,14 @@ def _build_type(node, namespace: str, source: bytes) -> RawType:
         return raw_type
 
     for member in body.children:
-        _dispatch_member(member, raw_type, source)
+        # a branch's calls are read with its own fields, also one that only its `using` lines change
+        if member.type in ("field_declaration", "property_declaration") or _is_new(member, seen):
+            _dispatch_member(member, raw_type, source, seen)
 
     return raw_type
 
 
-def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
+def _dispatch_member(node, raw_type: RawType, source: bytes, seen: dict) -> None:
     if node.type == "field_declaration":
         raw_type.fields.extend(_build_fields(node))
     elif node.type == "event_field_declaration":
@@ -172,7 +312,7 @@ def _dispatch_member(node, raw_type: RawType, source: bytes) -> None:
     elif node.type == "conversion_operator_declaration":
         raw_type.methods.append(_build_conversion_operator_method(node, source))
     elif node.type in _TYPE_DECL_KINDS:
-        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source))
+        raw_type.nested_types.append(_build_type(node, raw_type.namespace, source, seen))
     # Anything else (indexer_declaration, custom-accessor event_declaration, static
     # constructors, etc.) is silently skipped -- best-effort, same philosophy as the
     # PL/SQL ingestor's unrecognized ALL_DEPENDENCIES object types.
@@ -291,6 +431,8 @@ def _build_method(node, kind: str, source: bytes) -> RawMethod:
     return_type = _type_text(node.child_by_field_name("returns")) if kind == "ORDINARY" else None
     params = _parameters(node.child_by_field_name("parameters"))
     body_node = node.child_by_field_name("body")
+    type_parameters = _type_parameters(node)
+    calls = _extract_calls(body_node, params) if body_node is not None else []
 
     return RawMethod(
         name=name,
@@ -302,8 +444,20 @@ def _build_method(node, kind: str, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
-        calls=_extract_calls(body_node) if body_node is not None else [],
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
+        type_parameters=type_parameters,
+        is_extension=_is_extension(node.child_by_field_name("parameters")),
+        calls=calls,
     )
+
+
+def _is_extension(parameter_list_node) -> bool:
+    """`static void M(this Foo x, ...)` -- callable as `foo.M(...)` with one argument fewer."""
+    if parameter_list_node is None:
+        return False
+    first = next((c for c in parameter_list_node.named_children if c.type == "parameter"), None)
+    return first is not None and any(c.type == "modifier" and c.text.decode() == "this" for c in first.children)
 
 
 def _build_operator_method(node, source: bytes) -> RawMethod:
@@ -326,7 +480,9 @@ def _build_operator_method(node, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
-        calls=_extract_calls(body_node) if body_node is not None else [],
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
+        calls=_extract_calls(body_node, params) if body_node is not None else [],
     )
 
 
@@ -349,7 +505,9 @@ def _build_conversion_operator_method(node, source: bytes) -> RawMethod:
         attributes=attrs,
         source=_type_text(node),
         doc=leading_comment(node, source),
-        calls=_extract_calls(body_node) if body_node is not None else [],
+        line_start=node.start_point[0] + 1,
+        line_end=node.end_point[0] + 1,
+        calls=_extract_calls(body_node, params) if body_node is not None else [],
     )
 
 
@@ -437,11 +595,20 @@ def _enum_members(body) -> list[RawEnumMember]:
     return members
 
 
-def _base_list(node) -> list[str]:
+def _base_list(node, qualified: bool = False) -> list[str]:
     base_list_node = next((c for c in node.children if c.type == "base_list"), None)
     if base_list_node is None:
         return []
+    if qualified:  # as written: `Alpha.Base<int>` (a primary-constructor call's arguments dropped)
+        return [_base_entry_ref(c) for c in base_list_node.named_children]
     return [_base_entry_name(c) for c in base_list_node.named_children]
+
+
+def _base_entry_ref(node) -> str:
+    if node.type == "primary_constructor_base_type":  # `record B(int X) : A(X)`
+        type_node = node.named_children[0] if node.named_children else None
+        return _base_entry_ref(type_node) if type_node is not None else ""
+    return node.text.decode().removeprefix("global::")
 
 
 def _base_entry_name(node) -> str:
@@ -526,10 +693,19 @@ def _attribute_argument_text(node) -> str:
     return node.text.decode()
 
 
-def _extract_calls(node) -> list[RawCall]:
+def _extract_calls(node, parameters: list[RawParameter] = ()) -> list[RawCall]:
+    """Every call under `node`."""
     calls: list[RawCall] = []
-    _walk_calls(node, calls)
+    # The enclosing member's parameters form the outermost local scope (a parameter shadows a
+    # same-named field exactly like a local does).
+    _walk_calls(node, calls, [{p.name: _param_type(p.type) for p in parameters if p.name}])
     return calls
+
+
+def _param_type(type_text: str | None) -> str:
+    """A parameter's declared type as a scope entry: "" (unknown) for none, or for `dynamic` --
+    whose members are bound at run time, so it names no type to resolve or placeholder."""
+    return "" if not type_text or type_text == "dynamic" else type_text
 
 
 # HttpClient call idioms (ADR 0006). Tree-sitter has no types, so detection is by the distinctive
@@ -543,19 +719,205 @@ _CS_HTTP_METHODS = {
 }
 
 
-def _walk_calls(node, calls: list[RawCall]) -> None:
-    if node.type == "invocation_expression":
+# Statement/expression kinds that open a new local scope: a block, plus the constructs whose own
+# declarations (loop variable, catch variable, `using (...)` resource, lambda/local-function
+# parameters, a switch section's pattern variables) are visible only inside them.
+_SCOPE_KINDS = frozenset({
+    "block", "for_statement", "foreach_statement", "using_statement", "catch_clause", "switch_section",
+    "lambda_expression", "anonymous_method_expression", "local_function_statement", "query_expression",
+    "switch_expression_arm",
+})
+# Query clauses that introduce a range variable (`from x in xs`, `join y in ys ...`, `let z = ...`):
+# visible only inside their query_expression, and never inside the clause's own source expression.
+_RANGE_CLAUSE_KINDS = frozenset({"from_clause", "join_clause", "let_clause"})
+_STRING_KINDS = frozenset({
+    "string_literal", "verbatim_string_literal", "raw_string_literal", "interpolated_string_expression",
+})
+
+
+def _walk_calls(
+    node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: frozenset[str] = frozenset()
+) -> None:
+    """Collect every invocation under `node`, tracking the local variables in scope so each call's
+    receiver can be typed from its declaration (RawCall.receiver_local/receiver_type). `scopes` is
+    the innermost-last chain of {name: declared type text, "" when not inferable}; walking in
+    source order means a lookup sees exactly the declarations that precede the call."""
+    kind = node.type
+    if kind in _SCOPE_KINDS:
+        scopes = [*scopes, {}]
+        if kind == "local_function_statement":
+            # Its generic type parameters are in scope inside it only (`void L<T>(T x)`).
+            type_vars = type_vars | frozenset(_type_parameters(node))
+        if kind in ("lambda_expression", "anonymous_method_expression", "local_function_statement"):
+            _declare_parameters(node.child_by_field_name("parameters"), scopes[-1], type_vars)
+    if kind == "invocation_expression":
         func = node.child_by_field_name("function")
         if func is not None:
             call = _call_reference(func)
+            call.line = _callee_line(func)
+            args = node.child_by_field_name("arguments")
+            call.arg_count = sum(1 for a in args.named_children if a.type == "argument") if args is not None else 0
+            if call.receiver is not None and call.receiver != "this":
+                local_type = _lookup_local(scopes, call.receiver)
+                if local_type is not None:
+                    # A binding's type-variable status was settled where it was declared: a local
+                    # function's `T` doesn't retype a variable it merely captures.
+                    is_type_var = local_type == _TYPE_VARIABLE
+                    call.receiver_local, call.receiver_type = True, (None if is_type_var else local_type or None)
+                    call.receiver_type_variable = is_type_var
+                elif call.receiver in type_vars:  # `T.Create()` on a local function's type parameter
+                    call.receiver_type_variable = True
             verb = _CS_HTTP_METHODS.get(call.name.lower())
             if verb is not None:  # gate the arg walk on the cheap name check (perf)
                 url = _first_string_arg(node)
                 if url is not None and looks_like_route(url):
                     call.http_url, call.http_method = url, verb
             calls.append(call)
+    elif kind == "variable_declaration":
+        _walk_variable_declaration(node, calls, scopes, type_vars)
+        return
+    elif kind == "foreach_statement":
+        # `foreach (Foo f in xs)`: walk the collection first, then declare the loop variable.
+        right = node.child_by_field_name("right")
+        if right is not None:
+            _walk_calls(right, calls, scopes, type_vars)
+        _declare_target(
+            node.child_by_field_name("left"), _binding(_declared_type(node.child_by_field_name("type")), type_vars),
+            scopes[-1],
+        )
+        body = node.child_by_field_name("body")
+        if body is not None:
+            _walk_calls(body, calls, scopes, type_vars)
+        return
+    elif kind in ("catch_declaration", "declaration_expression", "declaration_pattern", "recursive_pattern"):
+        # `catch (FooException e)`, `out Foo x` / `out var x`, `is Foo f`, `is Foo { } f`; and
+        # since tree-sitter-c-sharp 0.25, `var (a, b) = ...`: a parenthesized designation, untyped.
+        name = node.child_by_field_name("name")
+        if name is None:
+            designation = next((c for c in node.named_children if c.type == "parenthesized_variable_designation"), None)
+            _declare_target(designation, "", scopes[-1])
+        else:
+            _declare_target(
+                name, _binding(_declared_type(node.child_by_field_name("type")), type_vars), scopes[-1],
+            )
+    elif kind in _RANGE_CLAUSE_KINDS:
+        # A query range variable (untyped here), bound in the query's scope only once its source
+        # has been walked -- `from client in client.Items` reads the OUTER `client`; a `join`'s key
+        # selectors after the source may use it; a `let`'s value may not.
+        range_variable = node.child_by_field_name("name") or next(
+            (c for c in node.named_children if c.type == "identifier"), None
+        )
+        children = node.children
+        in_at = next((i for i, c in enumerate(children) if c.type == "in"), None)
+        declare_after = in_at + 1 if in_at is not None and in_at + 1 < len(children) else len(children) - 1
+        for i, child in enumerate(children):
+            if child is not range_variable:
+                _walk_calls(child, calls, scopes, type_vars)
+            if i == declare_after:
+                _declare_target(range_variable, "", scopes[-1])
+        return
     for child in node.children:
-        _walk_calls(child, calls)
+        _walk_calls(child, calls, scopes, type_vars)
+
+
+def _walk_variable_declaration(
+    node, calls: list[RawCall], scopes: list[dict[str, str]], type_vars: frozenset[str] = frozenset()
+) -> None:
+    """`Foo x = ...`, `var x = new Foo()`, `Foo x = new()`, `using var x = ...`, a `using (...)`
+    resource, a `for` initializer: walk each initializer, THEN declare its variable (C# forbids a
+    local in its own initializer, so the initializer's calls must not see it)."""
+    declared = _binding(_declared_type(node.child_by_field_name("type")), type_vars)
+    for declarator in node.named_children:
+        if declarator.type != "variable_declarator":
+            continue
+        name_node = declarator.child_by_field_name("name")
+        value = None
+        for child in declarator.named_children:
+            if child is not name_node and child.type not in ("tuple_pattern", "bracketed_argument_list"):
+                value = child
+        if value is not None:
+            _walk_calls(value, calls, scopes, type_vars)
+        local_type = declared if declared is not None else (
+            _binding(_initializer_type(value), type_vars) if value is not None else ""
+        )
+        if name_node is not None:
+            scopes[-1][name_node.text.decode()] = local_type
+        else:  # `var (a, b) = ...` deconstruction -- element types aren't inferable syntactically
+            tuple_node = next((c for c in declarator.named_children if c.type == "tuple_pattern"), None)
+            _declare_target(tuple_node, "", scopes[-1])
+
+
+_TYPE_VARIABLE = "\x00type-variable"
+"""Scope entry for a binding declared with a local function's generic type parameter (`T x`)."""
+
+
+def _binding(type_text: str | None, type_vars: frozenset[str]) -> str | None:
+    """A declared type as a scope entry: _TYPE_VARIABLE when it names a type parameter of an
+    enclosing local function (`T`, `T?`), else unchanged."""
+    if type_text and type_vars and type_text.rstrip("?").strip() in type_vars:
+        return _TYPE_VARIABLE
+    return type_text
+
+
+def _declared_type(type_node) -> str | None:
+    """A declaration's explicit type text, "" for one we can't use (`dynamic`, or a missing type
+    node -- e.g. a bare lambda parameter), or None for `var` (infer from the initializer)."""
+    if type_node is None:
+        return ""
+    if type_node.type == "implicit_type":
+        return None
+    text = type_node.text.decode(errors="replace")
+    return "" if text == "dynamic" else text
+
+
+def _initializer_type(value) -> str:
+    """The static type a `var` takes from its initializer, where the syntax alone says it:
+    `new Foo<T>(...)`, `new Foo[n]`, `(Foo)x`, `x as Foo`, a string literal. Anything else (a call,
+    a member access, `new()` -- which is only legal with an explicit type) is "" -- unknown."""
+    kind = value.type
+    if kind == "parenthesized_expression" and value.named_children:
+        return _initializer_type(value.named_children[0])
+    if kind in ("object_creation_expression", "array_creation_expression", "cast_expression"):
+        type_node = value.child_by_field_name("type")
+    elif kind == "as_expression":
+        type_node = value.child_by_field_name("right")
+    elif kind in _STRING_KINDS:
+        return "string"
+    else:
+        return ""
+    return type_node.text.decode(errors="replace") if type_node is not None else ""
+
+
+def _declare_target(node, local_type: str | None, scope: dict[str, str]) -> None:
+    """Bind a declared name (an identifier, or each identifier of a tuple/parenthesized
+    designation) in `scope`. `local_type` None (`var` with no initializer to read) means unknown."""
+    if node is None:
+        return
+    if node.type == "identifier":
+        scope[node.text.decode()] = local_type or ""
+        return
+    for child in node.named_children:  # (a, b) designations: element types unknown
+        _declare_target(child, "", scope)
+
+
+def _declare_parameters(params_node, scope: dict[str, str], type_vars: frozenset[str] = frozenset()) -> None:
+    """A lambda's / anonymous method's / local function's parameters: `(Foo x) => ...` is typed,
+    an implicit `x => ...` (parameters is the bare `implicit_parameter`) is not."""
+    if params_node is None:
+        return
+    if params_node.type == "implicit_parameter":
+        scope[params_node.text.decode()] = ""
+        return
+    for param in _parameters(params_node):
+        if param.name:
+            scope[param.name] = _binding(_param_type(param.type), type_vars) or ""
+
+
+def _lookup_local(scopes: list[dict[str, str]], name: str) -> str | None:
+    for scope in reversed(scopes):
+        if name in scope:
+            return scope[name]
+    return None
 
 
 def _first_string_arg(invocation) -> str | None:
@@ -595,15 +957,31 @@ def _interpolated_route(text: str) -> str:
     return "".join(out).lstrip("$@").strip('"')
 
 
+def _callee_line(node) -> int:
+    """1-based line of an invocation's callee identifier -- the last name token of its callee expression
+    (type arguments, which may sit on a later line, are not part of the name)."""
+    while node.type in ("member_access_expression", "generic_name"):
+        inner = node.child_by_field_name("name") if node.type == "member_access_expression" else node.children[0]
+        if inner is None:
+            break
+        node = inner
+    return node.end_point[0] + 1
+
+
 def _call_reference(node) -> RawCall:
     if node.type == "member_access_expression":
         name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "generic_name":
+            # `services.AddScoped<IFoo, Foo>()`: the method's name is `AddScoped` -- the type
+            # arguments are not part of it (a method is declared, indexed and keyed without them).
+            name_node = name_node.children[0]
         name = name_node.text.decode() if name_node is not None else node.text.decode()
         receiver_node = node.child_by_field_name("expression")
         receiver = None
-        if receiver_node is not None and receiver_node.type in ("identifier", "this"):
+        # `predefined_type` is a keyword type named as a static receiver: `int.Parse(s)`, `string.Join(...)`.
+        if receiver_node is not None and receiver_node.type in ("identifier", "this", "predefined_type"):
             receiver = receiver_node.text.decode()
-        return RawCall(name=name, receiver=receiver)
+        return RawCall(name=name, receiver=receiver, chained=receiver is None)
     if node.type == "generic_name":
         inner = node.children[0]
         return _call_reference(inner) if inner.type == "member_access_expression" else RawCall(name=inner.text.decode())

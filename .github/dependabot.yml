@@ -1,0 +1,118 @@
+# Security updates for dependencies are on in the repository's settings. This keeps the actions the
+# workflows pin by SHA current: one grouped pull request a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7   # a release a week old, not one an hour old
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The uv workspace owns the root and Claude plugin lockfiles.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # The workspace's own packages: the release sets their versions.
+    ignore:
+      - dependency-name: "auryn-*"
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /claude-plugin
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    # Auryn itself: its version moves together with plugin.json and the skill (see release.yml).
+    ignore:
+      - dependency-name: falkordb-auryn
+    groups:
+      python:
+        patterns: ["*"]
+
+  # Standalone Python demos that are outside the uv workspace.
+  - package-ecosystem: pip
+    directory: /demo/docker-deploy/sample/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /demo/tutorial-meridian/repos/platform-core
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /deploy/code-graph
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /demo/docker-deploy/sample/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /demo/docker-deploy/sample/worker
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      containers:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /demo/tutorial-meridian/repos/web-portal
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]
+
+  # The C# tools. The Roslyn extractor is there twice, in the package and in tools/, and the two stay
+  # the same: a pull request updates a dependency in every folder that has it.
+  - package-ecosystem: nuget
+    directories:
+      - /packages/core/src/auryn/core/dotnet/Instrument
+      - /packages/csharp/src/auryn/ingestors/csharp/roslyn_extractor
+      - /tools/roslyn-extractor
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels: [dependencies, skip-changelog]   # the changelog check asks for an entry under packages/*/src
+    groups:
+      dotnet:
+        group-by: dependency-name
+        patterns: ["*"]

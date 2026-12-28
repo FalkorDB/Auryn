@@ -72,7 +72,7 @@ tools. Given a **source**, it:
    source + sha is shared across every language, so no plugin clones or resolves anything.
 2. **Auto-detects languages** by scanning for each registered `GitLanguage`'s file suffixes.
 3. **Runs each present language's `sync`** (fast pass; then `deep_sync` for two-phase
-   languages like Python/C#), collecting a uniform `LanguageIngestResult` per language.
+   languages like Python, C#, Rust, Go or Lean), collecting a uniform `LanguageIngestResult` per language.
 4. **Runs enrichment passes** (`GraphEnrichment.run`) that derive cross-cutting edges from
    the now-complete graph — e.g. the C#→PL/SQL routing seam.
 5. **Reports** per-language counts plus any detected-but-unsupported languages.
@@ -132,10 +132,11 @@ any write clause on that path.
 ## Serving the graph
 
 - **MCP server** (`mcp/server.py`, stdio transport) — a curated tool set over one graph:
-  status, locate, who-calls/callees, find-path, impact, entry-point closure, one-node context,
-  schema, raw read-only Cypher, plus the write tools `index_repository`/`ingest_repository`.
-  The read tools share `graph_queries.py`, so they're structurally read-only; the two write
-  tools are annotated destructive. One server instance binds one graph.
+  status, locate, search_code, `related` (the one point->set traversal: callers/callees,
+  sub/supertypes, change-impact), path_between, get_entities (hydrate), schema, raw read-only
+  Cypher, plus the write tool `index_repository` (`AURYN_MCP_TOOLS=all` adds `ingest_repository`,
+  `ask` and the graph-admin tools). The read tools share `graph_queries.py`, so they're
+  structurally read-only; the write tools are annotated destructive. One server instance binds one graph.
 - **Web viewer** (`viewer/app.py`) — a WebGL graph explorer over the same read layer: schema
   overview, node expansion, label/name search, a shortest-path finder, community colouring,
   and git-tracked project sync (the one place the viewer can write — it drives `git-sync`).
@@ -147,6 +148,10 @@ Beyond one-shot ingestion, the tool tracks what it has ingested (`config.toml` r
 `list`/`forget`), and keeps graphs fresh via `sync` (re-ingest the working dir, touching only
 the change's blast radius), git hooks, and a `watch` daemon. See
 [`adr/0003-repo-lifecycle-and-resync-triggers.md`](adr/0003-repo-lifecycle-and-resync-triggers.md).
+
+Per-test coverage (`auryn coverage collect|ingest`) is stored as `COVERS` edges that outlive resyncs,
+and `auryn tests-for` walks them, plus `CALLS` for code no test has run, to pick the tests a diff
+needs; `auryn graph copy|rename|expire|delete|info` gives each CI branch a graph of its own.
 
 ## Where things live
 

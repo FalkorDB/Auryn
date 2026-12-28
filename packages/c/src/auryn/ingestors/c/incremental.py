@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import posixpath
 
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphNode
 from auryn.core.cpp_headers import HEADER_SUFFIX, is_cpp_header_blob
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync_authored
@@ -62,6 +62,7 @@ def _c_referenced_names(rf) -> set[str]:
     names: set[str] = set()
     for fn in rf.functions:
         names.update(fn.calls)
+        names.update(fn.refs)
         names.add(resolution._bare(fn.return_type))
         for p in fn.params:
             names.add(resolution._bare(p.type))
@@ -87,7 +88,7 @@ def _c_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
     for en in raw.enums:
         out.append((ids.enum_id(proj_id, en.name), "Enum"))
     for td in raw.typedefs:
-        out.append((ids.typedef_id(proj_id, td.name), "Typedef"))
+        out.append((ids.typedef_id(proj_id, td.name), "TypeAlias"))
     for g in raw.globals:
         if not g.is_static:
             out.append((ids.global_id(proj_id, g.name), "GlobalVariable"))
@@ -108,6 +109,31 @@ def _c_satisfied_linkage_keys(raws) -> set[str]:
     pointing at `extern://c/<name>` should be re-resolved onto a just-defined external function of
     that name. Drives the engine's placeholder-satisfaction closure (bare-name resolution)."""
     return {ids.extern_function_key(fn.name) for rf in raws for fn in rf.functions if not fn.is_static}
+
+
+def _c_value_ref_callers(writer: GraphWriter, proj_id: str, raws, removed_file_ids) -> set[str]:
+    """The files of functions that hand on (as a value) a name the emit set now defines externally:
+    an unresolved callback name binds once its function exists, as a full resolve would bind it.
+    Statics bind only within their own file, which is in the emit set already."""
+    names = sorted({fn.name for rf in raws for fn in rf.functions if not fn.is_static})  # prototypes too
+    if not names:
+        return set()
+    # a name some file other than a removed one already defines or declares resolved before: its
+    # callers' edges stand, no caller changes. That counts the emit set's own files (read before they
+    # are rewritten): a body-only edit of a callback's sole definer doesn't pull the callback's users
+    known = {str(r[0]) for r in writer.ro_query(
+        "UNWIND $ids AS id MATCH (f:File)-[:DEFINES|DECLARES]->(fn:Function {id: id}) "
+        "WHERE NOT f.id IN $removed RETURN DISTINCT fn.name",
+        {"ids": [ids.function_id(proj_id, n) for n in names], "removed": list(removed_file_ids)}).result_set}
+    names = [n for n in names if n not in known]
+    if not names:
+        return set()
+    lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
+    rows = writer.ro_query(
+        "MATCH (f:File)-[:DEFINES]->(fn:Function) WHERE fn.id >= $lo AND fn.id < $hi "
+        "AND fn._value_refs IS NOT NULL AND any(n IN fn._value_refs WHERE n IN $names) RETURN DISTINCT f.id",
+        {"lo": lo, "hi": hi, "names": names}).result_set
+    return {str(r[0]) for r in rows}
 
 
 def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.CGraphIndex:
@@ -144,19 +170,24 @@ def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], name
         return idx
 
     # External functions declared/defined by the surviving files (name -> program-global id).
-    for name, fnid in writer.ro_query(
+    # Chunked reads below (#975): cross-chunk duplicates are harmless -- setdefault / max / set add.
+    for name, fnid in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES|DECLARES]->(fn:Function) "
         "WHERE file.id IN $fids AND fn.linkage = 'external' RETURN DISTINCT fn.name, fn.id",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         idx.extern_funcs.setdefault(str(name), str(fnid))
 
     # Named types declared/defined by the surviving files (with C's tag/typedef precedence).
-    for name, label, tid in writer.ro_query(
+    for name, label, tid in ro_rows_chunked(
+        writer,
         f"MATCH (file:File)-[:DEFINES|DECLARES]->(t) WHERE file.id IN $fids "
-        f"AND (t:Struct OR t:Union OR t:Enum OR t:Typedef) RETURN t.name, {semantic_label('t')}, t.id",
+        f"AND (t:Struct OR t:Union OR t:Enum OR t:TypeAlias) RETURN t.name, {semantic_label('t')}, t.id",
         {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         cur = idx.type_index.get(str(name))
         if cur is None or resolution._TYPE_PRECEDENCE[str(label)] > resolution._TYPE_PRECEDENCE[cur[0]]:
             idx.type_index[str(name)] = (str(label), str(tid))
@@ -164,15 +195,19 @@ def read_c_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], name
     # Names DEFINED (not merely declared) by the surviving files: resolve_incremental emits only a
     # DECLARES edge (never a sparse node) for a prototype/forward-decl of one of these that appears
     # in the emit set, so the untouched definition's node is never overwritten (ADR 0005).
-    for (name,) in writer.ro_query(
+    for (name,) in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(fn:Function) WHERE file.id IN $fids AND fn.linkage = 'external' "
         "RETURN DISTINCT fn.name", {"fids": seed_file_ids},
-    ).result_set:
+        "fids",
+    ):
         idx.defined_func_names.add(str(name))
-    for (name,) in writer.ro_query(
+    for (name,) in ro_rows_chunked(
+        writer,
         "MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
-        "AND (t:Struct OR t:Union OR t:Enum OR t:Typedef) RETURN DISTINCT t.name", {"fids": seed_file_ids},
-    ).result_set:
+        "AND (t:Struct OR t:Union OR t:Enum OR t:TypeAlias) RETURN DISTINCT t.name", {"fids": seed_file_ids},
+        "fids",
+    ):
         idx.defined_type_names.add(str(name))
     return idx
 
@@ -186,7 +221,7 @@ C_SPEC = ScopedSpec(
     symbol_ref_rels=_SYMBOL_REF_RELS,
     lateral_rels=_LATERAL_RELS,
     containment_rels=_CONTAINMENT_RELS,
-    targetable_labels=("Function", "Struct", "Union", "Enum", "Typedef", "GlobalVariable"),
+    targetable_labels=("Function", "Struct", "Union", "Enum", "TypeAlias", "GlobalVariable"),
     import_rel="INCLUDES",
     import_target_labels=("File",),
     project_id=ids.project_id,
@@ -201,6 +236,7 @@ C_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_c_project_node,
     satisfied_linkage_keys=_c_satisfied_linkage_keys,
+    displaced_caller_files=_c_value_ref_callers,  # a callback name defined later binds its users
     provenance_rels=_PROVENANCE_RELS,
     definition_rels=("DEFINES",),  # DECLARES owns only the declares edge, not the symbol's def data
     linkable_labels=("Function",),

@@ -21,16 +21,29 @@ Every node type / field name below was confirmed empirically against tree-sitter
   type_arguments so [value] is already the bare base) + `implements_clause` (type_identifier
   / generic_type children); interfaces use `extends_type_clause` ([type] children).
 - calls: `call_expression` [function] (identifier | member_expression [object]/[property]) and
-  `new_expression` [constructor]; `super(...)` is a `super` node and is ignored.
+  `new_expression` [constructor]; `super(...)` (a `super` callee) is recorded as a call of `constructor` with
+  receiver "super", and `super.m()` as `m` with receiver "super" -- resolution maps "super" to the base class.
+- namespaces: `namespace N {...}` is an `internal_module` ([name], [body] statement_block), `module N {...}` a
+  `module` (wrapped in an `expression_statement` when bare at top level); their bodies hold ordinary
+  declarations (functions, classes, nested namespaces), which are extracted under their simple names. An
+  ambient `declare namespace` / `declare module "x"` (an `ambient_declaration`) has no bodies and is skipped.
+- JSX (tsx grammar): `jsx_opening_element` / `jsx_self_closing_element` [name] is an `identifier`
+  (`<Card>`, `<div>`), a `member_expression` (`<Tabs.Panel>`, `<this.Slot>`), or a
+  `jsx_namespace_name` (`<svg:rect>`); a fragment `<>` has no [name]. `jsx_closing_element` repeats
+  the opening name. Component tags are recorded as call sites (RawCall.is_jsx).
+- module scope: statements of `program` outside a declared callable (expression statements, non-function
+  `const` initializers, `export default <expr>` [value]) yield RawFile.module_calls.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from pathlib import Path
 
 from auryn.core.docstrings import leading_comment
 from auryn.ingestors.typescript.grammar import dialect_for, is_declaration, new_parser
 from auryn.ingestors.typescript.raw_model import (
+    FUNCTION_VALUE_KINDS,
     RawCall,
     RawClass,
     RawEnum,
@@ -43,6 +56,7 @@ from auryn.ingestors.typescript.raw_model import (
     RawProperty,
     RawTypeAlias,
 )
+from auryn.ingestors.typescript.scopes import SCOPE_NODES, FileScopes
 
 # Callee wrappers that are transparent to a call's target -- unwrapped so the inner identifier is the
 # recorded call site (what SCIP anchors its occurrence to): `(f)()`, `f!()`, `(f as T)()`,
@@ -55,8 +69,19 @@ _TRANSPARENT_CALLEES = {"parenthesized_expression", "non_null_expression", "as_e
 _CALLEE_EXPR_NODES = {"identifier", "member_expression", "call_expression", "subscript_expression",
                       *_TRANSPARENT_CALLEES}
 _CLASS_DECLS = {"class_declaration", "abstract_class_declaration"}
-_FUNC_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
+_FUNC_VALUE_KINDS = FUNCTION_VALUE_KINDS
 _LEXICAL = {"lexical_declaration", "variable_declaration"}
+# Opening/self-closing tags only: a closing tag repeats the opening tag's name (one element, one call site).
+_JSX_ELEMENTS = {"jsx_opening_element", "jsx_self_closing_element"}
+# Top-level declarations whose bodies already belong to a callable (Function / class Method) -- module-scope
+# call collection skips a function declaration / import wholesale. A class is NOT in the wholesale skip: its
+# heritage runs at module-definition time, so `module_scope_calls` walks the class but prunes its body.
+_CALL_OWNING_DECLS = {"import_statement", "function_declaration", *_CLASS_DECLS}
+# A named (hoisted) function declaration is its own scope wherever it occurs -- including nested in a block
+# (`if (x) { function deferred() {...} }`) -- so its body is never module-scope code (CodeRabbit #854).
+# Anonymous callbacks (`describe(() => ...)`) and IIFEs are function/arrow EXPRESSIONS, not declarations, so
+# they are not listed here and stay module-scope.
+_FUNC_DECLS = {"function_declaration", "generator_function_declaration"}
 
 # HTTP-client call detection (ADR 0006). Kept STRICT to avoid false positives + a per-call
 # perf hit: a bare `x.get(...)` is Map/collection access, NOT HTTP -- a verb-named call counts
@@ -66,6 +91,30 @@ _HTTP_CLIENT_RECEIVERS = {"$", "jquery", "axios", "http", "httpclient"}
 _HTTP_VERB_METHODS = {"ajax", "get", "post", "put", "delete", "patch", "getjson", "request"}
 _HTTP_VERB_TO_METHOD = {"get": "GET", "post": "POST", "put": "PUT", "delete": "DELETE",
                         "patch": "PATCH", "getjson": "GET"}
+
+
+_NAMESPACE_DECLS = {"internal_module", "module"}
+
+
+def _is_namespace(node):
+    """The `internal_module` / `module` node when `node` is a namespace declaration with a body (bare,
+    or wrapped in the `expression_statement` tree-sitter gives a top-level `namespace N {}`), else None.
+    A string-named `module "x" {}` is an ambient module declaration, not a namespace: None."""
+    if node.type == "expression_statement" and node.named_child_count == 1:
+        node = node.named_children[0]
+    if node.type not in _NAMESPACE_DECLS or node.child_by_field_name("body") is None:
+        return None
+    name = node.child_by_field_name("name")
+    return None if name is None or name.type == "string" else node
+
+
+def _in_namespace_body(node) -> bool:
+    """True if `node` (a declaration, or its `export_statement` wrapper's child) sits directly in a
+    namespace body -- `namespace N { <node> }`."""
+    while node is not None and node.type in ("lexical_declaration", "variable_declaration", "export_statement"):
+        node = node.parent
+    return (node is not None and node.type == "statement_block" and node.parent is not None
+            and node.parent.type in _NAMESPACE_DECLS)
 
 
 def _is_http_idiom(name: str, receiver: str | None, client_vars: frozenset[str] = frozenset()) -> bool:
@@ -87,6 +136,8 @@ def parse_file(path: str) -> RawFile:
 
 def parse_source(source: bytes, path_label: str) -> RawFile:
     tree = new_parser(path_label).parse(source)
+    source_is_ascii = source.isascii()  # when True, a byte column == its UTF-16 column (callee-column fast path)
+    u16_cache: dict[int, tuple[list[int], list[int]]] = {}  # line-start byte -> (non-ASCII boundaries, deltas)
     rf = RawFile(
         path=path_label,
         dialect=dialect_for(path_label),
@@ -155,17 +206,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return " ".join(raw.split()), collect_type_refs(type_annotation_node)
 
     def simple_type_name(node) -> str | None:
-        """The bare name a heritage/type node denotes: `Base` for `Base`, `Base<T>`, or
-        `mod.Base`; None if it names nothing simple."""
+        """The bare name a heritage node denotes: `Base` for `Base`, `(Base)` or `Base<T>`. None for anything
+        else -- a qualified `mod.Base` / `Base.Nested` or a mixin call `Mixin(Base)`: resolution matches a
+        bare name in this file, its imports or the project, and the qualifier's (or the inner) name would
+        link the wrong type. No edge rather than a wrong one."""
         if node is None:
             return None
         if node.type in ("type_identifier", "identifier"):
             return txt(node)
         if node.type == "generic_type":
             return simple_type_name(field(node, "name"))
-        if node.type in ("member_expression", "nested_type_identifier"):
-            return simple_type_name(field(node, "property")) or _first_type_identifier(node)
-        return _first_type_identifier(node)
+        if node.type == "parenthesized_expression":  # `extends (Base)` is still the bare `Base`
+            inner = [c for c in node.named_children if c.type != "comment"]
+            return simple_type_name(inner[0]) if len(inner) == 1 else None
+        return None
 
     def _first_type_identifier(node) -> str | None:
         stack = [node]
@@ -223,28 +277,70 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return None, None
         if fn.type == "identifier":
             return txt(fn), None
+        if fn.type == "super":  # `super(...)`: the base class's constructor (resolution maps "super" to it)
+            return "constructor", "super"
         if fn.type == "member_expression":
             prop = field(fn, "property")
             obj = field(fn, "object")
             recv = None
-            if obj is not None and obj.type == "this":
-                recv = "this"
+            if obj is not None and obj.type in ("this", "super"):
+                recv = obj.type
             elif obj is not None and obj.type == "identifier":
                 recv = txt(obj)
             return (txt(prop) if prop is not None else None), recv
         return None, None
 
-    def _callee_line(fn) -> int:
-        """1-based line of the callee *identifier* -- what SCIP anchors a call occurrence to. For
-        `obj.method()` that's the `method` property's line (which can differ from the call expression's
-        first line in a multi-line `obj\n  .method()`), so the deep pass's line-precise gate matches."""
+    def _callee_node(fn):
+        """The callee IDENTIFIER node SCIP anchors a call occurrence to: the `method` property of an
+        `obj.method()`, else the callee itself (a bare `foo()` / `alias()`)."""
         if fn is not None and fn.type == "member_expression":
             prop = field(fn, "property")
             if prop is not None:
-                return prop.start_point[0] + 1
-        if fn is not None:
-            return fn.start_point[0] + 1
-        return 0
+                return prop
+        return fn
+
+    def _callee_line(fn) -> int:
+        """1-based line of the callee identifier -- for a multi-line `obj\n  .method()` that's the `method`
+        line, so the deep pass's line-precise gate matches SCIP's occurrence line."""
+        node = _callee_node(fn)
+        return node.start_point[0] + 1 if node is not None else 0
+
+    def _callee_col(fn) -> int:
+        """0-based UTF-16 column of the callee identifier. scip-typescript emits occurrence columns in UTF-16
+        code units (the TS/JS string unit), so the deep pass records call-site columns in the SAME encoding to
+        compare directly against `Occurrence.start_char` (no conversion in the resolver). tree-sitter reports a
+        BYTE column; for an all-ASCII file (the common case, incl. minified JS) that already IS the UTF-16
+        column. Only a file containing non-ASCII pays a conversion, and that is cached PER LINE (storing just
+        the non-ASCII boundaries), so many calls on one long minified line stay linear instead of each
+        rescanning its prefix."""
+        node = _callee_node(fn)
+        if node is None:
+            return 0
+        byte_col = node.start_point[1]
+        if byte_col == 0 or source_is_ascii:
+            return byte_col  # all-ASCII file: byte column == UTF-16 column
+        line_start = node.start_byte - byte_col
+        entry = u16_cache.get(line_start)
+        if entry is None:
+            # Build once per line: (byte offset after each non-ASCII char, cumulative utf8-bytes-minus-utf16-
+            # units delta). Then utf16_col(b) = b - delta_before(b) via bisect -- O(log k), k = non-ASCII chars.
+            line_end = source.find(b"\n", line_start)
+            line = source[line_start : len(source) if line_end == -1 else line_end].decode("utf-8", "replace")
+            bounds: list[int] = []
+            cum: list[int] = []
+            b = delta = 0
+            for ch in line:
+                blen = len(ch.encode("utf-8"))
+                if blen > 1:  # non-ASCII: 1 UTF-16 unit (BMP) or 2 (astral); ASCII (blen 1) adds no delta
+                    delta += blen - (2 if ord(ch) > 0xFFFF else 1)
+                    bounds.append(b + blen)
+                    cum.append(delta)
+                b += blen
+            entry = (bounds, cum)
+            u16_cache[line_start] = entry
+        bounds, cum = entry
+        i = bisect_right(bounds, byte_col)
+        return byte_col - (cum[i - 1] if i else 0)
 
     def _route_text(node) -> str:
         """URL text of a string / template-string arg, with `${...}` interpolations rendered as
@@ -287,28 +383,136 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         method = _string_literal(val).upper()
         return (url or None), method
 
-    def _configured_client_vars() -> frozenset[str]:
-        """Names bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
+    def _callable_ref_name(node) -> str | None:
+        """Simple name of a callable REFERENCE value: `fn` -> 'fn'; `a.b.Handler` -> 'Handler';
+        `X.Handler.bind(this)` -> 'Handler'; `handler as Handler` / `(handler)` / `handler!` -> 'handler'
+        (TS wrappers). Anonymous arrow/function -> None. Note `.call(...)`/`.apply(...)` INVOKE the callable
+        (the value is its return, e.g. a factory result), so they are NOT bound references and stay None."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:  # `h as T`, `(h)`, `h!`, `<T>h`
+            node = next((c for c in node.named_children if c.type in _CALLEE_EXPR_NODES), None)
+        if node is not None and node.type == "call_expression":  # unwrap `handler.bind(this)` only
+            callee = field(node, "function")
+            if (callee is not None and callee.type == "member_expression"
+                    and txt(field(callee, "property")) == "bind"):
+                node = field(callee, "object")
+            else:
+                return None
+        if node is None:
+            return None
+        if node.type == "identifier":
+            return txt(node)
+        if node.type == "member_expression":
+            prop = field(node, "property")
+            return txt(prop) if prop is not None else None
+        return None  # arrow_function / function_expression (anonymous) / anything else
+
+    def _unwrap_arg(node):
+        """Peel TS transparent wrappers off a positional arg so the object gate and the descriptor see
+        through them: `({m: fn})` -> the object; `pkg.Foo.service as any` -> the member expression. The
+        value is the first named child (skipping any leading comment), except `<T>x` (type_assertion)
+        where it is the last."""
+        while node is not None and node.type in _TRANSPARENT_CALLEES:
+            kids = [c for c in node.named_children if c.type != "comment"]
+            if not kids:
+                return None
+            node = kids[-1] if node.type == "type_assertion" else kids[0]
+        return node
+
+    def _handler_args(call_node) -> tuple[list, str | None]:
+        """Handlers REGISTERED by a call that passes an object-literal of callables -- the gRPC
+        `server.addService(desc, {method: fn})` shape (and config objects with callback values).
+        Returns `([(binding, handler_name)], register-target text)`, where the target is the first
+        argument that is neither the handler object nor an inline function -- the gRPC service descriptor
+        (`pkg.Foo.service`), an HTTP route, an event name. Named callables only; the gate (an object arg
+        must be present) keeps the arg walk off the hot path of ordinary calls."""
+        args = field(call_node, "arguments")
+        if args is None:
+            return [], None
+        pos = [u for a in args.children
+               if a.type not in (",", "(", ")", "comment") and (u := _unwrap_arg(a)) is not None]
+        if not any(a.type == "object" for a in pos):
+            return [], None
+        bindings: dict[str, str] = {}
+        order: list[str] = []
+        target = None
+        for a in pos:
+            if a.type == "object":
+                # Resolve each key to its LAST value within this object (JS semantics). The last value is
+                # tracked even when it has no callable name (an anonymous `() => {}` or a factory call), so a
+                # duplicate that shadows a named handler with a non-nameable one correctly links NOTHING.
+                last: dict[str, str | None] = {}
+                seq: list[str] = []
+                for prop in a.children:
+                    if prop.type == "spread_element":
+                        # `{...other}` can inject or overwrite ANY key, so every key declared BEFORE it is
+                        # now uncertain -> drop them. Keys declared AFTER the spread still win, so they are
+                        # recorded normally below (another spread would drop them again).
+                        last.clear()
+                        seq.clear()
+                        continue
+                    key = val = None
+                    if prop.type == "pair":
+                        key = txt(field(prop, "key")).strip("\"'`")
+                        val = _callable_ref_name(field(prop, "value"))  # None if anonymous / not a reference
+                    elif prop.type in ("shorthand_property_identifier", "shorthand_property_identifier_pattern"):
+                        key = txt(prop) or None
+                        val = key
+                    if key:
+                        if key not in last:
+                            seq.append(key)
+                        last[key] = val  # last occurrence wins, even when it is None
+                for key in seq:
+                    if last[key]:
+                        if key not in bindings:
+                            order.append(key)
+                        bindings[key] = last[key]
+                    elif key in bindings:  # a later object re-declared the key with a non-nameable value
+                        del bindings[key]
+                        order.remove(key)
+            elif target is None and a.type not in ("arrow_function", "function_expression"):
+                target = txt(a)  # skip a leading inline callable; the descriptor is the first non-callable arg
+        return [(k, bindings[k]) for k in order], (target or None)
+
+    http_client_vars: set[str] = set()
+
+    def _configured_client_var(n) -> None:
+        """Note a name bound to a configured HTTP client -- `const api = axios.create(...)` -- so a later
         `api.get(...)` counts as HTTP. Precise (only axios.create), so no false positive on any x.get()."""
-        names: set[str] = set()
-        stack = [tree.root_node]
-        while stack:
-            n = stack.pop()
-            if n.type == "variable_declarator":
-                name_node, value = field(n, "name"), field(n, "value")
-                if (name_node is not None and name_node.type == "identifier"
-                        and value is not None and value.type == "call_expression"):
-                    callee = field(value, "function")
-                    if (callee is not None and callee.type == "member_expression"
-                            and txt(field(callee, "object")) == "axios"
-                            and txt(field(callee, "property")) == "create"):
-                        names.add(txt(name_node))
-            stack.extend(n.children)
-        return frozenset(names)
+        name_node, value = field(n, "name"), field(n, "value")
+        if (name_node is not None and name_node.type == "identifier"
+                and value is not None and value.type == "call_expression"):
+            callee = field(value, "function")
+            if (callee is not None and callee.type == "member_expression"
+                    and txt(field(callee, "object")) == "axios"
+                    and txt(field(callee, "property")) == "create"):
+                http_client_vars.add(txt(name_node))
 
-    http_client_vars = _configured_client_vars()
+    scopes = FileScopes(tree, txt, _configured_client_var)
+    rf.names = scopes.module_names
+    rf.is_script = scopes.is_script
+    rf.default_exports = scopes.default_exports(tree.root_node)
 
-    def collect_calls(body) -> list:
+    def _arg_count(call_node) -> int | None:
+        """How many arguments a call passes; None when a spread or a template string hides it."""
+        args = field(call_node, "arguments")
+        if args is None:
+            return 0  # `new Foo`
+        if args.type != "arguments" or any(a.type == "spread_element" for a in args.children):
+            return None
+        return sum(1 for a in args.named_children if a.type != "comment")
+
+    def _rebinds_super(n, body) -> bool:
+        """True if `super` at call `n` belongs to a class or object method nested inside `body` (a
+        `class Inner extends Other { constructor() { super() } }` declared in an outer method): resolution
+        maps "super" to the OUTER class's base, so such a call would get a wrong edge."""
+        p = n.parent
+        while p is not None and p != body:
+            if p.type in ("class_body", "method_definition"):
+                return True
+            p = p.parent
+        return False
+
+    def collect_calls(body, prune=None) -> list:
         if body is None:
             return []
         out: list = []
@@ -316,11 +520,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         # Start from the body node itself, not its children: an expression-bodied arrow
         # (`() => make(s)`) has the call_expression *as* the body, so descending straight into
         # children would skip the outermost call.
-        stack = [body]
+        scope = outer = scopes.scope_at(body)
+        stack: list = [body]  # nodes, and (scope,) where the subtree of one that opened a scope ends
         while stack:
             n = stack.pop()
-            if n.type in ("call_expression", "new_expression"):
-                is_new = n.type == "new_expression"
+            if type(n) is tuple:
+                scope = n[0]
+                continue
+            if prune is not None and prune(n):
+                continue  # a subtree whose calls belong to another scope (a method body, a nested decl)
+            node_type = n.type
+            if node_type in ("call_expression", "new_expression"):
+                is_new = node_type == "new_expression"
                 callee = field(n, "constructor" if is_new else "function")
                 # Unwrap callee wrappers that are transparent to the call target, so the call site is
                 # recorded (and SCIP's occurrence, anchored at the inner identifier, matches): `(b.run)()`,
@@ -329,20 +540,115 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 while callee is not None and callee.type in _TRANSPARENT_CALLEES:
                     callee = next((c for c in callee.named_children if c.type in _CALLEE_EXPR_NODES), None)
                 nm, recv = _callee(callee)
+                if recv == "super" and _rebinds_super(n, body):
+                    nm = None  # a nested class's / object method's `super`: not this callable's base class
                 if nm:
                     line = _callee_line(callee)
-                    # Dedup by line too: the deep pass's line-precise gate needs EVERY call site's line, so
-                    # `x.run()` on two lines must keep both (a name-only key would drop the second). Same
-                    # (name, receiver, kind) on the SAME line is still one call.
-                    key = (nm, recv, is_new, line)
+                    col = _callee_col(callee)
+                    # Dedup by (line, col) too: the deep pass's call-site gate needs EVERY site's position, so
+                    # `x.run()` on two lines -- or two same-name calls on ONE line (`a.run(); b.run()`) -- must
+                    # each be kept (a name-only key would drop the second). Same position is still one call.
+                    key = (nm, recv, is_new, line, col)
                     if key not in seen:
                         seen.add(key)
                         http_url = http_method = None
                         if not is_new and _is_http_idiom(nm, recv, http_client_vars):  # gate the arg walk (perf)
                             http_url, http_method = _http_request(n, nm)
+                        handler_args, register_target = ([], None) if is_new else _handler_args(n)
+                        bound = scopes.lookup(scope, recv or nm)
                         out.append(RawCall(name=nm, receiver=recv, is_new=is_new, http_url=http_url,
-                                           http_method=http_method, line=line))
-            stack.extend(n.children)
+                                           http_method=http_method, line=line, col=col,
+                                           member_callee=callee is not None and callee.type == "member_expression",
+                                           handler_args=handler_args, register_target=register_target,
+                                           arg_count=_arg_count(n), bound=bound,
+                                           receiver_rebound=recv is not None and bound is not None
+                                           and scopes.is_inner(scope, outer, recv)))
+            elif node_type in _JSX_ELEMENTS:
+                tag = field(n, "name")
+                if _is_component_tag(tag):
+                    nm, recv = _callee(tag)
+                    if tag.type == "member_expression" and recv is None:
+                        recv = txt(field(tag, "object"))  # `<A.B.C>`: still a member tag, never bare
+                    out.append(RawCall(name=nm, receiver=recv, line=_callee_line(tag), col=_callee_col(tag),
+                                       is_jsx=True, bound=scopes.lookup(scope, recv or nm)))
+            elif node_type in SCOPE_NODES:
+                stack.append((scope,))
+                scope = scopes.enter(n, scope)
+            stack.extend(n.named_children)
+        return out
+
+    def _is_component_tag(tag) -> bool:
+        """React's rule for a JSX tag: a lowercase identifier (`div`, `my-el`) is an intrinsic host element,
+        anything else names a component -- a capitalized identifier or a member expression (`<Tabs.Panel>`,
+        `<this.Slot>`). Namespaced tags (`<svg:rect>`) and fragments (no name) are never components."""
+        if tag is None:
+            return False
+        if tag.type == "identifier":
+            first = txt(tag)[:1]
+            return bool(first) and not ("a" <= first <= "z")
+        return tag.type == "member_expression"
+
+    def _module_prune(n) -> bool:
+        """Subtrees `collect_calls` must not descend into when gathering module-scope calls -- their calls
+        belong to another scope, not the Module (CodeRabbit #854):
+          * a named/generator function DECLARATION anywhere (even nested in a block) -- hoisted, defined but
+            not run at module load; its body is owned by its own Function node;
+          * a class/object METHOD body (`method_definition` -> `statement_block`) -- owned by its Method node,
+            and run on call, not at definition. Its computed NAME (`[key()]() {}`) is NOT pruned: that key
+            expression evaluates when the class is defined, so its calls stay module-scope;
+          * a class FIELD value (`public_field_definition` value) -- an instance field runs per construction,
+            not at module load, so its initializer/arrow is not a module call. The field NAME is not pruned.
+        Anonymous callbacks (`describe(() => ...)`) and IIFEs are expressions, not declarations, so they are
+        walked normally -- their calls ARE module-scope."""
+        if n.type in _FUNC_DECLS:
+            return True
+        p = n.parent
+        if p is None:
+            return False
+        # A CLASS method body only (parent chain method_definition -> class_body); an object-literal method
+        # body is left walked, so its calls stay module-scope exactly as before this change.
+        if (n.type == "statement_block" and p.type == "method_definition"
+                and p.parent is not None and p.parent.type == "class_body"):
+            return True
+        if p.type == "public_field_definition":
+            val = field(p, "value")
+            return val is not None and n.start_byte == val.start_byte and n.end_byte == val.end_byte
+        # A `const f = () => ...` directly inside a namespace body is a Function (see _namespace_members), so
+        # its body is owned by that Function, as for a top-level one.
+        if n.type in _FUNC_VALUE_KINDS and p.type == "variable_declarator" and _in_namespace_body(p.parent):
+            return True
+        return False
+
+    def module_scope_calls() -> list:
+        """Call sites in module-scope code (see RawFile.module_calls). Declared callables own their bodies'
+        calls, so a function declaration and a `const f = () => ...` value are skipped; a re-export and an
+        import carry no calls.
+
+        A class is NOT skipped wholesale: its `extends`/heritage (and any decorator or computed member name)
+        runs when the module defines the class, so those calls belong to the Module (`class Page extends
+        makeBase() {}` -> Module CALLS makeBase). `_module_prune` keeps the body's method/field contents out
+        (owned by their Method nodes / run on use) while letting those definition-time expressions through,
+        and also excludes nested function declarations (CodeRabbit #854)."""
+        out: list = []
+        for child in tree.root_node.children:
+            node = child
+            if child.type == "export_statement":
+                if field(child, "source") is not None:
+                    continue
+                node = field(child, "declaration") or field(child, "value")
+                if node is None:
+                    continue
+            # Skip a function declaration / import wholesale; a class declaration falls through so its
+            # heritage (and computed member names) are collected while `_module_prune` excludes the bodies.
+            if node.type in _CALL_OWNING_DECLS and node.type not in _CLASS_DECLS:
+                continue
+            if node.type in _LEXICAL:
+                for d in node.children:
+                    value = field(d, "value") if d.type == "variable_declarator" else None
+                    if value is not None and value.type not in _FUNC_VALUE_KINDS:
+                        out.extend(collect_calls(value, _module_prune))  # a `= class {...}` value too
+                continue
+            out.extend(collect_calls(node, _module_prune))
         return out
 
     def method_from(node) -> RawMethod:
@@ -519,6 +825,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return RawImport(module=src, kind="side_effect", line_start=lines(node)[0])
         names: list[str] = []
         kind = "named"
+        renamed: dict[str, str] = {}
         for c in clause.children:
             if c.type == "identifier":  # default import
                 kind = "default" if not names else kind
@@ -531,7 +838,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     if spec.type == "import_specifier":
                         alias = field(spec, "alias")
                         names.append(txt(alias) if alias is not None else txt(field(spec, "name")))
-        return RawImport(module=src, kind=kind, names=names, line_start=lines(node)[0])
+                        if alias is not None:
+                            renamed[txt(alias)] = txt(field(spec, "name"))
+        return RawImport(module=src, kind=kind, names=names, line_start=lines(node)[0], renamed=renamed)
 
     def reexport_from(node) -> RawImport | None:
         """`export { A } from "m"` / `export * from "m"` -- a Module->Module dependency."""
@@ -548,26 +857,54 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     names.append(txt(alias) if alias is not None else txt(field(spec, "name")))
         return RawImport(module=src, kind="reexport", names=names, line_start=lines(node)[0])
 
-    def dispatch_declaration(decl, exported: bool, outer=None) -> None:
+    def dispatch_declaration(decl, exported: bool, outer=None, ns: str = "") -> None:
         # A comment above `export class X` / `export const f = ...` attaches to the OUTER
         # export_statement, so `outer` (the wrapper, or None when the decl is bare) is consulted.
+        # `ns` is the enclosing namespace path ("" at top level), stamped on what this declares.
         doc = doc_for(decl, outer)
+        made = None
         if decl.type in _CLASS_DECLS:
-            rf.classes.append(class_from(decl, exported, doc))
+            made = class_from(decl, exported, doc)
+            rf.classes.append(made)
         elif decl.type == "interface_declaration":
-            rf.interfaces.append(interface_from(decl, exported, doc))
+            made = interface_from(decl, exported, doc)
+            rf.interfaces.append(made)
         elif decl.type == "enum_declaration":
-            rf.enums.append(enum_from(decl, exported, doc))
+            made = enum_from(decl, exported, doc)
+            rf.enums.append(made)
         elif decl.type == "type_alias_declaration":
-            rf.type_aliases.append(type_alias_from(decl, exported, doc))
+            made = type_alias_from(decl, exported, doc)
+            rf.type_aliases.append(made)
         elif decl.type == "function_declaration":
             name = txt(field(decl, "name"))
             if name:
-                rf.functions.append(function_from(decl, exported, "FUNCTION", name, doc))
+                made = function_from(decl, exported, "FUNCTION", name, doc)
+                rf.functions.append(made)
         elif decl.type in _LEXICAL:
-            _lexical_functions(decl, exported, doc)
+            _lexical_functions(decl, exported, doc, ns)
+        elif _is_namespace(decl):
+            _namespace_members(_is_namespace(decl), ns)
+        if made is not None:
+            made.namespace = ns
 
-    def _lexical_functions(decl, exported: bool, doc: str = "") -> None:
+    def _namespace_members(ns_node, outer_ns: str) -> None:
+        """The declarations inside a `namespace N { ... }` / `module N { ... }` body, extracted like top-level
+        ones (`export namespace Event { export function any() }` -> Function `any`), nested namespaces
+        included. `name` stays simple -- what SCIP's definition join matches on; the namespace path
+        (`Event`, `A.B` for `namespace A.B {}` or a nested one) is kept on `namespace` and keys the id."""
+        body = field(ns_node, "body")
+        if body is None:
+            return
+        ns = ".".join(p for p in (outer_ns, txt(field(ns_node, "name"))) if p)
+        for child in body.named_children:
+            if child.type == "export_statement":
+                decl = field(child, "declaration")
+                if decl is not None:
+                    dispatch_declaration(decl, exported=True, outer=child, ns=ns)
+            else:
+                dispatch_declaration(child, exported=False, ns=ns)
+
+    def _lexical_functions(decl, exported: bool, doc: str = "", ns: str = "") -> None:
         """`const f = () => ...` / `const g = function () {}` -> a module-level Function. Plain
         value bindings (`const x = 42`) are deferred (no Variable node in v1). The doc comment
         sits above the `lexical_declaration` (or its export wrapper), never the arrow/function
@@ -577,11 +914,15 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 continue
             value = field(d, "value")
             if value is not None and value.type in _FUNC_VALUE_KINDS:
-                name = txt(field(d, "name"))
+                name_node = field(d, "name")
+                name = txt(name_node)
                 if name:
-                    rf.functions.append(
-                        function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
-                    )
+                    fn = function_from(value, exported, _FUNC_VALUE_KINDS[value.type], name, doc)
+                    fn.namespace = ns
+                    fn.name_line = lines(name_node)[0]
+                    keyword = decl.children[0].type if decl.children else ""
+                    fn.declaration = keyword if keyword in ("const", "let", "var") else ""
+                    rf.functions.append(fn)
 
     for child in tree.root_node.children:
         if child.type == "import_statement":
@@ -599,4 +940,5 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         else:
             dispatch_declaration(child, exported=False)
 
+    rf.module_calls = module_scope_calls()
     return rf

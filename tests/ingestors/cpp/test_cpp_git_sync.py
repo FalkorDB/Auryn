@@ -271,3 +271,176 @@ def test_ambiguous_include_basename_split_across_seed_and_emit(graph, falkordb_c
         assert graph.query("MATCH (:File)-[r:INCLUDES]->() RETURN count(r)").result_set[0][0] == 0
     finally:
         full.delete()
+
+
+def test_incremental_ignores_dotted_sibling_project(falkordb_connection, tmp_path):
+    """Ingesting `app` alongside `app.copy` must never let `app`'s incremental queries read
+    `app.copy`'s global-namespace (`cpp://app.copy.class.*`) or namespaced nodes as its own
+    (`app` vs `app.copy` share the `.` prefix). Incremental sync must match a full ingest."""
+    from uuid import uuid4
+
+    from sync._helpers import GitRepo, assert_graphs_equal, dump
+
+    app_repo = GitRepo.init(tmp_path / "app")
+    app_repo.write({
+        "shared.hpp": (
+            "#pragma once\n"
+            "class Shared { public: int ping(); };\n"
+            "namespace ns { class Box { public: int val(); }; int helper(); }\n"
+            "int global_fn();\n"
+        ),
+        "shared.cc": (
+            '#include "shared.hpp"\n'
+            "int Shared::ping() { return global_fn(); }\n"
+            "namespace ns { int Box::val() { return helper(); } int helper() { return 1; } }\n"
+            "int global_fn() { return 2; }\n"
+        ),
+    })
+    sha1 = app_repo.commit("a1: baseline")
+
+    copy_repo = GitRepo.init(tmp_path / "app_copy")
+    copy_repo.write({
+        "shared.hpp": (
+            "#pragma once\n"
+            "class Shared { public: int ping(); };\n"
+            "class Rival { public: int x(); };\n"
+            "namespace ns { class Box { public: int val(); }; }\n"
+        ),
+        "shared.cc": (
+            '#include "shared.hpp"\n'
+            "int Shared::ping() { return 9; }\n"
+            "int Rival::x() { return 10; }\n"
+            "namespace ns { int Box::val() { return 11; } }\n"
+            "int global_fn() { return 12; }\n"
+        ),
+    })
+    copy_sha = copy_repo.commit("copy1")
+
+    app_repo.write({
+        "extra.hpp": "#pragma once\nnamespace extra {\nclass Shared {};\nclass Rival {};\n}\n",
+        "extra.cc": '#include "extra.hpp"\nint global_extra() { return 3; }\n',
+        "shared.cc": (
+            '#include "shared.hpp"\n'
+            "int Shared::ping() { return global_fn() + 1; }\n"
+            "namespace ns { int Box::val() { return helper(); } int helper() { return 1; } }\n"
+            "int global_fn() { return 2; }\n"
+        ),
+    })
+    sha2 = app_repo.commit("a2: add rival types/functions and edit shared.cc")
+
+    cache = tmp_path / "cache"
+    incr = falkordb_connection.select_graph(f"cpp_dot_incr_{uuid4().hex}")
+    full = falkordb_connection.select_graph(f"cpp_dot_full_{uuid4().hex}")
+    try:
+        ingest.ingest_repository(GraphWriter(incr), str(app_repo.root), ref=sha1,
+                                 project_name="app", cache_root=cache, deep="off", auto_install=False)
+        ingest.ingest_repository(GraphWriter(incr), str(copy_repo.root), ref=copy_sha,
+                                 project_name="app.copy", cache_root=cache, deep="off", auto_install=False)
+        ingest.ingest_repository(GraphWriter(incr), str(app_repo.root), ref=sha2,
+                                 project_name="app", cache_root=cache, deep="off", auto_install=False)
+
+        ingest.ingest_repository(GraphWriter(full), str(copy_repo.root), ref=copy_sha,
+                                 project_name="app.copy", cache_root=cache, deep="off", auto_install=False)
+        ingest.ingest_repository(GraphWriter(full), str(app_repo.root), ref=sha2,
+                                 project_name="app", cache_root=cache, deep="off", auto_install=False)
+
+        assert_graphs_equal(dump(full), dump(incr), "cpp dotted sibling project")
+    finally:
+        for g in (incr, full):
+            try:
+                g.delete()
+            except Exception:
+                pass
+
+
+def test_adding_local_definition_relinks_cross_project_calls(falkordb_connection, tmp_path):
+    """Project A calls `f()`, `ns::g()`, `Foo::create()` and declares `proto_fn()`, all initially
+    linked onto project B's definitions via cross-repo reconciliation. Adding local definitions in A
+    (leaving caller.cc and proto.hpp untouched) must retarget A's CALLS/DECLARES edges to A's own
+    symbols so incremental sync matches a full ingest."""
+    from uuid import uuid4
+
+    from sync._helpers import GitRepo, assert_graphs_equal, dump
+
+    repo_b = GitRepo.init(tmp_path / "repo_b")
+    repo_b.write({
+        "b.cc": (
+            "int f() { return 1; }\n"
+            "void proto_fn() {}\n"
+            "namespace ns { int g() { return 2; } }\n"
+            "namespace Foo { int create() { return 3; } }\n"
+        ),
+    })
+    sha_b = repo_b.commit("b1: external definitions")
+
+    repo_a = GitRepo.init(tmp_path / "repo_a")
+    repo_a.write({
+        "proto.hpp": "#pragma once\nvoid proto_fn();\n",
+        "caller.cc": (
+            '#include "proto.hpp"\n'
+            "int caller() {\n"
+            "  proto_fn();\n"
+            "  return f() + ns::g() + Foo::create();\n"
+            "}\n"
+        ),
+    })
+    sha_a1 = repo_a.commit("a1: calls linked to B")
+
+    repo_a.write({
+        "defs.cc": (
+            "int f() { return 10; }\n"
+            "void proto_fn() {}\n"
+            "namespace ns { int g() { return 20; } }\n"
+        ),
+        "foo.hpp": "#pragma once\nclass Foo {\npublic:\n  static int create();\n};\n",
+        "foo.cc": '#include "foo.hpp"\nint Foo::create() { return 30; }\n',
+    })
+    sha_a2 = repo_a.commit("a2: A gains local definitions while caller.cc & proto.hpp stay untouched")
+
+    cache = tmp_path / "cache"
+    incr = falkordb_connection.select_graph(f"cpp_relink_incr_{uuid4().hex}")
+    full = falkordb_connection.select_graph(f"cpp_relink_full_{uuid4().hex}")
+    try:
+        ingest.ingest_repository(GraphWriter(incr), str(repo_b.root), ref=sha_b,
+                                 project_name="proj_b", cache_root=cache, deep="off", auto_install=False)
+        ingest.ingest_repository(GraphWriter(incr), str(repo_a.root), ref=sha_a1,
+                                 project_name="proj_a", cache_root=cache, deep="off", auto_install=False)
+        # Before a2, caller() is linked to proj_b's definitions.
+        callees_before = {
+            r[0] for r in incr.query(
+                "MATCH (:Function {id:'cpp://proj_a.func.caller()'})-[:CALLS]->(t) RETURN t.id"
+            ).result_set
+        }
+        assert callees_before == {
+            "cpp://proj_b.func.f()",
+            "cpp://proj_b.func.proto_fn()",
+            "cpp://proj_b/namespace/ns.func.g()",
+            "cpp://proj_b/namespace/foo.func.create()",
+        }
+
+        ingest.ingest_repository(GraphWriter(incr), str(repo_a.root), ref=sha_a2,
+                                 project_name="proj_a", cache_root=cache, deep="off", auto_install=False)
+
+        ingest.ingest_repository(GraphWriter(full), str(repo_b.root), ref=sha_b,
+                                 project_name="proj_b", cache_root=cache, deep="off", auto_install=False)
+        ingest.ingest_repository(GraphWriter(full), str(repo_a.root), ref=sha_a2,
+                                 project_name="proj_a", cache_root=cache, deep="off", auto_install=False)
+
+        assert_graphs_equal(dump(full), dump(incr), "cpp cross-project relink")
+        callees_after = {
+            r[0] for r in incr.query(
+                "MATCH (:Function {id:'cpp://proj_a.func.caller()'})-[:CALLS]->(t) RETURN t.id"
+            ).result_set
+        }
+        assert callees_after == {
+            "cpp://proj_a.func.f()",
+            "cpp://proj_a.func.proto_fn()",
+            "cpp://proj_a/namespace/ns.func.g()",
+            "cpp://proj_a.class.foo.method.create()",
+        }
+    finally:
+        for g in (incr, full):
+            try:
+                g.delete()
+            except Exception:
+                pass

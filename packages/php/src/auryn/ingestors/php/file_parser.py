@@ -171,35 +171,58 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             return txt(nm) if nm is not None and nm.type == "name" else None
         return None
 
+    def uses_of(node) -> list[RawUse]:
+        """`use A\\B as C;`, `use function A\\f;` and the grouped `use A\\{B, function f}`."""
+        def kind_of(n) -> str | None:
+            return next((c.type for c in n.children if c.type in ("function", "const")), None)
+
+        group = next((c for c in node.children if c.type == "namespace_use_group"), None)
+        prefix = next((txt(c) for c in node.children if c.type == "namespace_name"), "") if group is not None else ""
+        out: list[RawUse] = []
+        for clause in (group or node).children:
+            if clause.type != "namespace_use_clause":
+                continue
+            target = next((c for c in clause.children if c.type in (*_NAME_NODES, "namespace_name")), None)
+            alias = field(clause, "alias")
+            if target is not None:
+                name = f"{prefix}\\{txt(target)}" if prefix else txt(target)
+                out.append(RawUse(name=name.lstrip("\\"), alias=txt(alias) if alias is not None else None,
+                                  kind=kind_of(clause) or kind_of(node) or "class"))
+        return out
+
     def collect_calls(body) -> list[RawCall]:
         if body is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
 
-        def add(name, receiver, kind):
-            key = (name, receiver, kind)
-            if name and key not in seen:
-                seen.add(key)
-                out.append(RawCall(name=name, receiver=receiver, kind=kind))
+        def add(name, receiver, kind, name_node, named=None):
+            written = type_text(named) if named is not None and named.type in ("qualified_name", "relative_name") else ""
+            key = (name, receiver, kind, written)
+            if name:
+                if key not in seen:
+                    seen[key] = RawCall(name=name, receiver=receiver, kind=kind, written=written)
+                    out.append(seen[key])
+                # The line of the callee's LAST token (the name after any namespace or `->`), 1-based.
+                seen[key].lines.append(name_node.end_point[0] + 1)
 
         stack = [body]
         while stack:
             n = stack.pop()
             if n.type == "function_call_expression":
-                add(simple_name(field(n, "function")), None, "function")
+                add(simple_name(field(n, "function")), None, "function", field(n, "function"), field(n, "function"))
             elif n.type == "member_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
-                    add(txt(nm), call_receiver(field(n, "object")), "method")
+                    add(txt(nm), call_receiver(field(n, "object")), "method", nm)
             elif n.type == "scoped_call_expression":
                 nm = field(n, "name")
                 if nm is not None and nm.type == "name":
-                    add(txt(nm), simple_name(field(n, "scope")), "static")
+                    add(txt(nm), simple_name(field(n, "scope")), "static", nm, field(n, "scope"))
             elif n.type == "object_creation_expression":
                 nm = next((c for c in n.children if c.type in _NAME_NODES), None)
                 if nm is not None:
-                    add(simple_name(nm), None, "new")
+                    add(simple_name(nm), None, "new", nm, nm)
             stack.extend(n.children)
         return out
 
@@ -271,11 +294,11 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         elif member.type == "use_declaration":  # `use TraitName;`
             rt.traits.extend(name_list(member))
 
-    def build_type(node, namespace: str) -> RawType:
+    def build_type(node, namespace: str, uses: list[RawUse]) -> RawType:
         kind = _TYPE_DECL_KINDS[node.type]
         ls, le = lines(node)
         rt = RawType(
-            kind=kind, name=txt(field(node, "name")), namespace=namespace,
+            kind=kind, name=txt(field(node, "name")), namespace=namespace, uses=uses,
             is_abstract=has_mod(node, "abstract_modifier"), is_final=has_mod(node, "final_modifier"),
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )
@@ -310,19 +333,20 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                         ))
         return rt
 
-    def build_function(node) -> RawFunction:
+    def build_function(node, namespace: str, uses: list[RawUse]) -> RawFunction:
         ls, le = lines(node)
         return RawFunction(
-            name=txt(field(node, "name")),
+            name=txt(field(node, "name")), namespace=namespace, uses=uses,
             return_type=type_text(field(node, "return_type")) or None,
             parameters=parameters(field(node, "parameters")),
             calls=collect_calls(field(node, "body")),
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )
 
-    # -- top-level walk (tracks the current namespace) -------------------------------------
+    # -- top-level walk (tracks the current namespace and its imports) ---------------------
 
     def walk_top(nodes, current_ns: str) -> None:
+        uses: list[RawUse] = []  # those of the current namespace declaration written so far
         for child in nodes:
             if child.type == "namespace_definition":
                 ns = txt(field(child, "name"))
@@ -330,20 +354,16 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 if body is not None:
                     walk_top(body.children, ns)
                 else:  # `namespace X;` -- applies to the following siblings
-                    current_ns = ns
+                    current_ns, uses = ns, []
                     if not rf.namespace:
                         rf.namespace = ns
             elif child.type == "namespace_use_declaration":
-                for clause in child.children:
-                    if clause.type == "namespace_use_clause":
-                        target = next((c for c in clause.children if c.type in _NAME_NODES), None)
-                        alias = field(clause, "alias")
-                        if target is not None:
-                            rf.uses.append(RawUse(name=txt(target), alias=txt(alias) if alias is not None else None))
+                uses.extend(uses_of(child))
+                rf.uses.extend(uses_of(child))
             elif child.type in _TYPE_DECL_KINDS:
-                rf.types.append(build_type(child, current_ns))
+                rf.types.append(build_type(child, current_ns, list(uses)))
             elif child.type == "function_definition":
-                rf.functions.append(build_function(child))
+                rf.functions.append(build_function(child, current_ns, list(uses)))
 
     walk_top(tree.root_node.children, "")
     return rf

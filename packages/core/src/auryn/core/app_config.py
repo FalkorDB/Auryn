@@ -16,10 +16,37 @@ before ``install`` has ever run. Reading uses stdlib ``tomllib``; writing uses `
 
 from __future__ import annotations
 
+import contextlib
+import locale
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
+from urllib.parse import parse_qsl, urlsplit
 
 from auryn.core.home import config_path
+
+try:
+    import fcntl
+except ImportError:  # native Windows -- config RMW stays unserialized there (as it was before)
+    fcntl = None
+
+
+@contextlib.contextmanager
+def _config_lock():
+    """Serialize read-modify-write updates to config.toml so two concurrent updaters -- e.g. a schema
+    migration bumping the version while a commit hook's register_repo runs -- can't clobber each
+    other's change (load A, load B, save A, save B loses B). fcntl-based; best-effort on Windows."""
+    if fcntl is None:
+        yield
+        return
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 @dataclass(frozen=True)
@@ -36,6 +63,62 @@ class Backend:
 
 
 @dataclass(frozen=True)
+class EmbedEndpoint:
+    """The user's own embedding API (the ``[embeddings]`` url/model keys), used instead of the
+    built-in local model. Any server that answers the common ``POST {url}/embeddings`` request
+    (``{"model", "input"}`` -> ``data[].embedding``) fits: OpenAI, Ollama, vLLM, LM Studio, Hugging
+    Face TEI, or a LiteLLM proxy in front of anything else. The key is never stored here: only the
+    NAME of the environment variable that holds it."""
+
+    url: str
+    model: str
+    dim: int | None = None  # filled in by `auryn embedder set` from a test call
+    api_key_env: str | None = None
+    query_prefix: str = ""  # some models expect a marker on questions (e.g. "search_query: ")
+    document_prefix: str = ""  # ... and on the code they embed (e.g. "search_document: ")
+
+
+# Query parameter names that carry a credential: never saved to config.toml. Matched on whole
+# words of the name (api-key, access_token, X-Amz-Signature), so `author` or `design` pass.
+_SECRET_QUERY_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd", "pwd", "auth",
+                                 "authorization", "sig", "signature", "credential", "credentials"})
+
+
+# All-lowercase compounds (accesstoken, clientsecret) carry no word break; match their endings.
+_COMPOUND_SECRET_ENDINGS = ("apikey", "token", "secret", "password", "passwd", "signature", "credential", "credentials")
+
+
+def _is_secret_query_key(name: str) -> bool:
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)  # accessToken -> access Token
+    words = re.split(r"[^a-z0-9]+", spaced.lower())
+    joined = re.sub(r"[^a-z0-9]", "", name.lower())  # apikey, accesstoken, clientsecret
+    return any(w in _SECRET_QUERY_WORDS for w in words) or any(joined.endswith(w) for w in _COMPOUND_SECRET_ENDINGS)
+
+
+def endpoint_url_problem(url: str) -> str | None:
+    """Why `url` can't be an embedding API's URL, or None when it can: an ``http(s)://`` URL with a
+    host (and, if given, a valid port)."""
+    try:
+        parts = urlsplit(url.strip())
+        parts.port  # noqa: B018 -- raises ValueError on a bad port
+    except ValueError as exc:
+        return f"not a valid URL ({exc})"
+    if parts.scheme.lower() not in ("http", "https"):
+        return "it must start with http:// or https://"
+    if not parts.hostname:
+        return "it names no host"
+    if "@" in parts.netloc:  # urllib can't send it anyway, and it would put a secret in config.toml
+        return "it holds a user:password@ part -- pass the key with --api-key-env instead"
+    if parts.fragment:  # never sent, and a pasted `#access_token=...` would be saved in config.toml
+        return "it has a #fragment, which is never sent -- remove it"
+    secret = next((k for k, _ in parse_qsl(parts.query, keep_blank_values=True)
+                   if _is_secret_query_key(k)), None)
+    if secret:  # it would be saved verbatim in config.toml
+        return f"its query holds {secret}=, which looks like a credential -- pass the key with --api-key-env instead"
+    return None
+
+
+@dataclass(frozen=True)
 class AgentRegistration:
     """One agent ``install`` registered the MCP server with -- enough for ``uninstall`` to
     reverse it exactly (which agent, which scope, and where its copy of the skill went)."""
@@ -43,8 +126,8 @@ class AgentRegistration:
     name: str  # e.g. "claude-code"
     scope: str = "user"
     server_name: str = "auryn"  # the name under which the MCP server was registered
-    skill_path: str | None = None  # directory the skill was copied to, if any (Claude Code)
-    config_path: str | None = None  # the agent config file our entry was merged into (file-based agents)
+    skill_path: str | None = None  # directory the skill was copied to, if any
+    config_path: str | None = None  # the agent's config file our entry, or Codex's hooks, went into
 
 
 VALID_TRIGGERS = ("manual", "commit", "save")
@@ -63,6 +146,27 @@ class RepoRegistration:
     project_name: str | None = None
     trigger: str | None = None  # None -> the install-wide [resync].trigger
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off for this repo (additive to install-wide)
+    # What the last ingest indexed, so a later re-ingest can cover the same files: its
+    # `--include-dir/--exclude-dir/--include-ext/--exclude-ext` lists (only the non-empty ones) and
+    # whether dependency source was ingested. None = not recorded (registered before Auryn kept them).
+    filters: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    include_deps: bool | None = None
+
+    def ingest_filters(self) -> dict[str, tuple[str, ...]] | None:
+        """The recorded filters as `ingest_directory` keywords (every key present), or None if unrecorded."""
+        if self.filters is None:
+            return None
+        recorded = dict(self.filters)
+        return {k: tuple(recorded.get(k, ())) for k in FILTER_KEYS}
+
+
+# The ingest file filters a registration records (the `ingest_directory` keyword names).
+FILTER_KEYS = ("include_dirs", "exclude_dirs", "include_suffixes", "exclude_suffixes")
+
+
+def recorded_filters(filters: dict | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """A registration's `filters` value for an ingest run with `filters` (None = no filters)."""
+    return tuple((k, tuple(filters[k])) for k in FILTER_KEYS if filters and filters.get(k))
 
 
 @dataclass(frozen=True)
@@ -73,6 +177,37 @@ class Config:
     repos: tuple[RepoRegistration, ...] = ()
     disabled_hooks: tuple[str, ...] = ()  # post hooks turned off machine-wide (see core/registry.py)
     embed_mode: str = "background"  # inline | background | off -- how the always-on embed runs (see embedder.embed_mode)
+    embed_endpoint: EmbedEndpoint | None = None  # the user's own embedding API; None = the built-in model
+    git_info_enabled: bool = False  # collect local git history and public GitHub metadata on ingest
+    ingest_deps: bool = False  # machine-wide default: also ingest dependency source (vendor, node_modules, ...).
+    # Per-ingest `--include-deps`/`--no-include-deps` (AURYN_INGEST_DEPS) overrides this (see dep_policy).
+    # Graph-schema generation this machine last ingested under (graph_model.GRAPH_SCHEMA_VERSION).
+    # 0 means "never stamped" (pre-#851, or a fresh install). When it trails the running Auryn's
+    # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
+    # warns about them once (see schema_migration).
+    schema_version: int = 0
+
+
+def _parse_endpoint(section: object) -> EmbedEndpoint | None:
+    """The ``[embeddings]`` endpoint keys, or None when they are absent or unusable. A config the
+    user hand-edited into a bad shape must never break an ingest: it falls back to the built-in model."""
+    if not isinstance(section, dict):
+        return None
+    url, model = section.get("url"), section.get("model")
+    if not (isinstance(url, str) and url.strip() and isinstance(model, str) and model.strip()):
+        return None
+    if endpoint_url_problem(url) is not None:
+        return None
+    dim = section.get("dim")
+    key_env = section.get("api_key_env")
+    return EmbedEndpoint(
+        url=url.strip(),
+        model=model.strip(),
+        dim=dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None,
+        api_key_env=key_env.strip() if isinstance(key_env, str) and key_env.strip() else None,
+        query_prefix=str(section.get("query_prefix") or ""),
+        document_prefix=str(section.get("document_prefix") or ""),
+    )
 
 
 def _parse_backend(section: dict) -> Backend:
@@ -94,7 +229,12 @@ def load_config() -> Config:
     path = config_path()
     if not path.exists():
         return Config()
-    data = tomllib.loads(path.read_text())
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:  # saved on Windows by a version that wrote the system's own encoding
+        text = raw.decode(locale.getencoding())
+    data = tomllib.loads(text)
     backend = _parse_backend(data.get("backend", {}))
     agents = tuple(
         AgentRegistration(
@@ -106,6 +246,8 @@ def load_config() -> Config:
         )
         for a in data.get("install", {}).get("agents", [])
     )
+    if not all(isinstance(a.name, str) for a in agents):  # it keys the manifest: fail here, not mid-install
+        raise ValueError("an [[install.agents]] name is not text")
     trigger = data.get("resync", {}).get("trigger", "commit")
     if trigger not in VALID_TRIGGERS:
         trigger = "commit"
@@ -116,16 +258,34 @@ def load_config() -> Config:
             project_name=r.get("project_name"),
             trigger=r.get("trigger"),
             disabled_hooks=tuple(r.get("disabled_hooks", [])),
+            filters=(tuple((k, tuple(str(v) for v in r["filters"].get(k, ()))) for k in FILTER_KEYS
+                           if r["filters"].get(k)) if isinstance(r.get("filters"), dict) else None),
+            include_deps=r["include_deps"] if isinstance(r.get("include_deps"), bool) else None,
         )
         for r in data.get("repo", [])
-        if r.get("local_dir")
+        if r.get("local_dir") and isinstance(r["local_dir"], str)  # a folder: `local_dir = 123` names none
     )
     disabled_hooks = tuple(data.get("hooks", {}).get("disabled", []))
-    embed_mode = str(data.get("embeddings", {}).get("mode", "background")).strip().lower()
+    embeddings = data.get("embeddings", {})
+    embed_mode = str(embeddings.get("mode", "background") if isinstance(embeddings, dict) else "background").strip().lower()
+    embed_endpoint = _parse_endpoint(embeddings)
     if embed_mode not in ("inline", "background", "off"):
         embed_mode = "background"  # a stray value must never break an ingest; fall back to the default
+    # Robust against a malformed config: `git_info = false` (a bare value, not a table) would make
+    # `.get("enabled")` raise AttributeError and crash every ingest; `enabled = "false"` (a string)
+    # is truthy under bool() and would silently opt IN. Require a real TOML boolean `true` in a table.
+    gi = data.get("git_info", {})
+    git_info_enabled = isinstance(gi, dict) and gi.get("enabled") is True
+    ing = data.get("ingest", {})  # require a real TOML boolean `true` in a table, like git_info above
+    ingest_deps = isinstance(ing, dict) and ing.get("deps") is True
+    try:
+        schema_version = int(data.get("schema_version", 0))
+    except (TypeError, ValueError, OverflowError):
+        schema_version = 0  # a stray value (text, inf, …) must never break an ingest
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
-                  disabled_hooks=disabled_hooks, embed_mode=embed_mode)
+                  disabled_hooks=disabled_hooks, embed_mode=embed_mode, embed_endpoint=embed_endpoint,
+                  git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
+                  schema_version=schema_version)
 
 
 def load_backend() -> Backend:
@@ -168,8 +328,27 @@ def save_config(config: Config) -> None:
         doc["resync"] = {"trigger": config.resync_trigger}
     if config.disabled_hooks:
         doc["hooks"] = {"disabled": list(config.disabled_hooks)}
+    embeddings: dict = {}
     if config.embed_mode and config.embed_mode != "background":
-        doc["embeddings"] = {"mode": config.embed_mode}  # only persist a non-default mode
+        embeddings["mode"] = config.embed_mode  # only persist a non-default mode
+    ep = config.embed_endpoint
+    if ep is not None:
+        embeddings.update({k: v for k, v in {
+            "url": ep.url,
+            "model": ep.model,
+            "dim": ep.dim,
+            "api_key_env": ep.api_key_env,
+            "query_prefix": ep.query_prefix or None,
+            "document_prefix": ep.document_prefix or None,
+        }.items() if v is not None})
+    if embeddings:
+        doc["embeddings"] = embeddings
+    if config.git_info_enabled:
+        doc["git_info"] = {"enabled": True}
+    if config.ingest_deps:
+        doc["ingest"] = {"deps": True}  # only persist the non-default (opt-in)
+    if config.schema_version:
+        doc["schema_version"] = config.schema_version
     if config.repos:
         doc["repo"] = [
             {k: v for k, v in {
@@ -178,13 +357,15 @@ def save_config(config: Config) -> None:
                 "project_name": r.project_name,
                 "trigger": r.trigger,
                 "disabled_hooks": list(r.disabled_hooks) if r.disabled_hooks else None,
+                "filters": {k: list(v) for k, v in r.filters} if r.filters is not None else None,
+                "include_deps": r.include_deps,
             }.items() if v is not None}
             for r in config.repos
         ]
 
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(tomli_w.dumps(doc))
+    path.write_bytes(tomli_w.dumps(doc).encode("utf-8"))  # encoded first: failing must not empty the file
     path.chmod(0o600)
 
 
@@ -200,6 +381,14 @@ def set_resync_trigger(trigger: str) -> None:
     save_config(replace(load_config(), resync_trigger=trigger))
 
 
+def set_schema_version(version: int) -> None:
+    """Persist the graph-schema generation this machine has ingested under (see
+    graph_model.GRAPH_SCHEMA_VERSION / schema_migration). Locked read-modify-write so it touches only
+    that one field without clobbering a concurrently-written registry entry (and vice versa)."""
+    with _config_lock():
+        save_config(replace(load_config(), schema_version=int(version)))
+
+
 def set_embed_mode(mode: str) -> None:
     """Persist how auto-embed runs: ``inline`` (synchronous, blocks the ingest), ``background``
     (hand to the detached embed daemon; the default), or ``off``. Durable in ~/.auryn/config.toml;
@@ -211,28 +400,55 @@ def set_embed_mode(mode: str) -> None:
     save_config(replace(load_config(), embed_mode=mode))
 
 
-def register_repo(reg: RepoRegistration) -> None:
-    """Upsert a repo registration (replacing any existing entry for the same local_dir)."""
-    from dataclasses import replace
+def set_embed_endpoint(endpoint: EmbedEndpoint | None) -> None:
+    """Persist the user's own embedding API (None = back to the built-in local model). Every Auryn
+    process reads it from here -- the CLI, the MCP server, the embed daemon and the hooks -- so they
+    all embed with the same model. Locked read-modify-write, like the registry helpers."""
+    with _config_lock():
+        save_config(replace(load_config(), embed_endpoint=endpoint))
 
-    cfg = load_config()
-    kept = tuple(r for r in cfg.repos if r.local_dir != reg.local_dir)
-    save_config(replace(cfg, repos=kept + (reg,)))
+
+def set_git_info_enabled(enabled: bool) -> None:
+    """Enable or disable local Git and public GitHub metadata collection."""
+    save_config(replace(load_config(), git_info_enabled=bool(enabled)))
+
+
+def set_ingest_deps(enabled: bool) -> None:
+    """Persist the machine-wide default for ingesting dependency source (vendor, node_modules, ...).
+    A per-ingest `--include-deps`/`--no-include-deps` overrides it for that run (see dep_policy)."""
+    save_config(replace(load_config(), ingest_deps=bool(enabled)))
+
+
+def register_repo(reg: RepoRegistration) -> None:
+    """Upsert a repo registration (replacing any existing entry for the same local_dir). Locked
+    read-modify-write so a concurrent config update (e.g. a schema migration) isn't clobbered."""
+    with _config_lock():
+        cfg = load_config()
+        kept = tuple(r for r in cfg.repos if r.local_dir != reg.local_dir)
+        save_config(replace(cfg, repos=kept + (reg,)))
 
 
 def unregister_repo(local_dir: str) -> RepoRegistration | None:
-    """Remove and return a repo registration by local_dir (None if it wasn't registered)."""
-    from dataclasses import replace
-
-    cfg = load_config()
-    match = next((r for r in cfg.repos if r.local_dir == local_dir), None)
-    if match is not None:
-        save_config(replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir)))
+    """Remove and return a repo registration by local_dir (None if it wasn't registered). Locked
+    read-modify-write so a concurrent config update isn't clobbered."""
+    with _config_lock():
+        cfg = load_config()
+        match = next((r for r in cfg.repos if r.local_dir == local_dir), None)
+        if match is not None:
+            save_config(replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir)))
     return match
 
 
 def get_repo(local_dir: str) -> RepoRegistration | None:
     return next((r for r in load_config().repos if r.local_dir == local_dir), None)
+
+
+def registered_project_name(reg: RepoRegistration) -> str:
+    """The project a registered repo is ingested as: the stored `project_name`, else the folder's
+    own name -- what `ingest_directory` uses when no name was given, the case where none is stored."""
+    from pathlib import Path
+
+    return reg.project_name or Path(reg.local_dir).name or "repo"
 
 
 def effective_trigger(reg: RepoRegistration | None) -> str:

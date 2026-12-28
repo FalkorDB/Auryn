@@ -19,7 +19,7 @@
 [project]
 name = "falkordb-auryn"
 version = "0.1.0"
-description = "Extracts structural metadata from source code (and SQL databases) into a FalkorDB knowledge graph for AI agent consumption. Umbrella package; language support ships as auryn-<lang> plugins."
+description = "Auryn: the codegraph for your coding agents. Turns any codebase (and SQL databases) into a queryable FalkorDB codegraph your agent traverses over MCP. Umbrella package; language support ships as auryn-<lang> plugins."
 readme = "README.md"
 authors = [{ name = "Roi Lipman", email = "roi.lipman@falkordb.com" }]
 requires-python = ">=3.12"
@@ -41,9 +41,9 @@ classifiers = [
 # language plugin + the cross-ingestor hooks (their tree-sitter deps ship prebuilt wheels for every
 # platform, incl. Windows). Deliberately NOT hard-depended on here:
 #   * the embedded FalkorDB (`auryn-core[embedded]` -> falkordblite) -- POSIX-only, with wheels only for
-#     recent-glibc Linux + macOS, so forcing it would break `pip install` on Windows and older-glibc
-#     Linux (Ubuntu 22.04 etc.). `auryn quickstart` auto-fetches it at runtime where supported; on
-#     native Windows or older-glibc Linux it errors, so point at a remote FalkorDB there. `[embedded]`
+#     Linux with glibc >= 2.34 (Ubuntu 22.04+, Debian 12+, RHEL 9+) and Apple-silicon macOS, so forcing
+#     it would break `pip install` on Windows, Intel macOS and older-glibc Linux. `auryn quickstart`
+#     auto-fetches it at runtime where supported; elsewhere it errors, so point at a remote FalkorDB. `[embedded]`
 #     pre-installs it opt-in (handy for offline / first-run speed; the runtime fetch targets the
 #     running interpreter, so it also works under `uv tool install` -- see core.plugins._install_command).
 #   * the COMPILED live-DB drivers (oracledb / postgres / mysql) -- opt-in via `[all]`/`[oracle-live]`/
@@ -66,7 +66,9 @@ dependencies = [
     "auryn-kotlin==0.1.0",
     "auryn-swift==0.1.0",
     "auryn-julia==0.1.0",
+    "auryn-lean==0.1.0",
     "auryn-bash==0.1.0",
+    "auryn-tcl==0.1.0",
     # database schemas (file-based; the live-DB drivers are the extras below)
     "auryn-sql==0.1.0",
     "auryn-oracle==0.1.0",
@@ -74,6 +76,7 @@ dependencies = [
     "auryn-http==0.1.0",
     "auryn-orm==0.1.0",
     "auryn-grpc==0.1.0",
+    "auryn-graphql==0.1.0",
     "auryn-events==0.1.0",
     # deployment
     "auryn-docker==0.1.0",
@@ -131,6 +134,7 @@ auryn-sql = { workspace = true }
 auryn-http = { workspace = true }
 auryn-orm = { workspace = true }
 auryn-grpc = { workspace = true }
+auryn-graphql = { workspace = true }
 auryn-events = { workspace = true }
 auryn-docker = { workspace = true }
 auryn-compose = { workspace = true }
@@ -148,10 +152,12 @@ auryn-go = { workspace = true }
 auryn-rust = { workspace = true }
 auryn-php = { workspace = true }
 auryn-julia = { workspace = true }
+auryn-lean = { workspace = true }
 auryn-ruby = { workspace = true }
 auryn-kotlin = { workspace = true }
 auryn-swift = { workspace = true }
 auryn-bash = { workspace = true }
+auryn-tcl = { workspace = true }
 
 [dependency-groups]
 # `uv sync` installs these by default -> the whole workspace, editable, for dev/CI.
@@ -164,6 +170,7 @@ dev = [
     "auryn-http",
     "auryn-orm",
     "auryn-grpc",
+    "auryn-graphql",
     "auryn-events",
     "auryn-docker",
     "auryn-compose",
@@ -181,15 +188,20 @@ dev = [
     "auryn-rust",
     "auryn-php",
     "auryn-julia",
+    "auryn-lean",
     "auryn-ruby",
     "auryn-kotlin",
     "auryn-swift",
     "auryn-bash",
-    "falkordblite>=0.10",   # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI
-    "pytest>=8.0",
+    "auryn-tcl",
+    # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI. Only where
+    # falkordblite ships wheels (Linux, Apple-silicon macOS): `uv sync` still works elsewhere.
+    "falkordblite>=1.0.0; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "pytest>=8.0,<9.2",  # 9.2 breaks pytest-forked 1.7.5 (every --forked test fails); test impact needs it (#1234)
     "pytest-benchmark>=5.2.3",
     "pytest-cov>=5.0",
     "pytest-xdist>=3.6",    # parallel test execution (addopts `-n auto`); each worker gets its own embedded FalkorDB
+    "pytest-forked>=1.6; sys_platform == 'linux'",  # test impact: a `--forked` run credits its tests (#1234)
     "testcontainers>=4.8",
 ]
 
@@ -206,6 +218,9 @@ testpaths = ["tests"]
 # -- ungrouped tests still spread normally. Override with `-n0` to run serially (the container-backed
 # CI integration job does; also handy when debugging).
 addopts = "-n auto --dist loadgroup"
+# A test still running after 5 minutes prints every thread's stack (it keeps running): an intermittent
+# hang then names the test and where it waits.
+faulthandler_timeout = 300
 filterwarnings = [
     # Third-party deprecation we don't control: testcontainers' own OracleDbContainer.start()
     # calls the deprecated wait_for_logs(str) internally (our fixtures already use the new
@@ -238,9 +253,22 @@ source = [
     "packages/rust/src/auryn",
     "packages/php/src/auryn",
     "packages/julia/src/auryn",
+    "packages/lean/src/auryn",
 ]
 branch = true
 omit = ["*/ingestors/plsql/grammar/*"]
+
+# ── lint ─────────────────────────────────────────────────────────────────────
+# The rules that catch mistakes, not style: pyflakes (undefined or unused names, broken imports) and
+# syntax errors. `ruff check` runs them in CI (lint.yml); no formatter.
+[tool.ruff]
+extend-exclude = [
+    "packages/oracle/src/auryn/ingestors/plsql/grammar",  # generated by ANTLR
+    "demo/*/sample",  # code for the demos to index, as written
+]
+
+[tool.ruff.lint]
+select = ["F", "E9"]
 
 [tool.coverage.report]
 show_missing = true

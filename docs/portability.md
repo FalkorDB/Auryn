@@ -1,6 +1,6 @@
-# Sharing a code graph (portability)
+# Sharing a codegraph (portability)
 
-A FalkorDB graph **is** a Redis RDB file, so sharing a code graph is a file copy — no bespoke
+A FalkorDB graph **is** a Redis RDB file, so sharing a codegraph is a file copy — no bespoke
 exporter, and nothing is lost. The RDB carries the *entire* dataset: every graph on the instance,
 its vector and full-text indexes, embeddings, and all node/edge properties. The recipient loads it
 instantly, with **no re-ingest**.

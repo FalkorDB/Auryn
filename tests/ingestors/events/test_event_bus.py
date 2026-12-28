@@ -33,6 +33,40 @@ def test_valid_topic_filters_non_topics():
     assert not _valid_topic("")
 
 
+def test_extract_go_capitalised_broker_calls():
+    # Go idioms use capitalised method names. NATS: topic is the 1st arg; go-redis: topic is the
+    # 2nd arg after ctx. Both must be captured; QueueSubscribe's queue (2nd arg) is NOT a topic.
+    pubs, subs = _extract('func f() { nc.Publish("orders.created", data) }')
+    assert pubs == {"orders.created"} and subs == set()
+    pubs, _ = _extract('func f(ctx context.Context) { rdb.Publish(ctx, "cache.evict", msg) }')
+    assert pubs == {"cache.evict"}
+    _, subs = _extract('func f() { nc.Subscribe("orders.created", handler) }')
+    assert subs == {"orders.created"}
+    _, subs = _extract('func f() { nc.QueueSubscribe("orders.created", "workers", handler) }')
+    assert subs == {"orders.created"}   # the topic, not the "workers" queue group
+    # a capitalised Publish with NO string topic (e.g. MediatR `_mediator.Publish(notification)`) is ignored
+    assert _extract("void M() { _mediator.Publish(notification); }") == (set(), set())
+    # a VARIABLE topic with a string payload must NOT mis-capture the payload (topic held in a var is deferred)
+    assert _extract('func f() { nc.Publish(subject, "payload") }') == (set(), set())
+    assert _extract('func f() { nc.Subscribe(subject, "handlerName") }') == (set(), set())
+    # a CONCATENATED topic is not a complete literal -> ignored, not captured as the prefix
+    assert _extract('func f() { nc.Publish("orders." + tenant, data) }') == (set(), set())
+    assert _extract('func f() { nc.Subscribe("orders." + tenant, h) }') == (set(), set())
+
+
+def test_stitch_links_go_nats_publisher_and_subscriber(graph):
+    w = GraphWriter(graph)
+    _fn(w, "go://app/Emit", "Emit", 'func Emit() {\n    nc.Publish("orders.created", payload)\n}')
+    _fn(w, "go://app/OnOrder", "OnOrder", 'func OnOrder() {\n    nc.Subscribe("orders.created", h)\n}')
+    stitch(w)
+
+    def q(cypher):
+        return [r[0] for r in graph.query(cypher).result_set]
+
+    assert q("MATCH (:Function {name:'Emit'})-[:PUBLISHES_TO]->(t:Topic {name:'orders.created'}) RETURN 1") == [1]
+    assert q("MATCH (:Function {name:'OnOrder'})-[:SUBSCRIBES_TO]->(t:Topic {name:'orders.created'}) RETURN 1") == [1]
+
+
 def test_stitch_links_publisher_and_subscriber(graph):
     w = GraphWriter(graph)
     _fn(w, "py://app/publish_order", "publish_order",

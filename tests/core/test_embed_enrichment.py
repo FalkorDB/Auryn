@@ -60,6 +60,21 @@ def test_type_document_enriched_with_member_signatures(writer):
     assert "{ }" not in class_doc               # raw body was NOT embedded (header only)
 
 
+def test_type_document_includes_members_stored_on_the_type(writer):
+    """A Lean inductive keeps its constructors in a `members` property (it has no member nodes), and its
+    declaration header is only the first line: the constructors must still reach the document (#974)."""
+    writer.query(
+        "CREATE (t:Inductive {id:'lean://p/decl/Color', name:'Color', qualified_name:'Color', "
+        "source:'inductive Color where\\n  | red\\n  | green', members:['green', 'red']})"
+    )
+    cap = CapturingEmbedder()
+    embed_graph(writer, cap)
+
+    doc = _doc_for(cap, "inductive Color")
+    assert doc is not None
+    assert "red" in doc and "green" in doc
+
+
 def test_container_document_is_symbol_inventory(writer):
     writer.query(
         "CREATE (mod:Module {id:'app.db', name:'db', qualified_name:'app.db', doc:'DB access.'}), "

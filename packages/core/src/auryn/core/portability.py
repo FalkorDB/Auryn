@@ -1,6 +1,6 @@
 """Share a code graph by its RDB file.
 
-A FalkorDB graph *is* a Redis RDB (the local/embedded backend persists to ``store.db``; a remote
+A FalkorDB graph is stored in an RDB (the local/embedded backend persists to ``store.db``; a remote
 server writes ``dump.rdb`` on SAVE/BGSAVE). So making a graph portable is not a bespoke exporter --
 it's a flush + file copy. Unlike a JSON/GraphML export, the RDB carries the **whole** graph: vector
 and full-text indexes, embeddings, and every node/edge property, and it loads instantly with no
@@ -11,7 +11,7 @@ Caveats worth stating to a user:
 - Consuming an RDB needs a FalkorDB (or the bundled embedded) backend -- it is not zero-service the
   way Graphify's plain ``graph.json`` is.
 - The RDB is binary: shareable/committable, but not text-diffable in a PR.
-- RDB format is FalkorDB/redis-version sensitive; export and import with compatible versions.
+- RDB format is FalkorDB/Valkey-version sensitive; export and import with compatible versions.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-_RDB_MAGIC = b"REDIS"
+_RDB_MAGICS = (b"REDIS", b"VALKE")
 
 
 def _config_get(conn, key: str) -> str:
@@ -38,6 +38,24 @@ def _rdb_path_of(client) -> Path:
     return Path(_config_get(conn, "dir")) / _config_get(conn, "dbfilename")
 
 
+def _save(conn, wait: float = 120.0) -> None:
+    """``SAVE``, after any background save the server is already running: it refuses SAVE until that
+    one ends ("Background save already in progress"), and an automatic one (the server's ``save``
+    schedule) can start at any moment. A background save that ends first wrote an older state, so
+    this still saves after it."""
+    import time
+
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            conn.execute_command("SAVE")
+            return
+        except Exception as e:  # redis.ResponseError; the client library is the backend's
+            if "background save already in progress" not in str(e).lower() or time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
+
 def export_graph(client, dest: str | Path) -> Path:
     """Snapshot the connected backend's graph(s) to a portable RDB at ``dest``.
 
@@ -46,7 +64,7 @@ def export_graph(client, dest: str | Path) -> Path:
     Works when the RDB is on the local filesystem (the embedded/local backend); for a remote server
     whose filesystem you can't reach, run ``BGSAVE`` on it and copy its ``dump.rdb`` directly."""
     conn = client.connection
-    conn.execute_command("SAVE")  # flush the in-memory graph to the RDB before copying
+    _save(conn)  # flush the in-memory graph to the RDB before copying
     src = _rdb_path_of(client)
     if not src.exists():
         raise FileNotFoundError(
@@ -70,8 +88,8 @@ def import_graph(src: str | Path, db_path: str | Path) -> Path:
     if not src.exists():
         raise FileNotFoundError(src)
     with src.open("rb") as fh:
-        if fh.read(len(_RDB_MAGIC)) != _RDB_MAGIC:
-            raise ValueError(f"{src} is not a Redis RDB file (bad magic); refusing to import it")
+        if fh.read(5) not in _RDB_MAGICS:
+            raise ValueError(f"{src} is not a Redis or Valkey RDB file (bad magic); refusing to import it")
     dst = Path(db_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)

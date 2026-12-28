@@ -234,37 +234,86 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 )
         return params, fields
 
+    def local_functions(block) -> set[str]:
+        """Names declared directly in `block` as something to call: a local `fun`, or a `val`/`var` holding
+        a function. A bare call of one inside `block` is no call of a project or imported function."""
+        out: set[str] = set()
+        for n in block.children:
+            if n.type == "function_declaration":
+                out.add(txt(field(n, "name")))
+            elif n.type == "property_declaration":
+                var = next((c for c in n.children if c.type == "variable_declaration"), None)
+                if var is not None and any(
+                    c.type in ("function_type", "lambda_literal", "anonymous_function", "callable_reference")
+                    for c in (*var.children, *n.children)
+                ):
+                    out.add(txt(var.children[0]))
+        return out
+
     def collect_calls(node) -> list[RawCall]:
         if node is None:
             return []
         out: list[RawCall] = []
-        seen: set = set()
-        stack = [node]
+        seen: dict = {}  # call shape -> its RawCall, which collects every site's line
+        stack = [(node, frozenset())]
         while stack:
-            n = stack.pop()
+            n, shadowed = stack.pop()
             if n.type == "call_expression":
                 callee = n.child(0)
                 name = recv = None
+                chained = False
+                ident = None  # the callee identifier token: the line SCIP anchors the reference to
                 if callee is not None:
-                    if callee.type == "identifier":
+                    if callee.type == "identifier" and txt(callee) not in shadowed:
                         name = txt(callee)
+                        ident = callee
                     elif callee.type == "navigation_expression":
-                        name = _nav_member(callee)
+                        ident = _nav_member_node(callee)
+                        name = txt(ident) if ident is not None else None
                         recv = _nav_receiver(callee)
+                        chained = recv is None
                 if name:
-                    key = (name, recv)
+                    nargs, named = _argument_count(n)
+                    key = (name, recv, nargs, named, chained)
                     if key not in seen:
-                        seen.add(key)
-                        out.append(RawCall(name=name, receiver=recv))
-            stack.extend(n.children)
+                        seen[key] = RawCall(name=name, receiver=recv, args=nargs, named=named, chained=chained)
+                        out.append(seen[key])
+                    seen[key].lines.append(ident.start_point[0] + 1)
+            declared = local_functions(n)
+            if declared:
+                shadowed |= declared
+            stack.extend((c, shadowed) for c in n.children)
         return out
 
-    def _nav_member(nav) -> str | None:
+    def _argument_count(call) -> tuple[int | None, bool]:
+        """How many arguments a call passes, a trailing lambda included (`f(1) { }` is a call around the
+        call `f(1)`); `~n` when it spreads an array beside `n` others, None when it doesn't parse. And whether
+        one is named or a trailing lambda."""
+        count, spreads, named = 0, 0, False
+        parts = list(call.children[1:])
+        if call.parent is not None and call.parent.type == "call_expression":
+            parts += [c for c in call.parent.children[1:] if c.type == "annotated_lambda"]
+        for part in parts:
+            if part.type == "annotated_lambda":
+                count += 1
+                named = True
+            elif part.type == "value_arguments":
+                values = [c for c in part.named_children if c.type == "value_argument"]
+                if part.has_error:
+                    return None, False
+                for v in values:
+                    kinds = {g.type for g in v.children}
+                    spreads += "spread_expression" in kinds
+                    named = named or "=" in kinds  # `xs = *a` is named too
+                count += len(values)
+        return ~(count - spreads) if spreads else count, named
+
+    def _nav_member_node(nav):
         ident = None
         for c in nav.children:
             if c.type == "identifier":
                 ident = c  # the last identifier is the member being accessed
-        return txt(ident) if ident is not None else None
+        return ident
 
     def _nav_receiver(nav) -> str | None:
         first = nav.child(0)

@@ -7,7 +7,11 @@ async function req(url, options) {
   try { data = await res.json(); } catch { /* non-JSON body */ }
   if (!res.ok) {
     const msg = (data && data.error) || `${res.status} ${res.statusText}`;
-    throw new Error(msg);
+    const err = new Error(msg);
+    // The viewer can't sync this project at all (see _sync_blocker in viewer/app.py), as
+    // opposed to a request that failed: `error` is the reason to show.
+    err.syncUnavailable = Boolean(data && data.sync_unavailable);
+    throw err;
   }
   return data;
 }
@@ -16,11 +20,24 @@ const g = (name) => `/api/graphs/${encodeURIComponent(name)}`;
 
 export const Api = {
   listGraphs: () => req("/api/graphs"),
+  settings: () => req("/api/viewer"),
   overview: (name) => req(`${g(name)}/overview`),
   roots: (name) => req(`${g(name)}/roots`),
   node: (name, id) => req(`${g(name)}/node?id=${encodeURIComponent(id)}`),
-  neighbors: (name, id) => req(`${g(name)}/neighbors?id=${encodeURIComponent(id)}`),
-  all: (name, limit) => req(`${g(name)}/all${limit ? `?limit=${limit}` : ""}`),
+  neighbors: (name, id, { limit, offset } = {}) => {
+    const p = new URLSearchParams({ id });
+    if (limit) p.set("limit", String(limit));
+    if (offset !== undefined) p.set("offset", String(offset));
+    return req(`${g(name)}/neighbors?${p.toString()}`);
+  },
+  all: (name, limit, { after, edgesAfter } = {}) => {
+    const p = new URLSearchParams();
+    if (limit) p.set("limit", String(limit));
+    if (after !== undefined) p.set("after", String(after));
+    if (edgesAfter !== undefined) p.set("edges_after", String(edgesAfter));
+    const qs = p.toString();
+    return req(`${g(name)}/all${qs ? `?${qs}` : ""}`);
+  },
   path: (name, { from, to, maxDepth, directed = true } = {}) => {
     const p = new URLSearchParams();
     p.set("from", from);

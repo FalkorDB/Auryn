@@ -45,6 +45,17 @@ class RawCall:
     resolving against a field/param's declared type over a same-name coincidence. Kotlin has no
     `new`: a receiver-less capitalized call that names a project type is resolved as that type's
     constructor by resolution.py (no is_new flag needed)."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this call's shape (one RawCall stands for
+    all of them, see collect_calls), in source order -- the CALLS edge's `lines` call-site evidence."""
+    args: int | None = None
+    """How many arguments the call passes (picks among overloads). None = unknown; `~n` (negative) for a
+    call that spreads an array beside `n` other arguments (`f(a, *xs)` -> `~1`)."""
+    named: bool = False
+    """Whether an argument is named or a trailing lambda: only such a one fills a parameter after a `vararg`."""
+    chained: bool = False
+    """The receiver is an expression too complex to name (`a().put()`): `receiver` is None as for a bare
+    `put()`, but the call may be to a member, so an import of that name doesn't decide it."""
 
 
 @dataclass

@@ -5,7 +5,7 @@ add a second consumer (blast radius) → edit code (instant delta) → remove a 
 Every command is copy-paste, with **Say** (narration) and **See** (real output from a dry run).
 
 Self-contained and repeatable: all state lives under an isolated `AURYN_HOME` + a throwaway
-work dir, so it never touches your own code graph and resets in one line.
+work dir, so it never touches your own codegraph and resets in one line.
 
 ### The cast — three repositories (a real system, split up)
 
@@ -42,7 +42,7 @@ done
 ## 1. Install
 
 ```bash
-uv run auryn install -y      # bundled FalkorDB (no Docker) + register the MCP server with agents
+uv run auryn install -y --no-index   # bundled FalkorDB (no Docker) + register the MCP server with agents
 ```
 
 - **Say:** one command — it picks a backend (a *bundled* FalkorDB, nothing to run) and registers

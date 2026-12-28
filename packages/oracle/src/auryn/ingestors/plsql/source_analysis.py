@@ -79,6 +79,8 @@ class TableRef:
 @dataclass
 class ParsedUnit:
     calls: list[str] = field(default_factory=list)
+    call_sites: list[tuple[int, str]] = field(default_factory=list)
+    """`(1-based line of the callee, stripped code of that line)` per entry of `calls`, same order."""
     table_refs: list[TableRef] = field(default_factory=list)
 
 
@@ -88,14 +90,22 @@ class _RaisingErrorListener(ErrorListener):
 
 
 class _CallsAndTableRefsVisitor(PlSqlParserVisitor):
-    def __init__(self) -> None:
+    def __init__(self, source_lines: list[str] | None = None) -> None:
         self.calls: list[str] = []
+        # Parallel to `calls`: the callee's line and that line's code (the call-site evidence). Empty when
+        # no source lines were given -- consumers then emit no `lines`.
+        self.call_sites: list[tuple[int, str]] = []
+        self._source_lines = source_lines
         self.table_refs: list[TableRef] = []
 
     def visitCall_statement(self, ctx):
         names = ctx.routine_name()
         if names:
             self.calls.append(_last_identifier(names[-1].getText()))
+            if self._source_lines is not None:
+                line = names[-1].stop.line  # the callee identifier is the last token of the name
+                code = self._source_lines[line - 1].strip() if 0 < line <= len(self._source_lines) else ""
+                self.call_sites.append((line, code))
         return self.visitChildren(ctx)
 
     def visitTableview_name(self, ctx):
@@ -277,9 +287,11 @@ def parse_unit(source: str, rule: str = "sql_script", strict: bool = False) -> P
     if tree is None:
         return ParsedUnit()
 
-    visitor = _CallsAndTableRefsVisitor()
+    # split on '\n' only, as ANTLR counts lines: str.splitlines() also breaks on form feeds (common page
+    # breaks in legacy PL/SQL), a lone '\r' and Unicode separators, which would shift every later line's code.
+    visitor = _CallsAndTableRefsVisitor(source.split("\n"))
     visitor.visit(tree)
-    return ParsedUnit(calls=visitor.calls, table_refs=visitor.table_refs)
+    return ParsedUnit(calls=visitor.calls, call_sites=visitor.call_sites, table_refs=visitor.table_refs)
 
 
 def extract_package_member_sources(source: str) -> dict[tuple[str, tuple[str, ...]], str]:
@@ -314,6 +326,14 @@ class _DeclarationVisitor(PlSqlParserVisitor):
     def __init__(self, source: str, result: RawPlsqlFile) -> None:
         self._source = source
         self._result = result
+        self._lines: list[str] | None = None
+
+    @property
+    def _source_lines(self) -> list[str]:
+        """The file's lines, split once (the transforms before parsing keep line numbers)."""
+        if self._lines is None:
+            self._lines = self._source.split("\n")  # ANTLR's line numbering, see parse_unit
+        return self._lines
 
     # Packages ----------------------------------------------------------------------
 
@@ -363,7 +383,7 @@ class _DeclarationVisitor(PlSqlParserVisitor):
 
     def visitCreate_trigger(self, ctx):
         body_ctx = ctx.trigger_body()
-        calls, table_refs = _edges(body_ctx) if body_ctx is not None else ([], [])
+        calls, table_refs, call_sites = _edges(body_ctx, self._source_lines) if body_ctx is not None else ([], [], [])
         self._result.triggers.append(
             RawTrigger(
                 name=_last_identifier(_text(ctx.trigger_name())),
@@ -371,6 +391,7 @@ class _DeclarationVisitor(PlSqlParserVisitor):
                 source=self._slice(ctx),
                 calls=calls,
                 table_refs=table_refs,
+                call_sites=call_sites,
             )
         )
 
@@ -502,7 +523,7 @@ class _DeclarationVisitor(PlSqlParserVisitor):
         select = ctx.select_only_statement()
         reads: list[str] = []
         if select is not None:
-            _, table_refs = _edges(select)
+            _, table_refs, _ = _edges(select, self._source_lines)
             reads = list(dict.fromkeys(name for name, _ in table_refs))  # unique, order-preserving
         self._result.views.append(RawView(name=name, definition=self._slice(ctx), reads=reads))
 
@@ -546,7 +567,7 @@ class _DeclarationVisitor(PlSqlParserVisitor):
         )
 
     def _routine(self, name, kind, params_ctx, return_ctx, body_ctx) -> RawRoutine:
-        calls, table_refs = _edges(body_ctx) if body_ctx is not None else ([], [])
+        calls, table_refs, call_sites = _edges(body_ctx, self._source_lines) if body_ctx is not None else ([], [], [])
         return RawRoutine(
             name=name,
             kind=kind,
@@ -555,6 +576,7 @@ class _DeclarationVisitor(PlSqlParserVisitor):
             source=self._slice(body_ctx) if body_ctx is not None else None,
             calls=calls,
             table_refs=table_refs,
+            call_sites=call_sites,
         )
 
     def _params(self, ctx) -> list[RawParameter]:
@@ -630,13 +652,14 @@ def _column_names(paren_column_list) -> list:
     return column_list.column_name() if column_list is not None else []
 
 
-def _edges(ctx) -> tuple[list[str], list[tuple[str, str]]]:
-    """Calls + (table, operation) pairs occurring anywhere under `ctx`, via the same
-    _CallsAndTableRefsVisitor the catalog ingestor uses -- run against a subtree here
-    rather than a re-parsed string, so no work is duplicated."""
-    visitor = _CallsAndTableRefsVisitor()
+def _edges(ctx, source_lines: list[str]) -> tuple[list[str], list[tuple[str, str]], list[tuple[int, str]]]:
+    """Calls + (table, operation) pairs + call sites ((line, code) per call) occurring anywhere
+    under `ctx`, via the same _CallsAndTableRefsVisitor the catalog ingestor uses -- run against a
+    subtree here rather than a re-parsed string, so no work is duplicated. `source_lines` are the
+    lines of the text the tree was parsed from (its line numbers are 1-based into it)."""
+    visitor = _CallsAndTableRefsVisitor(source_lines)
     visitor.visit(ctx)
-    return visitor.calls, [(ref.name, ref.operation) for ref in visitor.table_refs]
+    return visitor.calls, [(ref.name, ref.operation) for ref in visitor.table_refs], visitor.call_sites
 
 
 # Top-level statement kinds (unit_statement child rule names, "Context" stripped) the
@@ -928,8 +951,8 @@ def _neutralize_param_defaults(source: str) -> str:
     Only `:=` at paren depth >= 1 is touched -- i.e. inside a signature's/record's/cursor's
     `(...)`. Body assignments (`v := expr;`, always at paren depth 0) are left untouched. Strings
     (incl. Oracle `q'[...]'` quoting) and comments are skipped so their contents never affect the
-    paren tracking. Length is preserved (the expression is overwritten with `0` + spaces) so
-    every byte offset, line, and column -- and diagnostics/stored source -- stay exact."""
+    paren tracking. Length is preserved (the expression is overwritten with `0` + spaces, keeping
+    its newlines) so every byte offset, line, and column -- and diagnostics/stored source -- stay exact."""
     out: list[str] = []
     i, n, depth = 0, len(source), 0
     while i < n:
@@ -993,7 +1016,12 @@ def _neutralize_param_defaults(source: str) -> str:
                     break  # next param (,) -- or a stray ; (bail, don't over-eat)
                 i += 1
             expr = source[start:i]
-            out.append("0".ljust(len(expr)) if expr else "")  # length-preserving literal
+            # length- AND newline-preserving literal: `0`, then spaces, but every newline of a
+            # multi-line default stays put so later lines (diagnostics, call_sites) don't shift up
+            # (the `0` goes on the first non-newline char: a default may start with a newline after `:=`)
+            blanked = _NON_NEWLINE.sub(" ", expr)
+            k = blanked.find(" ")
+            out.append(blanked[:k] + "0" + blanked[k + 1:] if k != -1 else ("0" + blanked if expr else ""))
             continue
         out.append(c); i += 1
     return "".join(out)

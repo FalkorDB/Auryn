@@ -11,7 +11,7 @@ Swift blends the Rust and Java templates (see schema.py):
   top-level `Function`s alongside type-bound `Method`s.
 * like Java, the type hierarchy is nominal -- but Swift writes superclass and conformances in one
   comma list, so the EXTENDS/IMPLEMENTS split is decided here from the resolved target's kind
-  (a project Class in a class's list -> EXTENDS; a project Protocol -> IMPLEMENTS; any name in a
+  (a project Class in a class's list -> EXTENDS; a project Interface -> IMPLEMENTS; any name in a
   protocol's list -> EXTENDS).
 
 Name-based only -- this is the fast tree-sitter engine, so every resolved CALLS edge is stamped
@@ -30,7 +30,15 @@ from dataclasses import dataclass, field
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.swift import ids, swiftpm
-from auryn.ingestors.swift.raw_model import RawFunction, RawProperty, RawType
+from auryn.ingestors.swift.raw_model import (
+    FUNCTION_TYPE,
+    RawArgument,
+    RawCall,
+    RawFunction,
+    RawParameter,
+    RawProperty,
+    RawType,
+)
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Tokens that appear in type text but never name a project type (Swift type keywords/sugar). A
@@ -53,8 +61,8 @@ _SYSTEM_MODULES = frozenset(
 # Common Swift standard-library value types -- a method/static call on one is origin="stdlib".
 _STDLIB_TYPES = frozenset(
     {
-        "String", "Substring", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "Double",
-        "Float", "Bool", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
+        "String", "Substring", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16",
+        "UInt32", "UInt64", "Double", "Float", "Bool", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
         "Range", "ClosedRange", "URL", "Data", "Date", "UUID", "Decimal",
     }
 )
@@ -63,7 +71,7 @@ _STDLIB_TYPES = frozenset(
 @dataclass
 class _Entry:
     type_id: str
-    kind: str  # "Class" | "Struct" | "Enum" | "Protocol"
+    kind: str  # "Class" | "Struct" | "Enum" | "Interface"
     name: str
     raw: RawType
     file_id: str
@@ -84,6 +92,7 @@ class _Callable:
     raw: RawFunction
     decl_module: str = ""  # the module of the file this callable is DECLARED in (for an extension
     #   member, the extension's module, NOT the owner type's) -- the scope a bare ref resolves in.
+    file_path: str = ""  # the file DECLARING it (an extension member's, not its owner type's file)
 
 
 @dataclass
@@ -100,6 +109,51 @@ class _External:
     extra: dict = field(default_factory=dict)  # extra CALLS-edge props (e.g. receiver_type)
 
 
+@dataclass
+class _Overloads:
+    """Picks the overload a call's arguments fit, by their number and labels. The arguments' types aren't
+    known, so overloads that differ only in those stay ambiguous."""
+
+    type_names: set[str]  # types of the project, which can't hold a closure (see _type_names)
+    definitions: dict[str, list[RawFunction]] = field(default_factory=lambda: defaultdict(list))
+    """Every definition of a callable id: two that differ only in a label or a default share the id."""
+
+    def pick(self, call: RawCall, candidates: list[str]) -> str | None:
+        """The candidate `call` fits, else one whose parameters aren't known. The first by id when there
+        are several, None when there is none."""
+        if call.arguments is None:
+            return min(candidates, default=None)
+        fitting = [c for c in candidates
+                   if any(d.parameters_known and self._fits(call.arguments, d.parameters) for d in self.definitions[c])]
+        unknown = [c for c in candidates if not all(d.parameters_known for d in self.definitions[c])]
+        return min(fitting or unknown, default=None)
+
+    def _fits(self, arguments: tuple[RawArgument, ...], parameters: list[RawParameter]) -> bool:
+        """Whether a call may write `arguments` for `parameters`: in order, leaving out only defaults and
+        variadics. After its first argument, a variadic takes any without a label."""
+        passed = {0}  # how many arguments the parameters so far may have taken
+        for p in parameters:
+            after = set(passed) if p.has_default or p.is_variadic else set()
+            for n in passed:
+                if n < len(arguments) and self._takes(p, arguments[n]):
+                    n += 1
+                    after.add(n)
+                    while p.is_variadic and n < len(arguments) and arguments[n] == RawArgument(""):
+                        n += 1
+                        after.add(n)
+            passed = after
+        return len(arguments) in passed
+
+    def _takes(self, p: RawParameter, argument: RawArgument) -> bool:
+        if argument.label is not None and argument.label != p.label:
+            return False
+        if not argument.is_trailing_closure or p.closure_type == FUNCTION_TYPE:
+            return True
+        # A name that isn't known to be another type may be a typealias of a function type.
+        return (p.closure_type is not None and p.closure_type not in _STDLIB_TYPES
+                and ".".join(p.closure_type.split(".")[-2:]) not in self.type_names)
+
+
 def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     project_name = project_id.split("://", 1)[-1]
 
@@ -107,12 +161,14 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     # Each file's MODULE (target) is path-derived (swiftpm.module_for_path) and is the scope root for
     # its top-level types/functions, so two targets that both declare `Foo` stay distinct.
     file_ids: dict[str, str] = {}
+    path_of: dict[str, str] = {}        # file id -> its normalized rel path
     module_id_of: dict[str, str] = {}   # rf.path -> owning module id
     modules: dict[str, str] = {}        # module id -> module (target) name
     emitted_modules: set[str] = set()
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
+        path_of[fid] = _norm(rf.path)
         yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path)})
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
         mname = swiftpm.module_for_path(rf.path, project_name)
@@ -139,43 +195,54 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
         type_index[e.name].append(e)
 
     # -- attach extensions to their resolved owning type -----------------------------------
-    ext_attachments: list[tuple[_Entry, object, str]] = []  # (owner_entry, RawExtension, ext_module)
+    ext_attachments: list[tuple[_Entry, object, str, str]] = []  # (owner_entry, RawExtension, ext_module, file_id)
     for rf in raw_files:
         ext_module = module_id_of[rf.path]
         for ext in rf.extensions:
             # `extension Foo` resolves to the Foo visible in THIS file's module first.
             owner = _resolve_target(ext.type_name, type_index, ext_module)
             if owner is not None:  # an extension of a non-project type has no landing node
-                ext_attachments.append((owner, ext, ext_module))
+                ext_attachments.append((owner, ext, ext_module, file_ids[rf.path]))
 
     # -- callables (Method: own + extension members + init ; Function: top-level) ----------
     callables: list[_Callable] = []
     seen_callables: set[str] = set()
     method_index: dict[str, list[tuple[str, str, str]]] = defaultdict(list)  # name -> (owner_id, method_id, owner_name)
     function_index: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> (func_id, scope_id)
+    overloads = _Overloads(_type_names(entries, modules, {a for rf in raw_files for a in rf.typealiases}))
 
-    def _add_method(owner: _Entry, m: RawFunction, decl_module: str) -> None:
+    # Every file defining each callable id. The id is emitted once (first definition wins), but a line
+    # means nothing without its file, so an id defined in more than one file gets `lines: None`.
+    definer_files: dict[str, set[str]] = defaultdict(set)
+
+    def _add_method(owner: _Entry, m: RawFunction, decl_module: str, file_id: str) -> None:
         mid = ids.method_id(owner.type_id, m.name, [p.type for p in m.parameters])
+        definer_files[mid].add(file_id)
+        overloads.definitions[mid].append(m)
         if mid in seen_callables:
             return
         seen_callables.add(mid)
-        callables.append(_Callable(mid, "Method", owner.type_id, owner.type_id, owner.kind, m, decl_module=decl_module))
+        callables.append(_Callable(mid, "Method", owner.type_id, owner.type_id, owner.kind, m, decl_module=decl_module,
+                                   file_path=path_of[file_id]))
         method_index[m.name].append((owner.type_id, mid, owner.name))
 
     for e in entries:
         for m in e.raw.methods:
-            _add_method(e, m, e.module_id)
-    for owner, ext, ext_module in ext_attachments:
+            _add_method(e, m, e.module_id, e.file_id)
+    for owner, ext, ext_module, ext_file in ext_attachments:
         for m in ext.methods:  # an extension member is DECLARED in the extension's module, not the owner's
-            _add_method(owner, m, ext_module)
+            _add_method(owner, m, ext_module, ext_file)
     for rf in raw_files:
         mid = module_id_of[rf.path]
         for fn in rf.functions:
             fid = ids.function_id(mid, fn.name, [p.type for p in fn.parameters])
+            definer_files[fid].add(file_ids[rf.path])
+            overloads.definitions[fid].append(fn)
             if fid in seen_callables:
                 continue
             seen_callables.add(fid)
-            callables.append(_Callable(fid, "Function", mid, None, None, fn, decl_module=mid))
+            callables.append(_Callable(fid, "Function", mid, None, None, fn, decl_module=mid,
+                                       file_path=_norm(rf.path)))
             function_index[fn.name].append((fid, mid))
 
     # -- properties (own + extension), and the per-type member->type map for receiver typing --
@@ -194,7 +261,7 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     for e in entries:
         for p in e.raw.properties:
             _add_property(e.type_id, e.kind, p, e.module_id)
-    for owner, ext, ext_module in ext_attachments:
+    for owner, ext, ext_module, _ext_file in ext_attachments:
         for p in ext.properties:
             _add_property(owner.type_id, owner.kind, p, ext_module)
 
@@ -210,11 +277,11 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
     # -- pass 2: hierarchy, type references, calls -----------------------------------------
     for e in entries:
         yield from _emit_hierarchy(e, type_index)
-    for owner, ext, ext_module in ext_attachments:  # `extension Foo: Bar` adds a conformance to Foo
+    for owner, ext, ext_module, _ext_file in ext_attachments:  # `extension Foo: Bar` adds a conformance to Foo
         for name in ext.conformances:
             target = _resolve_target(name, type_index, ext_module)
-            if target is not None and target.kind == "Protocol" and target.type_id != owner.type_id:
-                yield GraphEdge("IMPLEMENTS", owner.kind, {"id": owner.type_id}, "Protocol", {"id": target.type_id})
+            if target is not None and target.kind == "Interface" and target.type_id != owner.type_id:
+                yield GraphEdge("IMPLEMENTS", owner.kind, {"id": owner.type_id}, "Interface", {"id": target.type_id})
 
     for owner_id, _owner_label, p, module in properties:
         pid = ids.property_id(owner_id, p.name)
@@ -222,7 +289,9 @@ def resolve(raw_files, project_id: str) -> Iterator[GraphNode | GraphEdge]:
 
     emitted_externs: set[str] = set()
     for cal in callables:
-        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, emitted_externs)
+        conflated = len(definer_files[cal.id]) > 1
+        yield from _emit_calls(cal, type_members, type_index, function_index, method_index, overloads,
+                               emitted_externs, conflated)
         type_texts = [cal.raw.return_type] + [p.type for p in cal.raw.parameters]
         yield from _depends_on(cal.label, cal.id, type_texts, type_index, cal.owner_id, cal.decl_module)
 
@@ -245,9 +314,24 @@ def _flatten(rt: RawType, file_id: str, root_id: str, parent_type_id: str | None
         _flatten(nested, file_id, root_id, tid, None, entries)
 
 
+def _type_names(entries: list[_Entry], modules: dict[str, str], typealiases: set[str]) -> set[str]:
+    """What a parameter may write to mean a type of the project: `Outer.Inner`, or for a top-level type
+    `Name` and `Module.Name`. Without the names a typealias has too, since those may mean the typealias."""
+    name_of = {e.type_id: e.name for e in entries}
+    names: set[str] = set()
+    for e in entries:
+        if e.name in typealiases:
+            continue
+        if e.parent_type_id is not None:
+            names.add(f"{name_of[e.parent_type_id]}.{e.name}")
+        else:
+            names.update((e.name, f"{modules[e.module_id]}.{e.name}"))
+    return names
+
+
 # -- pass 1 emitters -----------------------------------------------------------------------
 
-_KIND_BY_SLUG = {"class": "Class", "struct": "Struct", "enum": "Enum", "protocol": "Protocol"}
+_KIND_BY_SLUG = {"class": "Class", "struct": "Struct", "enum": "Enum", "protocol": "Interface"}
 
 
 def _parent_kind(parent_type_id: str) -> str:
@@ -264,6 +348,7 @@ def _emit_type(e: _Entry) -> Iterator[GraphNode | GraphEdge]:
         "attributes": list(rt.attributes),
         "type_parameters": list(rt.type_parameters),
         "is_final": "final" in rt.modifiers,
+        "is_actor": rt.is_actor,
         "source": rt.source,
         "doc": rt.doc,
         "line_start": rt.line_start,
@@ -318,6 +403,7 @@ def _emit_callable_node(cal: _Callable, linkage_key: str | None) -> Iterator[Gra
         "doc": fn.doc,
         "line_start": fn.line_start,
         "line_end": fn.line_end,
+        "file_path": cal.file_path,  # the file its lines are in (an extension's, not its type's)
     }
     if linkage_key is not None:  # ADR 0004: a public/open callable is externally visible
         props["linkage_key"] = linkage_key
@@ -373,9 +459,14 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_Entry]],
     return sorted(matches, key=lambda m: m.type_id)[0]  # deterministic on cross-module ambiguity
 
 
-def _method_on_type(type_id: str, name: str, method_index) -> str | None:
-    matches = [c for c in method_index.get(name, []) if c[0] == type_id]
-    return sorted(matches, key=lambda c: c[1])[0][1] if matches else None
+def _method_on_type(type_id: str, call: RawCall, method_index, overloads, name: str | None = None) -> str | None:
+    """The overload of `type_id`'s method `name` (the call's own name unless given) that `call` fits."""
+    own = [mid for owner_id, mid, _ in method_index.get(name or call.name, ()) if owner_id == type_id]
+    return overloads.pick(call, own)
+
+
+def _declares(type_id: str, name: str, method_index) -> bool:
+    return any(owner_id == type_id for owner_id, _, _ in method_index.get(name, ()))
 
 
 def _referenced_names(type_text: str | None) -> list[str]:
@@ -392,9 +483,9 @@ def _emit_hierarchy(e: _Entry, type_index: dict[str, list[_Entry]]) -> Iterator[
         target = _resolve_target(name, type_index, e.module_id)
         if target is None or target.type_id == e.type_id:
             continue
-        if e.kind == "Protocol":
+        if e.kind == "Interface":
             rel = "EXTENDS"  # a protocol's inherited protocols
-        elif target.kind == "Protocol":
+        elif target.kind == "Interface":
             rel = "IMPLEMENTS"  # a class/struct/enum conforming to a protocol
         elif target.kind == "Class" and e.kind == "Class":
             rel = "EXTENDS"  # a class superclass
@@ -403,7 +494,8 @@ def _emit_hierarchy(e: _Entry, type_index: dict[str, list[_Entry]]) -> Iterator[
         yield GraphEdge(rel, e.kind, {"id": e.type_id}, target.kind, {"id": target.type_id})
 
 
-def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index, method_index):
+def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index, function_index, method_index,
+                  overloads: _Overloads):
     """A resolved local target `(target_id, target_label, extra_props)`, an `_External` placeholder
     for a nameable out-of-project callee (ADR 0004), or None to drop (unnameable, or an
     intra-project dangling reference a resync should clean up rather than materialize)."""
@@ -411,19 +503,22 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     if recv is None:  # bare `foo()`, implicit-self method, or construction `Foo(...)`
         if cal.owner_id:  # inside a method, an unqualified call resolves to an own member first
-            mid = _method_on_type(cal.owner_id, call.name, method_index)
+            mid = _method_on_type(cal.owner_id, call, method_index, overloads)
             if mid:
                 return mid, "Method", {}
+            if _declares(cal.owner_id, call.name, method_index):
+                return None  # it hides the functions of that name, though no overload of it fits
         cands = function_index.get(call.name)
         if cands:
             # Prefer a free function in the CALLER's DECLARING module (an unqualified call can't reach
             # another module). `cal.decl_module` is the file the callable is written in -- for an
             # extension member, the extension's module, not the owner type's.
             same = [c for c in cands if c[1] == cal.decl_module]
-            return sorted(same or cands)[0][0], "Function", {}
+            fid = overloads.pick(call, [c[0] for c in same or cands])
+            return (fid, "Function", {}) if fid else None
         tgt = _resolve_target(call.name, type_index, cal.decl_module)  # a project type -> its initializer
         if tgt is not None:
-            init_id = _method_on_type(tgt.type_id, "init", method_index)
+            init_id = _method_on_type(tgt.type_id, call, method_index, overloads, "init")
             if init_id:
                 return init_id, "Method", {"receiver_type": tgt.name}
             return None  # a project type's implicit/memberwise init -> intra-project, drop
@@ -436,7 +531,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     if recv == "self":
         if cal.owner_id:
-            mid = _method_on_type(cal.owner_id, call.name, method_index)
+            mid = _method_on_type(cal.owner_id, call, method_index, overloads)
             if mid:
                 return mid, "Method", {}
         return None  # a missing method on our own type -> intra-project dangling -> drop
@@ -447,7 +542,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         for tn in names:
             tgt = _resolve_target(tn, type_index, cal.decl_module)
             if tgt is not None:
-                mid = _method_on_type(tgt.type_id, call.name, method_index)
+                mid = _method_on_type(tgt.type_id, call, method_index, overloads)
                 if mid:
                     return mid, "Method", {"receiver_type": tgt.name}
         head = names[0] if names else None
@@ -460,7 +555,7 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
 
     tgt = _resolve_target(recv, type_index, cal.decl_module)  # a static/type call `Type.method()`
     if tgt is not None:
-        mid = _method_on_type(tgt.type_id, call.name, method_index)
+        mid = _method_on_type(tgt.type_id, call, method_index, overloads)
         if mid:
             return mid, "Method", {"receiver_type": tgt.name}
         return None  # static call on a project type missing the member -> intra-project, drop
@@ -469,43 +564,57 @@ def _resolve_call(call, cal: _Callable, member_types: dict[str, str], type_index
         origin = "stdlib" if recv in _STDLIB_TYPES else "external"
         return _External(ids.extern_function_key(qualified), "Method", call.name, qualified, origin,
                          {"receiver_type": recv})
-    cands = method_index.get(call.name)  # lowercase receiver of unknown type -> name-based pick
-    if cands:
-        return sorted(cands, key=lambda x: x[1])[0][1], "Method", {}
-    return None
+    # lowercase receiver of unknown type -> pick by name and arguments
+    mid = overloads.pick(call, [c[1] for c in method_index.get(call.name, ())])
+    return (mid, "Method", {}) if mid else None
 
 
-def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index,
-                emitted_externs: set[str]) -> Iterator[GraphNode | GraphEdge]:
+# Cap on call-site lines stored per CALLS edge (as the Python ingestor caps them).
+_MAX_CALL_LINES = 20
+
+
+def _emit_calls(cal: _Callable, type_members, type_index, function_index, method_index, overloads,
+                emitted_externs: set[str], conflated: bool = False) -> Iterator[GraphNode | GraphEdge]:
     member_types: dict[str, str] = {}
     if cal.owner_id:
         member_types.update(type_members.get(cal.owner_id, {}))
     member_types.update({p.name: p.type for p in cal.raw.parameters if p.type})
 
-    emitted: set[str] = set()
+    # One CALLS edge per (caller, target), carrying the line of every call site that reached it.
+    edges: dict[str, GraphEdge] = {}
+    sites: dict[str, set[int]] = {}
     for call in cal.raw.calls:
-        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index)
+        hit = _resolve_call(call, cal, member_types, type_index, function_index, method_index, overloads)
         if hit is None:
             continue
         if isinstance(hit, _External):
-            if hit.eid in emitted:
+            if hit.eid in edges:
+                sites[hit.eid].update(call.lines)
                 continue
-            emitted.add(hit.eid)
+            sites[hit.eid] = set(call.lines)
             if hit.eid not in emitted_externs:
                 emitted_externs.add(hit.eid)
                 yield GraphNode(hit.label, {"id": hit.eid}, {
                     "name": hit.name, "qualified_name": hit.qualified, "resolved": False,
                     "origin": hit.origin, "linkage_key": hit.eid,
                 })
-            yield GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
-                            {"resolution": "external", **hit.extra})
+            edges[hit.eid] = GraphEdge("CALLS", cal.label, {"id": cal.id}, hit.label, {"id": hit.eid},
+                                       {"resolution": "external", **hit.extra})
             continue
         target_id, target_label, extra = hit
-        if target_id == cal.id or target_id in emitted:
+        if target_id == cal.id:
             continue
-        emitted.add(target_id)
-        yield GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
-                        {"resolution": "name", **extra})
+        if target_id in edges:
+            sites[target_id].update(call.lines)
+            continue
+        sites[target_id] = set(call.lines)
+        edges[target_id] = GraphEdge("CALLS", cal.label, {"id": cal.id}, target_label, {"id": target_id},
+                                     {"resolution": "name", **extra})
+    for key, edge in edges.items():
+        # A caller defined in more than one file gets an explicit None (not an omitted key): its lines
+        # can't be tied to one file, and the writer's `SET r += props` only clears stale lines on null.
+        edge.properties["lines"] = None if conflated else sorted(sites[key])[:_MAX_CALL_LINES]
+        yield edge
 
 
 def _depends_on(source_label: str, source_id: str, type_texts, type_index, skip_type_id: str | None,

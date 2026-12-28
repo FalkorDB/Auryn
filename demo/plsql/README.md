@@ -41,7 +41,7 @@ PL/SQL layer:
 
 Running both ingestors back to back writes **88 nodes / 120 edges**, and running
 either one again afterward changes nothing (both are idempotent). A few things
-worth looking at directly in the [viewer](../../README.md#viewing-ingested-graphs)
+worth looking at directly in the [viewer](../../README.md#see-the-graph-yourself)
 or via Cypher:
 
 - **`transfer_employee` has two `DEPENDS_ON` edges to different targets that both

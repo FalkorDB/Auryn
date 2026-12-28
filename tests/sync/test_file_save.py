@@ -123,3 +123,30 @@ def test_commit_then_save(repo, falkordb_connection):
             drop(f)
     finally:
         drop(g)
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["edit", "delete"])
+def test_gitignored_dependency_resync(repo, falkordb_connection, monkeypatch, remove):
+    monkeypatch.setenv("AURYN_INGEST_DEPS", "1")
+    dep = "vendor/dep.py"
+    repo.write({".gitignore": "vendor/\n", dep: "def old_dependency():\n    return 1\n"})
+    repo.commit("ignore vendored sources")
+
+    g = fresh_graph(falkordb_connection, "wt")
+    try:
+        _resync(g, repo.root)
+        assert g.ro_query("MATCH (n:Function {name: 'old_dependency'}) RETURN count(n)").result_set == [[1]]
+        if remove:
+            repo.rm(dep)
+        else:
+            repo.write({dep: "def new_dependency():\n    return 2\n"})
+
+        _resync(g, repo.root)
+        # Repeat without edits: recording the new tree hash must not conceal stale nodes.
+        _resync(g, repo.root)
+        assert g.ro_query("MATCH (n:Function {name: 'old_dependency'}) RETURN count(n)").result_set == [[0]]
+        assert g.ro_query("MATCH (n:Function {name: 'new_dependency'}) RETURN count(n)").result_set == [
+            [0 if remove else 1],
+        ]
+    finally:
+        drop(g)

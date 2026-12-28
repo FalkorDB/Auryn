@@ -61,7 +61,7 @@ def test_function_to_function_call_resolved():
     })
     calls = _edges(edges, "CALLS")
     key = ("app.sh.func.main", "app.sh.func.helper")
-    assert key in calls and calls[key] == {"resolution": "name"}
+    assert key in calls and calls[key] == {"resolution": "name", "lines": [1]}
 
 
 def test_cross_file_call_resolves_by_bare_name():
@@ -87,7 +87,7 @@ def test_external_command_call_is_placeholder():
     assert ph.properties["origin"] == "external"
     assert ph.properties["linkage_key"] == git_id
     calls = _edges(edges, "CALLS")
-    assert calls[("deploy.sh.func.deploy", git_id)] == {"resolution": "external"}
+    assert calls[("deploy.sh.func.deploy", git_id)] == {"resolution": "external", "lines": [1]}
     # kubectl too.
     assert _node_by_id(nodes, ids.extern_function_key("kubectl")) is not None
 
@@ -157,3 +157,43 @@ def test_doc_property_reaches_nodes():
         ),
     })
     assert _by_name(nodes, "Function", "greet").properties["doc"] == "greet prints a greeting."
+
+
+def test_calls_edge_unions_every_call_site_line_once_sorted():
+    # Repeated calls of one target (also inside a pipeline and a continued line) fold into ONE edge
+    # whose `lines` is every site, sorted and de-duplicated -- for project and external targets alike.
+    _, edges = _resolve({
+        "app.sh": (
+            "main() {\n"
+            "  git status; helper; helper\n"  # 2: git and helper (twice) on the same line
+            "  FOO=1 \\\n"
+            "    helper | git log\n"          # 4: command word is on the continuation line
+            "  helper\n"                      # 5
+            "}\n"
+            "helper() { echo done; }\n"
+        )
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    by_target = {_tail(e.to_key): e.properties["lines"] for e in calls}
+    assert len(calls) == 2
+    assert by_target["app.sh.func.helper"] == [2, 4, 5]
+    assert by_target[ids.extern_function_key("git").replace(_PROJ, "~")] == [2, 4]
+
+
+def test_function_redefined_in_one_file_unions_both_definitions_sites():
+    # Both definitions share one caller id; their sites must land on ONE edge (the graph writer's
+    # `SET r += props` would otherwise keep only the last definition's lines).
+    _, edges = _resolve({
+        "app.sh": (
+            "main() {\n"
+            "  helper\n"     # 2
+            "}\n"
+            "main() {\n"
+            "  helper\n"     # 5
+            "}\n"
+            "helper() { echo done; }\n"
+        )
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [2, 5]

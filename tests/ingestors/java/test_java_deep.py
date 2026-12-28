@@ -28,7 +28,9 @@ _PROJ = project_id("jprobe")
 
 
 def _fixture_files():
-    return [parse_source(Path(p).read_bytes(), os.path.relpath(p, _SRC))
+    # Forward slashes so the relative path matches scip-java's (os.path.relpath yields backslashes
+    # on Windows), as the real ingest does via LocalSource.as_posix().
+    return [parse_source(Path(p).read_bytes(), os.path.relpath(p, _SRC).replace(os.sep, "/"))
             for p in sorted(glob.glob(str(_SRC / "src/main/java/**/*.java"), recursive=True))]
 
 
@@ -189,7 +191,9 @@ def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
 def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="jdg", deep="off")
     assert _depth(graph, "jdg") == "fast"
-    graph.query("MATCH (p:Project {name:'jdg'}) SET p.depth='deep'")
+    # as the deep pass leaves it: deep, by the installed deep engine (core/parser_version.py)
+    graph.query("MATCH (p:Project {name:'jdg'}) SET p.depth='deep', p._deep_parse_version=$v",
+                {"v": ingest.discover_git_languages()["java"].deep_parser_version()})
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="jdg", deep="off")
     assert _depth(graph, "jdg") == "deep"
 

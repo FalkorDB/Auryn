@@ -16,7 +16,9 @@ tests/ingestors/bash/test_bash_incremental.py.
 
 from __future__ import annotations
 
-from auryn.core.graph_client import GraphWriter
+from collections import defaultdict
+
+from auryn.core.graph_client import GraphWriter, ro_rows_chunked
 from auryn.core.graph_model import GraphNode
 from auryn.core.incremental_scoped import ChangeSet, ScopedSpec, incremental_sync
 from auryn.ingestors.bash import ids, resolution
@@ -64,6 +66,54 @@ def _bash_satisfied_linkage_keys(raws) -> set[str]:
     return {ids.extern_function_key(fn.name) for rf in raws for fn in rf.functions}
 
 
+def _bash_displaced_caller_files(writer: GraphWriter, proj_id: str, raws, removed_file_ids: list[str]) -> set[str]:
+    """Untouched nodes whose reference now resolves elsewhere, though what it is bound to didn't change.
+
+    * A call takes the first definition of its name in id order. A definition added ahead of the one in
+      use takes over its callers -- and the calls that definition makes to its own name (a `docker()`
+      wrapper running `docker`), which had no edge while they resolved to itself. (Removing the one in
+      use is the standard closure's: its callers point at it.)
+    * A `source` line is matched against the whole file list, and every way it can match keeps its last
+      path segment. So a file added or removed can change what each `source` of that basename means:
+      it can satisfy an external one, be a better match, or make a lone basename match ambiguous.
+      A `source` that matched its own file left no edge, so files of that basename are included."""
+    lo, hi = _range(proj_id + "/")
+    out: set[str] = set()
+
+    defined = {ids.function_id(ids.file_id(proj_id, rf.path), fn.name): fn.name for rf in raws for fn in rf.functions}
+    in_graph: dict[str, list[str]] = defaultdict(list)
+    if defined:
+        for name, fid in ro_rows_chunked(
+            writer,
+            "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
+            {"lo": lo, "hi": hi, "names": sorted(set(defined.values()))},
+            "names",
+        ):
+            in_graph[str(name)].append(str(fid))
+    displaced: set[str] = set()
+    for fid, name in defined.items():
+        existing = in_graph.get(name, ())
+        if existing and fid < min(existing):  # new, and ahead of the definition in use
+            displaced.add(min(existing))
+    if displaced:
+        out |= displaced
+        out |= {str(x) for (x,) in ro_rows_chunked(
+            writer, "MATCH (x:Function)-[:CALLS]->(f:Function) WHERE f.id IN $ids RETURN DISTINCT x.id",
+            {"ids": sorted(displaced)}, "ids")}
+
+    file_ids = {ids.file_id(proj_id, rf.path) for rf in raws}
+    known = {str(x) for (x,) in ro_rows_chunked(
+        writer, "MATCH (f:File) WHERE f.id IN $ids RETURN f.id", {"ids": sorted(file_ids)}, "ids")}
+    basenames = {fid.rsplit("/", 1)[-1] for fid in (file_ids - known) | set(removed_file_ids)}
+    if basenames:
+        out |= {str(x) for (x,) in ro_rows_chunked(
+            writer,
+            "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi OPTIONAL MATCH (f)-[:IMPORTS]->(t:File) "
+            "WITH f, t WHERE f.name IN $names OR t.name IN $names RETURN DISTINCT f.id",
+            {"lo": lo, "hi": hi, "names": sorted(basenames)}, "names")}
+    return out
+
+
 def _bash_referenced_names(rf) -> set[str]:
     """The bare command names this file's functions invoke -- the only names it can resolve to a
     project function cross-file. (Source paths are matched against the full file list, not by name,
@@ -86,7 +136,9 @@ def read_graph_index(
     def excluded(node_id: str) -> bool:
         return any(node_id == p or node_id.startswith(p + ".") for p in exclude_prefixes)
 
-    lo, hi = _range(proj_id)
+    # The separator keeps out a project whose id starts with this one. Like the other readers of an
+    # id, this takes the project name to end at the first "/", so a name can't hold one itself.
+    lo, hi = _range(proj_id + "/")
     index = resolution.GraphIndex()
 
     for path, fid in writer.ro_query(
@@ -97,10 +149,12 @@ def read_graph_index(
 
     name_list = list(names)
     if name_list:
-        for name, fid in writer.ro_query(
+        for name, fid in ro_rows_chunked(
+            writer,
             "MATCH (f:Function) WHERE f.id >= $lo AND f.id < $hi AND f.name IN $names RETURN f.name, f.id",
             {"lo": lo, "hi": hi, "names": name_list},
-        ).result_set:
+            "names",
+        ):
             if not excluded(fid):
                 index.func_ids_by_name.setdefault(name, []).append(fid)
     return index
@@ -131,6 +185,7 @@ BASH_SPEC = ScopedSpec(
     resolve_incremental=resolution.resolve_incremental,
     project_node=_bash_project_node,
     satisfied_linkage_keys=_bash_satisfied_linkage_keys,
+    displaced_caller_files=_bash_displaced_caller_files,
 )
 
 

@@ -61,6 +61,14 @@ def _bash(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _tcl(repo: GitRepo) -> list[str]:
+    base = {f"m{i:02d}.tcl": f"proc f{i:02d} {{x}} {{\n  return [expr {{$x + {i}}}]\n}}\n" for i in range(N)}
+    shas = [repo.write(base).commit("base")]
+    shas.append(repo.write({"m00.tcl": "proc f00 {x} {\n  return [expr {$x + 100}]\n}\n"}).commit("edit f0"))
+    shas.append(repo.rm("m01.tcl").commit("delete m1"))
+    return shas
+
+
 def _c(repo: GitRepo) -> list[str]:
     base = {f"m{i:02d}.c": f"int f{i:02d}(int x) {{\n    return x + {i};\n}}\n" for i in range(N)}
     shas = [repo.write(base).commit("base")]
@@ -111,15 +119,28 @@ def _cpp(repo: GitRepo) -> list[str]:
     return shas
 
 
+def _lean(repo: GitRepo) -> list[str]:
+    # every file declares into the one shared `Pkg` namespace (the aggregation node a cascade would pull)
+    base = {f"Pkg/M{i:02d}.lean": f"namespace Pkg\n\ndef f{i:02d} (x : Nat) : Nat := x + {i}\n\nend Pkg\n"
+            for i in range(N)}
+    shas = [repo.write(base).commit("base")]
+    shas.append(repo.write({"Pkg/M00.lean": "namespace Pkg\n\ndef f00 (x : Nat) : Nat := x + 100\n\nend Pkg\n"})
+                .commit("edit body of f0"))
+    shas.append(repo.rm("Pkg/M01.lean").commit("delete m1"))
+    return shas
+
+
 _BLAST = {
     "python": (_py, "blast_py"),
     "typescript": (_ts, "blast_ts"),
     "bash": (_bash, "blast_bash"),
+    "tcl": (_tcl, "blast_tcl"),
     "c": (_c, "blast_c"),
     "cpp": (_cpp, "blast_cpp"),
     "go": (_go, "blast_go"),
     "java": (_java, "blast_java"),
     "rust": (_rust, "blast_rust"),
+    "lean": (_lean, "blast_lean"),
 }
 
 

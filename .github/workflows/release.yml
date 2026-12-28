@@ -10,6 +10,38 @@ name: release
 #   * Cut a GitHub Release (tag `vX.Y.Z`)  -> builds that version and publishes to PyPI.
 #   * Manually (workflow_dispatch)         -> pick TestPyPI (dry run) or PyPI, and a version.
 #
+# AFTER A PyPI RELEASE: point the Claude Code plugin at it, in one PR. In claude-plugin/, set
+# `version` in .claude-plugin/plugin.json and the `falkordb-auryn[embedded]==` pin in
+# pyproject.toml to the new version. Refresh uv.lock with `uv --no-config lock --no-sources
+# --default-index https://pypi.org/simple` from claude-plugin/, and copy the skill from the release tag
+# (`git show vX.Y.Z:packages/core/src/auryn/assets/skills/auryn/SKILL.md`) into skills/auryn/.
+# tests/test_claude_plugin.py checks all of it. Users get a plugin update only when `version`
+# changes, and the pin must already exist on PyPI. Check the plugin with
+# `claude plugin validate --strict claude-plugin` on Claude Code 2.1.328 or later; older versions
+# reject plugin.json's `network` field as unknown (they still install and load the plugin).
+#
+# The Antigravity Marketplace plugin is also version-pinned. In the same PR, update
+# antigravity-plugin/plugin.json and its `falkordb-auryn[embedded]==` pins in mcp_config.json and README.md, then
+# copy and adapt the skill from that release tag. tests/test_antigravity_plugin.py checks the pin
+# and package.
+# Validate it with `agy plugin validate antigravity-plugin`.
+#
+# The Codex plugin is version-pinned too. In the same PR, update `version` in
+# codex-plugin/.codex-plugin/plugin.json and the `falkordb-auryn[embedded]==` pins in its .mcp.json,
+# hooks/hooks.json and README.md, and copy the skill from the release tag into skills/auryn/, as it is:
+# `auryn install` gives Codex that same skill. tests/test_codex_plugin.py checks it, and that the server's
+# tools and the hooks are the ones `auryn install` gives Codex.
+#
+# The GitHub Copilot plugin is version-pinned too. In the same PR, update `version` in
+# copilot-plugin/plugin.json and .github/plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the
+# plugin's mcp.json, com.github.copilot/hooks/hooks.json and README.md, and copy the skill from the release tag,
+# as it is. tests/test_copilot_plugin.py checks it.
+#
+# The Cursor plugin is version-pinned too. In the same PR, update `version` in cursor-plugin/.cursor-plugin/plugin.json
+# and .cursor-plugin/marketplace.json, and the `falkordb-auryn[embedded]==` pins in the plugin's mcp.json,
+# hooks/hooks.json and README.md, and copy the skill from the release tag, writing `plugin-auryn-auryn` for
+# `user-auryn`: that is what Cursor calls the plugin's server. tests/test_cursor_plugin.py checks it.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.
@@ -53,22 +85,30 @@ jobs:
   # Runs in parallel with `build`; the publish jobs below require BOTH to succeed.
   test:
     uses: ./.github/workflows/tests.yml
+    # the suite's coverage-upload job asks for an OIDC token (it runs on pushes only); a called
+    # workflow gets no more than this grants. PyPI trusts only the publish jobs' `pypi` environment.
+    permissions:
+      contents: read
+      id-token: write
 
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false   # a release builds from nothing a cache could have planted
 
       - name: Resolve version (dispatch input, else release tag)
         id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          v="${{ github.event.inputs.version }}"
+          v="$INPUT_VERSION"
           [ -z "$v" ] && v="${GITHUB_REF_NAME#v}"
           [ -z "$v" ] && { echo "::error::could not resolve a version"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
@@ -118,7 +158,7 @@ jobs:
                   f.unlink()
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
           path: dist/
@@ -133,15 +173,14 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
-          attestations: false
 
   # Real publish: on a GitHub Release, or manual dispatch with target=pypi.
   publish-pypi:
@@ -152,11 +191,10 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           skip-existing: true
-          attestations: false

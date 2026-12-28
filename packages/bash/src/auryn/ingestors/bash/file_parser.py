@@ -116,7 +116,7 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         so calls nested in pipelines/conditionals/loops/command-substitutions are captured, but
         stops at a nested `function_definition` (its calls belong to it, not the enclosing func)."""
         calls: list[RawCall] = []
-        seen: set[str] = set()
+        seen: dict[str, RawCall] = {}  # name -> its RawCall, which collects every site's line
         if body is None:
             return calls
         stack = [(body, True)]
@@ -126,10 +126,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 continue  # nested function's body belongs to the nested function
             if n.type == "command":
                 name = command_word(n)
-                if name and name not in _BUILTIN_COMMANDS and name not in seen:
-                    seen.add(name)
-                    ls, _ = lines(n)
-                    calls.append(RawCall(name=name, line_start=ls))
+                if name and name not in _BUILTIN_COMMANDS:
+                    if name not in seen:
+                        ls, _ = lines(n)
+                        seen[name] = RawCall(name=name, line_start=ls)
+                        calls.append(seen[name])
+                    seen[name].lines.append(fieldn(n, "name").start_point[0] + 1)
             for c in n.children:
                 stack.append((c, False))
         return calls

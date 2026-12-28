@@ -42,6 +42,36 @@ class RawCall:
     http_method: str | None = None  # GET/POST/… when derivable (verb-named call or options); None -> GET at stitch
     line: int = 0  # 1-based line of the callee *identifier* (what SCIP anchors an occurrence to), for the
     # deep pass's line-precise call-site gate; 0 means "not captured"
+    col: int = 0  # 0-based UTF-16 column of the callee identifier (scip-typescript's occurrence encoding), for
+    # the deep pass's COLUMN-precise gate -- resolves aliased imports + same-line same-name calls (#802)
+    is_jsx: bool = False
+    """A JSX element (`<Card />`, `<Layout.Header>`): React invokes the component, so it is a call site of
+    the component function. Only component tags are recorded -- a lowercase `<div>` is an intrinsic host
+    element and a fragment has no name. `line`/`col` point at the tag-name identifier, as for a call."""
+    member_callee: bool = False
+    """The callee was a member expression -- `x.m()`, `a.b.m()`, `x().m()`, `a[0].m()` -- even when the
+    object was too complex to name, leaving `receiver` None. Module-scope resolution refuses to treat
+    such a call as a bare function reference: Modules are not deep-pass callers, so a guessed edge
+    there is never retired (PR #854 review)."""
+    handler_args: list = field(default_factory=list)
+    """Handlers REGISTERED by this call: `[(binding_name | None, handler_callable_simple_name)]` -- the
+    callable values of an object-literal argument (`addService(svc, {charge: ChargeHandler})` ->
+    `[("charge", "ChargeHandler")]`; shorthand `{convert}` -> `[("convert", "convert")]`). A generic
+    registration signal the gRPC / HTTP / event seams consume: resolution resolves each handler name to a
+    node id and records it on the REGISTRAR's Module node as a `handler_registrations` list entry -- on the
+    registrar (re-emitted) side so an incremental resync stays correct, with no new edge type. Anonymous
+    (arrow/function-expression) values are skipped -- no name to resolve."""
+    register_target: str | None = None
+    """Text of the registration call's first argument that is neither the handler object nor an inline
+    function -- the gRPC service descriptor (`pkg.PaymentService.service`), an HTTP route, an event name.
+    The seam reads the service/route out."""
+    arg_count: int | None = None  # how many arguments the call passes; None when a spread hides it
+    bound: tuple[str, str] | None = None
+    """What the called name -- the receiver, for `x.m()` -- is bound to inside the callable: a module's export,
+    or scopes.LOCAL for a parameter, a variable or a nested function. None: nothing there declares it, so the
+    module's own names (`RawFile.names`) decide. See scopes.py."""
+    receiver_rebound: bool = False
+    """`x` in `x.m()` is declared inside the callable's body (a callback's parameter): not the callable's own."""
 
 
 @dataclass
@@ -62,10 +92,23 @@ class RawParameterized:
     line_end: int = 0
 
 
+FUNCTION_VALUE_KINDS = {"arrow_function": "ARROW", "function_expression": "FUNCTION_EXPR"}
+"""tree-sitter node type -> RawFunction.kind for a function bound to a variable (`const f = () =>`,
+`const g = function () {}`). The parser reads the keys; the deep pass flags these kinds `is_function_value`."""
+
+
 @dataclass
 class RawFunction(RawParameterized):
     kind: str = "FUNCTION"  # "FUNCTION" (function decl) | "ARROW" | "FUNCTION_EXPR"
     is_exported: bool = False
+    namespace: str = ""  # enclosing namespace path: "Ev.Inner" for a member of `namespace Ev { namespace Inner
+    # {...} }`, "" at top level. Part of the node id (ids.qualified), never of `name`
+    name_line: int = 0  # 1-based line of the variable name for a `const f = () =>` / `= function` value -- where
+    # SCIP anchors its definition, which Prettier can put a line above the function (`const f =\n  async () =>`).
+    # 0 for a function declaration, whose name is inside its own span
+    declaration: str = "const"  # "const" | "let" | "var" for a function bound to a variable (meaningless for a
+    # declaration). Defaults to `const` so a cached parse from before this field keeps flagging its function values.
+    # Only a `const` always holds the function it was declared with: a `let` / `var` can be reassigned
 
 
 @dataclass
@@ -101,6 +144,7 @@ class RawClass:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -115,6 +159,7 @@ class RawInterface:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -127,6 +172,7 @@ class RawEnum:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -139,6 +185,7 @@ class RawTypeAlias:
     doc: str = ""  # shared `doc` property: the leading comment above the declaration, cleaned
     line_start: int = 0
     line_end: int = 0
+    namespace: str = ""  # enclosing namespace path (see RawFunction.namespace)
 
 
 @dataclass
@@ -147,6 +194,7 @@ class RawImport:
     kind: str  # "named" | "default" | "namespace" | "side_effect" | "reexport"
     names: list[str] = field(default_factory=list)  # imported/re-exported local names
     line_start: int = 0
+    renamed: dict[str, str] = field(default_factory=dict)  # local name -> exported name, for `{ A as B }`
 
 
 @dataclass
@@ -161,3 +209,22 @@ class RawFile:
     enums: list[RawEnum] = field(default_factory=list)
     type_aliases: list[RawTypeAlias] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)
+    module_calls: list[RawCall] = field(default_factory=list)
+    """Call sites in module-scope code -- top-level statements, non-function `const` initializers,
+    `export default <expr>`, and the anonymous callbacks inside them (`describe(() => it(...))`,
+    `createRoot(el).render(<App />)`). The Module is their CALLS source, as for Python's top-level code.
+    Bodies of declared callables (function declarations, `const f = () => ...`, class members) are
+    excluded -- they are their own callers."""
+    names: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """What each module-level name is bound to: a module's export (an import or a `require`), or scopes.LOCAL
+    for a value with no node of its own (`const run = wrap(f)`). Functions and classes have nodes: not here."""
+    default_exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """What its default export is or wraps, and the other modules' defaults it passes on
+    (scopes.FileScopes.default_exports)."""
+    is_script: bool = False  # no import/export/require (scopes.FileScopes): declares_globals, but for the suffix
+
+    @property
+    def declares_globals(self) -> bool:
+        """Whether its top-level names are global: a script, and not in a file that Node always reads as a module.
+        Read from the path when used: files with the same content share one cached RawFile."""
+        return self.is_script and not self.path.endswith((".mjs", ".cjs", ".mts", ".cts"))

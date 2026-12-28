@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 
-from auryn.core.graph_client import GraphWriter, semantic_label
+from auryn.core.graph_client import GraphWriter, semantic_label, write_chunked
 from auryn.core.graph_model import GraphEdge
 from auryn.ingestors.http.schema import NODE_SCHEMAS
 
@@ -37,7 +37,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     # no duplicate. This pass only has to (a) reach the endpoints that DON'T converge by id: MVC
     # `/Controller/Action` conventions and `/api/x/5` -> `api/x/{id}` templates; (b) set every
     # endpoint's `resolved` from whether a handler exposes it; (c) GC endpoints left with no caller, no
-    # handler, AND no deployment exposure (SERVES, a k8s Ingress -- ADR 0007) -- e.g. a route deleted
+    # handler, AND no deployment exposure (SERVES/ROUTES, a k8s Ingress -- ADR 0007) -- e.g. a route deleted
     # from the code and from every manifest.
     if not writer.ro_query("MATCH (e:APIEndpoint) RETURN e.id LIMIT 1").result_set:
         # No endpoints remain -- but if the LAST route was just removed from the code, this layer's
@@ -48,6 +48,10 @@ def stitch(writer: GraphWriter) -> dict | None:
 
     writer.setup_schema(NODE_SCHEMAS)
     _clear_prior_layer(writer)
+    # GC before resolving: with this hook's own EXPOSES edges cleared, an endpoint whose callers are
+    # all gone has no referrer left. After resolving, the edge this pass re-adds to its handler would
+    # keep it alive on every later run.
+    orphans_removed = _gc_orphan_endpoints(writer)
 
     placeholders = writer.ro_query(
         "MATCH (e:APIEndpoint {provenance:'http-derived'}) RETURN e.id, e.route, e.http_method"
@@ -65,11 +69,13 @@ def stitch(writer: GraphWriter) -> dict | None:
         resolved_ids.append(endpoint_id)
         if len({method_id for method_id, _, _ in handlers}) > 1:
             ambiguous.append(route)  # matches >1 repo -> the "does this already exist as a service?" signal
+        # Exact-route declarations: these handlers already EXPOSE this very node (that's why it
+        # merged). Re-adding an `http-stitch` edge -- from the exact match OR from a convention match
+        # that reaches the same handler -- would overwrite the declared edge's provenance, and the
+        # next run's _clear would then delete it. So never write one for a handler that declares it.
+        declaring = {mid for mid, matched, _ in handlers if matched == endpoint_id}
         for method_id, matched_endpoint_id, handler_label in handlers:
-            if matched_endpoint_id == endpoint_id:
-                # Exact-route declaration: the handler already EXPOSES this very node (that's why it
-                # merged). Re-adding an `http-stitch` edge would overwrite the declared edge's
-                # provenance, and the next run's _clear would then delete it -- so leave it alone.
+            if method_id in declaring:
                 continue
             # A handler is a Method (C#/Java controllers) or a Function (Python FastAPI/Flask routes
             # synthesized by pyframework); use its real label so the MERGE matches the right node.
@@ -80,7 +86,6 @@ def stitch(writer: GraphWriter) -> dict | None:
     _recompute_resolved(writer)
     invokes = _build_invokes_edges(writer)
     writer.merge_edges(invokes)
-    orphans_removed = _gc_orphan_endpoints(writer)
 
     report = {
         "placeholders": len(placeholders),
@@ -119,8 +124,9 @@ def _build_invokes_edges(writer: GraphWriter) -> list[GraphEdge]:
     viewer); INVOKES is the derived convenience edge, tagged so it's never confused with an in-process
     CALLS. 1-to-many preserved: a route served in two repos links the caller to each handler."""
     rows = writer.ro_query(
-        "MATCH (caller)-[:CALLS_API]->(:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(handler) "
-        "WHERE (caller:Function OR caller:Method) AND (handler:Function OR handler:Method) "
+        "MATCH (caller)-[:CALLS_API]->(e:APIEndpoint)<-[:EXPOSES_ENDPOINT]-(handler) "
+        "WHERE e.protocol IS NULL "  # a protocol-tagged endpoint (GraphQL) is owned by its own stitch
+        "AND (caller:Function OR caller:Method) AND (handler:Function OR handler:Method) "
         "AND caller.id <> handler.id "
         f"RETURN DISTINCT caller.id, {semantic_label('caller')}, handler.id, {semantic_label('handler')}"
     ).result_set
@@ -145,20 +151,22 @@ def _recompute_resolved(writer: GraphWriter) -> None:
 
 def _gc_orphan_endpoints(writer: GraphWriter) -> int:
     """Delete route-keyed endpoints left with no referrer at all: no caller (CALLS_API), no handler
-    (EXPOSES_ENDPOINT), and no deployment exposure (SERVES, a k8s Ingress -- ADR 0007). These are the
+    (EXPOSES_ENDPOINT), and no deployment exposure (SERVES or ROUTES, a k8s Ingress -- ADR 0007; an
+    Ingress whose backend workload isn't indexed writes ROUTES without SERVES). These are the
     residue of a removed route/call/Ingress: the `extern://http/` node lives outside any single
     project's id-prefix, so a project resync can't reclaim it -- this does. Scoped to `extern://http/`
     so it never touches a project-scoped endpoint another ingestor owns (e.g. pyframework's
     `Function`-exposed routes). An endpoint that is merely uncalled (declared, or Ingress-served, with
-    no caller) keeps its EXPOSES/SERVES and is NOT an orphan."""
+    no caller) keeps its EXPOSES/SERVES/ROUTES and is NOT an orphan. Runs right after `_clear_prior_layer`,
+    so an EXPOSES edge seen here is a declared one, never this hook's own."""
     orphans = writer.ro_query(
         "MATCH (e:APIEndpoint) WHERE e.id STARTS WITH 'extern://http/' "
         "AND NOT ()-[:EXPOSES_ENDPOINT]->(e) AND NOT ()-[:CALLS_API]->(e) AND NOT ()-[:SERVES]->(e) "
+        "AND NOT ()-[:ROUTES]->(e) "
         "RETURN e.id"
     ).result_set
-    if orphans:
-        writer.query("MATCH (e:APIEndpoint) WHERE e.id IN $ids DETACH DELETE e",
-                     {"ids": [r[0] for r in orphans]})
+    ids = [r[0] for r in orphans]
+    write_chunked(writer, "MATCH (e:APIEndpoint) WHERE e.id IN $ids DETACH DELETE e", {"ids": ids}, "ids")
     return len(orphans)
 
 
@@ -180,12 +188,21 @@ def _verb_compatible(call_verb: str, endpoint_verb: str) -> bool:
     return call_verb == "ANY" or endpoint_verb == "ANY" or call_verb == endpoint_verb
 
 
+def _is_param(seg: str) -> bool:
+    return seg.startswith("{") and seg.endswith("}")
+
+
 def _route_matches(call_segs: list[str], template_segs: list[str]) -> bool:
-    """Concrete call route vs an endpoint route template, segment-wise. A `{param}` segment
-    matches any single segment (`/api/widgets/5` matches `api/widgets/{id}`)."""
-    if len(call_segs) != len(template_segs):
+    """Concrete call route vs an endpoint route template, segment-wise. A `{param}` template segment
+    matches any single call segment (`/api/widgets/5` matches `api/widgets/{id}`). A client call may
+    also carry a leading VARIABLE base-URL prefix -- a frontend's `this.serverUrl + '/api/...'` is
+    captured as `/{param}/api/...` -- so when the call route is longer, the template is matched
+    against its TAIL, but only when the extra leading call segments are all variables (so a real
+    extra path segment never matches; this just tolerates an opaque base-URL prefix)."""
+    extra = len(call_segs) - len(template_segs)
+    if extra < 0 or (extra and not all(_is_param(c) for c in call_segs[:extra])):
         return False
-    return all(t.startswith("{") and t.endswith("}") or c == t for c, t in zip(call_segs, template_segs))
+    return all(_is_param(t) or c == t for c, t in zip(call_segs[extra:], template_segs))
 
 
 def _real_endpoint_index(writer: GraphWriter) -> list[tuple[list[str], str, str, str, str]]:
@@ -199,7 +216,7 @@ def _real_endpoint_index(writer: GraphWriter) -> list[tuple[list[str], str, str,
     loop skip the exact-merge case (where the placeholder IS the declared node)."""
     rows = writer.ro_query(
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(real:APIEndpoint) "
-        "WHERE (m:Method OR m:Function) AND real.route IS NOT NULL "
+        "WHERE (m:Method OR m:Function) AND real.route IS NOT NULL AND real.protocol IS NULL "
         "AND coalesce(r.provenance, '') <> 'http-stitch' "
         f"RETURN real.route, coalesce(real.http_method, 'ANY'), m.id, real.id, {semantic_label('m')}"
     ).result_set

@@ -13,17 +13,62 @@ absence of the `embedding` property is itself the "needs embedding?" state.
 
 Default: `jinaai/jina-embeddings-v2-base-code` -- code-trained, 768-dim, 8192-token context (long
 enough to embed whole function/class bodies without truncation), Apache-2.0, and the only
-code-specific model in fastembed's ONNX roster. An external API embedder (e.g. voyage-code-3) can
-be added behind `get_embedder` later for higher quality, gated on data-egress consent.
+code-specific model in fastembed's ONNX roster. A user can instead point Auryn at their own
+embedding API (the ``[embeddings]`` url/model in config.toml, written by `auryn embedder set`):
+`get_embedder` then returns an `HttpEmbedder` (see http.py).
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Protocol, runtime_checkable
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_LOCAL_MODEL = "jinaai/jina-embeddings-v2-base-code"
 DEFAULT_LOCAL_DIM = 768
+
+
+def _optout_third_party_telemetry() -> None:
+    """Turn OFF the telemetry that onnxruntime (via fastembed) and the Hugging Face hub enable by
+    DEFAULT in their official builds. onnxruntime's shipped Privacy.md says telemetry is ON and is
+    disabled by setting ``ORT_DISABLE_TELEMETRY`` before onnxruntime initializes; the HF hub reads
+    ``HF_HUB_DISABLE_TELEMETRY`` on import. Auryn's semantic search is meant to be local-only, so we
+    opt the user out automatically -- no configuration, prompt or action required (issue #864).
+
+    ``setdefault`` is the whole mechanism: it never overrides a value the user set themselves, so
+    anyone who deliberately wants telemetry on (``ORT_DISABLE_TELEMETRY=0``) is still honored -- but
+    they have to opt *in*; the default involves them in nothing. Idempotent, so it is safe to call
+    both at import (below) and at each fastembed import site."""
+    os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+
+def _disable_onnxruntime_telemetry_events() -> None:
+    """Belt to the env var's suspenders, for Windows. ``ORT_DISABLE_TELEMETRY`` disables onnxruntime's
+    1DS SDK path (Linux/macOS) but NOT its legacy Windows TraceLogging/ETW backend -- only the C API
+    ``DisableTelemetryEvents`` (exposed in Python as ``onnxruntime.disable_telemetry_events``) does. So
+    on Windows the env var alone leaves telemetry on; call this too, after onnxruntime is importable
+    and before the first inference session is created.
+
+    Best-effort and cross-platform (harmless where the env var already did the job): a wheel without
+    the API, or any failure, is ignored -- the env default still covers the 1DS path. onnxruntime may
+    still emit one minimal initialization event before this can run. See issue #864."""
+    try:
+        import onnxruntime
+
+        disable = getattr(onnxruntime, "disable_telemetry_events", None)
+        if callable(disable):
+            disable()
+    except Exception:  # noqa: BLE001 -- a telemetry opt-out must never break embedding
+        logger.debug("onnxruntime telemetry-disable API unavailable or failed", exc_info=True)
+
+
+# Run at import: this module is the sole gateway to fastembed/onnxruntime (the only `import
+# fastembed` in the codebase is lazy, inside the functions below), and any path that embeds imports
+# this module first -- so this lands before onnxruntime is ever initialized.
+_optout_third_party_telemetry()
 
 
 def embeddings_enabled(explicit: bool | None = None) -> bool:
@@ -50,6 +95,18 @@ def configured_model() -> str | None:
     """An embedding-model override from the environment (AURYN_EMBED_MODEL), or None for the
     default local model. Kept here so the CLI and the auto-embed hook agree on the source."""
     return os.environ.get("AURYN_EMBED_MODEL", "").strip() or None
+
+
+def configured_endpoint():
+    """The user's own embedding API from ~/.auryn/config.toml (`auryn embedder set`), or None.
+    An unreadable config means None -- a broken file must never break an ingest or a search."""
+    try:
+        from auryn.core.app_config import load_config
+
+        return load_config().embed_endpoint
+    except Exception:  # noqa: BLE001
+        logger.debug("could not read the embedding endpoint from config", exc_info=True)
+        return None
 
 
 EMBED_MODES = ("inline", "background", "off")
@@ -112,16 +169,26 @@ class Embedder(Protocol):
         queries differently from documents; symmetric models just reuse `embed`."""
 
 
+def _known_static_dim(model_id: str) -> int | None:
+    """The static table's size for `model_id`, matched case-insensitively as fastembed matches it."""
+    if model_id in _KNOWN_DIMS:
+        return _KNOWN_DIMS[model_id]
+    lowered = model_id.lower()
+    return next((d for m, d in _KNOWN_DIMS.items() if m.lower() == lowered), None)
+
+
 def known_dim(model_id: str, *, auto_install: bool | None = None) -> int:
     """The embedding dimension for `model_id`. Uses the static table for known models; otherwise
     asks fastembed's model registry (which may trigger the opt-out fastembed install)."""
-    if model_id in _KNOWN_DIMS:
-        return _KNOWN_DIMS[model_id]
+    known = _known_static_dim(model_id)
+    if known is not None:
+        return known
     from auryn.core.plugins import ensure_importable
 
+    _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
     fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=auto_install)
     for spec in fastembed.TextEmbedding.list_supported_models():
-        if spec.get("model") == model_id:
+        if str(spec.get("model", "")).lower() == model_id.lower():  # fastembed matches names case-insensitively
             return int(spec["dim"])
     raise ValueError(f"Unknown embedding model {model_id!r}: not in the static table or fastembed's registry.")
 
@@ -139,15 +206,30 @@ class FastEmbedEmbedder:
         auto_install: bool | None = None,
     ) -> None:
         self.model_id = model_id
-        self.dim = dim if dim is not None else _KNOWN_DIMS.get(model_id, DEFAULT_LOCAL_DIM)
+        self._dim = dim if dim is not None else _known_static_dim(model_id)
         self._auto_install = auto_install
         self._model = None
+
+    @property
+    def dim(self) -> int:
+        """The model's vector size. Known models answer from the static table; any other fastembed
+        model is looked up in fastembed's registry on first use (not guessed: a wrong size builds an
+        index no vector fits)."""
+        if self._dim is None:
+            self._dim = known_dim(self.model_id, auto_install=self._auto_install)
+        return self._dim
+
+    @dim.setter
+    def dim(self, value: int) -> None:
+        self._dim = value
 
     def _ensure_model(self):
         if self._model is None:
             from auryn.core.plugins import ensure_importable
 
+            _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
+            _disable_onnxruntime_telemetry_events()  # Windows TraceLogging path, before the session (#864)
             self._model = fastembed.TextEmbedding(model_name=self.model_id)
         return self._model
 
@@ -170,7 +252,27 @@ class FastEmbedEmbedder:
 
 
 def get_embedder(model_id: str | None = None, *, auto_install: bool | None = None) -> Embedder:
-    """The configured embedder. Today always the local fastembed model; the seam is here so an
-    external provider (selected by a scheme prefix like `voyage:...`) can be added without
-    touching call sites."""
+    """The embedder to use. Every process resolves it the same way, so indexing, the embed daemon,
+    `search_code` and the hooks agree on one model:
+
+    1. `model_id` -- an explicit fastembed model (`auryn embed --model`).
+    2. AURYN_EMBED_MODEL -- a fastembed model for this environment.
+    3. The user's own embedding API from config.toml (`auryn embedder set`) -> `HttpEmbedder`.
+    4. The built-in local model.
+    """
+    model_id = model_id or configured_model()
+    if model_id is None:
+        endpoint = configured_endpoint()
+        if endpoint is not None:
+            from auryn.core.embeddings.http import HttpEmbedder
+
+            return HttpEmbedder(endpoint)
     return FastEmbedEmbedder(model_id or DEFAULT_LOCAL_MODEL, auto_install=auto_install)
+
+
+def embedder_identity(model_id: str | None = None):
+    """A hashable key that changes whenever `get_embedder(model_id)` would return a different
+    embedder -- for callers that keep one embedder alive across calls (the MCP server, the embed
+    daemon) and must notice `auryn embedder set` without a restart."""
+    model_id = model_id or configured_model()
+    return ("model", model_id) if model_id is not None else ("endpoint", configured_endpoint())

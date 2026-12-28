@@ -10,7 +10,7 @@ import copy
 import git
 
 from auryn.core.graph_client import GraphWriter
-from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.graph_model import GraphNode
 from auryn.ingestors.plsql import resolution
 from auryn.ingestors.plsql.config import GitPLSQLProjectConfig, PLSQLFileConfig
 from auryn.ingestors.plsql.file_ingestor import PLSQLFileIngestor

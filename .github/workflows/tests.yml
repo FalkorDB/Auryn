@@ -1,9 +1,15 @@
-name: tests
+name: full suite
+
+# The whole test suite, on every commit landing on main and before a release (called from
+# release.yml). On a pull request and in the merge queue only `package-install` and
+# `delta-sync-perf` run here: the tests are the ones Auryn selects, run by the `selected-tests`
+# check (test-impact.yml); main's full run is the safety net behind both.
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:        # the merge queue: package-install and delta-sync-perf (the tests: test-impact.yml)
   workflow_dispatch:
   workflow_call:      # lets release.yml invoke the whole suite as a pre-publish gate
 
@@ -30,16 +36,22 @@ env:
     tests/ingestors/csharp/test_roslyn.py
 
 jobs:
-  # Fast signal on every push/PR: the whole workspace suite on the embedded FalkorDB backend,
-  # no Docker, no .NET. This is the bulk of the 700+ tests.
+  # The whole workspace suite on the embedded FalkorDB backend, no Docker, no .NET. Runs on every
+  # commit landing on main (and in release.yml's gate), not on pull requests.
   test:
+    name: full-suite
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    # ~14 min when healthy: a hung test fails the job instead of running to GitHub's 6-hour limit
+    timeout-minutes: 30
     services:
       # The suite runs against the in-process embedded FalkorDB by default, but one test
       # (tests/core/test_clone_into_cwd.py) drives the `ingest repo` CLI against a real server on
       # localhost:6379. Provide one so it passes; every other test still uses the embedded backend.
       falkordb:
-        image: falkordb/falkordb:latest
+        image: falkordb/falkordb:6.4.0@sha256:581f33b16b77e4eaf07ad5c862c470d02bd53113b06aad9b8030620e730d8977
         ports:
           - 6379:6379
         options: >-
@@ -48,10 +60,20 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/test_claude_plugin.py, test_codex_plugin.py, test_copilot_plugin.py and test_cursor_plugin.py compare each
+      # plugin's skill with the skill of the release it pins, so fetch those tags (the checkout above is shallow and has none).
+      - name: Fetch the release tags the plugins pin
+        run: |
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -69,7 +91,44 @@ jobs:
         run: |
           ignores=""
           for t in $HEAVY_TESTS; do ignores="$ignores --ignore=$t"; done
-          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing
+          uv run pytest $ignores -n 2 --cov=auryn --cov-report=term-missing --cov-report=xml
+
+      # Every test's coverage, under `tests`: what a pull request's selection carries forward for the
+      # tests it skipped (codecov.yml, test-impact.yml). Pushes to main only: that is the base a pull
+      # request compares with. The Docker/.NET tests (HEAVY_TESTS) are out of it, as they are out of a
+      # pull request's run, so both sides measure the same tests.
+      - name: Keep the coverage for its upload
+        if: github.event_name == 'push' && !cancelled() && hashFiles('coverage.xml') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 1
+
+  # Sends the coverage the tests wrote to Codecov. A job of its own: the only one that can ask for an
+  # OIDC token, so neither the tests nor their dependencies can.
+  coverage-upload:
+    needs: test
+    if: github.event_name == 'push' && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # Codecov authenticates with OIDC: no token secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # main always runs every test: a missing report is a failure, not "nothing to send"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: coverage
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          use_oidc: true
+          fail_ci_if_error: true   # the base every pull request compares with: a miss must show
+          files: coverage.xml
+          disable_search: true   # the tests' own Cobertura fixtures are not coverage
+          flags: tests
 
   # Install what users install -- the umbrella, and the core with a few plugin extras -- from wheels
   # built from THIS checkout, then run `pip check`, the CLI, and check that the expected plugins load.
@@ -91,14 +150,16 @@ jobs:
     env:
       LOCAL_VERSION: "0.0.0.dev0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       - name: Build every package at a local-only version
         run: |
@@ -143,21 +204,24 @@ jobs:
 
   # Dedicated performance-regression gate. The whole value of delta-sync is that editing one file
   # re-parses ~one file, not the repo -- a change that drags a file's whole package/module back in is
-  # still node-for-node correct (the `test` job passes) but slow. `test_delta_blast_radius.py` catches
+  # still node-for-node correct (the `full-suite` job passes) but slow. `test_delta_blast_radius.py` catches
   # exactly that by asserting on FILES RE-PARSED (deterministic -- no wall-clock flake on a shared
-  # runner), across every delta-capable language. It already runs inside the `test` job, but that job
+  # runner), across every delta-capable language. It already runs inside the `full-suite` job, but that job
   # is `-n auto` (parallel), where the in-process embedded backend can exhaust memory and fail for
   # reasons unrelated to perf; running the guard here SERIALLY (-n0) gives a clean, isolated signal so a
   # real blast-radius regression is an unambiguous red check, not noise lost in a parallel-suite flake.
   # (The benchmarks/ suite measures wall-clock throughput and clones real repos -- useful locally, too
   # flaky/slow to GATE CI, so it stays out of here by design.)
   perf:
+    name: delta-sync-perf
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -171,17 +235,25 @@ jobs:
   # The container/SDK-backed integration tests, isolated so their slower setup can't hold up
   # the fast signal above. ubuntu-latest ships a running Docker daemon (used by testcontainers).
   integration:
+    name: full-suite-integration
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    # ~2 min when healthy: a hung test fails the job instead of running to GitHub's 6-hour limit
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73  # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
       - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -193,3 +265,68 @@ jobs:
         # -n0 overrides the default `-n auto` (pyproject addopts): these tests share session-scoped
         # Oracle/PostgreSQL/MySQL testcontainers that must NOT be spun up once per xdist worker.
         run: uv run pytest $HEAVY_TESTS -n0
+
+  # Windows coverage for the real surface Windows USERS exercise: the CLI, every language
+  # parser/file_parser, config/ids/schema/registry, the SCIP readers+resolvers, the cross-ingestor
+  # stitches, and the git-info pure functions -- the whole backend-free suite, run serially.
+  #
+  # The embedded FalkorDB (redislite/falkordblite) is POSIX-only and there is no native Windows
+  # redis/valkey server, so DB-backed tests can't run here: they SKIP automatically (the
+  # falkordb_connection fixture in tests/conftest.py pytest.skip()s on os.name == "nt", and the
+  # embedded-only modules guard with pytest.importorskip). Windows users point Auryn at a REMOTE
+  # FalkorDB (AURYN_TEST_BACKEND=server) -- that path shares the exact same code as embedded, which
+  # the Linux jobs above already exercise. The dev group is excluded because it pulls falkordblite;
+  # the language plugins still install (they're the umbrella's own dependencies).
+  #
+  # Excluded here, each kept running on Linux (the `test`/`integration` jobs):
+  #   - the HEAVY_TESTS trio -- Oracle/PostgreSQL/MySQL testcontainers + the .NET Roslyn extractor,
+  #     none of which GitHub's Windows runner provides (same rationale as the Linux split).
+  # Everything else that genuinely can't run on Windows self-skips at the test level with a reason
+  # (POSIX symlink privilege, a #!/bin/sh git hook, PATH lookup of an extensionless shell script).
+  #
+  # Deliberately NOT a required check while stabilizing; flip it to required once it's reliably green.
+  windows:
+    name: full-suite-windows
+    # Pull requests and the merge queue run only the tests Auryn selects (`selected-tests`,
+    # test-impact.yml); main runs everything.
+    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    runs-on: windows-latest
+    # ~6 min when healthy: a hung test fails the job instead of running to GitHub's 6-hour limit
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same as the Linux `test` job: the plugin tests need the tags the plugins pin.
+      - name: Fetch the release tags the plugins pin
+        shell: bash
+        run: |
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
+
+      - name: Install uv (with cache)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync workspace without the dev group (falkordblite is POSIX-only)
+        run: uv sync --frozen --no-group dev
+
+      - name: Run the backend-free suite (DB tests skip; container/SDK tests excluded)
+        # `--with pytest` adds just the runner (no xdist/cov/benchmark -- they're in the excluded dev
+        # group), `-o addopts=""` drops the pyproject `-n auto --dist loadgroup` default so it runs
+        # serially with no plugins needed. `--continue-on-collection-errors` keeps a single import
+        # failure from aborting the whole session (so one run surfaces every problem), and `-rs`
+        # lists skip reasons so the DB/POSIX skips are visible in the log.
+        run: >
+          uv run --no-sync --with pytest pytest tests
+          --ignore=tests/ingestors/plsql/test_plsql_ingestor.py
+          --ignore=tests/ingestors/sql/test_sql_live_engines.py
+          --ignore=tests/ingestors/csharp/test_roslyn.py
+          -o addopts=""
+          -p no:cacheprovider
+          --continue-on-collection-errors
+          -rs

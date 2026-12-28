@@ -15,16 +15,15 @@ contract.
 from __future__ import annotations
 
 import logging
-import os
 import pickle
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
-from auryn.core.parallel import make_process_pool
-from auryn.core.graph_client import GraphWriter
+from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, parser_tag, repos_cache_dir
+from auryn.core.parallel import make_process_pool, resolve_workers
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.registry import LanguageIngestResult
@@ -36,6 +35,33 @@ from auryn.ingestors.csharp.raw_model import RawFile
 from auryn.ingestors.csharp.schema import NODE_SCHEMAS
 
 logger = logging.getLogger(__name__)
+
+
+def _record_deep_unavailable(writer, proj_id: str, reason: str, sha: str) -> None:
+    """`GraphWriter.record_deep_unavailable`, skipped on an older auryn-core that lacks it (a plugin-only
+    upgrade), and a failed write is only logged: the reason is an auryn_status hint and must never cost
+    the tree-sitter fallback."""
+    record = getattr(writer, "record_deep_unavailable", None)
+    if record is None:
+        return
+    try:
+        record(proj_id, reason, sha)
+    except Exception:
+        logger.warning("Could not record why the deep pass is unavailable for %s", proj_id, exc_info=True)
+
+
+def _clear_deep_unavailable(writer, proj_id: str, sha: str) -> None:
+    """`GraphWriter.clear_deep_unavailable` before a Roslyn attempt, with the same older-core and
+    failed-write tolerance as _record_deep_unavailable. Core's deep phase already clears before it calls
+    us; this covers the standalone `sync()`, where a same-commit retry would otherwise show the last
+    attempt's reason (and "fast is final") for as long as Roslyn runs."""
+    clear = getattr(writer, "clear_deep_unavailable", None)
+    if clear is None:
+        return
+    try:
+        clear([proj_id], sha)
+    except Exception:
+        logger.warning("Could not clear the stale deep-unavailable reason for %s", proj_id, exc_info=True)
 
 DEFAULT_ENGINE = "roslyn"
 """The C# extraction engine used by git-sync and the ingestion endpoint by default.
@@ -50,10 +76,15 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 2
+_PARSE_CACHE_VERSION = 10
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
-`RawFile`s missing a newly added field. v2 = the `doc` property was added. The version is
+`RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
+typing (RawCall.receiver_local/receiver_type), method type_parameters, using aliases/global usings; v4 = namespace-block usings on RawType, global aliases; v5 = RawType.base_refs,
+RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950);
+v7 = methods' and types' lines;
+v8 = `using static` types, RawCall.chained; v9 = tree-sitter-c-sharp 0.25's file-scoped namespaces;
+v10 = `#else` and `#elif` branches. The version is
 part of the cache dir name, so bumping it simply starts a fresh cache."""
 
 # DEFAULT_CACHE_ROOT and repos_cache_dir now live in core/git_source.py (shared infra,
@@ -107,7 +138,12 @@ def sync(
     repo = GitRepoCache(config.repo_uri, repos_cache_dir(cache_root))
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
-    return sync_at(writer, config, repo, target_sha, ref, cache_root, engine)
+    # (core ingest checks the parser for its own syncs; this entry point is called directly too)
+    from auryn.core import parser_version
+
+    return parser_version.standalone(writer, "csharp", project_id(config.project_name, config.solution_name),
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root, engine),
+                                     deep_runs=engine == "roslyn")
 
 
 def sync_at(
@@ -139,22 +175,36 @@ def sync_at(
     current_sha = writer.get_property("Project", {"id": proj_id}, "commit_sha")
     current_depth = writer.get_property("Project", {"id": proj_id}, "depth")
     requested_depth = "deep" if engine == "roslyn" else "fast"
+    # (a graph another parser made has no commit by now: core/parser_version.py forgot it)
     if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
+    unavailable: str | None = None
     if engine == "roslyn":
+        is_upgrade = current_sha == target_sha and current_depth == "fast"
+        _clear_deep_unavailable(writer, proj_id, target_sha)
         try:
             # A genuine same-commit fast->deep UPGRADE (tree-sitter just ran at this commit) must PRESERVE
             # the fast pass's extern:// call placeholders: Roslyn can occasionally fail to bind a call the
             # syntactic fast pass represented as a placeholder, and deleting it would stop a later producer
             # ingest from healing the cross-repo reference (PR #17 review). A standalone Roslyn resync is
             # authoritative instead, so it still diffs stale extern edges away.
-            is_upgrade = current_sha == target_sha and current_depth == "fast"
             return _roslyn_sync_at(writer, config, repo, target_sha, ref, proj_id, started,
                                    diff_extern_edges=not is_upgrade)
         except roslyn.RoslynUnavailable as e:
             logger.warning("Roslyn engine unavailable (%s); falling back to tree-sitter", e)
-    return _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+            # Why this project stays at depth "fast", for auryn_status (shown while depth is "fast").
+            unavailable = str(e)
+            _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
+            if is_upgrade:
+                # The graph IS the tree-sitter pass at this commit -- exactly what the fallback would
+                # recompute -- so leave it rather than redo the whole pass on every resync.
+                return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
+    stats = _treesitter_sync_at(writer, config, repo, target_sha, ref, cache_root, proj_id, started)
+    if unavailable is not None:
+        # A first sync has no Project until the fallback writes it, so the record above found nothing.
+        _record_deep_unavailable(writer, proj_id, unavailable, target_sha)
+    return stats
 
 
 def _project_items(
@@ -203,24 +253,40 @@ def _prune_stale_endpoint_edges(writer: GraphWriter, proj_id: str, target_items:
     Idempotent: on an unchanged resync the keep-set equals what the graph holds, so nothing is deleted.
     Only this project's edges are touched (Method / DTO scoped to `proj_id`), and never the stitch's own
     `http-stitch` EXPOSES (which it rebuilds every run)."""
-    keep_exposes = [[e.from_key["id"], e.to_key["id"]]
+    # The keep-sets are every such edge in the project, so they are Python sets: the graph returns the
+    # project's current seam edges (one scan of the labeled extern endpoints, no list parameter) and the
+    # membership test happens here. A per-row `NOT [m.id, e.id] IN $keep` would cost len(keep) per edge
+    # (#975). The stale ones are then deleted by id seeks, a bounded UNWIND per write.
+    keep_exposes = {(str(e.from_key["id"]), str(e.to_key["id"]))
                     for e in target_items if isinstance(e, GraphEdge)
-                    and e.rel_type == "EXPOSES_ENDPOINT" and str(e.to_key["id"]).startswith("extern://http/")]
-    keep_dto = [[e.rel_type, e.from_key["id"], e.to_key["id"]]
+                    and e.rel_type == "EXPOSES_ENDPOINT" and str(e.to_key["id"]).startswith("extern://http/")}
+    keep_dto = {(e.rel_type, str(e.from_key["id"]), str(e.to_key["id"]))
                 for e in target_items if isinstance(e, GraphEdge)
-                and e.rel_type in ("ACCEPTS", "RETURNS") and str(e.from_key["id"]).startswith("extern://http/")]
-    writer.query(
+                and e.rel_type in ("ACCEPTS", "RETURNS") and str(e.from_key["id"]).startswith("extern://http/")}
+    stale_exposes = [[m, e] for m, e in {(str(m), str(e)) for m, e in writer.ro_query(
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
         "WHERE m.id STARTS WITH $p AND e.id STARTS WITH 'extern://http/' "
-        "AND coalesce(r.provenance, '') <> 'http-stitch' "
-        "AND NOT [m.id, e.id] IN $keep DELETE r",
-        {"p": proj_id, "keep": keep_exposes},
+        "AND coalesce(r.provenance, '') <> 'http-stitch' RETURN m.id, e.id",
+        {"p": proj_id},
+    ).result_set} if (m, e) not in keep_exposes]
+    write_chunked(
+        writer,
+        f"UNWIND $pairs AS k MATCH (m:{SHARED_NODE_LABEL} {{id: k[0]}})"
+        "-[r:EXPOSES_ENDPOINT]->(e:APIEndpoint {id: k[1]}) "
+        "WHERE coalesce(r.provenance, '') <> 'http-stitch' DELETE r",
+        {"pairs": stale_exposes}, "pairs",
     )
-    writer.query(
+    stale_dto = [list(k) for k in {(str(t), str(e), str(d)) for t, e, d in writer.ro_query(
         "MATCH (e:APIEndpoint)-[r:ACCEPTS|RETURNS]->(d) "
-        "WHERE e.id STARTS WITH 'extern://http/' AND d.id STARTS WITH $p "
-        "AND NOT [type(r), e.id, d.id] IN $keep DELETE r",
-        {"p": proj_id, "keep": keep_dto},
+        "WHERE e.id STARTS WITH 'extern://http/' AND d.id STARTS WITH $p RETURN type(r), e.id, d.id",
+        {"p": proj_id},
+    ).result_set} if k not in keep_dto]
+    write_chunked(
+        writer,
+        "UNWIND $keys AS k MATCH (e:APIEndpoint {id: k[1]})"
+        f"-[r:ACCEPTS|RETURNS]->(d:{SHARED_NODE_LABEL} {{id: k[2]}}) "
+        "WHERE type(r) = k[0] DELETE r",
+        {"keys": stale_dto}, "keys",
     )
 
 
@@ -268,8 +334,8 @@ def _treesitter_sync_at(
     proj_id: str,
     started: float,
 ) -> SyncStats:
-    workers = config.workers or os.cpu_count() or 1
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
+    workers = resolve_workers(config.workers)
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{cache_version()}"
     raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
 
     target_items = _project_items(config, proj_id, target_sha, ref, "fast")
@@ -313,6 +379,8 @@ def _roslyn_sync_at(
     # with a stale deep claim.
     target_items = _project_items(config, proj_id, target_sha, ref, "fast") + body
     target_items.extend(kendo.extract_ui(repo, target_sha, proj_id, target_items))
+    from auryn.core.deep_sync import verify_snapshot  # local: the fast pass never imports deep_sync
+    verify_snapshot(repo)  # Roslyn read the live tree: re-check before anything is written
     result = _apply(writer, proj_id, target_items, target_sha, started, metrics.get("filesParsed", 0), 0,
                     diff_extern_edges=diff_extern_edges)
     writer.set_if("Project", proj_id, "depth", "deep", "commit_sha", target_sha)  # atomic depth bump
@@ -328,6 +396,15 @@ def _is_root_item(item: GraphNode | GraphEdge) -> bool:
 def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
     path, source = entry
     return parse_source(source, path)
+
+
+def cache_version() -> str:
+    """The parse cache's version, the grammar's and Auryn's (a release may change what a parse extracts).
+    The cache version is also part of the fast pass's parser version (plugin.py), so bumping it
+    re-parses a graph already at the indexed commit."""
+    from auryn.core.parser_version import installed
+
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}-c{installed('auryn-core')}-t{installed('tree-sitter')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:

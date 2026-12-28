@@ -117,6 +117,10 @@ touched. Removing the binary itself stays a separate `uv tool uninstall auryn`.
   process** — no Docker/containers.
 - An embedded falkordb-lite server **dies with its creating process**; the **rdb file
   persists**. → local mode must be a shared daemon, and reboot needs a lazy respawn.
+  falkordb-lite itself stops it only from `atexit` (a clean exit); core makes that hold for
+  any exit, SIGKILL included, with a watchdog started beside every embedded server
+  (`embedded_watchdog`, #1206): it holds a pipe only the owner writes to, and at EOF stops
+  the server with `SHUTDOWN SAVE`. A `serve` daemon whose server died exits too.
 - A bundled falkordb-lite server bound to a TCP port (`serverconfig={'port', 'bind'}`) is
   reachable by the **ordinary `falkordb` network client** from another process, bidirectionally.
 - Claude Code: stdio MCP servers are **agent-spawned**; startup/`initialize` timeout defaults
@@ -156,5 +160,13 @@ touched. Removing the binary itself stays a separate `uv tool uninstall auryn`.
   - `mcp`/`view`/`ingest` resolve their connection via `ensure_server(load_backend())` when no
     explicit `--host`; graph name defaults per-repo from `CLAUDE_PROJECT_DIR`/path (`core/project.py`).
     Verified end-to-end: `ingest dir` cold-starts the daemon and writes the derived graph.
-- **Deferred:** Phase 2 (the ingest/use flow polish), wiring `run`/`git-sync` to the backend
-  config (still default to an explicit host), and the opt-in OS-service lifecycle.
+- **Deferred:** Phase 2 (the ingest/use flow polish) and the opt-in OS-service lifecycle.
+  (`run`/`git-sync` were wired to the backend config later: with no `--host` they resolve it
+  like the commands above.)
+- **Added later (2026-12-23):** `install`, run inside a git repo, also asks to index that repo. On a
+  yes (`-y` is one) it starts the repo's first ingest and reports how it went; `--no-index` keeps
+  the two steps apart. With the local backend, `install` also gets the database (`falkordb-lite`)
+  when it is missing. The two lifecycles stay as decided: install once per machine, ingest once
+  per repo. The index `install` starts is the same `ingest dir`, and the agent still ingests every
+  other repo on its first question. In a repo with no graph, the session hooks (Claude Code, Codex,
+  GitHub Copilot, Cursor) ask it to.

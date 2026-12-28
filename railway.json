@@ -1,0 +1,14 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "builder": "DOCKERFILE",
+    "dockerfilePath": "deploy/code-graph/Dockerfile",
+    "watchPatterns": ["deploy/code-graph/**", "packages/**", "pyproject.toml", "uv.lock"]
+  },
+  "deploy": {
+    "healthcheckPath": "/api/graphs",
+    "healthcheckTimeout": 120,
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 5
+  }
+}

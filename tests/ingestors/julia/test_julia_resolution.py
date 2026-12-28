@@ -136,8 +136,8 @@ def test_calls_resolve_name_based_across_scopes():
     same_scope = ("shapes.func.total(circle)", "shapes.func.area")
     # `run(c)`'s param is untyped, so its method id keys on the (empty) type text -> `run()`.
     cross_scope = ("app.func.run()", "shapes.func.total")
-    assert same_scope in calls and calls[same_scope] == {"resolution": "name"}
-    assert cross_scope in calls and calls[cross_scope] == {"resolution": "name"}
+    assert same_scope in calls and calls[same_scope] == {"resolution": "name", "lines": [4]}
+    assert cross_scope in calls and calls[cross_scope] == {"resolution": "name", "lines": [2]}
 
 
 def test_unresolved_reference_emits_placeholder():
@@ -154,7 +154,7 @@ def test_unresolved_reference_emits_placeholder():
     assert ph["qualified_name"] == "external_thing"
     assert ph["linkage_key"] == eid
     calls = _edges(edges, "CALLS")
-    assert calls[("m.func.use()", eid)] == {"resolution": "external"}
+    assert calls[("m.func.use()", eid)] == {"resolution": "external", "lines": [2]}
 
 
 def test_base_call_surfaces_as_stdlib_placeholder():
@@ -202,3 +202,46 @@ def test_real_function_carries_linkage_key():
     fn = _nodes(nodes, "Function")["m.func.area"]
     assert fn["linkage_key"] == "extern://julia/M.area"
     assert "resolved" not in fn  # a real definition is not a placeholder
+
+
+def test_two_call_shapes_to_one_target_union_into_one_edge():
+    # `area(c)` and `Shapes.area(c)` are two call shapes (different receiver) that resolve to the one
+    # generic function `area`: ONE edge whose `lines` is every site, sorted -- including a call whose
+    # callee is on a continuation line (the line of the callee's last token).
+    _, edges = _resolve({
+        "shapes.jl": (
+            "module Shapes\n"
+            "struct Circle end\n"
+            "area(c::Circle) = 3.14\n"
+            "function total(c::Circle)\n"
+            "    a = Shapes.area(c)\n"       # 5
+            "    b = area(c)\n"              # 6
+            "    c2 = Shapes.\n"
+            "        area(c)\n"              # 8 (callee identifier line; the call starts on 7)
+            "    a + b\n"
+            "end\n"
+            "end"
+        ),
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert len(calls) == 1
+    assert calls[0].properties["lines"] == [5, 6, 8]
+
+
+def test_calls_of_a_method_defined_in_two_files_carry_no_lines():
+    # The same Method id (module + name + parameter types) defined by two files: its CALLS edges merge
+    # on one id, so a line without its file would be a lie -> no `lines` at all.
+    _, edges = _resolve({
+        "a.jl": "helper() = 1\nrun() = helper()\n",
+        "b.jl": "helper() = 1\nrun() = helper()\n",
+    })
+    calls = [e for e in edges if e.rel_type == "CALLS"]
+    assert calls and all(e.properties["lines"] is None for e in calls)  # explicit None, not omitted
+
+
+def test_parametrized_callee_line_is_the_type_names_not_the_closing_brace():
+    # `Foo{\n Int\n}()`: the callee identifier is `Foo` on line 2, not the `}` two lines later.
+    raw = parse_source(
+        b"function run()\n  x = Foo{\n    Int\n  }()\nend\n", "m.jl")
+    calls = [c for fn in raw.functions for c in fn.calls if c.name == "Foo"]
+    assert calls and calls[0].lines == [2]

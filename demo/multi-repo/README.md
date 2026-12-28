@@ -1,6 +1,6 @@
-# Multi-repo code graph demo
+# Multi-repo codegraph demo
 
-Why put several repositories into **one** code graph? Because real systems span repos — a service,
+Why put several repositories into **one** codegraph? Because real systems span repos — a service,
 a shared library, another service — and the questions that matter most (*what breaks if I change
 this? what depends on that? what touches the network / calls `eval`?*) cross those boundaries.
 

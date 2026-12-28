@@ -154,6 +154,113 @@ def test_jsx_and_plain_js_parse():
     assert f.name == "App" and f.params[0].type == "" and [c.name for c in f.calls] == ["foo"]
 
 
+def test_jsx_component_tags_are_call_sites():
+    # React's rule: a capitalized or member tag is a component (React invokes it); a lowercase tag is an
+    # intrinsic host element, a namespaced tag is XML, a fragment has no name. Closing tags repeat the
+    # opening name -- one element is one call site.
+    rf = _parse(
+        "export function Page() {\n"
+        "  return (<>\n"
+        "    <Layout><Card title=\"x\" /><div /><svg:rect /></Layout>\n"
+        "    <Tabs.Panel /><a.b.Deep /><this.Slot /><Generic<string> v=\"a\" />\n"
+        "  </>);\n"
+        "}\n",
+        "page.tsx",
+    )
+    (f,) = rf.functions
+    calls = {(c.name, c.receiver) for c in f.calls if c.is_jsx}
+    assert calls == {("Layout", None), ("Card", None), ("Panel", "Tabs"), ("Deep", "a.b"),
+                     ("Slot", "this"), ("Generic", None)}
+    assert not any(c.is_new for c in f.calls)
+    card = next(c for c in f.calls if c.name == "Card")
+    assert (card.line, card.col) == (3, 13)  # the tag-name identifier, as for a call's callee
+    panel = next(c for c in f.calls if c.name == "Panel")
+    assert (panel.line, panel.col) == (4, 10)  # a member tag anchors on its property, like `obj.method()`
+    # a truncated member tag (mid-edit) recovers as an ERROR node: nothing recorded, no empty-named call
+    (broken,) = _parse("export function P() { return <Foo. />; }", "p.tsx").functions
+    assert broken.calls == []
+
+
+def test_module_scope_calls_exclude_declared_callables():
+    rf = _parse(
+        'import { render } from "./testing";\n'
+        'export { Other } from "./other";\n'
+        "export function Page() { inPage(); }\n"
+        "export const Row = () => <Cell />;\n"
+        "class Box { draw() { inMethod(); } }\n"
+        'const routes = [{ path: "/", element: <Home /> }];\n'
+        "export const client = makeClient();\n"
+        "export { client as api };\n"
+        "export default memo(Page);\n"
+        "describe('Page', () => { it('renders', () => { render(<Page />); }); });\n",
+        "page.test.tsx",
+    )
+    module = {(c.name, c.is_jsx) for c in rf.module_calls}
+    assert module == {("Home", True), ("makeClient", False), ("memo", False), ("describe", False),
+                      ("it", False), ("render", False), ("Page", True)}
+    # calls inside declared callables stay with their callable, never doubled onto the Module
+    assert [c.name for c in rf.functions[0].calls] == ["inPage"]
+    assert [c.name for c in rf.functions[1].calls] == ["Cell"]
+    assert [c.name for c in rf.classes[0].methods[0].calls] == ["inMethod"]
+
+
+def test_module_scope_export_default_callable_value():
+    # `export default () => ...` is not a declared Function, so its body is module-scope code.
+    rf = _parse("export default () => boot();\nexport default function named() { inner(); }\n")
+    assert [c.name for c in rf.module_calls] == ["boot"]
+
+
+def test_module_scope_collects_class_heritage_call():
+    # CodeRabbit #854: a class's `extends` expression runs when the module defines the class, so the
+    # heritage call belongs to the Module even though the class body is skipped.
+    rf = _parse(
+        "function makeBase() { return class {}; }\n"
+        "class Page extends makeBase() {}\n"
+    )
+    assert "makeBase" in {c.name for c in rf.module_calls}
+
+
+def test_module_scope_excludes_class_expression_method_body():
+    # CodeRabbit #854: a class member body is a separate callable scope -- even in an anonymous class
+    # expression assigned to a const -- so it must not add a Module->helper edge.
+    rf = _parse(
+        "function helper() {}\n"
+        "const C = class { m() { helper(); } };\n"
+    )
+    assert "helper" not in {c.name for c in rf.module_calls}
+
+
+def test_module_scope_collects_computed_method_name_call():
+    # CodeRabbit #854: a computed member name `[key()]` is evaluated when the class is defined, so its
+    # call is module-scope -- even though the method body itself is pruned.
+    rf = _parse(
+        "function key() { return 'm'; }\n"
+        "const C = class { [key()]() { inBody(); } };\n"
+    )
+    module = {c.name for c in rf.module_calls}
+    assert "key" in module and "inBody" not in module
+
+
+def test_module_scope_excludes_nested_function_declaration_body():
+    # CodeRabbit #854: a function declaration nested in a block is still a declared (hoisted) callable,
+    # not run at module load -- so a call in its body is not a Module call.
+    rf = _parse(
+        "function helper() {}\n"
+        "if (enabled) { function deferred() { helper(); } }\n"
+    )
+    assert "helper" not in {c.name for c in rf.module_calls}
+
+
+def test_module_scope_keeps_block_level_and_iife_calls():
+    # The nested-declaration prune must not swallow ordinary block-level calls or IIFEs, which DO run.
+    rf = _parse(
+        "if (ready) { boot(); }\n"
+        "(() => { startup(); })();\n"
+    )
+    module = {c.name for c in rf.module_calls}
+    assert "boot" in module and "startup" in module
+
+
 def test_http_client_calls_capture_url_and_method():
     # ADR 0006: HTTP-client calls surface (url, method) for the downstream call->endpoint stitch.
     rf = _parse(
@@ -319,3 +426,64 @@ def test_template_string_url_becomes_route_param():
     )
     load = next(f for f in rf.functions if f.name == "load")
     assert {c.http_url for c in load.calls if c.http_url} == {"/api/widgets/{param}"}
+
+
+def test_bare_module_body_is_extracted_like_a_namespace():
+    # A top-level `module M {}` comes wrapped in an `expression_statement`; its members are extracted under
+    # the namespace path, exported or not, and calls inside them are recorded.
+    rf = _parse("module M {\n  export function f() { g(); }\n  function g() {}\n  export class C { m() {} }\n}\n"
+                "namespace Outer { module Inner { export const h = () => 1; } }\n")
+    assert {(f.name, f.namespace) for f in rf.functions} == {("f", "M"), ("g", "M"), ("h", "Outer.Inner")}
+    assert [(c.name, c.namespace, [m.name for m in c.methods]) for c in rf.classes] == [("C", "M", ["m"])]
+    assert [c.name for c in next(f for f in rf.functions if f.name == "f").calls] == ["g"]
+
+
+def test_ambient_declarations_are_not_extracted():
+    # `declare namespace` / `declare module "x"` / `declare global` and a string-named `module "y" {}` declare
+    # shapes with no bodies to run -- no nodes; the file's ordinary declarations are unaffected.
+    rf = _parse('declare namespace D {\n  function f(): void;\n  class C { m(): void; }\n}\n'
+                'declare module "x" {\n  export function f(): void;\n  export class K {}\n}\n'
+                "export declare namespace E {\n  function f(): void;\n}\n"
+                "declare global {\n  interface Window { x: number }\n}\n"
+                'module "y" {\n  export function f() {}\n}\n'
+                "export function top() {}\n")
+    assert [(f.name, f.namespace) for f in rf.functions] == [("top", "")]
+    assert rf.classes == [] and rf.interfaces == []
+
+
+def test_module_names_and_scripts():
+    rf = _parse("""
+        import Def, { a, b as c } from "lib";
+        import * as ns from "./ns";
+        import eq = require("./eq");
+        const whole = require("fs"), { x, y: z } = require("./cjs");
+        const { late } = await import("./late");
+        let n = 1;
+        """)
+    assert rf.names == {
+        "Def": ("lib", "default"), "a": ("lib", "a"), "c": ("lib", "b"), "ns": ("./ns", "*"), "eq": ("./eq", "="),
+        "whole": ("fs", "="), "x": ("./cjs", "x"), "z": ("./cjs", "y"), "late": ("./late", "late"), "n": ("", "")}
+    assert not rf.is_script
+    assert _parse("function f() {}\nvar x = 1;", "a.js").is_script
+    assert not _parse("module.exports = 1;", "a.js").is_script
+    assert not _parse("function f() { return require('./b'); }", "a.js").is_script
+
+
+def test_call_bindings_and_argument_counts():
+    rf = _parse("""
+        import { run } from "lib";
+        export function go(cb, { opt }) {
+            cb(1); opt(); run(1, 2); free(...cb);
+            { const inner = cb; inner(); }
+            inner(1);
+            hoisted(); if (cb) { var hoisted = cb; }
+            try { cb.x(); } catch (err) { err(1); }
+            [1].map((el) => el(1));
+        }
+        """)
+    calls = {(c.name, c.arg_count): c.bound for c in rf.functions[0].calls}
+    local = ("", "")
+    assert calls[("cb", 1)] == calls[("opt", 0)] == calls[("inner", 0)] == calls[("hoisted", 0)] == local
+    assert calls[("err", 1)] == calls[("el", 1)] == calls[("x", 0)] == local
+    # the module's names are RawFile.names, a block's end with it, and a spread's count is unknown
+    assert calls[("run", 2)] is None and calls[("inner", 1)] is None and calls[("free", None)] is None

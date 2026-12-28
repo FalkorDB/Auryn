@@ -2,8 +2,8 @@
 grammar handling: package clause, imports (incl. aliased), struct fields + embedding (anonymous
 fields, incl. `*T`), interface method specs + embedded interfaces, functions (return types,
 params, multi-name params, variadic), methods with pointer/value receivers, type aliases and
-named types, consts (single + block), and call/construction extraction (bare, selector with
-receiver, `new(T)`, composite literals)."""
+named types, consts (single + block), typed package-level vars, and call/construction extraction
+(bare, selector with receiver, `new(T)`, composite literals)."""
 
 from __future__ import annotations
 
@@ -157,6 +157,27 @@ def test_consts_single_and_block():
     assert consts["MaxItems"] == "100"
 
 
+def test_typed_package_vars_single_and_block():
+    rf = _parse(
+        """
+        package p
+        var client *http.Client
+        var a, b Store = Store{}, Store{}
+        var (
+            nc *nats.Conn
+            count = 3
+        )
+        var w = kafka.NewWriter()
+        var _ io.Reader = (*Store)(nil)
+        func f() { var local *http.Client; _ = local }
+        """
+    )
+    # Only names with a WRITTEN type: `count`/`w` have none, `_` is blank, `local` is not package-level.
+    assert {v.name: v.type for v in rf.vars} == {
+        "client": "*http.Client", "a": "Store", "b": "Store", "nc": "*nats.Conn",
+    }
+
+
 def test_call_and_construction_extraction():
     rf = _parse(
         """
@@ -264,3 +285,180 @@ def test_blank_line_between_comment_and_decl_is_not_doc():
         """
     )
     assert next(f for f in rf.functions if f.name == "Loose").doc == ""
+
+
+def test_bracketed_generic_calls_are_not_confused_with_indexed_values():
+    rf = _parse("""
+        package p
+        import sets "example.com/acme/sets"
+        func fetch[K, V any](ctx K, value V) {}
+        func Empty[T any]() {}
+        func handlers() {}
+        func handler() {}
+        func run[T any](i int, handlers []func(), r *Router, callbacks *Callbacks) {
+            Empty[T]()
+            sets.New[string]()
+            fetch[string, int]("key", i)
+            handlers[0]()
+            handlers[i]()
+            callbacks.GET[0]("/fake", handler)
+            r.GET("/real", handler)
+        }
+    """)
+    run = rf.functions[-1]
+    assert {(c.receiver, c.name) for c in run.calls} == {
+        (None, "Empty"), ("sets", "New"), (None, "fetch"), ("r", "GET"),
+    }
+    assert {name for name, _ in run.call_sites} == {"Empty", "New", "fetch", "GET"}
+    assert sum(name == "GET" for name, _ in run.call_sites) == 1
+    assert [route.route for route in run.routes] == ["/real"]
+
+
+def test_bracketed_generic_calls_see_grouped_and_receiver_type_parameters():
+    # `[A, B any]` binds both names and a generic receiver binds its own -- each is evidence that
+    # `G[B]()` / `G[V]()` instantiates a generic function rather than indexing a value.
+    rf = _parse("""
+        package p
+        func G[T any]() {}
+        type Set[K, V any] struct{}
+        func F[A, B any]() { G[B]() }
+        func (s *Set[K, V]) M() { G[V]() }
+    """)
+    for name in ("F", "M"):
+        fn = next(f for f in rf.functions if f.name == name)
+        assert [(c.receiver, c.name) for c in fn.calls] == [(None, "G")]
+        assert [site for site, _ in fn.call_sites] == ["G"]
+
+
+def test_generic_conversion_site_survives_a_later_nested_shadow():
+    # `H[int](1)` parses as a type conversion; a same-named binding declared only LATER in a nested
+    # block does not shadow it here, so its deep call site must still be recorded.
+    rf = _parse("package p\nfunc H[T any](x T) {}\nfunc run() {\n\tH[int](1)\n\t{ H := 0; _ = H }\n}\n")
+    run = next(f for f in rf.functions if f.name == "run")
+    assert ("H", 4) in run.call_sites
+
+
+def test_receive_and_type_switch_bindings_shadow_a_generic_callee():
+    # `case F := <-ch` and `switch G := v.(type)` bind values: `F[i]()` / `G[i]()` index them, so
+    # they must not be read as generic calls to the package functions F / G.
+    rf = _parse("""
+        package p
+        func F[T any]() {}
+        func G[T any]() {}
+        type T int
+        func run(ch chan []func(), v any) {
+            select {
+            case F := <-ch:
+                F[T]()
+            }
+            switch G := v.(type) {
+            case []func():
+                G[T]()
+            }
+        }
+    """)
+    run = next(f for f in rf.functions if f.name == "run")
+    assert [c.name for c in run.calls] == []
+    assert run.call_sites == []
+
+
+def test_generic_call_survives_later_or_sibling_block_shadowing():
+    # #1003: lexical value bindings only shadow after their declaration and within their own scope.
+    rf = _parse("""
+        package p
+        func F[T any]() {}
+        func G[T any]() {}
+        type T int
+        func before_and_after() {
+            F[T]()
+            F := []func(){}
+            F[T]()
+        }
+        func sibling_blocks(cond bool) {
+            if cond {
+                F := []func(){}
+                F[T]()
+            }
+            F[T]()
+            _ = func(G []func()) {
+                G[T]()
+            }
+            G[T]()
+        }
+        func rhs_before_bind() {
+            F := F[T]()
+            _ = F
+        }
+    """)
+    by_name = {f.name: f for f in rf.functions}
+
+    ba = by_name["before_and_after"]
+    assert [(c.name, c.lines) for c in ba.calls] == [("F", [7])]
+    assert ba.call_sites == [("F", 7)]
+
+    sb = by_name["sibling_blocks"]
+    assert {(c.name, tuple(c.lines)) for c in sb.calls} == {("F", (16,)), ("G", (20,))}
+    assert set(sb.call_sites) == {("F", 16), ("G", 20)}
+
+    rb = by_name["rhs_before_bind"]
+    assert [(c.name, c.lines) for c in rb.calls] == [("F", [23])]
+    assert rb.call_sites == [("F", 23)]
+
+
+
+def test_calls_in_an_assigned_range_or_receive_target_are_kept():
+    # A `=` range/receive assigns into an existing expression, which can itself call: `idx()` runs.
+    rf = _parse("""
+        package p
+        func idx() int { return 0 }
+        func run(a []int, xs []int, ch chan int) {
+            for a[idx()] = range xs {}
+            select {
+            case a[idx()] = <-ch:
+            }
+        }
+    """)
+    run = next(f for f in rf.functions if f.name == "run")
+    assert [(c.name, c.lines) for c in run.calls] == [("idx", [5, 7])]
+
+
+def test_a_very_deep_expression_does_not_hit_the_recursion_limit():
+    # The body walk keeps its own stack: a generated 3,000-term sum nests deeper than Python's
+    # default recursion limit, and the call after it must still be found.
+    terms = " + ".join(["1"] * 3000)
+    rf = _parse(f"package p\nfunc g() int {{ return 0 }}\nfunc f() int {{\n_ = {terms}\nreturn g()\n}}\n")
+    f = next(fn for fn in rf.functions if fn.name == "f")
+    assert [(c.name, c.lines) for c in f.calls] == [("g", [5])]
+
+
+def test_package_level_function_literals_are_functions():
+    """A function literal in a package-level `var` is code no function holds: a Function named after
+    its variable, or `<var>.func<N>` when nested in the value (Go's closure naming); a literal
+    inside another literal stays in its body."""
+    rf = _parse(
+        "package main\n"
+        "\n"
+        "var handler = func(x int) int {\n"
+        "\treturn helper(x)\n"
+        "}\n"
+        "\n"
+        "var cmd = &Command{\n"
+        "\tRun: func() {\n"
+        "\t\tinner := func() { helper(2) }\n"
+        "\t\tinner()\n"
+        "\t},\n"
+        "\tPost: func() {},\n"
+        "}\n"
+        "\n"
+        "var _ = func() {}\n"
+        "var glob = func() {}\n"
+        "var _ = register(func() {})\n"
+        "var plain = 3\n"
+        "\n"
+        "func helper(x int) int { return x }\n"
+    )
+    got = [(f.name, f.line_start, f.line_end) for f in rf.functions]
+    # a var named glob is no blank; each blank literal has its own name
+    assert got == [("handler", 3, 5), ("cmd.func1", 8, 11), ("cmd.func2", 12, 12), ("glob.t.func1", 15, 15),
+                   ("glob", 16, 16), ("glob.t.func2", 17, 17), ("helper", 20, 20)]
+    assert [c.name for c in rf.functions[0].calls] == ["helper"]

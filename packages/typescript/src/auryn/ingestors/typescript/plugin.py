@@ -18,12 +18,13 @@ project. Suffix/exclude constants live here (single source of truth); git_sync i
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "typescript"
 # The whole JS/TS family in one language. `.d.ts` ends with `.ts`, so it is covered here and
 # flagged (is_declaration) at parse time rather than by a separate suffix.
-FILE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+FILE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 EXCLUDED_DIR_NAMES = frozenset(
     {
         ".git",
@@ -54,6 +55,13 @@ def _deep_sync(*args, **kwargs):
     return scip_typescript_language_sync(*args, **kwargs)
 
 
+def _cache_tag() -> str:
+    """The parse cache's version: a bump means the parse changed (the cache's grammar is a dependency)."""
+    from auryn.ingestors.typescript.git_sync import _PARSE_CACHE_VERSION
+
+    return f"cache{_PARSE_CACHE_VERSION}"
+
+
 register_git_language(
     GitLanguage(
         language=LANGUAGE,
@@ -61,5 +69,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-typescript", "tree-sitter", "tree-sitter-typescript", tag=_cache_tag),
+        deep_parser_version=parser_version("auryn-typescript", tag=lambda: tool_stamp("AURYN_SCIP_TYPESCRIPT", "scip-typescript")),
     )
 )

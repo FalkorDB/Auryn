@@ -1,7 +1,8 @@
 """Guards the optional C++ accelerator (tools/plsql-accel -> `plsql_accel`) against drift from the
 pure-Python extraction. Skipped entirely when the accelerator wheel isn't installed. When it is, the
-whole point is that parse_declarations must return a *byte-identical* RawPlsqlFile whether it went
-through C++ or Python -- so this parses a spread of constructs both ways and asserts equality.
+whole point is that parse_declarations must return an identical RawPlsqlFile whether it went through
+C++ or Python -- so this parses a spread of constructs both ways and asserts equality, EXCEPT the
+call-position fields (`call_sites`), which only the Python path records.
 
 If this fails, the C++ extractor (src/plsql_accel.cpp) and the Python visitors
 (source_analysis._DeclarationVisitor / _CallsAndTableRefsVisitor) have diverged -- fix whichever
@@ -59,10 +60,25 @@ _SAMPLES = {
 }
 
 
+# Call positions (`call_sites`, the source of the CALLS edge's `lines`/`site_code`) are produced only by the
+# pure-Python path -- the accelerator returns none, and resolution omits `lines` then. Not part of parity.
+_POSITION_ONLY_FIELDS = frozenset({"call_sites"})
+
+
+def _without_positions(value):
+    if isinstance(value, dict):
+        return {k: _without_positions(v) for k, v in value.items() if k not in _POSITION_ONLY_FIELDS}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_without_positions(v) for v in value)
+    return value
+
+
 @pytest.mark.parametrize("name", list(_SAMPLES))
 def test_accelerator_matches_python_extraction(name, monkeypatch):
     source = _SAMPLES[name]
     accel_result = sa.parse_declarations(source, f"{name}.sql")
     monkeypatch.setattr(sa, "_accel", None)
     python_result = sa.parse_declarations(source, f"{name}.sql")
-    assert dataclasses.asdict(accel_result) == dataclasses.asdict(python_result)
+    assert _without_positions(dataclasses.asdict(accel_result)) == _without_positions(
+        dataclasses.asdict(python_result)
+    )

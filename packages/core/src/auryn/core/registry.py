@@ -100,6 +100,12 @@ class GitLanguage:
     patterns across languages (Helm `Chart.yaml` vs k8s `*.yaml`) are NOT exclusive ownership -- each
     producer's `sync` still content-sniffs to decide what it actually owns (ADR 0007 §7). Declared LAST
     (after `deep_sync`) so it never shifts a positional `GitLanguage(...)` registration."""
+    parser_version: Callable[[], str] | None = None
+    """The fast pass's parser: Auryn's version and the grammars' (`core.parser_version.parser_version`).
+    Stamped on the language's Project; a sync that finds another one re-parses the language's files
+    even at the indexed commit. None: never re-parsed for a parser change."""
+    deep_parser_version: Callable[[], str] | None = None
+    """The same for the deep pass (its engine: jedi, Roslyn, a SCIP indexer), compared on a deep graph only."""
 
     def is_two_phase(self) -> bool:
         return self.deep_sync is not None
@@ -165,6 +171,26 @@ _AURYN_GROUP = "auryn.ingestors"       # register_ingestor (live-source BaseInge
 _ALL_GROUPS = (_LANGUAGE_GROUP, _ENRICHMENT_GROUP, _AURYN_GROUP)
 
 _bare_tree_loaded = False
+_GROUP_EPS: dict[str, list] = {}  # entry points each group's last load found (enrichment_plugin_versions)
+_SCANNED_EPS: dict[str, tuple] = {}  # each group's entry points, scanned once per process (_entry_points)
+
+
+def _entry_points(group: str) -> tuple:
+    """The installed entry points of `group`, scanned once per process. `importlib.metadata` reads
+    every installed distribution on each call (a `pathlib.Path` per dist-info file, a parse of each
+    entry_points.txt), and discovery runs on every ingest and resync -- for a set that changes only
+    when a plugin is installed, which calls forget_entry_points()."""
+    if group not in _SCANNED_EPS:
+        from importlib.metadata import entry_points
+
+        _SCANNED_EPS[group] = tuple(entry_points(group=group))
+    return _SCANNED_EPS[group]
+
+
+def forget_entry_points() -> None:
+    """Drop the scanned entry points: the installed plugin set changed (plugins._run_install), so the
+    next discovery reads it again."""
+    _SCANNED_EPS.clear()
 
 
 def _load_group(group: str) -> None:
@@ -176,16 +202,15 @@ def _load_group(group: str) -> None:
     when *no* group has any entry points -- a bare source tree not reinstalled since the
     entry points were declared. When other groups are populated, an empty group is taken at
     face value (a distribution may legitimately ship only enrichments, say)."""
-    from importlib.metadata import entry_points
-
-    eps = list(entry_points(group=group))
+    eps = list(_entry_points(group))
+    _GROUP_EPS[group] = eps
     if eps:
         for ep in eps:
             ep.load()  # importing the target module runs its registration side effect
         return
 
     global _bare_tree_loaded
-    if _bare_tree_loaded or any(entry_points(group=g) for g in _ALL_GROUPS):
+    if _bare_tree_loaded or any(_entry_points(g) for g in _ALL_GROUPS):
         return
     _import_ingestor_subpackages()
     _bare_tree_loaded = True
@@ -226,13 +251,19 @@ class GraphEnrichment:
     `phase` is reserved: only "post" hooks are executed today ("pre" may be discovered but is
     never run). `order` sorts hooks ascending within a phase. `source` records where the hook
     came from -- "plugin" (an ``auryn.enrichments`` entry point) or "local" (a file dropped
-    in ``~/.auryn/hooks/``); it's display-only (``auryn hooks list``)."""
+    in ``~/.auryn/hooks/``); it's display-only (``auryn hooks list``).
+
+    `pure` declares the hook a function of the graph and of the source tree at `target_sha` only:
+    no other input, no effect outside the graph. A pure hook is skipped by a no-op resync -- nothing
+    it reads changed since it last ran (see ingest._hook_stamp). Leave it False for a hook that
+    reads anything else (the network, the clock, other files) or acts outside the graph."""
 
     name: str
     run: Callable[..., Any]
     phase: str = "post"       # reserved; only "post" is executed today
     order: int = 100          # ascending run order within a phase
     source: str = "plugin"    # "plugin" (entry point) | "local" (~/.auryn/hooks)
+    pure: bool = False        # skippable by a no-op resync (see above)
 
 
 def register_graph_enrichment(enrichment: GraphEnrichment) -> None:
@@ -321,6 +352,23 @@ def discover_graph_enrichments() -> dict[str, GraphEnrichment]:
     _load_group(_ENRICHMENT_GROUP)
     _load_local_hooks()
     return dict(_ENRICHMENT_REGISTRY)
+
+
+def enrichment_plugin_versions() -> list[tuple[str, str]]:
+    """(entry point, distribution and version) for every installed hook plugin: what a no-op resync's
+    stamp records, so upgrading a plugin re-runs its hooks even though the repo didn't change. Reuses
+    the entry points discovery found, and reads a version from the dist-info directory's name (which
+    carries it) rather than parsing every plugin's METADATA: this runs on every sync."""
+    if _ENRICHMENT_GROUP not in _GROUP_EPS:
+        _load_group(_ENRICHMENT_GROUP)
+
+    def version(dist) -> str:
+        name = getattr(getattr(dist, "_path", None), "name", "") or ""  # .../auryn_http-0.8.17.dist-info
+        if name.endswith(".dist-info"):
+            return name
+        return f"{getattr(dist, 'name', '') or ''}-{getattr(dist, 'version', '') or ''}"  # e.g. .egg-info
+
+    return sorted((ep.name, version(ep.dist)) for ep in _GROUP_EPS[_ENRICHMENT_GROUP])
 
 
 def local_hook_errors() -> dict[str, str]:

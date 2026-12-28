@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import re
 
+from auryn.core.dep_policy import ingest_deps_enabled
+
 # A generator banner is always at the very top; scan only the head so this stays cheap on listing.
 HEAD_BYTES = 4096
 
@@ -72,6 +74,15 @@ _VENDORED_DIRS = frozenset(
     {"node_modules", "vendor", "third_party", "site-packages", "bower_components", "_deps"}
 )
 
+# gRPC SERVICE-definition stubs -- `<svc>_grpc.pb.go` (Go), `<svc>_pb2_grpc.py` (Python). Unlike the
+# sibling MESSAGE files (`<svc>.pb.go` / `<svc>_pb2.py`, pure data structs that ARE noise), these
+# define the client-stub and server-base interfaces: the in-language RPC contract surface the gRPC
+# seam links callers/handlers to the `.proto` contract. Keeping them is what lets a client's
+# `stub.Method()` resolve to a node the seam can turn into CALLS_RPC. Structural, not noise -- the
+# same rationale as the `__init__.py` exception below. (AURYN_INCLUDE_GENERATED=1 keeps ALL generated
+# files; this keeps just the small, load-bearing gRPC stubs by default.)
+_GRPC_SERVICE_STUB_RE = re.compile(r"_grpc\.pb\.go$|_pb2_grpc\.py$", re.IGNORECASE)
+
 
 def detection_enabled() -> bool:
     """On by default. `AURYN_INCLUDE_GENERATED=1` (or true/yes) keeps generated/vendored files."""
@@ -84,8 +95,15 @@ def is_generated(rel_path: str, head: bytes) -> str | None:
     so a caller can read just the head rather than the whole blob."""
     posix = rel_path.replace("\\", "/")
     parts = posix.split("/")
-    if _VENDORED_DIRS.intersection(parts[:-1]):
+    # Vendored dirs are dropped by default, but KEPT when dependency ingestion is on
+    # (AURYN_INGEST_DEPS) -- that's the whole point of ingesting deps. Genuinely generated
+    # files (banners, generated filenames) are still dropped below, vendored or not.
+    if not ingest_deps_enabled() and _VENDORED_DIRS.intersection(parts[:-1]):
         return "vendored dir"
+    # gRPC service stubs are the RPC contract surface -- keep them (but not when vendored, checked
+    # above), overriding both the generated-filename and the DO-NOT-EDIT banner below.
+    if _GRPC_SERVICE_STUB_RE.search(parts[-1]):
+        return None
     if _GENERATED_NAME_RE.search(parts[-1]):
         return "generated filename"
     # A package marker (`__init__.py`) is structural, not noise: its mere PRESENCE on disk defines

@@ -36,6 +36,25 @@ def test_crate_target_hyphen_normalized():
     assert cargo.crate_target_for_path("crates/my-api/src/lib.rs").name == "my_api"
 
 
+def test_module_path_for_path_layout():
+    mp = cargo.module_path_for_path
+    assert mp("src/lib.rs") == ()
+    assert mp("src/main.rs") == ()
+    assert mp("src/math.rs") == ("math",)
+    assert mp("src/math/mod.rs") == ("math",)
+    assert mp("graph/src/runtime/functions/mod.rs") == ("runtime", "functions")
+    assert mp("graph/src/runtime/functions/aggregation.rs") == ("runtime", "functions", "aggregation")
+    assert mp("crates/api/src/bin/tool.rs") == ()
+    assert mp("crates/api/src/bin/tool/main.rs") == ()
+    assert mp("crates/api/src/bin/tool/helpers.rs") == ("helpers",)
+    assert mp("crates/api/src/bin/tool/sub/mod.rs") == ("sub",)
+    assert mp("crates/api/tests/it.rs") == ()
+    assert mp("crates/api/tests/it/main.rs") == ()
+    assert mp("crates/api/tests/it/helpers.rs") == ("helpers",)
+    assert mp("build.rs") == ()
+    assert mp("a.rs") == ()
+
+
 # -- pure: manifest parsing + model --------------------------------------------------------
 
 def test_parse_manifest_and_model_dependencies():
@@ -118,3 +137,34 @@ def test_crate_dependency_edge_and_package_metadata(graph, tmp_path):
     assert q("MATCH (:Package {name:'core'})-[:DEPENDS_ON]->(:Package {name:'api'}) RETURN 1") == []
     # manifest metadata reconciled onto the Package node
     assert q("MATCH (p:Package {name:'api'}) RETURN p.edition, p.version") == [["2021", "0.1.0"]]
+
+
+def test_a_cargo_manifest_changed_mid_sync_aborts_before_anything_is_stamped(graph, tmp_path, monkeypatch):
+    """The Cargo manifests are read before the apply, not after: a `Cargo.toml` saved during the sync
+    aborts it with commit_sha untouched, instead of leaving the manifest facts unreconciled under a stamp
+    a retry would short-circuit on (#1193 review)."""
+    from auryn.core.local_source import LocalDirectorySource
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n')
+    (tmp_path / "src" / "lib.rs").write_text("pub fn f() -> i32 { 1 }\n")
+    w = GraphWriter(graph)
+    ingest.ingest_directory(w, str(tmp_path), project_name="app", deep="off", auto_install=False)
+    stamp = "MATCH (p:Project) WHERE p.id STARTS WITH 'rust://' RETURN p.commit_sha"
+    before = graph.query(stamp).result_set
+    assert before and before[0][0]
+
+    (tmp_path / "src" / "lib.rs").write_text("pub fn f() -> i32 { 2 }\n")
+    real_read_blob = LocalDirectorySource.read_blob
+    target = (tmp_path / "Cargo.toml").resolve()
+
+    def racing_read_blob(self, content_hash):
+        if self._by_hash.get(content_hash) == target:
+            target.write_text(target.read_text().replace("0.1.0", "0.2.0"))
+        return real_read_blob(self, content_hash)
+
+    monkeypatch.setattr(LocalDirectorySource, "read_blob", racing_read_blob)
+    report = ingest.ingest_directory(w, str(tmp_path), project_name="app", deep="off", auto_install=False)
+    [rust] = [r for r in report.languages if r.language == "rust"]
+    assert rust.error and "Cargo.toml changed" in rust.error
+    assert graph.query(stamp).result_set == before

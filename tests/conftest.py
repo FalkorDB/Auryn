@@ -59,6 +59,23 @@ def _no_auto_install(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_claude_settings(tmp_path, monkeypatch):
+    """The Claude Code adapter merges SessionStart + PreToolUse hooks into ~/.claude/settings.json on
+    register (and removes them on deregister). Point it at a per-test file so no test can ever
+    rewrite the developer's real Claude Code settings; `ClaudeCode._settings()` reads this at call time."""
+    monkeypatch.setenv("AURYN_CLAUDE_SETTINGS", str(tmp_path / "claude-settings.json"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codex(tmp_path, monkeypatch):
+    """The Codex adapter writes hooks into $CODEX_HOME/hooks.json and copies the skill into
+    ~/.agents/skills. Point both at per-test paths, so no test can touch the developer's own."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("AURYN_AGENTS_SKILLS", str(tmp_path / "agents-skills"))
+    monkeypatch.delenv("COPILOT_HOME", raising=False)  # the Copilot adapter follows it
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cache_home(tmp_path, monkeypatch):
     """Point the on-disk caches -- the git clone cache (`repos/`) and the per-language parse caches --
     at a per-test directory instead of the shared `~/.cache/auryn`. A test that doesn't pass an
@@ -70,12 +87,23 @@ def _isolate_cache_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_auryn_home(tmp_path, monkeypatch):
+def _isolate_auryn_home(tmp_path_factory, monkeypatch):
     """Point `~/.auryn` (config + runtime state) at a per-test directory, so a test never reads the
     developer's real install config or writes into their real `run/`. `home_dir()` reads `$AURYN_HOME`
     at call time, so this holds regardless of import order; a test that needs its own home still
-    overrides it with its own `setenv`."""
-    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "auryn_home"))
+    overrides it with its own `setenv`. A fresh directory OUTSIDE the test's `tmp_path`, as a real
+    `~/.auryn` is outside the repo: many tests ingest `tmp_path` itself, and runtime state written
+    between two ingests (e.g. the post-hook stamp) would otherwise show up as a change to the tree."""
+    home = tmp_path_factory.mktemp("auryn_home")
+    monkeypatch.setenv("AURYN_HOME", str(home))
+    yield
+    # A local daemon a test cold-started here (ensure_server) is detached: it would outlive the run.
+    if (home / "run" / "server.json").exists():
+        from auryn.core import server_manager
+
+        with monkeypatch.context() as m:
+            m.setenv("AURYN_HOME", str(home))
+            server_manager.stop_server()
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +112,45 @@ def _embeddings_off_by_default(monkeypatch):
     real background embed daemon (and download a model) on every ingesting test. Force it off for the
     suite; the embedding tests opt back in with `AURYN_EMBED=1` (or call the worker/daemon directly)."""
     monkeypatch.setenv("AURYN_EMBED", "0")
+
+
+@pytest.fixture(autouse=True)
+def background_index_requests(monkeypatch):
+    """An `auryn install` run inside a git repository starts an index of it, in a detached process
+    (lifecycle.index_in_background), and follows it for a while. The suite runs inside this
+    repository, so every test that invokes `install` would start a real `auryn ingest dir` of it,
+    against whatever backend that test configured. Stand a recorder in for the start: this fixture
+    is the list of commands (`auryn` arguments) that would have been started. What the stand-in
+    hands back is an index still running however long it is followed, so no test waits on one. A
+    test of the detached start itself imports the real function by name (an import binds it before
+    this replaces the module's attribute)."""
+    from auryn.core import lifecycle
+
+    class StillRunning:
+        mark = "index 0a1b2c"
+
+        def follow(self, seconds, progress=None):
+            return None
+
+    requests: list[list[str]] = []
+
+    def start(args):
+        requests.append(args)
+        return StillRunning()
+
+    monkeypatch.setattr(lifecycle, "index_in_background", start)
+    return requests
+
+
+@pytest.fixture(autouse=True)
+def _tiny_list_chunks(monkeypatch):
+    """Split every `ro_rows_chunked` list into slices of 3 instead of 2,000 (#975). Test repos are far
+    smaller than one real chunk, so at the real size every chunked read would be a single query and the
+    suite -- the incremental == full oracle above all -- would never check that the slices of a split
+    read add up to the whole answer (a DISTINCT, an aggregate or a `NOT IN` that only holds per slice)."""
+    from auryn.core import graph_client
+
+    monkeypatch.setattr(graph_client, "_LIST_CHUNK", 3)
 
 
 # Container/SDK-backed fixtures are session/module-scoped and EXPENSIVE -- a database testcontainer
@@ -197,15 +264,29 @@ def _shutdown_embedded(conn, server_pid: int | None = None, server_cmd: str = ""
 def falkordb_connection(tmp_path_factory):
     if _test_backend() == "embedded":
         try:
-            from redislite.falkordb_client import FalkorDB as EmbeddedFalkorDB
+            import redislite.falkordb_client  # noqa: F401 -- embedded is an optional extra
         except ImportError as e:  # embedded is an optional extra
+            from auryn.core.platform_support import local_backend_supported
+
+            if not local_backend_supported():
+                # The embedded backend (redislite/falkordblite) doesn't exist here: it is POSIX-only
+                # (no native Windows redis/valkey server) and ships no Intel-macOS build. Skip the
+                # DB-backed tests rather than error, so the Windows CI job (and local dev on those
+                # platforms) can still run the backend-free suite. Point at a server
+                # (AURYN_TEST_BACKEND=server) to run them.
+                pytest.skip(
+                    "no embedded FalkorDB on this platform (native Windows / Intel macOS); "
+                    "DB-backed tests are skipped -- set AURYN_TEST_BACKEND=server to run them"
+                )
             raise RuntimeError(
                 "Embedded test backend needs the 'embedded' extra. Install it "
                 "(`pip install 'auryn-core[embedded]'`, already in the dev group) or run "
                 "against a server with AURYN_TEST_BACKEND=server."
             ) from e
+        from auryn.core.graph_client import open_embedded
+
         db_path = tmp_path_factory.mktemp("falkordb_embedded") / "graph.db"
-        conn = EmbeddedFalkorDB(str(db_path))
+        conn = open_embedded(str(db_path))  # core's seam: its server dies with this run (#1206)
         server_pid = _embedded_server_pid(conn)
         server_cmd = _pid_cmd(server_pid) if server_pid else ""
         try:
@@ -274,6 +355,28 @@ def graph(falkordb_connection):
         # never brought the graph key into existence -- FalkorDB then rejects
         # delete with "Invalid graph operation on empty key". Nothing to clean up.
         pass
+
+
+@pytest.fixture
+def commit_raw_names():
+    """commit(repo_dir, {raw byte name: content}, msg) -> the new commit's sha. The files go in
+    through git's index alone, never the disk: a filesystem may refuse a name that isn't UTF-8
+    (macOS APFS does), git takes any. The work tree is left without them. Skips on Windows, whose
+    command lines are UTF-16 text: no way to hand git such a name there."""
+    if os.name == "nt":
+        pytest.skip("a non-UTF-8 file name can't be passed to git on Windows")
+
+    def commit(repo_dir, files: dict[bytes, bytes], msg: str) -> str:
+        def git(*args, **kw):
+            return subprocess.run([b"git", b"-C", os.fsencode(repo_dir), *args], check=True,
+                                  capture_output=True, **kw).stdout.strip()
+        for name, data in files.items():
+            sha = git(b"hash-object", b"-w", b"--stdin", input=data)
+            git(b"update-index", b"--add", b"--cacheinfo", b"100644," + sha + b"," + name)
+        git(b"commit", b"-q", b"-m", msg.encode())
+        return git(b"rev-parse", b"HEAD").decode()
+
+    return commit
 
 
 @pytest.fixture(scope="session")

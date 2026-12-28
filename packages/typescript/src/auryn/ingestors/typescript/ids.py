@@ -28,6 +28,14 @@ def module_id(proj_id: str, rel_path: str) -> str:
 
 
 # -- top-level (module-scoped) declarations ----------------------------------------------
+def qualified(decl) -> str:
+    """The name a module-level declaration's id is keyed by: its simple name, prefixed by its enclosing
+    namespace path for a namespace member (`Ev.Inner.deep`), so `namespace A { function f() }`,
+    `namespace B { function f() }` and a top-level `f` are distinct nodes. The node's `name` stays simple."""
+    ns = getattr(decl, "namespace", "")
+    return f"{ns}.{decl.name}" if ns else decl.name
+
+
 def class_id(scope_id: str, name: str) -> str:
     """`scope_id` is the containing module_id (top-level) or a parent class_id (nested)."""
     return f"{scope_id}.class.{name}"

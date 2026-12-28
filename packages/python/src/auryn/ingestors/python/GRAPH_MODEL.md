@@ -24,7 +24,7 @@ Extends the C# `.kind.name` convention. Root is `python://{project}`.
 | Class | `{module_id}.class.{name_lower}` |
 | Function (module-level) | `{module_id}.func.{name_lower}({param_names})` |
 | Method (class member) | `{class_id}.method.{name_lower}({param_names})` |
-| Attribute | `{class_id}.attr.{name_lower}` |
+| Field | `{class_id}.attr.{name_lower}` |
 | Parameter | `{owner_id}.param.{position}.{name_lower}` |
 
 ### Id-stability rule
@@ -43,11 +43,12 @@ Because the ingestor is generic (0%→100% annotated in the same repo), every ty
   `"inferred"` (an engine deduced it — Jedi only), `"unresolved"` (unknown).
 - **`resolution`** on semantic edges — `"resolved"` (statically bound), `"inferred"` (bound
   via receiver-type inference — Jedi only), `"constructor"` (a CALLS edge standing for `Cls()`
-  instantiation, redirected to the class's `__init__`), `"external"` (a nameable stdlib/
+  instantiation, redirected to the class's `__init__`), `"reference"` (a CALLS edge from the
+  scope that hands a function on as a value, not a direct call), `"external"` (a nameable stdlib/
   third-party/sibling-repo symbol → a placeholder node, ADR 0004), `"unresolved"`.
 
-The `ast` engine never emits `inferred`; that value is the Jedi engine's signal. (`constructor`
-and `external` are emitted by both engines.)
+The `ast` engine never emits `inferred`; that value is the Jedi engine's signal. (`constructor`,
+`reference` and `external` are emitted by both engines.)
 
 ## Nodes
 
@@ -63,7 +64,7 @@ from lean list results by `serialize_node_lean`).
   `return_type_source`, `is_async`, `is_generator`, `decorators`, `unresolved_calls`,
   `source`. Method also: `kind` (`instance|static|class|property`), `is_abstract`,
   `overrides`.
-- **Attribute** — `name`, `type`, `type_source`, `defined_in` (`class_body` | method name),
+- **Field** — `name`, `type`, `type_source`, `defined_in` (`class_body` | method name),
   `is_classvar`.
 - **Parameter** — `name`, `type`, `type_source`, `kind`, `position`, `has_default`.
 
@@ -72,8 +73,8 @@ flag carries the signal until then.)*
 
 ## Edges
 
-Containment (`HAS_PACKAGE`/`HAS_SUBPACKAGE`/`HAS_MODULE`/`HAS_CLASS`/`HAS_FUNCTION`/
-`HAS_METHOD`/`HAS_ATTRIBUTE`/`HAS_PARAMETER`/`HAS_NESTED_CLASS`) carry no properties.
+Containment (`HAS_PACKAGE`/`HAS_SUBPACKAGE`/`HAS_MODULE`/`HAS_TYPE`/`HAS_FUNCTION`/
+`HAS_METHOD`/`HAS_FIELD`/`HAS_PARAMETER`/`HAS_NESTED_TYPE`) carry no properties.
 
 | Edge | properties |
 |---|---|
@@ -96,6 +97,15 @@ Refinements:
   (reached via `HAS_NESTED_FUNCTION`), so its calls originate there and `who_calls` finds callers
   inside closures / factory-registered handlers. Calls inside a nested `class`/method belong to
   that node.
+
+- **Functions handed on as values.** A function named in a list, tuple, set or dict, passed as an
+  argument, assigned, returned or yielded (`HANDLERS = {"put": put}`, `run_later(self.close)`,
+  `return wrapper`) runs on behalf of the scope naming it: a `CALLS` edge with
+  `resolution="reference"`, whose `lines` are where it is named. A scope that also calls the function
+  directly keeps that call's edge and lines. Only a project function or method counts: a parameter, a
+  variable, a class, a property or an external symbol adds no edge and no placeholder. Neither does a
+  name that is only looked at (`fn is None`, `fn in (a, b)`, `cache[fn]`, an annotation). The `ast`
+  engine binds module-level functions; methods need the Jedi engine, as for calls.
 
 (`argument_types`/`type_arguments` stay `[]` as for any call.)
 
@@ -136,8 +146,8 @@ What the **Jedi engine** emits for the interesting slice (backbone elided):
 
 ```
 Class Widget         mro=[app.widget.Widget, app.models.Entity, object]
-Attribute Widget.name   type=str  type_source=inferred
-Attribute Widget.tags   type=list type_source=inferred
+Field Widget.name   type=str  type_source=inferred
+Field Widget.tags   type=list type_source=inferred
 Parameter Widget.__init__.id   type=Unknown type_source=unresolved   # unannotated + no call site in these 3 files
 Parameter render.self          type=Widget  type_source=inferred
 # (in the full sample, app/api.py's `Widget(widget_id, ...)` with `widget_id: int`

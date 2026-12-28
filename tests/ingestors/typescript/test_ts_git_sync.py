@@ -12,7 +12,7 @@ from pathlib import Path
 
 from auryn.core import ingest
 from auryn.core.graph_client import GraphWriter
-from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.graph_model import GraphNode
 from auryn.ingestors.typescript import resolution
 from auryn.ingestors.typescript.file_parser import parse_source
 

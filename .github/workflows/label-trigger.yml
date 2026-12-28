@@ -1,0 +1,20 @@
+name: label-trigger
+
+# Only a trigger for label.yml: a pull request's changes start this, and label.yml runs once it
+# completes. It does nothing itself, so a fork's pull request runs it with a read-only token and no
+# secrets. The labelling can't be here, since that token can't add labels to a fork's pull request;
+# and it can't run on pull_request_target, which GitHub blocks on public repositories by default
+# (every run fails to start).
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "label.yml labels pull request ${PR_NUMBER}"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}

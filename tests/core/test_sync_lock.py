@@ -89,6 +89,7 @@ def test_a_waiting_sync_says_what_it_is_waiting_for(tmp_path, monkeypatch, caplo
 
 def test_another_repo_is_not_held_up(tmp_path, monkeypatch):
     monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AURYN_GRAPH", raising=False)  # a pinned graph is one lock for every repo
     with sync_lock(tmp_path / "a") as a, sync_lock(tmp_path / "b") as b:
         assert (a, b) == (True, True)
 
@@ -138,18 +139,27 @@ def test_ingest_dir_takes_its_turn_with_the_repos_syncs(tmp_path, monkeypatch):
         yield True
         events.append("unlock")
 
+    from auryn.core import ingest as ingest_mod
+
+    def fake_ingest(*a, **k):
+        events.append("ingest")
+        # A `--deep background` pass registers a daemon thread into the active deep_failure_scope();
+        # the scope must join it (so the lock outlasts it) before the lock releases.
+        t = threading.Thread(target=lambda: events.append("deep"))
+        ingest_mod._tls.collector.append(t)
+        t.start()
+
     monkeypatch.setattr(sync_lock_mod, "sync_lock", recorded)
     monkeypatch.setattr("auryn.cli._ingest_writer", lambda ctx, graph: None)
-    monkeypatch.setattr("auryn.core.ingest.ingest_directory", lambda *a, **k: events.append("ingest"))
-    monkeypatch.setattr("auryn.core.ingest.join_deep_phase", lambda: events.append("join"))
-    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report: None)
+    monkeypatch.setattr("auryn.core.ingest.ingest_directory", fake_ingest)
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, background_failures=None: [])
     monkeypatch.setattr("auryn.cli._wire_trigger", lambda *a, **k: None)
 
     res = CliRunner().invoke(cli, ["ingest", "dir", str(tmp_path)])
 
     assert res.exit_code == 0, res.output
-    # "join": a `--deep background` pass still writes the subgraph, so the lock outlasts it
-    assert events == [("lock", resolve_project_root(str(tmp_path)), False), "ingest", "join", "unlock"]
+    # "deep" before "unlock": a `--deep background` pass still writes the subgraph, so the lock outlasts it
+    assert events == [("lock", resolve_project_root(str(tmp_path)), False), "ingest", "deep", "unlock"]
 
 
 @pytest.mark.parametrize("ingest_fails", [False, True])
@@ -168,8 +178,15 @@ def test_sync_holds_the_lock_until_a_background_deep_pass_is_done(tmp_path, monk
         finally:
             events.append("unlock")
 
+    from auryn.core import ingest as ingest_mod
+
     def ingest_directory(*a, **k):
         events.append("ingest")
+        # The background deep thread keeps running after the fast pass returns/raises; the scope must
+        # join it (lock outlasts it) regardless -- so register it before any failure.
+        t = threading.Thread(target=lambda: events.append("deep"))
+        ingest_mod._tls.collector.append(t)
+        t.start()
         if ingest_fails:
             raise RuntimeError("ingest failed")
 
@@ -177,10 +194,129 @@ def test_sync_holds_the_lock_until_a_background_deep_pass_is_done(tmp_path, monk
     monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())
     monkeypatch.setattr("auryn.cli.connect", lambda config: None)
     monkeypatch.setattr("auryn.core.ingest.ingest_directory", ingest_directory)
-    monkeypatch.setattr("auryn.core.ingest.join_deep_phase", lambda: events.append("join"))
-    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report: None)
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, background_failures=None: [])
 
     res = CliRunner().invoke(cli, ["sync", str(tmp_path), "--deep", "background"])
 
     assert isinstance(res.exception, RuntimeError) if ingest_fails else res.exit_code == 0, res.output
-    assert events == ["ingest", "join", "unlock"]
+    assert events == ["ingest", "deep", "unlock"]
+
+
+@pytest.mark.parametrize(
+    "registration, recorded_deps, inherited_deps",
+    [("current", True, "0"), ("current", False, "1"), ("legacy", None, "1"), ("none", None, None)],
+)
+def test_sync_reuses_recorded_file_selection(
+    tmp_path, monkeypatch, registration, recorded_deps, inherited_deps,
+):
+    import os
+
+    from auryn.core import app_config, dep_policy, ingest
+    from auryn.core.graph_client import FalkorDBConfig
+
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(dep_policy.ENV, raising=False)
+    if inherited_deps is not None:
+        monkeypatch.setenv(dep_policy.ENV, inherited_deps)
+    repo = tmp_path / "repo"
+    for rel in ("src/keep.py", "src/ignored/skip.py", "src/example.test.py", "src/readme.txt",
+                "vendor/dependency.py", "outside.py"):
+        file = repo / rel
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("sample\n")
+    if registration != "none":
+        app_config.register_repo(app_config.RepoRegistration(
+            local_dir=str(repo.resolve()),
+            filters=app_config.recorded_filters({
+                "include_dirs": ("src", "vendor"),
+                "exclude_dirs": ("ignored",),
+                "include_suffixes": (".py",),
+                "exclude_suffixes": (".test.py",),
+            }) if registration == "current" else None,
+            include_deps=recorded_deps,
+        ))
+
+    observed = []
+
+    def record_files(writer, source, sha, **kwargs):
+        files = source.list_files(sha, "", {"vendor"})
+        observed.append((sorted(path for path, _ in files), os.environ.get(dep_policy.ENV)))
+
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *args: None)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *args: FalkorDBConfig())
+    monkeypatch.setattr("auryn.cli.connect", lambda config: None)
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda *args, **kwargs: False)
+    monkeypatch.setattr(ingest, "_ingest_from_source", record_files)
+
+    result = CliRunner().invoke(cli, ["sync", str(repo)])
+    assert result.exit_code == 0, (result.output, result.exception)
+    if registration == "current":
+        expected = ["src/keep.py"] + (["vendor/dependency.py"] if recorded_deps else [])
+        assert observed == [(expected, "1" if recorded_deps else "0")]
+    else:
+        expected = ["outside.py", "src/example.test.py", "src/ignored/skip.py", "src/keep.py", "src/readme.txt"]
+        if inherited_deps == "1":
+            expected.append("vendor/dependency.py")
+        assert observed == [(expected, inherited_deps)]
+    assert os.environ.get(dep_policy.ENV) == inherited_deps
+
+
+@pytest.mark.parametrize("command", ["sync", "ingest dir"])
+@pytest.mark.parametrize("host, embed", [(None, None), ("db.example", "inline")])
+def test_the_vector_pass_runs_after_the_lock_with_the_callers_embed_mode(tmp_path, monkeypatch, command, host, embed):
+    """The post-ingest vector pass can be slow (inline on an ad-hoc --host), so `sync` / `ingest dir`
+    run it only once the per-repo lock is released (#910). Only that pass is deferred: the ingest
+    still gets the caller's REAL embed mode, because other decisions read it -- an ad-hoc --host keeps
+    the git-info sync in-process, and a queued deepen replay re-embeds with it."""
+    from auryn.core import ingest as ingest_mod
+    from auryn.core.graph_client import FalkorDBConfig
+
+    events = []
+
+    @contextlib.contextmanager
+    def recorded(local_dir, *, queue_one=True):
+        events.append("lock")
+        yield True
+        events.append("unlock")
+
+    def fake_ingest(writer, path, **k):
+        events.append(("ingest", k["embed"], k.get("defer_embed")))
+
+    monkeypatch.setattr(sync_lock_mod, "sync_lock", recorded)
+    monkeypatch.setattr("auryn.cli._migrate_schema_if_stale", lambda *a, **k: None)
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a, **k: FalkorDBConfig())
+    monkeypatch.setattr("auryn.cli.connect", lambda config: None)
+    monkeypatch.setattr("auryn.cli._ingest_writer", lambda ctx, graph: None)
+    monkeypatch.setattr(ingest_mod, "ingest_directory", fake_ingest)
+    monkeypatch.setattr(ingest_mod, "embed_after_ingest", lambda writer, deep, embed=None: events.append(("embed", embed)))
+    monkeypatch.setattr("auryn.cli._echo_ingest_report", lambda report, background_failures=None: [])
+    monkeypatch.setattr("auryn.cli._wire_trigger", lambda *a, **k: None)
+
+    host_args = ["--host", host] if host else []
+    if command == "sync":
+        args = ["sync", str(tmp_path), *host_args]
+    else:
+        args = ["ingest", *host_args, "dir", str(tmp_path)]
+    res = CliRunner().invoke(cli, args)
+
+    assert res.exit_code == 0, res.output
+    assert events == ["lock", ("ingest", embed, True), "unlock", ("embed", embed)]
+
+
+
+def test_a_pinned_graph_serializes_the_syncs_of_every_repo_written_to_it(tmp_path, monkeypatch):
+    # $AURYN_GRAPH: every directory writes the one graph, so their syncs take turns
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AURYN_GRAPH", "pinned")
+    done = threading.Event()
+
+    def other_repo():
+        with sync_lock(tmp_path / "b", queue_one=False):
+            done.set()
+
+    with sync_lock(tmp_path / "a"):
+        t = threading.Thread(target=other_repo, daemon=True)
+        t.start()
+        assert not done.wait(timeout=0.5)
+    assert done.wait(timeout=10)
+    t.join(timeout=10)

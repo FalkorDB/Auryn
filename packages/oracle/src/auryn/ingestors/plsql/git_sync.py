@@ -28,10 +28,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
+from auryn.core.parser_version import installed
 from auryn.core.git_source import GitRepoCache, cache_home, repos_cache_dir
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
+from auryn.core.parallel import resolve_workers
 from auryn.core.registry import LanguageIngestResult
 from auryn.ingestors.plsql import resolution
 from auryn.ingestors.plsql.config import PLSQL_FILE_SUFFIXES, GitPLSQLProjectConfig, project_id
@@ -48,23 +50,13 @@ logger = logging.getLogger(__name__)
 
 _EXCLUDED_DIR_NAMES: frozenset[str] = frozenset()
 
-_PARSE_CACHE_VERSION = 2
+_PARSE_CACHE_VERSION = 3
 """Bump whenever RawPlsqlFile's shape (or what parse_declarations extracts) changes.
 The blob-sha parse cache stores pickled RawPlsqlFile objects; a pickle written by an
 older shape would unpickle into the new class missing fields and blow up at use. The
 version is part of the cache directory name, so a bump simply starts a fresh cache
 (old dirs are ignored, harmless) rather than crashing on a stale entry -- and
 _load_cached additionally treats any unreadable/foreign pickle as a miss."""
-
-
-def _parse_workers() -> int:
-    """Parse-pool size. Default: CPU count. `AURYN_PARSE_WORKERS` caps it -- lower it on a
-    memory-constrained box: each parse worker holds its own ANTLR prediction cache (recycled
-    every N files, but still per-worker), so peak parse memory scales with the worker count."""
-    env = os.environ.get("AURYN_PARSE_WORKERS", "").strip()
-    if env.isdigit() and int(env) > 0:
-        return int(env)
-    return os.cpu_count() or 1
 
 
 def _max_file_bytes() -> int:
@@ -102,7 +94,11 @@ def sync(
     repo = GitRepoCache(config.repo_uri, repos_cache_dir(cache_root))
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
-    return sync_at(writer, config, repo, target_sha, ref, cache_root)
+    # (core ingest checks the parser for its own syncs; this entry point is called directly too)
+    from auryn.core import parser_version
+
+    return parser_version.standalone(writer, "plsql", project_id(config.project_name, config.solution_name),
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root))
 
 
 def sync_at(
@@ -125,8 +121,8 @@ def sync_at(
     if current_sha == target_sha:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
-    workers = config.workers or _parse_workers()
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}"
+    workers = resolve_workers(config.workers)
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}-a{installed('auryn-oracle')}-c{installed('auryn-core')}-x{installed('auryn-plsql-accel')}-r{installed('antlr4-python3-runtime')}-s{installed('sqlglot')}"
 
     # Parse-and-cache every file (streaming: parsed files are cached and dropped, never
     # accumulated in one list), then resolve from the cache one entity at a time. This is

@@ -1,0 +1,92 @@
+"""A #[path] declaration can change the parent of an unchanged Rust file."""
+from ._helpers import GitRepo, lang_report, walk_and_assert
+
+
+def test_rust_path_parent_resync(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    owner = "pub struct Request; impl Request { pub fn read(&self) {} }\n"
+    load = '#[path = "wire.rs"] pub mod logical;\n'
+    child = "use super::Request; pub fn load(q: &Request) { q.read(); }\n"
+    first = repo.write({
+        "src/lib.rs": "pub mod a; pub mod z;",
+        "src/a.rs": owner, "src/z.rs": owner + load, "src/wire.rs": child,
+    }).commit("z loads wire")
+    edit = repo.write({"src/wire.rs": child + "\n"}).commit("edit only the loaded file")
+    both = repo.write({"src/a.rs": owner + load}).commit("two possible parents")
+    moved = repo.write({"src/z.rs": owner}).commit("only a loads wire")
+    empty = "fn unrelated() -> u8 { 1 }\n" + load
+    gone = repo.write({"src/a.rs": empty}).commit("remove the parent type")
+    body = repo.write({"src/a.rs": empty.replace("{ 1 }", "{ 2 }")}).commit("edit an unrelated body")
+    back = repo.write({"src/a.rs": owner + load}).commit("restore the parent type")
+    variants = "#[cfg(any())] pub enum Request {}\n#[cfg(all())] " + owner
+    ambiguous = repo.write({"src/a.rs": variants + load}).commit("two parent type candidates")
+    absent = repo.write({"src/a.rs": "pub struct Request;\n" + load}).commit("remove only read")
+    # With no Request of its own, a's `super::Request` reads as `crate::a::Request` would: name-globally.
+    expected = {first: "src/z.rs", edit: "src/z.rs", moved: "src/a.rs", gone: "src/z.rs", body: "src/z.rs",
+                back: "src/a.rs"}
+
+    def check(graph, ref):
+        for rel in ("CALLS", "DEPENDS_ON"):
+            rows = graph.ro_query(
+                f"MATCH (:Function {{name:'load'}})-[:{rel}]->(target) "
+                "MATCH (f:File)-[:DEFINES]->(target) RETURN f.path"
+            ).result_set
+            if ref == absent and rel == "DEPENDS_ON":
+                assert rows == [["src/a.rs"]]
+            else:
+                assert rows == ([[expected[ref]]] if ref in expected else [])
+
+    # On ambiguous -> back the caller has no previous dependency to follow. Removing
+    # the enum must restore both the type and the method edges to the surviving struct.
+    refs = [first, edit, both, moved, gone, body, back, ambiguous, back, absent, back, both, first]
+    reports = walk_and_assert(
+        falkordb_connection, repo, tmp_path / "cache", refs,
+        project="path-parent", label="Rust path parent", check_hop=check,
+    )
+    assert lang_report(reports[5], "rust").result.files_parsed == 1
+
+
+def test_rust_path_parent_renamed_import_binds_an_added_type(tmp_path, falkordb_connection):
+    # No Request exists yet: the call is a placeholder named by the type the import means
+    # (`Request::read`, not `Input::read`), so adding Request elsewhere re-decides it.
+    repo = GitRepo.init(tmp_path / "repo")
+    first = repo.write({
+        "src/lib.rs": "pub mod a; pub mod z;", "src/a.rs": "pub fn other() {}\n",
+        "src/z.rs": '#[path = "wire.rs"] pub mod logical;\n',
+        "src/wire.rs": "use super::Request as Input; pub fn load(q: &Input) { q.read(); }\n",
+    }).commit("unresolved renamed import")
+    added = repo.write({
+        "src/a.rs": "pub struct Request; impl Request { pub fn read(&self) {} }\n",
+    }).commit("add Request in an unrelated file")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (:Function {name:'load'})-[:CALLS]->(t) RETURN t.id").result_set
+        assert [r[0].rsplit("/", 1)[-1] for r in rows] == (
+            ["Request::read"] if ref == first else ["a.struct.request.method.read()"])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
+                    project="path-parent-renamed", label="Rust renamed parent import", check_hop=check)
+
+
+def test_rust_path_parent_alias_gains_the_missing_method(tmp_path, falkordb_connection):
+    # `Input` reaches the declaring parent's Request through an alias. Adding the methods its
+    # callers miss changes no type id or edge they hold, so the misses must be recorded.
+    repo = GitRepo.init(tmp_path / "repo")
+    child = ("pub type Input = super::Request;\n"
+             "pub fn load(q: &Input) { q.read(); }\npub fn make() { Input::new(); }\n")
+    load = '#[path = "wire.rs"] pub mod logical;\n'
+    first = repo.write({
+        "src/lib.rs": "pub mod z;", "src/z.rs": "pub struct Request;\n" + load, "src/wire.rs": child,
+    }).commit("Request has neither method")
+    added = repo.write({
+        "src/z.rs": "pub struct Request;\nimpl Request { pub fn read(&self) {} pub fn new() {} }\n" + load,
+    }).commit("add the methods")
+
+    def check(graph, ref):
+        rows = graph.ro_query(
+            "MATCH (c:Function)-[:CALLS]->(m) WHERE c.name IN ['load', 'make'] RETURN c.name, m.name "
+            "ORDER BY c.name").result_set
+        assert rows == ([] if ref == first else [["load", "read"], ["make", "new"]])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
+                    project="path-parent-alias", label="Rust path parent alias", check_hop=check)

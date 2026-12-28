@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import GraphWriter, semantic_label
 from auryn.core.ingest import ingest_directory, ingest_repository
 
 
@@ -80,10 +80,10 @@ class GitRepo:
 
 
 # ── ingest wrappers (the two production entry points, fast/ast path) ─────────────────
-def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str):
+def ingest_repo(writer: GraphWriter, repo: GitRepo, ref: str, cache_root: Path, project: str, **kwargs):
     """Ingest a git repo at `ref` (branch / tag / sha) -- the git-commit/checkout path."""
     return ingest_repository(writer, str(repo.root), ref=ref, project_name=project,
-                             cache_root=cache_root, deep="off", auto_install=False)
+                             cache_root=cache_root, deep="off", auto_install=False, **kwargs)
 
 
 def ingest_dir(writer: GraphWriter, path: Path, project: str):
@@ -102,21 +102,31 @@ def lang_report(report, lang: str):
 
 
 # ── graph dump + comparison ──────────────────────────────────────────────────────────
+# Bookkeeping whose value depends on write history, not on the graph at the target state: the
+# resync fingerprint, and the membership revision a type/container bumps each time a member edge
+# changes. Equivalence checks (incremental == full recompute) leave them out.
+NODE_CACHE_FIELDS = frozenset({"_fingerprint", "_embedding_member_rev"})
+EDGE_CACHE_FIELDS = frozenset({"_fingerprint"})
+
+
 def dump(graph, id_prefix: str = "") -> tuple[dict, dict]:
-    """(nodes, edges) as plain dicts, `_fingerprint` stripped, optionally scoped to ids under
+    """(nodes, edges) as plain dicts, cache bookkeeping stripped, optionally scoped to ids under
     `id_prefix` (for per-project isolation checks). Order-independent (keyed by label+id /
-    type+endpoints)."""
+    type+endpoints). Shared by every incremental == full equivalence test, so a new piece of
+    write-history bookkeeping is excluded in one place."""
+    node_where = "WHERE n.id STARTS WITH $p " if id_prefix else ""
+    edge_where = "WHERE a.id STARTS WITH $p " if id_prefix else ""
     nodes = {
-        (label, nid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (label, nid): {k: v for k, v in props.items() if k not in NODE_CACHE_FIELDS}
         for label, nid, props in graph.ro_query(
-            "MATCH (n) WHERE n.id STARTS WITH $p RETURN labels(n)[0], n.id, properties(n)",
+            f"MATCH (n) {node_where}RETURN {semantic_label('n')}, n.id, properties(n)",
             {"p": id_prefix},
         ).result_set
     }
     edges = {
-        (rel, aid, bid): {k: v for k, v in props.items() if k != "_fingerprint"}
+        (rel, aid, bid): {k: v for k, v in props.items() if k not in EDGE_CACHE_FIELDS}
         for rel, aid, bid, props in graph.ro_query(
-            "MATCH (a)-[r]->(b) WHERE a.id STARTS WITH $p RETURN type(r), a.id, b.id, properties(r)",
+            f"MATCH (a)-[r]->(b) {edge_where}RETURN type(r), a.id, b.id, properties(r)",
             {"p": id_prefix},
         ).result_set
     }
@@ -169,7 +179,7 @@ def drop(*graphs) -> None:
 
 
 # ── differential delta-sync harness ───────────────────────────────────────────────────
-def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str, label: str = ""):
+def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str, label: str = "", check_hop=None):
     """Drive ONE incremental graph through `refs` in order; at every hop assert it is
     node-for-node / edge-for-edge equal to a *fresh full* ingest at that same ref.
 
@@ -179,7 +189,8 @@ def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str
     behind on a backward switch (a stale node/edge the delta failed to remove) fails here.
 
     Returns the per-hop incremental RepoIngestReport list so callers can also assert the
-    incremental path was actually taken (how little re-parsed).
+    incremental path was actually taken (how little re-parsed). An optional
+    `check_hop(graph, ref)` checks specific graph properties beyond parity.
 
     IMPORTANT: every ref in `refs` must be syntactically valid in every language. The
     last-known-good behaviour on broken files deliberately makes delta != full at a broken
@@ -201,6 +212,8 @@ def walk_and_assert(conn, repo: GitRepo, cache_root: Path, refs, *, project: str
                 finally:
                     drop(full)
             assert_graphs_equal(expected[ref], dump(incr), f"{label} hop {i} → {str(ref)[:12]}")
+            if check_hop is not None:
+                check_hop(incr, ref)
     finally:
         drop(incr)
     return reports

@@ -27,6 +27,9 @@ from dataclasses import dataclass, field
 class RawCall:
     name: str  # the invoked command word (a local function name or an external command)
     line_start: int = 0
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the command word at every call site of this name in the function (one RawCall
+    stands for all of them), in source order -- the CALLS edge's `lines` call-site evidence."""
 
 
 @dataclass

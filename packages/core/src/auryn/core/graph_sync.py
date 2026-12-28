@@ -204,11 +204,18 @@ def stream_apply(
     authored, and would otherwise diff them away before reconcile_linkages heals them (the cross-repo
     `consumer_first` heal). The placeholders are owned by the fast pass + the linkage reconciler, not
     the deep upgrade. Only extern:// targets are affected; in-prefix edges diff normally either way."""
+    from auryn.core.linkage import demote_removed, reexport_alias_keys, release_linkages  # local: linkage -> graph_client -> graph_sync
+
     with phase("read_fingerprints"):
         node_fps, edge_fps = writer.read_fingerprints(id_prefix, node_labels)
     stats = DeltaStats()
     reals: list[str] = []
     placeholders: list[str] = []
+
+    def write_nodes(nodes: list[GraphNode], updated: list[GraphNode]) -> None:
+        # a key another project's reference was linked through, and this version drops, is a placeholder again
+        placeholders.extend(release_linkages(writer, id_prefix, updated))
+        writer.merge_nodes(nodes)
 
     with phase("write"):
         # Pass 1 -- nodes. Pop each target node's key out of node_fps: hit -> compare
@@ -216,52 +223,69 @@ def stream_apply(
         marker: GraphNode | None = None  # the node carrying SYNC_MARKER -- written last
         marker_seen = False  # whether the target has yielded that node yet, changed or not
         batch: list[GraphNode] = []
+        batch_updated: list[GraphNode] = []  # those of `batch` the graph already holds
         updated_pairs: list[tuple[str, str]] = []  # (label, id) of content-changed nodes
-        for item in make_target():
-            if not isinstance(item, GraphNode):
-                continue
-            props = item.properties
-            marker_seen |= SYNC_MARKER in props
-            if "linkage_key" in props:  # cross-repo linkage (see linkage.collect_linkages)
-                if props.get("resolved") is False:
-                    placeholders.append(str(item.key["id"]))
+        try:
+            for item in make_target():
+                if not isinstance(item, GraphNode):
+                    continue
+                props = item.properties
+                marker_seen |= SYNC_MARKER in props
+                if "linkage_key" in props:  # cross-repo linkage (see linkage.collect_linkages)
+                    if props.get("resolved") is False:
+                        placeholders.append(str(item.key["id"]))
+                    else:
+                        reals.append(str(props["linkage_key"]))
+                        # a package's re-export alias keys are linkages this ingest touched too
+                        reals.extend(reexport_alias_keys(props))
+                prev = node_fps.pop(node_key(item), _MISSING)
+                if prev is _MISSING:
+                    stats.nodes_added += 1
+                elif prev != fingerprint(props):
+                    stats.nodes_updated += 1
+                    # Content changed -> its (worker-written) embedding is now stale; queue it to be
+                    # cleared so the embed worker recomputes. New nodes have none, so only updates.
+                    updated_pairs.append((item.label, str(item.key["id"])))
                 else:
-                    reals.append(str(props["linkage_key"]))
-            prev = node_fps.pop(node_key(item), _MISSING)
-            if prev is _MISSING:
-                stats.nodes_added += 1
-            elif prev != fingerprint(props):
-                stats.nodes_updated += 1
-                # Content changed -> its (worker-written) embedding is now stale; queue it to be
-                # cleared so the embed worker recomputes. New nodes have none, so only updates.
-                updated_pairs.append((item.label, str(item.key["id"])))
-            else:
-                continue  # unchanged -- already popped, so it won't be counted a removal
-            if SYNC_MARKER in props:
-                # Clear the stamp right now, before anything else is written, and hold the real
-                # one back until everything is applied (see SYNC_MARKER). Most engines' targets
-                # LEAD with their Project node, so this is the first write of the sync.
-                marker = item
-                writer.merge_nodes([unstamped(item)])
-                continue
-            batch.append(item)
-            if len(batch) >= _STREAM_BATCH_SIZE:
-                if not marker_seen:
-                    # A target that yields its Project node later (compose, k8s): fetch it now, so
-                    # the stamp the graph holds is cleared before this first batch is written.
-                    marker_seen = True
-                    late = next(
-                        (n for n in make_target() if isinstance(n, GraphNode) and SYNC_MARKER in n.properties), None
-                    )
-                    if late is not None and node_key(late) in node_fps:
-                        marker = late
-                        writer.merge_nodes([unstamped(late)])
-                writer.merge_nodes(batch)
-                batch.clear()
-        if batch:
-            writer.merge_nodes(batch)
-        if updated_pairs:
-            writer.invalidate_embeddings(updated_pairs)
+                    continue  # unchanged -- already popped, so it won't be counted a removal
+                if SYNC_MARKER in props:
+                    # Clear the stamp right now, before anything else is written, and hold the real
+                    # one back until everything is applied (see SYNC_MARKER). Most engines' targets
+                    # LEAD with their Project node, so this is the first write of the sync.
+                    marker = item
+                    writer.merge_nodes([unstamped(item)])
+                    continue
+                batch.append(item)
+                if prev is not _MISSING:
+                    batch_updated.append(item)
+                if len(batch) >= _STREAM_BATCH_SIZE:
+                    if not marker_seen:
+                        # A target that yields its Project node later (compose, k8s): fetch it now, so
+                        # the stamp the graph holds is cleared before this first batch is written.
+                        marker_seen = True
+                        late = next(
+                            (n for n in make_target() if isinstance(n, GraphNode) and SYNC_MARKER in n.properties), None
+                        )
+                        if late is not None and node_key(late) in node_fps:
+                            marker = late
+                            writer.merge_nodes([unstamped(late)])
+                    write_nodes(batch, batch_updated)
+                    batch.clear()
+                    batch_updated.clear()
+            if batch:
+                write_nodes(batch, batch_updated)
+        except BaseException:
+            # A partial (split-retry) write committed some nodes before raising; clear their stale
+            # embeddings best-effort (don't mask the original error) so no committed node keeps a new
+            # _fingerprint with an old embedding the next sync won't refresh. Then re-raise (#857).
+            if updated_pairs:
+                writer._invalidate_embeddings_best_effort(updated_pairs)
+            raise
+        else:
+            # Success: clear stale embeddings and let a failure here SURFACE -- swallowing it would
+            # likewise strand a new fingerprint with an old vector that the next sync never refreshes.
+            if updated_pairs:
+                writer.invalidate_embeddings(updated_pairs)
 
         # Pass 2 -- edges, once every node above is guaranteed to exist.
         edge_batch: list[GraphEdge] = []
@@ -281,6 +305,14 @@ def stream_apply(
                 edge_batch.clear()
         if edge_batch:
             writer.merge_edges(edge_batch)
+
+        # A Project the target leaves out (the last manifest of a language went) is what tells the next sync
+        # there is something to clean up: cleared of its stamp before the first removal, deleted after the last.
+        # Its fingerprint goes too, so a sync back to a commit that has the files writes and stamps it again.
+        projects = [k for k in node_fps if k[0] == "Project"]
+        if projects:
+            writer.query("MATCH (p:Project) WHERE p.id IN $ids SET p.commit_sha = null, p._fingerprint = null",
+                         {"ids": [dict(k)["id"] for _, k in projects]})
 
         # Removals: keys the live graph still holds that the target never re-emitted.
         # Edges before nodes (a node's DETACH would also drop edges we'd rather account
@@ -306,7 +338,9 @@ def stream_apply(
             }
             stats.nodes_removed += _reclaim_orphan_placeholders(writer, extern_candidates)
         if node_fps:
-            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps])
+            placeholders.extend(demote_removed(writer, id_prefix, ((label, str(dict(k)["id"])) for label, k in node_fps)))
+            writer.delete_nodes([(label, dict(k)) for (label, k) in node_fps if label != "Project"])
+            writer.delete_nodes([(label, dict(k)) for (label, k) in projects])
             stats.nodes_removed += len(node_fps)
         if marker is not None:
             writer.merge_nodes([marker])  # every node, edge and removal is in: stamp the commit

@@ -8,6 +8,8 @@ tool actually being available."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import subprocess
 from pathlib import Path
 
@@ -71,6 +73,297 @@ def test_symbol_helpers_handle_overload_disambiguators():
     assert _simple_name("scip-java maven . . minimized/Methods#`<init>`().") == "<init>"
     assert not _is_callable_symbol("scip-java maven . . minimized/Methods#field.")   # a term, not a call
     assert not _is_callable_symbol("rust-analyzer cargo c 1.0 via_dyn().(x)")        # a parameter
+
+
+# Fixture fixtures/tsns_src (indexed with `scip-typescript index` into fixtures/tsns.scip).
+def _tsns():
+    src = _FIX / "tsns_src" / "src"
+    return [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+
+
+def _short(i):
+    return i.rsplit("/", 1)[-1]
+
+
+def test_super_calls_reach_the_base_class():
+    # `super(2)` -> Base's constructor; `super.m()` -> Base.m (not Child.m itself).
+    calls = {(_short(e.from_key["id"]), _short(e.to_key["id"]))
+             for e in resolution.resolve(_tsns(), project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+    assert ("a.ts.class.Child.method.constructor()", "a.ts.class.Base.method.constructor(n)") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Base.method.m()") in calls
+    assert ("a.ts.class.Child.method.m()", "a.ts.class.Child.method.m()") not in calls
+
+
+def test_deep_pass_keeps_a_jsx_class_component_edge():
+    # `<Panel />` for a class component reaches `Panel.render`, but scip-typescript reports the tag as the class
+    # symbol, never as a call to `render`, so the deep pass can't replace that edge. The overlay drops a fast edge
+    # by its target's name: here a call to the local function `render()` in the same caller marks `render` seen,
+    # which would retire the component's edge with nothing in its place. The fast pass flags it deep-blind, as it
+    # does `super(...)`; the plain `render()` edge stays replaceable. (CodeRabbit, #1143)
+    from auryn.core.deep_sync import should_drop_name_edge
+    from auryn.core.scip_resolve import DeepCalls
+
+    src = (b"class Panel {\n  props = {};\n  render() { return null; }\n}\n"
+           b"function render() { return 1; }\n"
+           b"export const App = () => {\n  render();\n  return <Panel />;\n};\n")
+    files = [parse_source(src, "src/app.tsx")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    edges = {_short(e.to_key["id"]): e for e in resolution.resolve(files, project_id("p"))
+             if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS" and _short(e.from_key["id"]) == "app.tsx.func.App()"}
+    jsx_edge, fn_edge = edges["app.tsx.class.Panel.method.render()"], edges["app.tsx.func.render()"]
+    assert jsx_edge.properties.get("_deep_blind") is True
+    assert not fn_edge.properties.get("_deep_blind")
+    app = jsx_edge.from_key["id"]
+    deep = DeepCalls(edges=[], seen_by_caller={app: {"render"}}, covered_ids={app}, metrics={})
+    loc_by_id = {loc.id: loc for loc in locs}
+    assert not should_drop_name_edge(jsx_edge, deep, loc_by_id)
+    assert should_drop_name_edge(fn_edge, deep, loc_by_id)
+
+
+def _fast_calls(src: bytes, path: str):
+    """{(caller short id, target short id): edge properties} for the fast pass over one source file."""
+    files = [parse_source(src, path)]
+    return {(_short(e.from_key["id"]), _short(e.to_key["id"])): e.properties
+            for e in resolution.resolve(files, project_id("p"))
+            if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"}
+
+
+def test_a_plain_call_to_the_base_constructor_does_not_unprotect_the_super_edge():
+    # Only constructor calls decide a super edge's protection: a `new` call is deep-visible, `super(...)` is
+    # not. A plain call that also reaches the base constructor (`other.constructor(2)` on a `Base`-typed
+    # receiver) must not unprotect it -- SCIP names it `Object#constructor`, which would retire the super edge
+    # by name. (CodeRabbit, #1143)
+    src = (b"class Base {\n  constructor(n: number) {}\n}\n"
+           b"class Child extends Base {\n  constructor(other: Base) {\n    super(1);\n    other.constructor(2);\n  }\n}\n")
+    edge = _fast_calls(src, "src/a.ts")[("a.ts.class.Child.method.constructor(other)", "a.ts.class.Base.method.constructor(n)")]
+    assert edge["_deep_blind"] is True
+
+
+def test_a_guessed_render_call_does_not_unprotect_a_jsx_class_component_edge():
+    # `root.render(<Panel />)` with an untyped `root`: the fast pass guesses `root.render` is Panel.render (the
+    # only project `render`), but SCIP will call it external and retire the edge by name -- while the JSX tag,
+    # which SCIP reports as the class symbol, still needs it. A JSX class-component edge stays protected
+    # whatever else reaches it; a real deep edge for the same pair still replaces it in the write. (CodeRabbit,
+    # #1143)
+    src = (b"class Panel {\n  props = {};\n  render() { return null; }\n}\n"
+           b"function mount(root: any) {\n  root.render(<Panel />);\n}\n")
+    edge = _fast_calls(src, "src/a.tsx")[("a.tsx.func.mount(root)", "a.tsx.class.Panel.method.render()")]
+    assert edge["_deep_blind"] is True
+
+
+def test_deep_pass_keeps_the_super_edge():
+    # scip-typescript records no occurrence for `super(...)`, so the fast edge is the only one the call gets:
+    # the overlay must keep it, even though Child's constructor also makes a deep-resolved constructor call
+    # (`new Other()`).
+    from auryn.core.deep_sync import should_drop_name_edge
+
+    files = _tsns()
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    loc_by_id = {loc.id: loc for loc in locs}
+    edge = next((e for e in resolution.resolve(files, project_id("p"))
+                 if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                 and _short(e.to_key["id"]) == "a.ts.class.Base.method.constructor(n)"), None)
+    assert edge is not None and _short(edge.from_key["id"]) == "a.ts.class.Child.method.constructor()"
+    # Make the overlay's coverage guard live for this caller (deep analyzed Child's constructor), so the
+    # assertion tests the keep rule, not an uncovered caller: `super(...)` must still not be dropped.
+    deep = dataclasses.replace(deep, covered_ids=deep.covered_ids | {edge.from_key["id"]})
+    assert edge.from_key["id"] in deep.covered_ids
+    # deep identified `new Other()` in the same constructor as a `constructor` call (#995), so the by-name rule
+    # alone would drop it; the fast pass flags it deep-blind and the overlay keeps it.
+    assert edge.properties.get("_deep_blind") is True
+    assert not should_drop_name_edge(edge, deep, loc_by_id)
+    assert should_drop_name_edge(dataclasses.replace(edge, properties={**edge.properties, "_deep_blind": None}),
+                                 deep, loc_by_id)
+    # `super.m()` is not blind: scip-typescript records it, so its deep edge replaces the fast one.
+    m_edge = next(e for e in resolution.resolve(files, project_id("p"))
+                  if type(e).__name__ == "GraphEdge" and e.rel_type == "CALLS"
+                  and _short(e.to_key["id"]) == "a.ts.class.Base.method.m()")
+    assert "_deep_blind" not in m_edge.properties
+
+
+def test_namespace_members_are_callables_the_deep_pass_resolves():
+    # `export namespace Ev { export function signal() }` -- VS Code's `Event.any`, `ThemeIcon.asClassName`.
+    # Each member (nested namespaces and `const f = () =>` included) is a Function, and the deep pass
+    # resolves `Ev.signal(...)` / `Ev.Inner.deep()` / `Ev.twice(1)` to it. (`twice` is a `const` arrow, which
+    # SCIP names as a term, `Ev/twice.`; its location is flagged `is_function_value` so the term resolves.)
+    files = _tsns()
+    a = files[0]
+    assert {f.name for f in a.functions} == {"signal", "helper", "twice", "deep"}
+    assert not a.module_calls  # the members' bodies belong to the members, not to module-scope code
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsns.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(_short(e.from_key["id"]), _short(e.to_key["id"])) for e in deep.edges}
+    # ids carry the namespace path (`Ev.Inner.deep`); `name` stays simple, which is what the SCIP join matches
+    assert {f.namespace for f in a.functions if f.name == "deep"} == {"Ev.Inner"}
+    assert {("b.ts.func.use()", "a.ts.func.Ev.signal(x)"), ("b.ts.func.use()", "a.ts.func.Ev.Inner.deep()"),
+            ("a.ts.func.Ev.signal(x)", "a.ts.func.Ev.helper(x)"),
+            ("a.ts.func.Ev.Inner.deep()", "a.ts.func.Ev.signal(x)"),
+            ("a.ts.func.Ev.twice(x)", "a.ts.func.Ev.signal(x)"),
+            ("b.ts.func.use()", "a.ts.func.Ev.twice(x)")} <= pairs
+
+
+# Fixture fixtures/tsarrow_src (indexed with `scip-typescript index` into fixtures/tsarrow.scip; its absolute
+# project path masked with `x`s, as in the other fixtures). Functions written as consts -- `const f = () =>`,
+# `const g = function () {}` -- which scip-typescript names as terms (`f.`), not callables (`f().`).
+_TSARROW = ("src/Card.tsx", "src/admin/Card.tsx", "src/ambient.d.ts", "src/caller.tsx", "src/hooks/index.ts",
+            "src/ctx.ts", "src/hooks/shapes.tsx", "src/hooks/useThing.ts", "src/legacy/useThing.ts")
+
+
+def _tsarrow():
+    src = _FIX / "tsarrow_src"
+    files = [parse_source((src / f).read_bytes(), f) for f in _TSARROW]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsarrow.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    return files, locs, deep
+
+
+def _at(locs, path, name):
+    """The id of the callable `name` in file `path` (ids carry parameter names; tests name the function)."""
+    (hit,) = [loc.id for loc in locs if loc.rel_path == path and loc.name == name]
+    return hit
+
+
+def _callees(deep, caller_id):
+    return {e.to_key["id"] for e in deep.edges if e.from_key["id"] == caller_id}
+
+
+def test_only_a_const_binding_is_flagged_a_function_value():
+    # `export let f = () => 1; f = other;`: SCIP's symbol names the variable, and a `let` / `var` can be
+    # reassigned, so `f()` may run `other`. Only a `const` binding always holds the function it was declared
+    # with; a `let` / `var` keeps its name-matched edge, labelled a guess, as on main. (Review, #1143)
+    src = (b"function other() { return 2; }\n"
+           b"export let f = () => 1;\nf = other;\n"
+           b"export var g = function () { return 3; };\n"
+           b"export const h = () => 4;\n"
+           b"export function viaLet() { return f() + g() + h(); }\n")
+    files = [parse_source(src, "src/a.ts")]
+    flagged = {loc.name: loc.is_function_value for loc in resolution.callable_locations(files, project_id("p"))}
+    assert flagged["h"] is True
+    assert flagged["f"] is False and flagged["g"] is False
+
+
+def test_function_valued_consts_are_flagged_function_values():
+    files, locs, _ = _tsarrow()
+    shapes = next(f for f in files if f.path == "src/hooks/shapes.tsx")
+    kinds = {f.name: f.kind for f in shapes.functions}
+    # `Wrapped = memo(...)` and `answer = 42` are not functions; a generic `<T,>` arrow in .tsx still is.
+    assert kinds == {"memo": "ARROW", "fnExpr": "FUNCTION_EXPR", "Typed": "ARROW", "generic": "ARROW",
+                     "load": "ARROW", "splitDecl": "ARROW"}
+    flagged = {(loc.rel_path, loc.name): loc.is_function_value for loc in locs}
+    assert flagged[("src/hooks/shapes.tsx", "fnExpr")] and flagged[("src/caller.tsx", "Page")]
+    assert not flagged[("src/caller.tsx", "direct")]  # a function declaration is a callable, not a term
+    # Prettier's split `export const splitDecl =\n  async (...) => {`: SCIP defines it on the name's line (11),
+    # the fast pass spans the arrow from line 12.
+    split = next(loc for loc in locs if loc.name == "splitDecl")
+    assert (split.name_line, split.line_start) == (11, 12)
+
+
+def test_a_call_to_an_arrow_const_resolves_to_the_imported_twin():
+    # The reported case: `useThing` in hooks/ and in legacy/, both arrow consts. The fast pass can't choose
+    # between them and drops the call; SCIP knows the import, so the deep edge goes to hooks/ alone.
+    _, locs, deep = _tsarrow()
+    assert _callees(deep, _at(locs, "src/caller.tsx", "direct")) == {_at(locs, "src/hooks/useThing.ts", "useThing")}
+
+
+def test_every_function_valued_const_shape_resolves():
+    # a function expression, a typed (`FC<Props>`) arrow, a generic `<T,>` arrow, an `async` arrow, and a
+    # declaration Prettier split across lines
+    _, locs, deep = _tsarrow()
+    shapes = "src/hooks/shapes.tsx"
+    assert _callees(deep, _at(locs, "src/caller.tsx", "shapes")) == {
+        _at(locs, shapes, n) for n in ("fnExpr", "Typed", "generic", "splitDecl")}
+    assert _callees(deep, _at(locs, "src/caller.tsx", "awaited")) == {_at(locs, shapes, "load")}
+
+
+def test_import_styles_all_resolve_to_the_original_arrow_const():
+    # An aliased import, a `@/` tsconfig path alias, a renamed barrel re-export (`useThing as useOther`) and a
+    # namespace import (`hooks.fnExpr`): scip-typescript points each at the original definition.
+    _, locs, deep = _tsarrow()
+    imports = _at(locs, "src/caller.tsx", "imports")
+    use_thing = _at(locs, "src/hooks/useThing.ts", "useThing")
+    assert _callees(deep, imports) == {use_thing, _at(locs, "src/hooks/shapes.tsx", "fnExpr")}
+    (edge,) = [e for e in deep.edges if (e.from_key["id"], e.to_key["id"]) == (imports, use_thing)]
+    assert edge.properties["lines"] == [25, 26, 27]  # useIt(), useAliased(), useOther()
+
+
+def test_jsx_resolves_arrow_components_through_a_default_import_and_a_barrel():
+    # `<Card />` (default import) and `<BarrelCard></BarrelCard>` (`export { default as Card }` in a barrel)
+    # both reach src/Card.tsx, not its same-named twin in admin/. `<Wrapped />` is `memo(...)`: no Function.
+    _, locs, deep = _tsarrow()
+    assert _callees(deep, _at(locs, "src/caller.tsx", "Page")) == {_at(locs, "src/Card.tsx", "Card")}
+
+
+def test_function_valued_consts_passed_as_values_are_not_calls():
+    # `register(useThing)`, `[fnExpr].map(...)`, `action={load}`, `onClick={generic}`: references, not calls.
+    # No edge -- and not marked seen, or the overlay would drop a fast edge of that name with no replacement.
+    _, locs, deep = _tsarrow()
+    values = _at(locs, "src/caller.tsx", "values")
+    assert _callees(deep, values) == set()
+    assert not {"useThing", "fnExpr", "load", "generic"} & deep.seen_by_caller.get(values, set())
+
+
+def test_a_shadowing_local_and_an_ambient_declaration_are_not_resolved():
+    # `const useThing = () => 0` inside the function is a `local` symbol, and `declare const declared` has no
+    # Function node: neither call gets a deep edge, and neither name is marked seen.
+    _, locs, deep = _tsarrow()
+    shadowed = _at(locs, "src/caller.tsx", "shadowed")
+    assert _callees(deep, shadowed) == set()
+    assert not {"useThing", "declared"} & deep.seen_by_caller.get(shadowed, set())
+
+
+def test_an_arrow_const_is_a_covered_caller_and_resolves_its_own_recursion():
+    # Arrow consts were never covered, so the overlay left their own fast guesses alone. Now they are.
+    _, locs, deep = _tsarrow()
+    walk = _at(locs, "src/caller.tsx", "walk")
+    assert {walk, _at(locs, "src/caller.tsx", "Page")} <= deep.covered_ids
+    assert _callees(deep, walk) == {walk}
+
+
+def test_a_call_through_a_getter_resolves_to_the_getter():
+    # `class Ctx { get send() { return (s) => s } }` called as `c.send('hi')`: scip-typescript names the getter
+    # `Ctx#`<get>send`().`, the fast pass names it `send`. A covered caller (here an arrow const) must get the
+    # resolved edge, not lose its fast one to a call wrongly counted as external.
+    _, locs, deep = _tsarrow()
+    greet = _at(locs, "src/caller.tsx", "greet")
+    assert _callees(deep, greet) == {_at(locs, "src/ctx.ts", "send")}
+    assert "send" in deep.seen_by_caller[greet]
+
+
+def test_new_expression_resolves_to_the_constructor():
+    # scip-typescript names a constructor `<constructor>` and points `new Foo(1)` at it; the fast pass names
+    # the method `constructor`. The two must match, else the call counts as external and gets no deep edge.
+    # `new Bar()` (no explicit constructor) checks that an implicit constructor is not counted either. Fixture: fixtures/tsctor_src, indexed with `scip-typescript index` into fixtures/tsctor.scip.
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts")]
+    locs = resolution.callable_locations(files, project_id("p"))
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    pairs = {(e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1]) for e in deep.edges}
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") in pairs
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.m()") in pairs
+    assert deep.metrics["external"] == 0  # `new Bar()` has no constructor: a type reference, not counted
+
+
+def test_overlay_retires_a_wrong_fast_constructor_guess():
+    # d.ts: `import {Real as Foo} from './c'; new Foo(2)`. The fast pass resolves `new Foo` by class name and
+    # guesses the unrelated project class Foo (a.ts); SCIP ties the call to Real's constructor. The overlay
+    # drops a fast edge by its TARGET's name (`constructor`), so the call site must report that name -- else
+    # the wrong guess survives beside the deep edge.
+    from auryn.core.deep_sync import is_name_calls_edge, should_drop_name_edge
+
+    src = _FIX / "tsctor_src" / "src"
+    files = [parse_source((src / f).read_bytes(), f"src/{f}") for f in ("a.ts", "b.ts", "c.ts", "d.ts")]
+    proj = project_id("p")
+    locs = resolution.callable_locations(files, proj)
+    deep = resolve_calls((_FIX / "tsctor.scip").read_bytes(), locs, require_call_site=True, emit_self_calls=True)
+    tail = lambda e: (e.from_key["id"].rsplit("/", 1)[-1], e.to_key["id"].rsplit("/", 1)[-1])  # noqa: E731
+    assert ("d.ts.func.build()", "c.ts.class.Real.method.constructor(n)") in {tail(e) for e in deep.edges}
+    loc_by_id = {loc.id: loc for loc in locs}
+    fast = [it for it in resolution.resolve(files, proj) if is_name_calls_edge(it)]
+    kept = {tail(e) for e in fast if not should_drop_name_edge(e, deep, loc_by_id)}
+    assert not any(frm == "d.ts.func.build()" for frm, _ in kept), kept  # the wrong a.ts Foo guess is retired
+    assert ("b.ts.func.make()", "a.ts.class.Foo.method.constructor(x)") not in kept  # replaced by its deep edge
 
 
 # -- callable_locations parity (deep edges must land on the fast pass's node ids) ----------------
@@ -140,6 +433,30 @@ def test_call_sites_record_transparent_callee_wrappers():
     locs = resolution.callable_locations([parse_source(src, "src/a.ts")], project_id("p"))
     caller = next(l for l in locs if l.name == "caller")
     assert {("run", 2), ("ping", 3), ("send", 4), ("recv", 5)} <= caller.called_sites
+
+
+def test_call_cols_record_callee_columns_in_utf16_not_bytes():
+    # The column-precise gate (#802) joins on (line, column), and scip-typescript emits occurrence columns in
+    # UTF-16 code units. call_cols must use the SAME encoding -- tree-sitter gives a BYTE column, which differs
+    # when non-ASCII precedes the callee. `éé` = 4 bytes but 2 UTF-16 units; `😀` (astral) = 4 bytes but 2.
+    src = (
+        b"function g() {\n"
+        b'  const s = "\xc3\xa9\xc3\xa9"; foo();\n'   # line 2: `"éé"; foo()` -- byte col 20, UTF-16 col 18
+        b'  const e = "\xf0\x9f\x98\x80"; bar();\n'   # line 3: `"😀"; bar()` -- byte col 20, UTF-16 col 18
+        b"}\n"
+        b"function foo() {}\n"
+        b"function bar() {}\n"
+    )
+    locs = resolution.callable_locations([parse_source(src, "src/a.ts")], project_id("p"))
+    cols = next(l for l in locs if l.name == "g").call_cols
+    assert {(2, 18, "foo"), (3, 18, "bar")} <= cols     # UTF-16 columns (byte columns would be 20)
+    assert (2, 20, "foo") not in cols and (3, 20, "bar") not in cols
+
+
+def test_call_cols_are_populated_so_the_column_gate_activates():
+    # When call_cols is non-empty the resolver switches from the (name, line) gate to the (line, column)
+    # position gate -- the whole point of the TS adoption. The fixture's locations must carry them.
+    assert any(loc.call_cols for loc in _fixture_locations())
 
 
 # -- the resolver: inferred-receiver dispatch, same-name disambiguation, cross-module ------------
@@ -229,12 +546,45 @@ def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
     assert _depth(graph, "tsfb") == "fast"  # deep couldn't run -> stayed at the fast graph
 
 
+def test_deep_falls_back_to_treesitter_on_a_core_without_the_function_value_fields(graph, monkeypatch, caplog):
+    # auryn-core is an unversioned dependency, so a plugin-only upgrade can meet a core whose CallableLocation
+    # predates `is_function_value` / `name_line`. The deep pass must take the documented tree-sitter fallback --
+    # before running scip-typescript -- rather than fail on a TypeError, as Go does for a core missing a
+    # resolve_calls keyword. (CodeRabbit, #1143)
+    from auryn.core import scip_resolve
+
+    older = dataclasses.make_dataclass(
+        "CallableLocation",
+        [(f.name, f.type, dataclasses.field(default=f.default))
+         if f.default is not dataclasses.MISSING else (f.name, f.type)
+         for f in dataclasses.fields(scip_resolve.CallableLocation)
+         if f.name not in ("is_function_value", "name_line")],
+        frozen=True)
+    monkeypatch.setattr(scip_resolve, "CallableLocation", older)
+
+    def _not_called(_root):
+        raise AssertionError("scip-typescript must not run against a core that can't take its locations")
+
+    monkeypatch.setattr(scip_typescript, "run_scip", _not_called)
+    report = ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="tsold", deep="inline")
+
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.error is None
+    assert _depth(graph, "tsold") == "fast"
+    assert "is_function_value" in caplog.text
+    # the reason auryn_status shows while the project stays fast, as when scip-typescript is unavailable
+    (reason,), = graph.query("MATCH (p:Project {name:'tsold'}) RETURN p.deep_unavailable").result_set
+    assert "is_function_value" in reason
+
+
 def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     # Simulate a completed deep pass by stamping the marker, then prove a fast re-run no-ops (the depth
     # short-circuit) rather than overwriting depth back to "fast" -- no scip-typescript needed.
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="tsdg", deep="off")
     assert _depth(graph, "tsdg") == "fast"
-    graph.query("MATCH (p:Project {name:'tsdg'}) SET p.depth='deep'")
+    # as the deep pass leaves it: deep, by the installed deep engine (core/parser_version.py)
+    graph.query("MATCH (p:Project {name:'tsdg'}) SET p.depth='deep', p._deep_parse_version=$v",
+                {"v": ingest.discover_git_languages()["typescript"].deep_parser_version()})
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="tsdg", deep="off")
     assert _depth(graph, "tsdg") == "deep"  # a fast pass must never downgrade a deep graph
 
@@ -286,3 +636,62 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
         "MATCH (:Function {name:'getHelper'})-[:CALLS]->(:Function {name:'helper'}) RETURN count(*)"
     ).result_set
     assert val == [[0]]
+
+
+@pytest.mark.skipif(not _scip_typescript_available(),
+                    reason="requires a working scip-typescript (npm i -g @sourcegraph/scip-typescript)")
+def test_deep_inline_resolves_jsx_components_end_to_end(graph, tmp_path):
+    # Two `Card` components make the name pass ambiguous (no edge); the compiler knows which one the page
+    # imported, so the deep pass emits exactly that edge. The module-scope caller (no enclosing callable,
+    # not a deep callable) keeps its fast edge through the overlay.
+    proj = tmp_path / "tsxprobe"
+    (proj / "src" / "admin").mkdir(parents=True)
+    (proj / "tsconfig.json").write_text('{"compilerOptions": {"jsx": "preserve", "strict": false}, "include": ["src"]}')
+    (proj / "src" / "Card.tsx").write_text("export function Card() {\n  return null;\n}\n")
+    (proj / "src" / "admin" / "Card.tsx").write_text("export function Card() {\n  return null;\n}\n")
+    (proj / "src" / "Page.tsx").write_text(
+        "import { Card } from './Card';\n\nexport function Page() {\n  return <section><Card /></section>;\n}\n"
+    )
+    (proj / "src" / "main.tsx").write_text("import { Page } from './Page';\n\nmount(<Page />);\n")
+    report = ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="tsx", deep="inline")
+
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.deep_status == "inline" and _depth(graph, "tsx") == "deep"
+    hits = graph.query(
+        "MATCH (:Function {name:'Page'})-[c:CALLS]->(t:Function {name:'Card'}) RETURN t.id, c.resolution"
+    ).result_set
+    assert [(tid.endswith("/module/src/Card.tsx.func.Card()"), res) for tid, res in hits] == [(True, "resolved")]
+    mod = graph.query(
+        "MATCH (:Module {path:'src/main.tsx'})-[c:CALLS]->(:Function {name:'Page'}) RETURN c.resolution"
+    ).result_set
+    assert mod == [["name"]]
+
+
+@pytest.mark.skipif(not _scip_typescript_available(),
+                    reason="requires a working scip-typescript (npm i -g @sourcegraph/scip-typescript)")
+def test_deep_inline_resolves_arrow_consts_end_to_end(graph, tmp_path):
+    # The tsarrow fixture through a real ingest: each call below is one the name pass can't make (a same-named
+    # twin) or a const the deep pass used to skip, and each lands as one resolved edge on the right target.
+    import shutil
+
+    proj = tmp_path / "tsarrow"
+    shutil.copytree(_FIX / "tsarrow_src", proj)
+    report = ingest.ingest_directory(GraphWriter(graph), str(proj), project_name="tsa", deep="inline")
+    ts = next(r for r in report.languages if r.language == "typescript")
+    assert ts.deep_status == "inline" and _depth(graph, "tsa") == "deep"
+
+    def callees(caller):
+        rows = graph.query(
+            "MATCH (:Function {name:$caller})-[c:CALLS]->(t:Function) RETURN t.id, c.resolution ORDER BY t.id",
+            {"caller": caller},
+        ).result_set
+        return [(tid.split("/module/", 1)[-1], res) for tid, res in rows]
+
+    # the reported case: an arrow-const hook with a same-named twin
+    assert callees("direct") == [("src/hooks/useThing.ts.func.useThing()", "resolved")]
+    # an arrow component through a default import and a barrel, not its twin in admin/
+    assert callees("Page") == [("src/Card.tsx.func.Card()", "resolved")]
+    # a declaration Prettier split across lines, among the other const shapes
+    assert ("src/hooks/shapes.tsx.func.splitDecl()", "resolved") in callees("shapes")
+    # passing a function as a value is not a call
+    assert callees("values") == []

@@ -95,7 +95,7 @@ def _sync(writer, source, origin_path, sha):
     )
 
 
-_VOLATILE_PROPS = frozenset({"_fingerprint", "embedding"})
+_VOLATILE_PROPS = frozenset({"_fingerprint", "embedding", "_embedding_member_rev"})
 
 
 def _snapshot(graph):

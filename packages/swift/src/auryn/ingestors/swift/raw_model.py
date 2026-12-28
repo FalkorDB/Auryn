@@ -18,6 +18,10 @@ protocol conformances it adds. line_start/line_end are 1-based inclusive; 0 mean
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
+
+
+FUNCTION_TYPE = "->"  # RawParameter.closure_type of a function type
 
 
 @dataclass
@@ -27,6 +31,15 @@ class RawParameter:
     position: int
     label: str = ""  # the argument label a caller writes ("to"); "" when suppressed (`_ name`)
     is_variadic: bool = False  # `Int...`
+    has_default: bool = False  # `= value`: a caller may leave the argument out
+    closure_type: str | None = None
+    """Whether a closure can be passed: FUNCTION_TYPE, the name of a type that may be a typealias of one
+    ("Session.Handler"), or None for any other type (`[Int]`, `T.Type`). Optionals and parentheses don't count."""
+
+
+class RawArgument(NamedTuple):
+    label: str | None  # "" without a label; None for the first trailing closure, which goes to any label
+    is_trailing_closure: bool = False
 
 
 @dataclass
@@ -38,6 +51,13 @@ class RawCall:
     or the last segment of a chain ("store" for `self.store.m()`). None for a bare call `foo()` /
     a construction `Foo(...)` (resolved by name against functions then types), or a receiver too
     complex to name (a call chain, a subscript, ...)."""
+    arguments: tuple[RawArgument, ...] | None = None
+    """In order, the trailing closures last. None when they aren't known: a subscript, or arguments the
+    grammar couldn't read. Resolution picks the overload they fit."""
+    lines: list[int] = field(default_factory=list)
+    """1-based line of the callee identifier at every call site with this (name, receiver, arguments) -- one
+    RawCall stands for all of them (unordered; resolution sorts them): the CALLS edge's `lines` call-site
+    evidence."""
 
 
 @dataclass
@@ -49,6 +69,7 @@ class RawFunction:
     attributes: list[str] = field(default_factory=list)  # @objc, @discardableResult, ... (names only)
     return_type: str | None = None  # None for an initializer / a `-> Void` elided return
     parameters: list[RawParameter] = field(default_factory=list)
+    parameters_known: bool = True  # False when the grammar couldn't read them all (`= #_sourceLocation`)
     calls: list[RawCall] = field(default_factory=list)
     is_static: bool = False  # `static`/`class` member -- a type-level function (no instance self)
     has_body: bool = True  # False for a protocol requirement (no `{ ... }`)
@@ -80,7 +101,7 @@ class RawEnumMember:
 
 @dataclass
 class RawType:
-    kind: str  # "Class" | "Struct" | "Enum" | "Protocol"
+    kind: str  # "Class" | "Struct" | "Enum" | "Interface"
     name: str
     accessibility: str = "internal"
     modifiers: list[str] = field(default_factory=list)
@@ -89,13 +110,14 @@ class RawType:
     inherits: list[str] = field(default_factory=list)
     """The comma-separated inheritance clause names, in source order (`class Dog: Animal, Named`
     -> ["Animal", "Named"]). resolution.py splits these into EXTENDS (a resolved project Class,
-    or -- for a protocol -- a resolved project Protocol) vs IMPLEMENTS (a resolved project
-    Protocol on a class/struct/enum), by the resolved target's kind; an enum's raw-value type
+    or -- for a protocol -- a resolved project Interface) vs IMPLEMENTS (a resolved project
+    Interface on a class/struct/enum), by the resolved target's kind; an enum's raw-value type
     (`enum E: String`) also lands here and simply resolves to nothing."""
     methods: list[RawFunction] = field(default_factory=list)  # incl. initializers (kind == "INITIALIZER")
     properties: list[RawProperty] = field(default_factory=list)
     enum_members: list[RawEnumMember] = field(default_factory=list)  # Enum only
     nested_types: list["RawType"] = field(default_factory=list)
+    is_actor: bool = False  # `actor` / `distributed actor` (kind "Class")
     source: str = ""
     doc: str = ""  # shared `doc` property: the leading `///`/`//`/`/** */` comment, cleaned
     line_start: int = 0
@@ -132,3 +154,4 @@ class RawFile:
     types: list[RawType] = field(default_factory=list)
     functions: list[RawFunction] = field(default_factory=list)  # top-level free functions
     extensions: list[RawExtension] = field(default_factory=list)
+    typealiases: list[str] = field(default_factory=list)  # names, at any level: each may stand for a function type

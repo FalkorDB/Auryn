@@ -35,7 +35,7 @@ def test_type_kinds_and_inheritance():
     assert by_name["Dog"].kind == "Class" and by_name["Dog"].inherits == ["Animal", "Named"]
     assert by_name["Point"].kind == "Struct" and by_name["Point"].inherits == ["Shape"]
     assert by_name["Direction"].kind == "Enum" and by_name["Direction"].inherits == ["String"]
-    assert by_name["Shape"].kind == "Protocol" and by_name["Shape"].inherits == ["Named"]
+    assert by_name["Shape"].kind == "Interface" and by_name["Shape"].inherits == ["Named"]
 
 
 def test_functions_and_argument_labels():
@@ -135,7 +135,7 @@ def test_protocol_requirements():
         """
     )
     (p,) = rf.types
-    assert p.kind == "Protocol"
+    assert p.kind == "Interface"
     assert [m.name for m in p.methods] == ["describe"]
     assert p.methods[0].has_body is False
     assert [pr.name for pr in p.properties] == ["area"]
@@ -198,6 +198,127 @@ def test_call_extraction_shapes():
     assert ("deep", "b") in calls               # chain -> last segment before the call
 
 
+def test_call_arguments():
+    rf = _parse(
+        """
+        func run() async {
+            none()
+            labels(1, x: 2, `in`: 3)
+            trailing(1) { 2 }
+            onlyClosure { 1 }
+            several(x: 1) { 2 } then: { 3 } _: { 4 }
+            let a = await awaited(x: 1) { 2 }
+            let b = 1 + added(1) { 2 }
+            let c = try outer(inner(1)) { 2 }
+            if condition(1) { none() }
+            let d = reference(x:_:)
+            subscripted[1]
+        }
+        """
+    )
+    (run,) = rf.functions
+    # {}: a trailing closure, whose label is None when it's the first
+    shown = {c.name: c.arguments and [f"{a.label}{{}}" if a.is_trailing_closure else a.label for a in c.arguments]
+             for c in run.calls}
+    assert shown == {
+        "none": (),
+        "labels": ["", "x", "in"],
+        "trailing": ["", "None{}"],
+        "onlyClosure": ["None{}"],
+        "several": ["x", "None{}", "then{}", "{}"],
+        "awaited": ["x", "None{}"],  # the grammar hangs these closures on the whole `await ...` or `1 + ...`
+        "added": ["", "None{}"],
+        "outer": ["", "None{}"],
+        "inner": [""],
+        "condition": [""],
+        "reference": ["x", ""],
+        "subscripted": None,
+    }
+
+
+def test_parameter_labels_and_defaults():
+    rf = _parse(
+        """
+        func f(_ a: Int, _: Int, `in` b: Int, c: Int /* one */ = 1, d: () -> Void = {}) {
+        }
+        func unreadable(_ a: Int, at: Location = <#default#>) {
+        }
+        """
+    )
+    f, unreadable = rf.functions
+    assert [(p.label, p.has_default) for p in f.parameters] == [
+        ("", False), ("", False), ("in", False), ("c", True), ("d", True)]
+    assert f.parameters_known
+    assert not unreadable.parameters_known
+
+
+def test_which_types_may_hold_a_closure():
+    types = {
+        "() -> Void": "->",
+        "((Int) -> Void)?": "->",
+        "(@Sendable () -> Void)!": "->",
+        "@escaping @MainActor () async throws -> Void": "->",
+        "Optional<() -> Void>": "->",
+        "Swift.Optional<Handler>": "Handler",
+        "P.Protocol": None,
+        "Handler": "Handler",  # each may be a typealias of a function type
+        "(Handler)?": "Handler",
+        "Handler<Int>": "Handler",
+        "Callbacks.Handler": "Callbacks.Handler",
+        "Swift.Int": "Int",
+        "sending Result<A, B>": "Result",
+        "[() -> Void]": None,
+        "[Int: () -> Void]": None,
+        "(Int, () -> Void)": None,
+        "(() -> Void).Type": None,
+        "T.Type": None,
+        "any P": None,
+    }
+    rf = _parse("\n".join(f"func f(a: {t}) {{\n}}" for t in types))
+    assert {t: f.parameters[0].closure_type for t, f in zip(types, rf.functions, strict=True)} == types
+
+
+def test_typealiases_at_every_level():
+    rf = _parse(
+        """
+        typealias A = () -> Void
+        struct S {
+            typealias B<T> = (T) -> Void
+        }
+        extension S {
+            typealias C = Int
+        }
+        """
+    )
+    assert rf.typealiases == ["A", "B", "C"]
+
+
+def test_call_under_a_prefix_operator():
+    """tree-sitter-swift 0.7.4 puts the call suffix of `!x.m(y)` on the prefix expression; the call
+    must still be found, with its receiver."""
+    rf = _parse(
+        """
+        func check(text: MIMEType, json: MIMEType) -> Bool {
+            if !text.matches(json) { return false }
+            report(.failure(json))
+            return !isEmpty()
+        }
+        """
+    )
+    (check,) = rf.functions
+    calls = {(c.name, c.receiver) for c in check.calls}
+    assert ("matches", "text") in calls
+    assert ("isEmpty", None) in calls
+    assert ("failure", None) not in calls  # an implicit member (enum case), not a call to resolve
+
+
+def test_a_deep_prefix_chain_does_not_overflow():
+    """Thousands of stacked prefix operators are unwrapped in a loop, not by recursion."""
+    rf = _parse("func f() {\n    if " + "! " * 3000 + "x.m() {}\n}\n")
+    (f,) = rf.functions
+    assert ("m", "x") in {(c.name, c.receiver) for c in f.calls}
+
+
 def test_doc_comments():
     rf = _parse(
         """
@@ -228,3 +349,49 @@ def test_block_doc_comment():
     )
     (w,) = rf.types
     assert w.doc == "Widget is a drawable thing."
+
+
+def test_actors_are_classes_marked_as_actors():
+    rf = _parse(
+        """
+        public actor Store: Cache {
+            var items: [Int] = []
+            init(size: Int) {}
+            func put(_ x: Int) { trim() }
+            nonisolated func trim() {}
+            actor Lock {}
+        }
+        distributed actor Node<S>: Peer { distributed func ping() {} }
+        class Plain {}
+        """
+    )
+    store, node, plain = rf.types
+    assert [(t.name, t.kind, t.is_actor) for t in rf.types] == [
+        ("Store", "Class", True), ("Node", "Class", True), ("Plain", "Class", False),
+    ]
+    assert store.accessibility == "public"
+    assert store.inherits == ["Cache"]
+    assert [p.name for p in store.properties] == ["items"]
+    assert [m.name for m in store.methods] == ["init", "put", "trim"]
+    assert [(t.name, t.is_actor) for t in store.nested_types] == [("Lock", True)]
+    assert (node.modifiers, node.type_parameters) == (["distributed"], ["S"])
+    assert [m.name for m in node.methods] == ["ping"]
+
+
+def test_an_unknown_kind_of_type_is_skipped_not_fatal(monkeypatch):
+    # a newer grammar can name a declaration kind this table doesn't have
+    from auryn.ingestors.swift import file_parser
+
+    monkeypatch.delitem(file_parser._TYPE_KIND, "struct")
+    rf = _parse(
+        """
+        struct Lost { func gone() {} }
+        class Kept { struct AlsoLost {}
+            func f() {} }
+        func g() {}
+        """
+    )
+    assert [t.name for t in rf.types] == ["Kept"]
+    assert rf.types[0].nested_types == []
+    assert [m.name for m in rf.types[0].methods] == ["f"]
+    assert [f.name for f in rf.functions] == ["g"]
