@@ -1331,6 +1331,19 @@ def test_lcov_drops_files_the_run_never_loaded(tmp_path):
         "t1": {"src/used.js": {2, 3}}, "t2": {"src/used.js": {2, 3}}}  # (t2's record has no end_of_record)
 
 
+def test_lcov_the_line_declaring_a_function_that_never_ran_is_not_run(tmp_path):
+    """V8's coverage (c8) counts the line declaring a function as run when its module loads: a test
+    that never called `mul` doesn't run it. A line where a function that ran starts too still
+    counts, and two functions of one name are told apart by their order."""
+    (tmp_path / "lib.js").write_text("x\n" * 20)
+    f = tmp_path / "c8.info"
+    f.write_text(f"TN:\nSF:{tmp_path}/lib.js\nFN:1,add\nFN:4,mul\nFN:7,print\nFN:9,print\nFN:12,a\nFN:12,b\n"
+                 "FNDA:1,add\nFNDA:0,mul\nFNDA:0,print\nFNDA:3,print\nFNDA:0,a\nFNDA:1,b\n"
+                 "DA:1,1\nDA:2,1\nDA:4,1\nDA:5,0\nDA:7,1\nDA:8,0\nDA:9,1\nDA:10,3\nDA:12,1\nDA:15,1\nend_of_record\n")
+    assert test_impact.read_coverage_file(str(f), test_impact._RepoPaths(str(tmp_path))) == {
+        "lib.js": {1, 2, 9, 10, 12, 15}}
+
+
 def test_one_lcov_file_with_test_names(tmp_path):
     (tmp_path / "a.py").write_text("x\n" * 9)
     f = tmp_path / "all.info"

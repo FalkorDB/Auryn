@@ -2011,18 +2011,40 @@ _LCOV_UNLOADED = "(empty-report)"
 def _lcov_records(lines, paths: _RepoPaths):
     """(test name, repo-relative path, executed lines) for each record of an LCOV file with any line
     executed. A file outside the repository is dropped, and so is a file the run never loaded
-    (`_LCOV_UNLOADED`)."""
+    (`_LCOV_UNLOADED`). The line a function that never ran starts on is not executed either, unless
+    a function that ran starts there too: V8's coverage (c8, Vitest) counts the line declaring a
+    function as run when its module loads, which would credit every function of an imported module
+    to the test (as istanbul_lines leaves out)."""
     tn, rel, hit, unloaded = "", None, set(), False
+    starts: dict[str, list[int]] = {}  # function name -> the lines its functions start on, in order
+    ran: dict[int, bool] = {}    # a line functions start on -> whether any of them ran
+
+    def record():
+        if not rel or unloaded:
+            return None
+        lines_hit = {ln for ln in hit if ran.get(ln, True)}
+        return (tn, rel, lines_hit) if lines_hit else None
+
     for line in lines:
         line = line.rstrip("\n")
         if line.startswith("TN:"):
             tn = line[3:].strip()
         elif line.startswith("SF:"):
             rel, hit, unloaded = paths.rel(line[3:].strip()), set(), False
+            starts, ran = {}, {}
+        elif line.startswith("FN:"):
+            # FN:<start>,<name>, or LCOV 2's FN:<start>,<end>,<name>
+            parts = line[3:].split(",")
+            if len(parts) >= 2 and parts[0].strip().isdigit():
+                starts.setdefault(parts[-1].strip(), []).append(int(parts[0]))
         elif line.startswith("FNDA:"):
             count, _, name = line[5:].partition(",")
-            if name.strip() == _LCOV_UNLOADED and count.strip() in ("0", "-"):
+            name, count = name.strip(), count.strip()
+            if name == _LCOV_UNLOADED and count in ("0", "-"):
                 unloaded = True
+            if starts.get(name):  # (two functions of one name: their FNDA lines come in FN's order)
+                ln = starts[name].pop(0)
+                ran[ln] = ran.get(ln, False) or count not in ("0", "-", "")
         elif line.startswith("DA:") and rel:
             parts = line[3:].split(",")
             if len(parts) >= 2 and parts[1].strip() not in ("0", "-"):
@@ -2031,11 +2053,12 @@ def _lcov_records(lines, paths: _RepoPaths):
                 except ValueError:  # a malformed DA line: skip it, the record's other lines still count
                     pass
         elif line.startswith("end_of_record"):
-            if rel and hit and not unloaded:
-                yield tn, rel, hit
+            if (got := record()) is not None:
+                yield got
             tn, rel, hit, unloaded = "", None, set(), False  # each record names its own test
-    if rel and hit and not unloaded:  # a last record without its end_of_record
-        yield tn, rel, hit
+            starts, ran = {}, {}
+    if (got := record()) is not None:  # a last record without its end_of_record
+        yield got
 
 
 def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
