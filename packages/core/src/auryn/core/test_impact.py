@@ -5485,12 +5485,16 @@ def _may_be_untested(path: str) -> bool:
 _PATH_CHAR = re.compile(r"[\w.\-/]")
 # String literals and comments, by a language's syntax (`_string_literals`): C-like languages, whose
 # single quotes are characters and lifetimes, JavaScript-like ones, and those commented with `#`
-_DQ, _SQ, _BQ = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'", r"`[^`]*`"
+_DQ, _SQ, _BQ = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'", r"`(?:\\.|[^`\\])*`"
+_TRIPLE = r'"""(?:\\.|[^\\])*?"""' + "|" + r"'''(?:\\.|[^\\])*?'''"  # a Python docstring, whole
+_CHAR = r"'(?:\\.|[^'\\\n])'"  # a C-like character ('"'), not a string; a Rust lifetime ('a) isn't closed
+# a JavaScript regex ("/"/), where an expression starts -- not a division
+_REGEX = r"(?<=[(,=:\[!&|?{};])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n])+/"
 _C_COMMENTS, _HASH_COMMENT = r"//[^\n]*|/\*.*?\*/", r"#[^\n]*"
 _TOKENS = {
-    "c": re.compile("|".join((_DQ, _BQ, _C_COMMENTS)), re.S),
-    "js": re.compile("|".join((_DQ, _SQ, _BQ, _C_COMMENTS)), re.S),
-    "hash": re.compile("|".join((_DQ, _SQ, _BQ, _HASH_COMMENT)), re.S),
+    "c": re.compile("|".join((_C_COMMENTS, _CHAR, _DQ, _BQ)), re.S),
+    "js": re.compile("|".join((_C_COMMENTS, _REGEX, _DQ, _SQ, _BQ)), re.S),
+    "hash": re.compile("|".join((_TRIPLE, _DQ, _SQ, _BQ, _HASH_COMMENT)), re.S),
     "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
 }
 _TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cu", ".cuh", ".go", ".java",
@@ -5502,8 +5506,9 @@ _TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hp
 def _string_literals(text: str, path: str) -> list[str]:
     """The string literals of a source file -- a path the code opens is one -- leaving out its
     comments, which name the files they describe (a Rust doc comment's `mod.rs`)."""
-    tokens = _TOKENS[_TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")]
-    return [t for m in tokens.finditer(text) if (t := m.group(0))[0] in "\"'`"]
+    family = _TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")
+    quotes = "\"`" if family == "c" else "\"'`"  # (in C-like languages, single quotes are a character)
+    return [t for m in _TOKENS[family].finditer(text) if (t := m.group(0))[0] in quotes]
 
 
 def names_file(text: str, path: str) -> bool:

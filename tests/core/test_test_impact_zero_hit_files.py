@@ -297,3 +297,17 @@ def test_a_runner_list_naming_every_runner_is_the_whole_suite(graph, tmp_path, m
     _setup(graph, tmp_path, monkeypatch)
     assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
     shutil.rmtree(tmp_path / "proj")
+
+
+@pytest.mark.parametrize("path, text, want", [
+    ("a.rs", '//! `mod.rs` <-- the registry\nfn f<\'a>(x: &\'a str) { let q = \'"\'; open("src/x.rs"); } /* "no.rs" */',
+     ['"src/x.rs"']),
+    ("a.ts", 'const r = /"/; const t = `${d}/src/a.js`; x = a / b; y = "c.js" // "no.js"\nz = \'b.js\'',
+     ["`${d}/src/a.js`", '"c.js"', "\'b.js\'"]),
+    ("a.py", '# "no.py"\nDOC = """\nopen(\'in_doc.py\')\n"""\nopen(\'schema.py\')  # x',
+     ['"""\nopen(\'in_doc.py\')\n"""', "\'schema.py\'"]),
+    ("a.go", 'p := `raw/path.go` // `no.go`\nc := \'"\'; s := "x.go"', ["`raw/path.go`", '"x.go"']),
+])
+def test_string_literals_by_language(path, text, want):
+    """A path in a string counts, by the language's syntax; one in a comment doesn't."""
+    assert test_impact._string_literals(text, path) == want
