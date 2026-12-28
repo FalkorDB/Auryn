@@ -3212,6 +3212,31 @@ def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_usi
     assert sel.run_all == ["pkg/model.py"]
 
 
+def test_a_module_of_dataclasses_re_exported_by_its_package_selects_the_tests_of_the_package_users(graph, tmp_path):
+    """A package's __init__.py re-exporting a dataclass module (`from . import parts as exposed`) has
+    no edge to it: the package's users read it through the package, and their tests are selected
+    with those importing the module directly -- the latter don't stand for every user."""
+    root, repo = _repo(tmp_path)
+    (root / "pkg" / "kit").mkdir()
+    (root / "pkg" / "kit" / "__init__.py").write_text("from . import parts as exposed  # noqa: F401\n")
+    (root / "pkg" / "kit" / "parts.py").write_text(
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Part:\n    n: int = 1\n")
+    (root / "pkg" / "kitapp.py").write_text("import pkg.kit as kit\n\n\ndef count():\n    return kit.exposed.Part().n\n")
+    (root / "pkg" / "tests" / "test_kitapp.py").write_text("from pkg.kitapp import count\n\n\ndef test_count():\n"
+                                                         "    assert count() == 1\n")
+    (root / "pkg" / "tests" / "test_parts.py").write_text("from pkg.kit.parts import Part\n\n\ndef test_part():\n"
+                                                        "    assert Part().n == 1\n")
+    repo.git.add(A=True)
+    repo.index.commit("kit", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    count, part = "pkg/tests/test_kitapp.py::test_count", "pkg/tests/test_parts.py::test_part"
+    test_impact.ingest_coverage(graph, {**COVERAGE, count: {"pkg/kitapp.py": {5}, "pkg/tests/test_kitapp.py": {5}},
+                                        part: {"pkg/tests/test_parts.py": {5}}},
+                                everywhere={"pkg/kit/parts.py": {1, 4, 5, 6}, "pkg/kit/__init__.py": {1}}, complete=True)
+    sel = test_impact.select_tests(graph, {"pkg/kit/parts.py": [(6, 6)]}, source_root=str(root))
+    assert (sorted(sel.tests), sel.run_all) == ([count, part], [])
+
+
 @pytest.mark.parametrize("path", [
     "build_tools/github/pylatest_conda_forge_mkl_linux-64_conda.lock", "build_tools/github/debian_32bit_lock.txt",
     "ci/requirements.txt", "ci/requirements-dev.in", "ci/test_requirements.txt", "ci/constraints.txt",

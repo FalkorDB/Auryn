@@ -4876,8 +4876,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # ...and the tests running code of a file that names it: a helper may read it for them
         # (`reader.read()` opening `schema.py`), and their own files never name it -- in a function,
         # or in its module-level code (`TEXT = open("release.yml").read()`)
-        of_tests = set(test_texts)
-        readers = [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f not in of_tests and f != path
+        readers = [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f != path
                    and base in text_of(f) and measured(f)]
         ids = [sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules]
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
@@ -4886,10 +4885,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # what they compute may reach other tests: shared setup, code run once per process, and a
         # module reading it as it loads (at import, before any test), whose users read the value
         shared = shared_by(ids)
-        loaded = {m for (m,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._import_time = true "
-                                             "RETURN n.id", [modules[f] for f in readers if f in modules])}
+        where = {x.id: f for f in readers for x in spans.get(f, ())} | {modules[f]: f for f in readers if f in modules}
+        loaded = {where[i] for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                                    "WHERE n._import_time = true RETURN n.id", ids) if i in where}
         for f in readers:
-            if shared is not None and modules.get(f) in loaded:
+            if shared is not None and f in loaded:
                 using = users_of_module(f)
                 shared = shared + using if using else None
         if shared is None:
@@ -4898,12 +4898,21 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         else:
             sel.add([r for r in dict.fromkeys(shared) if live(r) and _runnable(r, listed)], why_reader)
 
-    texts: dict[str, str] = {}
+    texts: dict[str, str | None] = {}
+
+    def raw_text(f: str) -> str | None:
+        """The file's text, None when it can't be read."""
+        if f not in texts:
+            texts[f] = _read(source_root, f)
+        return texts[f]
 
     def text_of(f: str) -> str:
-        if f not in texts:
-            texts[f] = _read(source_root, f) or ""
-        return texts[f]
+        return raw_text(f) or ""
+
+    def names_module(f: str, stem: str) -> bool:
+        """Whether file `f` names module `stem` as a word -- or can't be read, so may."""
+        text = raw_text(f)
+        return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
 
     def only_imports(path: str, lo: int, hi: int) -> bool:
         """Lines lo..hi only import (inert lines aside): judged on the diff's both sides for C."""
@@ -4977,8 +4986,22 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         subpackage's `__init__.py` as `from pkg import sub`, under any
         local name -- the edge keeps the local one, so the importer's text is checked for the
         module's; one whose text can't be read counts)."""
-        seen, frontier = set(paths), set(paths)
+        seen = set(paths)
+        for p in paths:  # importing a package's module runs the package's __init__.py first
+            if posixpath.basename(p) == "__init__.py":
+                folder = posixpath.dirname(p)
+                seen |= {m for m in modules if m.startswith(folder + "/" if folder else "")}
+        frontier = set(seen)
         for _ in range(_STATIC_DEPTH):
+            # a package's __init__.py re-exporting the module (`from . import mod as m`), which no
+            # edge shows
+            for p in list(frontier):
+                init = posixpath.join(posixpath.dirname(p), "__init__.py")
+                stem = posixpath.splitext(posixpath.basename(p))[0]
+                if (init != p and init in modules and init not in seen
+                        and names_module(init, stem)):
+                    frontier.add(init)
+                    seen.add(init)
             by_id = {modules[p]: p for p in frontier if p in modules}
             if not by_id:
                 break
@@ -4991,7 +5014,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 stem = posixpath.splitext(posixpath.basename(by_id[mid_]))[0]
                 if stem == "__init__":  # a package: imported by its folder's name
                     stem = posixpath.basename(posixpath.dirname(by_id[mid_]))
-                if f and in_project(m, project) and (not text_of(f) or re.search(rf"\b{re.escape(stem)}\b", text_of(f))):
+                if f and in_project(m, project) and names_module(f, stem):
                     found.add(f)
             frontier = found - seen
             seen |= found
@@ -5320,7 +5343,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
             continue
-        if file_spans is None and _CI_CONFIG.search(path) and not _DEPENDENCY_NAME.search(posixpath.basename(path)):
+        if (file_spans is None and _CI_CONFIG.search(path) and not _DEPENDENCY_NAME.search(posixpath.basename(path))
+                and not _is_submodule(source_root, path)):
             # a CI service's own config (a workflow, Dependabot's): the service reads it, not a test
             # run -- the tests naming it, which may read it as data, and not its folder's: code the
             # tests run beside it (.github/scripts) doesn't load it, and above that is every test
