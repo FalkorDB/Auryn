@@ -4472,8 +4472,8 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
             outside = [i for h in hunks for i in range(h.start, h.start + h.count) if i not in (old_inert or ())
                        and i in old.held and (c := old.change(i)) and not any(impact._touches(x, c) for x in held)]
             runs: list[list[int]] = []
-            for i in outside:
-                if runs and runs[-1][1] == i - 1:
+            for i in outside:  # (one run across blank and comment lines: an import block is one)
+                if runs and all(k in (old_inert or ()) for k in range(runs[-1][1] + 1, i)):
                     runs[-1][1] = i
                 else:
                     runs.append([i, i])
