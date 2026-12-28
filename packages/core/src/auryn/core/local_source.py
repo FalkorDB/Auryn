@@ -334,9 +334,24 @@ class WorkingTreeSource(LocalDirectorySource):
             if rel and DEPENDENCY_DIR_NAMES.intersection(rel.split("/")[:-1]):
                 yield rel
 
-    def head(self) -> str:
-        """The current HEAD commit sha -- the base a save-triggered resync diffs against."""
-        return self._repo().head.commit.hexsha
+    def head(self) -> str | None:
+        """The current HEAD commit sha -- the base a save-triggered resync diffs against -- or None
+        while HEAD has no commit (a new repository, an orphan branch). Only that gives None: a
+        repository or a branch git can't read is still an error."""
+        import git
+
+        repo = self._repo()
+        try:
+            return repo.git.rev_parse("--verify", "--quiet", "HEAD^{commit}")
+        except git.GitCommandError as e:
+            if e.status != 1:
+                raise
+            repo.git.symbolic_ref("HEAD")  # a damaged branch gives exit code 1 too, but it fails here
+            try:  # a branch that names an object which is no commit (a tree) is damaged too
+                other = repo.git.rev_parse("--verify", "--quiet", "HEAD")
+            except git.GitCommandError:
+                return None
+            raise ValueError(f"HEAD names {other}, which is not a commit") from e
 
     def changed_since(self, base_commit: str, suffix: str) -> dict:
         """{modified, added, deleted, renamed} of `suffix` files that differ between

@@ -2031,6 +2031,26 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
     assert _HAS_A_GRAPH in result.output
 
 
+def test_a_repo_with_no_commit_yet_is_indexed(tmp_path, monkeypatch, graph):
+    """A new user may run `install` right after `git init`. Python failed there, for want of a commit
+    to record, so `install` said that the index had failed and took the repo off the registry again."""
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "billing.py").write_text("def charge(amount):\n    return amount\n")
+    monkeypatch.chdir(repo)
+    runs = _index_for_real(monkeypatch, graph)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    [(args, ran)] = runs
+    assert args == ["ingest", "dir", str(repo.resolve())] and ran.exit_code == 0, ran.output
+    assert re.search(r"^Indexed shop in \d+ s: 1 python file, 1 function\.$", result.output, re.M), result.output
+    said = session_hook.session_start(json.dumps({"cwd": str(repo)}))
+    assert said.startswith("[auryn] This repository has an Auryn code graph.")
+
+
 @pytest.mark.parametrize("files", [
     {"README.md": "# The shop\n"},
     {"README.md": "# The shop\n", "mkdocs.yml": "site_name: The shop\n"},
