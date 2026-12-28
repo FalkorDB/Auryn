@@ -4743,7 +4743,7 @@ _DECORATOR_LINE = re.compile(r"\s*(@|#\[|\[)")
 
 def _moved_decorators(changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]], sides, source_root,
                       skip: set[str]) -> set[str]:
-    """The functions whose decorators a hunk between them and the function moved to another (#1377):
+    """The functions whose decorators a hunk between them and the function moved to another:
     a function added just above a decorated one, between its decorator and its `def`, which git
     pairs with the new function's own decorator -- or one removed from there, giving its decorator to
     the function below. No line of the function changed, but its header did. On the new side, the

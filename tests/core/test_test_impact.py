@@ -4732,7 +4732,7 @@ def test_a_cpp_include_beside_a_function_change_still_selects_every_test_of_the_
     ("a.c", "#include \"a.h\"\n", "#include \"b.h\"\n", set()),
 ])
 def test_what_a_changed_import_binds(path, old, new, names):
-    """The names a changed import statement binds, on either side, bound differently on the other
-    (#1377): a star import, a namespace `using`, an import for what it runs, are None (anything)."""
+    """The names a changed import statement binds, on either side, bound differently on the other:
+    a star import, a namespace `using`, an import for what it runs, are None (anything)."""
     changed = set(range(1, new.count("\n") + 1))
     assert test_impact.changed_import_names(path, new, old, changed, set(range(1, old.count("\n") + 1))) == names

@@ -474,7 +474,7 @@ def _imports_recorded(graph, tmp_path, monkeypatch, top):
 ])
 def test_tests_for_a_changed_import_selects_the_functions_reading_what_it_binds(
         monkeypatch, graph, tmp_path, synced, new_top, expected):
-    """A changed import line, with c's body edited too (#1377): main dropped the import as one the
+    """A changed import line, with c's body edited too: main dropped the import as one the
     change to c needs, so b, which reads the name it rebinds, ran nothing. Now the functions reading
     what it binds or unbinds changed; one reading none of it didn't, and a star import is anything."""
     top = "from os import sep\nfrom os import path as p"
@@ -489,7 +489,7 @@ def test_tests_for_a_changed_import_selects_the_functions_reading_what_it_binds(
 
 @pytest.mark.parametrize("synced", [False, True])
 def test_tests_for_a_function_whose_decorator_a_moved_function_took(monkeypatch, graph, tmp_path, synced):
-    """Decorated c moves from above b to between d's decorator and d, which loses it (#1377): git
+    """Decorated c moves from above b to between d's decorator and d, which loses it: git
     keeps d's decorator line, now c's, and adds c's other lines below it. No line of d changed, and
     c's header is as it was, but d's decorator is gone."""
     root = tmp_path / "r"
