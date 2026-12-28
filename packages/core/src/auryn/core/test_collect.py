@@ -95,10 +95,6 @@ class Runner:
     exclude: list[str] = field(default_factory=lambda: [])   # ... and those left out (globs)
     args: str | None = None         # dotnet runners: more arguments for each test application
     build: bool = True              # dotnet runners: build the projects first
-    # dotnet runners: how many times each class runs (each pass after the whole previous one): a class
-    # whose coverage depends on what the suite left behind (a database another class created or not)
-    # is recorded on both states, its coverage their union. 1: once
-    repeat: int = 2
 
     def describe(self) -> str:
         where = self.root or "."
@@ -316,16 +312,9 @@ def runners(repo_root: str) -> list[Runner]:
                               timeout=int(r.get("timeout", 600)), env=dict(r.get("env", {})),
                               projects=_globs(r.get("projects", []), i, "projects") if r.get("projects") else [],
                               exclude=_globs(r.get("exclude", []), i, "exclude") if r.get("exclude") else [],
-                              args=r.get("args"), build=bool(r.get("build", True)),
-                              repeat=_repeat(r.get("repeat", 2), i), why=CONFIG))
+                              args=r.get("args"), build=bool(r.get("build", True)), why=CONFIG))
         return out
     return detect(repo_root)
-
-
-def _repeat(value, i: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{CONFIG}: runner {i}: `repeat` is how many times each test class runs: 1 or more")
-    return value
 
 
 def _walk(repo_root: str):
@@ -585,7 +574,7 @@ class _Progress:
 
 def progress_line(done: int, total: int, elapsed: float, what: str = "tests") -> str:
     left = elapsed / done * (total - done) if done else 0
-    step = "coverage" if what.startswith(("tests", "test classes")) else "building"
+    step = "coverage" if what in ("tests", "test classes") else "building"
     return (f"  {step}: {done:,} of {total:,} {what} ({100 * done // max(total, 1)}%), "
             f"{_duration(elapsed)} so far, about {_duration(left)} left")
 
@@ -2526,38 +2515,11 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         return k, rid, cov, outcomes, code, text, secs, whole
 
     results = _parallel(one, list(enumerate(work)), r.jobs, log, "test classes")
-    # each later pass runs every class again, on what the whole previous pass left: per run of a class
-    # (application, class) and file, the lines every pass covered and those any did
-    every_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
-    any_pass: dict[tuple[int, str], dict[str, set[int]]] = {}
-    later: dict[str, list] = defaultdict(list)  # rid -> the later passes' (outcomes, code)
-    for pass_no in range(1, r.repeat):
-        if not work:
-            break
-        log(f"  running each class again, on the state the previous run left (repeat = {r.repeat})")
-        again = _parallel(one, [(len(work) * pass_no + i, w) for i, w in enumerate(work)], r.jobs, log,
-                          "test classes (again)")
-        unwell = 0
-        for k, rid, hits, outcomes, code, _text, _secs, whole in again:
-            # tests ran but no coverage came back: that state's lines are unknown (counted as failed)
-            blind_again = outcomes is not None and bool(outcomes.ran) and not hits
-            later[rid].append((outcomes, None if blind_again else code, whole))
-            unwell += outcomes is None or code is None or bool(outcomes.failed)
-            files = hits or {}
-            for path, ls in files.items():
-                any_pass.setdefault((k, rid), {}).setdefault(path, set()).update(ls)
-            if (k, rid) not in every_pass:
-                every_pass[(k, rid)] = {p: set(ls) for p, ls in files.items()}
-            else:
-                every_pass[(k, rid)] = {p: ls & files.get(p, set()) for p, ls in every_pass[(k, rid)].items()}
-        if unwell:  # recorded as failed (a test that fails on what another left is a test that fails)
-            log(f"  {unwell} test classes failed or crashed when run again (state left by the previous run?)")
     measured: dict[str, float] = {}
     by_id: dict[str, list] = defaultdict(list)  # one class may run in several projects (shared sources)
     for k, rid, hits, outcomes, code, text, secs, whole in results:
         by_id[rid].append((k, hits, outcomes, code, text, secs, whole))
     failed = blind = 0
-    differs: set[str] = set()  # classes whose passes covered different lines (by what others left)
     hint = ""  # the first such class's last output lines
     for rid, runs in sorted(by_id.items()):
         lines: dict[str, set[int]] = {}
@@ -2582,38 +2544,21 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 ran |= outcomes.ran
                 skipped |= outcomes.skipped
                 excused |= static.excused(rid, outcomes)
-            if (k, rid) in every_pass:  # its coverage is every pass's lines: the union
-                first, every = hits or {}, every_pass[(k, rid)]
-                for path, ls in any_pass.get((k, rid), {}).items():
-                    lines.setdefault(path, set()).update(ls)
-                if any(ls != every.get(path, set()) for path, ls in first.items()) or \
-                        any(ls != first.get(path, set()) for path, ls in any_pass.get((k, rid), {}).items()):
-                    differs.add(rid)
-        again_whole = True
-        for outcomes, code, whole in later.get(rid, []):  # a later pass's failure or skip counts as the first's
-            if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
-                bad = True
-            else:
-                skipped |= outcomes.skipped
-                again_whole &= whole  # a test it didn't run (or skipped) this time: not whole
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
-        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs) and again_whole:  # skipped everywhere
+        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
             out.measured.append(rid)
         elif not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs) or not again_whole:
+        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
             out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)
     _record_times(out, r.name, sorted(by_id), measured)
-    if differs:
-        log(f"  {len(differs)} test classes covered different code when run again (what other classes left "
-            f"behind: a shared database or file): their coverage is every run's")
     if blind:
         out.errors.append(f"{r.name}: {blind} test classes ran but covered no line of the repository "
                           f"(dotnet-coverage wrote no report, or the assemblies' symbols name other sources):{hint}")

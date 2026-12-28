@@ -587,6 +587,13 @@ filtered out by the project's own arguments, such as another platform's tests) r
 as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
 (VSTest projects and other frameworks are not yet).
 
+**Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
+state across processes through a persistent store (a database or file that whichever class runs
+first creates, and the later ones find and clean) record only the path each class took in that run.
+The class that created the store never covers the cleaning path, though in CI any class may take
+either, so a change to that path may not select it. Mitigation: have the fixture create or clean its
+store per class.
+
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
 test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
 every selection (matched against the runner's list with `--test-list`, else the recorded tests;
