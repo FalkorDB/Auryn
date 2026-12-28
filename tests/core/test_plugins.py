@@ -324,12 +324,12 @@ def test_ensure_importable_keeps_an_old_version_with_a_warning_when_install_is_o
 
 
 def test_shell_command_quotes_the_spec_for_posix_and_windows_shells():
-    argv = ["C:\\Program Files\\py.exe", "-m", "pip", "install", "-U", "falkordblite>=0.13.1"]
+    argv = ["C:\\Program Files\\py.exe", "-m", "pip", "install", "-U", "falkordblite>=1.0.0"]
     assert plugins._shell_command(argv, windows=True) == (
-        '"C:\\Program Files\\py.exe" -m pip install -U "falkordblite>=0.13.1"'
+        '"C:\\Program Files\\py.exe" -m pip install -U "falkordblite>=1.0.0"'
     )
-    assert plugins._shell_command(["/usr/bin/python3", "-U", "falkordblite>=0.13.1"], windows=False) == (
-        "/usr/bin/python3 -U 'falkordblite>=0.13.1'"
+    assert plugins._shell_command(["/usr/bin/python3", "-U", "falkordblite>=1.0.0"], windows=False) == (
+        "/usr/bin/python3 -U 'falkordblite>=1.0.0'"
     )
 
 
@@ -342,7 +342,7 @@ def test_ensure_importable_keeps_an_old_version_when_the_upgrade_fails(monkeypat
 
 
 def test_version_floor_parses_only_plain_minimums():
-    assert plugins._version_floor("falkordblite>=0.13.1") == ("falkordblite", (0, 13, 1))
+    assert plugins._version_floor("falkordblite>=1.0.0") == ("falkordblite", (1, 0, 0))
     assert plugins._version_floor("watchdog >= 4") == ("watchdog", (4,))
     assert plugins._version_floor("json") is None
     assert plugins._version_floor("pkg==1.0") is None

@@ -49,7 +49,8 @@ import subprocess
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 from auryn.core import auryn_select, lockfiles
 # the coverage data and its snapshot/restore around a resync live there (an ingest imports only that);
@@ -60,6 +61,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     _WRITE_BATCH,
     _WRITE_TIMEOUT_MS,
     COVERS,
+    SET_INNER,
     CoverageSnapshot,
     Span,
     _chunks,
@@ -76,6 +78,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     in_project,
     restore_coverage,
     snapshot_coverage,
+    failing_ids,
     test_seconds,
 )
 from auryn.core.impact import symbols_in_ranges
@@ -129,10 +132,16 @@ def _innermost(spans: list[Span], line: int) -> Span | None:
     In Python a top-level function's or method's `def` line runs when its module is imported, not
     when it is called: alone it says nothing about a test (a coverage file from a test run on its
     own holds every `def` its imports ran). A one-line function's body is on that line, so it keeps
-    it."""
+    it. In Rust a function defined inside another runs nothing there: its first line is its own."""
     body = [s for s in spans if s.lo < line <= s.hi]
     pool = body or [s for s in spans if s.lo <= line <= s.hi and (s.lo == s.hi or not s.path.endswith(".py"))]
-    return min(pool, key=lambda s: s.hi - s.lo) if pool else None
+    if not pool:
+        return None
+    found = min(pool, key=lambda s: s.hi - s.lo)
+    if found.path.endswith(".rs"):
+        held = [s for s in spans if s.lo == line and _nested(s, (found,))]
+        return min(held, key=lambda s: s.hi - s.lo) if held else found
+    return found
 
 
 class _Owners:
@@ -191,6 +200,9 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
 #     kept. A non-parametrized suite, and code every case runs, carry neither.
 #   * `_failed_cases` on the test node: the cases whose last run failed, when `last_failed` is set
 #     by cases only.
+#   * `_failed_ids` on the test node: its runner ids whose last run failed, when `last_failed` is
+#     set. A test method inherited by several classes is one node with an id per class: each id's
+#     outcome is its own (`failing_ids`).
 #   * `_skipped_cases` on the test node: the cases of `_cases` the recording saw skip after running
 #     code. Each is credited with what it ran, and runs on every selection until a run sees it run.
 #
@@ -286,6 +298,135 @@ def _nested(span: Span, file_spans: Iterable[Span]) -> bool:
     runner collects it as a test of its own -- it is code the enclosing function runs."""
     return any(o.id != span.id and o.lo <= span.lo and span.hi <= o.hi and (o.lo, o.hi) != (span.lo, span.hi)
                for o in file_spans)
+
+
+def _holders(spans: dict[str, list[Span]]) -> dict[str, list[str]]:
+    """{id: the names of the functions defined inside it}, for the Rust functions that hold any.
+
+    A COVERS edge to such a function keeps them (`_inner`): when the test was recorded, their lines were
+    credited to them. An edge without a name is from before that function had a node, and may stand for
+    a run of it: an edit to it still selects the edge's test (`_changed_inside`)."""
+    out: dict[str, list[str]] = {}
+    for path, file_spans in spans.items():
+        if not path.endswith(".rs"):
+            continue
+        around: list[Span] = []
+        for s in sorted(file_spans, key=lambda s: (s.lo, -s.hi)):
+            around = [o for o in around if o.hi >= s.hi]
+            for o in around:
+                if (o.lo, o.hi) != (s.lo, s.hi):
+                    out.setdefault(o.id, []).append(s.name)
+            around.append(s)
+    return out
+
+
+# Rust's comments, strings and characters. One left open runs to the end of the file, so that no text
+# makes the search start over at each of its quotes.
+_RUST_TEXT = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)"""
+    r"""|\b(?:b|c)?r(?P<h>\#*)".*?(?:"(?P=h)|\Z)"""
+    r"""|"(?:\\.|[^"\\])*"?|'(?:\\.[^'\n]*|[^\\'\n])'""", re.S)
+
+
+def _rust_function(masked: str, name: str, lo: int = 0, hi: int | None = None) -> tuple[int, int] | None:
+    """Where `masked` (Rust, its comments and strings blanked) defines the function `name`: from its
+    `fn` to the end of its body. None unless it does so exactly once."""
+    at = [m.start() for m in re.finditer(rf"\bfn\s+(?:r#)?{re.escape(name.removeprefix('r#'))}(?!\w)", masked[lo:hi])]
+    if len(at) != 1:
+        return None
+    start, depth, body = lo + at[0], 0, False
+    for m in re.compile(r"[][(){};]").finditer(masked, start, len(masked) if hi is None else hi):
+        c = m.group()
+        if c == ";":
+            if not depth:
+                return None  # a declaration with no body
+        elif c in "([{":
+            body = body or (c == "{" and not depth)
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0:
+                return None
+            if body and not depth:
+                return start, m.end()
+    return None
+
+
+def _rust_parts(text: str, outer: str, inner: Iterable[str]) -> tuple[str, dict[str, tuple[str, int, int]]] | None:
+    """The function `outer` of a Rust file: its text (from the end of what precedes it, so with its
+    attributes and `pub`, and with what else its first and last lines hold) with the functions `inner`
+    cut out, each one's name left in its place (two that swap places change `outer`), and each one's
+    text, first and last line.
+    None when one of them isn't found exactly once."""
+    comments = [m.group() for m in _RUST_TEXT.finditer(text) if m.group().startswith("/*")]
+    if any("/*" in c[2:] for c in comments):
+        return None  # nested comments: their end isn't found here
+    masked = _RUST_TEXT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    where = _rust_function(masked, outer)
+    if where is None:
+        return None
+    cuts, parts = [], {}
+    for name in inner:
+        cut = _rust_function(masked, name, *where)
+        if cut is None:
+            return None
+        cuts.append((*cut, name))
+        parts[name] = (text[slice(*cut)], text.count("\n", 0, cut[0]) + 1, text.count("\n", 0, cut[1]) + 1)
+    begin, depth = where[0], 0
+    while begin and (depth or masked[begin - 1] not in "{};"):  # a brace in an attribute ends no item
+        begin -= 1
+        depth += {"]": 1, "[": -1}.get(masked[begin], 0)
+    first = begin + len(text[begin:]) - len(text[begin:].lstrip())
+    begin = min(begin, text.rfind("\n", 0, first) + 1)
+    end = text.find("\n", where[1])
+    rest, at = [], begin
+    for lo, hi, name in sorted(cuts):
+        if lo < at:
+            return None
+        rest += [text[at:lo], name]
+        at = hi
+    return "\0".join([*rest, text[at:] if end < 0 else text[at:end]]), parts
+
+
+def _changed_inside(graph, hits: dict[tuple[int, int], list[Span]], file_spans: list[Span],
+                    new: str | None, old: str | None, dropped: set[tuple[Span, Span]]) -> dict[tuple[int, int], list[Span]]:
+    """`hits` (changed lines -> the functions they touch) without each Rust function that only holds the
+    one they are in: a registration function every test runs is not changed by an edit to a function
+    written inside it (`cypher_fn!(.., fn labels(..) { .. })`).
+
+    The graph's lines may be either side's, and the changed lines are the new side's only, so neither
+    says which function an edit is in. The two texts do: the enclosing function is left out when its
+    text is the same on both sides with its inner functions cut out, and the changed lines are, in the
+    new text, within one inner function whose text changed: that one is what they touch. An inner
+    function no recorded test ran is not cut out: the coverage may be older than its node, and then the
+    tests that ran it are credited to the enclosing function. So may some tests' coverage only: each
+    enclosing function left out goes in `dropped`, with the inner one, for those tests to be selected.
+
+    One flagged as run once per process, or as setup tests share, is never left out: the flag may be
+    from before the inner function had a node, and its own."""
+    if new is None or old is None:
+        return hits
+    out = dict(hits)
+    for outer in {s.id: s for hit in hits.values() for s in hit}.values():
+        inside = [s for s in file_spans if _nested(s, (outer,))]
+        inside = [s for s in inside if not _nested(s, inside)]
+        if not inside or graph.ro_query(
+                "MATCH (f:Entity {id: $id}) WHERE f._order_dependent = true OR f._order_scope IS NOT NULL RETURN 1",
+                {"id": outer.id}).result_set:
+            continue
+        ran = {r[0] for r in graph.ro_query(f"UNWIND $ids AS id MATCH ()-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                            "RETURN DISTINCT f.id", {"ids": [s.id for s in inside]}).result_set}
+        by_name = {s.name: s for s in inside if s.id in ran}
+        was, now = (_rust_parts(text, outer.name, by_name) for text in (old, new))
+        if was is None or now is None or was[0] != now[0]:
+            continue
+        for (lo, hi), hit in out.items():
+            found = [by_name[name] for name, (text, first, last) in now[1].items()
+                     if first <= lo and hi <= last and text != was[1][name][0]]
+            if len(found) == 1 and any(s.id == outer.id for s in hit):
+                out[(lo, hi)] = [s for s in hit if s.id not in (outer.id, found[0].id)] + found
+                dropped.add((outer, found[0]))
+    return out
 
 
 def _guessed_test_ids(span: Span, file_spans: Iterable[Span]) -> list[str]:
@@ -829,9 +970,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         _update_project_tests(graph, project, "_unrecorded_children", unrecorded,
                               {r for r in coverage if _PARAMS.sub("", r) not in skipped_all})
     known, known_secs, was_skipped, old_cases, old_failed, old_late = {}, {}, set(), {}, {}, {}
-    for n, tids, secs, skip, kept, was_failed, fcases, late in graph.ro_query(
+    old_failed_ids: dict[str, set[str]] = {}
+    for n, tids, secs, skip, kept, was_failed, fcases, late, fids in graph.ro_query(
             "UNWIND $ids AS id MATCH (t:Entity {id: id}) RETURN t.id, t.test_ids, t.test_secs, t.last_skipped, t._cases, "
-            "t.last_failed, t._failed_cases, t._skipped_cases", {"ids": list(ids_of) + list(ran_only)}).result_set:
+            "t.last_failed, t._failed_cases, t._skipped_cases, t._failed_ids",
+            {"ids": list(ids_of) + list(ran_only)}).result_set:
         known[n], known_secs[n] = tids, secs
         if skip:
             was_skipped.add(n)
@@ -841,6 +984,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             old_late[n] = set(late)
         if was_failed:  # the cases that failed (all of them when the test failed whole)
             old_failed[n] = set(fcases or kept or ())
+            old_failed_ids[n] = set(failing_ids(tids, fids))
 
     disabled = _disabled_tests(graph, [n for n, rids in ids_of.items() if rids & skipped_ids])
 
@@ -936,7 +1080,23 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         if failed_cases.get(n, set()) is not None:
             failed_cases[n] = (failed_cases.get(n) or set()) | left
             failing.add(n)
+    # Each runner id keeps its own outcome: one that ran now failed or passed now; one that didn't
+    # run (a sibling class of an inherited test not in this run, or skipped) failed if it last did --
+    # not a test now disabled outright, which runs nowhere.
+    failed_by_id: dict[str, list[str] | None] = {}
+    for n in ids_of:
+        ids_now = ids_of[n] | set(known.get(n) or ())  # (a sibling that failed before its coverage began has none)
+        ran_now = (ids_of[n] | (ran_ids & ids_now)) - skipped_ids
+        fids = (ids_now & failed_ids) | (set() if n in disabled else old_failed_ids.get(n, set()) - ran_now)
+        if fids:
+            failing.add(n)
+        elif n in failing:  # a case that failed before, of its one id -- if the runner still lists that id
+            fids = old_failed_ids.get(n, set()) & ids_now
+            if not fids:
+                failing.discard(n)
+        failed_by_id[n] = sorted(fids) if n in failing else None
     rows = [{"id": n, "test_ids": sorted(ids_of[n] | set(known.get(n) or ())), "failed": n in failing,
+             "failed_ids": failed_by_id[n],
              "skipped": whole_skipped(n), "cases": case_list.get(n),
              "failed_cases": sorted(failed_cases[n]) if n in failing and failed_cases.get(n) else None,
              "late": late_cases.get(n)}
@@ -960,6 +1120,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         stale = [i for (i,) in graph.ro_query(
             "MATCH (n:Entity) WHERE n._import_time = true RETURN n.id").result_set
             if in_project(i, project) and i not in keep]
+    holders = _holders(spans)
+    # an edge that stays, or is rebuilt from what it was, says what it said before (read here: the writer
+    # deletes the ones to rebuild)
+    kept_inner = {(t, f): inner for t, f, inner in _rows(
+        graph, f"UNWIND $ids AS id MATCH (t:Entity)-[c:{COVERS}]->(f:Entity {{id: id}}) RETURN t.id, f.id, c._inner",
+        sorted(holders) if len(replaced) < len(ids_of) else [], 100) if t in ids_of and t not in replaced}
     with _Writer(graph) as writer:
         for chunk in _chunks(stale):  # two runs in different orders flagged it too: the flag stays
             writer.put("UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._import_time "
@@ -973,7 +1139,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
                        "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases, "
-                       "t._skipped_cases = r.late", {"rows": chunk})
+                       "t._skipped_cases = r.late, t._failed_ids = r.failed_ids", {"rows": chunk})
         for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         for chunk in _chunks(uncased):
@@ -984,6 +1150,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         # it has cases, whose edges were deleted to be rebuilt.
         fresh_ids = replaced | set(rebuilt)
         owners = _Owners(spans, modules)
+        marks: list = []
         batch: dict = {True: [], False: [], "cases": []}
 
         def flush(key, query, every=False):
@@ -1019,15 +1186,29 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                 batch[node_id in fresh_ids].extend([node_id, f] for f in sorted(ran))
             covered |= ran
             pairs += len(ran)
+            for f in ran & holders.keys():
+                if inner := kept_inner.get((node_id, f), holders[f]):
+                    marks.append([node_id, f, inner])
             flush(True, _ADD_COVERS[True])
             flush(False, _ADD_COVERS[False])
             flush("cases", _ADD_CASE_COVERS)
         flush(True, _ADD_COVERS[True], True)
         flush(False, _ADD_COVERS[False], True)
         flush("cases", _ADD_CASE_COVERS, True)
+        for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
+            writer.put(SET_INNER, {"pairs": chunk})
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
+    # ... and the outcome of each id of it that ran (not of a test whose failures are kept by case)
+    outcomes = []
+    for n, rids in ran_only.items():
+        if (n in old_failed_ids or rids & failed_ids) and not old_failed.get(n):
+            fids = (old_failed_ids.get(n, set()) - rids) | (rids & failed_ids)
+            outcomes.append({"id": n, "failed": bool(fids), "failed_ids": sorted(fids) or None})
+    for chunk in _chunks(outcomes):
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) WHERE t.is_test = true "
+                      "SET t.last_failed = r.failed, t._failed_ids = r.failed_ids", {"rows": chunk})
     report.nodes, report.edges, report.everywhere = len(rows), pairs, len(shared)
     _stamp_body_hashes(graph, set(ids_of) | covered | set(shared))
     # no longer waiting: `_lost_tests` goes, and the `is_test = false` that kept it in the snapshot
@@ -1061,6 +1242,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
 # its skip says nothing of what the recording missed
 _DISABLING_DECORATORS = {"pytest.mark.skip", "mark.skip", "unittest.skip"}  # (a bare `skip` may be an alias of anything)
 _DISABLING_ANNOTATIONS = {"Disabled", "Ignore", "org.junit.jupiter.api.Disabled", "org.junit.Ignore"}
+
+
+def _disabling(annotations) -> bool:
+    """Whether a JVM method's or class's annotations disable it outright (`@Disabled`, `@Ignore`)."""
+    return any(str(a).lstrip("@") in _DISABLING_ANNOTATIONS for a in annotations or ())
 
 
 def _disabled_tests(graph, ids: list[str]) -> set[str]:
@@ -1125,7 +1311,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
     for chunk in _chunks([nid for nid, _ in stale]):
         _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) OPTIONAL MATCH (n)-[c:{COVERS}]->() "
                       f"DELETE c REMOVE n.is_test, n.test_ids, n.test_secs, n.last_failed, n.last_skipped, n._cases, "
-                      f"n._failed_cases, n._skipped_cases SET n.is_test = {_KEEP_IN_SNAPSHOT}",
+                      f"n._failed_cases, n._skipped_cases, n._failed_ids SET n.is_test = {_KEEP_IN_SNAPSHOT}",
                {"ids": chunk})
     rep.unmarked = sorted(r for _, tids in stale for r in tids or ())
     # a listed test with no node runs on every change (unknown_tests); with the whole list, one it no
@@ -1234,6 +1420,115 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
     with `-E`, by another Python...). What they run there is unknown, so `tests-for` selects each
     on every change until a recording measures it whole."""
     return _project_tests(graph, project, "_unrecorded_children")
+
+
+NEVER_LISTED = "never recorded (no runner lists it)"
+
+
+def never_listed_tests(graph, project: str | None = None) -> list[str]:
+    """The runner ids of the test classes the graph knows that the last whole recording's runners
+    did not list (`update_never_listed_tests`): a test project no runner covers (an `exclude` glob
+    that caught it, a folder no runner is rooted at). No coverage of theirs is stored, so no change
+    can be traced to them: `tests-for` selects each on every change (NEVER_LISTED) until a runner
+    lists it."""
+    return _project_tests(graph, project, "_never_listed_tests")
+
+
+def _class_lang(path: str) -> str | None:
+    """The language family of a class-based test file: one runner lists a family's tests (a JUnit
+    runner Java's and Kotlin's alike)."""
+    return "jvm" if path.endswith(JVM_SOURCES) else ".cs" if path.endswith(_CLASS_LEVEL) else None
+
+
+def _subtypes(graph, ids: Iterable[str], depth: int = 8) -> set[str]:
+    """The types extending or implementing any of `ids`, up to `depth` levels -- interfaces too, which
+    pass a default test on to the classes implementing them: walked a level at a time, each type
+    once (see _supertypes)."""
+    seen: set[str] = set()
+    frontier = set(ids)
+    for _ in range(depth):
+        nxt = {s for (s,) in _rows(graph, "UNWIND $ids AS id MATCH (k)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
+                                          "WHERE k:Class OR k:Record OR k:Interface RETURN DISTINCT k.id", sorted(frontier))
+               if s} - seen
+        if not nxt:
+            break
+        seen |= nxt
+        frontier = nxt
+    return seen
+
+
+def class_test_ids(graph, project: str | None = None) -> dict[str, list[str]]:
+    """{class node id: runner ids} for every concrete test class of the class-based languages
+    (CLASS_SOURCES) the graph knows: a class or record, not abstract, with a test method of its own
+    or inherited (`_jvm_test_annotated`, not disabled). Its ids are the ones its language's runner
+    lists: `path::Outer::Inner` for C#, a method's `path::Class::method` for the JVM's (see
+    jvm_test_ids). A class defined in several files (C# `partial`) has an id per file."""
+    tests: dict[str, set[str]] = defaultdict(set)  # declaring type -> its test methods' names
+    # a method disabled itself (`@Disabled`) runs nowhere; a class's mark is checked on the class a
+    # test runs under, below (JUnit doesn't inherit it: an enabled subclass of a disabled base runs)
+    for mid, kid, name, ann in graph.ro_query(
+            "MATCH (k)-[:HAS_METHOD]->(m) WHERE m.annotations IS NOT NULL AND (k:Class OR k:Record OR k:Interface) "
+            "RETURN m.id, k.id, m.name, m.annotations").result_set:
+        if _jvm_test_annotated(ann) and in_project(mid, project) and not _disabling(ann):
+            tests[kid].add(name)
+    if not tests:
+        return {}
+    classes = set(tests) | _subtypes(graph, tests)
+    supers = _supertypes(graph, sorted(classes))
+    out: dict[str, set[str]] = defaultdict(set)
+    for kid, path, chain, ann in _rows(
+            graph, "UNWIND $ids AS id MATCH (k:Entity {id: id}) WHERE (k:Class OR k:Record) "
+                   "AND NOT coalesce(k.is_abstract, false) MATCH p = (top)-[:HAS_NESTED_TYPE*0..6]->(k) "
+                   "WHERE NOT ()-[:HAS_NESTED_TYPE]->(top) MATCH " + _FILE_OF_TOP + " "
+                   "RETURN DISTINCT k.id, coalesce(f.path, f.file_path), [n IN nodes(p) | n.name], k.annotations",
+            sorted(classes)):
+        if not (path and path.endswith(CLASS_SOURCES) and in_project(kid, project)) or _disabling(ann):
+            continue
+        names = set(tests.get(kid, ())).union(*(tests.get(s, ()) for s in supers.get(kid, ())))
+        out[kid].update(_test_id(path, chain, n) for n in names)
+    return {k: sorted(v) for k, v in out.items() if v}
+
+
+def _class_key(rid: str) -> str:
+    """The class a class-based test's runner id names: a C# id is its class's, a JVM id its method's."""
+    return rid if _class_lang(rid.split("::", 1)[0]) == ".cs" else rid.rsplit("::", 1)[0]
+
+
+def unlisted_class_tests(graph, listed: Iterable[str], project: str | None = None) -> list[str]:
+    """The runner ids of the concrete test classes (`class_test_ids`) no id of which `listed` (every
+    runner's whole list) has -- a C# class by its id, a JVM class by any of its methods' -- in the
+    languages `listed` has a test of: a repository with no runner for a language gets none of it."""
+    listed_classes: set[str] = set()
+    langs: set[str] = set()
+    for rid in listed:
+        rid = _PARAMS.sub("", rid)
+        where = rid.split("::", 1)[0]
+        lang = _class_lang(where)
+        if lang is None:
+            continue
+        langs.add(lang)
+        listed_classes.add(_class_key(rid))
+    if not langs:
+        return []
+    out: set[str] = set()
+    for ids in class_test_ids(graph, project).values():
+        if _class_lang(ids[0].split("::", 1)[0]) not in langs:
+            continue
+        if not {_class_key(i) for i in ids} & listed_classes:  # (a partial class one file of which the runner names is listed)
+            out.update(ids)
+    return sorted(out)
+
+
+def update_never_listed_tests(graph, listed: Iterable[str], project: str | None = None) -> list[str]:
+    """After a recording whose `listed` is every runner's whole list: keep `never_listed_tests`, the
+    concrete test classes the graph knows and no runner listed (`unlisted_class_tests`), in place of
+    those before. Returns them."""
+    found = unlisted_class_tests(graph, listed, project)
+    ids = _project_ids(graph, project)
+    if ids and set(found) != set(never_listed_tests(graph, project)):
+        _write(graph, "UNWIND $ids AS id MATCH (p:Project {id: id}) SET p._never_listed_tests = $tests",
+               {"ids": ids, "tests": found or None})
+    return found
 
 
 def untested_files(graph, project: str | None = None) -> set[str]:
@@ -1492,6 +1787,9 @@ def _go_module(repo_root: str) -> str:
     return ""
 
 
+_MAPPED_ROOT = re.compile(r"^[/\\]_\d*[/\\]")  # `/_/src/A.cs`, `/_1/...`: PathMap's deterministic roots
+
+
 class _RepoPaths:
     """Coverage tools name files absolutely, relative to where they ran, or (Go) by import path:
     each name becomes the repo-relative path the graph uses, or None for a file outside the repo
@@ -1511,9 +1809,15 @@ class _RepoPaths:
     def _rel(self, name: str, bases: tuple[str, ...]) -> str | None:
         if self.module and name.startswith(self.module + "/"):
             return name[len(self.module) + 1:]
+        mapped = _MAPPED_ROOT.match(name)
+        if mapped:  # a deterministic build's path (.NET's `/_/`): the rest is from the checkout's root
+            real = os.path.realpath(os.path.join(self.root, name[mapped.end():]))
+            if real.startswith(self.root + os.sep) and os.path.exists(real):
+                return os.path.relpath(real, self.root).replace(os.sep, "/")
         if os.path.isabs(name):
             cands = [name]
         else:  # relative: to one of the report's own source roots, else to the repo
+            bases = tuple(os.path.join(self.root, b[m.end():]) if (m := _MAPPED_ROOT.match(b)) else b for b in bases)
             cands = [os.path.join(b if os.path.isabs(b) else os.path.join(self.root, b), name) for b in bases]
             cands.append(os.path.join(self.root, name))
         for c in cands:
@@ -1527,13 +1831,16 @@ def _sniff(text: str) -> str:
     head = text.lstrip()[:4096]
     if head.startswith("mode:"):
         return "go"
+    if head.lstrip("\ufeff").startswith("<") and "<results" in head and "<coverage" not in head:
+        return "msxml"  # Microsoft's XML coverage format: `dotnet-coverage merge -f xml`
     if head.startswith("<?xml") or "<coverage" in head:
         return "cobertura"
     if re.search(r"^(TN|SF):", head, re.M):
         return "lcov"
     if head.startswith("{") and ('"statementMap"' in head or head.rstrip() == "{}"):
         return "istanbul"
-    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, istanbul JSON or a Go coverprofile)")
+    raise ValueError("unrecognized coverage file (expected LCOV, Cobertura XML, Microsoft's XML coverage, "
+                     "istanbul JSON or a Go coverprofile)")
 
 
 def istanbul_lines(data: dict, paths: _RepoPaths) -> dict[str, set[int]]:
@@ -1655,13 +1962,24 @@ def _span(loc: dict, decl: dict | None = None) -> tuple[tuple[int, float], tuple
 
 
 def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
-    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), istanbul JSON
-    or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
+    """One test's coverage file -- LCOV (`DA:` lines), Cobertura XML (`<line hits>`), Microsoft's XML
+    coverage (`<range covered>`), istanbul JSON or a Go coverprofile, told apart by content -- as {repo-relative path: executed lines}. Files
     outside the repository are dropped; a Go block counts every line it spans."""
     with open(path, encoding="utf-8", errors="replace") as fh:
+        head = fh.read(4096)
+        while head and not head.strip():  # leading blank space: the format shows after it
+            more = fh.read(4096)
+            if not more:
+                break
+            head = more
+        kind = _sniff(head + fh.read(4096))
+        if kind == "cobertura":  # streamed: one .NET report runs to tens of MB
+            return _cobertura_lines(path, paths)
+        if kind == "msxml":
+            return _msxml_lines(path, paths)
+        fh.seek(0)
         text = fh.read()
     out: dict[str, set[int]] = defaultdict(set)
-    kind = _sniff(text)
     if kind == "istanbul":
         return istanbul_lines(json.loads(text), paths)
     if kind == "go":
@@ -1685,21 +2003,73 @@ def read_coverage_file(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
                         pass
             elif line.startswith("end_of_record"):
                 rel = None
-    else:
-        import xml.etree.ElementTree as ET
+    return {k: v for k, v in out.items() if v}
 
-        tree = ET.fromstring(text)
-        bases = tuple((s.text or "").strip() for s in tree.iter("source") if (s.text or "").strip())
-        for cls in tree.iter("class"):
-            rel = paths.rel(cls.get("filename") or "", bases)
-            if not rel:
+
+def _cobertura_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """A Cobertura report's executed lines by repo-relative path, read as a stream: each `<class>` is
+    dropped once read, so a report of any size takes little memory."""
+    import xml.etree.ElementTree as ET
+
+    out: dict[str, set[int]] = defaultdict(set)
+    bases: list[str] = []
+    for _, el in ET.iterparse(path, events=("end",)):
+        if el.tag == "source":
+            if (el.text or "").strip():
+                bases.append(el.text.strip())
+        elif el.tag == "class":
+            rel = paths.rel(el.get("filename") or "", tuple(bases))
+            if rel:
+                for ln in el.iter("line"):
+                    try:
+                        if int(ln.get("hits") or 0) > 0:
+                            out[rel].add(int(ln.get("number")))
+                    except ValueError:  # a malformed <line>: skip it, the class's other lines still count
+                        pass
+            el.clear()
+        elif el.tag == "package":
+            el.clear()
+    return {k: v for k, v in out.items() if v}
+
+
+_MSXML_TAG = re.compile(r"<(range|source_file|module)\b([^>]*)>")
+_XML_ATTR = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _msxml_lines(path: str, paths: _RepoPaths) -> dict[str, set[int]]:
+    """Executed lines in Microsoft's XML coverage format (`dotnet-coverage merge -f xml`, what
+    Visual Studio exports), by repo-relative path. Each `<module>` holds its functions' `<range>`s
+    (`source_id`, `start_line`..`end_line`, `covered` yes / partial / no) and then its
+    `<source_file id path>` table. Only those three elements matter, so they are scanned for rather
+    than parsed as a tree: a .NET report runs to tens of MB, and a tree takes several times longer."""
+    import html
+
+    with open(path, encoding="utf-8-sig", errors="replace") as fh:
+        text = fh.read()
+    out: dict[str, set[int]] = defaultdict(set)
+    hit: dict[str, set[int]] = defaultdict(set)  # this module's source id -> executed lines
+    for m in _MSXML_TAG.finditer(text):
+        tag, attrs = m.group(1), m.group(2)
+        if tag == "range":
+            if 'covered="no"' in attrs:
                 continue
-            for ln in cls.iter("line"):
-                try:
-                    if int(ln.get("hits") or 0) > 0:
-                        out[rel].add(int(ln.get("number")))
-                except ValueError:  # a malformed <line>: skip it, the class's other lines still count
-                    pass
+            a = dict(_XML_ATTR.findall(attrs))
+            if a.get("covered") not in ("yes", "partial"):
+                continue
+            try:
+                lo, hi = int(a["start_line"]), int(a["end_line"])
+            except (KeyError, ValueError):  # a malformed range: the function's others still count
+                continue
+            if 0 < lo <= hi < lo + 100_000:  # one statement's lines; never a span no source has
+                hit[a.get("source_id", "")].update(range(lo, hi + 1))
+        elif tag == "source_file":
+            a = dict(_XML_ATTR.findall(attrs))
+            lines = hit.pop(a.get("id", ""), None)
+            rel = paths.rel(html.unescape(a.get("path", ""))) if lines else None
+            if rel:
+                out[rel] |= lines
+        else:  # a new module: its source ids start over
+            hit.clear()
     return {k: v for k, v in out.items() if v}
 
 
@@ -1965,6 +2335,7 @@ class Selection:
     unlisted_tests: list[str] = field(default_factory=list)  # runner-listed tests with no graph function
     removed_tests: dict[str, list[str]] = field(default_factory=dict)  # runner id -> functions it ran
     not_listed: list[str] = field(default_factory=list)  # selected ids the runner's list does not have
+    stale_files: list[str] = field(default_factory=list)  # changed files the graph has an unknown version of
     # a test some parameter cases of which are selected (by their ids) -> the ids of every case of it
     # the recording measured: the others (new, skipped then, an id that changes) run too
     measured_cases: dict[str, list[str]] = field(default_factory=dict)
@@ -2272,7 +2643,8 @@ _ENCODING = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")  # PEP 263: rea
 BUILD_CONSTRAINTS = (0, 0)
 
 
-def inert_lines(path: str, text: str | None) -> set[int] | None:
+@lru_cache(maxsize=64)  # asked for each changed range of a file
+def inert_lines(path: str, text: str | None) -> frozenset[int] | None:
     """Lines of a file that cannot change what a test does: blank lines, comments (not Go
     or Cython directives), Python and Cython docstrings, lint suppressions. None without the text."""
     if text is None:
@@ -2286,7 +2658,7 @@ def inert_lines(path: str, text: str | None) -> set[int] | None:
     if path.endswith((".py", ".pyx", ".pxd")):
         code |= {k + 1 for k, ln in enumerate(lines[:2]) if _ENCODING.match(ln)}
     out = {k for k in range(1, len(lines) + 1) if k not in code}
-    return out | _docstring_lines(path, text) | _lint_lines(path, lines)
+    return frozenset(out | _docstring_lines(path, text) | _lint_lines(path, lines))
 
 
 def _encoding(text: str) -> str | None:
@@ -3809,7 +4181,8 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
                          file_spans: list[Span], decls: list[Span], source_root, project: str | None,
                          all_decls: dict[str, list[Span]] | None = None, old_root=None,
                          modules: dict[str, str] | None = None,
-                         all_spans: dict[str, list[Span]] | None = None) -> list[tuple[int, int]]:
+                         all_spans: dict[str, list[Span]] | None = None,
+                         changed_ids: Iterable[str] = ()) -> list[tuple[int, int]]:
     """The changed lines outside every function that lie in value declarations which run nothing
     (see _inert_value): the tests of the functions that read what they declare are selected -- and
     of those that read a declaration whose value names one of them (`LIMIT = BASE * 3`), however
@@ -3817,7 +4190,8 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
     declaration on a line counts (`int A = 1, B = 2;`). Its old value must be inert too (`= register()`
     turned `= 0` stops a side effect), and so must every value computed from it: otherwise its lines
     are returned as well, and the file's own rules run on top of the readers. Without the old side
-    (`old_root`), only the new side is checked: what the old value did, nothing tells."""
+    (`old_root`), only the new side is checked: what the old value did, nothing tells. `changed_ids`: the
+    declarations known to have changed (_on_new_side), whatever lines they have now."""
     text = _read(source_root, path)
     if not decls or text is None:
         return ranges
@@ -3838,6 +4212,7 @@ def _select_declarations(graph, sel: "Selection", path: str, ranges: list[tuple[
     # every declaration a change touches: its readers run, inert or not (javac inlines `6 / 2` too)
     touched = {d.id: d for lo, hi in ranges for d in decls if d.lo <= hi and d.hi >= lo
                and not any(s.lo <= d.lo <= s.hi for s in file_spans)}
+    touched.update((d.id, d) for d in decls if d.id in changed_ids)
     for lo, hi in ranges:
         if old_lines is not None and not _old_side_inert(old_lines, lines, lo, hi):
             rest.append((lo, hi))  # what it replaced or deleted ran code: the file's rules
@@ -3954,10 +4329,106 @@ def _dependent_names(d: Span, all_decls: dict[str, list[Span]], source_root,
     return names, impure
 
 
+_NOWHERE = 10**9  # more than a file's lines
+
+
+def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]],
+                 decls: dict[str, list[Span]], repo: str, sides, source_root, old_root) -> tuple[set[str], set[str], set[str]]:
+    """Give the `spans` and `decls` of the changed files the lines they have on the diff's new side, which
+    the changed lines and the text read from `source_root` are of: the graph has those of its last sync,
+    so an uncommitted edit shifts every function below it (as impact._as_synced says, which turns the
+    diff's lines into the graph's instead).
+
+    Returns the ids of those the diff changed (their code, not only a comment or a docstring): lines
+    removed from a function's end are on none of its lines there. Then those of them with no sure
+    place there (a function deleted, renamed, its header rewritten). Then the files the graph holds a
+    version of that isn't known (they had uncommitted edits at the sync, the sync recorded no commit,
+    or this clone lacks it) and isn't the new side: their lines are left as the graph has them, and any
+    of their code may have changed. A graph that holds the new side keeps its lines, and a change to a
+    function's code there is found by them too (a deleted last line, beside a comment, is on none)."""
+    from auryn.core import impact
+
+    projects = impact._projects(graph)
+    asked, renamed = impact._hunks(sides.diff), impact._old_paths(sides.diff)
+    files = {}
+    # (also a file where only comments changed: what is read at a constant's lines must be its own)
+    for path in {*changed, *asked}:
+        owners = {impact._project_of(s.id, projects) for s in (*spans.get(path, ()), *decls.get(path, ()))}
+        if owners and changed.get(path) != [impact._FULL_SPAN]:
+            files[path] = (path, owners)
+    touched: set[str] = set()
+    unplaced: set[str] = set()
+    unknown: set[str] = set()
+    for path, pid, known, from_old, from_new in impact._since_sync(files, projects, repo, sides):
+        text, old_text = _read(source_root, path) or "", _read(old_root, renamed.get(path, path)) or ""
+        lines = text.split("\n")
+        if not known:
+            mine = [d for d in decls.get(path, ()) if impact._project_of(d.id, projects) == pid]
+            if not (impact._in_place(graph, path, pid, projects, lines) and all(_declared_on(d, lines) for d in mine)):
+                if path in changed:
+                    unknown.add(path)  # its lines stay the graph's: select_tests counts all of them as changed
+                else:  # only comments changed: nothing to select, but a constant is read where it is now
+                    decls[path] = [_redeclared(d, lines) if d in mine else d for d in decls.get(path, ())]
+                continue
+            from_new = []  # its symbols are where the graph has them: it holds the new side
+        hunks = asked.get(path, [])
+        # (holding the new side, the graph's lines need no moving: its functions and constants will do)
+        starts = ({s["lo"] for s in impact._file_symbols(graph, path)} if from_new else {s.lo for s in spans.get(path, ())}
+                  ) | {d.lo for d in decls.get(path, ())}
+        # no hunks to the new side: the graph holds it, and the old side is the diff's own hunks back
+        old = impact._Side(old_text.split("\n"), from_old if from_new else [h.reversed() for h in hunks], path, starts)
+        new = impact._Side(lines, from_new, path, starts)
+        changes = impact._translate(hunks, old, new, (inert_lines(path, old_text), inert_lines(path, text)))
+        for of in (spans, decls):
+            moved = []
+            for s in of.get(path, ()):
+                if impact._project_of(s.id, projects) == pid:
+                    if any(impact._touches({"lo": s.lo, "hi": s.hi}, c) for c in changes):
+                        touched.add(s.id)
+                        if from_new and s.lo not in new.here:
+                            unplaced.add(s.id)
+                    if from_new:  # else its lines are already the new side's
+                        at = new.place(s.lo, s.hi)
+                        if not at and of is decls:
+                            at = _declared_at(s, lines, from_new)
+                        lo, hi = at or (s.lo - _NOWHERE, s.hi - _NOWHERE)  # on no line, but still one in another
+                        s = replace(s, lo=lo, hi=hi)
+                moved.append(s)
+            if moved:
+                of[path] = moved
+    return touched, unplaced, unknown
+
+
+def _declares(d: Span) -> re.Pattern:
+    """A line that declares the value `d` (`int LIMIT = 3;`, `A = 1, B = 2`)."""
+    return re.compile(rf"(?<![\w$]){re.escape(d.name)}\s*[=;,\[]")
+
+
+def _declared_at(d: Span, lines: list[str], hunks) -> tuple[int, int] | None:
+    """The line a hunk that rewrote the value declaration `d` has it on now."""
+    named = _declares(d)
+    return next(((i, i) for h in hunks if h.start <= d.lo < h.start + h.count
+                 for i in range(h.new_start, h.new_start + h.new_count) if named.search(lines[i - 1])), None)
+
+
+def _redeclared(d: Span, lines: list[str]) -> Span:
+    """`d` on the one line of `lines` that declares it, where that isn't the graph's line."""
+    if _declared_on(d, lines):
+        return d
+    named = _declares(d)
+    found = [i for i, line in enumerate(lines, 1) if named.search(line)]
+    return replace(d, lo=found[0], hi=found[0] + d.hi - d.lo) if len(found) == 1 else d
+
+
+def _declared_on(d: Span, lines: list[str]) -> bool:
+    """Whether `lines` still declare `d` on the line the graph has it on."""
+    return 0 < d.lo <= len(lines) and bool(_declares(d).search(lines[d.lo - 1]))
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
-                 cases: bool = False) -> Selection:
+                 cases: bool = False, repo: str | None = None, sides=None) -> Selection:
     """See the module docstring. `source_root`, the checkout the diff's new side is in (or a reader
     of it, see `_read`), lets a change
     to comments outside any function select nothing. `test_list`, the runner's own list of its tests
@@ -3975,7 +4446,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     those cases' ids (`path::test_x[a]`), not whole -- for a runner that will also run the cases the
     recording never measured: with the runner's list (`test_list`) they are added by id; else the
     caller hands `Selection.measured_cases` on (the selection plugin's `auryn_cases.txt`). Off, every
-    test is selected whole, as before."""
+    test is selected whole, as before.
+
+    `repo`, the folder the diff was taken in, and `sides`, what it asked for (impact.DiffSides): with
+    both, the graph's lines are moved to the diff's new side first (see _on_new_side)."""
     import fnmatch
 
     sel = Selection()
@@ -3995,6 +4469,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     spans = callable_spans(graph, project)
     modules = module_nodes(graph, project)
     decl_spans = declaration_spans(graph, project)
+    touched: set[str] = set()  # changed, by the graph's own lines
+    unplaced: set[str] = set()  # those of them with no sure line on the new side
+    on_a_line: set[str] = set()  # the functions a changed line of the new side is in
+    if repo and sides:
+        touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
+        sel.stale_files = sorted(unknown)
+        # which of their lines changed isn't known: all of them did, for every rule below (setup, a
+        # test's base class, code no test runs), each function as the graph has it
+        # (a Go file's build-constraints marker stays: its package's tests run too)
+        changed = {**changed, **{p: [r for r in changed[p] if r == BUILD_CONSTRAINTS]
+                                 + [(1, max([len((_read(source_root, p) or "").split("\n"))]
+                                            + [s.hi for s in (*spans.get(p, ()), *decl_spans.get(p, ()))]))]
+                                 for p in unknown}}
     measured_paths: set[str] | None = None
 
     def measured_set() -> set[str]:
@@ -4225,6 +4712,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if rid in listed.unresolved:
                     select_direct_tests([rid], f"{path} changed")
     changed_spans: dict[str, Span] = {}
+    dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
     # code no test reaches, in a file no coverage run measured: decided once every new test is
     # selected (a test file's new helper comes before its new tests, which run it already) --
     # (function id or None for the file's top-level code, its file, whether anything imports it)
@@ -4286,7 +4774,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             by_folder(path, _non_code_scope(path))
         if path in decl_spans and ranges and path.endswith(".java"):  # Java's rules, see _inert_value
             ranges = _select_declarations(graph, sel, path, ranges, file_spans or [], decl_spans[path],
-                                          source_root, project, decl_spans, old_root, modules, spans)
+                                          source_root, project, decl_spans, old_root, modules, spans, touched)
             if not ranges:
                 continue
         # a function new in a test module, a test or what only new tests use: its header (and,
@@ -4431,6 +4919,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # base commit's graph, a function below it has its old lines, which the new code now holds)
         hits = {(lo, hi): [s for s in file_spans if s.lo <= hi and s.hi >= lo]
                 if not own or not set(range(lo, hi + 1)) <= own else [] for lo, hi in ranges}
+        on_a_line.update(s.id for hit in hits.values() for s in hit)
+        if path.endswith(".rs"):
+            hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
@@ -4460,15 +4951,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                             "RETURN DISTINCT f.id", list(lost_fns))}
         sel.uncovered += sorted(f for f in lost_fns if f not in still)
     # a test whose last run failed runs again until it passes (with `cases`, the cases that failed)
-    for tid, tids, kept, failed_cases in graph.ro_query(
+    for tid, tids, kept, failed_cases, fids in graph.ro_query(
             "MATCH (t:Entity) WHERE t.is_test = true AND t.last_failed = true "
-            "RETURN t.id, t.test_ids, t._cases, t._failed_cases").result_set:
+            "RETURN t.id, t.test_ids, t._cases, t._failed_cases, t._failed_ids").result_set:
         if in_project(tid, project):
             if cases and kept and failed_cases and len(tids or ()) == 1:  # the failed cases, by id
                 case_lists[tids[0]] = list(kept)  # (one since removed names nothing the runner has)
                 sel.add([f"{tids[0]}[{c}]" for c in failed_cases], "failed last run")
-            else:
-                sel.add(tids, "failed last run")
+            else:  # the ids that failed, not an inherited test's every class
+                sel.add(failing_ids(tids, fids), "failed last run")
     # nor has one whose every case was skipped when recorded: what it tests never ran
     for tids in _marked(graph, project, "last_skipped"):
         sel.add(tids, "skipped when recorded")
@@ -4492,35 +4983,64 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                   if os.path.splitext(f)[1] in file_suffixes and source_root is not None
                   and _read(source_root, f) is None}
     sel.add([r for r in unknown if r.split("::", 1)[0] not in files_gone], "no node in the graph")
+    # nor has a test class no runner lists (a test project no runner covers): what it runs is unknown.
+    # Its runner id goes on even when the runner's list lacks it -- that runner leaves it out, which
+    # is the point: another job runs it (see _drop_unlisted)
+    # (not one whose file the change deletes: the exemption would keep it past the runner's list)
+    never = [r for r in never_listed_tests(graph, project) if live(r)]
+    never_files = {r.split("::", 1)[0] for r in never}
+    never_gone = {f for f in never_files if source_root is not None and _read(source_root, f) is None}
+    sel.add([r for r in never if r.split("::", 1)[0] not in never_gone], NEVER_LISTED)
     # nor has one that started a process whose coverage wasn't recorded: what it ran there is unknown
     sel.add([r for r in sorted({_PARAMS.sub("", r) for r in unrecorded_children(graph, project)}) if live(r)
              and not (listed is not None and r not in listed.id_set and _speaks_for(listed, r))],
             "starts processes whose coverage wasn't recorded")
+    changed_spans.update((s.id, s) for path in changed for s in spans.get(path, ()) if s.id in touched - on_a_line)
     sel.changed = sorted(changed_spans)
     if not changed_spans:
         return finish()
     ids = list(changed_spans)
     props = dict((r[0], (r[1], r[2])) for r in graph.ro_query(
         "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids", {"ids": ids}).result_set)
+    # what a changed Rust function holds (functions written in its macro calls) depends on it: a test may
+    # have run only one of those, the enclosing function having run before the test was measured (a
+    # registration at start-up)
+    held: dict[str, list[Span]] = defaultdict(list)  # inner function -> the changed ones around it
+    affected = dict(changed_spans)
+    for s in changed_spans.values():
+        for i in spans.get(s.path) or () if s.path.endswith(".rs") else ():
+            if _nested(i, (s,)):
+                held[i.id].append(s)
+                affected[i.id] = i
     # code that runs once per process: its coverage names only the first test to reach it
     for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
-                               "RETURN n.id", ids):
-        if changed_spans[fid].path not in sel.run_all:  # once per file, not per function
-            sel.run_all.append(changed_spans[fid].path)
+                               "RETURN n.id", list(affected)):
+        if affected[fid].path not in sel.run_all:  # once per file, not per function
+            sel.run_all.append(affected[fid].path)
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
-                               "RETURN n.id, n._order_scope", ids))
+                               "RETURN n.id, n._order_scope", list(affected)))
     if scoped:
         all_ids = [tid for tids in _marked(graph, project) for tid in tids]
         for fid, files in scoped.items():
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
-                    f"shares {changed_spans[fid].name}'s setup with the test that ran it first")
+                    f"shares {affected[fid].name}'s setup with the test that ran it first")
     covered: set[str] = set()
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
         covered.add(fid)
         sel.add(by_case(tids, kept, only), f"covers {changed_spans[fid].name}")
+    for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                                              "RETURN f.id, t.test_ids, t._cases, c._only", list(held)):
+        covered.update(s.id for s in held[fid])
+        if fid not in changed_spans:
+            sel.add(by_case(tids, kept, only), f"covers {affected[fid].name}, inside {held[fid][0].name}")
+    for outer, inner in sorted(dropped, key=lambda pair: (pair[0].id, pair[1].id)):
+        for tids, kept, only in graph.ro_query(
+                f"MATCH (t)-[c:{COVERS}]->(f:Entity {{id: $id}}) WHERE c._inner IS NULL OR NOT $name IN c._inner "
+                "RETURN t.test_ids, t._cases, c._only", {"id": outer.id, "name": inner.name}).result_set:
+            sel.add(by_case(tids, kept, only), f"covers {outer.name}, recorded before {inner.name} was measured apart")
     # a test whose coverage is taken per class (one server or fixture per class): an edit to any
     # of its methods changes that test
     in_test_class = dict(graph.ro_query(
@@ -4535,6 +5055,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for fid, s in changed_spans.items():
         is_test, test_ids = props.get(fid, (None, None))
         if is_test:
+            if fid in unplaced and not re.search(rf"(?<!\w){re.escape(s.name.rsplit('.', 1)[-1])}(?!\w)",
+                                                 _read(source_root, s.path) or s.name):
+                continue  # deleted or renamed
             select_direct_tests(test_ids, "changed test")
             if listed is not None:
                 select_direct_tests(listed.by_node.get(fid), "changed test")
@@ -4544,6 +5067,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not s.path.endswith(_CLASS_LEVEL):
                 continue
             # C#: a test class may be another's base, whose tests run this method too (below)
+        if fid in unplaced and not re.search(rf"(?<!\w){re.escape(s.name.rsplit('.', 1)[-1])}(?!\w)",
+                                             _read(source_root, s.path) or ""):
+            continue  # deleted or renamed: what is in its place now is a change to the file's own code, selected above
         if s.path.endswith(_CLASS_LEVEL) and _jvm_test_annotated(annotations.get(fid)):
             # a C# test method, its own class's or a base class's: the classes that run it, whatever
             # the coverage saw (a test filtered out where the recording ran may run in another job)
@@ -4816,7 +5342,8 @@ def _runnable(rid: str, listed: TestList | None) -> bool:
 def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
     """An id the runner's own list does not have (a test since renamed or deleted, a class the
     runner does not collect) is not passed on: the runner would refuse it. Only in the languages the
-    list speaks for; such ids are reported. A Python file selected as a whole (its tests' ids
+    list speaks for; such ids are reported. Not one selected because no runner lists it
+    (NEVER_LISTED): the runner of the job given the list leaves it out, another job runs it. A Python file selected as a whole (its tests' ids
     unclear, see _guessed_test_ids) stands for the tests the list has in it."""
     if listed is None:
         return sel
@@ -4827,7 +5354,8 @@ def _drop_unlisted(sel: Selection, listed: TestList | None) -> Selection:
             for why in sel.tests.pop(rid):
                 sel.add(sorted(listed.by_file[rid]), why)
             continue
-        if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where):
+        if rid not in known and _PARAMS.sub("", rid) not in known and listed.covers(where) \
+                and NEVER_LISTED not in sel.tests[rid]:  # no runner listing it is why it was selected
             sel.not_listed.append(rid)
             del sel.tests[rid]
     return sel

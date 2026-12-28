@@ -65,6 +65,13 @@ class RawCall:
     """Text of the registration call's first argument that is neither the handler object nor an inline
     function -- the gRPC service descriptor (`pkg.PaymentService.service`), an HTTP route, an event name.
     The seam reads the service/route out."""
+    arg_count: int | None = None  # how many arguments the call passes; None when a spread hides it
+    bound: tuple[str, str] | None = None
+    """What the called name -- the receiver, for `x.m()` -- is bound to inside the callable: a module's export,
+    or scopes.LOCAL for a parameter, a variable or a nested function. None: nothing there declares it, so the
+    module's own names (`RawFile.names`) decide. See scopes.py."""
+    receiver_rebound: bool = False
+    """`x` in `x.m()` is declared inside the callable's body (a callback's parameter): not the callable's own."""
 
 
 @dataclass
@@ -208,3 +215,16 @@ class RawFile:
     `createRoot(el).render(<App />)`). The Module is their CALLS source, as for Python's top-level code.
     Bodies of declared callables (function declarations, `const f = () => ...`, class members) are
     excluded -- they are their own callers."""
+    names: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """What each module-level name is bound to: a module's export (an import or a `require`), or scopes.LOCAL
+    for a value with no node of its own (`const run = wrap(f)`). Functions and classes have nodes: not here."""
+    default_exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """What its default export is or wraps, and the other modules' defaults it passes on
+    (scopes.FileScopes.default_exports)."""
+    is_script: bool = False  # no import/export/require (scopes.FileScopes): declares_globals, but for the suffix
+
+    @property
+    def declares_globals(self) -> bool:
+        """Whether its top-level names are global: a script, and not in a file that Node always reads as a module.
+        Read from the path when used: files with the same content share one cached RawFile."""
+        return self.is_script and not self.path.endswith((".mjs", ".cjs", ".mts", ".cts"))

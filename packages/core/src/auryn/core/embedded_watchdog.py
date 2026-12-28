@@ -258,6 +258,10 @@ def _read_pid(pidfile: str) -> int:
         return 0
 
 
+def _is_server_command(command: str) -> bool:
+        return "redis-server" in command or "valkey-server" in command
+
+
 def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
     """Stop the server; return its pid (0 if unknown). `command` is its command line as read when it
     was named: a fallback signal goes only to a process that still has it."""
@@ -266,7 +270,7 @@ def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
     if not command:  # not read while watching (named by the settings file only, or the owner died
         pid = pid or _read_pid(pidfile)  # at once): read now, while the server is up
         command = _command(pid)
-        if "redis-server" not in command:
+        if not _is_server_command(command):
             command = ""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:

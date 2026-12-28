@@ -10,6 +10,7 @@ source of truth); git_sync imports them back.
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "csharp"
@@ -38,6 +39,19 @@ def _deep_sync(*args, **kwargs):
     return roslyn_language_sync(*args, **kwargs)
 
 
+def _cache_tag() -> str:
+    """The parse cache's version: a bump means the parse changed (the cache's grammar is a dependency)."""
+    from auryn.ingestors.csharp.git_sync import _PARSE_CACHE_VERSION
+
+    return f"cache{_PARSE_CACHE_VERSION}"
+
+
+def _roslyn_tag() -> str:
+    from auryn.ingestors.csharp.roslyn import engine_tag
+
+    return engine_tag()
+
+
 register_git_language(
     GitLanguage(
         language=LANGUAGE,
@@ -45,5 +59,7 @@ register_git_language(
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
         deep_sync=_deep_sync,
+        parser_version=parser_version("auryn-csharp", "tree-sitter", "tree-sitter-c-sharp", tag=_cache_tag),
+        deep_parser_version=parser_version("auryn-csharp", tag=_roslyn_tag),
     )
 )

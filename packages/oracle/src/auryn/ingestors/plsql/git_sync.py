@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
+from auryn.core.parser_version import installed
 from auryn.core.git_source import GitRepoCache, cache_home, repos_cache_dir
 from auryn.core.graph_client import GraphWriter
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -93,7 +94,11 @@ def sync(
     repo = GitRepoCache(config.repo_uri, repos_cache_dir(cache_root))
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
-    return sync_at(writer, config, repo, target_sha, ref, cache_root)
+    # (core ingest checks the parser for its own syncs; this entry point is called directly too)
+    from auryn.core import parser_version
+
+    return parser_version.standalone(writer, "plsql", project_id(config.project_name, config.solution_name),
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root))
 
 
 def sync_at(
@@ -117,7 +122,7 @@ def sync_at(
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
     workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_plsql.v{_PARSE_CACHE_VERSION}-a{installed('auryn-oracle')}-c{installed('auryn-core')}-x{installed('auryn-plsql-accel')}-r{installed('antlr4-python3-runtime')}-s{installed('sqlglot')}"
 
     # Parse-and-cache every file (streaming: parsed files are cached and dropped, never
     # accumulated in one list), then resolve from the cache one entity at a time. This is
