@@ -157,7 +157,8 @@ alone decides, so a doc's status changes only when its path does. English and ve
   a library's functions.
 - A deep pass changes the graph without a changed path: it finds more of the libraries' functions, and C#'s
   and Lean's writes symbols of its own. So every doc is read once when it finishes, in every language: a
-  small cost next to the pass itself.
+  small cost next to the pass itself. The same goes for a parser upgrade, which reads a language again at
+  the same commit.
 - It writes only the edges and placeholders whose fingerprint changed: a sync with no relevant change
   writes none. On a graph with no docs it reads only that there are none.
 - Docs first or code first ends in the same graph: every run resolves each name against the code as it

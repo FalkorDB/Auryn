@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -396,7 +396,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "coverage", specifier = ">=7.4" },
     { name = "falkordb", specifier = ">=1.5.0" },
-    { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'embedded') or (sys_platform == 'linux' and extra == 'embedded')", specifier = ">=0.13.1" },
+    { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'embedded') or (sys_platform == 'linux' and extra == 'embedded')", specifier = ">=1.0.0" },
     { name = "flask", specifier = ">=3.1.3" },
     { name = "gitpython", specifier = ">=3.1.57" },
     { name = "mcp", specifier = ">=2.2" },
@@ -1480,7 +1480,7 @@ dev = [
     { name = "auryn-tcl", editable = "packages/tcl" },
     { name = "auryn-terraform", editable = "packages/terraform" },
     { name = "auryn-typescript", editable = "packages/typescript" },
-    { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or sys_platform == 'linux'", specifier = ">=0.13.1" },
+    { name = "falkordblite", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or sys_platform == 'linux'", specifier = ">=1.0.0" },
     { name = "pytest", specifier = ">=8.0,<9.2" },
     { name = "pytest-benchmark", specifier = ">=5.2.3" },
     { name = "pytest-cov", specifier = ">=5.0" },
@@ -1491,7 +1491,7 @@ dev = [
 
 [[package]]
 name = "falkordblite"
-version = "0.14.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "falkordb", extra = ["hiredis"] },
@@ -1499,20 +1499,20 @@ dependencies = [
     { name = "redis" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b6/df/5ec486824864bee31ea14459593119dcbf11ff1ee04c3305714ae58abf60/falkordblite-0.14.0.tar.gz", hash = "sha256:fbe8770650a237c9e9995dc36f8a19585047c2f54ad25c690a24dff913a267b0", size = 4907373, upload-time = "2026-12-16T19:39:40.872Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/76/cde4515a978a2f497d847368ed90ec83ae19c5e65e8feac5760f8f81e70f/falkordblite-1.0.0.tar.gz", hash = "sha256:a7ce57af3088136d96d0ed7355b163d1a7b5c3dc24512cc11473340ad9e8b25c", size = 5381419, upload-time = "2026-12-26T20:43:33.04Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/8d/ca44cd485f77daf0fd0a6781715dd234d9247630192ed5defdbc89e315a6/falkordblite-0.14.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:d54d5376aeabebcd80cdfbbbb9f670474398f73f4ec82f55d02eed4bbff28710", size = 24586974, upload-time = "2026-12-16T19:38:50.503Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/ac/2a119d32ae5efc03bb64a49cc53116a8e232a15dcad4b2f3a2c862f9f116/falkordblite-0.14.0-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:5d2cc6628c7bc2a4f174235510456bdd60d5bab70e38c4c1d54d80ed34420207", size = 39737284, upload-time = "2026-12-16T19:38:54.623Z" },
-    { url = "https://files.pythonhosted.org/packages/62/2c/e55d2b240ec7f5f0d62a61589416d67e2bdb7b320ce77059d7ccf9a65af7/falkordblite-0.14.0-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:853e757279c6bb5342bd77126445cdd8d7b2a32129f3be79c6e83d9a796e5e14", size = 41532240, upload-time = "2026-12-16T19:38:59.194Z" },
-    { url = "https://files.pythonhosted.org/packages/12/9b/3bb9e802befbb397d9ec2369353afa619e07c4cdf25e643e598089838470/falkordblite-0.14.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:edb2e14b8c833f3aa77d8fff02a69682582be5adedd02495ba8f0287131b29d4", size = 24586987, upload-time = "2026-12-16T19:39:03.03Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/91/bb14bca1946512506fc85408ff413b8e53cdf6fc7076068b4eef3699a0fd/falkordblite-0.14.0-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:3f9befca552335642fbf54929e3265b6e99b2bba46cd65a5924024f18c8a7eb1", size = 39737291, upload-time = "2026-12-16T19:39:07.255Z" },
-    { url = "https://files.pythonhosted.org/packages/e8/5f/d332d96f91e4923fd22eaf6ebcd395ad782f1919d7b95409b9cb86a64943/falkordblite-0.14.0-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:335da3c4099bc75554b2a360b67a8039f813cf4bb37fe5b7a32fcdf241510d5b", size = 41532243, upload-time = "2026-12-16T19:39:11.584Z" },
-    { url = "https://files.pythonhosted.org/packages/a4/fc/8a8624ebf955f40657e31b6374daac99ec5e7ba8c55f1af3820a06237e27/falkordblite-0.14.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:b6044a4f7d867ecf836a9b879a1169bbf2aa3b3e5194631c57bfc4ee598ea9a8", size = 24586974, upload-time = "2026-12-16T19:39:15.27Z" },
-    { url = "https://files.pythonhosted.org/packages/72/29/4182df7f67d717e0364e67218dedab832af59ee2e0c38fdf37acba0fd7c4/falkordblite-0.14.0-cp314-cp314-manylinux_2_34_aarch64.whl", hash = "sha256:a204bdf13782daebb89d68809f51b6e55ec7e0a2ad44a574cab098edd95a59ed", size = 39737282, upload-time = "2026-12-16T19:39:20.203Z" },
-    { url = "https://files.pythonhosted.org/packages/d0/48/fcaa69790a46d1900e0b89e1b42df32889e13673f4cbdc3cf534bb59261e/falkordblite-0.14.0-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:65290630d94eda3c03951e7e0768acf16bd5ae85079c3c90b028a2bf0a53af21", size = 41532240, upload-time = "2026-12-16T19:39:24.757Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/5e/e80fda3c17187a2f34434d498c90c864b3a5264cccac413964602fa251e5/falkordblite-0.14.0-cp315-cp315-macosx_12_0_arm64.whl", hash = "sha256:02ee95d45930a9e5a2f9b52bc79d79f6fbbf921059731d6e8179d29883f36fba", size = 24586890, upload-time = "2026-12-16T19:39:29.027Z" },
-    { url = "https://files.pythonhosted.org/packages/ed/c9/0f5ba414131b0cb9ab8768031113f98e996824703a84dabaacddb131974b/falkordblite-0.14.0-cp315-cp315-manylinux_2_34_aarch64.whl", hash = "sha256:7e6eb225690b89f5f6562d560c4b42a198301a9c7b7fa3fd3177fa0bda89b0ca", size = 39737331, upload-time = "2026-12-16T19:39:33.486Z" },
-    { url = "https://files.pythonhosted.org/packages/f7/c7/e2cc33948cd0ed0edc7f486aadd74c9ca3300fb6adb5d59dd5087357eb76/falkordblite-0.14.0-cp315-cp315-manylinux_2_34_x86_64.whl", hash = "sha256:342024f21de14e838f7b9312de42bc2678b56c751c539513a1a9d6ac5a57f57a", size = 41532243, upload-time = "2026-12-16T19:39:38.085Z" },
+    { url = "https://files.pythonhosted.org/packages/85/bd/41322dbd5d034181c1be90dedc1d818c7c22872d02021a53b2379d802851/falkordblite-1.0.0-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:d79960e3654f52c96305db2d8a21195f6867ea26e16c773c0864b32eb991c182", size = 25502312, upload-time = "2026-12-26T20:42:45.15Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/71/98824f741dd61b7c2c61af7f3c8c3e4e8c59bf7e48035c21a64062499912/falkordblite-1.0.0-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:79da5e4b74026d3a5de5da7daa106168d06cd86f5a995b47cf982e44a57cd869", size = 41434048, upload-time = "2026-12-26T20:42:48.789Z" },
+    { url = "https://files.pythonhosted.org/packages/03/29/4449ac4c91ef1ac6bbedb711528d5e95498c8d7c8e84d6ce356c2b8ce6c7/falkordblite-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:a74cdd3c0ea4d61f7555d855747bcfee145b38b6deea5aa546b1bb1ff736dddd", size = 43231144, upload-time = "2026-12-26T20:42:52.801Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/3c/86730d0dc6614d3819c361d417ee741663d35beed9d9b9bfcda272995e11/falkordblite-1.0.0-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:23b6b7037e76841938c757cfad83e015d2cc5b1a4f25809a22b9870e746e5ba6", size = 25502309, upload-time = "2026-12-26T20:42:56.345Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/50/5de37a6e9e87275baf38db8a3a006a95fabea18e13b2196f09c4e781d419/falkordblite-1.0.0-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:282f285cc03120cc42a167aea9a75a929720bffe78026b9988c41b491035254a", size = 41434042, upload-time = "2026-12-26T20:43:00.623Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/56/04e862b1b0165c4cfbee7fabbbdea5e094ad4ea0b3a1b79eeed954685d66/falkordblite-1.0.0-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:dea2aff63e53856a4a7d002bf197df103ec4ec1a9acb3938bd6d83575427a0eb", size = 43231142, upload-time = "2026-12-26T20:43:04.859Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/43/0f1c7772d98a1bcac63a61aaa28105710f74314024e21c1eb78f281c3bba/falkordblite-1.0.0-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:98346d858b94aa479691e653fad681e82586a23b5fbba893db6ec28404ca2b9e", size = 25502293, upload-time = "2026-12-26T20:43:08.455Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/2d/e0047f76d5b73d86d8ae79d86496989a803623b67709cf7a039e35cd108a/falkordblite-1.0.0-cp314-cp314-manylinux_2_34_aarch64.whl", hash = "sha256:02750ffab70ce08cc6d31d55298b9a244afa912077e20382d1532205fd4b68b6", size = 41434038, upload-time = "2026-12-26T20:43:12.781Z" },
+    { url = "https://files.pythonhosted.org/packages/10/d7/07e37a2a11bb1e02d67de99f192ab9981066823cf95c82987b14d5588a5a/falkordblite-1.0.0-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:3df37f1e17809d85b69fafa872e049bc917b3b0d71f0aa6649a2bcac38c0884f", size = 43231144, upload-time = "2026-12-26T20:43:17.466Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/13/4326c136d60eed5c195a3b8ffc8c455eb6e5bc17ec1b844027a38a760bfa/falkordblite-1.0.0-cp315-cp315-macosx_12_0_arm64.whl", hash = "sha256:aa1e23fddfb71ed85801a7744f18ff9b45d6746b3e0cac0035f85e9e4842fb61", size = 25502338, upload-time = "2026-12-26T20:43:21.342Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/01/eaf05390bc2865110d0528c7a7806fd51dc6ac0001078bde785e4679d6a8/falkordblite-1.0.0-cp315-cp315-manylinux_2_34_aarch64.whl", hash = "sha256:afc7f374ab22ad76977b36b382cfe7c2e6e9334988b60b3255f481ae905a4ff6", size = 41434112, upload-time = "2026-12-26T20:43:25.823Z" },
+    { url = "https://files.pythonhosted.org/packages/92/97/aaa2d3251bf638fda6a28bebc94e18d0e34726f3f336d0f1e8be905f627a/falkordblite-1.0.0-cp315-cp315-manylinux_2_34_x86_64.whl", hash = "sha256:5817462d3e8dea969cd019698ae228963d66a07c2d6f4710006b9d62f4da2860", size = 43231138, upload-time = "2026-12-26T20:43:30.225Z" },
 ]
 
 [[package]]

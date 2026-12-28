@@ -101,6 +101,12 @@ class GitLanguage:
     patterns across languages (Helm `Chart.yaml` vs k8s `*.yaml`) are NOT exclusive ownership -- each
     producer's `sync` still content-sniffs to decide what it actually owns (ADR 0007 §7). Declared LAST
     (after `deep_sync`) so it never shifts a positional `GitLanguage(...)` registration."""
+    parser_version: Callable[[], str] | None = None
+    """The fast pass's parser: Auryn's version and the grammars' (`core.parser_version.parser_version`).
+    Stamped on the language's Project; a sync that finds another one re-parses the language's files
+    even at the indexed commit. None: never re-parsed for a parser change."""
+    deep_parser_version: Callable[[], str] | None = None
+    """The same for the deep pass (its engine: jedi, Roslyn, a SCIP indexer), compared on a deep graph only."""
 
     def is_two_phase(self) -> bool:
         return self.deep_sync is not None

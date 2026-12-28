@@ -6,6 +6,7 @@ documentation files. Single-phase (no deep pass)."""
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, register_git_language
 from auryn.ingestors.docs.links import DOCUMENT_SUFFIXES
 
@@ -35,4 +36,5 @@ register_git_language(GitLanguage(
     file_suffixes=file_suffixes(),
     excluded_dir_names=EXCLUDED_DIR_NAMES,
     sync=_sync,
+    parser_version=parser_version("pyromark"),  # the rest of the reader is auryn-core's own
 ))

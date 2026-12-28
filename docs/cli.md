@@ -587,6 +587,13 @@ filtered out by the project's own arguments, such as another platform's tests) r
 as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
 (VSTest projects and other frameworks are not yet).
 
+**Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
+state across processes through a persistent store (a database or file that whichever class runs
+first creates, and the later ones find and clean) record only the path each class took in that run.
+The class that created the store never covers the cleaning path, though in CI any class may take
+either, so a change to that path may not select it. Mitigation: have the fixture create or clean its
+store per class.
+
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
 test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
 every selection (matched against the runner's list with `--test-list`, else the recorded tests;
@@ -646,6 +653,14 @@ and **exits 3**, with or without `--test-list` -- a script must run the whole su
 the empty output as "no tests". In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
+
+The graph needn't be synced to the change: its functions are matched to the change's lines through
+git, from the commit it was last synced at. A synced graph selects fewer tests for a function the change
+adds or renames, which an older graph doesn't know: there it counts as code that runs as its file loads.
+When it isn't known which version of a changed file the graph holds (synced with uncommitted edits, and edited
+again since; a commit this clone doesn't have; a folder's sync of C#, Kotlin, PHP, Ruby or Swift, which records
+no commit), all of the file's code counts as changed: every test that runs it is selected, and each of its
+functions the graph has that no test runs is reported, with a note on stderr.
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.

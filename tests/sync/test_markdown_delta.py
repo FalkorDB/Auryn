@@ -399,6 +399,28 @@ def test_code_indexed_later_at_the_same_commit_is_linked(falkordb_connection, tm
         drop(g, full)
 
 
+def test_code_another_parser_reads_at_the_same_commit_is_linked(falkordb_connection, tmp_path):
+    """A parser upgrade re-reads a language at the indexed commit, and may find a symbol the older one missed: no
+    path changes, and every document is read once more. (The older parser is a hand-set stamp, over a graph
+    without the function; the docs' own parser is the same one.)"""
+    from auryn.ingestors.docs.stitch import stitch
+
+    repo = GitRepo.init(tmp_path / "repo")
+    ref = repo.write({"app/core.py": "def settle():\n    return 1\n", "README.md": "Call `core.settle`.\n"}).commit()
+    g, full = (fresh_graph(falkordb_connection, "stitch_parser") for _ in range(2))
+    try:
+        for graph in (g, full):
+            ingest_repo(GraphWriter(graph), repo, ref, tmp_path / "cache", "demo")
+        g.query("MATCH (f:Function {name: 'settle'}) DETACH DELETE f")
+        g.query("MATCH (p:Project {id: 'python://demo'}) SET p._parse_version = 'older'")
+        assert stitch(GraphWriter(g), full=True)["not_found"] == 1
+        report = ingest_repo(GraphWriter(g), repo, ref, tmp_path / "cache", "demo")
+        assert lang_report(report, "docs").result.files_parsed == 0
+        assert_graphs_equal(dump(full), dump(g), "code another parser read")
+    finally:
+        drop(g, full)
+
+
 def _csharp_repo(tmp_path):
     repo = GitRepo.init(tmp_path / "repo")
     repo.write({

@@ -1172,7 +1172,18 @@ def _install_local_database() -> bool:
 
     module, package = graph_client.EMBEDDED_MODULE, graph_client.EMBEDDED_PACKAGE
     try:
+        plugins._ensure_version_floor(package, None, module)
+    except KeyboardInterrupt:
+        command, _ = _install_by_hand(package)
+        click.echo(f"Stopped upgrading the local database (falkordb-lite). Install it yourself:  {command}",
+                   err=True)
+        return False
+    try:
         importlib.import_module(module)
+        if not graph_client._embedded_version_is_supported():
+            command, _ = _install_by_hand(package)
+            click.echo(f"The local database needs {package}. Install it yourself:  {command}", err=True)
+            return False
         return True
     except ImportError:  # not installed (the same test as plugins.ensure_importable's)
         pass
@@ -1207,6 +1218,9 @@ def _install_local_database() -> bool:
         return False
     except OSError as e:  # the installer itself could not be run (e.g. a broken uv launcher)
         click.echo(f"Could not run the installer for the local database (falkordb-lite): {e}. {by_hand}", err=True)
+        return False
+    if not graph_client._embedded_version_is_supported():
+        click.echo(f"The local database needs {package}. {by_hand}", err=True)
         return False
     click.echo("Installed the local database.")
     return True
@@ -2332,7 +2346,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
-                                   declared_tests=declared, test_patterns=test_files, cases=by_case)
+                                   declared_tests=declared, test_patterns=test_files, cases=by_case,
+                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
+    if sel.stale_files:
+        more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
+        click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
+                          "it holds: all its code counts as changed (`auryn sync` first selects fewer)"), err=True)
     if sel.run_all:
         always, docs, test_files = [], [], []
     elif config_error is not None:
@@ -3472,7 +3491,10 @@ def ingest_repo(
     if not os.path.isdir(repo_uri):
         # Remote URI: clone into CWD (like `git clone`), then ingest the working checkout (ADR 0003).
         dest = Path.cwd() / _repo_basename(repo_uri)
-        if dest.exists():
+        if dest.resolve().parent != Path.cwd().resolve() or dest.name in ("", ".", ".."):
+            raise click.ClickException(f"can't clone {repo_uri!r} into the current directory: "
+                                       "its last path segment isn't a folder name")
+        if dest.exists() or dest.is_symlink():
             raise click.ClickException(f"destination path {dest.name!r} already exists")
         try:
             subprocess.run(["git", "clone", repo_uri, str(dest)], check=True)

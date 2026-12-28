@@ -62,8 +62,8 @@ modules under it; a C# sync writes the whole project again). So is one with a na
 library's, or no longer is one (`STITCH_LIBRARY`). A name resolves from its own document and the code
 alone -- an import and a code span of the same name are two names -- so a document read alone links as it
 would with every other. When the changes aren't known (a first or a full docs read, a language of the
-project that is new, didn't finish or just had its deep pass, another `AURYN_DOC_LINKS` or other rules),
-every document is read."""
+project that is new, didn't finish, was parsed again by another parser or just had its deep pass, another
+`AURYN_DOC_LINKS` or other rules), every document is read."""
 
 from __future__ import annotations
 
@@ -83,6 +83,7 @@ from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chun
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
 from auryn.core.graph_sync import fingerprint
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
+from auryn.core.parser_version import DEEP_PARSE_VERSION, PARSE_VERSION
 from auryn.ingestors.docs.ids import ID_PREFIX, project_id
 from auryn.ingestors.docs.links import DOCUMENT_SUFFIXES, is_external, line_range, resolve_path, split_target
 from auryn.ingestors.docs.matching import (
@@ -935,17 +936,17 @@ def _docs_projects(writer: GraphWriter, state: str) -> dict[str, _Group]:
     project's every document is read until its languages are back at one commit."""
     rows = writer.ro_query(
         f"MATCH (p:Project) RETURN p.id, p.name, p.commit_sha, p.{STITCH_PATHS}, p.{_STITCH_STATE}, "
-        f"p.{STITCH_CODE}, p.depth").result_set
+        f"p.{STITCH_CODE}, p.depth, p.{PARSE_VERSION}, p.{DEEP_PARSE_VERSION}").result_set
     shas: dict[str, set] = defaultdict(set)
     code: dict[str, set[str]] = defaultdict(set)
-    for pid, name, sha, _paths, _state, _code, depth in rows:
+    for pid, name, sha, _paths, _state, _code, depth, parser, deep_parser in rows:
         shas[name].add(sha)
         if not str(pid).startswith(ID_PREFIX):
-            code[name].add(str(pid))
+            code[name].add(f"{pid} {parser}")
             if depth == "deep":
-                code[name].add(f"{pid} deep {sha}")
+                code[name].add(f"{pid} deep {sha} {deep_parser}")
     groups: dict[str, _Group] = {}
-    for pid, name, sha, paths, st, read, _depth in rows:
+    for pid, name, sha, paths, st, read, *_ in rows:
         if not str(pid).startswith(ID_PREFIX):
             continue
         group = groups.setdefault(str(pid).removeprefix(ID_PREFIX), _Group())

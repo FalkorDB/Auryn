@@ -230,7 +230,16 @@ def _seed_unreachable_project(graph):
     )
 
 
-def test_git_refs_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection):
+@pytest.fixture
+def remotes_unchecked(monkeypatch):
+    """A remote the policy would allow (file:// stands in for one: no network in a test)."""
+    from auryn.core import remote_guard
+
+    monkeypatch.setattr(remote_guard, "refusal", lambda uri: None)
+    monkeypatch.setattr(remote_guard, "git_env", lambda uri: {})
+
+
+def test_git_refs_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection, remotes_unchecked):
     _seed_unreachable_project(graph)
     app = create_app(falkordb_connection)
     client = app.test_client()
@@ -243,7 +252,7 @@ def test_git_refs_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, fa
     assert resp.get_json()["error"] == "couldn't reach the project's remote: the details are in the viewer's log"
 
 
-def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection):
+def test_git_sync_endpoint_returns_502_not_500_for_an_unreachable_repo(graph, falkordb_connection, remotes_unchecked):
     _seed_unreachable_project(graph)
     app = create_app(falkordb_connection)
     client = app.test_client()
@@ -348,3 +357,35 @@ def test_git_sync_endpoint_unknown_graph_returns_404(falkordb_connection):
     resp = client.post("/api/graphs/totally_nonexistent_graph_xyz/git-sync", json={"project_id": "csharp://Widgets"})
 
     assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("repo_uri,why", [
+    ("file:///etc", "file:// remotes are not allowed"),
+    ("http://example.com/a.git", "http:// remotes are not allowed"),
+    ("https://169.254.169.254/latest/meta-data", "resolves to a link-local address"),
+    ("https://127.0.0.1/a.git", "resolves to a private, loopback or reserved address"),
+    ("https://[::1]/a.git", "resolves to a private, loopback or reserved address"),
+    ("https://inside.example/a.git", "resolves to a private, loopback or reserved address"),
+    ("ext::sh -c touch% /tmp/pwned", "not a git remote"),
+])
+def test_git_endpoints_refuse_remotes_outside_the_policy_before_any_git_call(
+        graph, falkordb_connection, monkeypatch, repo_uri, why):
+    """The viewer fetches for whoever sends the request: only https/ssh remotes on public hosts."""
+    import socket
+
+    from auryn.core import git_source, remote_guard
+
+    real = socket.getaddrinfo
+    monkeypatch.setattr(remote_guard.socket, "getaddrinfo", lambda host, *a, **k: (
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))] if host == "inside.example" else real(host, *a, **k)))
+    monkeypatch.delenv(remote_guard.ALLOW_PRIVATE_ENV, raising=False)
+    monkeypatch.setattr(git_source.git.Repo, "clone_from", lambda *a, **k: pytest.fail("cloned"))
+    GraphWriter(graph).merge_node(GraphNode("Project", {"id": "csharp://Remote"}, {"name": "Remote", "repo_uri": repo_uri}))
+    client = create_app(falkordb_connection).test_client()
+
+    refs = client.get(f"/api/graphs/{graph.name}/git-refs", query_string={"project_id": "csharp://Remote"})
+    synced = client.post(f"/api/graphs/{graph.name}/git-sync", json={"project_id": "csharp://Remote"})
+
+    for resp in (refs, synced):
+        assert resp.status_code == 400
+        assert why in resp.get_json()["error"]

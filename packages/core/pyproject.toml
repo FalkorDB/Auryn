@@ -35,7 +35,7 @@ llm = ["anthropic>=0.40"]
 # embedded mode, so the normal server path never carries it. Powers `auryn quickstart`.
 # falkordblite ships only for Linux and Apple-silicon macOS, so elsewhere (native Windows, Intel macOS)
 # the extra installs nothing instead of failing the whole install; use a remote FalkorDB there.
-embedded = ["falkordblite>=0.13.1; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')"]
+embedded = ["falkordblite>=1.0.0; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')"]
 # Plugins, for a custom install: `pip install "auryn-core[python,http]"`. Each extra is named
 # after its package (`auryn-<name>`) and pinned to this release's version (release.yml stamps
 # the pins with the version). `pip install falkordb-auryn` installs all of them.

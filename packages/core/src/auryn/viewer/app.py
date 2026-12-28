@@ -18,7 +18,8 @@ from flask import Flask, abort, jsonify, make_response, request
 
 from auryn.core import graph_queries as queries
 from auryn.core.embeddings import hybrid_search
-from auryn.core.git_source import UnknownRefError
+from auryn.core import remote_guard
+from auryn.core.git_source import UnknownRefError, local_repo_root
 from auryn.core.graph_client import GraphWriter, read_cap
 
 
@@ -97,6 +98,19 @@ def _redacted(text: str) -> str:
     if len(text) > _LOG_CHARS:
         text = _PARTIAL_URL.sub("", text[:_LOG_CHARS])  # nor can a URL cut short at the end
     return text
+
+
+_REMOTE_REFUSED = "the remote was refused: the details are in the viewer's log"
+
+
+def _remote_refusal(repo_uri: object) -> str | None:
+    """Why the viewer won't reach `repo_uri`, or None when it may: a repository at a local path is
+    read in place, anything else is a remote the viewer reaches for whoever sends the request, so
+    it must pass core/remote_guard's policy (https/ssh, public hosts)."""
+    if isinstance(repo_uri, str) and local_repo_root(os.path.expanduser(repo_uri)) is not None:
+        return None
+    why = remote_guard.refusal(repo_uri)
+    return f"Sync from the viewer refuses this remote: {why}." if why else None
 
 
 def _sync_blocker(project: dict) -> str | None:
@@ -482,8 +496,15 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         blocker = _sync_blocker(project)  # a missing repo_uri too
         if blocker:
             return jsonify({"error": blocker, "sync_unavailable": blocker}), 400  # as in git-projects
+        refused = _remote_refusal(repo_uri)
+        if refused:
+            return jsonify({"error": refused}), 400
         try:
-            refs = GitRepoCache(repo_uri, repos_cache_dir()).list_refs()
+            with remote_guard.enforced():  # pins git to the address just checked
+                refs = GitRepoCache(repo_uri, repos_cache_dir()).list_refs()
+        except remote_guard.RemoteRefused as e:  # resolved differently since the check above
+            _logged("git fetch refused", e)
+            return jsonify({"error": _REMOTE_REFUSED}), 400
         except git.GitCommandError as e:
             _logged("git fetch failed", e)
             return jsonify({"error": _unreachable(repo_uri)}), 502
@@ -512,6 +533,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         blocker = _sync_blocker(project)  # a missing repo_uri too
         if blocker:
             return jsonify({"error": blocker, "sync_unavailable": blocker}), 400  # as in git-projects
+        refused = _remote_refusal(props["repo_uri"])
+        if refused:
+            return jsonify({"error": refused}), 400
         # Only now: a refusal must not depend on the C# plugin being installed (auryn-core alone,
         # or with another language's plugin, serves the viewer too).
         from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
@@ -524,7 +548,11 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             dto_name_suffixes=tuple(props.get("dto_name_suffixes") or GitCSharpProjectConfig.dto_name_suffixes),
         )
         try:
-            stats = sync(GraphWriter(graph), config, ref)
+            with remote_guard.enforced():  # pins git to the address just checked
+                stats = sync(GraphWriter(graph), config, ref)
+        except remote_guard.RemoteRefused as e:  # resolved differently since the check above
+            _logged("git sync refused", e)
+            return jsonify({"error": _REMOTE_REFUSED}), 400
         except UnknownRefError as e:
             # e.g. a ref typed into the UI's "Other (enter commit sha)" field
             # that doesn't actually exist -- a user-input problem, not a server

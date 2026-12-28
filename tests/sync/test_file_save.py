@@ -150,3 +150,32 @@ def test_gitignored_dependency_resync(repo, falkordb_connection, monkeypatch, re
         ]
     finally:
         drop(g)
+
+
+def test_a_file_replaced_by_a_link_out_of_the_working_tree_drops_out(repo, falkordb_connection, tmp_path):
+    """A tracked file replaced by a symlink to a file outside the repo is skipped by the listing, so
+    the save resync must remove the file's old nodes, not keep them, and must not read the target:
+    the incremental result equals a full recompute of the tree as it now is."""
+    outside = tmp_path / "elsewhere" / "secret.py"
+    outside.parent.mkdir()
+    outside.write_text("def leaked():\n    return 1\n")
+    g = fresh_graph(falkordb_connection, "wt")
+    try:
+        _resync(g, repo.root)
+        assert g.ro_query("MATCH (n:Function {name: 'spare'}) RETURN count(n)").result_set == [[1]]
+        repo.rm("extra.py")
+        try:
+            (repo.root / "extra.py").symlink_to(outside)
+        except (OSError, NotImplementedError):  # Windows without the symlink privilege
+            pytest.skip("this system can't create symlinks")
+        report = _resync(g, repo.root)
+        assert python_report(report).result.files_cached > 0, "expected the working-tree incremental path"
+
+        assert g.ro_query("MATCH (n:Function) WHERE n.name IN ['spare', 'leaked'] RETURN count(n)").result_set == [[0]]
+        f = _ground_truth(falkordb_connection, repo.root)
+        try:
+            assert_graphs_equal(dump(f), dump(g), "file replaced by an outside link")
+        finally:
+            drop(f)
+    finally:
+        drop(g)

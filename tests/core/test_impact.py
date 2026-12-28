@@ -1543,3 +1543,29 @@ def test_a_file_without_line_spans_stays_unmapped(tmp_path):
                           "-[:DEFINES]->(:Class {id:'cs://shop/Svc', name:'Svc'})")
     report = impact_of_diff(g, {"Svc.cs": [(3, 3)]})
     assert (report["unmapped_files"], report["no_symbol_files"]) == (["Svc.cs"], [])
+
+
+@pytest.mark.parametrize("old, new, path, at", [
+    # a statement added below a one-line function, indented: not the function's
+    ("function a() { return 0; }\n\nfunction b() {\n  return limit;\n}\n",
+     "// c\nfunction a() { return 0; }\n  limit = 2;\n\nfunction b() {\n  return limit;\n}\n", "a.js", (2, 2)),
+    # comments after the closing brace
+    ("class A {\n    int one() { return 1; } /* end */ // note\n    int v;\n}\n",
+     "// c\nclass A {\n    int one() { return 1; } /* end */ // note\n    {\n        v = 2;\n    }\n    int v;\n}\n",
+     "A.java", (3, 3)),
+    # a string with `//` in it before the brace
+    ("class A {\n    String one() { return \"https://x\"; }\n    int v;\n}\n",
+     "// c\nclass A {\n    String one() { return \"https://x\"; }\n    {\n        v = 2;\n    }\n    int v;\n}\n",
+     "A.java", (3, 3)),
+    # its closing line rewritten, a statement added below it
+    ("function a() {\n  return 0;\n} // old\n\nfunction b() {\n  return limit;\n}\n",
+     "// c\nfunction a() {\n  return 0;\n} // updated\n  limit = 2;\n\nfunction b() {\n  return limit;\n}\n", "a.js", (2, 4)),
+])
+def test_a_brace_delimited_function_ends_at_its_closing_brace(tmp_path, old, new, path, at):
+    (tmp_path / "a").write_text(old)
+    (tmp_path / "b").write_text(new)
+    diff = subprocess.run(["git", "diff", "--no-index", "-U0", str(tmp_path / "a"), str(tmp_path / "b")],
+                          capture_output=True, text=True).stdout
+    hunks = next(iter(impact_mod._hunks(diff).values()))
+    lo = 1 if path.endswith(".js") else 2
+    assert impact_mod._Side(new.split("\n"), hunks, path, {lo}).place(lo, lo) == at

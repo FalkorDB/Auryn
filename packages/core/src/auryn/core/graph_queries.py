@@ -526,12 +526,47 @@ def read_past_tests(
     return kept, hidden, True
 
 
+def locate_matches(
+    graph: Graph, q: str, label: str | None,
+    classify: Callable[[list[Any]], list[tuple[Any, bool]]], limit: int, *, include_tests: bool,
+) -> tuple[list[Any], int, bool]:
+    """read_past_tests over name_search, as both `locate` answers read their matches. `q` is matched
+    as typed first. When that keeps nothing to show and saw every match (none, or only tests the
+    answer hides), a second try leaves `_` and `-` out of both sides (loose_name) and its answer
+    stands: `search_and_geocode_tool` finds `SearchAndGeocodeTool`, and `search_and_geocode` finds
+    a class `SearchAndGeocode` past a hidden test `test_search_and_geocode`. A name with a match to
+    show is answered as typed, so the second read is paid only by an answer that would be empty -- or
+    that holds only documents and sections: a heading `search_and_geocode` never hides the class."""
+
+    def read(loose: bool) -> Callable[[tuple | None, int], list[tuple[Node, tuple]]]:
+        # A docs placeholder (`CodeRef`) is not code: listed only when asked for by its label.
+        return lambda after, size: name_search(
+            graph, q, label, size, after, loose=loose, placeholders=label == "CodeRef")
+
+    def answer(loose: bool) -> tuple[tuple[list[Any], int, bool], bool]:
+        """The kept items, and whether one is what was asked for: code, or a document asked for by its label."""
+        kept, hidden, capped = read_past_tests(
+            read(loose), lambda nodes: [((item, n), test) for n, (item, test) in zip(nodes, classify(nodes))],
+            limit, locate_candidates(limit), include_tests=include_tests)
+        wanted = any(label in DOC_LABELS or not set(DOC_LABELS) & set(n.labels) for _item, n in kept)
+        return ([item for item, _n in kept], hidden, capped), wanted
+
+    found, wanted = answer(False)
+    # A `q` of only `_` and `-` would match every name; an owned `q` whose last part is only `_` and
+    # `-` (`Store.__`) would match every member of its owner.
+    bare = owned_name(q)
+    if wanted or found[2] or not loose_name(q) or (bare is not None and not loose_name(bare)):
+        return found
+    again, wanted = answer(True)
+    return again if wanted or not found[0] else found
+
+
 def locate_nodes(
     graph: Graph, label: str | None, q: str | None, limit: int = DEFAULT_SEARCH_LIMIT,
     *, include_tests: bool = True,
 ) -> tuple[list[dict], bool]:
     """search_nodes for the agent-facing `locate` tool: the text answer's matches in its order
-    (name_search candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
+    (locate_matches candidates sorted by locate_rank; no `q`: storage order), each in the compact shape
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
@@ -539,11 +574,6 @@ def locate_nodes(
     (`CodeRef`, a name a document writes that links to no one symbol) is not code: it shows only when
     asked for by its label. Returns the nodes and whether the read cap stopped the search with nothing
     kept."""
-
-    def ranked(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
-        # A name search reads the text answer's candidates (name_search, locate_candidates) and
-        # orders them by its locate_rank below, so both answers keep the same `limit` matches.
-        return name_search(graph, q, label, size, cursor, placeholders=label == "CodeRef")
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
@@ -575,11 +605,15 @@ def locate_nodes(
                 for n, p, f in zip(nodes, props, files)]
 
     try:
-        size = limit if include_tests and q is None else locate_candidates(limit)
-        kept, _hidden, capped = read_past_tests(
-            read if q is None else ranked, classify, limit, size, include_tests=include_tests,
-            first_ordered=q is not None)
-        if q is not None:
+        if q is None:
+            size = limit if include_tests else locate_candidates(limit)
+            kept, _hidden, capped = read_past_tests(
+                read, classify, limit, size, include_tests=include_tests, first_ordered=False)
+        else:
+            # The text answer's candidates (locate_matches), ordered by its locate_rank, so both
+            # answers keep the same `limit` matches.
+            kept, _hidden, capped = locate_matches(
+                graph, q, label, classify, limit, include_tests=include_tests)
             kept.sort(key=lambda nf: locate_rank(
                 q, _visible_properties(nf[0].properties), first_semantic_label(nf[0].labels), nf[1]))
         nodes = [n for n, _file in kept]
@@ -2220,14 +2254,36 @@ def owned_name(q: str) -> str | None:
     return bare if sep and owner.strip("\n") and bare else None
 
 
+def loose_name(name: str) -> str:
+    """The form locate_matches' second try compares: lower case, with `_` and `-` left out, so
+    `search_and_geocode_tool`, `search-and-geocode-tool` and `SearchAndGeocodeTool` all read
+    `searchandgeocodetool`. `.`, `::` and `#` stay: they qualify a name."""
+    return name.lower().replace("_", "").replace("-", "")
+
+
+def _holds_as_typed(low: str, name: str, qualified: str) -> bool:
+    """name_search's match as typed, on lower-cased values: the name holds `low`, or, for a `low` with
+    an owner in front, the name holds its last part and the qualified name holds `low`. A qualified
+    name that holds a bare `low` (the module `search_and_geocode` of a class `SearchAndGeocode`) is no
+    match as typed."""
+    bare = owned_name(low)
+    return low in name or bool(bare and bare in name and low in qualified)
+
+
 def name_match(q: str, props: dict) -> int:
     """How a `locate` match answers `q`, ignoring case: 0 its name (or the end of its qualified name,
-    when `q` has an owner in front), 1 a name starting with `q`, 2 one holding it."""
-    name, low, bare = str(props.get("name") or "").lower(), q.lower(), owned_name(q)
+    when `q` has an owner in front), 1 a name starting with `q`, 2 one holding it. A match that holds
+    `q` only in loose_name form (locate_matches' second try) is compared in that form, so
+    `SearchAndGeocodeTool` is the same name as `search_and_geocode_tool`."""
+    name, low = str(props.get("name") or "").lower(), q.lower()
     qualified = str(props.get("qualified_name") or "").lower()
+    bare = owned_name(low)  # read before loose_name, which can leave an owner of only `_` (`_.save`) empty
+    if not _holds_as_typed(low, name, qualified):
+        name, qualified, low = loose_name(name), loose_name(qualified), loose_name(low)
+        bare = loose_name(bare) if bare else None
     if name == low or (bare and (qualified == low or qualified.endswith(("." + low, ":" + low)))):
         return 0
-    return 1 if name.startswith(low) or (bare and name.startswith(bare.lower())) else 2
+    return 1 if name.startswith(low) or (bare and name.startswith(bare)) else 2
 
 
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
@@ -2497,22 +2553,32 @@ def get_node(graph: Graph, node_id: str) -> Node | None:
     return rows[0][0] if rows else None
 
 
+# loose_name's `_` and `-` removal in Cypher, around an expression already lower-cased by toLower
+_LOOSE_NAME = "replace(replace({}, '_', ''), '-', '')"
+
+
 def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
-    *, placeholders: bool = True,
+    *, loose: bool = False, placeholders: bool = True,
 ) -> list[tuple[Node, tuple]]:
     """search_nodes' substring match for compact ranking: (node, key) rows, code before documents and
     sections (a page of headings must not use up the read), exact names first, then by id; `key` is
     (that rank, id), and `after` (a key) reads the next page.
     A `q` with an owner in front (`Store::commit`) also matches a qualified name holding it, on a node
     whose own name holds the last part -- so `pkg.util` doesn't list everything in that module.
-    `placeholders=False` leaves out the docs layer's `CodeRef` placeholders (locate_nodes)."""
-    matches, exact = "toLower(n.name) CONTAINS toLower($q)", "toLower(n.name) = toLower($q)"
+    `loose` compares every name and `q` in loose_name form instead (locate_matches' second try).
+    `placeholders=False` leaves out the docs layer's `CodeRef` placeholders (locate_matches)."""
+
+    def low(expr: str) -> str:
+        return _LOOSE_NAME.format(f"toLower({expr})") if loose else f"toLower({expr})"
+
+    name, q_ = low("n.name"), low("$q")
+    matches, exact = f"{name} CONTAINS {q_}", f"{name} = {q_}"
     if bare := owned_name(q):
-        qualified = "toLower(coalesce(n.qualified_name, ''))"
-        matches = f"({matches} OR (toLower(n.name) CONTAINS toLower($bare) AND {qualified} CONTAINS toLower($q)))"
-        exact = (f"({exact} OR {qualified} = toLower($q) OR {qualified} ENDS WITH toLower('.' + $q)"
-                 f" OR {qualified} ENDS WITH toLower(':' + $q))")
+        qualified = low("coalesce(n.qualified_name, '')")
+        matches = f"({matches} OR ({name} CONTAINS {low('$bare')} AND {qualified} CONTAINS {q_}))"
+        dot, colon = low("'.' + $q"), low("':' + $q")
+        exact = f"({exact} OR {qualified} = {q_} OR {qualified} ENDS WITH {dot} OR {qualified} ENDS WITH {colon})"
     docs = " OR ".join(f"'{lbl}' IN labels(n)" for lbl in DOC_LABELS)
     rank = f"(CASE WHEN {docs} THEN 2 ELSE 0 END) + (CASE WHEN {exact} THEN 0 ELSE 1 END)"
     page = "" if after is None else f"AND ({rank} > $rank OR ({rank} = $rank AND id(n) > $after))"
