@@ -1499,6 +1499,21 @@ def test_the_tests_run_without_auryns_own_settings(monkeypatch):
     assert env["SOME_PROJECT_SETTING"] == "kept"
 
 
+def test_a_recording_inside_a_recording_leaves_the_outer_ones_hooks_out(monkeypatch, tmp_path):
+    # a test of Auryn's recorded by Auryn: the outer run's folder (its sitecustomize, its hooks) is
+    # on $PYTHONPATH; left there, it would hook the inner run's processes with the inner settings
+    outer, mine = tmp_path / "auryn-cov-outer", tmp_path / "project-lib"
+    monkeypatch.setenv("AURYN_COMPILED_OUT", str(outer / "compiled"))
+    monkeypatch.setenv("AURYN_COV_CHILD_OUT", str(outer / "children"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(outer), str(mine)]))
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root=""))
+    assert env["PYTHONPATH"] == str(mine)
+    monkeypatch.delenv("AURYN_COMPILED_OUT")
+    monkeypatch.delenv("AURYN_COV_CHILD_OUT")  # not inside a recording: $PYTHONPATH as it is
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root=""))
+    assert env["PYTHONPATH"] == os.pathsep.join([str(outer), str(mine)])
+
+
 
 def _alive(pid: int) -> bool:
     """Running -- not gone, and not a zombie (killed, but in a container whose init doesn't reap)."""

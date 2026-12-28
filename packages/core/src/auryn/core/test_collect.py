@@ -492,8 +492,15 @@ def _env(r: Runner, extra: dict[str, str] | None = None) -> dict[str, str]:
     """The environment the project's tests run in: ours without Auryn's own settings. A pinned
     graph, a home or a backend set for this job ($AURYN_GRAPH, $AURYN_HOME, ...) belong to the
     job, not to the tests -- a project that tests Auryn-aware code would see them and behave
-    unlike its own CI. A runner's `env` (.auryn/tests.toml) may still set any of them."""
+    unlike its own CI. A runner's `env` (.auryn/tests.toml) may still set any of them.
+    A recording this one runs inside (a test of Auryn's, recorded by Auryn) left its folder on
+    $PYTHONPATH: its sitecustomize would hook every process here, reading this run's settings."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("AURYN_")}
+    outer = {os.path.realpath(os.path.dirname(os.environ[k])) for k in (source_compile.OUT, "AURYN_COV_CHILD_OUT")
+             if os.environ.get(k)}
+    if outer and env.get("PYTHONPATH"):
+        env["PYTHONPATH"] = os.pathsep.join(p for p in env["PYTHONPATH"].split(os.pathsep)
+                                            if not p or os.path.realpath(p) not in outer)
     env.update(r.env)
     env.update(extra or {})
     return env
