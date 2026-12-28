@@ -300,6 +300,13 @@ def test_name_match_leaves_out_separators_only_for_a_name_that_lacks_q(q, name, 
     assert gq.name_match(q, {"name": name}) == match
 
 
+def test_name_match_keeps_an_owner_made_of_separators():
+    # `_.save_item` reads `.saveitem` without `_`: its owner is gone, but it is still an owned lookup
+    props = {"name": "saveItem", "qualified_name": "pkg._.saveItem"}
+    assert gq.name_match("_.save_item", props) == 0
+    assert gq.name_match("_.save_item", {"name": "saveItemExtra", "qualified_name": "pkg._.saveItemExtra"}) == 1
+
+
 def test_name_match_reads_a_module_holding_q_as_no_match_as_typed():
     # The module `search_and_geocode` holds the bare lookup, but name_search's typed match never reads
     # a bare lookup's qualified name: the class is found by the second try and is its exact name.

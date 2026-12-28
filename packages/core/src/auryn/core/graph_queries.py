@@ -2261,9 +2261,10 @@ def name_match(q: str, props: dict) -> int:
     `SearchAndGeocodeTool` is the same name as `search_and_geocode_tool`."""
     name, low = str(props.get("name") or "").lower(), q.lower()
     qualified = str(props.get("qualified_name") or "").lower()
+    bare = owned_name(low)  # read before loose_name, which can leave an owner of only `_` (`_.save`) empty
     if not _holds_as_typed(low, name, qualified):
         name, qualified, low = loose_name(name), loose_name(qualified), loose_name(low)
-    bare = owned_name(low)
+        bare = loose_name(bare) if bare else None
     if name == low or (bare and (qualified == low or qualified.endswith(("." + low, ":" + low)))):
         return 0
     return 1 if name.startswith(low) or (bare and name.startswith(bare)) else 2
