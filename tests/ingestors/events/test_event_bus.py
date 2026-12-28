@@ -344,3 +344,11 @@ def test_another_stitchs_pair_is_told_apart_by_label_too(graph):
     assert stitch(w)["invokes_edges"] == 1
     assert _hops(graph) == [["ship", "on", ["orders"], "message-bus", "message-bus"],
                             ["ship_fn", "on", None, "http", "http-stitch"]]
+
+
+def test_a_publisher_and_subscriber_sharing_an_id_but_not_a_label_get_a_hop(graph):
+    w = GraphWriter(graph)
+    _fn(w, "py://shop/x", "pub", "def x(p):\n    p.send('orders', m)\n")
+    _fn(w, "py://shop/x", "sub", "@KafkaListener(topics = \"orders\")\nvoid x(String m) { }", label="Method")
+    assert stitch(w)["invokes_edges"] == 1
+    assert _hops(graph) == [["pub", "sub", ["orders"], "message-bus", "message-bus"]]

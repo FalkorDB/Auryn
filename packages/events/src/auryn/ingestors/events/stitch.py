@@ -364,7 +364,7 @@ def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
     for topic, pubs in publishers.items():
         for pub in pubs:
             for sub in subscribers.get(topic, ()):
-                if pub[0] != sub[0]:
+                if pub != sub:  # (id, label): two nodes may share an id
                     shared[(pub, sub)].add(topic)
     return [
         GraphEdge("INVOKES", pub_label, {"id": pub_id}, sub_label, {"id": sub_id},
