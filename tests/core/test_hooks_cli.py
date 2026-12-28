@@ -132,3 +132,29 @@ def test_ingest_repo_rejects_unknown_hook_name(tmp_path):
     r = _run(tmp_path / "cg", "ingest", "repo", "/nonexistent/repo.git", "--only-hook", "nope")
     assert r.returncode != 0
     assert "unknown hook" in (r.stdout + r.stderr).lower()
+
+
+def test_enrich_runs_the_enrichments_in_their_order(tmp_path, monkeypatch):
+    # as after an ingest: a stitch may read what an earlier one wrote (the message-bus stitch, order
+    # 400, keeps the pairs the HTTP stitch, order 200, links), whatever order they registered in
+    from click.testing import CliRunner
+
+    from auryn import cli as cli_module
+    from auryn.core import registry
+
+    ran = []
+
+    def enrichment(name, order):
+        return registry.GraphEnrichment(name=name, run=lambda *a: ran.append(name) or {"ok": 1}, order=order)
+
+    found = {"late": enrichment("late", 400), "early": enrichment("early", 200), "mid": enrichment("mid", 300)}
+    monkeypatch.setattr(registry, "discover_graph_enrichments", lambda: found)
+    monkeypatch.setattr(cli_module, "connect", lambda config: None)
+    monkeypatch.setattr(cli_module, "GraphWriter", lambda conn: None)
+    monkeypatch.setattr(cli_module, "_resolve_connection", lambda *a: cli_module.FalkorDBConfig())
+    (tmp_path / "src").mkdir()
+    for args in ((), ("--only", "late", "--only", "early")):
+        ran.clear()
+        r = CliRunner().invoke(cli_module.cli, ["enrich", str(tmp_path / "src"), "--graph-name", "g", *args])
+        assert r.exit_code == 0, r.output
+        assert ran == (["early", "mid", "late"] if not args else ["early", "late"])

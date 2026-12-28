@@ -383,12 +383,13 @@ def _without_other_stitches_pairs(writer: GraphWriter, invokes: list[GraphEdge])
     rows = ro_rows_chunked(
         writer,
         f"MATCH (a:{SHARED_NODE_LABEL})-[r:INVOKES]->(b) WHERE a.id IN $ids "
-        "AND coalesce(r.provenance, '') <> 'message-bus' RETURN DISTINCT a.id, b.id",
+        "AND coalesce(r.provenance, '') <> 'message-bus' "
+        f"RETURN DISTINCT a.id, {semantic_label('a')}, b.id, {semantic_label('b')}",
         {"ids": sorted({e.from_key["id"] for e in invokes})},
         "ids",
     )
-    taken = {(a, b) for a, b in rows}
-    return [e for e in invokes if (e.from_key["id"], e.to_key["id"]) not in taken]
+    taken = {tuple(row) for row in rows}  # (label, id) on both ends: two nodes may share an id
+    return [e for e in invokes if (e.from_key["id"], e.from_label, e.to_key["id"], e.to_label) not in taken]
 
 
 def _read_callables(writer: GraphWriter):

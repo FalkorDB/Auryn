@@ -329,3 +329,18 @@ def test_a_pair_another_stitch_links_keeps_its_edge(graph):
     assert stitch(w)["invokes_edges"] == 0
     stitch(w)
     assert _hops(graph) == [["ship", "on", None, "http", "http-stitch"]]
+
+
+def test_another_stitchs_pair_is_told_apart_by_label_too(graph):
+    # two nodes may share an id under different labels: an HTTP edge from the Function does not keep
+    # the Method of the same id from its own message-bus hop
+    w = GraphWriter(graph)
+    _fn(w, "py://shop/ship", "ship_fn", "def ship(p):\n    return p\n")
+    _fn(w, "py://shop/ship", "ship", "def ship(p):\n    p.send('orders', x)\n", label="Method")
+    _fn(w, "java://inv/Listener.on", "on", '@KafkaListener(topics = "orders")\nvoid on(String m) { }',
+        label="Method")
+    w.merge_edge(GraphEdge("INVOKES", "Function", {"id": "py://shop/ship"}, "Method",
+                           {"id": "java://inv/Listener.on"}, {"provenance": "http-stitch", "via": "http"}))
+    assert stitch(w)["invokes_edges"] == 1
+    assert _hops(graph) == [["ship", "on", ["orders"], "message-bus", "message-bus"],
+                            ["ship_fn", "on", None, "http", "http-stitch"]]
