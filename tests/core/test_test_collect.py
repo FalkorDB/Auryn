@@ -1775,6 +1775,13 @@ def test_jest_that_records_no_coverage_at_all_is_an_error(tmp_path):
     runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
     with pytest.raises(ValueError, match="recorded no coverage for any of them.*Jest without its coverage"):
         test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    # every file that didn't fail had all its tests skipped: they ran nothing, no sign either
+    skipped = blank.replace('"failed": t.endswith("b.test.js"),', '"failed": t.endswith("b.test.js"), "skipped": True, "passing": 0,')
+    (tmp_path / "fakejest.py").write_text(skipped)
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
+    (tmp_path / "fakejest.py").write_text(blank)
     # only the failing file ran: its empty coverage is no sign of a setup that records nothing
     runner.want, runner.subset = (lambda rid: rid == "src/b.test.js"), True
     out = test_collect.Collected()

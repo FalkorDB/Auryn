@@ -485,7 +485,7 @@ written as LCOV) with a command runner:
 [[runner]]
 name = "jest"
 kind = "command"
-list = "npx jest --listTests | sed \"s|^$(pwd -P)/||\""   # repository-relative test files
+list = "npx jest --listTests"            # absolute paths: read as repository-relative test files
 run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
 format = "lcov"
 ```
