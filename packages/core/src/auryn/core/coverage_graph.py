@@ -379,7 +379,8 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
 
 
 # `_gone_ran` on a test node: "<file>\t<id>" of each function (or file node) it ran that a resync
-# has since removed, while the coverage that saw it run that code is the graph's.
+# has since removed, while the coverage that saw it run that code is the graph's (read back with
+# rpartition: a file name may hold a tab, an id doesn't).
 GONE_SEP = "\t"
 
 
@@ -387,13 +388,30 @@ def _keep_gone_ran(graph, snap: CoverageSnapshot, alive: set[str], remap: dict[s
                    removed: set[str], rebuilt: set[str]) -> None:
     """The `_gone_ran` of each test still there after the resync: what it had (lost with its node
     when the resync rebuilt it, `rebuilt`), and each covered function the resync removed and no
-    rebuilt function took the place of. A test the resync removed takes its own with it; a
-    function that is itself a test is a removed test (`_lost_tests`), not removed code."""
+    rebuilt function took the place of -- a removed test another test calls too. A test the resync
+    removed takes its own with it. Removed setup a class's or module's tests share (`_order_scope`)
+    goes to every test of those files, and code that ran once per process (`_order_dependent`),
+    whose coverage names only the first test to reach it, to every test."""
+    held = {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)  # what `alive` was read for
+    gone = {f for f in held if f in snap.where and f not in alive and f not in remap}
+
+    def entry(f: str) -> str:
+        return f"{snap.where[f][0]}{GONE_SEP}{f}"
+
     new: dict[str, set[str]] = defaultdict(set)
     for t, f in snap.edges:
-        if (f not in alive and f not in remap and f in snap.where and f not in snap.tests
-                and t in snap.tests and t not in removed):
-            new[remap.get(t, t)].add(f"{snap.where[f][0]}{GONE_SEP}{f}")
+        if f in gone and t in snap.tests and t not in removed:
+            new[remap.get(t, t)].add(entry(f))
+    survivors = [t for t in snap.tests if t not in removed]
+    for f in gone & snap.order_dependent:
+        for t in survivors:
+            new[remap.get(t, t)].add(entry(f))
+    for f in gone & set(snap.order_scope):
+        prefixes = tuple(p + "::" for p in snap.order_scope[f])
+        for t in survivors:
+            if (snap.where.get(t, ("",))[0] in snap.order_scope[f]
+                    or any(r.startswith(prefixes) for r in snap.tests[t])):
+                new[remap.get(t, t)].add(entry(f))
     rows = []
     for t, had in snap.gone_ran.items():
         if t in removed:

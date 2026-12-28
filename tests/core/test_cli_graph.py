@@ -387,7 +387,8 @@ def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, gra
     _commit_all(repo, "edit d")
     _sync(graph, root)
     assert _tests_for(root)[0] == {"b", "c", "d"}
-    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"lib.py": {2, 3}}}, complete=True)
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"tests/test_lib.py": {4 + 4 * i}}
+                                         for i, n in enumerate("abcd")}, complete=True)
     cli._advance_coverage_commit(graph, root, None)
     assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
 
@@ -401,6 +402,40 @@ def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, gra
                                               "    y = x + 1\n\n\ndef new(x):\n    y = x * 9\n    return y\n"))
     _sync(graph, root)
     assert _tests_for(root)[0] == {"b"}
+
+
+def test_tests_for_a_function_removed_after_its_file_moved(monkeypatch, graph, tmp_path):
+    """lib.py moves to core.py, b is deleted there, and core.py moves on to app.py, a sync after
+    each: the diff from the coverage names neither core.py nor b, yet test_b still calls b."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    for old, new, text in (("lib.py", "core.py", _lib(*_BODIES)), ("core.py", "core.py", _lib(a, c, d)),
+                           ("core.py", "app.py", _lib(a, c, d))):
+        (root / old).unlink()
+        (root / new).write_text(text)
+        _commit_all(repo, f"{old} -> {new}")
+        _sync(graph, root)
+    assert "b" in _tests_for(root)[0]
+
+
+def test_tests_for_a_test_another_test_calls_removed(monkeypatch, graph, tmp_path):
+    """test_c also calls test_d's helper test function, which a later sync removes with its file."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    (root / "tests" / "helpers_test.py").write_text("from lib import d\n\n\ndef test_helper():\n    assert d(0) == 3\n")
+    repo = git.Repo(str(root))
+    _commit_all(repo, "helper")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {5 * i + 2, 5 * i + 3}}
+                                         for i, n in enumerate("abcd")}
+                                | {"tests/helpers_test.py::test_helper": {"tests/helpers_test.py": {5}},
+                                   "tests/test_lib.py::test_c": {"lib.py": {12, 13}, "tests/helpers_test.py": {5}}},
+                                complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    (root / "tests" / "helpers_test.py").unlink()
+    _commit_all(repo, "drop the helper")
+    _sync(graph, root)
+    assert "c" in _tests_for(root)[0]
 
 
 def test_a_rebuilt_test_keeps_what_it_ran_that_a_sync_removed(monkeypatch, graph, tmp_path):
