@@ -1776,10 +1776,11 @@ def _worktree_changeset(source, raw: dict, prev_dirty: set[str]) -> ChangeSet:
 def stamp_worktree(writer: GraphWriter, proj_id: str, source, suffixes: tuple[str, ...]) -> None:
     """Store base_commit (= current HEAD) and dirty_paths (files uncommitted now) on the
     Project node, so the next save-triggered resync can diff against them (dirty set makes a
-    revert-to-committed re-emit)."""
+    revert-to-committed re-emit). While HEAD has no commit there is nothing to diff against: the
+    base is cleared (a None removes it), so the next resync is a full recompute."""
     head = source.head()
     paths: set[str] = set()
-    for suffix in suffixes:
+    for suffix in suffixes if head else ():
         d = source.changed_since(head, suffix)
         paths |= set(d["modified"]) | set(d["added"]) | set(d["deleted"])
         paths |= {p for pair in d["renamed"] for p in pair}

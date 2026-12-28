@@ -61,6 +61,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     _WRITE_BATCH,
     _WRITE_TIMEOUT_MS,
     COVERS,
+    GONE_SEP,
     SET_INNER,
     CoverageSnapshot,
     Span,
@@ -1224,6 +1225,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         for chunk in _chunks(sorted(covered)):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
+    # ... and what a resync removed is no longer code a test's recorded run went through (`_gone_ran`),
+    # once that test's coverage is replaced (not kept for cases or runner ids this run didn't take)
+    stale = sorted(replaced)
+    for chunk in _chunks(stale):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._gone_ran IS NOT NULL REMOVE n._gone_ran",
+               {"ids": chunk})
     # last, once the marks that keep tests running (`_unrecorded_children`, ...) are written: the
     # files no test runs. Any other coverage only takes from them the files it saw run.
     ran_files = set(ran_files) | {p for files in coverage.values() for p, lines in files.items() if lines}
@@ -4399,6 +4406,55 @@ def _on_new_side(graph, changed: dict[str, list[tuple[int, int]]], spans: dict[s
     return touched, unplaced, unknown
 
 
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _lost_tails(changed: dict[str, list[tuple[int, int]]], spans: dict[str, list[Span]], sides, source_root,
+                old_root, skip: set[str]) -> set[str]:
+    """The functions that lost their last lines to a hunk just below them, none of whose new lines
+    are theirs. A function with no closing line (Python's) ends at its last statement, so with its
+    `return y` removed and a new function added below, the new lines are all outside it -- and git
+    may even keep that `return y` as the new function's last line, adding the lines above it.
+    Either way, on the old side, the first code line after where the function now ends (not blank,
+    not a comment) is indented deeper than the function's header: it was the function's own."""
+    from auryn.core import impact
+
+    out: set[str] = set()
+    renamed = impact._old_paths(sides.diff)
+    for path, hunks in impact._hunks(sides.diff).items():
+        if path not in changed or path in skip or not spans.get(path):
+            continue
+        old_path = renamed.get(path, path)
+        text, old_text = _read(source_root, path), _read(old_root, old_path)
+        if text is None or old_text is None:
+            continue
+        lines, old_lines = text.split("\n"), old_text.split("\n")
+        ends = defaultdict(list)
+        for sp in spans[path]:
+            if 0 < sp.lo <= len(lines):
+                ends[sp.hi].append(sp)
+        inert = inert_lines(old_path, old_text) or frozenset()
+        new_inert = inert_lines(path, text) or frozenset()
+        for h in hunks:
+            # the new line just above the hunk (a removal alone is anchored on it), past comments and blanks
+            end = min(h.new_start - 1 if h.new_count else h.new_start, len(lines))
+            while end > 0 and not ends.get(end) and (end in new_inert or not lines[end - 1].strip()):
+                end -= 1
+            if not ends.get(end):
+                continue
+            # the old side's first line below the function's new end: the removed ones, or after an insertion
+            k = h.start if h.count else h.start + 1
+            while k <= len(old_lines) and (k in inert or not old_lines[k - 1].strip()):
+                k += 1
+            if k > len(old_lines):
+                continue
+            for sp in ends[end]:
+                if _indent(old_lines[k - 1]) > _indent(lines[sp.lo - 1]):
+                    out.add(sp.id)
+    return out
+
+
 def _declares(d: Span) -> re.Pattern:
     """A line that declares the value `d` (`int LIMIT = 3;`, `A = 1, B = 2`)."""
     return re.compile(rf"(?<![\w$]){re.escape(d.name)}\s*[=;,\[]")
@@ -4542,6 +4598,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     if repo and sides:
         touched, unplaced, unknown = _on_new_side(graph, changed, spans, decl_spans, repo, sides, source_root, old_root)
         sel.stale_files = sorted(unknown)
+        touched |= _lost_tails(changed, spans, sides, source_root, old_root, unknown)
         # which of their lines changed isn't known: all of them did, for every rule below (setup, a
         # test's base class, code no test runs), each function as the graph has it
         # (a Go file's build-constraints marker stays: its package's tests run too)
@@ -4778,6 +4835,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for rid in listed.by_file.get(path, ()):
                 if rid in listed.unresolved:
                     select_direct_tests([rid], f"{path} changed")
+    # code a resync removed since the coverage was recorded (a function deleted, or renamed to new
+    # code), which the graph no longer has: the tests that ran it still call it (`_gone_ran`, #1342).
+    # Not only when the diff names its file: a diff from the coverage commit has the removal in it
+    # wherever the file has since moved
+    for tid, test_ids, entries in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true AND t._gone_ran IS NOT NULL "
+            "RETURN t.id, t.test_ids, t._gone_ran").result_set:
+        if entries and in_project(tid, project):
+            path, _, fid = sorted(entries)[0].rpartition(GONE_SEP)
+            sel.add([r for r in test_ids or () if live(r) and _runnable(r, listed)],
+                    f"ran {fid}, since removed from {path}")
     changed_spans: dict[str, Span] = {}
     dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
     # code no test reaches, in a file no coverage run measured: decided once every new test is

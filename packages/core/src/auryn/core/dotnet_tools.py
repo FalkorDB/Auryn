@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -139,10 +140,12 @@ class App:
     args: list[str]       # the project's own Microsoft.Testing.Platform arguments
 
 
-def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str]) -> App:
-    """The test application a project builds and the arguments `dotnet test` gives it
-    (`TestingPlatformCommandLineArguments`: a filter of the project's, an exit code it ignores)."""
-    res = subprocess.run([dotnet, "msbuild", project, "-nologo", "-getProperty:TargetPath",
+def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str], framework: str | None = None) -> App:
+    """The test application a project builds (for `framework`, of a project that builds for several)
+    and the arguments `dotnet test` gives it (`TestingPlatformCommandLineArguments`: a filter of the
+    project's, an exit code it ignores)."""
+    res = subprocess.run([dotnet, "msbuild", project, "-nologo", *([f"-property:TargetFramework={framework}"] if framework else []),
+                          "-getProperty:TargetPath",
                           "-getProperty:TestingPlatformCommandLineArguments", "-getProperty:IsTestingPlatformApplication",
                           "-getProperty:TargetFrameworks", "-getProperty:TargetFramework"],
                          capture_output=True, text=True, env=env, cwd=cwd, timeout=600)
@@ -154,7 +157,7 @@ def evaluate(dotnet: str, project: str, cwd: str, env: dict[str, str]) -> App:
         raise ValueError(f"couldn't read {project}'s properties from msbuild: {res.stdout.strip()[-500:]}") from e
     if not props.get("TargetPath"):
         several = props.get("TargetFrameworks") or "several target frameworks"
-        raise ValueError(f"{project} builds for {several}: a test project with one target framework is supported")
+        raise ValueError(f"{project} builds for {several}: name the one to run with the runner's `framework`")
     if (props.get("IsTestingPlatformApplication") or "").lower() != "true":
         raise ValueError(f"{project} is not a Microsoft.Testing.Platform test application (VSTest projects "
                          "aren't supported yet)")
@@ -181,9 +184,11 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _SUMMARY_LINE = re.compile(r"^  [a-z][a-z ]*: \S")  # the summary's `  duration: 373ms`, `  total: 5`
 
 
-def parse_listing(text: str) -> dict[str, set[str]]:
+def parse_listing(text: str, unnamed: list[str] | None = None) -> dict[str, set[str]]:
     """{class: methods} from `--list-tests`: one display name with its class per indented line,
-    up to the discovery summary."""
+    up to the discovery summary. A test named otherwise (a `DisplayName`, a theory row's
+    `TestDisplayName`) has no class: it goes to `unnamed`. Its class still runs whole when another of
+    its tests is listed, and one listed by none is a class no runner lists, selected on every change."""
     out: dict[str, set[str]] = {}
     for line in text.splitlines():
         line = _ANSI.sub("", line).rstrip("\r")
@@ -192,9 +197,24 @@ def parse_listing(text: str) -> dict[str, set[str]]:
         if not line.startswith("  ") or line.startswith("   ") or not line.strip() or _SUMMARY_LINE.match(line):
             continue
         got = test_name(line)
-        if not got:  # its class unknown, it could never be selected
-            raise ValueError(f"test `{line.strip()}` isn't named Class.Method (a custom DisplayName?): not supported")
+        if not got:
+            if unnamed is not None:
+                unnamed.append(line.strip())
+            continue
         out.setdefault(got[0], set()).add(got[1])
+    return out
+
+
+def listing_rows(text: str) -> Counter:
+    """How many tests (a theory's data rows each) `--list-tests` lists per class."""
+    out: Counter = Counter()
+    for line in text.splitlines():
+        line = _ANSI.sub("", line).rstrip("\r")
+        if line.lstrip().startswith(("Test discovery summary", "Test run summary")):
+            break
+        if line.startswith("  ") and not line.startswith("   ") and line.strip() and not _SUMMARY_LINE.match(line):
+            if got := test_name(line):
+                out[got[0]] += 1
     return out
 
 
@@ -578,6 +598,9 @@ def _merge(a: _Decl | None, b: _Decl) -> _Decl:
     return _Decl(test=a.test or b.test, conditional=True, attributed=True)
 
 
+UNNAMED = "display name: "  # the key of a test reported by a display name without its class
+
+
 def read_junit(path: str) -> Outcomes | None:
     """A JUnit XML report's methods by outcome (xUnit's --report-xunit-junit)."""
     out = Outcomes(set(), set(), set(), 0.0)
@@ -586,10 +609,11 @@ def read_junit(path: str) -> Outcomes | None:
     except ET.ParseError:  # cut short (a timeout, a crash): no report
         return None
     for case in root.iter("testcase"):
-        got = test_name(case.get("name") or "", case.get("classname"))
-        if not got:
-            continue
-        method = got[1]
+        name = case.get("name") or ""
+        got = test_name(name, case.get("classname"))
+        # a test named by a display name without its class (only this class runs): by that name, so
+        # that its skip or failure counts; marked, so that no method's static skip excuses it
+        method = got[1] if got else f"{UNNAMED}{name.split('(', 1)[0].strip() or name}"
         try:
             out.secs += float(case.get("time") or 0)
         except ValueError:
