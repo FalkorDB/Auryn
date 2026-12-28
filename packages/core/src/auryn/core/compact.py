@@ -650,10 +650,10 @@ def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,
            budget: int | None = None) -> str:
-    hits, hidden, capped = gq.read_past_tests(
-        lambda after, size: gq.name_search(graph, name, kind, size, after),
+    hits, hidden, capped = gq.locate_matches(
+        graph, name, kind,
         lambda nodes: [(h, h.test) for h in make_hits(graph, [(n, {}) for n in nodes])],
-        limit, gq.locate_candidates(limit), include_tests=include_tests,
+        limit, include_tests=include_tests,
     )
     hits.sort(key=lambda h: gq.locate_rank(name, h.props, h.label, h.path))
     shown, rest = hits[:limit], hits[limit:]

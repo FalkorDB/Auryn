@@ -53,6 +53,25 @@ def _under_root_skipped_dir(rel: str) -> bool:
     return bool(sep) and head in _ROOT_SKIPPED_DIRS
 
 
+def _inside(path: Path, root: Path, folders: dict[Path, bool]) -> bool:
+    """Whether the file at `path` really is under `root`: its folder resolves under it, and so does its
+    target if it is a symlink. A path that leaves the directory, through a linked file or a linked folder
+    above it, is never read: its bytes are another file's, and the graph would store them as this repo's.
+    `folders` holds each folder's answer, so a folder is resolved once, not once per file in it."""
+    folder = path.parent
+    inside = folders.get(folder)
+    if inside is None:
+        inside = folders[folder] = _resolves_under(folder, root)
+    return inside and (not path.is_symlink() or _resolves_under(path, root))
+
+
+def _resolves_under(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):  # a loop or an unreadable link: not read either
+        return False
+
+
 def log_skipped_generated(skipped: list[tuple[str, str]]) -> None:
     """One INFO line naming what was dropped as generated/vendored -- never a silent cut."""
     sample = ", ".join(f"{p} [{r}]" for p, r in skipped[:5])
@@ -106,10 +125,15 @@ class LocalDirectorySource:
         by_hash: dict[str, Path] = {}
         skipped: list[tuple[str, str]] = []
         unstorable: list[str] = []
+        outside: list[str] = []
+        folders: dict[Path, bool] = {}
         for path in self._iter_candidate_files():
             rel = path.relative_to(self._root).as_posix()
             if not is_storable_path(rel):
                 unstorable.append(rel)
+                continue
+            if not _inside(path, self._root, folders):
+                outside.append(rel)
                 continue
             data = path.read_bytes()
             # Drop generated/vendored files before hashing, so they're absent from the file set,
@@ -131,6 +155,9 @@ class LocalDirectorySource:
         if skipped:
             log_skipped_generated(self._skipped_generated)
         log_skipped_unstorable(sorted(unstorable))
+        if outside:
+            logger.warning("skipped %d file(s) that a symlink puts outside %s: %s%s", len(outside), self._root,
+                           ", ".join(sorted(outside)[:5]), f" (+{len(outside) - 5} more)" if len(outside) > 5 else "")
 
     def _iter_candidate_files(self) -> Iterator[Path]:
         """Absolute paths of the files to consider, *before* the generated/vendored filter. The base
