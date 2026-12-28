@@ -4883,6 +4883,20 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                     "RETURN DISTINCT t.test_ids", ids):
             sel.add([r for r in tids or () if live(r)], why_reader)
+        # what they compute may reach other tests: shared setup, code run once per process, and a
+        # module reading it as it loads (at import, before any test), whose users read the value
+        shared = shared_by(ids)
+        loaded = {m for (m,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._import_time = true "
+                                             "RETURN n.id", [modules[f] for f in readers if f in modules])}
+        for f in readers:
+            if shared is not None and modules.get(f) in loaded:
+                using = users_of_module(f)
+                shared = shared + using if using else None
+        if shared is None:
+            if path not in sel.run_all:
+                sel.run_all.append(path)
+        else:
+            sel.add([r for r in dict.fromkeys(shared) if live(r) and _runnable(r, listed)], why_reader)
 
     texts: dict[str, str] = {}
 
@@ -4936,21 +4950,31 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         ids = [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
         out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                               "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
-        # code of theirs run once per process names only the first test to run it: any test may
-        # read it (none returned: every test); setup shared by a file's tests, all of them
+        shared = shared_by(ids)
+        if shared is None:
+            return []  # (none: every test)
+        return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
+
+    def shared_by(ids: list[str]) -> list[str] | None:
+        """The tests sharing what this code computes, beyond those its coverage names: every test of
+        the files a shared setup is credited to (`_order_scope`); None for code run once per process
+        that the order check flagged, whose coverage names only the first test (any test may read
+        it). Code merely run at import is no such flag: its readers are found by its users."""
         if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
-                        "AND n._import_time IS NULL RETURN n.id LIMIT 1", ids):
-            return []
+                        "AND (n._import_time IS NULL OR n._order_check = true) RETURN n.id LIMIT 1", ids):
+            return None
+        out: list[str] = []
         for _fid, scope in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                         "RETURN n.id, n._order_scope", ids):
             prefixes = tuple(f + "::" for f in scope)
             out += [t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
             out += _tests_in_files(graph, spans, scope, listed, project)
-        return [r for r in dict.fromkeys(out) if live(r) and _runnable(r, listed)]
+        return out
 
     def importing_files(paths: set[str]) -> set[str]:
         """The files importing any of `paths`, directly or through other files (up to _STATIC_DEPTH):
-        by an import of the module, or of its package naming it (`from pkg import mod`, under any
+        by an import of the module, or of its package naming it (`from pkg import mod`, or a
+        subpackage's `__init__.py` as `from pkg import sub`, under any
         local name -- the edge keeps the local one, so the importer's text is checked for the
         module's; one whose text can't be read counts)."""
         seen, frontier = set(paths), set(paths)
@@ -4961,10 +4985,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             found = {f for (m, f) in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Entity {id: id}) "
                                                   "RETURN DISTINCT x.id, coalesce(x.path, x.file_path)", list(by_id))
                      if f and in_project(m, project)}
-            for mid_, m, f in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Package)-[:HAS_MODULE]->"
+            for mid_, m, f in _rows(graph, "UNWIND $ids AS id MATCH (x)-[:IMPORTS]->(:Package)-[:HAS_MODULE|HAS_SUBPACKAGE]->"
                                            "(:Entity {id: id}) RETURN DISTINCT id, x.id, coalesce(x.path, x.file_path)",
                                     list(by_id)):
                 stem = posixpath.splitext(posixpath.basename(by_id[mid_]))[0]
+                if stem == "__init__":  # a package: imported by its folder's name
+                    stem = posixpath.basename(posixpath.dirname(by_id[mid_]))
                 if f and in_project(m, project) and (not text_of(f) or re.search(rf"\b{re.escape(stem)}\b", text_of(f))):
                     found.add(f)
             frontier = found - seen
@@ -5294,7 +5320,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
             continue
-        if file_spans is None and _CI_CONFIG.search(path):
+        if file_spans is None and _CI_CONFIG.search(path) and not _DEPENDENCY_NAME.search(posixpath.basename(path)):
             # a CI service's own config (a workflow, Dependabot's): the service reads it, not a test
             # run -- the tests naming it, which may read it as data, and not its folder's: code the
             # tests run beside it (.github/scripts) doesn't load it, and above that is every test

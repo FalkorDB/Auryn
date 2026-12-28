@@ -3119,8 +3119,13 @@ def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming
     (root / ".github" / "labeler.yml").write_text("x: y\n")
     (root / "codecov.yml").write_text("comment: false\n")
     (root / "pkg" / "tests" / "test_ci.py").write_text(
-        "def test_gate():\n    assert True\n\n\ndef test_release():\n    assert open('release.yml')\n")
+        "def test_gate():\n    assert True\n\n\ndef test_release():\n    assert open('release.yml')\n\n\n"
+        "def test_show():\n    from pkg.show import show\n    assert show()\n")
     (root / "pkg" / "badge.py").write_text("TEXT = open('labeler.yml').read()\n")  # read as it loads
+    (root / "pkg" / "banner.py").write_text("TEXT = open('banner.yml').read()\n")  # ...at import, before any test
+    (root / "pkg" / "show.py").write_text("from pkg.banner import TEXT\n\n\ndef show():\n    return TEXT\n")
+    (root / ".github" / "banner.yml").write_text("hi\n")
+    (root / ".github" / "environment.yml").write_text("dependencies: []\n")
     (root / "web").mkdir()
     (root / "web" / "badge.test.js").write_text("test('badge', () => require('fs').readFileSync('codecov.yml'));\n")
     repo.git.add(A=True)
@@ -3129,16 +3134,21 @@ def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming
     gate, release = "pkg/tests/test_ci.py::test_gate", "pkg/tests/test_ci.py::test_release"
     test_impact.ingest_coverage(graph, {**COVERAGE, gate: {".github/scripts/gate.py": {2}, "pkg/tests/test_ci.py": {2}},
                                         release: {"pkg/tests/test_ci.py": {6}, "pkg/badge.py": {1}},
-                                        "web/badge.test.js": {"web/badge.test.js": {1}}})
+                                        "web/badge.test.js": {"web/badge.test.js": {1}},
+                                        "pkg/tests/test_ci.py::test_show": {"pkg/show.py": {5}}},
+                                everywhere={"pkg/banner.py": {1}})
     def sel(path):
         return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=str(root))
     for path in (".github/workflows/ci.yml", ".github/dependabot.yml"):
         assert (sel(path).tests, sel(path).run_all) == ({}, []), path
     assert (list(sel("codecov.yml").tests), sel("codecov.yml").run_all) == (["web/badge.test.js"], [])  # any language
     assert list(sel(".github/labeler.yml").tests) == [release]  # module-level code naming it ran under it
+    assert list(sel(".github/banner.yml").tests) == ["pkg/tests/test_ci.py::test_show"]  # read at import: its users
+    assert sel(".github/environment.yml").run_all == [".github/environment.yml"]  # a dependency spec: every test
     assert (list(sel(".github/labels.yml").tests), sel(".github/labels.yml").run_all) == ([gate], [])  # run code naming it
     (root / ".github" / "workflows" / "release.yml").write_text("on: push\n")
-    assert sorted(sel(".github/workflows/release.yml").tests) == [gate, release]  # the tests of a file naming it
+    assert sorted(sel(".github/workflows/release.yml").tests) == [gate, release, "pkg/tests/test_ci.py::test_show"]
+    # (the tests of a file naming it)
     assert list(sel(".github/scripts/gate.py").tests) == [gate]           # loaded: its coverage
 
 
@@ -3157,6 +3167,11 @@ def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_usi
     (root / "pkg" / "tests" / "test_facade.py").write_text("from pkg.facade import sides\n\n\ndef test_sides():\n"
                                                          "    assert sides() == 4\n")
     (root / "pkg" / "plain.py").write_text("def one():\n    return 1\n")
+    (root / "pkg" / "settings").mkdir()
+    (root / "pkg" / "settings" / "__init__.py").write_text("LIMIT = 3\n")
+    (root / "pkg" / "conf.py").write_text("from pkg import settings\n\n\ndef limit():\n    return settings.LIMIT\n")
+    (root / "pkg" / "tests" / "test_conf.py").write_text("from pkg.conf import limit\n\n\ndef test_limit():\n"
+                                                       "    assert limit() == 3\n")
     (root / "pkg" / "tests" / "test_geo.py").write_text("from pkg.geo import corners\n\n\ndef test_corners():\n"
                                                       "    assert corners() == 4\n")
     (root / "pkg" / "tests" / "test_plain.py").write_text("from pkg.plain import one\n\n\ndef test_one():\n"
@@ -3165,11 +3180,12 @@ def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_usi
     repo.index.commit("model", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
     _ingest(graph, root)
     corners, one = "pkg/tests/test_geo.py::test_corners", "pkg/tests/test_plain.py::test_one"
-    sides = "pkg/tests/test_facade.py::test_sides"
+    sides, conf = "pkg/tests/test_facade.py::test_sides", "pkg/tests/test_conf.py::test_limit"
     test_impact.ingest_coverage(graph, {**COVERAGE, corners: {"pkg/geo.py": {5}, "pkg/tests/test_geo.py": {5}},
                                         one: {"pkg/plain.py": {2}, "pkg/tests/test_plain.py": {5}},
-                                        sides: {"pkg/facade.py": {5}, "pkg/tests/test_facade.py": {5}}},
-                                everywhere={"pkg/model.py": {1, 4, 5, 6}}, complete=True)
+                                        sides: {"pkg/facade.py": {5}, "pkg/tests/test_facade.py": {5}},
+                                        conf: {"pkg/conf.py": {5}, "pkg/tests/test_conf.py": {5}}},
+                                everywhere={"pkg/model.py": {1, 4, 5, 6}, "pkg/settings/__init__.py": {1}}, complete=True)
     sel = test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root))
     assert (sorted(sel.tests), sel.run_all) == ([sides, corners], [])
     # the user's code is setup shared by a file's tests (its coverage names the first): all of them;
@@ -3180,7 +3196,13 @@ def test_a_module_of_dataclasses_run_at_import_selects_the_tests_of_the_code_usi
     assert (sorted(sel.tests), sel.run_all) == ([sides, corners, one], [])
     graph.query("MATCH (n {id: $id}) SET n._order_dependent = true", {"id": fid})
     assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
-    graph.query("MATCH (n {id: $id}) REMOVE n._order_scope, n._order_dependent", {"id": fid})
+    graph.query("MATCH (n {id: $id}) SET n._import_time = true, n._order_check = true", {"id": fid})  # both runs saw it
+    assert test_impact.select_tests(graph, {"pkg/model.py": [(6, 6)]}, source_root=str(root)).run_all == ["pkg/model.py"]
+    graph.query("MATCH (n {id: $id}) REMOVE n._order_scope, n._order_dependent, n._import_time, n._order_check",
+                {"id": fid})
+    # constants in a subpackage's __init__.py, imported as `from pkg import settings`
+    sel = test_impact.select_tests(graph, {"pkg/settings/__init__.py": [(1, 1)]}, source_root=str(root))
+    assert (list(sel.tests), sel.run_all) == ([conf], [])
     for f in ("geo.py", "adapter.py", "facade.py"):  # nothing uses it now
         (root / "pkg" / f).write_text("def corners():\n    return 4\n")
     repo.git.add(A=True)
