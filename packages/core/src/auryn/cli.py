@@ -2413,6 +2413,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               "run_all_code": _run_all_code(graph, project, sel.run_all),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
@@ -2436,6 +2437,21 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
+    """`tests-for --json`'s "run_all_code": the entries of `run_all` that are code the graph holds (a
+    module's code that runs once per process, or what a build runs), or no file (the coverage's
+    commit missing). A change to those can change which functions a test runs, and so its recorded
+    coverage; the others (a lockfile, a workflow, a manifest, a submodule's commit) change how the
+    suite runs, not the project's code: a recording can keep the coverage of the tests they don't
+    otherwise select (the GitHub Action's `full-recording: code`)."""
+    from auryn.core import test_impact
+
+    if not run_all:
+        return []
+    modules = test_impact.module_nodes(graph, project)
+    return [e for e in run_all if e.startswith("(") or " (" in e or e in modules]
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:

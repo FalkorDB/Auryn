@@ -1,0 +1,71 @@
+"""`auryn tests-for --json`'s `run_all_code`: of the files that need every test, those that are code
+the graph holds (or no file at all). A recording can keep the coverage of the tests the others (a
+lockfile, a workflow) don't otherwise select: they change how the suite runs, not what a test runs."""
+from __future__ import annotations
+
+import json
+
+import git
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, test_impact
+from auryn.core.graph_client import GraphWriter
+
+FILES = {"lib.py": "def f(x):\n    return x + 1\n", "tests/__init__.py": "",
+         "tests/test_lib.py": "from lib import f\n\n\ndef test_f():\n    assert f(1) == 2\n",
+         "uv.lock": "version = 1\n", ".github/workflows/ci.yml": "on: push\n"}
+ACTOR = git.Actor("T", "t@example.com")
+
+
+def _setup(graph, tmp_path, monkeypatch, covered=None):
+    root = tmp_path / "proj"
+    for rel, text in FILES.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    repo.git.add(A=True)
+    base = repo.index.commit("base", author=ACTOR, committer=ACTOR).hexsha
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.mark_tests(graph, ["tests/test_lib.py::test_f"], str(root))
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_f": {"lib.py": {2}, "tests/test_lib.py": {5}}},
+                                complete=True)
+    test_impact.set_coverage_commit(graph, covered or base)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    return root, repo, base
+
+
+def _json(root, base):
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    return json.JSONDecoder().raw_decode(res.stdout[res.stdout.index("{"):])[0]
+
+
+def test_a_lockfile_and_a_workflow_need_every_test_but_are_no_code(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    (root / "uv.lock").write_text("version = 2\n")
+    (root / ".github/workflows/ci.yml").write_text("on: [push, pull_request]\n")
+    (root / "lib.py").write_text("def f(x):\n    return x + 1 + 0\n")
+    repo.git.add(A=True)
+    repo.index.commit("bump", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert "uv.lock" in doc["run_all"] and doc["run_all_code"] == [], doc
+    assert "tests/test_lib.py::test_f" in doc["tests"], doc  # the rest of the selection, still there
+
+
+def test_a_missing_coverage_commit_counts_as_code(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, covered="0123456789abcdef0123456789abcdef01234567")
+    (root / "lib.py").write_text("def f(x):\n    return x + 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all"] and doc["run_all_code"] == doc["run_all"], doc
+
+
+def test_no_run_all_no_code(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    (root / "lib.py").write_text("def f(x):\n    return x + 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("edit", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all"] == [] and doc["run_all_code"] == [], doc

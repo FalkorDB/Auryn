@@ -684,7 +684,11 @@ for `test_x[1]`), with the time of all its cases. A test never timed is absent. 
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
-the empty output as "no tests". In a graph shared by several
+the empty output as "no tests". `run_all_code` in `--json` lists those of them that are code the graph
+holds (once-per-process code, a build-time generator) or no file (the coverage's commit missing): a
+change to them can change which functions a test runs. The others (a lockfile, a workflow, a manifest)
+change how the suite runs, so a coverage recording can still keep the coverage of the tests they don't
+otherwise select, as the GitHub Action does with `full-recording: code`. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
