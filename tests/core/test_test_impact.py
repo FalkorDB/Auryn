@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import textwrap
 
 import git
@@ -2047,6 +2048,197 @@ def test_a_lockfile_change_runs_the_tests_of_the_workspaces_it_reaches(graph, tm
     assert sel(bump(YARN, 'resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"')).run_all == ["yarn.lock"]
     assert sel(YARN, old=None).run_all == ["yarn.lock"]
     assert test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root)).run_all == ["yarn.lock"]
+
+
+SINGLE_YARN = """\
+__metadata:
+  version: 8
+  cacheKey: 10
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    "@types/pad": "npm:^1.0.0"
+    esbuild: "npm:^0.20.0"
+    jest: "npm:^30.0.0"
+    left-pad: "npm:^1.0.0"
+    lodash: "npm:^4.0.0"
+    ms: "npm:^2.0.0"
+  languageName: unknown
+  linkType: soft
+
+"ms@npm:^2.0.0":
+  version: 2.1.3
+  resolution: "ms@npm:2.1.3"
+  checksum: 10/mmm
+  languageName: node
+  linkType: hard
+
+"@types/pad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "@types/pad@npm:1.0.0"
+  checksum: 10/ttt
+  languageName: node
+  linkType: hard
+
+"esbuild@npm:^0.20.0":
+  version: 0.20.0
+  resolution: "esbuild@npm:0.20.0"
+  checksum: 10/eee
+  languageName: node
+  linkType: hard
+
+"jest@npm:^30.0.0":
+  version: 30.0.0
+  resolution: "jest@npm:30.0.0"
+  dependencies:
+    lodash: "npm:^4.0.0"
+  checksum: 10/jjj
+  languageName: node
+  linkType: hard
+
+"left-pad@npm:^1.0.0":
+  version: 1.3.0
+  resolution: "left-pad@npm:1.3.0"
+  checksum: 10/bbb
+  languageName: node
+  linkType: hard
+
+"lodash@npm:^4.0.0":
+  version: 4.17.21
+  resolution: "lodash@npm:4.17.21"
+  checksum: 10/ccc
+  languageName: node
+  linkType: hard
+"""
+
+
+def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_path):
+    """A single-package repository: a lockfile change moving its own dependencies runs the tests
+    that load a file importing a moved package, as a change to that import would -- package.json's
+    new versions with it. A package no file imports (a test runner), or one only a file no test loads
+    imports (a build script), runs every test; one only a declaration file imports runs none."""
+    root = tmp_path / "app"
+    (root / "src").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    files = {
+        "src/pad.ts": "import leftPad from 'left-pad';\nexport function pad(s: string) {\n  return leftPad(s, 2);\n}\n",
+        "src/ids.ts": "import { identity } from \"lodash/identity\";\nexport function id(s: string) {\n  return identity(s);\n}\n",
+        "src/types.d.ts": "import type { Pad } from '@types/pad';\nexport type P = Pad;\n",
+        "scripts/build.ts": "import { build } from 'esbuild';\nexport function run() {\n  return build({});\n}\n",
+        "src/pad.test.ts": "import { pad } from './pad';\n\nit('pads', () => {\n  expect(pad('x')).toBe(' x');\n});\n",
+        "src/ids.test.ts": "import { id } from './ids';\n\nit('ids', () => {\n  expect(id('x')).toBe('x');\n});\n",
+        # loads src/pad.ts, runs none of its functions
+        "src/load.test.ts": "import './pad';\n\nit('loads', () => {\n  expect(1).toBe(1);\n});\n",
+        # imports left-pad itself; no coverage recorded for it yet
+        "src/direct.test.ts": "import leftPad from 'left-pad';\n\nit('pads', () => {\n  expect(leftPad('x', 2)).toBe(' x');\n});\n",
+        # CommonJS: a require(), which is no IMPORTS edge
+        "src/dur.ts": "export function dur(s: string) {\n  const ms = require(\"ms\");\n  return ms(s);\n}\n",
+        "src/dur.test.ts": "import { dur } from './dur';\n\nit('dur', () => {\n  expect(dur('1s')).toBe(1000);\n});\n",
+    }
+    for rel, text in files.items():
+        (root / rel).write_text(text)
+    deps = {"@types/pad": "^1.0.0", "esbuild": "^0.20.0", "jest": "^30.0.0", "left-pad": "^1.0.0", "lodash": "^4.0.0",
+            "ms": "^2.0.0"}
+    manifest = {"name": "app", "scripts": {"test": "jest"}, "devDependencies": deps}
+    (root / "package.json").write_text(json.dumps(manifest))
+    (root / "yarn.lock").write_text(SINGLE_YARN)
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {
+        "src/pad.test.ts": {"src/pad.ts": {1, 2, 3}},
+        "src/ids.test.ts": {"src/ids.ts": {1, 2, 3}},
+        "src/load.test.ts": {"src/pad.ts": {1}},
+        "src/dur.test.ts": {"src/dur.ts": {1, 2, 3}},
+    }, source_root=str(root))
+
+    def sel(old_resolution, new_resolution, new_manifest=None, also=None):
+        new = SINGLE_YARN.replace(old_resolution, new_resolution)
+        (root / "yarn.lock").write_text(new)
+        (root / "package.json").write_text(json.dumps(new_manifest or manifest))
+        old = {"yarn.lock": SINGLE_YARN, "package.json": json.dumps(manifest)}
+        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)], "package.json": [(1, 1)], **(also or {})},
+                                        source_root=str(root), old_root=lambda p: old.get(p, _read(p)))
+
+    def _read(p):
+        return (root / p).read_text() if (root / p).exists() else None
+
+    bumped = {**manifest, "devDependencies": {**deps, "left-pad": "^1.3.1"}}
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped)
+    assert s.run_all == [] and sorted(s.tests) == ["src/direct.test.ts", "src/load.test.ts", "src/pad.test.ts"]
+    # with a function of an importing file edited too: still every test loading it
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped, {"src/pad.ts": [(3, 3)]})
+    assert s.run_all == [] and sorted(s.tests) == ["src/direct.test.ts", "src/load.test.ts", "src/pad.test.ts"]
+    # a package a file require()s
+    s = sel('resolution: "ms@npm:2.1.3"', 'resolution: "ms@npm:2.1.4"')
+    assert s.run_all == [] and sorted(s.tests) == ["src/dur.test.ts"]
+    # lodash moves under jest too, which no file imports: every test
+    s = sel('resolution: "lodash@npm:4.17.21"', 'resolution: "lodash@npm:4.18.0"')
+    assert sorted(s.run_all) == ["package.json", "yarn.lock"]
+    s = sel('resolution: "@types/pad@npm:1.0.0"', 'resolution: "@types/pad@npm:1.0.1"')
+    assert s.run_all == [] and s.tests == {}
+    assert sorted(sel('resolution: "jest@npm:30.0.0"', 'resolution: "jest@npm:30.1.0"').run_all) == [
+        "package.json", "yarn.lock"]
+    assert sorted(sel('resolution: "esbuild@npm:0.20.0"', 'resolution: "esbuild@npm:0.20.1"').run_all) == [
+        "package.json", "yarn.lock"]
+    # package.json changed beyond its dependencies: it runs every test, as before
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', {**bumped, "type": "module"})
+    assert s.run_all == ["package.json"] and "src/pad.test.ts" in s.tests
+    bump_pad = ('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped)
+    # a package also used where the graph's code can't tell: everything -- a component the
+    # ingestor doesn't read, a JSON config, a script of package.json's
+    for rel, text in (("src/Pad.vue", "<script>\nimport leftPad from 'left-pad';\n</script>\n"),
+                      (".babelrc", '{"plugins": ["left-pad"]}\n'), (".mocharc.yml", "require: [left-pad/register]\n"),
+                      ("scripts/build.cjs", "require(`left-pad`);\n")):
+        (root / rel).write_text(text)
+        assert "yarn.lock" in sel(*bump_pad).run_all, rel
+        (root / rel).unlink()
+    for script in ("left-pad src", "node ./node_modules/left-pad/bin/pad.js"):
+        assert "yarn.lock" in sel(*bump_pad[:2], {**bumped, "scripts": {"pad": script}}).run_all, script
+    assert sel(*bump_pad).run_all == []
+    # ...a runner's config, which every test of its folder runs under, though a test loaded it
+    (root / "vitest.config.ts").write_text("import ms from 'ms';\nexport default { timeout: ms('1s') };\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"src/dur.test.ts": {"src/dur.ts": {1, 2, 3}, "vitest.config.ts": {1, 2}}},
+                                source_root=str(root))
+    assert "yarn.lock" in sel('resolution: "ms@npm:2.1.3"', 'resolution: "ms@npm:2.1.4"').run_all
+    (root / "vitest.config.ts").unlink()
+    # the runner's list: its tests of an importing file run, the list's own way of naming them
+    (root / "yarn.lock").write_text(SINGLE_YARN.replace(*bump_pad[:2]))
+    s = test_impact.select_tests(graph, {"yarn.lock": [(1, 1)]}, source_root=str(root),
+                                 old_root=lambda p: SINGLE_YARN if p == "yarn.lock" else _read(p),
+                                 test_list=["src/pad.test.ts", "src/dur.test.ts", "src/ids.test.ts"])
+    assert s.run_all == [] and "src/pad.test.ts" in s.tests and "src/ids.test.ts" not in s.tests
+    # a file that names it and can't be read, or a package.json that isn't JSON: everything; a path
+    # that is no file (a submodule's folder, a dangling link) names nothing
+    (root / "dangling.js").symlink_to(root / "missing.js")
+    assert sel(*bump_pad).run_all == []
+    (root / "dangling.js").unlink()
+    users = test_impact._dependency_users
+    modules = test_impact.module_nodes(graph, None)
+    assert users(graph, ["left-pad"], "", lambda p: None, ["src/pad.ts"], modules, None, lambda f: True) is None
+    assert users(graph, ["left-pad"], "", lambda p: "{", ["package.json"], modules, None, lambda f: True) is None
+    assert users(graph, ["left-pad"], "", str(root), None, modules, None, lambda f: True) is None  # no inventory
+    assert users(graph, ["unused"], "", str(root), ["src/pad.ts"], modules, None, lambda f: True) is None  # no user
+    assert not test_impact._only_dependencies_changed("{", "{}")
+    assert not test_impact._only_dependencies_changed("[]", "[]")
+    # the files of the new side: a checkout's (git's list, else its folders), a revision's, or none known
+    assert "src/pad.ts" in test_impact._file_inventory(str(root), None, None)
+    assert "node_modules/x/index.js" not in test_impact._file_inventory(str(root), None, None)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.js").write_text("1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"], check=True)
+    from auryn.core.impact import DiffSides
+    assert test_impact._file_inventory(lambda p: None, str(repo), DiffSides("", "HEAD", "HEAD")) == ["a.js"]
+    assert test_impact._file_inventory(str(repo), None, None) == ["a.js"]
+    assert test_impact._file_inventory(lambda p: None, None, None) == []
+    # ...or a file no test loads (a tool's config, a build script)
+    (root / "scripts" / "lint.config.js").write_text("export default { plugins: ['left-pad'] };\n")
+    _ingest(graph, root)
+    assert "yarn.lock" in sel(*bump_pad).run_all
 
 
 # -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------
