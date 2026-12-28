@@ -34,8 +34,8 @@ FILES = {
             y.min(LIMIT)
         }
         """),
-    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = 1;\n    a + 1\n}\n",
-    "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n",
+    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::LEVEL;\n    a + 1\n}\n",
+    "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n\npub use search::DEPTH as LEVEL;\n",
     "src/cold/insert.rs": textwrap.dedent("""\
         pub const LIMIT: usize = 3;
 
@@ -215,6 +215,23 @@ def test_a_macro_changed_with_a_function_beside_it_selects_the_tests_naming_it(g
     head = _change(root, repo, {"src/cold/insert.rs": (  # (one range: the function's end to the macro)
         "    v.insert(at, x);\n}\n\n#[macro_export]\nmacro_rules! spare {\n    () => { 1 };",
         "    v.insert(at, x + 1);\n} // insert\n// spare\n#[macro_export] // exported\nmacro_rules! spare { // one\n    () => { 2 };")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
+
+
+def test_a_constant_renamed_on_its_way_selects_the_tests_running_code_naming_the_new_name(graph, project):
+    """`pub use search::DEPTH as LEVEL` in a module no test runs; effects/mod.rs (test_b's) uses LEVEL."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("DEPTH: usize = 2", "DEPTH: usize = 3")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
+    assert any("runs code using src/cold/search.rs" in w
+               for t, why in sel["tests"].items() if t.startswith("tests/flow/test_b.py") for w in why), sel
+
+
+def test_a_removed_macro_selects_the_tests_naming_it(graph, project):
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/insert.rs": ("#[macro_export]\nmacro_rules! spare {\n    () => { 1 };\n}\n", "")})
     sel = _tests_for(root, base, head)
     assert not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {"tests/flow/test_a.py"}, sel
 

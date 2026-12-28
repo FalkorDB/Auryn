@@ -4751,6 +4751,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return path in tree and _may_be_untested(path)
 
     user_texts: dict[str, str] = {}  # the files tests ran code of, and the tests' own, read once: for select_users
+    alias_texts: dict[str, str] = {}  # every source file's text, read once: a constant's aliases (select_users)
 
     def select_users(path: str, macros: bool = True) -> None:
         """What a change to declarations of `path` (a constant, a macro: no line coverage measures
@@ -4779,8 +4780,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             names |= {n for (n,) in graph.ro_query(
                 "MATCH (f:File)-[:DEFINES]->(d:Macro) WHERE f.path = $p OR f.file_path = $p "
                 "RETURN DISTINCT d.name", {"p": path}).result_set if n}
-            names |= {a or b for a, b in _MACRO_DEF.findall(_read(source_root, path) or _read(old_root, path) or "")}
+            names |= _macro_names(_read(source_root, path)) | _macro_names(_read(old_root, path))
+        # one added or removed (its users: tests still naming a removed one), wherever the change is
+        names |= _macro_names(_read(source_root, path)) ^ _macro_names(_read(old_root, path))
         names = {n.rsplit(".", 1)[-1] for n in names}
+        if names:  # ...and what any file renames one to (`pub use search::DEPTH as LEVEL`), and so on
+            if not alias_texts:
+                alias_texts.update((f, _read(source_root, f) or "") for f in sorted(set(spans) | set(modules)))
+            seen_names: set[str] = set()
+            while fresh := names - seen_names:
+                seen_names |= fresh
+                alias = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(fresh))) + r")\s+as\s+([A-Za-z_$][\w$]*)")
+                names |= {a for text in alias_texts.values() for a in alias.findall(text)}
         if names:
             if not user_texts:
                 tests = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
@@ -5238,7 +5249,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
             sel.add(live_importers(path), f"imports {path}, which changed")
-        if file_changed and untested(path):  # a constant (a macro) changed beside a function changed (its tests: none)
+        if untested(path) and (file_changed or _macro_names(_read(source_root, path)) != _macro_names(_read(old_root, path))):
+            # a constant (a macro) changed beside a function changed (its tests: none), a macro removed
             select_users(path, macros=any(not any(s.lo <= n <= s.hi for s in file_spans)
                                           for (lo, hi), hit in hits.items() if hit for n in range(lo, hi + 1)))
         for (lo, hi), hit in hits.items():
@@ -5569,6 +5581,11 @@ _TOKENS = {
     "other": re.compile("|".join((_DQ, _SQ, _BQ)), re.S),
 }
 _MACRO_DEF = re.compile(r"\bmacro_rules!\s*([A-Za-z_]\w*)|^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
+def _macro_names(text: str | None) -> set[str]:
+    """The macros a source defines by its text (`_MACRO_DEF`)."""
+    return {a or b for a, b in _MACRO_DEF.findall(text or "")}
+
+
 _TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cu", ".cuh", ".go", ".java",
                                   ".kt", ".kts", ".scala", ".cs", ".swift", ".groovy"), "c"),
                  **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".dart"), "js"),
