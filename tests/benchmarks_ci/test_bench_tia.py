@@ -305,6 +305,14 @@ def test_runners_that_cant_shorten_a_long_test_are_not_started():
     assert shard_tests.runners_for(files, in_place=False) == 2
 
 
+def test_a_second_runner_must_earn_its_start_up_even_when_it_fits():
+    # a 299 s test and 154 s of short ones (two at a time): one runner ~304 s (past RUNNER_SECONDS),
+    # two ~299 s -- a 5 s gain for a 20 s start-up, so one runner
+    files = {"tests/test_long.py": (_recorded(299) / 2, _recorded(299) / 2), **_files(77.0, 77.0)}
+    assert shard_tests.runners_for(files, in_place=False) == 1
+    assert shard_tests.runners_for(files) == 0
+
+
 def test_nothing_selected_starts_no_runner():
     assert shard_tests.runners_for({}, in_place=False) == shard_tests.runners_for({}, whole=True) == 0
 

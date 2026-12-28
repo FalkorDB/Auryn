@@ -85,8 +85,8 @@ def in_place_allowed() -> bool:
 def runners_for(files: Weights, in_place: bool = True, whole: bool = False) -> int:
     """How many new runners the tests get, by their expected time: the fewest that keep every runner's
     share within RUNNER_SECONDS, never more than files; 0 (in place) when one would do and `in_place`
-    allows. When no count does (a long run, or one long file), the fewest that come within a start-up
-    of the shortest share: a runner that can't shorten the run by its own start-up isn't started. The
+    allows (MAX_RUNNERS when no count does). Either way a runner that can't shorten the slowest share
+    by more than its own start-up isn't started (one long test can set the time on any count). The
     whole suite takes MAX_RUNNERS. None for no files."""
     if not files:
         return 0
@@ -94,8 +94,9 @@ def runners_for(files: Weights, in_place: bool = True, whole: bool = False) -> i
     if whole:
         return most
     share = {k: max(_runner_seconds(files, part) for part in _split(files, k)) for k in range(1, most + 1)}
-    fits = [k for k in share if share[k] <= RUNNER_SECONDS]
-    n = fits[0] if fits else min(k for k in share if share[k] <= min(share.values()) + STARTUP_SECONDS)
+    n = next((k for k in share if share[k] <= RUNNER_SECONDS), most)
+    while n > 1 and share[n - 1] <= share[n] + STARTUP_SECONDS:  # the last runner must earn its start-up
+        n -= 1
     return 0 if n == 1 and in_place else n
 
 
