@@ -181,6 +181,7 @@ class CoverageSnapshot:
     import_time: set[str] = field(default_factory=set)  # the ones a coverage run saw run at import
     order_scope: dict[str, list[str]] = field(default_factory=dict)
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
+    gone_ran: dict[str, list[str]] = field(default_factory=dict)  # test node id -> its `_gone_ran`
     hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
     paths: set[str] | None = None  # the files whose coverage it holds; None: all of them
     scope_tests: list[str] = field(default_factory=list)  # scoped: the tests whose edges it read out...
@@ -212,7 +213,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
         # carries an order flag, when no test is marked -- one index seek finds them all
         rows = graph.ro_query("MATCH (t:Entity) WHERE t.is_test IN [true, false] "
                               "RETURN t.id, t.test_ids, t.last_failed, t.is_test, t.test_secs, t.last_skipped, "
-                              "t._cases, t._failed_cases, t._skipped_cases, t._failed_ids").result_set
+                              "t._cases, t._failed_cases, t._skipped_cases, t._failed_ids, t._gone_ran").result_set
     except ResponseError as e:
         if "empty key" in str(e):  # a first ingest: the graph does not exist yet
             return snap
@@ -225,6 +226,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
     snap.failed_cases = {r[0]: list(r[7]) for r in rows if r[3] and r[7]}
     snap.late_cases = {r[0]: list(r[8]) for r in rows if r[3] and r[8]}
     snap.failed_ids = {r[0]: list(r[9]) for r in rows if r[3] and r[9]}
+    snap.gone_ran = {r[0]: list(r[10]) for r in rows if r[3] and r[10]}
     if rows:
         snap.where = {s.id: (path, s.name) for path, spans in callable_spans(graph).items() for s in spans}
         # a file's Module node: a test of its own (a file-level runner's), or its load-time code
@@ -261,7 +263,10 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
 
     A test the resync removed (deleted, or renamed: the new name is a new test) leaves its runner ids
     on the functions it ran, as `_lost_tests`, until coverage is next ingested: `select_tests`
-    reports them, and the functions no test runs any more."""
+    reports them, and the functions no test runs any more. The other way round, a function it removed
+    (deleted, or renamed to new code) leaves its file and id on the tests that ran it, as `_gone_ran`
+    (see GONE_SEP), until coverage is next ingested: those tests still call it, and a change to its
+    file since the coverage was recorded selects them (#1342)."""
     if not snap.tests and not snap.lost and not snap.order_dependent and not snap.order_scope:
         return
     ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
@@ -347,6 +352,7 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
                       "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
     removed = {t for t in snap.tests if t not in alive and t not in remap}
+    _keep_gone_ran(graph, snap, alive, remap, removed, set(lost))
     lost: dict[str, set[str]] = defaultdict(set)
     for f, rids in snap.lost.items():
         lost[remap.get(f, f)].update(rids)
@@ -370,6 +376,36 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     inner = {(remap.get(t, t), remap.get(f, f)): names for (t, f), names in snap.inner.items()}
     for chunk in _chunks([[*e, inner[e]] for e in missing if e in inner]):
         _write(graph, SET_INNER, {"pairs": chunk})
+
+
+# `_gone_ran` on a test node: "<file>\t<id>" of each function (or file node) it ran that a resync
+# has since removed, while the coverage that saw it run that code is the graph's.
+GONE_SEP = "\t"
+
+
+def _keep_gone_ran(graph, snap: CoverageSnapshot, alive: set[str], remap: dict[str, str],
+                   removed: set[str], rebuilt: set[str]) -> None:
+    """The `_gone_ran` of each test still there after the resync: what it had (lost with its node
+    when the resync rebuilt it, `rebuilt`), and each covered function the resync removed and no
+    rebuilt function took the place of. A test the resync removed takes its own with it; a
+    function that is itself a test is a removed test (`_lost_tests`), not removed code."""
+    new: dict[str, set[str]] = defaultdict(set)
+    for t, f in snap.edges:
+        if (f not in alive and f not in remap and f in snap.where and f not in snap.tests
+                and t in snap.tests and t not in removed):
+            new[remap.get(t, t)].add(f"{snap.where[f][0]}{GONE_SEP}{f}")
+    rows = []
+    for t, had in snap.gone_ran.items():
+        if t in removed:
+            continue
+        t = remap.get(t, t)
+        added = new.pop(t, set())
+        if t in rebuilt or added - set(had):
+            rows.append({"id": t, "gone": sorted(set(had) | added)})
+    rows += [{"id": t, "gone": sorted(entries)} for t, entries in new.items()]
+    for chunk in _chunks(rows):
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) WHERE t.is_test = true SET t._gone_ran = r.gone",
+               {"rows": chunk})
 
 
 def _rename_ids(runner_ids: list[str], old: tuple[str, str], new: tuple[str, str]) -> list[str]:

@@ -370,6 +370,48 @@ def test_tests_for_a_function_with_no_line_in_the_edit(monkeypatch, graph, tmp_p
     assert "c" in _tests_for(root)[0]
 
 
+@pytest.mark.parametrize("synced", ["commit", "edit"])
+def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, graph, tmp_path, synced):
+    """b is deleted and c renamed with new code, then the graph is synced past that (#1342): it has
+    neither any more, but their tests still call them -- they run, also after a later sync and a
+    later edit of only d, and no longer once coverage is recorded again."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, ("cc", "    y = x * 2\n    return y\n"), d))
+    if synced == "commit":
+        _commit_all(repo, "drop b, rename c")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b", "c"}
+    (root / "lib.py").write_text((root / "lib.py").read_text().replace("y = x + 3", "y = 3 + x"))
+    _commit_all(repo, "edit d")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"b", "c", "d"}
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"lib.py": {2, 3}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
+
+
+def test_a_rebuilt_test_keeps_what_it_ran_that_a_sync_removed(monkeypatch, graph, tmp_path):
+    """The test file changes in a later sync, which rebuilds its tests: the removed code they ran
+    is still theirs, and a test deleted since takes its own with it."""
+    root = _recorded(graph, tmp_path, monkeypatch)
+    repo = git.Repo(str(root))
+    a, b, c, d = _BODIES
+    (root / "lib.py").write_text(_lib(a, c, d))
+    _commit_all(repo, "drop b")
+    _sync(graph, root)
+    path = root / "tests" / "test_lib.py"
+    path.write_text(path.read_text().replace("== 0", "== 0 + 0"))
+    _commit_all(repo, "edit test_a")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"a", "b"}
+    path.write_text(path.read_text().replace("def test_b():\n    assert b(0) == 1\n\n\n", ""))
+    _commit_all(repo, "drop test_b")
+    _sync(graph, root)
+    assert _tests_for(root)[0] == {"a"}
+
+
 def test_tests_for_a_deleted_test_the_graph_still_has(monkeypatch, graph, tmp_path):
     root = _recorded(graph, tmp_path, monkeypatch)
     path = root / "tests" / "test_lib.py"

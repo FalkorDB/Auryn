@@ -61,6 +61,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     _WRITE_BATCH,
     _WRITE_TIMEOUT_MS,
     COVERS,
+    GONE_SEP,
     SET_INNER,
     CoverageSnapshot,
     Span,
@@ -1224,6 +1225,17 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         for chunk in _chunks(sorted(covered)):
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
+    # ... and what a resync removed is no longer code a test's recorded run went through (`_gone_ran`):
+    # a whole suite's coverage clears every test's, else the recorded tests' own
+    if complete:
+        stale = [i for (i,) in graph.ro_query(
+            "MATCH (n:Entity) WHERE n.is_test = true AND n._gone_ran IS NOT NULL RETURN n.id").result_set
+            if project is None or in_project(i, project)]
+    else:
+        stale = list(ids_of)
+    for chunk in _chunks(stale):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._gone_ran IS NOT NULL REMOVE n._gone_ran",
+               {"ids": chunk})
     # last, once the marks that keep tests running (`_unrecorded_children`, ...) are written: the
     # files no test runs. Any other coverage only takes from them the files it saw run.
     ran_files = set(ran_files) | {p for files in coverage.values() for p, lines in files.items() if lines}
@@ -4711,6 +4723,21 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for rid in listed.by_file.get(path, ()):
                 if rid in listed.unresolved:
                     select_direct_tests([rid], f"{path} changed")
+    # code a resync removed since the coverage was recorded (a function deleted, or renamed to new
+    # code), which the graph no longer has: the tests that ran it still call it, so a change to its
+    # file -- the diff's old side, a renamed file's old path too -- selects them (`_gone_ran`, #1342)
+    old_paths = set(changed)
+    if sides is not None:
+        from auryn.core import impact
+        old_paths |= set(impact._old_paths(sides.diff).values())
+    for tid, test_ids, entries in graph.ro_query(
+            "MATCH (t:Entity) WHERE t.is_test = true AND t._gone_ran IS NOT NULL "
+            "RETURN t.id, t.test_ids, t._gone_ran").result_set:
+        hit = next((e for e in entries or () if e.split(GONE_SEP, 1)[0] in old_paths), None)
+        if hit is not None and in_project(tid, project):
+            path, _, fid = hit.partition(GONE_SEP)
+            sel.add([r for r in test_ids or () if live(r) and _runnable(r, listed)],
+                    f"ran {fid}, since removed from {path}")
     changed_spans: dict[str, Span] = {}
     dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
     # code no test reaches, in a file no coverage run measured: decided once every new test is
