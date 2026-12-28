@@ -145,10 +145,12 @@ def test_go_a_skipped_test_is_unmeasured(tmp_path):
                        'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n\n'
                        'func TestSuite(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n}\n\n'
                        'func TestMixed(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n'
-                       '\tt.Run("b", func(t *testing.T) { One() })\n}\n',
+                       '\tt.Run("b", func(t *testing.T) { One() })\n}\n\n'
+                       'func TestNestedSkip(t *testing.T) {\n\tt.Run("g", func(t *testing.T) {\n'
+                       '\t\tt.Run("a", func(t *testing.T) { t.Skip() })\n\t})\n}\n',
     })
     res = test_collect.collect(str(tmp_path))
-    assert res.errors == [] and sorted(res.unmeasured) == [".::TestSkip", ".::TestSuite"]
+    assert res.errors == [] and sorted(res.unmeasured) == [".::TestNestedSkip", ".::TestSkip", ".::TestSuite"]
     assert sorted(res.measured) == [".::TestMixed", ".::TestOne"]
 
 
@@ -214,7 +216,8 @@ func TestPlain(t *testing.T) { One() }
 """
 
 
-@pytest.mark.skipif(not shutil.which("go") or os.name == "nt", reason="needs go and a POSIX shell")
+@pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
+                    reason="needs go and bash (without bash, every relaunched child leaves its test unrecorded)")
 def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
     """A test that starts its own test binary again as the program under test (a TestMain that runs
     main()): what the child ran is the test's; a child the test killed wrote nothing, so the test

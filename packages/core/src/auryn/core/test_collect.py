@@ -1436,13 +1436,15 @@ def _go_passed(name: str, output: str) -> bool:
 
 def _go_skipped(name: str, output: str) -> bool:
     """Whether a `-test.v` run reports test `name` skipped: `t.Skip` (`--- SKIP: Name`), or a test
-    that passes having run no subtest but skipped ones (`--- PASS: Name` with only
-    `--- SKIP: Name/...` below it), as a suite whose every case skips here does."""
+    every leaf subtest of which skipped (go reports the test, and a group whose cases all skipped,
+    as `--- PASS`), as a suite whose every case skips here does."""
     n = re.escape(name)
     if re.search(rf"^[ \t]*--- SKIP: {n} ", output, re.M):
         return True
-    return (re.search(rf"^[ \t]*--- SKIP: {n}/", output, re.M) is not None
-            and re.search(rf"^[ \t]*--- (?:PASS|FAIL): {n}/", output, re.M) is None)
+    subs = {m.group(2): m.group(1)
+            for m in re.finditer(rf"^[ \t]*--- (PASS|FAIL|SKIP): ({n}/\S+) ", output, re.M)}
+    leaves = [o for sub, o in subs.items() if not any(other.startswith(sub + "/") for other in subs)]
+    return bool(leaves) and all(o == "SKIP" for o in leaves)
 
 
 def _go_exec_name(import_path: str) -> str:
@@ -1498,8 +1500,14 @@ def _go_child_profile(go: list[str], covdir: str, out_file: str, cwd: str, env: 
     if not pids:
         return pids, None, True
     res = _sh(go + ["tool", "covdata", "textfmt", f"-i={covdir}", f"-o={out_file}"], cwd, env)
-    ok = res.returncode == 0 and os.path.exists(out_file)
+    # counters without their meta-data convert to an empty profile (the `mode:` line alone)
+    ok = res.returncode == 0 and os.path.exists(out_file) and _has_blocks(out_file)
     return pids, (out_file if ok else None), ok
+
+
+def _has_blocks(profile: str) -> bool:
+    with open(profile, errors="replace") as f:
+        return any(ln.strip() and not ln.startswith("mode:") for ln in f)
 
 
 def _go_arg(pkg: str) -> str:
@@ -1535,9 +1543,14 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         jobs = [(pkg, name) for pkg, names in by_pkg.items() if pkg in bins for name in names]
         log(f"  running {len(jobs)} tests, {r.jobs or os.cpu_count()} at a time")
 
+        index = {job: i for i, job in enumerate(jobs)}
+
         def one(job):
             pkg, name = job
-            base = os.path.join(tmp, f"{re.sub(r'\W', '_', pkg)}.{name}")
+            # its own folder: two packages whose names differ only in what \W folds (a-b, a_b)
+            # with a test of the same name must not share a relauncher or a profile
+            base = os.path.join(tmp, f"t{index[job]}", f"{re.sub(r'\W', '_', pkg)}.{name}")
+            os.makedirs(os.path.dirname(base), exist_ok=True)
             prof, covdir, tally = base + ".cov", base + ".covdir", base + ".started"
             os.makedirs(covdir, exist_ok=True)
             # a process the test starts from a coverage-built binary (its own test binary started
@@ -1555,7 +1568,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 skipped = ok and _go_skipped(name, res.stdout)
             except subprocess.TimeoutExpired:
                 ok = passed = skipped = False
-            secs = time.monotonic() - start if passed else None
+            secs = time.monotonic() - start if passed and not skipped else None
             started = _go_started(tally)
             exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
             # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
@@ -1573,8 +1586,6 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                     for p, ls in test_impact.read_coverage_file(child, paths).items():
                         cov.setdefault(p, set()).update(ls)
                 out.coverage[full] = {_prefix(r.root, p): ls for p, ls in cov.items()}
-                if lost:
-                    out.unrecorded.append(full)
                 if secs is not None:  # its own run of the package's test binary, passed
                     measured[full] = secs
             elif ok:  # passed with no profile (an os.Exit(0)): empty coverage would replace what it covered
@@ -1583,6 +1594,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 out.coverage.setdefault(full, {})
                 out.failed.append(full)
                 failed += 1
+            if lost:  # with a profile of its own or not (one that ran out of time)
+                out.unrecorded.append(full)
             # skipped here (`t.Skip`: a flag, a platform, a missing service): what it tests never
             # ran, and it may run in a CI job that has them -- it runs on every change until a
             # recording sees it run
