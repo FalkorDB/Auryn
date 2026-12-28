@@ -360,8 +360,8 @@ def _method_decl(attrs: list[tuple[str, str]], strings: list[str]) -> _Decl:
 
 
 _NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])")
-_USING = re.compile(r"^\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
-_ALIAS = re.compile(r"^\s*(global\s+)?using\s+(\w+)\s*=", re.M)
+_USING = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(?!static\b)([\w.]+)\s*;", re.M)
+_ALIAS = re.compile(r"(?:^|(?<=[;{}]))\s*(global\s+)?using\s+(\w+)\s*=", re.M)
 
 
 def _parents(ns: str) -> list[str]:
@@ -444,8 +444,10 @@ class StaticSkips:
                 for k in range(len(parts), len(outer.split(".")) if outer else 0, -1):
                     steps.append([".".join(parts[:k])])
                 # the `using`s declared in this declaration itself, not in one nested in it
-                steps.append([u for p, u in usings
-                              if o < p < c and not any(o < d[0] < p < d[1] for d in decls)])
+                # (a name a `using` in `namespace N` imports may be N's own: `N.Support` before `Support`)
+                steps.append([f"{q}.{u}" if q else u for p, u in usings
+                              if o < p < c and not any(o < d[0] < p < d[1] for d in decls)
+                              for q in _parents(names[i])])
             steps.append([""])
             steps.append([u for p, u in usings if not any(d[0] < p < d[1] for d in decls)] + global_usings)
             return ns, [s for s in steps if s]

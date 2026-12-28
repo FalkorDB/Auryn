@@ -2538,8 +2538,10 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
         again = _parallel(one, [(len(work) * pass_no + i, w) for i, w in enumerate(work)], r.jobs, log,
                           "test classes (again)")
         unwell = 0
-        for k, rid, hits, outcomes, code, *_rest in again:
-            later[rid].append((outcomes, code))
+        for k, rid, hits, outcomes, code, _text, _secs, whole in again:
+            # tests ran but no coverage came back: that state's lines are unknown (counted as failed)
+            blind_again = outcomes is not None and bool(outcomes.ran) and not hits
+            later[rid].append((outcomes, None if blind_again else code, whole))
             unwell += outcomes is None or code is None or bool(outcomes.failed)
             files = hits or {}
             for path, ls in files.items():
@@ -2587,23 +2589,24 @@ def _dotnet_run(r, out, log, apps, work, listed, tool, dotnet, env, extra, tmp, 
                 if any(ls != every.get(path, set()) for path, ls in first.items()) or \
                         any(ls != first.get(path, set()) for path, ls in any_pass.get((k, rid), {}).items()):
                     differs.add(rid)
-        for outcomes, code in later.get(rid, []):  # a later pass's failure or skip counts as the first's
+        again_whole = True
+        for outcomes, code, whole in later.get(rid, []):  # a later pass's failure or skip counts as the first's
             if outcomes is None or code is None or outcomes.failed or (code != 0 and (code != 8 or outcomes.ran)):
                 bad = True
             else:
                 skipped |= outcomes.skipped
-                excused |= static.excused(rid, outcomes)
+                again_whole &= whole  # a test it didn't run (or skipped) this time: not whole
         _merge_coverage(out.coverage, {rid: lines})  # another runner may run the class too
         if bad:
             out.failed.append(rid)
             failed += 1
         elif all(code == 0 for _, _, _, code, _, _, _ in runs):
             measured[rid] = sum(run[5] for run in runs)  # (k, hits, outcomes, code, text, secs, whole)
-        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs):  # skipped everywhere
+        if not ran and not (listed[rid] - excused) and all(run[-1] for run in runs) and again_whole:  # skipped everywhere
             out.measured.append(rid)
         elif not ran:  # every test of it skipped or filtered out here
             out.unmeasured.append(rid)
-        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs):
+        elif listed[rid] - ran - excused or skipped - excused or not all(run[-1] for run in runs) or not again_whole:
             out.unmeasured.append(rid)  # some ran: those that didn't (a platform's, a skip) may elsewhere
         else:
             out.measured.append(rid)

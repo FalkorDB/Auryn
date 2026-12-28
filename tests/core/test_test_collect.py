@@ -2943,6 +2943,25 @@ namespace N
     assert static.excused("P/A.cs::Directive", out) == set()
 
 
+def test_dotnet_static_skip_usings_on_one_line_and_relative_to_their_namespace(tmp_path):
+    """`namespace N { using Runtime; class A : Base {} }` imports Runtime; `using Support;` inside
+    namespace N may name N.Support: either way the static global `Base` isn't the only candidate."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "R")]
+    public virtual void Check() { }
+}
+namespace Runtime { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+namespace N.Support { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+""", "P/A.cs": "namespace M { using Runtime; public class A : Base { } }\n"
+                 "namespace N { using Support; public class B : Base { } }\n"})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"R": 1}})
+    assert static.excused("P/A.cs::A", out) == set()
+    assert static.excused("P/A.cs::B", out) == set()
+
+
 def test_dotnet_repeat_must_be_a_positive_count(tmp_path):
     _write(tmp_path, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["T"]\nrepeat = 0\n'})
     with pytest.raises(ValueError, match="repeat"):

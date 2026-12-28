@@ -2018,7 +2018,9 @@ def _merge_recordings(path, dirs, graph_name, project, host, port, username, pas
     except (OSError, ValueError) as e:
         raise click.ClickException(f"recordings not merged: {e}") from e
     since, subset = since.pop(), saved[0].subset
-    if subset and not since and res is not None and _recorded_whole(listing):
+    # (every runner listed in some shard: one whose only shard had an empty --tests listed nothing)
+    if subset and not since and res is not None and _recorded_whole(listing) \
+            and {n for s in saved for n in s.all_runners} <= {n for s in listing for n in s.runners}:
         # shards that split a runner's tests between them (`--tests`, one list each): together a whole run
         subset = False
         click.echo("the shards' --tests lists together recorded every test listed: merged as one whole run",
