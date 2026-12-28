@@ -106,6 +106,15 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
+# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
+# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
+# test reads it as data, by its name.
+_CI_CONFIG = re.compile(
+    r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
+    r"|^\.travis\.ya?ml$|^appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^bitbucket-pipelines\.ya?ml$"
+    r"|^\.?codecov\.ya?ml$",
+    re.IGNORECASE)
 # Files read by git, licensing and linters/formatters, never by a test run.
 _NON_CODE_NAME = re.compile(
     r"^(LICEN[CS]E|COPYING|NOTICE|AUTHORS|CODEOWNERS)([.-].*)?$"
@@ -4841,10 +4850,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
         naming it, the tests below the conftest."""
-        nonlocal named_in, source_texts
         node = fid or modules[path]
         if node not in sel.uncovered:
             sel.uncovered.append(node)
+        select_naming(path, f"names {path}, which no test runs", f"run code naming {path}, which no test runs")
+
+    def select_naming(path: str, why: str, why_reader: str) -> None:
+        """The tests whose files name `path` (by its file name), with those below a conftest naming
+        it, and the tests running code of a file that names it: what may read it as data."""
+        nonlocal named_in, source_texts
         if named_in is None:
             files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
             files |= set(listed.by_file) if listed is not None else set()
@@ -4855,8 +4869,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         below = [posixpath.dirname(f) for f in hits if posixpath.basename(f) == "conftest.py"]
         files = set(hits) | {p for p in set(spans) | set(modules) | set(named_in)
                              if any(not d or p.startswith(d + "/") for d in below)}
-        sel.add([r for r in _tests_in_files(graph, spans, files, listed, project) if live(r) and _runnable(r, listed)],
-                f"names {path}, which no test runs")
+        sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, files, listed, project))
+                 if live(r) and _runnable(r, listed)], why)
         # ...and the tests running code of a file that names it: a helper may read it for them
         # (`reader.read()` opening `schema.py`), and their own files never name it
         if source_texts is None:
@@ -4867,7 +4881,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for tids in graph.ro_query(
                     f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
                     {"ids": rows}).result_set:
-                sel.add([r for r in tids[0] or () if live(r)], f"run code naming {path}, which no test runs")
+                sel.add([r for r in tids[0] or () if live(r)], why_reader)
 
     def only_imports(path: str, lo: int, hi: int) -> bool:
         """Lines lo..hi only import (inert lines aside): judged on the diff's both sides for C."""
@@ -4895,6 +4909,33 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The tests importing `path`, less those this change deletes: a deleted importer must
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
+
+    def users_of_module(path: str) -> list[str]:
+        """The tests that may read what a module defines: those whose files import it (directly or
+        through other files) or use a name it defines (a class, a function), and those running any
+        code of those files -- their module-level code or a function."""
+        mid = modules.get(path)
+        if not mid:
+            return []
+        # the files importing it, `from pkg import mod` included, or pointing at what it defines
+        files = {f for (m, f) in graph.ro_query(
+            "MATCH (x)-[r:IMPORTS]->(:Package)-[:HAS_MODULE]->(:Entity {id: $id}) WHERE $stem IN coalesce(r.names, []) "
+            "RETURN x.id AS id, coalesce(x.path, x.file_path) AS file UNION "
+            "MATCH (:Entity {id: $id})-[:HAS_TYPE|HAS_FUNCTION]->(s) MATCH (x)-[r]->(s) "
+            "WHERE NOT type(r) IN ['HAS_TYPE', 'HAS_FUNCTION', 'HAS_METHOD', 'DEFINES', 'CONTAINS'] "
+            "RETURN x.id AS id, coalesce(x.path, x.file_path) AS file",
+            {"id": mid, "stem": posixpath.splitext(posixpath.basename(path))[0]}).result_set
+            if f and in_project(m, project)}
+        mods = [mid] + [modules[f] for f in files if f in modules]
+        files |= {f for (m, f) in _rows(
+            graph, f"UNWIND $ids AS id MATCH (m)-[:IMPORTS*1..{_STATIC_DEPTH}]->(:Entity {{id: id}}) "
+                   "RETURN DISTINCT m.id, coalesce(m.path, m.file_path)", mods) if f and in_project(m, project)}
+        files.discard(path)
+        out = _tests_in_files(graph, spans, files, listed, project) if files else []
+        ids = [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
+        out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+        return [r for r in dict.fromkeys(out) if live(r) and _runnable(r, listed)]
 
     def recorded_tests_in(path: str) -> bool:
         """A test of `path` the recording knows: a test module, not one that only looks like it."""
@@ -5200,7 +5241,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
                 if not users:
-                    sel.run_all.append(path)
+                    # nothing of its own to run (dataclasses, constants): what uses it does -- the
+                    # tests importing it, and those running code of the files using it; with no
+                    # such file (loaded by name, a plugin), any test may
+                    using = users_of_module(path)
+                    sel.add(using, f"{path}:{outside[0][0]} outside any function, used by these tests' code")
+                    if not using:
+                        sel.run_all.append(path)
             if outside:
                 # (whole: a module's code runs once, under the first case that imports it -- the
                 # others read its values too)
@@ -5212,6 +5259,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             # no test loads it (a runner's config, a script): the fallbacks below, as for a non-code file
         if file_spans is None and path in test_files:  # selected as a whole above
+            continue
+        if file_spans is None and _CI_CONFIG.search(path):
+            # a CI service's own config (a workflow, Dependabot's): the service reads it, not a test
+            # run -- the tests naming it, which may read it as data, and not its folder's: code the
+            # tests run beside it (.github/scripts) doesn't load it, and above that is every test
+            select_naming(path, f"names {path}", f"run code naming {path}")
             continue
         if file_spans is None:
             symbols = [x for x in symbols_in_ranges(graph, {path: [_FULL]})[0] if in_project(x["id"], project)]
