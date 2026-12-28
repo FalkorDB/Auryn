@@ -2055,6 +2055,18 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
                                       unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
                                       untested_files=test_collect.untested_everywhere(res) if complete else None,
                                       ran_files=res.ran_files)
+    # every runner's whole list: the test classes the graph knows that none of them lists are never
+    # recorded -- `tests-for` selects them on every change, and the recording says so (#1334)
+    if unmark:
+        never = test_impact.update_never_listed_tests(graph, res.listed, project)
+        try:
+            acked = test_collect.acknowledged_unrecorded(str(root))
+        except (OSError, ValueError) as e:  # it only silences the warning: warned in full
+            click.echo(click.style(f"error: {e}", fg="red"), err=True)
+            acked = []
+        warning = test_collect.unrecorded_warning(str(root), never, acked)
+        if warning:
+            click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
     # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
     whole = not rep.unresolved and not res.skipped
     if complete:
@@ -2145,8 +2157,8 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
               help="With --json, also: known_ids (every test id the graph knows, whole: "
                    "those a runner's list marked too; known_tests may count a parametrized test by its "
                    "cases, so the two can differ), failing_ids (those whose last recorded run failed; "
-                   "kept per test function, so a test method inherited by several classes is listed under "
-                   "all its ids when one failed, as 'failed last run' selects it) and graph_nodes / "
+                   "kept per test id, so of a test method inherited by several classes only the classes "
+                   "whose run failed) and graph_nodes / "
                    "graph_edges (the graph's size). For a post-merge check that compares a full run with "
                    "this selection.")
 @click.option("--pytest-plugin", "pytest_plugin", default=None, metavar="DIR",
@@ -2347,6 +2359,10 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
+    never = sorted(r for r, why in sel.tests.items() if test_impact.NEVER_LISTED in why)
+    if never and not sel.run_all:
+        click.echo(f"# {len(never)} selected tests are in no runner's list, so never recorded: they run on "
+                   f"every change (e.g. {never[0]})", err=True)
     if sel.not_listed:
         click.echo(f"# {len(sel.not_listed)} selected ids are not in the runner's list, left out "
                    f"(e.g. {sel.not_listed[0]})", err=True)
@@ -2359,13 +2375,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if as_json:
         # every runner id the graph knows as a test: what `tests` is a part of
         rows, units, failing = [], {}, set()
-        for tid, ids, secs, kept, failed in graph.ro_query(
+        for tid, ids, secs, kept, failed, fids in graph.ro_query(
                 "MATCH (t:Entity) WHERE t.is_test = true "
-                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed").result_set:
+                "RETURN t.id, t.test_ids, t.test_secs, t._cases, t.last_failed, t._failed_ids").result_set:
             if test_impact.in_project(tid, project):
                 rows.append((ids, secs))
-                if failed:
-                    failing.update(ids or ())
+                if failed:  # by id: a sibling class of an inherited test that failed passed
+                    failing.update(test_impact.failing_ids(ids, fids))
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())
@@ -2377,7 +2393,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "run_all_reason": run_all_reason,
                "diffed_from": _commit(root, old_rev) if old_rev else None,
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
-               "removed_tests": sel.removed_tests, "not_listed": sel.not_listed}
+               "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
+               # test classes no runner of the last whole recording listed: selected on every change
+               "unrecorded_tests": test_impact.never_listed_tests(graph, project)}
         if with_known:  # the runner ids (not their cases), and the whole graph's size
             doc.update(known_ids=sorted(units), failing_ids=sorted(failing),
                        graph_nodes=graph.ro_query("MATCH (n) RETURN count(n)").result_set[0][0],
