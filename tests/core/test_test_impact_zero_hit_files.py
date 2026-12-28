@@ -255,6 +255,18 @@ def test_a_struct_field_selects_the_tests_running_code_naming_the_struct(graph, 
     assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
 
 
+def test_a_discriminant_below_lines_the_change_added_selects_the_tests_naming_the_enum(graph, project):
+    """The graph is at the base commit: its line numbers for Mode are the old side's, not the new."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": (
+        "pub const DEPTH", "// one\n// two\n// three\n// four\n// five\n// six\npub const DEPTH")})
+    (root / "src/cold/search.rs").write_text((root / "src/cold/search.rs").read_text().replace("    A = 1,", "    A = 2,"))
+    head = _commit(repo, "discriminant")
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
+
+
 def test_a_removed_constant_selects_the_tests_naming_it(graph, project):
     root, repo, base = project
     head = _change(root, repo, {"src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n", "")})

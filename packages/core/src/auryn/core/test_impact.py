@@ -4830,13 +4830,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         names |= _removed_declarations(old_text, new_text)
         outside = [(lo, hi) for lo, hi in ranges  # (lines outside every function: a function's own are its code)
                    if any(not any(sp.lo <= n <= sp.hi for sp in spans.get(path, ())) for n in range(lo, hi + 1))]
-        if outside:  # ...and the enum or struct a changed line outside a function is in (a discriminant, a
-            # field: `size_of::<T>()`, `offset_of!` in code that runs, though no line of this file does)
-            names |= {n for n, lo, hi in graph.ro_query(
-                "MATCH (f:File)-[:DEFINES]->(d) WHERE (d:Enum OR d:Struct) AND (f.path = $p OR f.file_path = $p) "
-                "AND d.line_start > 0 RETURN d.name, d.line_start, d.line_end",
-                {"p": path}).result_set
-                if n and lo is not None and hi is not None and any(lo <= b and hi >= a for a, b in outside)}
+        # ...and the enum or struct a changed line outside a function is in (a discriminant, a field:
+        # `size_of::<T>()`, `offset_of!` in code that runs, though no line of this file does), by the
+        # text of each side: the graph's lines are its last sync's
+        names |= _enclosing_types(new_text, outside) | _enclosing_types(old_text, _old_changed(old_text, new_text))
         # (one the old side lacks is new: no code the change left alone can name it, and the changed
         # code selects its own tests -- a new file's declarations, all of them)
         old_words = set(_IDENT.findall(old_text)) if old_text else set()  # (no old side given: none is new)
@@ -5906,6 +5903,36 @@ def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
                     if w != m.group(1):
                         out[w].add(m.group(1))
     return out
+
+
+_TYPE_HEAD = re.compile(r"\b(?:enum|struct|union)\s+([A-Za-z_]\w*)")
+
+
+def _enclosing_types(text: str | None, ranges: Iterable[tuple[int, int]], most: int = 400) -> set[str]:
+    """The enums and structs whose braces hold a line of `ranges` (1-based), by the text alone."""
+    lines = (text or "").splitlines()
+    out: set[str] = set()
+    for lo, hi in ranges:
+        for n in range(max(lo, 1), min(hi, len(lines)) + 1):
+            depth = 0
+            for k in range(n - 1, max(n - 1 - most, -1), -1):
+                line = lines[k] if k != n - 1 else ""
+                depth += line.count("}") - line.count("{")
+                if depth < 0:  # the block this line is in opens here
+                    if m := _TYPE_HEAD.search(line):
+                        out.add(m.group(1))
+                    break
+    return out
+
+
+def _old_changed(old: str | None, new: str | None) -> list[tuple[int, int]]:
+    """The old side's replaced or deleted lines (1-based, inclusive)."""
+    import difflib
+    if not old:
+        return []
+    a, b = old.splitlines(), (new or "").splitlines()
+    return [(i1 + 1, i2) for tag, i1, i2, _j1, _j2 in
+            difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal" and i2 > i1]
 
 
 def _removed_declarations(old: str | None, new: str | None) -> set[str]:
