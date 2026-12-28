@@ -4963,6 +4963,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # a bump of shared tooling): the tests loading a file that imports a moved package -- when every
     # file naming one is code the tests load
     deps_moved: dict[str, tuple[set[str], list[str], str]] = {}  # lockfile -> (other workspaces, users, why)
+    inventory: list[str] | None = None  # every file of the new side, read once
     if old_root is not None:
         changed = dict(changed)
         for path in [p for p in changed if posixpath.basename(p) in lockfiles.LOCKFILES]:
@@ -4970,8 +4971,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not moved or not moved.get(""):
                 continue
             base = posixpath.dirname(path)
-            users = _dependency_users(graph, sorted(moved[""]), base, source_root, modules, project,
-                                      lambda f: measured(f) or test_module(f) or looks_like_test_file(f))
+            if inventory is None:
+                inventory = _file_inventory(source_root, repo, sides)
+            users = _dependency_users(graph, sorted(moved[""]), base, source_root, inventory or None, modules,
+                                      project, lambda f: measured(f) or test_module(f) or looks_like_test_file(f))
             if users is None:  # a package no loaded code imports (a tool, a build step's): everything
                 continue
             names = ", ".join(sorted(moved[""])[:3]) + (", ..." if len(moved[""]) > 3 else "")
@@ -5401,38 +5404,81 @@ def _only_dependencies_changed(old: str | None, new: str | None) -> bool:
     return rest(a) == rest(b)
 
 
-_JS_SOURCE = re.compile(r"\.(?:[cm]?[jt]sx?|vue|svelte)$")
+_JS_SOURCE = re.compile(r"\.[cm]?[jt]sx?$")
 
 
-def _dependency_users(graph, names: list[str], base: str, source_root, modules: dict[str, str],
-                      project: str | None, loaded) -> list[str] | None:
+def _file_inventory(source_root, repo: str | None, sides) -> list[str]:
+    """Every file of the diff's new side: a checkout's (git's list, else its folders less
+    node_modules), or the revision's when the new side is read from git. Empty: unknown."""
+    if isinstance(source_root, str) and os.path.isdir(source_root):
+        found = _repo_files(source_root, None)
+        if found:
+            return found
+        out = []
+        for dirpath, dirnames, filenames in os.walk(source_root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules")]
+            rel = os.path.relpath(dirpath, source_root).replace(os.sep, "/")
+            out += [f if rel == "." else f"{rel}/{f}" for f in filenames]
+        return out
+    if repo and sides is not None:
+        return _repo_files(repo, sides.new)
+    return []
+
+
+def _dependency_users(graph, names: list[str], base: str, source_root, files: list[str] | None,
+                      modules: dict[str, str], project: str | None, loaded) -> list[str] | None:
     """The files (under the lockfile's folder `base`) that use the packages `names`: import them
-    (`IMPORTS`), or name them in quotes -- `require()`, `import()`, a plugin a file passes to a tool,
-    which are no `IMPORTS` edges. None when one of them can't be followed so: used by no file, or by
-    one no test loads (`loaded`: a build script, a tool's config). A TypeScript declaration file
-    (`.d.ts`) never runs: it needs no test. A package no code names may still run in every test (a
-    test runner, a plugin a JSON config names)."""
+    (`IMPORTS`), or name them in quotes in their text -- `require()`, `import()`, a plugin a file passes
+    to a tool, which are no `IMPORTS` edges. `files` is the repository's every file, so that a use
+    outside the graph's code is seen too. None when one of them can't be followed so: used by no
+    file; by one no test loads (`loaded`: a build script); by a runner's config, which every test of
+    its folder runs under; or by a file that is not code the graph has (a JSON or YAML config, a
+    `.vue` component, `package.json`'s scripts). A TypeScript declaration file (`.d.ts`) never runs:
+    it needs no test. Documentation and lint/format configuration don't count."""
+    if files is None:
+        return None
     by_id = {m: p for p, m in modules.items() if in_project(m, project)}
+    under = (lambda f: f.startswith(base + "/")) if base else (lambda f: True)  # noqa: E731
     users: dict[str, set[str]] = {n: set() for n in names}
     for name in names:
         users[name] |= {by_id[m] for (m,) in _rows(
             graph, "UNWIND $ids AS s MATCH (m)-[:IMPORTS]->(x) WHERE x.id = s OR "
                    "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id",
             [f"extern://typescript/{name}", f"extern://typescript/{name}/"]) if m in by_id}
-    quoted = re.compile(r"""["'](""" + "|".join(re.escape(n) for n in names) + r""")(?:/[^"'\s]*)?["']""")
-    for f in modules:
-        if _JS_SOURCE.search(f) and in_project(modules[f], project):
-            for m in quoted.finditer(_read(source_root, f) or ""):
-                users[m.group(1)].add(f)
+    alt = "|".join(re.escape(n) for n in names)
+    quoted = re.compile(r"""["'](""" + alt + r""")(?:/[^"'\s]*)?["']""")
+    word = re.compile(r"(?<![\w@/.-])(" + alt + r")(?![\w-])")
+    for f in files:
+        base_name = posixpath.basename(f)
+        if (not under(f) or "node_modules/" in f or base_name in lockfiles.LOCKFILES or _is_doc(f)):
+            continue
+        text = _read(source_root, f)
+        if not text or len(text) > 4_000_000:
+            continue
+        if base_name == "package.json":  # its dependency lists are the lockfile's; anything else is a use
+            try:
+                rest = {k: v for k, v in json.loads(text).items() if k not in _DEPENDENCY_SECTIONS}
+            except (ValueError, AttributeError):
+                return None
+            if word.search(json.dumps(rest)):
+                return None
+            continue
+        hits = {m.group(1) for m in quoted.finditer(text)}
+        if not hits:
+            continue
+        if f not in modules or not _JS_SOURCE.search(f):  # a config, a component: not code the graph has
+            return None
+        for n in hits:
+            users[n].add(f)
     out: set[str] = set()
     for name in names:
-        files = {f for f in users[name] if not base or f.startswith(base + "/")}
-        if not files:
+        found = {f for f in users[name] if under(f)}
+        if not found:
             return None
-        files = {f for f in files if not _DECLARATION_FILE.search(f)}  # types only: never runs
-        if not all(loaded(f) for f in files):
+        found = {f for f in found if not _DECLARATION_FILE.search(f)}  # types only: never runs
+        if any(_RUNNER_CONFIG.search(posixpath.basename(f)) for f in found) or not all(loaded(f) for f in found):
             return None
-        out |= files
+        out |= found
     return sorted(out)
 
 

@@ -2183,10 +2183,27 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
     # package.json changed beyond its dependencies: it runs every test, as before
     s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', {**bumped, "type": "module"})
     assert s.run_all == ["package.json"] and "src/pad.test.ts" in s.tests
-    # a package also named by a file no test loads (a tool's config): everything
+    bump_pad = ('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped)
+    # a package also used where the graph's code can't tell: everything -- a component the
+    # ingestor doesn't read, a JSON config, a script of package.json's
+    for rel, text in (("src/Pad.vue", "<script>\nimport leftPad from 'left-pad';\n</script>\n"),
+                      (".babelrc", '{"plugins": ["left-pad"]}\n')):
+        (root / rel).write_text(text)
+        assert "yarn.lock" in sel(*bump_pad).run_all, rel
+        (root / rel).unlink()
+    assert "yarn.lock" in sel(*bump_pad[:2], {**bumped, "scripts": {"pad": "left-pad src"}}).run_all
+    assert sel(*bump_pad).run_all == []
+    # ...a runner's config, which every test of its folder runs under, though a test loaded it
+    (root / "vitest.config.ts").write_text("import ms from 'ms';\nexport default { timeout: ms('1s') };\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"src/dur.test.ts": {"src/dur.ts": {1, 2, 3}, "vitest.config.ts": {1, 2}}},
+                                source_root=str(root))
+    assert "yarn.lock" in sel('resolution: "ms@npm:2.1.3"', 'resolution: "ms@npm:2.1.4"').run_all
+    (root / "vitest.config.ts").unlink()
+    # ...or a file no test loads (a tool's config, a build script)
     (root / "scripts" / "lint.config.js").write_text("export default { plugins: ['left-pad'] };\n")
     _ingest(graph, root)
-    assert "yarn.lock" in sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped).run_all
+    assert "yarn.lock" in sel(*bump_pad).run_all
 
 
 # -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------
