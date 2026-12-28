@@ -5411,11 +5411,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
 def _runs_once_under(graph, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
                      project: str | None) -> bool:
-    """Whether code under `folder` (the repository's root: "") runs once per process."""
+    """Whether code under `folder` (the repository's root: "") runs once per process, or is setup
+    shared by a class's or module's tests: either's coverage names only the first test to run it."""
     inside = (lambda p: True) if not folder else (lambda p: p.startswith(folder + "/"))  # noqa: E731
     ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
     return any(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
-                            "RETURN n.id LIMIT 1", chunk) for chunk in _chunks(ids, 5000))
+                            "OR n._order_scope IS NOT NULL RETURN n.id LIMIT 1", chunk) for chunk in _chunks(ids, 5000))
 
 
 _DECLARATION_FILE = re.compile(r"\.d\.[mc]?ts$")

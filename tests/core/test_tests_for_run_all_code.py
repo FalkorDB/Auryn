@@ -142,3 +142,23 @@ def test_a_manifest_anywhere_counts_as_code_when_code_runs_once_per_process(grap
     doc = _json(root, base)
     assert doc["run_all"] and doc["run_all_rest"] is None, doc
     assert all(e in doc["run_all_code"] for e in doc["run_all"]), doc
+
+
+def test_a_package_manifest_counts_as_code(graph, tmp_path, monkeypatch):
+    """A package.json's scripts or entry points can change what runs: no lockfile."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    (root / "package.json").write_text('{"name": "p", "main": "other.js"}\n')
+    repo.git.add(A=True)
+    repo.index.commit("manifest", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert "package.json" in doc["run_all_code"] and doc["run_all_rest"] is None, doc
+
+
+def test_a_lockfile_counts_as_code_with_shared_setup(graph, tmp_path, monkeypatch):
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    graph.query("MATCH (f {name: 'f'}) SET f._order_scope = ['tests/test_lib.py']")
+    (root / "uv.lock").write_text("version = 2\n")
+    repo.git.add(A=True)
+    repo.index.commit("bump", author=ACTOR, committer=ACTOR)
+    doc = _json(root, base)
+    assert doc["run_all"] and all(e in doc["run_all_code"] for e in doc["run_all"]), doc

@@ -686,11 +686,12 @@ file at the top of the repository, a submodule, once-per-process code), plain ou
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
 the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
 graph holds, a file with a reason (`uv.lock (its code runs once per process)`), a dependency
-file when any of the repository's code runs once per process, the coverage's commit
+file when any of the repository's code runs once per process or is shared setup, the coverage's commit
 missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
 read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
-(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), dependency declarations and lockfiles, plugin
-manifests. When those are all there is, a coverage recording can keep the coverage of the tests they
+(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), lockfiles and requirements files, plugin manifests
+(not a package manifest such as `pyproject.toml` or `package.json`: its entry points and settings
+can change what runs). When those are all there is, a coverage recording can keep the coverage of the tests they
 don't otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still
 the complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`
 and the suite's `known_tests`, counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several

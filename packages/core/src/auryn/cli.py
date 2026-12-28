@@ -2467,13 +2467,13 @@ def _run_all_rest(rows, sel, listed, units: dict[str, list[str]], code: list[str
 
 
 # files that change how a suite is run, built or deployed, not what a test's functions do: CI and
-# deployment configuration, dependency declarations and lockfiles, plugin manifests
+# deployment configuration, lockfiles and requirements, plugin manifests. Not a package manifest
+# (pyproject.toml, package.json): its entry points, scripts and settings can change what runs
 _ENV_FOLDERS = (".github/", ".gitlab/", ".circleci/", ".buildkite/", ".claude-plugin/")
 _ENV_NAMES = re.compile(
     r"^(\.gitlab-ci\.ya?ml|Jenkinsfile|azure-pipelines\.ya?ml|\.travis\.ya?ml|bitbucket-pipelines\.yml"
     r"|\.?codecov\.ya?ml|\.pre-commit-config\.yaml|railway\.(json|toml)|vercel\.json|netlify\.toml|fly\.toml"
-    r"|Procfile|marketplace\.json|plugin\.json|pyproject\.toml|package\.json|Cargo\.toml|go\.mod|go\.sum|Gemfile"
-    r"|composer\.json)$")
+    r"|Procfile|marketplace\.json|plugin\.json|go\.sum)$")
 
 
 def _environment_only(path: str) -> bool:
@@ -2514,10 +2514,10 @@ def _run_all_code(graph, project, run_all: list[str]) -> list[str]:
     code = [e for e in run_all if e.startswith("(") or " (" in e or e in modules or not _environment_only(e)]
     deps = [e for e in run_all if e not in code and _dependency_file(e)]
     if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
-            "MATCH (n:Entity) WHERE n._order_dependent = true RETURN n.id").result_set):  # (every one: a shared
+            "MATCH (n:Entity) WHERE n._order_dependent = true OR n._order_scope IS NOT NULL RETURN n.id").result_set):  # (every one: a shared
         # graph's other projects may have many)
-        # dependencies, and code that runs once per process: its coverage names only the first test
-        # to reach it, whatever a dependency changes in it (a manifest or a requirements file may
+        # dependencies, and code that runs once per process or is shared setup: its coverage names
+        # only the first test to reach it, whatever a dependency changes in it (a manifest or a requirements file may
         # serve the whole repository, not only its folder)
         code += deps
     return [e for e in run_all if e in code]
