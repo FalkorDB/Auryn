@@ -188,9 +188,6 @@ def test_a_call_with_nothing_to_say_loads_neither_the_cli_nor_the_graph_client(t
         proc, mods = _hook_imports(json.dumps(event), tmp_path / "auryn-home")
         assert proc.returncode == 0 and proc.stdout == ""
         assert not mods & _HEAVY, (event["session_id"], event["tool_name"], sorted(mods & _HEAVY))
-    if os.name == "nt":
-        pytest.skip("the per-session state needs fcntl, so on Windows the hook fails open before "
-                    "writing it; the imports were checked above")
 
     def state(session: str) -> dict:
         return json.loads((states / f"{session}.json").read_text())
