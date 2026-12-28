@@ -24,9 +24,9 @@ The cost to a no-op sync is the versions themselves: package metadata, read once
 
 from __future__ import annotations
 
-import logging
 import functools
 import hashlib
+import logging
 import os
 import platform
 import re
