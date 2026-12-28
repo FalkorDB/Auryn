@@ -1865,6 +1865,14 @@ module.exports = AurynReporter;
 """
 
 
+_JEST_NO_COVERAGE = (
+    "jest ran {n} test files that passed and recorded no coverage for any of them: Jest's coverage "
+    "doesn't reach the tests in this setup -- a custom `runner` (jest-light-runner runs native ESM "
+    "without Jest's instrumentation), or a `transform` that skips babel-jest. Record each test file "
+    "under c8 instead (Node's own V8 coverage, as LCOV) with a command runner in .auryn/tests.toml: "
+    "see \"Jest without its coverage\" in https://github.com/FalkorDB/Auryn/blob/main/docs/cli.md")
+
+
 def _js_tests(paths: list[str], repo_root: str, cwd: str) -> list[str]:
     """Test files a runner listed (absolute, or relative to its folder) -> repository-relative paths."""
     out = []
@@ -1926,6 +1934,8 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # a file whose tests were all skipped ran none: its time is not the file's
             secs = d.get("secs") if isinstance(d.get("secs"), (int, float)) and not d.get("skipped") \
                 and (d.get("passing") or 0) > 0 else None
+            # whether a test of it passed: a file whose tests were all skipped ran none
+            ran = not d.get("skipped") and (d.get("passing") is None or d.get("passing") > 0)
             # each run's report apart (a file two `projects` run: what one measured, the other may not)
             zero.add(seen, not d["failed"] and not d.get("skipped") and (d.get("passing") or 0) > 0
                      and d.get("pending") == 0)  # (a reporter that doesn't count them: not whole)
@@ -1933,10 +1943,11 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 for p, ls in lines.items():
                     got[rid]["lines"].setdefault(p, set()).update(ls)
                 got[rid]["failed"] = got[rid]["failed"] or d["failed"]
+                got[rid]["ran"] = got[rid]["ran"] or ran
                 # run twice (two `projects`): both runs' time, unknown if either's is
                 got[rid]["secs"] = None if got[rid]["secs"] is None or secs is None else got[rid]["secs"] + secs
             else:
-                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs}
+                got[rid] = {"lines": lines, "failed": d["failed"], "secs": secs, "ran": ran}
         if ids and not got:  # jest ran no test file: a configuration error, not "no coverage"
             raise ValueError(f"jest exited with code {res.returncode} and ran none of the {len(ids)} test files "
                              f"it listed: {_tail(res.stderr or res.stdout)}")
@@ -1944,6 +1955,11 @@ def _jest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if missing:
             raise ValueError(f"jest reported no outcome for {len(missing)} of the {len(ids)} test files it listed "
                              f"(e.g. {missing[0]}; --bail in the configuration?): {_tail(res.stderr or res.stdout)}")
+        passed = [rid for rid in ids if not got[rid]["failed"] and got[rid]["ran"]]
+        if passed and not any(got[rid]["lines"] for rid in passed):
+            # every file ran and none recorded a line: Jest's coverage doesn't reach the tests here,
+            # and a graph built from this would select nothing for any change
+            raise ValueError(_JEST_NO_COVERAGE.format(n=len(passed)))
         failed = 0
         for rid in ids:
             out.coverage[rid] = got[rid]["lines"]
