@@ -4805,16 +4805,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         names |= _removed_declarations(old_text, new_text)
         outside = [(lo, hi) for lo, hi in ranges  # (lines outside every function: a function's own are its code)
                    if any(not any(sp.lo <= n <= sp.hi for sp in spans.get(path, ())) for n in range(lo, hi + 1))]
-        if outside:  # ...and the enum a changed line outside a function is inside (a discriminant)
+        if outside:  # ...and the enum or struct a changed line outside a function is in (a discriminant, a
+            # field: `size_of::<T>()`, `offset_of!` in code that runs, though no line of this file does)
             names |= {n for n, lo, hi in graph.ro_query(
-                "MATCH (f:File)-[:DEFINES]->(d:Enum) WHERE (f.path = $p OR f.file_path = $p) "
+                "MATCH (f:File)-[:DEFINES]->(d) WHERE (d:Enum OR d:Struct) AND (f.path = $p OR f.file_path = $p) "
                 "AND d.line_start > 0 RETURN d.name, d.line_start, d.line_end",
                 {"p": path}).result_set
                 if n and lo is not None and hi is not None and any(lo <= b and hi >= a for a, b in outside)}
         # (one the old side lacks is new: no code the change left alone can name it, and the changed
         # code selects its own tests -- a new file's declarations, all of them)
-        old_words = set(_IDENT.findall(old_text)) if old_text else set()
-        names = {n for n in (n.rsplit(".", 1)[-1] for n in names if n) if n in old_words} - _KEYWORDS
+        old_words = set(_IDENT.findall(old_text)) if old_text else set()  # (no old side given: none is new)
+        names = {n for n in (n.rsplit(".", 1)[-1] for n in names if n) if old_root is None or n in old_words} - _KEYWORDS
         if names:  # ...and what any file declares from one, in any file: `pub use search::DEPTH as LEVEL`,
             # `pub const LEVEL: usize = search::DEPTH;` -- and so on (a module no test runs between)
             kin = _language_of(path)  # (in its own language's files: another's names are another's)
@@ -4832,10 +4833,21 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 tests = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
                 tests |= _test_sources(graph, project)
                 tests |= set(listed.by_file) if listed is not None else set()
-                user_texts.update((f, _read(source_root, f) or "") for f in sorted(
+                user_texts.update((f, _without_comments(_read(source_root, f) or "", f)) for f in sorted(
                     tests | {f for f in set(spans) | set(modules) if f in measured_set()}))
-            word = re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])")
-            naming = {f for f, text in user_texts.items() if f != path and word.search(text)}
+            # a name another file declares too (a `struct Written` of its own) is this file's only
+            # where the code also names this file's module: `vector::insert::Written`, `insert::*`
+            shared = {n for (n,) in graph.ro_query(
+                "UNWIND $names AS n MATCH (f:File)-[:DEFINES]->(d:Entity {name: n}) "
+                "WHERE coalesce(f.path, f.file_path) <> $p RETURN DISTINCT n", {"names": sorted(names), "p": path}).result_set}
+            stem = posixpath.splitext(posixpath.basename(path))[0]
+            module = posixpath.basename(posixpath.dirname(path)) if stem in ("mod", "index", "__init__", "lib") else stem
+            word = _words(names - shared)
+            either = _words(shared) if shared else None
+            in_module = _words({module}) if module else None
+            naming = {f for f, text in user_texts.items() if f != path and (
+                (names - shared and word.search(text))
+                or (either is not None and either.search(text) and (in_module is None or in_module.search(text))))}
             users |= {f for f in naming if f in measured_set()}
             sel.add([r for r in _tests_in_files(graph, spans, naming, listed, project) if live(r) and _runnable(r, listed)],
                     f"names a constant of {path}, which no test runs")
@@ -5760,7 +5772,7 @@ _CHAR = r"'(?:\\.|[^'\\\n])'"  # a C-like character ('"'), not a string; a Rust 
 _REGEX = r"(?<=[(,=:\[!&|?{};])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/"  # (no overlap: linear)
 _C_COMMENTS, _HASH_COMMENT = r"//[^\n]*|/\*.*?\*/", r"#[^\n]*"
 # raw strings, read whole before a quoted one: C#'s `"""..."""` and `@"..."`, Rust's `r#"..."#`
-_RAW = r'"""(?:.|\n)*?"""|@"(?:""|[^"])*"|\br(?P<h>#*)"(?:.|\n)*?"(?P=h)'
+_RAW = r'"""[^"]*(?:"{1,2}[^"]+)*"""|@"(?:""|[^"])*"|\br(?P<h>#*)".*?"(?P=h)'  # (no overlap: linear)
 
 _TOKENS = {
     "c": re.compile("|".join((_C_COMMENTS, _RAW, _CHAR, _DQ, _BQ)), re.S),
@@ -5805,12 +5817,35 @@ def _language_of(path: str) -> str:
     return _LANGUAGES.get(ext, ext)
 
 
+def _statements(text: str, most: int = 40):
+    """A source's lines, with a declaration or an import/export that spans several (`pub use a::{` ...
+    `};`, `const W: usize =` / `    X * 2;`) joined into one: up to its `;`, or its brackets' close."""
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not (_RENAMES.match(line) or _VALUE_DECL.search(line)):
+            yield line
+            continue
+        joined, n = line, 0
+        while i < len(lines) and n < most:
+            depth = sum(joined.count(c) for c in "({[") - sum(joined.count(c) for c in ")}]")
+            if ";" in joined and depth <= 0 or depth == 0 and joined.rstrip().endswith((")", "}", "]")) \
+                    or depth == 0 and not joined.rstrip().endswith(("=", ",", "{", "(", "[", "::", "+", "-", "*", "|", "&")):
+                break
+            joined += " " + lines[i].strip()
+            i += 1
+            n += 1
+        yield joined
+
+
 def _derivations(texts: Iterable[str]) -> dict[str, set[str]]:
     """{a name: the names lines declare from it}: `X as Y` on an import or export line (Y, from X),
     `const Y: T = X * 2` (Y, from X) -- what changing X may change, by another name."""
     out: dict[str, set[str]] = defaultdict(set)
     for text in texts:
-        for line in text.splitlines():
+        for line in _statements(text):
             if " as " in line and _RENAMES.match(line):
                 for a, b in _AS.findall(line):
                     out[a].add(b)
@@ -5847,6 +5882,17 @@ _TOKEN_FAMILY = {**dict.fromkeys((".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hp
                                   ".kt", ".kts", ".scala", ".cs", ".swift", ".groovy"), "c"),
                  **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".dart"), "js"),
                  **dict.fromkeys((".py", ".rb", ".sh", ".bash", ".pl", ".r", ".jl", ".tcl", ".php"), "hash")}
+
+
+def _words(names: Iterable[str]) -> "re.Pattern[str]":
+    """A pattern matching any of `names` as a whole word."""
+    return re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])")
+
+
+def _without_comments(text: str, path: str) -> str:
+    """A source's text with its comments blanked: a word in one (`/// Written as a copy`) is not a use."""
+    family = _TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")
+    return _TOKENS[family].sub(lambda m: " " if m.group(0).startswith(("//", "/*", "#")) else m.group(0), text)
 
 
 def _string_literals(text: str, path: str) -> list[str]:

@@ -34,7 +34,7 @@ FILES = {
             y.min(LIMIT).min(crate::cold::LEVEL)
         }
         """),
-    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::WIDE;\n    a + crate::cold::search::Mode::A as u32\n}\n",
+    "src/effects/mod.rs": "pub fn effect() -> u32 {\n    let a = crate::cold::WIDE;\n    a + crate::cold::search::Mode::A as u32 + std::mem::size_of::<crate::cold::search::Slot>() as u32\n}\n",
     "src/cold/mod.rs": "//! Code no test runs yet.\n\npub mod insert;\n\npub mod search;\n\npub use search::DEPTH as LEVEL;\n\n"
                        "pub const WIDE: usize = search::DEPTH * 2;\n",
     "src/cold/insert.rs": textwrap.dedent("""\
@@ -52,9 +52,9 @@ FILES = {
         """),
     "src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n"
                            "pub fn search(v: &[u32], x: u32) -> bool {\n    let found = v.contains(&x);\n    found\n}\n\n"
-                           "pub enum Mode {\n    A = 1,\n}\n"),
+                           "pub enum Mode {\n    A = 1,\n}\n\npub struct Slot {\n    pub at: u32,\n}\n"),
     "src/cold/native.rs": "pub fn native() -> u32 {\n    let n = 7;\n    n\n}\n",  # no report has it
-    "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n    # spare!() too\n",
+    "tests/flow/test_a.py": "def test_a():\n    TABLE = \"src/cold/table.rs\"  # checked when it is there\n    MACRO = \"spare!()\"\n",
     # names another file called mod.rs: not one of src/cold/
     "tests/flow/test_b.py": "# see src/effects/mod.rs\ndef test_b():\n    assert DEPTH\n",
 }
@@ -246,6 +246,15 @@ def test_an_enum_discriminant_selects_the_tests_running_code_naming_the_enum(gra
     assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
 
 
+def test_a_struct_field_selects_the_tests_running_code_naming_the_struct(graph, project):
+    """`size_of::<Slot>()` in code a test runs, though no line of Slot's file runs."""
+    root, repo, base = project
+    head = _change(root, repo, {"src/cold/search.rs": ("    pub at: u32,", "    pub at: u64,")})
+    sel = _tests_for(root, base, head)
+    assert not sel["run_all"], sel
+    assert any("runs code using src/cold/search.rs" in w for w in _why(sel, "tests/flow/test_b.py")), sel
+
+
 def test_a_removed_constant_selects_the_tests_naming_it(graph, project):
     root, repo, base = project
     head = _change(root, repo, {"src/cold/search.rs": ("pub const DEPTH: usize = 2;\n\n", "")})
@@ -424,3 +433,23 @@ def test_a_declaring_line_v8_counts_is_a_file_some_test_ran(tmp_path):
     files: dict[str, bool] = {}
     lines = test_impact.read_coverage_file(str(p), test_impact._RepoPaths(str(tmp_path)), files)
     assert lines == {} and files == {"src/a.js": True}
+
+
+def test_declarations_spanning_lines_derive_names():
+    """A wrapped initializer, and renames in a re-export or an import that spans lines."""
+    texts = ["pub const WIDE: usize =\n    search::DEPTH * 2;\npub use search::{\n    DEPTH as LEVEL,\n    Hit,\n};\n",
+             "from search import (\n    DEPTH as LV,\n)\n"]
+    assert test_impact._derivations(texts)["DEPTH"] == {"WIDE", "LEVEL", "LV"}
+
+
+def test_an_unclosed_raw_string_reads_in_linear_time():
+    import time
+    start = time.monotonic()
+    test_impact._string_literals('x = """' + "a\n" * 5000, "a.cs")
+    test_impact._string_literals('x = r#"' + "a\n" * 5000, "a.rs")
+    assert time.monotonic() - start < 2
+
+
+def test_a_word_in_a_comment_is_not_a_use():
+    text = '/// Written as a copy\nlet w = Written::default(); // Written\nlet s = "# Written";'
+    assert test_impact._without_comments(text, "a.rs") == ' \nlet w = Written::default();  \nlet s = "# Written";'
