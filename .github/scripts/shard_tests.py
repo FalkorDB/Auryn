@@ -9,9 +9,14 @@ less $EXCLUDED). Tests stay with their file, so a module's fixtures run on one r
 What a test is expected to take comes from $DURATIONS: the test-impact action's `durations-file`,
 {test id: seconds} as Auryn's coverage recording on main measured them (an id without its
 parameter case covers every case). A test it doesn't know counts the median of those it does
-(DEFAULT_SECONDS without any). `runners_for` picks the runner count with the shortest expected
-testing time: in place (on the job that selected them, already set up) or 1-4 new runners, each
-paying a ~40 s start-up once, in parallel, then its share of the tests split by the same weights.
+(DEFAULT_SECONDS without any). The recording measures each test's coverage, so a test runs faster
+on a runner than recorded: REAL_PER_RECORDED scales it.
+
+`runners_for` sizes the run by that expected time, for the runner-minutes as much as the wait:
+every new runner costs ~STARTUP_SECONDS before its first test, so one more starts only when the
+runners already planned would each test for longer than RUNNER_SECONDS. A selection that fits one
+runner gets one (or runs in place, on the job that selected it, already set up); only a long one
+fans out, to at most MAX_RUNNERS. The whole suite (`-`) always takes MAX_RUNNERS.
 
 $IN_PLACE=false rules out running in place (at least one new runner): the selecting job then ends
 right after the selection, which matters when another job waiting on it (the bench) is the slower
@@ -26,11 +31,14 @@ import statistics
 import subprocess
 import sys
 
-MAX_RUNNERS = 4        # never more, however long the run
-WORKERS = 2            # pytest -n on each runner: each worker runs an embedded FalkorDB (tests.yml)
-STARTUP_SECONDS = 40   # what a new runner costs before its first test: a checkout and a uv sync
-DEFAULT_SECONDS = 0.2  # a test's run time when no run has timed any
-MIN_GAIN_SECONDS = 5   # what one more runner must take off the expected time: estimates are no finer
+MAX_RUNNERS = 4         # never more, however long the run; the whole suite always takes them all
+WORKERS = 2             # pytest -n on each runner: each worker runs an embedded FalkorDB (tests.yml)
+STARTUP_SECONDS = 20    # what a new runner costs before its first test: a checkout, a uv sync, the collection
+RUNNER_SECONDS = 300    # the expected test time one runner takes before another is worth its start-up
+# A test's time on a runner per second the coverage recording measured: on 2026-12-28 the whole suite
+# was recorded at 3,944 s and its 4 runners tested for 871 s, two tests at a time (0.22 x 2).
+REAL_PER_RECORDED = 0.44
+DEFAULT_SECONDS = 0.2   # a test's recorded time when no run has timed any
 
 _PARAMS = re.compile(r"\[.*\]$")  # a parameter case: test_x[1-a] -> test_x
 
@@ -48,9 +56,10 @@ def _split(files: Weights, n: int) -> list[list[str]]:
 
 
 def _runner_seconds(files: Weights, paths: list[str]) -> float:
-    """One runner's test time: its tests spread over WORKERS processes (xdist hands out single tests),
-    never shorter than its longest test."""
-    return max(sum(files[p][0] for p in paths) / WORKERS, max((files[p][1] for p in paths), default=0.0))
+    """One runner's expected test time: its tests spread over WORKERS processes (xdist hands out single
+    tests), never shorter than its longest test, scaled from recorded to real."""
+    recorded = max(sum(files[p][0] for p in paths) / WORKERS, max((files[p][1] for p in paths), default=0.0))
+    return REAL_PER_RECORDED * recorded
 
 
 def wall_seconds(files: Weights, n: int) -> float:
@@ -61,24 +70,33 @@ def wall_seconds(files: Weights, n: int) -> float:
     return STARTUP_SECONDS + max(_runner_seconds(files, part) for part in _split(files, n))
 
 
+def job_seconds(files: Weights, n: int) -> float:
+    """The expected runner time on n new runners, all of them added up (0: in place, no start-up)."""
+    if n == 0:
+        return _runner_seconds(files, list(files))
+    return sum(STARTUP_SECONDS + _runner_seconds(files, part) for part in _split(files, n))
+
+
 def in_place_allowed() -> bool:
     """Whether the tests may run on the job that selected them ($IN_PLACE, default yes)."""
     return os.environ.get("IN_PLACE", "true").strip().lower() != "false"
 
 
-def runners_for(files: Weights, in_place: bool = True) -> int:
-    """How many new runners make the testing time shortest, by the tests' weights and a runner's
-    start-up: 0 (in place) to MAX_RUNNERS, never more than files. A tie goes to fewer runners. A
-    selection that runs in 5 s stays in place; one held up by one long file gets no runners that
-    cannot shorten it. More runners must take MIN_GAIN_SECONDS off, or the fewer win. Without
-    `in_place`, the fewest is one runner (none for no files)."""
-    first = 0 if in_place or not files else 1
-    best, best_wall = first, wall_seconds(files, first)
-    for n in range(first + 1, min(MAX_RUNNERS, len(files)) + 1):
-        wall = wall_seconds(files, n)
-        if wall <= best_wall - MIN_GAIN_SECONDS:  # more runners only for a real gain
-            best, best_wall = n, wall
-    return best
+def runners_for(files: Weights, in_place: bool = True, whole: bool = False) -> int:
+    """How many new runners the tests get, by their expected time: the fewest that keep every runner's
+    share within RUNNER_SECONDS, never more than files; 0 (in place) when one would do and `in_place`
+    allows. When no count does (a long run, or one long file), the fewest that come within a start-up
+    of the shortest share: a runner that can't shorten the run by its own start-up isn't started. The
+    whole suite takes MAX_RUNNERS. None for no files."""
+    if not files:
+        return 0
+    most = min(MAX_RUNNERS, len(files))
+    if whole:
+        return most
+    share = {k: max(_runner_seconds(files, part) for part in _split(files, k)) for k in range(1, most + 1)}
+    fits = [k for k in share if share[k] <= RUNNER_SECONDS]
+    n = fits[0] if fits else min(k for k in share if share[k] <= min(share.values()) + STARTUP_SECONDS)
+    return 0 if n == 1 and in_place else n
 
 
 def _excluded() -> set[str]:
@@ -139,22 +157,27 @@ def _weights(units: dict[str, list[str]], whole: bool) -> Weights:
 
 
 def plan(selected: str) -> list[int]:
-    files = _weights(_units(selected), selected == "-")
+    whole = selected == "-"
+    files = _weights(_units(selected), whole)
     allowed = in_place_allowed()
-    n = runners_for(files, allowed)
+    n = runners_for(files, allowed, whole)
+    rule = "the whole suite: every runner" if whole else f"another runner past ~{RUNNER_SECONDS} s each"
+    print(f"expected test time: ~{_runner_seconds(files, list(files)):.0f} s on one runner ({rule})", file=sys.stderr)
     for k in range(0, min(MAX_RUNNERS, len(files)) + 1):  # the log says why
         note = "  <- chosen" if k == n else ("  (not allowed: IN_PLACE=false)" if k == 0 and not allowed else "")
-        print(f"{'in place' if k == 0 else f'{k} runner(s)'}: ~{wall_seconds(files, k):.0f} s{note}", file=sys.stderr)
-    if not allowed and files and runners_for(files, True) == 0:
+        print(f"{'in place' if k == 0 else f'{k} runner(s)'}: ~{wall_seconds(files, k):.0f} s, "
+              f"~{job_seconds(files, k):.0f} runner-s{note}", file=sys.stderr)
+    if not allowed and files and runners_for(files, True, whole) == 0:
         print(f"mode: {n} runner(s), not in place: the selecting job ends now, for a slower job waiting on it",
               file=sys.stderr)
     return list(range(1, n + 1))  # []: in place
 
 
 def pick(selected: str, shard: int) -> list[str]:
+    whole = selected == "-"
     units = _units(selected)
-    files = _weights(units, selected == "-")
-    n = runners_for(files, in_place_allowed())
+    files = _weights(units, whole)
+    n = runners_for(files, in_place_allowed(), whole)
     if n <= 1:  # in place, or one runner: everything
         return [i for ids in units.values() for i in ids]
     parts = _split(files, n)

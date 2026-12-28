@@ -231,7 +231,7 @@ def test_changed_files_reads_unusual_names_as_they_are(tmp_path, monkeypatch):
     assert bench_stages.select([], False, changed) == ALL  # Auryn's Python, no stage: every stage
 
 
-# --- shard_tests: in place only when the bench measures nothing ------------------------------------
+# --- shard_tests: runners sized by the selection's expected time ----------------------------------
 
 shard_tests = _load("shard_tests", ROOT / ".github" / "scripts" / "shard_tests.py")
 
@@ -248,11 +248,21 @@ def _few(tmp_path, monkeypatch, in_place: str | None) -> Path:
     return sel
 
 
+def _recorded(runner_seconds: float) -> float:
+    """The recorded seconds of a file that tests for `runner_seconds` on a runner (two at a time)."""
+    return runner_seconds * shard_tests.WORKERS / shard_tests.REAL_PER_RECORDED
+
+
+def _files(*runner_seconds: float) -> dict[str, tuple[float, float]]:
+    """Files expected to test for these seconds each on a runner, made of many short tests."""
+    return {f"tests/test_{i}.py": (_recorded(s), 1.0) for i, s in enumerate(runner_seconds)}
+
+
 @pytest.mark.parametrize("in_place", [None, "true"])
 def test_a_few_tests_run_in_place_when_the_bench_measures_nothing(tmp_path, monkeypatch, capsys, in_place):
     sel = _few(tmp_path, monkeypatch, in_place)
     assert shard_tests.plan(str(sel)) == []
-    assert "in place: ~0 s  <- chosen" in capsys.readouterr().err
+    assert "in place: ~0 s, ~0 runner-s  <- chosen" in capsys.readouterr().err
     assert shard_tests.pick(str(sel), 1) == ["tests/a/test_x.py::test_one", "tests/b/test_y.py::test_two"]
 
 
@@ -260,25 +270,54 @@ def test_a_few_tests_go_to_one_runner_when_the_bench_measures_something(tmp_path
     sel = _few(tmp_path, monkeypatch, "false")
     assert shard_tests.plan(str(sel)) == [1]
     err = capsys.readouterr().err
-    assert "in place: ~0 s  (not allowed: IN_PLACE=false)" in err
-    assert "1 runner(s): ~40 s  <- chosen" in err
+    assert "in place: ~0 s, ~0 runner-s  (not allowed: IN_PLACE=false)" in err
+    assert "1 runner(s): ~20 s, ~20 runner-s  <- chosen" in err
     assert "mode: 1 runner(s), not in place" in err
     assert shard_tests.pick(str(sel), 1) == ["tests/a/test_x.py::test_one", "tests/b/test_y.py::test_two"]
 
 
-def test_without_in_place_runners_still_split_a_long_run():
-    files = {f"tests/test_{i}.py": (200.0, 20.0) for i in range(8)}
-    assert shard_tests.runners_for(files, in_place=False) == shard_tests.runners_for(files) == 4
-    assert shard_tests.runners_for({}, in_place=False) == 0  # nothing selected: no runner
+def test_a_selection_that_fits_one_runner_gets_one():
+    # 8 files, 280 s on one runner: under RUNNER_SECONDS, so no second runner however many files
+    files = _files(*[35.0] * 8)
+    assert shard_tests.runners_for(files) == 0
+    assert shard_tests.runners_for(files, in_place=False) == 1
+
+
+@pytest.mark.parametrize("total, runners", [(500, 2), (800, 3), (1100, 4), (5000, 4)])
+def test_a_longer_selection_fans_out_by_its_time_up_to_four(total, runners):
+    files = _files(*[total / 20] * 20)
+    assert shard_tests.runners_for(files) == shard_tests.runners_for(files, in_place=False) == runners
+
+
+def test_the_whole_suite_always_takes_four_runners():
+    files = _files(1.0, 1.0, 1.0, 1.0, 1.0)  # however quick
+    assert shard_tests.runners_for(files, whole=True) == shard_tests.runners_for(files, False, True) == 4
+    assert shard_tests.runners_for(_files(1.0, 1.0), whole=True) == 2  # never more runners than files
+
+
+def test_runners_that_cant_shorten_a_long_test_are_not_started():
+    # one 600 s test sets the time on any count (past RUNNER_SECONDS); the rest runs beside it on the
+    # runner's other worker, so more runners would only wait
+    files = {"tests/test_long.py": (_recorded(600) / 2, _recorded(600) / 2), **_files(30.0, 30.0)}
+    assert shard_tests.runners_for(files, in_place=False) == 1
+    # with more beside it than the other worker fits in the time, a second runner takes it
+    files = {"tests/test_long.py": (_recorded(600) / 2, _recorded(600) / 2), **_files(200.0, 200.0)}
+    assert shard_tests.runners_for(files, in_place=False) == 2
+
+
+def test_nothing_selected_starts_no_runner():
+    assert shard_tests.runners_for({}, in_place=False) == shard_tests.runners_for({}, whole=True) == 0
 
 
 def test_the_mode_line_names_the_runners_chosen(tmp_path, monkeypatch, capsys):
-    # in place 60 s would win; without it two runners (70 s) beat one (100 s)
-    monkeypatch.setattr(shard_tests, "_weights", lambda units, whole: {"a.py": (60.0, 30.0), "b.py": (60.0, 30.0)})
+    # 400 s on one runner: two runners, not in place
+    monkeypatch.setattr(shard_tests, "_weights", lambda units, whole: _files(200.0, 200.0))
     monkeypatch.setattr(shard_tests, "_units", lambda selected: {"a.py": ["a.py"], "b.py": ["b.py"]})
     monkeypatch.setenv("IN_PLACE", "false")
     assert shard_tests.plan("sel") == [1, 2]
-    assert "mode: 2 runner(s), not in place" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "expected test time: ~400 s on one runner (another runner past ~300 s each)" in err
+    assert "2 runner(s): ~220 s, ~440 runner-s  <- chosen" in err
 
 
 def test_a_failing_stage_is_noted_for_ci(tmp_path, monkeypatch):
