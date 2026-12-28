@@ -290,9 +290,9 @@ def affected_workspaces(path: str, old: str | None, new: str | None) -> set[str]
 
 def affected_dependencies(path: str, old: str | None, new: str | None) -> dict[str, set[str]] | None:
     """For each affected workspace (as `affected_workspaces`), the names of its own dependencies
-    that moved: added, removed, resolving to another installed package, or to one whose identity
-    or dependencies (at any depth) changed. A dependency on another workspace is left out (its code
-    is the repository's). None: can't tell."""
+    that moved: added, removed, resolving to another installed package (or workspace), or to one
+    whose identity or dependencies (at any depth) changed -- not a workspace whose own dependencies
+    did (its code is the repository's, its tests are found through coverage). None: can't tell."""
     a, b = parse(path, old), parse(path, new)
     if a is None or b is None:
         return None
@@ -301,6 +301,6 @@ def affected_dependencies(path: str, old: str | None, new: str | None) -> dict[s
     out: dict[str, set[str]] = {}
     for ws in seen & set(folders):
         before, after = a.deps.get(ws, set()), b.deps.get(ws, set())
-        out[folders[ws]] = {name for name, t in before ^ after if not t.startswith("ws:")} | {
+        out[folders[ws]] = {name for name, _t in before ^ after} | {
             name for name, t in before | after if t in seen and not t.startswith("ws:")}
     return out

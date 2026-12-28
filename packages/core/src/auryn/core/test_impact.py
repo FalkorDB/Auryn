@@ -4960,23 +4960,22 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 unreached.append((None, path, bool(importing)))
 
     # a JavaScript lockfile whose root workspace's dependencies moved (a single-package repository,
-    # a bump of shared tooling): as a change to each file importing a moved package, where it does
-    # -- when every one of them is imported only by code the tests load
-    deps_moved: dict[str, set[str]] = {}  # lockfile -> its other workspaces whose dependencies moved
+    # a bump of shared tooling): the tests loading a file that imports a moved package -- when every
+    # file naming one is code the tests load
+    deps_moved: dict[str, tuple[set[str], list[str], str]] = {}  # lockfile -> (other workspaces, users, why)
     if old_root is not None:
         changed = dict(changed)
         for path in [p for p in changed if posixpath.basename(p) in lockfiles.LOCKFILES]:
             moved = lockfiles.affected_dependencies(path, _read(old_root, path), _read(source_root, path))
-            if not moved or "" not in moved:
+            if not moved or not moved.get(""):
                 continue
             base = posixpath.dirname(path)
-            at = _dependency_imports(graph, sorted(moved[""]), base, source_root, modules, project,
-                                     lambda f: measured(f) or test_module(f))
-            if at is None:  # a package no loaded code imports (a tool, a build step's): everything
+            users = _dependency_users(graph, sorted(moved[""]), base, source_root, modules, project,
+                                      lambda f: measured(f) or test_module(f) or looks_like_test_file(f))
+            if users is None:  # a package no loaded code imports (a tool, a build step's): everything
                 continue
-            deps_moved[path] = {w for w in moved if w}
-            for f, lines in at.items():
-                changed[f] = sorted(set(changed.get(f, [])) | {(ln, ln) for ln in lines})
+            names = ", ".join(sorted(moved[""])[:3]) + (", ..." if len(moved[""]) > 3 else "")
+            deps_moved[path] = ({w for w in moved if w}, users, f"{path}: {names} moved")
             manifest = posixpath.join(base, "package.json") if base else "package.json"
             if manifest in changed and _only_dependencies_changed(_read(old_root, manifest),
                                                                   _read(source_root, manifest)):
@@ -5130,8 +5129,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not symbols and not _is_doc(path):
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
-                    ws = (deps_moved[path] if path in deps_moved else
-                          lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path)))
+                    if path in deps_moved:  # its root's moved dependencies: the tests loading their users
+                        ws, users, why = deps_moved[path]
+                        _select_files(graph, sel, spans, modules, users, listed, project, why, path)
+                    else:
+                        ws = lockfiles.affected_workspaces(path, _read(old_root, path), _read(source_root, path))
                     if ws is not None and "" not in ws:
                         base = os.path.dirname(path)
                         for w in sorted(ws):
@@ -5399,48 +5401,55 @@ def _only_dependencies_changed(old: str | None, new: str | None) -> bool:
     return rest(a) == rest(b)
 
 
-def _dependency_imports(graph, names: list[str], base: str, source_root, modules: dict[str, str],
-                        project: str | None, loaded) -> dict[str, set[int]] | None:
-    """The files (under the lockfile's folder `base`) importing each of the packages `names`, and
-    the lines that name it -- or None when one of them can't be followed so: imported by no file,
-    by one no test loads (`loaded`: a build script, a tool's config), or by name nowhere in the file.
-    A package no code imports may still run in every test (a test runner, a plugin a config names)."""
+_JS_SOURCE = re.compile(r"\.(?:[cm]?[jt]sx?|vue|svelte)$")
+
+
+def _dependency_users(graph, names: list[str], base: str, source_root, modules: dict[str, str],
+                      project: str | None, loaded) -> list[str] | None:
+    """The files (under the lockfile's folder `base`) that use the packages `names`: import them
+    (`IMPORTS`), or name them in quotes -- `require()`, `import()`, a plugin a file passes to a tool,
+    which are no `IMPORTS` edges. None when one of them can't be followed so: used by no file, or by
+    one no test loads (`loaded`: a build script, a tool's config). A TypeScript declaration file
+    (`.d.ts`) never runs: it needs no test. A package no code names may still run in every test (a
+    test runner, a plugin a JSON config names)."""
     by_id = {m: p for p, m in modules.items() if in_project(m, project)}
-    out: dict[str, set[int]] = defaultdict(set)
+    users: dict[str, set[str]] = {n: set() for n in names}
     for name in names:
-        specs = [f"extern://typescript/{name}", f"extern://typescript/{name}/"]
-        files = {by_id[m] for (m,) in _rows(
+        users[name] |= {by_id[m] for (m,) in _rows(
             graph, "UNWIND $ids AS s MATCH (m)-[:IMPORTS]->(x) WHERE x.id = s OR "
-                   "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id", specs) if m in by_id}
-        files = {f for f in files if not base or f.startswith(base + "/")}
+                   "(s ENDS WITH '/' AND x.id STARTS WITH s) RETURN DISTINCT m.id",
+            [f"extern://typescript/{name}", f"extern://typescript/{name}/"]) if m in by_id}
+    quoted = re.compile(r"""["'](""" + "|".join(re.escape(n) for n in names) + r""")(?:/[^"'\s]*)?["']""")
+    for f in modules:
+        if _JS_SOURCE.search(f) and in_project(modules[f], project):
+            for m in quoted.finditer(_read(source_root, f) or ""):
+                users[m.group(1)].add(f)
+    out: set[str] = set()
+    for name in names:
+        files = {f for f in users[name] if not base or f.startswith(base + "/")}
         if not files:
             return None
         files = {f for f in files if not _DECLARATION_FILE.search(f)}  # types only: never runs
         if not all(loaded(f) for f in files):
             return None
-        quoted = re.compile(r"""["']""" + re.escape(name) + r"""(/[^"']*)?["']""")
-        for f in files:
-            lines = {k for k, x in enumerate((_read(source_root, f) or "").split("\n"), 1) if quoted.search(x)}
-            if not lines:
-                return None
-            out[f] |= lines
-    return dict(out)
+        out |= files
+    return sorted(out)
 
 
-def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
-                      listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
-    """A workspace's dependencies moved: its own tests, and every test that runs its code -- as for
-    a change to all of that code, including what runs once per process or is shared setup."""
-    inside = lambda p: p.startswith(folder + "/")  # noqa: E731
+def _select_files(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], files: list[str],
+                  listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
+    """What these files run changed (the packages they use moved, see _select_workspace): their own
+    tests, and every test that runs or loads their code, including what runs once per process or is
+    shared setup."""
+    inside = set(files)
     for tids in _marked(graph, project):
-        sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
-    files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)})
+        sel.add([r for r in tids if r.split("::", 1)[0] in inside], why)
     sel.add(_tests_in_files(graph, spans, files, listed, project), why)
     # its test files that are tests as a whole (Jest, Vitest) though coverage hasn't marked them yet
     sel.add([p for p in files if looks_like_test_file(p) and (listed is None or not listed.covers(p))], why)
     if listed is not None:
-        sel.add(sorted({rid for f, rids in listed.by_file.items() if inside(f) for rid in rids}), why)
-    ids = [s.id for p, ss in spans.items() if inside(p) for s in ss] + [m for p, m in modules.items() if inside(p)]
+        sel.add(sorted({rid for f, rids in listed.by_file.items() if f in inside for rid in rids}), why)
+    ids = [s.id for p in files for s in spans.get(p, ())] + [modules[p] for p in files if p in modules]
     if _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true RETURN n.id LIMIT 1", ids):
         if lockfile not in sel.run_all:  # run once per process: its coverage names only the first test
             sel.run_all.append(lockfile)
@@ -5452,6 +5461,18 @@ def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modul
     for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                 "RETURN DISTINCT t.test_ids", ids):
         sel.add(tids, why)
+
+
+def _select_workspace(graph, sel: Selection, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
+                      listed: TestList | None, project: str | None, why: str, lockfile: str) -> None:
+    """A workspace's dependencies moved: its own tests, and every test that runs its code -- as for
+    a change to all of that code, including what runs once per process or is shared setup."""
+    inside = lambda p: p.startswith(folder + "/")  # noqa: E731
+    for tids in _marked(graph, project):
+        sel.add([r for r in tids if inside(r) or r.startswith(folder + "::")], why)
+    files = sorted({p for p in spans if inside(p)} | {p for p in modules if inside(p)}
+                   | ({f for f in listed.by_file if inside(f)} if listed is not None else set()))
+    _select_files(graph, sel, spans, modules, files, listed, project, why, lockfile)
 
 
 def fold_cases(sel: Selection) -> Selection:

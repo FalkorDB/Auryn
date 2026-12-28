@@ -2063,8 +2063,16 @@ __metadata:
     jest: "npm:^30.0.0"
     left-pad: "npm:^1.0.0"
     lodash: "npm:^4.0.0"
+    ms: "npm:^2.0.0"
   languageName: unknown
   linkType: soft
+
+"ms@npm:^2.0.0":
+  version: 2.1.3
+  resolution: "ms@npm:2.1.3"
+  checksum: 10/mmm
+  languageName: node
+  linkType: hard
 
 "@types/pad@npm:^1.0.0":
   version: 1.0.0
@@ -2120,10 +2128,18 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
         "scripts/build.ts": "import { build } from 'esbuild';\nexport function run() {\n  return build({});\n}\n",
         "src/pad.test.ts": "import { pad } from './pad';\n\nit('pads', () => {\n  expect(pad('x')).toBe(' x');\n});\n",
         "src/ids.test.ts": "import { id } from './ids';\n\nit('ids', () => {\n  expect(id('x')).toBe('x');\n});\n",
+        # loads src/pad.ts, runs none of its functions
+        "src/load.test.ts": "import './pad';\n\nit('loads', () => {\n  expect(1).toBe(1);\n});\n",
+        # imports left-pad itself; no coverage recorded for it yet
+        "src/direct.test.ts": "import leftPad from 'left-pad';\n\nit('pads', () => {\n  expect(leftPad('x', 2)).toBe(' x');\n});\n",
+        # CommonJS: a require(), which is no IMPORTS edge
+        "src/dur.ts": "export function dur(s: string) {\n  const ms = require(\"ms\");\n  return ms(s);\n}\n",
+        "src/dur.test.ts": "import { dur } from './dur';\n\nit('dur', () => {\n  expect(dur('1s')).toBe(1000);\n});\n",
     }
     for rel, text in files.items():
         (root / rel).write_text(text)
-    deps = {"@types/pad": "^1.0.0", "esbuild": "^0.20.0", "jest": "^30.0.0", "left-pad": "^1.0.0", "lodash": "^4.0.0"}
+    deps = {"@types/pad": "^1.0.0", "esbuild": "^0.20.0", "jest": "^30.0.0", "left-pad": "^1.0.0", "lodash": "^4.0.0",
+            "ms": "^2.0.0"}
     manifest = {"name": "app", "scripts": {"test": "jest"}, "devDependencies": deps}
     (root / "package.json").write_text(json.dumps(manifest))
     (root / "yarn.lock").write_text(SINGLE_YARN)
@@ -2131,19 +2147,30 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
     test_impact.ingest_coverage(graph, {
         "src/pad.test.ts": {"src/pad.ts": {1, 2, 3}},
         "src/ids.test.ts": {"src/ids.ts": {1, 2, 3}},
+        "src/load.test.ts": {"src/pad.ts": {1}},
+        "src/dur.test.ts": {"src/dur.ts": {1, 2, 3}},
     }, source_root=str(root))
 
-    def sel(old_resolution, new_resolution, new_manifest=None):
+    def sel(old_resolution, new_resolution, new_manifest=None, also=None):
         new = SINGLE_YARN.replace(old_resolution, new_resolution)
         (root / "yarn.lock").write_text(new)
         (root / "package.json").write_text(json.dumps(new_manifest or manifest))
         old = {"yarn.lock": SINGLE_YARN, "package.json": json.dumps(manifest)}
-        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)], "package.json": [(1, 1)]},
-                                        source_root=str(root), old_root=old.get)
+        return test_impact.select_tests(graph, {"yarn.lock": [(1, 1)], "package.json": [(1, 1)], **(also or {})},
+                                        source_root=str(root), old_root=lambda p: old.get(p, _read(p)))
+
+    def _read(p):
+        return (root / p).read_text() if (root / p).exists() else None
 
     bumped = {**manifest, "devDependencies": {**deps, "left-pad": "^1.3.1"}}
     s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped)
-    assert s.run_all == [] and sorted(s.tests) == ["src/pad.test.ts"]
+    assert s.run_all == [] and sorted(s.tests) == ["src/direct.test.ts", "src/load.test.ts", "src/pad.test.ts"]
+    # with a function of an importing file edited too: still every test loading it
+    s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped, {"src/pad.ts": [(3, 3)]})
+    assert s.run_all == [] and sorted(s.tests) == ["src/direct.test.ts", "src/load.test.ts", "src/pad.test.ts"]
+    # a package a file require()s
+    s = sel('resolution: "ms@npm:2.1.3"', 'resolution: "ms@npm:2.1.4"')
+    assert s.run_all == [] and sorted(s.tests) == ["src/dur.test.ts"]
     # lodash moves under jest too, which no file imports: every test
     s = sel('resolution: "lodash@npm:4.17.21"', 'resolution: "lodash@npm:4.18.0"')
     assert sorted(s.run_all) == ["package.json", "yarn.lock"]
@@ -2156,6 +2183,10 @@ def test_a_dependency_bump_runs_the_tests_that_load_its_importers(graph, tmp_pat
     # package.json changed beyond its dependencies: it runs every test, as before
     s = sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', {**bumped, "type": "module"})
     assert s.run_all == ["package.json"] and "src/pad.test.ts" in s.tests
+    # a package also named by a file no test loads (a tool's config): everything
+    (root / "scripts" / "lint.config.js").write_text("export default { plugins: ['left-pad'] };\n")
+    _ingest(graph, root)
+    assert "yarn.lock" in sel('resolution: "left-pad@npm:1.3.0"', 'resolution: "left-pad@npm:1.3.1"', bumped).run_all
 
 
 # -- JUnit Platform (Java, Kotlin): ids `path::Class::method` resolved through the graph -----------

@@ -305,5 +305,8 @@ def test_yarn_the_dependencies_that_moved_per_workspace():
     assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"": {"jest"}}
     new = bump(YARN, '    lodash: "npm:^4.0.0"\n  languageName: unknown', '    lodash: "npm:^4.0.0"\n    ms: "npm:^2"\n  languageName: unknown')
     assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"packages/c": {"ms"}}
+    # a dependency on a workspace taken away (or pointed at another): what its import loads changed
+    new = bump(YARN, '    chalk: "npm:^5.0.0"\n    a: "workspace:^"\n', '    chalk: "npm:^5.0.0"\n')
+    assert lockfiles.affected_dependencies("yarn.lock", YARN, new) == {"packages/b": {"a"}}
     assert lockfiles.affected_dependencies("yarn.lock", YARN, YARN) == {}
     assert lockfiles.affected_dependencies("yarn.lock", "x", YARN) is None
