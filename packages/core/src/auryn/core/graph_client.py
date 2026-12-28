@@ -626,6 +626,8 @@ def _backup_embedded_store(db_path: str) -> str | None:
             return None
     backup = f"{db_path}.pre-falkordblite-1.0.0.backup"
     if os.path.exists(backup):
+        # filecmp caches by (size, mtime): a store rewritten within the clock's tick reads as unchanged
+        filecmp.clear_cache()
         if filecmp.cmp(db_path, backup, shallow=False):
             return backup
         raise FileExistsError(

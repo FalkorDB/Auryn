@@ -59,9 +59,14 @@ DEFAULT_QUERY_TIMEOUT_MS = 15000
 # report "everything in the same namespace" as impacted by default. INVOKES is the
 # derived cross-service call the HTTP stitch writes (caller -> handler, across the
 # request/response seam) so blast radius and reachability span repos and languages
-# in one traversal instead of dying at the first HTTP boundary.
+# in one traversal instead of dying at the first HTTP boundary. The GraphQL seam writes it too
+# (`via: "graphql"`), and the message-bus stitch writes it across a topic (publisher -> subscriber,
+# `via: "message-bus"`): the next step of the same flow, so the reachability walks follow it. A
+# publisher does not wait on or depend on its subscribers, though, so a dependency walk leaves the
+# ASYNC_VIA hops out (see impact.impact_of_diff).
 DEFAULT_IMPACT_EDGE_TYPES = ("CALLS", "INVOKES", "DEPENDS_ON", "READS", "WRITES", "REFERENCES")
 DEFAULT_CLOSURE_CALL_EDGE_TYPES = ("CALLS", "INVOKES")
+ASYNC_VIA = ("message-bus",)  # INVOKES `via` values that are not a dependency (fire-and-forget)
 DEFAULT_CLOSURE_DATA_EDGE_TYPES = ("READS", "WRITES")
 
 _SAFE_REL_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -211,9 +216,10 @@ def serialize_edge(from_id: str, to_id: str, rel_type: str, rel_props) -> dict:
 
 def serialize_edge_lean(from_id: str, to_id: str, rel_type: str, rel_props) -> dict:
     """serialize_edge trimmed to the fields that carry meaning for a call-chain list --
-    direction (`from` -> `to`), the relation `type`, and the `resolution`/`via` provenance
-    when present. Drops the full property bag (`argument_types`, `type_arguments`, ...) that a
-    who_calls/callees result would otherwise multiply across dozens of edges. The viewer's
+    direction (`from` -> `to`), the relation `type`, the `resolution`/`via` provenance when
+    present, and the `topics` a message-bus hop crosses. Drops the full property bag
+    (`argument_types`, `type_arguments`, ...) that a who_calls/callees result would otherwise
+    multiply across dozens of edges. The viewer's
     edge-returning paths (neighbors / all_nodes_and_edges / shortest_path) keep the full
     serialize_edge; only the traversal-list tools use this."""
     props = _visible_properties(dict(rel_props))
@@ -222,6 +228,8 @@ def serialize_edge_lean(from_id: str, to_id: str, rel_type: str, rel_props) -> d
         edge["resolution"] = props["resolution"]
     if "via" in props:
         edge["via"] = props["via"]
+    if "topics" in props:
+        edge["topics"] = props["topics"]
     if props.get("lines"):
         edge["lines"] = sorted(props["lines"])  # cross-repo heals may union lines out of order
     if props.get("site_code"):

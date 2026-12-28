@@ -33,6 +33,7 @@ import click
 
 from auryn.core.graph_client import FalkorDBConfig, GraphWriter, connect, connect_client
 from auryn.core.logging_config import setup_logging
+from auryn.core.nudge_hook import AGENTS as HOOK_AGENTS
 from auryn.core.registry import discover_ingestors
 
 # A character the CLI prints in several messages (install summaries, progress output).
@@ -3705,7 +3706,9 @@ def enrich(path: str, only: tuple[str, ...], skip: tuple[str, ...], host: str | 
     target_sha = source.tree_sha()
 
     ran_any = False
-    for name, enrichment in enrichments.items():
+    # in run order, as after an ingest (registry.select_enrichments): a stitch may read what an earlier
+    # one wrote (the message-bus stitch keeps the pairs the HTTP and GraphQL stitches link)
+    for name, enrichment in sorted(enrichments.items(), key=lambda item: (item[1].order, item[0])):
         report = enrichment.run(writer, source, target_sha)
         if report is None:
             click.echo(f"{name}: nothing to do (its input file was not found under {root})")
@@ -3757,7 +3760,7 @@ def hook_session_start(agent) -> None:
 
 
 @hook_group.command("pre-tool-use")
-@click.option("--agent", type=click.Choice(["codex", "copilot", "cursor"]), default=None,
+@click.option("--agent", type=click.Choice(HOOK_AGENTS), default=None,
               help="The agent running the hook, when it isn't Claude Code.")
 def hook_pre_tool_use(agent) -> None:
     """PreToolUse hook of Claude Code, Codex, Copilot and Cursor: on an agent's first Grep/Glob/grep/rg/find that names a symbol

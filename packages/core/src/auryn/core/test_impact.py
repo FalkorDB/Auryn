@@ -4481,6 +4481,83 @@ def _declared_on(d: Span, lines: list[str]) -> bool:
     return 0 < d.lo <= len(lines) and bool(_declares(d).search(lines[d.lo - 1]))
 
 
+_DOTNET_SOURCES = (".cs", ".vb", ".fs")
+
+
+def _repo_files(repo: str, rev: str | None) -> list[str]:
+    """Every file of the repository at `rev` (None: the working tree, "": the index), from its top."""
+    cmd = (["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", rev] if rev
+           else ["git", "-C", repo, "ls-files", "-z", "--full-name", ":/"])
+    try:
+        out = subprocess.run(cmd, capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
+def _moved_away(diff: str) -> tuple[list[str], list[str]]:
+    """The old paths of the files a diff deletes or renames (`--- a/x` then `+++ /dev/null` or
+    another path; `rename from x`, with or without a hunk), and the new paths of those it renames."""
+    from auryn.core.impact import diff_header_path
+
+    def renamed(raw: str) -> str:  # no a/ b/ prefix here; quoted as a header path is
+        return diff_header_path('"a/' + raw[1:]) if raw.startswith('"') else raw.rstrip("\r")
+    gone, came, old = [], [], None
+    for line in diff.splitlines():
+        if line.startswith("rename from "):
+            gone.append(renamed(line[len("rename from "):]))
+        elif line.startswith("rename to "):
+            came.append(renamed(line[len("rename to "):]))
+        elif line.startswith("--- "):
+            old = diff_header_path(line[4:])
+        elif line.startswith("+++ ") and old is not None:
+            new = diff_header_path(line[4:])
+            if new != old:
+                gone.append(old)
+                if new:
+                    came.append(new)
+            old = None
+    return list(dict.fromkeys(p for p in gone if p)), list(dict.fromkeys(p for p in came if p))
+
+
+def _git_reader(repo: str, rev: str):
+    def read(path: str) -> str | None:
+        try:
+            return subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True,
+                                  check=True).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    return read
+
+
+def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[str, str]:
+    """The changed .NET sources compiled into a Roslyn source generator or analyzer
+    (dotnet_tools.build_time_files): code the compiler runs, so no test's coverage names it, though
+    it changes what every project using it compiles to. Each forces the whole suite, as a build
+    file does. A file the diff deletes or moves away counts by its old path, against the old side's
+    projects (a generator no longer compiling it changes too). Path -> why."""
+    from auryn.core import dotnet_tools
+    gone, came = _moved_away(sides.diff if sides else "")
+    gone = [p for p in gone if p.endswith(_DOTNET_SOURCES)]
+    now = list(dict.fromkeys([*changed, *came]))  # (a rename with no hunk has no changed lines)
+    if not repo or not (gone or any(p.endswith(_DOTNET_SOURCES) for p in now)):
+        return {}
+    why = "a build-time code generator/analyzer"
+    out: dict[str, str] = {}
+    for paths, rev, read in ((now, sides.new if sides else None, lambda f: _read(source_root, f)),
+                             (gone, sides.old if sides else None, None)):
+        paths = [p for p in paths if p.endswith(_DOTNET_SOURCES)]
+        if not paths or (read is None and rev is None):
+            continue
+        files = _repo_files(repo, rev)
+        projects = [f for f in files if f.endswith(dotnet_tools._PROJECT_FILES)]
+        if not projects:
+            continue
+        found, linked = dotnet_tools.build_time_files(files, read or _git_reader(repo, rev))
+        out.update({p: why for p in paths if found and dotnet_tools.build_time_project(p, found, projects, linked)})
+    return out
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
@@ -4819,6 +4896,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(importing, f"imports {path}, which no coverage run measured")
             if not _is_doc(path) and (not importing or untested(path)):  # a process -- unless its own tests run
                 unreached.append((None, path, bool(importing)))
+
+    for path, why in _build_time_changes(changed, source_root, repo, sides).items():
+        sel.run_all.append(f"{path} ({why})")
 
     for path, ranges in changed.items():
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests

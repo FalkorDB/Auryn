@@ -2570,6 +2570,65 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
 
 
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_a_process_a_test_starts_from_another_application_is_measured(tmp_path):
+    """A test that starts another application the repository builds (a server) as a process of its
+    own: that application's assemblies are instrumented too, so what the process runs is the class's."""
+    proj = tmp_path / "proj"
+    files = {k: v for k, v in _DOTNET.items() if k in ("Lib/Calc.cs", ".auryn/tests.toml")}
+    files["Tests/Tests.csproj"] = _DOTNET["Tests/Tests.csproj"]
+    files["Server/Server.csproj"] = """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Lib/Calc.cs" Link="Calc.cs" />
+  </ItemGroup>
+</Project>
+"""
+    files["Server/Program.cs"] = "System.Console.WriteLine(Demo.Calc.Sub(3, 1));\n"
+    files["Tests/StartsTest.cs"] = """\
+using System.Diagnostics;
+using Xunit;
+
+namespace Demo.Tests;
+
+public class StartsTest
+{
+    [Fact]
+    public void ServerSubtracts()
+    {
+        var dir = System.AppContext.BaseDirectory;
+        var server = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, "../../../../Server/bin/Debug/net8.0/Server.dll"));
+        var p = Process.Start(new ProcessStartInfo("dotnet", $"\\"{server}\\"") { RedirectStandardOutput = true })!;
+        var output = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit();
+        Assert.Equal("2", output);
+    }
+}
+"""
+    _write(proj, files)
+    for target in ("Server", "Tests"):
+        build = subprocess.run(["dotnet", "build", target, "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+        if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
+            pytest.skip("NuGet is unreachable")
+        assert build.returncode == 0, build.stdout + build.stderr
+    server = next((proj / "Server" / "bin").rglob("Server.dll"))
+    before = server.read_bytes()
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    t = "Tests/StartsTest.cs::StartsTest"
+    assert {11, 12, 13} <= res.coverage[t]["Lib/Calc.cs"]  # Sub, run by the server process only
+    assert server.read_bytes() == before  # put back, as the test application's are
+    # a server without its symbols would run unmeasured: the recording says so, as for a test project
+    server.with_suffix(".pdb").unlink()
+    res = test_collect.collect(str(proj))
+    assert any("no debug symbols (.pdb) beside Server.dll" in e for e in res.errors), res.errors
+
+
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
     from auryn.core import dotnet_tools
     a, b, c = tmp_path / "x" / "Lib.dll", tmp_path / "y" / "Lib.dll", tmp_path / "y" / "Other.dll"
@@ -3009,3 +3068,20 @@ public class SlicedTest
     with pytest.raises(ValueError, match="query"):
         _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
         test_collect.runners(str(proj))
+
+
+def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
+    """Every application's output folder below a project's bin/, of the framework its runtimeconfig names."""
+    cfg = lambda tfm: '{"runtimeOptions": {"tfm": "%s"}}' % tfm
+    for f, text in (("packages/Server/Server.csproj", ""), ("packages/Server/bin/Debug/net8.0/Server.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/Svc.csproj", ""), ("src/Svc/bin/Release/net8.0/linux-x64/publish/Svc.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/bin/Release/net9.0/Svc.runtimeconfig.json", cfg("net9.0")),
+                    ("src/Flat/Flat.csproj", ""), ("src/Flat/bin/Debug/Flat.runtimeconfig.json", cfg("net8.0")),  # no framework folder
+                    ("src/Lib/Lib.csproj", ""), ("src/Lib/bin/Debug/net8.0/Lib.dll", ""),
+                    ("node_modules/X/X.csproj", ""), ("node_modules/X/bin/Debug/net8.0/X.runtimeconfig.json", cfg("net8.0"))):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text(text)
+    rel = lambda fw: sorted(os.path.relpath(p, tmp_path).replace(os.sep, "/") for p in dotnet_tools.app_folders(str(tmp_path), fw))
+    assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
+    assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
+    assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0

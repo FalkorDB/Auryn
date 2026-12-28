@@ -8,9 +8,10 @@ Turns a git diff into a blast-radius report:
      symbols -- and enrich it with API endpoints reached, tests covering it, and cross-service
      consumers (`impact_of_diff`).
 
-Reuses the same edge set as graph_queries.impact_of and the graph's existing `line_start`/
-`line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
-are new. The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
+Reuses the same edge set as graph_queries.impact_of (less the message-bus hops, see _ASYNC_HOP)
+and the graph's existing `line_start`/`line_end` + cross-repo id-prefix convention; only the
+diff->symbol mapping and report assembly are new.
+The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
 on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python, PL/SQL), an
 outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift, and the functions of
 Kotlin/PHP), an incoming `DEFINES` from the `File` (C/C++/Go/Java/Rust functions and methods), and
@@ -41,13 +42,17 @@ from auryn.core.graph_client import (
     ro_rows_chunked,
     semantic_label,
 )
-from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
+from auryn.core.graph_queries import ASYNC_VIA, DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
 from auryn.core.source_filter import is_storable_path
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
 _DEFAULT_MAX_DEPTH = 4
 _DEFAULT_LIMIT = 500
+# The reverse-dependency walk reads every edge as "dep uses the changed symbol". A message-bus hop
+# (INVOKES via "message-bus", publisher -> subscriber) is not one: a publisher does not depend on its
+# subscribers, so a change to a listener must not report the publisher and its callers as broken.
+_ASYNC_HOP = "coalesce(r.via, '') IN [" + ", ".join(f"'{v}'" for v in ASYNC_VIA) + "]"  # our constants: safe
 
 _CALLABLE_KINDS = frozenset({"Function", "Method", "Procedure", "Constructor", "Routine"})
 """Kinds whose span is a body of code. A change inside one is its own change, never its type's."""
@@ -930,7 +935,7 @@ def impact_of_diff(
         rows = ro_rows_chunked(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
-            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
+            f"MATCH (dep:{SHARED_NODE_LABEL})-[r:{pattern}]->(c) WHERE NOT {_ASYNC_HOP} "
             f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}, dep.test_role",
             {"ids": sorted({i for i, _k in frontier})},
             "ids",

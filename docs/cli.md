@@ -568,7 +568,10 @@ built application with `--filter-class`, the project's own `TestingPlatformComma
 `args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
 [`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
 the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
-symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS) and covers
+symbols, a `.pdb`), and every assembly with symbols in the output folder of any other application
+the repository builds (a `bin/` folder holding a `*.runtimeconfig.json`, of the runner's `framework`
+when it names one): a test that starts one as a process (a server, an older version of a service)
+is then measured in that process too. This needs no profiler (there is none for arm64 Linux or macOS) and covers
 optimized builds too. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
@@ -592,6 +595,12 @@ only the tests the query's traits match and runs each class with `--filter-query
 /*/<namespace>/<class>/<traits>` (xUnit takes no simple filter beside a query, so a project whose own
 arguments use one is refused). Runners whose queries split one class between them record it in parts: record them together (one recording, or shards merged with `--merge`), not each into the graph alone, which would keep only the last part. Only xUnit v3 is supported (VSTest projects and other frameworks are
 not yet).
+
+**Build-time code.** A Roslyn source generator or analyzer runs inside the compiler, so no test's coverage names its code. A change to one runs the whole suite (`run_all`, "a build-time code generator/analyzer"), as a build file does. A project counts as one when it says `<IsRoslynComponent>true</IsRoslynComponent>`, when it packs its assembly under `analyzers/`, or when a project or MSBuild file references it with `OutputItemType="Analyzer"`. Sources it links in with `<Compile Include="../Shared/X.cs">` count too.
+
+A process started from an application the repository doesn't build in place (one copied elsewhere
+first, or built during the test) runs code no recording measures. If a suite does that, a fallback
+is to list its classes in `always` so that they run on every change.
 
 **Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
 state across processes through a persistent store (a database or file that whichever class runs

@@ -630,6 +630,39 @@ def read_junit(path: str) -> Outcomes | None:
     return out  # (a theory with a case skipped and one run is in both)
 
 
+_SKIP_DIRS = {"node_modules", "obj"}  # (and hidden folders: .git, .vs)
+
+
+def _app_framework(path: str) -> str | None:
+    """The target framework an application's `*.runtimeconfig.json` names (`runtimeOptions.tfm`)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            tfm = json.load(f).get("runtimeOptions", {}).get("tfm")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return tfm if isinstance(tfm, str) else None
+
+
+def app_folders(root: str, framework: str | None = None) -> list[str]:
+    """The output folders of every application the repository builds, a test project's or not: those
+    under a project's `bin/` holding a `*.runtimeconfig.json` (`bin/Debug/net8.0/`), of `framework`
+    when it is named (the file's own `tfm`; one that names none is kept). A test may start one as a
+    process of its own (a server, a second version of a service), which then runs the repository's
+    code from that folder's copies of its assemblies."""
+    out: set[str] = set()
+    for here, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        if "bin" in dirs and any(f.endswith((".csproj", ".vbproj", ".fsproj")) for f in files):
+            for sub, _, names in os.walk(os.path.join(here, "bin")):
+                configs = [os.path.join(sub, n) for n in names if n.endswith(".runtimeconfig.json")]
+                # (a runtimeconfig names the base framework: net8.0 for net8.0-windows)
+                if configs and (framework is None or any(_app_framework(c) in (framework.split("-")[0], None)
+                                                         for c in configs)):
+                    out.add(sub)
+            dirs.remove("bin")
+    return sorted(out)
+
+
 def project_assemblies(app_path: str) -> set[str]:
     """The assemblies (file names) a test application's projects build: the application's and those
     of its project references, by its `.deps.json` (libraries of type `project`)."""
@@ -856,3 +889,95 @@ def test_id(index: dict[str, list[tuple[str, list[str]]]], cls: str, near: str =
     rel, chain = min(places, key=lambda p: (not p[0].startswith(inside),
                                             os.path.splitext(os.path.basename(p[0]))[0] != p[1][-1].split("`")[0], p))
     return "::".join([rel, *(c.split("`", 1)[0] for c in chain)])
+
+
+# ── code that runs at build time ─────────────────────────────────────────────────────────
+# A Roslyn source generator or analyzer runs inside the compiler: no test process runs its code, so
+# no coverage names it, yet a change to it changes what every project using it compiles to.
+_PROJECT_FILES = (".csproj", ".vbproj", ".fsproj")
+_MSBUILD_FILES = _PROJECT_FILES + (".props", ".targets")
+_ROSLYN_COMPONENT = re.compile(r"<IsRoslynComponent\b[^>]*>\s*true\s*</IsRoslynComponent>", re.I)
+_PACKED_AS_ANALYZER = re.compile(r"""PackagePath\s*(?:=\s*["']|>\s*)analyzers[/\\]""", re.I)
+# a reference, its metadata as attributes or as child elements
+# (its body stops at the next reference: an unclosed one costs one scan, not one per reference after it)
+_ANALYZER_REFERENCE = re.compile(r"<ProjectReference\b[^>]*?(?:/>|>(?:(?!<ProjectReference\b).)*?</ProjectReference\s*>)",
+                                 re.I | re.S)
+_AS_ANALYZER = re.compile(r"""OutputItemType\s*(?:=\s*["']|>\s*)Analyzer\b""", re.I)
+_XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_INCLUDE = re.compile(r"""\bInclude\s*=\s*["']([^"']+)["']""", re.I)
+_COMPILE_LINK = re.compile(r"""<Compile\b[^>]*\bInclude\s*=\s*["']([^"']+)["']""", re.I)
+
+
+def _msbuild_glob(pattern: str) -> re.Pattern:
+    """An MSBuild item pattern as a regex: `**/` any folders (none too), `*` and `?` within one."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        else:
+            out.append({"*": "[^/]*", "?": "[^/]"}.get(pattern[i], re.escape(pattern[i])))
+            i += 1
+    return re.compile("".join(out), re.I)
+
+
+def build_time_files(paths: list[str], read) -> tuple[set[str], set[str]]:
+    """The build-time projects among a repository's files (`paths`, from its top; `read(path)` their
+    text): (the project files, the source files outside their folders they compile in, `<Compile
+    Include="../Shared/X.cs">`). A project is one when it says so (`<IsRoslynComponent>true`), when
+    it packs its assembly as an analyzer (`PackagePath="analyzers/..."`), or when a project or an
+    MSBuild file references it with `OutputItemType="Analyzer"` (matched by the referenced file's
+    name: the path may go through MSBuild properties)."""
+    projects = [p for p in paths if p.endswith(_PROJECT_FILES)]
+    as_analyzer: set[str] = set()  # file names of projects referenced as analyzers
+    texts: dict[str, str] = {}
+    for p in paths:
+        if not p.endswith(_MSBUILD_FILES):
+            continue
+        text = _XML_COMMENT.sub("", read(p) or "")  # a commented-out marker says nothing
+        texts[p] = text
+        for ref in _ANALYZER_REFERENCE.findall(text):
+            if _AS_ANALYZER.search(ref) and (inc := _INCLUDE.search(ref)):
+                for one in inc.group(1).split(";"):  # an item list
+                    if one.strip():
+                        as_analyzer.add(posixpath.basename(one.strip().replace("\\", "/")).lower())
+    found, linked = set(), set()
+    for p in projects:
+        text = texts.get(p, "")
+        if (_ROSLYN_COMPONENT.search(text) or _PACKED_AS_ANALYZER.search(text)
+                or posixpath.basename(p).lower() in as_analyzer):
+            found.add(p)
+            here = posixpath.dirname(p)
+            for items in _COMPILE_LINK.findall(text):
+                for inc in items.split(";"):  # a list; a pattern (`../Shared/**/*.cs`) matched to the files
+                    inc = inc.strip().replace("\\", "/")
+                    if not inc or "$(" in inc or "@(" in inc:
+                        continue
+                    target = posixpath.normpath(posixpath.join(here, inc))
+                    if any(ch in inc for ch in "*?"):
+                        pattern = _msbuild_glob(target)
+                        linked.update(f for f in paths if pattern.fullmatch(f))
+                    else:
+                        linked.add(target)
+    return found, linked
+
+
+def build_time_project(path: str, projects: set[str], all_projects: list[str], linked: set[str]) -> str | None:
+    """The build-time project (`build_time_files`) `path` is compiled into, if any: the nearest
+    project file above it, or one that links it in."""
+    if path in linked:
+        return path
+    by_dir: dict[str, list[str]] = {}
+    for p in all_projects:
+        by_dir.setdefault(posixpath.dirname(p), []).append(p)
+    d = posixpath.dirname(path)
+    while True:
+        if d in by_dir:
+            hit = [p for p in by_dir[d] if p in projects]
+            return hit[0] if hit else None
+        if not d:
+            return None
+        d = posixpath.dirname(d)

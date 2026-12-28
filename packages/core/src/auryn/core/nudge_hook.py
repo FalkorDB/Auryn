@@ -24,6 +24,10 @@ Codex runs the same hook from ~/.codex/hooks.json, as `hook pre-tool-use --agent
 calls arrive as `Bash` and its MCP calls as `mcp__auryn__*`, so only the wording differs (see session_hook._ask_note).
 Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`; there our tools are `auryn-*`.
 Cursor runs it from ~/.cursor/hooks.json with `--agent cursor`; there they are `MCP:<tool>`, and the shell is `Shell`.
+
+Most calls get nothing, so deciding that stays cheap: `python -m auryn hook pre-tool-use [--agent ...]`
+runs `main` without the CLI (auryn/__main__.py), and nothing before the lookup imports the FalkorDB
+client. Keep this module's top-level imports to the standard library.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from pathlib import Path
 
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
+AGENTS = ("codex", "copilot", "cursor")  # `--agent`: the agents other than Claude Code that run the hook
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
 CODEX_MATCHER = "Bash|mcp__auryn__.*"
 COPILOT_MATCHER = "Grep|Glob|Bash|auryn-.*"
@@ -355,6 +360,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
 
 
 def _with_deadline(fn, seconds: float) -> str:
+    """`fn()`, or '' if `fn` raises or takes longer than `seconds`. The graph client (and the redis
+    library under it) is imported first, before the clock starts: the hook runs without the CLI
+    (see auryn/__main__.py), and on a slow machine that import alone could use up the budget."""
+    import auryn.core.graph_client  # noqa: F401
+
     box: list[str] = []
 
     def run():

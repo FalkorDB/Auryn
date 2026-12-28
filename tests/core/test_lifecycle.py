@@ -176,7 +176,8 @@ def test_forget_in_shared_graph_leaves_what_the_other_repos_build_alone(falkordb
         # Every seam is in the shared graph, so the comparison below covers each of them.
         assert _count(g, "MATCH (:Topic)<-[:SUBSCRIBES_TO]-() RETURN count(*)") == 1
         assert _count(g, "MATCH (e:APIEndpoint) WHERE e.id STARTS WITH 'pyapi://' RETURN count(e)") == 2
-        assert _count(g, "MATCH ()-[:INVOKES]->() RETURN count(*)") == 2
+        assert _count(g, "MATCH ()-[r:INVOKES]->() WHERE r.via = 'http' RETURN count(*)") == 2
+        assert _count(g, "MATCH ()-[r:INVOKES]->() WHERE r.via = 'message-bus' RETURN count(*)") == 1
         assert _count(g, "MATCH (a)-[:CALLS]->(b) WHERE a.id STARTS WITH 'python://orders/' "
                          "AND b.id STARTS WITH 'python://pay/' RETURN count(*)") == 1
 
