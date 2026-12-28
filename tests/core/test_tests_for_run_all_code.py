@@ -51,6 +51,7 @@ def test_a_lockfile_and_a_workflow_need_every_test_but_are_no_code(graph, tmp_pa
     doc = _json(root, base)
     assert "uv.lock" in doc["run_all"] and doc["run_all_code"] == [], doc
     assert "tests/test_lib.py::test_f" in doc["tests"], doc  # the rest of the selection, still there
+    assert doc["selected_tests"] == doc["known_tests"] == 1 and doc["run_all_rest"]["selected_tests"] == 1, doc
 
 
 def test_a_missing_coverage_commit_counts_as_code(graph, tmp_path, monkeypatch):
@@ -59,7 +60,7 @@ def test_a_missing_coverage_commit_counts_as_code(graph, tmp_path, monkeypatch):
     repo.git.add(A=True)
     repo.index.commit("edit", author=ACTOR, committer=ACTOR)
     doc = _json(root, base)
-    assert doc["run_all"] and doc["run_all_code"] == doc["run_all"], doc
+    assert doc["run_all"] and doc["run_all_code"] == doc["run_all"] and doc["run_all_rest"] is None, doc
 
 
 def test_no_run_all_no_code(graph, tmp_path, monkeypatch):
@@ -68,7 +69,7 @@ def test_no_run_all_no_code(graph, tmp_path, monkeypatch):
     repo.git.add(A=True)
     repo.index.commit("edit", author=ACTOR, committer=ACTOR)
     doc = _json(root, base)
-    assert doc["run_all"] == [] and doc["run_all_code"] == [], doc
+    assert doc["run_all"] == [] and doc["run_all_code"] == [] and doc["run_all_rest"] is None, doc
 
 
 def test_a_lockfile_leaves_the_rest_of_the_selection_complete(graph, tmp_path, monkeypatch):
@@ -89,4 +90,5 @@ def test_a_lockfile_leaves_the_rest_of_the_selection_complete(graph, tmp_path, m
     repo.index.commit("bump", author=ACTOR, committer=ACTOR)
     doc = _json(root, base)
     assert doc["run_all"] == ["uv.lock"] and doc["run_all_code"] == [], doc
+    assert doc["run_all_rest"]["selected_tests"] >= 2, doc  # (test_f, the new file: a count of its own)
     assert {"tests/test_docstrings.py", "tests/test_new.py"} <= {t.split("::")[0] for t in doc["tests"]}, doc

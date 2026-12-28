@@ -2424,6 +2424,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
                "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
+               "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
+                                             + [e for e in sel.run_all if e not in full_run]),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
@@ -2447,6 +2449,19 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# no test runs {fid}", err=True)
     if fail_on_uncovered and sel.uncovered:
         raise SystemExit(2)
+
+
+def _run_all_rest(rows, sel, listed, units: dict[str, list[str]], code: list[str]) -> dict | None:
+    """`tests-for --json`'s "run_all_rest": when every file needing the whole suite is no code
+    (`run_all_code` empty), the selection without them -- `selected_tests` counted as `known_tests`
+    is (each parameter case), and its `time` -- for a recording that keeps the other tests'
+    coverage. None otherwise."""
+    if not sel.run_all or code:
+        return None
+    import dataclasses
+
+    rest = dataclasses.replace(sel, run_all=[])
+    return {"selected_tests": len(_selected_units(rest.tests, units)), "time": _selection_time(rows, rest, listed)}
 
 
 def _run_all_code(graph, project, run_all: list[str]) -> list[str]:

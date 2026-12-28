@@ -688,7 +688,9 @@ the empty output as "no tests". `run_all_code` in `--json` lists those of them t
 holds (once-per-process code, a build-time generator) or no file (the coverage's commit missing): a
 change to them can change which functions a test runs. The others (a lockfile, a workflow, a manifest)
 change how the suite runs, so a coverage recording can still keep the coverage of the tests they don't
-otherwise select, as the GitHub Action does with `full-recording: code`. In a graph shared by several
+otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still the
+complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`,
+counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
