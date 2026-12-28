@@ -88,6 +88,16 @@ def test_extension_call_resolves_in_extension_module():
     assert (run_id, "swift://demo/module/A.func.helper()") not in calls
 
 
+def test_overloads_are_picked_within_the_callers_target():
+    _, edges = _resolve({
+        "Sources/A/a.swift": "struct Handler {\n}\nfunc g(_ x: Int) {\n}\n",
+        "Sources/B/b.swift": ("typealias Handler = () -> Void\nfunc g(x: Int) {\n}\nfunc use(done: Handler) {\n}\n"
+                              "func caller() {\n    g(1)\n    use { }\n}\n"),
+    })
+    # A's `g` fits but isn't B's to call, and A's `Handler` isn't the one B's `use` takes
+    assert [to for _, to in _pairs(edges, "CALLS")] == ["swift://demo/module/B.func.use(handler)"]
+
+
 def test_hyphenated_target_name_is_c99_normalized():
     # SwiftPM imports Sources/My-Lib/ as module `My_Lib`; ids + linkage keys must use that form
     # or `import My_Lib` won't heal (PR #8 review #3).

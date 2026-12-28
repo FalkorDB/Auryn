@@ -58,6 +58,7 @@ EDGE_SCHEMAS = [
     EdgeSchema(rel_type="HAS_FILE"),       # Project -> File
     EdgeSchema(rel_type="HAS_TYPE"),       # Module|Crate -> Struct|Enum|Interface|TypeAlias
     EdgeSchema(rel_type="HAS_FUNCTION"),   # Module|Crate -> Function (free functions)
+    EdgeSchema(rel_type="HAS_NESTED_FUNCTION"),  # Function|Method -> Function (written inside a macro call)
     EdgeSchema(rel_type="HAS_METHOD"),     # Struct|Enum|Interface -> Method (impl/trait-block fns)
     EdgeSchema(rel_type="HAS_FIELD"),      # Struct -> Field
     EdgeSchema(rel_type="HAS_ENUM_MEMBER"),    # Enum -> EnumMember

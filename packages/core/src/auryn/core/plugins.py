@@ -174,7 +174,7 @@ def ensure_importable(module: str, pip_spec: str | None = None, *, auto_install:
 
     A spec with a `>=` floor is also enforced on an install that is already there: an older
     version is upgraded (same opt-out), or, when that is off or fails, kept with a warning naming
-    the upgrade -- e.g. falkordblite below 0.13.1 can't start its server on Ubuntu 22.04."""
+    the upgrade -- e.g. falkordblite below 1.0.0 is no longer supported."""
     spec = pip_spec or module
     _ensure_version_floor(spec, auto_install, module)
     try:

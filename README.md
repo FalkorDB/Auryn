@@ -93,6 +93,27 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+On Codex you can install the plugin instead. It also needs uv. See
+[codex-plugin/README.md](codex-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+codex plugin marketplace add FalkorDB/Auryn
+codex plugin add auryn@auryn
+```
+
+On GitHub Copilot and VS Code you can install the plugin instead. It also needs uv. See
+[copilot-plugin/README.md](copilot-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+copilot plugin marketplace add FalkorDB/Auryn
+copilot plugin install auryn@auryn
+```
+
+Cursor (Grok Build) users can use the plugin in [cursor-plugin/README.md](cursor-plugin/README.md),
+which also says what to remove if you already ran `auryn install`. It needs uv too.
+
 Google Antigravity users can install the plugin from an Auryn checkout with
 `agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
 from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
@@ -134,7 +155,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
+`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo: a local path, or an `https://` or `ssh://` remote on a public host; `AURYN_GIT_ALLOW_PRIVATE_HOSTS=1` admits a private one), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
 

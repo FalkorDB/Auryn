@@ -141,7 +141,9 @@ def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
 def test_fast_rerun_does_not_downgrade_a_deep_graph(graph):
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="cdg", deep="off")
     assert _depth(graph, "cdg") == "fast"
-    graph.query("MATCH (p:Project {name:'cdg'}) SET p.depth='deep'")
+    # as the deep pass leaves it: deep, by the installed deep engine (core/parser_version.py)
+    graph.query("MATCH (p:Project {name:'cdg'}) SET p.depth='deep', p._deep_parse_version=$v",
+                {"v": ingest.discover_git_languages()["cpp"].deep_parser_version()})
     ingest.ingest_directory(GraphWriter(graph), str(_SRC), project_name="cdg", deep="off")
     assert _depth(graph, "cdg") == "deep"
 

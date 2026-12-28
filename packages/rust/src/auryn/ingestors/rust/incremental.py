@@ -70,7 +70,7 @@ __all__ = ["ChangeSet", "RUST_SPEC", "read_rust_index", "incremental_rust_sync"]
 _PROVENANCE_RELS = ("DEFINES",)
 _LATERAL_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS", "DEFINED_IN")
 _CONTAINMENT_RELS = ("HAS_PACKAGE", "HAS_TARGET", "HAS_MODULE", "HAS_SUBMODULE", "HAS_FILE",
-                     "HAS_TYPE", "HAS_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_ENUM_MEMBER",
+                     "HAS_TYPE", "HAS_FUNCTION", "HAS_NESTED_FUNCTION", "HAS_METHOD", "HAS_FIELD", "HAS_ENUM_MEMBER",
                      "HAS_PARAMETER", "HAS_CONST")
 _SYMBOL_REF_RELS = ("CALLS", "DEPENDS_ON", "IMPLEMENTS", "EXTENDS")
 _TARGETABLE = ("Struct", "Enum", "Interface", "TypeAlias", "Function", "Method")
@@ -96,7 +96,7 @@ def _rust_referenced_names(rf) -> set[str]:
     names: set[str] = set()
 
     def walk(scope) -> None:
-        for fn in getattr(scope, "functions", []):
+        for fn in resolution.with_macro_functions(getattr(scope, "functions", [])):
             names.update(c.name for c in fn.calls)
             names.update(_type_names(fn.return_type))
             for p in fn.parameters:
@@ -105,13 +105,13 @@ def _rust_referenced_names(rf) -> set[str]:
             names.update(rt.supertraits)
             for f in rt.fields:
                 names.update(_type_names(f.type))
-            for m in rt.trait_methods:
+            for m in resolution.with_macro_functions(rt.trait_methods):
                 names.update(c.name for c in m.calls)
         for impl in getattr(scope, "impls", []):
             names.add(impl.type_name)
             if impl.trait_name:
                 names.add(impl.trait_name)
-            for m in impl.methods:
+            for m in resolution.with_macro_functions(impl.methods):
                 names.update(c.name for c in m.calls)
                 names.update(_type_names(m.return_type))
                 for p in m.parameters:
@@ -682,7 +682,9 @@ def _rust_defined_symbol_ids(raw, proj_id: str) -> list[tuple[str, str]]:
                 continue
             out.append((ids.type_id(scope_id, rt.kind, rt.name, rt.type_parameters), rt.kind))
         for fn in getattr(scope, "functions", []):
-            out.append((ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters]), "Function"))
+            fid = ids.function_id(scope_id, fn.name, [p.type for p in fn.parameters])
+            out.append((fid, "Function"))
+            out.extend((nid, "Function") for nid, _, _ in resolution.macro_function_ids(fid, fn))
         for rc in getattr(scope, "consts", []):
             out.append((ids.const_id(scope_id, rc.name), "Const"))
     return out

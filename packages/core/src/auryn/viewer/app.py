@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 import socket
 
 import git
@@ -17,6 +18,8 @@ from flask import Flask, abort, jsonify, make_response, request
 
 from auryn.core import graph_queries as queries
 from auryn.core.embeddings import hybrid_search
+from auryn.core import remote_guard
+from auryn.core.git_source import UnknownRefError, local_repo_root
 from auryn.core.graph_client import GraphWriter, read_cap
 
 
@@ -66,6 +69,50 @@ def _binds_loopback(host: str) -> bool:
     return False
 
 
+def _remote_name(repo_uri: object) -> str:
+    """`repo_uri` as an error message may show it: a local path as it is, a remote by its host only (a
+    URL's user, password, path, query and fragment can each carry a credential), and anything else
+    not at all."""
+    uri = str(repo_uri)
+    if m := _URL_HOST.match(uri) or _SCP_REMOTE.match(uri):
+        return f"the remote at {m.group('host')}"
+    if _PLAIN_PATH.match(uri):
+        return f"'{uri}'"  # a local path
+    return "the project's remote"  # fail closed: a URL that doesn't parse, a helper-qualified one, ...
+
+
+def _unreachable(repo_uri: object) -> str:
+    """The answer for a repository git couldn't reach: its remote, without credentials, and not git's
+    own output, which goes to the server log."""
+    return f"couldn't reach {_remote_name(repo_uri)}: the details are in the viewer's log"
+
+
+def _redacted(text: str) -> str:
+    """`text` (an exception, for the server log) without the credentials it can carry: a URL's user
+    information, a `token=`-style parameter, an API key. Cut to _LOG_CHARS first, so a huge value
+    (a long ref) costs the log line nothing."""
+    text = text[:_LOG_CHARS * 10]  # redacted whole, then cut: a cut can't split a credential from its marker
+    text = _URL_USERINFO.sub("://***@", text)
+    text = _SECRET_PARAM.sub(r"\1=***", text)
+    text = _API_KEY.sub("***", text)
+    if len(text) > _LOG_CHARS:
+        text = _PARTIAL_URL.sub("", text[:_LOG_CHARS])  # nor can a URL cut short at the end
+    return text
+
+
+_REMOTE_REFUSED = "the remote was refused: the details are in the viewer's log"
+
+
+def _remote_refusal(repo_uri: object) -> str | None:
+    """Why the viewer won't reach `repo_uri`, or None when it may: a repository at a local path is
+    read in place, anything else is a remote the viewer reaches for whoever sends the request, so
+    it must pass core/remote_guard's policy (https/ssh, public hosts)."""
+    if isinstance(repo_uri, str) and local_repo_root(os.path.expanduser(repo_uri)) is not None:
+        return None
+    why = remote_guard.refusal(repo_uri)
+    return f"Sync from the viewer refuses this remote: {why}." if why else None
+
+
 def _sync_blocker(project: dict) -> str | None:
     """Why the viewer can't git-sync this Project node, or None when it can. The Sources tab's
     Sync is the C# git-sync (see graph_git_sync), so it fits a C# project tracked in a git
@@ -110,8 +157,32 @@ PUBLIC_UNAVAILABLE = "Not available on this public viewer: it serves the graphs 
 
 PUBLIC_QUERY_FAILED = "query failed"
 PUBLIC_QUERY_TIMED_OUT = "query timed out"
+LOCAL_QUERY_FAILED = "query failed: the details are in the viewer's log"
+# A failed query's answer, by a phrase in the database's message (matched lower-cased, first hit wins).
+# Each is fixed text: what the database said goes to the server log only.
+_QUERY_ERRORS = (
+    ("timed out", PUBLIC_QUERY_TIMED_OUT),
+    ("read-only queries", "only read queries run here: the query would change the graph"),
+    ("invalid input", "the query has a syntax error"),
+    ("unknown function", "the query calls a function or procedure the database doesn't have"),
+    ("not defined", "the query uses a variable it doesn't define"),
+    ("type mismatch", "the query applies a function or operator to a value of the wrong type"),
+    ("division by zero", "the query divides by zero"),
+)
 
 logger = logging.getLogger(__name__)
+
+_LOG_CHARS = 2000
+_URL_HOST = re.compile(r"^(?:https?|ssh|git|file)://(?:[^/@\s]*@)?(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?(?:/|$)")
+# scp-style `user@host:path`, or `host.domain:path` without a user (a dotless `name:` is a URL's scheme)
+_SCP_REMOTE = re.compile(r"^(?:[^@/:\s]+@(?=[A-Za-z0-9.-]+:)|(?=[A-Za-z0-9-]+\.[A-Za-z0-9.-]*:))(?P<host>[A-Za-z0-9.-]+):(?!//)")
+_PLAIN_PATH = re.compile(r"^(?:/|~|[A-Za-z]:[\\/])[^?#@:]*$|^[A-Za-z]:[\\/][^?#@]*$")
+_PARTIAL_URL = re.compile(r"\S*://\S*$")
+_URL_USERINFO = re.compile(r"://[^/\s]*@")
+_SECRET_PARAM = re.compile(r"((?:access_|private_|auth_)?token|password|passwd|secret|key|sig|signature)=[^&\s#]+",
+                           re.IGNORECASE)
+_API_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}|(?i:bearer\s+)\S+")
+_QUOTED = re.compile(r"'[^']*'|`[^`]*`")
 
 
 def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = False,
@@ -144,13 +215,21 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             abort(make_response(jsonify({"error": PUBLIC_UNAVAILABLE, "sync_unavailable": PUBLIC_UNAVAILABLE}), 404))
 
     def _query_error(e: Exception) -> str:
-        """What a failed graph query answers: the database's own message, except in public mode,
-        where that goes to the server log and the visitor gets a fixed one."""
-        if not public:
-            return str(e)
+        """What a failed graph query answers: never the exception's own text, which goes to the server
+        log. The answer is one of the fixed messages in _QUERY_ERRORS -- picked by what the database
+        said, so a query's author still learns what kind of mistake it was -- or a generic one."""
         # %r: the path is the visitor's, and a decoded line break in it would forge a log line
         logger.warning("%s %r: graph query failed: %r", request.method, request.path, e)
-        return PUBLIC_QUERY_TIMED_OUT if "timed out" in str(e).lower() else PUBLIC_QUERY_FAILED
+        text = _QUOTED.sub("", str(e)).lower()  # the database's wording, not the query's own names
+        for needle, message in _QUERY_ERRORS:
+            if needle in text:
+                return message
+        return PUBLIC_QUERY_FAILED if public else LOCAL_QUERY_FAILED
+
+    def _logged(what: str, e: Exception) -> None:
+        """`e`'s details to the server log, never to the client: an exception's text can carry paths,
+        command lines and credentials."""
+        logger.warning("%s %r: %s: %s", request.method, request.path, what, _redacted(repr(e)))
 
     if _binds_loopback(host):
         bind_name = host.strip("[]").lower().removesuffix(".")  # a bind address has no port
@@ -343,8 +422,13 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
 
         try:
             return jsonify({"labels": label_communities(communities)})
-        except Exception as e:  # noqa: BLE001 -- missing SDK/credential or API error
-            return jsonify({"error": f"AI naming unavailable: {e}"}), 503
+        except ImportError as e:
+            _logged("AI naming unavailable", e)
+            return jsonify({"error": "AI naming unavailable: the anthropic package isn't installed"}), 503
+        except Exception as e:  # noqa: BLE001 -- missing credential or API error
+            _logged("AI naming unavailable", e)
+            return jsonify({"error": "AI naming unavailable: no API credential, or the request failed "
+                                     "(the details are in the viewer's log)"}), 503
 
     @app.post("/api/graphs/<graph_name>/query")
     def graph_query(graph_name: str):
@@ -412,10 +496,18 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         blocker = _sync_blocker(project)  # a missing repo_uri too
         if blocker:
             return jsonify({"error": blocker, "sync_unavailable": blocker}), 400  # as in git-projects
+        refused = _remote_refusal(repo_uri)
+        if refused:
+            return jsonify({"error": refused}), 400
         try:
-            refs = GitRepoCache(repo_uri, repos_cache_dir()).list_refs()
+            with remote_guard.enforced():  # pins git to the address just checked
+                refs = GitRepoCache(repo_uri, repos_cache_dir()).list_refs()
+        except remote_guard.RemoteRefused as e:  # resolved differently since the check above
+            _logged("git fetch refused", e)
+            return jsonify({"error": _REMOTE_REFUSED}), 400
         except git.GitCommandError as e:
-            return jsonify({"error": f"couldn't reach '{repo_uri}': {e}"}), 502
+            _logged("git fetch failed", e)
+            return jsonify({"error": _unreachable(repo_uri)}), 502
         return jsonify(refs)
 
     @app.post("/api/graphs/<graph_name>/git-sync")
@@ -441,6 +533,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         blocker = _sync_blocker(project)  # a missing repo_uri too
         if blocker:
             return jsonify({"error": blocker, "sync_unavailable": blocker}), 400  # as in git-projects
+        refused = _remote_refusal(props["repo_uri"])
+        if refused:
+            return jsonify({"error": refused}), 400
         # Only now: a refusal must not depend on the C# plugin being installed (auryn-core alone,
         # or with another language's plugin, serves the viewer too).
         from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
@@ -453,14 +548,26 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
             dto_name_suffixes=tuple(props.get("dto_name_suffixes") or GitCSharpProjectConfig.dto_name_suffixes),
         )
         try:
-            stats = sync(GraphWriter(graph), config, ref)
-        except ValueError as e:
+            with remote_guard.enforced():  # pins git to the address just checked
+                stats = sync(GraphWriter(graph), config, ref)
+        except remote_guard.RemoteRefused as e:  # resolved differently since the check above
+            _logged("git sync refused", e)
+            return jsonify({"error": _REMOTE_REFUSED}), 400
+        except UnknownRefError as e:
             # e.g. a ref typed into the UI's "Other (enter commit sha)" field
             # that doesn't actually exist -- a user-input problem, not a server
-            # error, so this must never surface as an unhandled 500.
-            return jsonify({"error": str(e)}), 400
+            # error, so this must never surface as an unhandled 500. Named from
+            # the request, not the exception.
+            _logged("git sync failed", e)
+            msg = (f"{ref!r} does not match any branch, tag, or commit in the repository" if ref
+                   else "the repository's default branch couldn't be resolved")
+            return jsonify({"error": msg}), 400
+        except ValueError as e:
+            _logged("git sync failed", e)
+            return jsonify({"error": "sync failed: the details are in the viewer's log"}), 400
         except git.GitCommandError as e:
-            return jsonify({"error": f"couldn't reach '{props['repo_uri']}': {e}"}), 502
+            _logged("git sync failed", e)
+            return jsonify({"error": _unreachable(props["repo_uri"])}), 502
         return jsonify(
             {
                 "commit_sha": stats.commit_sha,

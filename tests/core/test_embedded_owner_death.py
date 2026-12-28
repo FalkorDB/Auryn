@@ -295,3 +295,10 @@ def test_a_server_already_stopped_is_left_alone(tmp_path):
     (tmp_path / "redis.config").write_text("")
     assert _stop(str(tmp_path / "gone.sock"), str(pidfile), os.getpid()) == 0
     assert pidfile.exists()
+
+
+def test_watchdog_accepts_valkey_server_command():
+    from auryn.core.embedded_watchdog import _is_server_command
+
+    assert _is_server_command("/usr/bin/valkey-server *:6379")
+    assert _is_server_command("/usr/bin/redis-server *:6379")

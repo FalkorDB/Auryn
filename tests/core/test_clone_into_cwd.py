@@ -62,3 +62,23 @@ def test_ingest_repo_clones_into_cwd(falkordb_connection, tmp_path, monkeypatch)
 
 def _count(g, cypher: str) -> int:
     return g.ro_query(cypher).result_set[0][0]
+
+
+def test_ingest_repo_clones_only_into_a_new_folder_of_the_cwd(tmp_path, monkeypatch):
+    """The folder is the URI's last path segment: one that names the CWD itself, its parent, or a
+    path that already exists (a symlink included) is refused before git runs."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "taken").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (work / "linked").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    monkeypatch.chdir(work)
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
+
+    for uri in ("https://example.com/..", "https://example.com/a/..", "https://example.com/.",
+                "https://example.com/taken", "https://example.com/linked.git"):
+        res = CliRunner().invoke(cli, ["ingest", "repo", uri, "--deep", "off"])
+        assert res.exit_code != 0 and ("isn't a folder name" in res.output or "already exists" in res.output), uri
+    assert ran == [] and sorted(p.name for p in work.iterdir()) == ["linked", "taken"]
+    assert (tmp_path / "elsewhere").is_dir() and not any((tmp_path / "elsewhere").iterdir())

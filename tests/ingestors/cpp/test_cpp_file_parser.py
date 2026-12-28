@@ -456,3 +456,59 @@ def test_a_bit_fields_width_is_no_type_and_no_name():
     rf = _parse("struct S { int a : N, : N, b; unsigned : N; std::uint8_t c : N, d : 2; ns::Kind e : 3; };")
     assert [(f.name, f.type) for f in rf.types[0].fields] == [
         ("a", "int"), ("b", "int"), ("c", "std::uint8_t"), ("d", "std::uint8_t"), ("e", "ns::Kind")]
+
+
+def test_a_declaration_says_how_many_arguments_it_takes():
+    rf = _parse(
+        """
+        void two(int a, int b);
+        void none(void);
+        void some(int a, int b = 2, char* c = nullptr);
+        void c_style(const char* fmt, ...);
+        void braces(int a, Options o = {}, const X& x = {1, 2});
+        void broken(int a UNUSED, int b);
+        template <class... A> void pack(int x, A&&... rest) {}
+        template <class T> void tpl(T a) {}
+        static void local(int a) {}
+        void defined(int a, int b) {}
+        void defined_with_default(int a, int b = 2) {}
+        void W::member(int a) {}
+        struct W { void member(int a = 1); void inline_member(int a) {} };
+        """
+    )
+    assert {f.name: f.takes for f in rf.functions} == {
+        "two": (2, 2), "none": (0, 0), "some": (1, 3), "c_style": (1, None), "braces": (1, 3), "pack": (1, None),
+        "broken": (None, None),  # a macro broke the parameter list: unknown
+        "tpl": (1, 1), "local": (1, 1),
+        "defined": (None, 2),  # its prototype may give a parameter a default
+        "defined_with_default": (1, 2),
+    }
+    assert [m.takes for m in rf.member_defs] == [(None, 1)]  # the class body may, too
+    assert {m.name: m.takes for m in rf.types[0].methods} == {"member": (0, 1), "inline_member": (1, 1)}
+
+
+def test_a_call_carries_how_many_arguments_it_passes():
+    rf = _parse(
+        """
+        template <class... A> void go(A... args) {
+            f(); f(1, /* why */ {2, 3}); f(1, args...); f([](int a, int b) { return a; });
+            W a(1, 2); W b{1, 2}; W c[2] = {x, y}; auto d = W{1};
+            new W; new W(1); new W{1, 2}; new W[2]{x, y};
+            o.m(1); p->m(1, 2); N::s(1);
+            k(1, 2 MACRO 3);
+        }
+        """
+    )
+    calls = [(c.name, c.args, c.is_braced) for c in rf.functions[0].calls]
+    assert [(args, braced) for name, args, braced in calls if name == "f"] == [
+        (0, False), (2, False), (None, False), (1, False)]
+    assert [(args, braced) for name, args, braced in calls if name == "W"] == [
+        (2, False), (2, True), (None, True), (1, True),  # an array's braces hold its elements
+        (0, False), (1, False)]  # `new W{1, 2}` is `W b{1, 2}` again, `new W[2]{..}` the array
+    assert [args for name, args, _ in calls if name in ("m", "s")] == [1, 2, 1]
+    assert [args for name, args, _ in calls if name == "k"] == [None]
+
+
+def test_arguments_with_a_parse_error_are_not_counted():
+    rf = parse_source(b"void go() { f(1, 2); f((a + ), 2); }\n", "a.cpp")
+    assert [c.args for c in rf.functions[0].calls if c.name == "f"] == [2, None]
