@@ -2409,23 +2409,22 @@ def _dotnet(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     # every assembly a test project builds, in each application's folder (each needs its symbols),
     # and any other there with symbols beside it: a library referenced as a file may be built from
     # the repository too (one that isn't covers nothing in it, and costs only the instrumenting)
+    # ...and in that of every other application the repository builds: a test may start one as a
+    # process (a server, an older version of a service), which runs the repository's code from its
+    # own folder; instrumented there too, its coverage reaches the class's report as any child
+    # process of the run does
     files, missing = set(), set()
-    for a in apps:
-        folder = os.path.dirname(a.path)
-        built = {f for f in dotnet_tools.project_assemblies(a.path) if os.path.exists(os.path.join(folder, f))}
+    tests_at = {os.path.dirname(a.path) for a in apps}
+    others = [os.path.join(folder, f[:-len(".runtimeconfig.json")] + ".dll")
+              for folder in dotnet_tools.app_folders(repo_root, r.framework) if folder not in tests_at
+              for f in os.listdir(folder) if f.endswith(".runtimeconfig.json")]
+    for app in [a.path for a in apps] + others:
+        folder = os.path.dirname(app)
+        built = {f for f in dotnet_tools.project_assemblies(app) if os.path.exists(os.path.join(folder, f))}
         missing |= {f for f in built if not os.path.exists(os.path.join(folder, os.path.splitext(f)[0] + ".pdb"))}
         files |= {os.path.join(folder, f) for f in built - missing}
         files |= {os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".dll")
                   and os.path.exists(os.path.join(folder, f[:-4] + ".pdb"))}
-    # ...and those of every other application the repository builds: a test may start one as a
-    # process (a server, an older version of a service), which runs the repository's code from its
-    # own folder; instrumented there too, its coverage reaches the class's report as any child
-    # process of the run does
-    tests_at = {os.path.dirname(a.path) for a in apps}
-    for folder in dotnet_tools.app_folders(repo_root, r.framework):
-        if folder not in tests_at:
-            files |= {os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".dll")
-                      and os.path.exists(os.path.join(folder, f[:-4] + ".pdb"))}
     files, missing = sorted(files), sorted(missing)
     if missing:  # a library with no symbols gets no coverage: no change to it would select its tests
         raise ValueError(f"no debug symbols (.pdb) beside {', '.join(missing[:5])}{' and more' if len(missing) > 5 else ''}: "

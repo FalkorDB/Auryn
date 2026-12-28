@@ -2623,6 +2623,10 @@ public class StartsTest
     t = "Tests/StartsTest.cs::StartsTest"
     assert {11, 12, 13} <= res.coverage[t]["Lib/Calc.cs"]  # Sub, run by the server process only
     assert server.read_bytes() == before  # put back, as the test application's are
+    # a server without its symbols would run unmeasured: the recording says so, as for a test project
+    server.with_suffix(".pdb").unlink()
+    res = test_collect.collect(str(proj))
+    assert any("no debug symbols (.pdb) beside Server.dll" in e for e in res.errors), res.errors
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
