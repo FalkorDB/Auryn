@@ -1471,6 +1471,10 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
 
 
 NEVER_LISTED = "never recorded (no runner lists it)"
+# why select_tests takes a test whatever changed (its last run, the graph, the list): none of them
+# says a change selects it
+UNCONDITIONAL = frozenset({"failed last run", "skipped when recorded", "no node in the graph", NEVER_LISTED,
+                           "starts processes whose coverage wasn't recorded"})
 
 
 def never_listed_tests(graph, project: str | None = None) -> list[str]:
@@ -7057,7 +7061,7 @@ _RUNS_CODE = re.compile(r"\bexec\b")
 
 
 # code that reaches a name or runs code given as a string, called or named
-_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|__getattribute__|compile|__import__|import_module)\b")  # (an alias too: `g = getattr`)
+_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|__getattribute__|compile|__import__|import_module|__builtins__|builtins)\b")  # (an alias too: `g = getattr`)
 
 
 def _code_only(text: str) -> str:

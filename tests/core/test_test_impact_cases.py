@@ -735,6 +735,7 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
         "tests/test_exec_alias.py": 'run = exec\nrun("def test_live():\\n    pass")\n',
         "tests/test_getattribute.py": 'import sys\n\n'
                                       'sys.modules[__name__].__getattribute__("__dict__")["test_live"] = lambda: None\n',
+        "tests/test_builtins.py": '__builtins__["exec"]("globals()[\'test_live\'] = lambda: None")\n',
         "tests/test_attrget.py": 'import operator\nimport sys\n\n'
                                  'operator.attrgetter("__dict__")(sys.modules[__name__])["test_live"] = lambda: None\n',
         "tests/test_ff.py": 'X = "a\f"\nglobals()["test_live"] = lambda: None\nY = "' + "b" * 40 + '"\n',
@@ -747,7 +748,8 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
             "tests/test_built.py::TestLive::test_x", "tests/test_own_mp.py::test_live", "tests/test_broken.py::test_y",
             "src/test/java/FooTest.java::FooTest::testGone", "tests/test_ff.py::test_live",
             "tests/test_by_str.py::test_live", "tests/test_eval.py::test_live", "tests/test_attrget.py::test_live",
-            "tests/test_exec_alias.py::test_live", "tests/test_getattribute.py::test_live"]
+            "tests/test_exec_alias.py::test_live", "tests/test_getattribute.py::test_live",
+            "tests/test_builtins.py::test_live"]
     gone = ["tests/test_mp.py::TestOld::test_live", "tests/test_gone.py::test_x", "src/test/java/BarTest.java::BarTest::t",
             "tests/flow/check.sql", "tests/unit/a.dart", "tests/test_data.py::test_old"]
     sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},
