@@ -1954,6 +1954,19 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     if tests_from is not None:
         with click.open_file(tests_from) as fh:
             tests = {line.strip() for line in fh if line.strip()}
+        # --since moves the coverage on only from the commit it was recorded at: with none known (a
+        # recording on uncommitted changes, or an Auryn before 1.15.3's of an untracked build file or
+        # a doctest) it never would, and every pull request would count no lag. Every test then, so
+        # the coverage is HEAD's again.
+        if since and not save_dir and not dry_run:
+            from auryn.core import test_impact
+
+            _, graph, proj = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+            if test_impact.coverage_commit(graph, proj) is None:
+                click.echo("The coverage's commit is unknown: recording every test, not only the "
+                           f"{len(tests)} the changes since {since[:12]} need, so it is HEAD's again.")
+                tests = since = None
+    if tests is not None:
         if not tests:
             click.echo("No tests to run: nothing to record.")
             if save_dir and not dry_run:  # a shard that lists nothing: the merge then unmarks no test
@@ -2083,8 +2096,10 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
         warning = test_collect.unrecorded_warning(str(root), never, acked)
         if warning:
             click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
-    # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
-    whole = not rep.unresolved and not res.skipped
+    # the coverage is HEAD's only if every listed test ran, and the graph is at HEAD. A test it ran
+    # with no node in the graph (a doctest, a plugin's item) doesn't stop that: no coverage of its is
+    # stored, and it runs on every change (unknown_tests) until a recording finds its node.
+    whole = not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and whole_runners:
@@ -2114,8 +2129,26 @@ def _commit(root, ref) -> str | None:
 
 
 def _clean(root) -> bool:
-    """No uncommitted change, untracked files included (a test or fixture a run would read)."""
-    return _git(root, "status", "--porcelain") == ""
+    """No uncommitted change to a tracked file, and no untracked source file (a test or module a run
+    would read, in a language Auryn parses). Any other untracked file -- the `*.egg-info` that `pip
+    install -e .` writes, a build's log -- isn't code the coverage describes, so it doesn't make the
+    coverage no commit's (files git ignores never count)."""
+    import subprocess
+
+    from auryn.core.plugins import PLUGIN_PACKAGES
+
+    p = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
+                       capture_output=True)
+    if p.returncode != 0:
+        return False
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):  # (a name git leaves raw)
+        if not entry:
+            continue
+        if not entry.startswith("??"):  # a tracked file changed (a rename's second entry follows one)
+            return False
+        if entry[3:].lower().endswith(tuple(PLUGIN_PACKAGES)):
+            return False
+    return True
 
 
 def _graph_at(graph, project, head: str | None) -> bool:
@@ -2192,6 +2225,7 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "only. The base's own changes since the coverage were tested where they landed; of the "
                    "tests they select, those whose changed code can reach this change's code run too "
                    "(over CALLS, or by name), and their lockfiles and workflows never ask for every test. "
+                   "With no commit known for the coverage, every test runs (the lag is unknown). "
                    "Default: the change counts from the coverage's commit, the base's changes with it.")
 @_project_option
 @_conn_options
@@ -2222,13 +2256,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         # change's base (a push still being recorded, a branch rebased onto newer commits), the
         # change since base misses what changed between the two: diff from the coverage's commit.
         covered_at = test_impact.coverage_commit(graph, project)
-        missing = None
+        missing = missing_entry = None
         lag_from = None  # --own-changes: the coverage's commit, when it isn't the base
         if own_changes and merge_base and not head:  # --merge-base diffs to HEAD
             head = "HEAD"
         if own_changes and not (base and head):
             raise click.UsageError("--own-changes needs --base and --head (or --merge-base)")
-        if covered_at and covered_at != _commit(root, base or "HEAD"):
+        if own_changes and not covered_at:
+            # no commit known for the coverage (a recording on uncommitted changes): the base may have
+            # moved on since it, by any number of tests that can reach this change. Not "no lag".
+            missing = ("the coverage's commit is unknown, so how far the base moved on since the recording "
+                       "is too (--own-changes)")
+            missing_entry = "(the coverage's commit unknown)"
+            click.echo(f"# {missing}: every test runs", err=True)
+        elif covered_at and covered_at != _commit(root, base or "HEAD"):
             if own_changes and _commit(root, covered_at):
                 click.echo(f"# the coverage is of {covered_at[:12]}: the change is {base[:12]}..{head}, and of the "
                            f"tests {base[:12]}'s changes since select, those that can reach it", err=True)
@@ -2240,6 +2281,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             else:
                 missing = (f"the coverage is of commit {covered_at[:12]}, which this clone doesn't have "
                            f"(fetch it to select tests)")
+                missing_entry = f"(coverage commit {covered_at[:12]} not in this clone)"
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
@@ -2414,7 +2456,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
-        sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
+        sel.run_all.append(missing_entry)
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
     never = sorted(r for r, why in sel.tests.items() if test_impact.NEVER_LISTED in why)
@@ -2460,6 +2502,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
                                              + [e for e in sel.run_all if e not in full_run]),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
+               # the commit the coverage was recorded at; null: unknown
+               "coverage_commit": covered_at,
                # --own-changes, the coverage of another commit: it, and the tests its changes since
                # selected that were kept (they can reach this change) and left out
                "coverage_commit_lag": ({"from": lag_from, "kept": len(lag_kept), "left_out": lag_dropped}
