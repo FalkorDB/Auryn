@@ -3,6 +3,7 @@ temp project, the way a CI job runs a selection where Auryn isn't installed (#12
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -136,8 +137,9 @@ def test_a_selected_file_with_no_test_left_fails(tmp_path):
     assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
     res = _select(root, ["tests/test_a.py::test_x"])  # (skipped at import: still a pass)
     assert res.returncode == 0, res.stdout + res.stderr
-    res = _select(root, ["tests/test_e.py::test_gone"], "-n", "2", "-p", "xdist")  # (collected by workers)
-    assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+    if importlib.util.find_spec("xdist") is not None:  # (a job without the dev group has no xdist)
+        res = _select(root, ["tests/test_e.py::test_gone"], "-n", "2", "-p", "xdist")  # (collected by workers)
+        assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
 
 
 def test_another_runners_ids_alone_still_deselect_everything(tmp_path):
