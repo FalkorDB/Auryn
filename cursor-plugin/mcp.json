@@ -6,7 +6,7 @@
         "--python",
         "3.12",
         "--from",
-        "falkordb-auryn[embedded]==1.15.3",
+        "falkordb-auryn[embedded]==1.15.4",
         "python",
         "-P",
         "-c",

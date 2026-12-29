@@ -28,7 +28,7 @@ marketplace instead.
 If Cursor says a large repository takes too long to index, index it from a terminal in that folder:
 
 ```bash
-uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.3" auryn ingest dir .
+uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.4" auryn ingest dir .
 ```
 
 To update the plugin, run `git pull` in `auryn-repo`, delete `~/.cursor/plugins/local/auryn`, copy the
@@ -47,7 +47,7 @@ Elsewhere (native Windows, Intel Macs, older Linux), set up a remote FalkorDB fi
 `--no-agents` keeps this from registering a second server:
 
 ```bash
-uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.3" auryn install --backend remote --no-agents
+uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.4" auryn install --backend remote --no-agents
 ```
 
 On an Intel Mac, this command and the plugin itself may fail to install Auryn: current releases of its
@@ -104,7 +104,7 @@ those out too, use one of these:
   of its Git hooks:
 
   ```bash
-  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.3" auryn forget path/to/repo
+  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.4" auryn forget path/to/repo
   ```
 
 - **Everything:** `auryn uninstall` takes Auryn's part out of the Git hooks of every indexed
@@ -112,7 +112,7 @@ those out too, use one of these:
   only Cursor. It keeps your graphs and settings in `~/.auryn`; add `--purge` to delete them as well:
 
   ```bash
-  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.3" auryn uninstall
+  uvx --python 3.12 --from "falkordb-auryn[embedded]==1.15.4" auryn uninstall
   ```
 
 See the [Auryn README](https://github.com/FalkorDB/Auryn) for languages, backends and settings.
