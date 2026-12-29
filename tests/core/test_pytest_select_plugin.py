@@ -111,7 +111,41 @@ def test_a_selection_whose_paths_dont_exist_here_runs_every_test(tmp_path):
     res = _run(app, ["-p", "auryn_select"], {"PYTHONPATH": str(plugin)})
     out = res.stdout + res.stderr
     assert res.returncode == 1, out
-    assert "1 failed, 1 passed" in out and "none of the 1 selected paths exists here" in out, out
+    assert "1 failed, 1 passed" in out and "1 selected test file(s) don't exist here" in out, out
+    # one selected file there, one not: still every test (the one there may be skipped at import)
+    (app / "tests" / "test_z.py").write_text("import pytest\npytest.importorskip('no_such_module_auryn')\n"
+                                             "def test_z(): pass\n")
+    cli._write_pytest_plugin(str(plugin), ["backend/tests/test_x.py::test_x", "tests/test_z.py::test_z"])
+    res = _run(app, ["-p", "auryn_select"], {"PYTHONPATH": str(plugin)})
+    assert res.returncode == 1 and "1 failed, 1 passed, 1 skipped" in res.stdout, res.stdout + res.stderr
+
+
+def test_another_runners_ids_alone_still_deselect_everything(tmp_path):
+    """A selection of Rust or Go tests only (`crate::tests::t`, `pkg/dir::TestX`): no Python file to
+    check, nothing of pytest's selected, exit 5 a pass -- not the whole Python suite."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+    res = _select(root, ["crate::tests::it_works", "pkg/dir::TestX"])
+    assert res.returncode == 0 and "collected 0 items" in res.stdout, res.stdout + res.stderr
+
+
+def test_a_second_session_in_one_process_reads_its_own_selection(tmp_path):
+    """pytest.main() twice in one process: the second selection's missing file runs every test,
+    not the first one's filter."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+    one, two = tmp_path / "one.txt", tmp_path / "two.txt"
+    one.write_text("tests/test_b.py::test_y\n")
+    two.write_text("gone/test_q.py::test_q\n")
+    plugin = tmp_path / "sel"
+    cli._write_pytest_plugin(str(plugin), [])
+    script = (f"import os, sys, pytest\nsys.path.insert(0, {str(plugin)!r})\n"
+              f"os.environ['AURYN_TESTS_FILE'] = {str(one)!r}\n"
+              "a = pytest.main(['-p', 'auryn_select', '-p', 'no:cacheprovider', '-q'])\n"
+              f"os.environ['AURYN_TESTS_FILE'] = {str(two)!r}\n"
+              "b = pytest.main(['-p', 'no:cacheprovider', '-q'], plugins=[sys.modules['auryn_select']])\n"
+              "print('RESULT', int(a), int(b))\n")
+    res = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_"))})
+    assert "RESULT 0 0" in res.stdout and "2 passed" in res.stdout, res.stdout + res.stderr
 
 
 def test_a_selection_outside_the_paths_pytest_is_given_still_passes(tmp_path):

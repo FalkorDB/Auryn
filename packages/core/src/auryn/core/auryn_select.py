@@ -33,9 +33,9 @@ or in a test, still fails the run.
 
 Never a pass for a selection that doesn't fit this checkout, though:
 
-- none of the selected paths exists here (pytest run where the repository-relative ids don't
+- a selected test file doesn't exist here (pytest run where the repository-relative ids don't
   resolve: a container built from a subfolder, no `.git` above it): the plugin selects nothing
-  and pytest runs every test it would without it;
+  and pytest runs every test it would without it (another runner's ids are not checked);
 - a selected test file is collected but none of its tests matches the selection (an id written
   for another layout): every test of that file runs.
 
@@ -165,6 +165,7 @@ def _rel(path, roots: list[str]):
 
 
 def pytest_configure(config):
+    _state.clear()  # (pytest.main() run again in one process: not the last session's selection)
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.environ.get(ENV) or os.path.join(here, TESTS_FILE)
     cases = os.environ.get(CASES_ENV) or os.path.join(here, CASES_FILE)
@@ -185,12 +186,14 @@ def pytest_configure(config):
     for p in paths:
         parts = p.split("/")
         folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
-    if paths and not any(os.path.exists(os.path.join(r, p)) for r in roots for p in paths):
-        # the ids don't resolve here: whatever they meant, matching nothing must not pass as "no
-        # test needed". Every test runs, as pytest would without the plugin.
-        example = sorted(paths)[0]
+    # a selected test file that isn't here: the ids don't resolve in this checkout, and whatever
+    # they meant, matching nothing must not pass as "no test needed". Every test runs, as pytest
+    # would without the plugin. (Python files only: another runner's ids, `crate::tests::t` or a Go
+    # package, are no paths of this checkout's to check.)
+    missing = [p for p in selected_files(ids) if not any(os.path.isfile(os.path.join(r, p)) for r in roots)]
+    if missing:
         _state.update(path=path, fallback=(
-            f"auryn_select: none of the {len(paths)} selected paths exists here (e.g. {example}, looked for "
+            f"auryn_select: {len(missing)} selected test file(s) don't exist here (e.g. {missing[0]}, looked for "
             f"under {', '.join(roots)}): the selection's repository-relative ids don't match this checkout. "
             "Running every test. Run pytest from the repository's root (or a folder below it with `.git` above)."))
         return
