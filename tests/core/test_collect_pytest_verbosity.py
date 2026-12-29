@@ -73,3 +73,14 @@ def test_a_listing_that_names_no_test_while_pytest_found_some_fails_loudly(monke
     assert res.exit_code != 0, res.output
     assert "found tests but listed none" in res.output, res.output
     assert not _recorded(graph)
+
+
+def test_a_suite_with_no_test_whose_hook_turns_exit_5_into_0_records_nothing_and_no_error(monkeypatch, graph, tmp_path):
+    """Every test module skipped at import (an optional dependency missing), and a hook that makes
+    "none collected" a success: nothing to list, not an unreadable listing."""
+    conftest = "def pytest_sessionfinish(session, exitstatus):\n    if exitstatus == 5:\n        session.exitstatus = 0\n"
+    skipped = "import pytest\n\npytest.importorskip('no_such_module_here')\n\n\n" + TESTS
+    root = _project(graph, tmp_path, "[tool.pytest.ini_options]\n", {"conftest.py": conftest, "tests/test_m.py": skipped})
+    res = _collect(monkeypatch, graph, root)
+    assert "found tests but listed none" not in res.output, res.output
+    assert not _recorded(graph)

@@ -12,7 +12,7 @@ import git
 from click.testing import CliRunner
 
 from auryn import cli
-from auryn.core import ingest
+from auryn.core import ingest, test_impact
 from auryn.core.graph_client import GraphWriter
 
 LIB = "def from_rfc(x):\n    return x + 1\n\n\ndef parse(x):\n    return from_rfc(x)\n\n\ndef other(x):\n    return x * 2\n"
@@ -42,7 +42,8 @@ def _marked(graph):
     return {n for (n,) in graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.name").result_set}
 
 
-def test_a_parametrized_test_re_recorded_loses_its_removed_code_mark(monkeypatch, graph, tmp_path):
+def _removed(monkeypatch, graph, tmp_path):
+    """Recorded at A; B removes from_rfc, which test_parse's cases ran: B's resync marks it."""
     root = tmp_path / "repo"
     repo = git.Repo.init(str(root), initial_branch="main")
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
@@ -56,6 +57,11 @@ def test_a_parametrized_test_re_recorded_loses_its_removed_code_mark(monkeypatch
     b = _commit(repo, root, {"pkg/m.py": LIB_B}, "B: from_rfc goes")  # (the push's resync, then its recording)
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=b, project_name="repo", deep="off", embed="off")
     assert _marked(graph) == {"test_parse"}
+    return root, repo, a, b
+
+
+def test_a_parametrized_test_re_recorded_loses_its_removed_code_mark(monkeypatch, graph, tmp_path):
+    root, repo, a, b = _removed(monkeypatch, graph, tmp_path)
     sel = json.loads(_cli("tests-for", "--path", str(root), "--base", a, "--head", b, "--json").stdout)
     assert PARSE in sel["tests"], sel
     listing = tmp_path / "tests.txt"
@@ -65,3 +71,10 @@ def test_a_parametrized_test_re_recorded_loses_its_removed_code_mark(monkeypatch
     c = _commit(repo, root, {"CHANGELOG.md": "# Changes\n\n- from_rfc removed\n"}, "C: the changelog")
     sel = json.loads(_cli("tests-for", "--path", str(root), "--base", b, "--head", c, "--json").stdout)
     assert not sel["tests"] and not sel["run_all"], sel
+
+
+def test_a_parametrized_test_part_of_whose_cases_ran_keeps_the_mark(monkeypatch, graph, tmp_path):
+    """Only case 1 of three ran again: cases 2 and 3 still have only the coverage from before."""
+    _removed(monkeypatch, graph, tmp_path)
+    test_impact.ingest_coverage(graph, {f"{PARSE}[1]": {"pkg/m.py": {2}, "tests/test_m.py": {8}}})
+    assert _marked(graph) == {"test_parse"}
