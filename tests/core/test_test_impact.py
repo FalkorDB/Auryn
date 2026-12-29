@@ -4804,6 +4804,18 @@ def test_a_ci_workflow_runs_every_test(graph, tmp_path, path):
                                            "--head", mode.hexsha, "--json"])
     assert res.exit_code == 0, (res.output, repr(res.exception))
     assert json.loads(res.stdout[res.stdout.index("{"):])["ci_workflow"] == [path]
+    # renamed out of the pipeline, to a name git quotes, and with diff.noprefix: every test still
+    with repo.config_writer() as cw:
+        cw.set_value("diff", "noprefix", "true")
+    repo.git.mv(path, "archive-café.yml")
+    moved = repo.index.commit("move", author=git.Actor("T", "t@example.com"),
+                              committer=git.Actor("T", "t@example.com"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", mode.hexsha,
+                                           "--head", moved.hexsha, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert path in json.loads(res.stdout[res.stdout.index("{"):])["run_all"]
 
 
 @pytest.mark.parametrize("path", [".github/dependabot.yml", ".github/CODEOWNERS", ".github/ISSUE_TEMPLATE/bug.md",
