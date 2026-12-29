@@ -35,6 +35,9 @@ def _commit(repo, root, files, msg):
 def _project(tmp_path, doctests):
     root = tmp_path / "repo"
     repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity (the merge below commits)
+        cw.set_value("user", "name", "T")
+        cw.set_value("user", "email", "t@example.com")
     opts = '[tool.pytest.ini_options]\naddopts = "--doctest-modules"\n' if doctests else "[tool.pytest.ini_options]\n"
     a = _commit(repo, root, {"pkg/__init__.py": "", "pkg/m.py": LIB, "tests/__init__.py": "",
                              "tests/test_m.py": TESTS, "pyproject.toml": opts,
