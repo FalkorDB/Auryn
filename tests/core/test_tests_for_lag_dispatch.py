@@ -1,0 +1,233 @@
+"""`auryn tests-for --own-changes` when CALLS and names can't link a test to the change: a test that
+reaches the changed function only through a dispatch table (`HANDLERS[kind](amount)`).
+
+Two ways the coverage can describe other code than the code under test:
+
+  * behind: the base branch, since the recording, made `pay` call `card_fee` again through the
+    table; the pull request edits `card_fee`, which no recorded test runs. The base's change
+    selects `test_pay`, and nothing static says it reaches `card_fee` -- it must still run.
+  * ahead: the recording is of a newer commit of the base branch, where `pay` no longer calls
+    `card_fee`; the pull request (an old merge re-run, a branch checked out from before) is tested
+    on the older code, where it does. The coverage that only the older code had is in no graph.
+"""
+from __future__ import annotations
+
+import json
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, test_impact
+from auryn.core.graph_client import GraphWriter
+
+FEES = 'def card_fee(amount):\n    """The card fee."""\n    pct = 2\n    return amount * pct // 100\n\n\nHANDLERS = {"card": card_fee}\n'
+PAY_TABLE = ('from fees import HANDLERS\n\n\ndef pay(amount, kind):\n    """What the customer pays."""\n'
+             '    extra = HANDLERS[kind](amount)\n    return amount + extra\n')
+PAY_FLAT = PAY_TABLE.replace("HANDLERS[kind](amount)", "amount // 50")
+OTHER = "def h(x):\n    return x - 1\n\n\ndef unused(x):\n    return x\n"
+TESTS = ("from other import h\nfrom pay import pay\n\n\n"
+         "def test_pay():\n    assert pay(100, 'card') == 102\n\n\n"
+         "def test_h():\n    assert h(2) == 1\n")
+BOOT = "import fees\n\n\ndef test_boot():\n    assert fees.HANDLERS\n"
+FILES = {"fees.py": FEES, "other.py": OTHER, "tests/__init__.py": "", "tests/test_shop.py": TESTS,
+         "tests/test_boot.py": BOOT}
+# recorded with the flat fee: test_pay ran pay's body, never card_fee; fees.py's code outside any
+# function ran as test_boot, the first to load it, did
+COVERAGE = {"tests/test_shop.py::test_pay": {"pay.py": {6, 7}, "tests/test_shop.py": {6}},
+            "tests/test_shop.py::test_h": {"other.py": {2}, "tests/test_shop.py": {10}},
+            "tests/test_boot.py::test_boot": {"fees.py": {1, 7}, "tests/test_boot.py": {5}}}
+ACTOR = git.Actor("T", "t@example.com")
+
+
+def _commit(repo, root, files, msg):
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo.git.add(A=True)
+    return repo.index.commit(msg, author=ACTOR, committer=ACTOR).hexsha
+
+
+def _record(graph, root, sha):
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.mark_tests(graph, list(COVERAGE), str(root))
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True)
+    test_impact.set_coverage_commit(graph, sha)
+
+
+def _tests_for(root, base, head, *extra):
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json",
+                                       "--own-changes", *extra])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    return json.JSONDecoder().raw_decode(res.stdout[res.stdout.index("{"):])[0]
+
+
+def _names(doc):
+    return {t.rpartition("::")[2] for t in doc["tests"]}
+
+
+@pytest.fixture
+def repo(graph, tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    r = git.Repo.init(str(root), initial_branch="main")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    return root, r
+
+
+def _sync(graph, root):
+    """As CI syncs the graph to the commit under test (`ingest repo --ref`): it knows it holds it."""
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=git.Repo(str(root)).head.commit.hexsha,
+                             project_name="proj", deep="off", embed="off")
+
+
+def test_behind_a_dispatch_the_base_restored_runs_the_test(graph, repo):
+    """The graph is of the flat fee; main's last push (`[skip ci]`) made pay go through the table
+    again; the pull request edits card_fee: test_pay runs it, through the table only."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, recorded)
+    base = _commit(r, root, {"pay.py": PAY_TABLE}, "through the handlers again [skip ci]")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"] or "test_pay" in _names(doc), doc
+    assert "test_h" not in _names(doc), doc
+
+
+def test_behind_a_dispatch_runs_the_test_that_loaded_the_changed_file(graph, repo):
+    """As above, with test_pay the test whose recording ran fees.py's code outside any function (it
+    loaded it first): it stays by its recorded coverage of the file the change touches."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    cov = {**COVERAGE, "tests/test_shop.py::test_pay": {"pay.py": {6, 7}, "fees.py": {1, 7},
+                                                        "tests/test_shop.py": {6}},
+           "tests/test_boot.py::test_boot": {"tests/test_boot.py": {5}}}
+    test_impact.mark_tests(graph, list(cov), str(root))
+    test_impact.ingest_coverage(graph, cov, complete=True)
+    test_impact.set_coverage_commit(graph, recorded)
+    base = _commit(r, root, {"pay.py": PAY_TABLE}, "through the handlers again [skip ci]")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"] or "test_pay" in _names(doc), doc
+
+
+def test_behind_with_covered_code_the_base_changes_still_select(graph, repo):
+    """The pull request edits h, which test_h runs; the base branch changed pay since the recording.
+    Nothing static links test_pay to h, which proves nothing (a dispatch could): test_pay runs too."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, recorded)
+    base = _commit(r, root, {"pay.py": PAY_TABLE}, "through the handlers again")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"other.py": OTHER.replace("x - 1", "x - 1 + 0")}, "edit h")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert not doc["run_all"] and _names(doc) == {"test_h", "test_pay"}, doc
+    assert doc["coverage_commit_lag"]["left_out"] == 0, doc
+
+
+def test_behind_a_test_that_ran_the_changed_file_stays(graph, repo):
+    """test_pay's recording ran other.py's h too (by a call nothing static shows); the base changed
+    pay, and the pull request edits h's file: test_pay stays, by its recorded coverage of the file."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    cov = {**COVERAGE, "tests/test_shop.py::test_pay": {"pay.py": {6, 7}, "other.py": {2},
+                                                        "tests/test_shop.py": {6}}}
+    test_impact.mark_tests(graph, list(cov), str(root))
+    test_impact.ingest_coverage(graph, cov, complete=True)
+    test_impact.set_coverage_commit(graph, recorded)
+    base = _commit(r, root, {"pay.py": PAY_TABLE}, "through the handlers again")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"other.py": OTHER.replace("return x\n", "return x + 0\n")}, "edit unused")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert "test_pay" in _names(doc), doc
+
+
+def test_behind_uncovered_code_with_no_test_selected_by_the_base_runs_everything(graph, repo):
+    """The base branch changed code no recorded test runs (so it selects no test); the pull request
+    edits card_fee, which no recorded test runs either: what makes a test run it may be among the
+    base's changes, which nothing traces. Every test runs."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, recorded)
+    base = _commit(r, root, {"other.py": OTHER.replace("return x\n", "return x + 0\n")}, "edit unused")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"], doc
+    assert "no recorded test runs" in doc["run_all_reason"], doc
+
+
+def _ahead(graph, repo, pr_files):
+    """The base: pay through the table. main then went flat, recorded there. The pull request
+    branches from the base; the graph (main's, synced to the pull request) is ahead of its base."""
+    root, r = repo
+    base = _commit(r, root, {**FILES, "pay.py": PAY_TABLE}, "pay through the handlers")
+    newer = _commit(r, root, {"pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, newer)
+    r.git.checkout("-b", "pr", base)
+    head = _commit(r, root, pr_files, "the pull request")
+    _sync(graph, root)
+    return root, base, head
+
+
+def test_ahead_uncovered_code_runs_everything(graph, repo):
+    """Re-running an old merge, or a head checkout from before main went flat: card_fee is code no
+    recorded test runs, and only the older code shows test_pay running it. Every test runs."""
+    root, base, head = _ahead(graph, repo, {"fees.py": FEES.replace("pct = 2", "pct = 3")})
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"], doc
+    assert "main's coverage is newer than the code under test" in doc["run_all_reason"], doc
+
+
+def test_ahead_covered_code_runs_the_tests_of_its_files_and_the_lags(graph, repo):
+    """Ahead, the pull request edits h, which test_h runs: no full run, test_h selected, and every
+    test the lag selects (test_pay, for pay's change) kept with no filter."""
+    root, base, head = _ahead(graph, repo, {"other.py": OTHER.replace("x - 1", "x - 1 + 0")})
+    doc = _tests_for(root, base, head)
+    assert not doc["run_all"], doc
+    assert _names(doc) == {"test_h", "test_pay"}, doc
+    assert doc["coverage_commit_lag"]["left_out"] == 0, doc
+
+
+def test_ahead_in_a_shallow_clone_unless_the_caller_vouches(graph, repo, tmp_path, monkeypatch):
+    """A shallow clone can't show the coverage's commit is an ancestor of the base: it counts as
+    newer (fail closed), and the change touching card_fee, which no recorded test runs, runs every
+    test -- unless --coverage-ancestor says the caller checked: then the base's changes' tests."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, recorded)
+    base = _commit(r, root, {"pay.py": PAY_TABLE}, "through the handlers again")
+    head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
+    shallow = tmp_path / "shallow"
+    git.Repo.clone_from(f"file://{root}", str(shallow), depth=1)
+    s = git.Repo(str(shallow))
+    for sha in (recorded, base):
+        s.git.fetch("--depth=1", "origin", sha)
+    _sync(graph, root)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (shallow, graph, None))
+    doc = _tests_for(shallow, base, head)
+    assert doc["run_all"] and "newer than the code under test" in doc["run_all_reason"], doc
+    vouched = _tests_for(shallow, base, head, "--coverage-ancestor")
+    assert not vouched["run_all"] and "test_pay" in _names(vouched), vouched
+
+
+def test_ahead_with_a_graph_not_known_to_hold_the_head_runs_everything(graph, repo):
+    """Ahead, and the graph still of the newer commit (not synced to the code under test): it may
+    lack functions only the older code has, and the tests that run them. Every test runs."""
+    root, r = repo
+    base = _commit(r, root, {**FILES, "pay.py": PAY_TABLE}, "pay through the handlers")
+    newer = _commit(r, root, {"pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, newer)
+    r.git.checkout("-b", "pr", base)
+    head = _commit(r, root, {"other.py": OTHER.replace("x - 1", "x - 1 + 0")}, "edit h")
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"] and "isn't known to hold the code under test" in doc["run_all_reason"], doc

@@ -731,16 +731,19 @@ The coverage is of the commit it was recorded at. When that isn't the base (the 
 while its coverage was still being recorded), the change is counted from the coverage's commit by
 default, so the base branch's changes since count too: a lockfile or a workflow another pull request
 changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
-base..head. The base branch's changes since the coverage were tested where they landed; what they can
-still do is make the coverage say less than the code does (a function the base branch made call this
-change's code, a test it added). So of the tests they select, those run whose changed code can reach
-this change's code: over CALLS, from any distance (through the calls the base branch added too), or by
-name. By name means that the test's own code, or the lines the base branch changed for it, names
-something the change touches: a function or file it changes, deletes or renames, or a function that
-reaches its code and that no other function shares a name with. A test the change itself edits runs
-too, even when the graph doesn't know it yet, and so does a test whose reason names nothing it can be
-traced to. Code the base branch removed selects nothing: no test runs it there. `--json` reports it as `coverage_commit_lag`: the
-coverage's commit and how many of those tests were kept and left out.
+base..head, and runs every test the changes between the coverage's commit and the base select too:
+from the first function a test enters that those changes touched, its run may reach this change by any
+route (a dispatch table, a `getattr`) that no call edge or name shows, so none of them is left out. Only
+their lockfiles and workflows no longer run every test. Code the base branch removed selects nothing.
+When the coverage's commit is newer than the base (not an ancestor of it: a re-run of an old merge, a
+branch checked out from before the recording), the graph also lacks what only the older code ran: the
+tests that ran any code of the files the change touches run too, and every test runs when the change
+touches code no recorded test runs, or when the graph isn't known to hold the code under test. A
+shallow clone can't show the ancestry, so the coverage counts as newer there; `--coverage-ancestor`
+says the caller checked (the GitHub Action does, through GitHub's API). Every test runs too when
+the change touches code no recorded test runs and the base's code changed since the coverage's commit
+by changes that select no test. `--json` reports it as `coverage_commit_lag`:
+the coverage's commit and how many tests those changes selected (`left_out` is always 0).
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
