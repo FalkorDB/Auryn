@@ -33,11 +33,12 @@ or in a test, still fails the run.
 
 Never a pass for a selection that doesn't fit this checkout, though:
 
-- a selected test file doesn't exist here (pytest run where the repository-relative ids don't
-  resolve: a container built from a subfolder, no `.git` above it): the plugin selects nothing
-  and pytest runs every test it would without it (another runner's ids are not checked);
+- a selected test file or folder doesn't exist here (pytest run where the repository-relative
+  ids don't resolve: a container built from a subfolder, no `.git` above it): the plugin selects
+  nothing and pytest runs every test it would without it (another runner's ids are not checked);
 - a selected test file is collected but none of its tests matches the selection (an id written
-  for another layout): every test of that file runs.
+  for another layout): every test of that file runs;
+- a selected test file imports fine but holds no test at all: exit code 5 stays.
 
 The selection is read from $AURYN_TESTS_FILE, else from `auryn_tests.txt` beside this file. One id
 per line (an id may start with `#`); blank lines are ignored. A missing file is an error (exit 4),
@@ -190,7 +191,7 @@ def pytest_configure(config):
     # they meant, matching nothing must not pass as "no test needed". Every test runs, as pytest
     # would without the plugin. (Python files only: another runner's ids, `crate::tests::t` or a Go
     # package, are no paths of this checkout's to check.)
-    missing = [p for p in selected_files(ids) if not any(os.path.isfile(os.path.join(r, p)) for r in roots)]
+    missing = [p for p in _own_paths(ids) if not any(os.path.exists(os.path.join(r, p)) for r in roots)]
     if missing:
         _state.update(path=path, fallback=(
             f"auryn_select: {len(missing)} selected test file(s) don't exist here (e.g. {missing[0]}, looked for "
@@ -198,7 +199,33 @@ def pytest_configure(config):
             "Running every test. Run pytest from the repository's root (or a folder below it with `.git` above)."))
         return
     match = matcher(ids, measured, os.environ.get(WHOLE_ENV) == "1")
-    _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders)
+    _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders,
+                  rootdir=os.path.abspath(str(config.rootpath)))
+
+
+def _own_paths(ids) -> list[str]:
+    """The paths of the selection's ids that must exist in this checkout: a Python test file's
+    (`f.py::test_x`), and a bare path's (`tests/unit`, `f.py`: a folder or a file). Not another
+    runner's `name::name` ids (`crate::tests::t`, `pkg/dir::TestX`), whose first part is no path."""
+    out = set()
+    for t in ids:
+        path, sep, _ = normalize(t).partition("::")
+        if path and (not sep or path.endswith(".py")):
+            out.add(path)
+    return sorted(out)
+
+
+def pytest_collectreport(report):
+    """A selected test file pytest imported without error or skip: if it yields no test at all, a
+    stale selection named it, which is never a pass (pytest_sessionfinish)."""
+    if "paths" not in _state or report.outcome != "passed" or not report.nodeid.endswith(".py"):
+        return
+    rootdir = _state.get("rootdir")
+    if rootdir is None:
+        return
+    rels = set(_rel(os.path.join(rootdir, report.nodeid), _state["roots"]))
+    if rels & _state["paths"]:
+        _state.setdefault("imported", set()).update(rels & _state["paths"])
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -240,6 +267,7 @@ def pytest_collection_modifyitems(session, config, items):
     for item in items:
         keys = _keys(item, roots)
         files = {k.split("::", 1)[0] for k in keys} & paths
+        _state.setdefault("with_tests", set()).update(files)
         if match(keys):
             kept.append(item)
             matched |= files
@@ -272,6 +300,13 @@ def pytest_sessionfinish(session, exitstatus):
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     if "fallback" in _state and reporter is not None:
         reporter.write_line(_state["fallback"])
+    empty = sorted(_state.get("imported", set()) - _state.get("with_tests", set()))
+    if exitstatus == _NO_TESTS_COLLECTED and empty:
+        # a selected file, imported here (not skipped), that holds no test: the selection is stale
+        if reporter is not None:
+            reporter.write_line(f"auryn_select: {len(empty)} selected test file(s) hold no test (e.g. {empty[0]}): "
+                                "the selection doesn't match this checkout; exit code 5")
+        return
     if exitstatus == _NO_TESTS_COLLECTED and _state.get("ids") and not session.testsfailed:
         session.exitstatus = 0
         if reporter is not None:

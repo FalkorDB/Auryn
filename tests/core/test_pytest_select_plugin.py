@@ -120,6 +120,24 @@ def test_a_selection_whose_paths_dont_exist_here_runs_every_test(tmp_path):
     assert res.returncode == 1 and "1 failed, 1 passed, 1 skipped" in res.stdout, res.stdout + res.stderr
 
 
+def test_a_missing_selected_folder_runs_every_test(tmp_path):
+    """A folder selection (`tests/unit`) that isn't here is a mismatch too: every test runs."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": "def test_b(): assert False\n"})
+    res = _select(root, ["tests/unit"])
+    assert res.returncode == 1 and "1 failed" in res.stdout, res.stdout + res.stderr
+
+
+def test_a_selected_file_with_no_test_left_fails(tmp_path):
+    """A selected file pytest imports, neither skipped nor erroring, that holds no test at all: a
+    stale selection, never a pass with nothing run."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_e.py": "X = 1\n",
+                                     "tests/test_a.py": SKIPPED_AT_IMPORT})
+    res = _select(root, ["tests/test_e.py::test_gone"])
+    assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+    res = _select(root, ["tests/test_a.py::test_x"])  # (skipped at import: still a pass)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
 def test_another_runners_ids_alone_still_deselect_everything(tmp_path):
     """A selection of Rust or Go tests only (`crate::tests::t`, `pkg/dir::TestX`): no Python file to
     check, nothing of pytest's selected, exit 5 a pass -- not the whole Python suite."""
