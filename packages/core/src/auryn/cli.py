@@ -2691,7 +2691,7 @@ def _lagging_tests(root, graph, project, sel, diff, lag_from, old_rev, new_rev, 
         graph, lag_sel, sel, test_impact.callable_spans(graph, project), own_files, lag_files, read_base,
         read(new_rev) if synced_to_head else None, project,
         test_impact_lag.removed_names(diff) | test_impact_lag.enclosing_names(diff, read(new_rev), read(old_rev)),
-        lag_diff, diff, read(new_rev), lag_code,
+        lag_diff, diff, lag_code,
         read(new_rev) if synced_to_head else read(lag_from) if synced_to(lag_from) else None)
     bases = {test_impact._PARAMS.sub("", r) for r in kept}  # (cases are kept by their test's bare id)
     cases = {rid: c for rid, c in lag_sel.measured_cases.items() if rid in kept or rid in bases}

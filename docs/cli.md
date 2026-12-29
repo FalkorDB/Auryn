@@ -776,8 +776,11 @@ fixture, code every case runs or code outside any function (a module runs once, 
 `known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
 its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
 case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
-here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
-error or a failing test still fails. The ids never reach a command line, so thousands of them are
+here (their modules skipped at import, or outside the paths pytest was given), exit code 5 ("no
+tests collected") becomes 0; a collection error or a failing test still fails. A selection that
+doesn't fit the checkout never passes that way: when a selected Python test file doesn't exist
+here (a container built from a subfolder, no `.git` above it), pytest runs every test; when a selected file is
+collected but none of its tests matches, all of that file runs. The ids never reach a command line, so thousands of them are
 fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
 the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
 is an error (exit 4). When every test must run (exit 3) the lists are empty. The
