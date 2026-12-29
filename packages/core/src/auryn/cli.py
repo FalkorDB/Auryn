@@ -2736,7 +2736,9 @@ def _listed_or_unspoken(rid: str, listed: list[str] | None, go_dirs: frozenset[s
     def lang(i: str) -> str:
         where = i.split("::", 1)[0]
         return ".go" if where in go_dirs else test_impact._lang(posixpath.splitext(where)[1])  # (`.ts` speaks for `.tsx`)
-    return not any(lang(i) == lang(rid) for i in listed)
+    mine = lang(rid)
+    # (no suffix, not Go: a custom runner's id, which no list is known to speak for)
+    return not mine or not any(lang(i) == mine for i in listed)
 
 
 def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case):

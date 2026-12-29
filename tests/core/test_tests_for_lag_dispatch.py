@@ -314,6 +314,8 @@ def test_a_listed_runner_takes_the_tests_it_lists_or_cant_speak_for():
     # a Go package's folder named like a Python file: Go's, which a Python list doesn't speak for
     assert cli._listed_or_unspoken("api.py::TestG", ["tests/test_a.py::test_x"], {"api.py"})
     assert not cli._listed_or_unspoken("api.py::TestG", ["tests/test_a.py::test_x"])
+    # an id with no suffix (a custom runner's): no list speaks for it
+    assert cli._listed_or_unspoken("suite_b::case", ["suite_a::case"])
     assert not cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", listed)
     assert cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", None)
 

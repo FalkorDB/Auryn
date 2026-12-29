@@ -6930,8 +6930,8 @@ def _binds_dynamically(text: str) -> bool:
                 or (_BY_STRING.search(code) and _BINDS_DYNAMICALLY.search(text)))
 
 
-# code that reaches a name or runs code given as a string
-_BY_STRING = re.compile(r"\b(?:eval|getattr|compile|__import__|import_module)\s*\(")
+# code that reaches a name or runs code given as a string, called or named
+_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|compile|__import__|import_module)\b")  # (an alias too: `g = getattr`)
 
 
 def _code_only(text: str) -> str:
