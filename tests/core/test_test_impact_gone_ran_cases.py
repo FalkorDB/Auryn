@@ -78,3 +78,12 @@ def test_a_parametrized_test_part_of_whose_cases_ran_keeps_the_mark(monkeypatch,
     _removed(monkeypatch, graph, tmp_path)
     test_impact.ingest_coverage(graph, {f"{PARSE}[1]": {"pkg/m.py": {2}, "tests/test_m.py": {8}}})
     assert _marked(graph) == {"test_parse"}
+
+
+def test_a_parametrized_test_whose_cases_were_not_known_keeps_the_mark(monkeypatch, graph, tmp_path):
+    """Coverage imported without its cases (`coverage ingest`), then a recording of one case: which
+    of its cases ran before isn't known, so the others may still have only the old coverage."""
+    _removed(monkeypatch, graph, tmp_path)
+    graph.query("MATCH (t:Entity {name: 'test_parse'}) REMOVE t._cases")
+    test_impact.ingest_coverage(graph, {f"{PARSE}[1]": {"pkg/m.py": {2}, "tests/test_m.py": {8}}})
+    assert _marked(graph) == {"test_parse"}
