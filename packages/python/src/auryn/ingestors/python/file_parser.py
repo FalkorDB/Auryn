@@ -498,32 +498,35 @@ _MEMO_DECORATORS = frozenset({"lru_cache", "cache", "cached", "cachedmethod", "c
                               "memoized", "reify", "cache_readonly", "lazy_property", "lazyproperty"})
 
 
-def _import_aliases(tree: ast.Module) -> dict[str, str]:
+def _import_aliases(tree: ast.Module) -> dict[str, set[str]]:
     """Every name an import of the module binds, anywhere in it (inside a `try:` or an `if` too), ->
-    what it names: `memo` -> `functools.lru_cache`, `ft` -> `functools`."""
-    out: dict[str, str] = {}
+    what it names: `memo` -> {`functools.lru_cache`}, `ft` -> {`functools`}. A name two imports bind
+    (one in a function, another at the top) names both: more marked, never less."""
+    out: dict[str, set[str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                out[a.asname or a.name.split(".", 1)[0]] = a.name if a.asname else a.name.split(".", 1)[0]
+                out.setdefault(a.asname or a.name.split(".", 1)[0], set()).add(
+                    a.name if a.asname else a.name.split(".", 1)[0])
         elif isinstance(node, ast.ImportFrom):
             for a in node.names:
-                out[a.asname or a.name] = f"{node.module or ''}.{a.name}"
+                out.setdefault(a.asname or a.name, set()).add(f"{node.module or ''}.{a.name}")
     return out
 
 
-def _memoizes(decorator: str, aliases: dict[str, str]) -> bool:
+def _memoizes(decorator: str, aliases: dict[str, set[str]]) -> bool:
     """A decorator that caches what the function returns, named directly, through its module
     (`functools.cache`, `ft.cache`) or under an alias (`from functools import lru_cache as memo`)."""
     head = decorator.split("(", 1)[0].strip()
     first, _, rest = head.partition(".")
-    target = aliases.get(first)
-    full = (f"{target}.{rest}" if rest else target) if target else head
-    name = full.rsplit(".", 1)[-1]
-    return name in _MEMO_DECORATORS or name.startswith(("cached_", "memoize"))
+    for full in [(f"{t}.{rest}" if rest else t) for t in aliases.get(first, ())] or [head]:
+        name = full.rsplit(".", 1)[-1]
+        if name in _MEMO_DECORATORS or name.startswith(("cached_", "memoize")):
+            return True
+    return False
 
 
-def _mark_memoized(module: RawModule, filled: set[str], aliases: dict[str, str]) -> None:
+def _mark_memoized(module: RawModule, filled: set[str], aliases: dict[str, set[str]]) -> None:
     """`memoized`: a call may answer from a cache instead of running the function -- a memoizing
     decorator (`_memoizes`), or a cache of the module keeping its results (`_cache_fills`). Its
     coverage names only the first test to call it with each key; test impact selects every test

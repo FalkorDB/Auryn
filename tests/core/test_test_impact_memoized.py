@@ -66,6 +66,12 @@ def use_aliased():
     return aliased() + 1
 
 
+def local_shadow():
+    from math import sqrt as memo  # a local name: the module's `memo` is still lru_cache
+
+    return memo(4)
+
+
 @ft.cache
 def through_module():
     return 5
@@ -148,8 +154,10 @@ V2_TESTS = "".join(
     f"def test_{n}():\n    from pkg.v import CONFIG, SETTINGS, outer\n\n"
     "    assert CONFIG.level == 2 and SETTINGS.deep == 10 and outer() == 5\n\n\n" for n in ("d", "e"))
 H_TESTS = "from pkg.v import shared_helper\n\n\ndef test_helper_directly():\n    assert shared_helper() == 4\n"
-W = "import functools\n\nFACTOR = 2\n\n\n@functools.cache\ndef scaled():\n    return FACTOR * 3\n"
-W_TESTS = "".join(f"def test_{n}():\n    from pkg.w import scaled\n\n    assert scaled() == 6\n\n\n" for n in ("x", "y"))
+W = ("import functools\n\nFACTOR = 2\n\n\n@functools.cache\ndef scaled():\n    return FACTOR * 3\n\n\n"
+     "@functools.cache\ndef base():\n    return 2\n\n\n@functools.cache\ndef wrap():\n    return base() + 1\n")
+W_TESTS = "".join(f"def test_{n}():\n    from pkg.w import scaled, wrap\n\n    assert scaled() == 6 and wrap() == 3\n\n\n"
+                  for n in ("x", "y"))
 ACTOR = git.Actor("T", "t@example.com")
 ALL = {f"tests/test_v.py::test_{n}" for n in ("a", "b", "c")}
 
@@ -192,7 +200,8 @@ def _select(root, repo, base, old, new, path="pkg/v.py"):
 def test_the_python_ingestor_marks_memoized_functions(graph, recorded):
     rows = graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.name").result_set
     assert {r[0] for r in rows} == {"_build", "table", "aliased", "through_module", "level", "scaled",
-                                    "inner", "deep", "outer", "inner2", "via_try", "wrapped"}
+                                    "inner", "deep", "outer", "inner2", "via_try", "wrapped",
+                                    "base", "wrap"}
 
 
 def test_coverage_credits_a_memoized_function_to_the_first_test_only(graph, recorded):
@@ -247,13 +256,19 @@ def test_a_change_under_caches_selects_the_readers_in_every_test_file(recorded, 
     assert V2 <= set(sel["tests"]), sel
 
 
-def test_a_removed_memoized_function_selects_every_test_that_ran_it_with_the_graph_synced(graph, recorded):
+@pytest.mark.parametrize("old, new", [
+    ("@functools.cache\ndef scaled():\n    return FACTOR * 3\n", "def other():\n    return 1\n"),
+    # behind a cached caller, whose coverage too names only the first test
+    ("@functools.cache\ndef base():\n    return 2\n\n\n@functools.cache\ndef wrap():\n    return base() + 1\n",
+     "@functools.cache\ndef wrap():\n    return 3\n"),
+])
+def test_a_removed_memoized_function_selects_every_test_that_ran_it_with_the_graph_synced(graph, recorded, old, new):
     """The resync drops its node: the tests that ran it are kept as `_gone_ran` -- each test that
     called it, not only the first, whose coverage alone names it."""
     root, repo, base = recorded
     text = (root / "pkg/w.py").read_text()
-    head = _commit(repo, root, {"pkg/w.py": text.replace("@functools.cache\ndef scaled():\n    return FACTOR * 3\n",
-                                                         "def other():\n    return 1\n")}, "drop scaled")
+    assert text.count(old) == 1
+    head = _commit(repo, root, {"pkg/w.py": text.replace(old, new)}, "drop it")
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
     assert res.exit_code == 0, res.output

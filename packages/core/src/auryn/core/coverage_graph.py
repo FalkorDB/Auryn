@@ -197,23 +197,34 @@ class CoverageSnapshot:
     inner: dict[tuple[str, str], list[str]] = field(default_factory=dict)  # edge -> its `_inner` (test_impact._holders)
 
 
+_MEMO_DEPTH = 4  # (as test_impact's) CALLS hops followed up through memoized callers
+
+
 def _memo_readers(graph, ids: list[str]) -> dict[str, set[str]]:
     """Of `ids`, the memoized functions (the Python ingestor's `memoized`) -> the tests calling one,
-    or running a function that calls it (none: no caller known)."""
+    or running a function that calls it -- through memoized callers too, whose coverage names only
+    their own first test (none: no caller known)."""
     memo = [i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
                                        "RETURN n.id", ids)] if ids else []
     out: dict[str, set[str]] = {m: set() for m in memo}
-    callers: dict[str, set[str]] = defaultdict(set)
-    for m, c, test in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(m:Entity {id: id}) "
-                                   "RETURN m.id, c.id, c.is_test = true", memo):
-        if test:
-            out[m].add(c)
-        else:
-            callers[c].add(m)
-    for c, t in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity)-[:{COVERS}]->(c:Entity {{id: id}}) "
-                             "RETURN c.id, t.id", sorted(callers)):
-        for m in callers[c]:
-            out[m].add(t)
+    for m in memo:
+        level, seen = [m], {m}
+        for _ in range(_MEMO_DEPTH):
+            callers, up = [], []
+            for c, cached, test in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
+                                                "RETURN c.id, c.memoized = true, c.is_test = true", level):
+                if test:
+                    out[m].add(c)
+                elif c not in seen:
+                    seen.add(c)
+                    callers.append(c)
+                    if cached:
+                        up.append(c)
+            out[m] |= {t for (t,) in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                                  "RETURN t.id", callers)}
+            level = up
+            if not level:
+                break
     return out
 
 
