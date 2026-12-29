@@ -21,7 +21,10 @@ that function can reach this change's code:
     name. A name many functions share (`run`, `get`) would match nearly any code: it is left to CALLS.
   * a function the base branch deleted reaches nothing: no test runs it there.
 
-A test whose selection names no function or file it could be traced to is kept: never fewer tests
+A test the base branch added or changed is kept whatever it names: no recording ran it as it is
+now, so no coverage says it misses the change, and a call through a factory or a shared method name
+leaves no edge or name to rule it out. A test whose selection names no function or file it could
+be traced to is kept: never fewer tests
 than are needed, only fewer than everything the base branch changed. The selection of base..head
 itself is unchanged, and the files C..base changes never ask for the whole suite.
 """
@@ -248,7 +251,6 @@ def lagging_tests(graph, lag_sel, own_sel, spans: dict[str, list[Span]], own_fil
                   read_head: Callable[[str], str | None] | None = None, project: str | None = None,
                   own_removed: Iterable[str] = (), lag_diff: str | None = None,
                   own_diff: str | None = None,
-                  read_new: Callable[[str], str | None] | None = None,
                   lag_run_all: Iterable[str] = (),
                   read_graph: Callable[[str], str | None] | None = None) -> tuple[dict[str, list[str]], int, list[str]]:
     """The tests of `lag_sel` (the selection of the changes from the coverage's commit to the base)
@@ -265,9 +267,9 @@ def lagging_tests(graph, lag_sel, own_sel, spans: dict[str, list[Span]], own_fil
     the base: a test selected for a file's code outside any function (or a test file the base branch
     added or changed) reaches the change only if what changed there -- its added or removed lines,
     a monkeypatch dropped included -- names it; without it, the file's whole text is read.
-    `own_diff`: the change's own `git diff`: a test the base branch added or changed that the change
-    edits too is kept (the graph may not know it, so the change's own selection may not have it);
-    `read_new`: a file's text at the head, to find that test there. `lag_run_all`: the entries of
+    `own_diff`: the change's own `git diff` (a function it deletes or renames starts the walk from the
+    code still naming it). A test the base branch added or changed is always kept: no recording ran
+    it as it is now. `lag_run_all`: the entries of
     `lag_sel.run_all` that are code (code that runs once per process, say): one whose file can
     reach the change needs every test -- its coverage names only the first test to run it -- and is
     returned as the third value. `read_graph`: a file's text at the commit the graph holds, when known
@@ -324,17 +326,6 @@ def lagging_tests(graph, lag_sel, own_sel, spans: dict[str, list[Span]], own_fil
     changed_text: dict[str, list[str]] = {}  # a file -> the lines the base branch added or removed in it
     if lag_diff is not None:
         changed_text = diff_lines(lag_diff)
-
-    # the lines the change itself adds or removes, by file (blank ones match anything: left out)
-    edited = {p: {ln.strip() for ln in ls if ln.strip()} for p, ls in diff_lines(own_diff).items()} \
-        if own_diff is not None else {}
-
-    def new_lines(path: str) -> list[str]:  # the file at the head
-        if read_new is None:
-            return []
-        if (path, "new") not in texts:
-            texts[path, "new"] = (read_new(path) or "").split("\n")
-        return texts[path, "new"]
 
     def change_reaches(path: str) -> bool:
         """What the base branch changed in `path` names the change (or the change touches it)."""
@@ -455,36 +446,12 @@ def lagging_tests(graph, lag_sel, own_sel, spans: dict[str, list[Span]], own_fil
                 f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
                 {"ids": rows}).result_set:
             ran_reach.update(tids or ())
-    own_fns: dict[tuple[str, str], list[str]] = {}  # (file, short name) -> changed functions there
-    for fid in lag_changed:
-        s = by_id.get(fid)
-        if s is not None:
-            own_fns.setdefault((s.path, _short(s.name)), []).append(fid)
-
     def reason_reaches(rid: str, why: str) -> bool | None:
         """Whether this reason ties the test to code that can reach the change: True/False, or None
         when it names nothing it can be traced to."""
         hits = [p for p in lag_files if p and p in why]
         if hits:  # what the base changed there names the change, or the file's code reaches it
             return any(change_reaches(p) or file_in_reach(p) for p in hits)
-        if why.startswith(_OWN):
-            file, _, rest = rid.partition("::")
-            fns = own_fns.get((file, _short(re.sub(r"\[.*$", "", rest))))
-            if fns:
-                return any(f in reaching_changed for f in fns)
-            if not file:
-                return None
-            # a test the graph doesn't have (new, or renamed): its own code, wherever the base
-            # branch's change to it was (a rename changes only its name)
-            found = _block(lines_of(file), _short(re.sub(r"\[.*$", "", rest))) if rest else None
-            if found is None:
-                return file_reaches(file)
-            if file in own_files:  # the change edits it too: its lines, either side, among the change's
-                name = _short(re.sub(r"\[.*$", "", rest))
-                mine = set(found) | set(_block(new_lines(file), name) or ())
-                if own_diff is None or edited.get(file, set()) & {ln.strip() for ln in mine}:
-                    return True
-            return names_wanted("\n".join(found))
         named = {f for w in _REASON_WORDS.findall(why) for f in changed_names.get(w, ())}
         if named:
             return any(f in reaching_changed for f in named)
@@ -504,6 +471,14 @@ def lagging_tests(graph, lag_sel, own_sel, spans: dict[str, list[Span]], own_fil
                or change_reaches(e.split(" (", 1)[0]) or file_reaches(e.split(" (", 1)[0])]
     kept: dict[str, list[str]] = {}
     for rid, whys in lag_sel.tests.items():
+        # a test the base branch added or changed: no recording ran it as it is now (a new one never
+        # ran at all), so no coverage can vouch that it misses the change, and nothing short of a run
+        # proves it: what it reaches through a factory, a `getattr` or a method name many classes
+        # share has no CALLS edge and no name to find it by. It runs. (Few: the tests the base branch
+        # itself changed while its recording ran.)
+        if any(why.startswith(_OWN) for why in whys):
+            kept[rid] = list(whys)
+            continue
         if covering.get(rid, set()) & reaching_changed or rid in ran_reach or test_names_change(rid):
             kept[rid] = list(whys)
             continue

@@ -27,9 +27,17 @@ gave, though a case's id may differ in the run), a listed case keeps every case 
 
 Ids are repository-relative (`/` on every platform). pytest's node ids are relative to its rootdir,
 which can be a folder below the repository: a test matches by either. When the selection names tests
-but none is left to run (all of them deselected, or their modules skipped in this environment),
-pytest's exit code 5 ("no tests collected") becomes 0. An error, in collection or in a test, still
-fails the run.
+but none is left to run (their modules skipped in this environment, or pytest given paths that
+hold none of them), pytest's exit code 5 ("no tests collected") becomes 0. An error, in collection
+or in a test, still fails the run.
+
+Never a pass for a selection that doesn't fit this checkout, though:
+
+- none of the selected paths exists here (pytest run where the repository-relative ids don't
+  resolve: a container built from a subfolder, no `.git` above it): the plugin selects nothing
+  and pytest runs every test it would without it;
+- a selected test file is collected but none of its tests matches the selection (an id written
+  for another layout): every test of that file runs.
 
 The selection is read from $AURYN_TESTS_FILE, else from `auryn_tests.txt` beside this file. One id
 per line (an id may start with `#`); blank lines are ignored. A missing file is an error (exit 4),
@@ -177,6 +185,15 @@ def pytest_configure(config):
     for p in paths:
         parts = p.split("/")
         folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
+    if paths and not any(os.path.exists(os.path.join(r, p)) for r in roots for p in paths):
+        # the ids don't resolve here: whatever they meant, matching nothing must not pass as "no
+        # test needed". Every test runs, as pytest would without the plugin.
+        example = sorted(paths)[0]
+        _state.update(path=path, fallback=(
+            f"auryn_select: none of the {len(paths)} selected paths exists here (e.g. {example}, looked for "
+            f"under {', '.join(roots)}): the selection's repository-relative ids don't match this checkout. "
+            "Running every test. Run pytest from the repository's root (or a folder below it with `.git` above)."))
+        return
     match = matcher(ids, measured, os.environ.get(WHOLE_ENV) == "1")
     _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders)
 
@@ -203,6 +220,8 @@ def pytest_ignore_collect(collection_path, config):
 
 
 def pytest_report_header(config):
+    if "fallback" in _state:
+        return _state["fallback"]
     if "ids" in _state:
         return f"auryn_select: {len(_state['ids'])} selected test ids from {_state['path']}"
     return None
@@ -211,25 +230,50 @@ def pytest_report_header(config):
 def pytest_collection_modifyitems(session, config, items):
     if "match" not in _state:
         return
-    match, roots = _state["match"], _state["roots"]
+    match, roots, paths = _state["match"], _state["roots"], _state["paths"]
     kept, dropped = [], []
+    by_file: dict[str, list] = {}  # a selected file -> its collected tests
+    matched: set[str] = set()  # the selected files a collected test of which is selected
     for item in items:
-        (kept if match(_keys(item, roots)) else dropped).append(item)
+        keys = _keys(item, roots)
+        files = {k.split("::", 1)[0] for k in keys} & paths
+        if match(keys):
+            kept.append(item)
+            matched |= files
+        else:
+            dropped.append(item)
+            for f in files:
+                by_file.setdefault(f, []).append(item)
+    # a selected file none of whose tests the selection matches: its ids were written for another
+    # layout (or name tests this file no longer has). Never "nothing to run": all of it runs.
+    whole = sorted(f for f in by_file if f not in matched)
+    if whole:
+        rescued = {id(i) for f in whole for i in by_file[f]} | {id(i) for i in kept}
+        kept = [i for i in items if id(i) in rescued]
+        dropped = [i for i in dropped if id(i) not in rescued]
+        _state["whole_files"] = whole
+        reporter = config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(f"auryn_select: no test of {len(whole)} selected file(s) matches the selection "
+                                f"(e.g. {whole[0]}): every test of them runs")
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
 
 
 def pytest_sessionfinish(session, exitstatus):
-    # 5: nothing ran. With a selection, that's every selected test deselected here or its module
-    # skipped in this environment: a pass. A collection error is exit 2 (or 1, counted in
+    # 5: nothing ran. With a selection (that fits this checkout: see pytest_configure and
+    # pytest_collection_modifyitems), that's every selected module skipped in this environment, or
+    # pytest given paths that hold none of them: a pass. A collection error is exit 2 (or 1, counted in
     # testsfailed), never 5, so it still fails.
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if "fallback" in _state and reporter is not None:
+        reporter.write_line(_state["fallback"])
     if exitstatus == _NO_TESTS_COLLECTED and _state.get("ids") and not session.testsfailed:
         session.exitstatus = 0
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is not None:
             reporter.write_line("auryn_select: none of the selected tests runs in this environment "
-                                "(deselected or skipped); exit code 0")
+                                "(skipped, or outside the paths pytest was given); exit code 0")
 
 
 if __name__ == "__main__":

@@ -5280,6 +5280,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
 
     import_names_of: dict[str, set[str] | None] = {}
+    diff_parsed: list = []
 
     def import_names(path: str) -> set[str] | None:
         """What the file's changed import statements bind, on either side (changed_import_names)."""
@@ -5293,8 +5294,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             old_lines: set[int] = set()
             old_path = path
             if sides is not None:  # (by the diff's own hunks: a deletion's anchor is no changed line)
-                old_path = impact._old_paths(sides.diff).get(path, path)
-                hunks = impact._hunks(sides.diff).get(path, ())
+                if not diff_parsed:  # (once: the diff's every file)
+                    diff_parsed.extend([impact._old_paths(sides.diff), impact._hunks(sides.diff)])
+                old_path = diff_parsed[0].get(path, path)
+                hunks = diff_parsed[1].get(path, ())
                 if hunks:
                     old_lines = {k for h in hunks for k in range(h.start, h.start + h.count)}
                     new_lines = {k for h in hunks for k in range(h.new_start, h.new_start + h.new_count)}
@@ -5477,14 +5480,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         selected something."""
         if path in declared:
             return True  # a test that runs itself (add_test_files), not a change to its folder
-        candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
-            found = [r for tids in _marked(graph, project) for r in tids
-                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
-            found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
-                                     listed, project)
-            found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
-                     if live(r) and _runnable(r, listed)]
+            found = folder_tests(scope)
             if not found and cold_folder(path, scope):
                 return True
             if found:
@@ -5505,6 +5502,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             scope = up
         sel.run_all.append(path)
         return True
+
+    tests_of_folder: dict[str, list[str]] = {}
+    folder_candidates: list[set[str]] = []
+
+    def folder_tests(scope: str) -> list[str]:
+        """The tests in a folder, as the runner will take them, of tests still there: once per
+        folder (a change adding thousands of files to one folder asks for it for each)."""
+        if scope not in tests_of_folder:
+            if not folder_candidates:
+                folder_candidates.append(set(spans) | set(modules)
+                                         | ({r.split("::", 1)[0] for r in listed.ids} if listed else set()))
+            found = [r for tids in _marked(graph, project) for r in tids
+                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
+            found += _tests_in_files(graph, spans, [p for p in folder_candidates[0] if p.startswith(scope + "/")],
+                                     listed, project)
+            tests_of_folder[scope] = [r for r in dict.fromkeys(found) if live(r) and _runnable(r, listed)]
+        return tests_of_folder[scope]
 
     tests_at: set[str] | None = None
 

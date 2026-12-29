@@ -84,11 +84,43 @@ def test_every_selected_module_skipped_here_is_a_pass_not_exit_5(tmp_path):
     assert "1 skipped" in res.stdout
 
 
-def test_everything_deselected_is_a_pass(tmp_path):
-    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+def test_a_selected_file_none_of_whose_tests_matches_runs_whole(tmp_path):
+    """A selected file is collected but no test of it matches the selection (ids written for another
+    layout): never "nothing to run", every test of it runs -- and fails the run when one fails."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN,
+                                     "tests/test_c.py": "def test_c(): pass\ndef test_bad(): assert False\n"})
     res = _select(root, ["tests/test_b.py::test_gone"])          # listed, no longer in the file
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "2 deselected" in res.stdout and "exit code 0" in res.stdout
+    assert "2 passed" in res.stdout and "every test of them runs" in res.stdout, res.stdout
+    res = _select(root, ["tests/test_b.py::test_y", "tests/test_c.py::TestOld::test_c"], "-v")
+    assert res.returncode == 1, res.stdout + res.stderr            # test_c.py whole: test_bad fails
+    assert "test_y PASSED" in res.stdout and "test_bad FAILED" in res.stdout and "test_w" not in res.stdout
+
+
+def test_a_selection_whose_paths_dont_exist_here_runs_every_test(tmp_path):
+    """The POC audit's case: the tests run in a container built from the repository's `backend/`
+    folder, with no `.git`. The ids (`backend/tests/...`) resolve to nothing here: that is never a
+    pass with nothing run (it was: exit 5 became 0). Every test runs, and a failing one fails."""
+    app = tmp_path / "app"
+    (app / "tests").mkdir(parents=True)
+    (app / "pytest.ini").write_text("[pytest]\n")
+    (app / "tests" / "test_x.py").write_text("def test_x(): assert False\n")
+    (app / "tests" / "test_y.py").write_text("def test_y(): pass\n")
+    plugin = tmp_path / "sel"
+    cli._write_pytest_plugin(str(plugin), ["backend/tests/test_x.py::test_x"])
+    res = _run(app, ["-p", "auryn_select"], {"PYTHONPATH": str(plugin)})
+    out = res.stdout + res.stderr
+    assert res.returncode == 1, out
+    assert "1 failed, 1 passed" in out and "none of the 1 selected paths exists here" in out, out
+
+
+def test_a_selection_outside_the_paths_pytest_is_given_still_passes(tmp_path):
+    """A job that runs part of the suite (`pytest tests/unit`) while the selection is elsewhere: the
+    files exist, nothing of them is collected here, exit 5 is still a pass."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/unit/test_u.py": PLAIN,
+                                     "tests/integration/test_i.py": "def test_i(): assert False\n"})
+    res = _select(root, ["tests/integration/test_i.py::test_i"], "tests/unit")
+    assert res.returncode == 0 and "exit code 0" in res.stdout, res.stdout + res.stderr
 
 
 def test_parameter_cases_classes_and_bracketed_folders(tmp_path):
