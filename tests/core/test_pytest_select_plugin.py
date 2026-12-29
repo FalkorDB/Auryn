@@ -124,8 +124,9 @@ def test_a_selection_whose_paths_dont_exist_here_runs_every_test(tmp_path):
 def test_a_missing_selected_folder_runs_every_test(tmp_path):
     """A folder selection (`tests/unit`) that isn't here is a mismatch too: every test runs."""
     root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": "def test_b(): assert False\n"})
-    res = _select(root, ["tests/unit"])
-    assert res.returncode == 1 and "1 failed" in res.stdout, res.stdout + res.stderr
+    for folder in ("tests/unit", "tests/unit.v2"):  # (a dot in a folder's name: still a folder)
+        res = _select(root, [folder])
+        assert res.returncode == 1 and "1 failed" in res.stdout, (folder, res.stdout + res.stderr)
 
 
 def test_a_selected_file_with_no_test_left_fails(tmp_path):
@@ -139,6 +140,10 @@ def test_a_selected_file_with_no_test_left_fails(tmp_path):
     assert res.returncode == 0, res.stdout + res.stderr
     if importlib.util.find_spec("xdist") is not None:  # (a job without the dev group has no xdist)
         res = _select(root, ["tests/test_e.py::test_gone"], "-n", "2", "-p", "xdist")  # (collected by workers)
+        assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+        # plugin autoload off, xdist loaded by its module's name
+        res = _run(root, ["-p", "auryn_select", "-p", "xdist.plugin", "-n", "2"],
+                   {"PYTHONPATH": str(root.parent / f"{root.name}-select"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
         assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
 
 

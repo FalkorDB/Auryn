@@ -167,10 +167,11 @@ def _rel(path, roots: list[str]):
 
 def pytest_configure(config):
     _state.clear()  # (pytest.main() run again in one process: not the last session's selection)
-    if config.pluginmanager.hasplugin("xdist") and not config.pluginmanager.has_plugin("auryn_select_xdist"):
+    pm = config.pluginmanager
+    if (pm.hasplugin("xdist") or pm.hasplugin("xdist.plugin")) and not pm.has_plugin("auryn_select_xdist"):
         # (registered here, not defined at import: xdist's hook is unknown without xdist, and Auryn
         # itself imports this module, where pytest isn't loaded)
-        config.pluginmanager.register(_XdistRelay(), "auryn_select_xdist")
+        pm.register(_XdistRelay(), "auryn_select_xdist")
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.environ.get(ENV) or os.path.join(here, TESTS_FILE)
     cases = os.environ.get(CASES_ENV) or os.path.join(here, CASES_FILE)
@@ -207,6 +208,14 @@ def pytest_configure(config):
                   rootdir=os.path.abspath(str(config.rootpath)))
 
 
+# test files of other runners a selection may hold (Jest, Vitest, Go, Rust, JVM, .NET...): a Python
+# job's checkout may lack them. Any other bare path is a Python file or a folder (`tests/unit.v2`).
+_OTHER_TESTS = frozenset((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
+                          ".go", ".rs", ".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".fs", ".vb",
+                          ".rb", ".php", ".swift", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".m", ".mm",
+                          ".jl", ".ex", ".exs", ".erl", ".dart", ".lua", ".pl", ".sh", ".bats", ".tcl", ".r"))
+
+
 def _own_paths(ids) -> list[str]:
     """The paths of the selection's ids that must exist in this checkout: a Python test file's
     (`f.py::test_x`, `f.py`) and a folder's (`tests/unit`: no extension). Not another runner's
@@ -215,7 +224,8 @@ def _own_paths(ids) -> list[str]:
     out = set()
     for t in ids:
         path, sep, _ = normalize(t).partition("::")
-        if path.endswith(".py") or (path and not sep and "." not in path.rsplit("/", 1)[-1]):
+        ext = os.path.splitext(path.rsplit("/", 1)[-1])[1].lower()
+        if path.endswith(".py") or (path and not sep and ext not in _OTHER_TESTS):
             out.add(path)
     return sorted(out)
 
