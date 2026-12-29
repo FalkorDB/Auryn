@@ -451,11 +451,10 @@ def test_a_js_import_names_no_python_file_and_no_unexported_symbol(graph, tmp_pa
 
 
 def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp_path):
-    """`./a.js` is `a.ts`, the file it is built from; `./m` may be `m.mts`; and a folder is its `index.ts`,
-    which names what the modules it re-exports from define, `mid.ts` in between included. All of them were
-    marked `not_found`. With `both.js` next to `both.ts`, the import means the file it writes."""
+    """`./a.js` is `a.ts`, the file it is built from; `./m` may be `m.mts`; and a folder is its `index.ts`. All of
+    them were marked `not_found`. With `both.js` next to `both.ts`, the import means the file it writes."""
     imports = {
-        "Built": ("runIt", "../src/a.js"), "Folder": ("runIt", "../src"), "Esm": ("inEsm", "../src/m"),
+        "Built": ("runIt", "../src/a.js"), "Folder": ("start", "../src"), "Esm": ("inEsm", "../src/m"),
         "EsmBuilt": ("inEsm", "../src/m.mjs"), "CommonBuilt": ("inCommon", "../src/c.cjs"),
         "Both": ("twice", "../src/both.js"),
     }
@@ -463,8 +462,7 @@ def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp
         "src/a.ts": "export function runIt(): number {\n  return 1;\n}\n",
         "src/m.mts": "export function inEsm(): number {\n  return 1;\n}\n",
         "src/c.cts": "export function inCommon(): number {\n  return 1;\n}\n",
-        "src/mid.ts": "export { runIt } from './a';\n",
-        "src/index.ts": "export * from './mid';\n",
+        "src/index.ts": "export function start(): number {\n  return 1;\n}\n",
         "src/both.ts": "export function twice(): number {\n  return 1;\n}\n",
         "src/both.js": "export function twice() {\n  return 1;\n}\n",
         **{f"docs/{doc}.md": f"# {doc}\n```ts\nimport {{ {name} }} from '{module}';\n```\n"
@@ -472,7 +470,7 @@ def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp
     })
     assert {doc: _linked_ids(graph, doc) for doc in imports} == {
         "Built": ["ts://demo/module/src/a.ts.func.runIt()"],
-        "Folder": ["ts://demo/module/src/a.ts.func.runIt()"],
+        "Folder": ["ts://demo/module/src/index.ts.func.start()"],
         "Esm": ["ts://demo/module/src/m.mts.func.inEsm()"],
         "EsmBuilt": ["ts://demo/module/src/m.mts.func.inEsm()"],
         "CommonBuilt": ["ts://demo/module/src/c.cts.func.inCommon()"],
@@ -487,22 +485,29 @@ def _linked_ids(graph, source_name):
         {"n": source_name}).result_set]
 
 
-def test_a_js_name_the_graph_cant_tell_about_is_not_marked(graph, tmp_path):
-    """A module's constant is no node, a module that re-exports may do so under another name, and one may export
-    what it imports: held back, not a possible stale doc. A name a module without any of these lacks is one."""
+@pytest.mark.parametrize("module, name", [
+    ("export const LIMIT = 5;\n", "LIMIT"),  # a constant is no node
+    ("import { other } from './mid';\nexport * from './mid';\n", "runIt"),
+    ("export { runIt as hidden } from './a';\n", "hidden"),  # not the `hidden` of `a.ts`
+    ("export { runIt } from './a';\n", "hidden"),
+    ("import { debounce } from 'lodash';\nexport { debounce };\n", "debounce"),
+    ("function Button() {\n  return 1;\n}\nexport { Button };\n", "Button"),
+    ("function go() {\n  return 1;\n}\nexport { go as start };\n", "start"),
+])
+def test_a_js_name_the_graph_cant_tell_about_is_held_back(graph, tmp_path, module, name):
+    """The graph keeps no list of what a module exports: a name its module doesn't define and export in one
+    statement links to nothing and is no sign of a stale doc. One from a module that doesn't exist is."""
     _ingest(graph, tmp_path, {
-        "src/a.ts": "export function runIt(): number {\n  return 1;\n}\nexport const LIMIT = 5;\n",
-        "src/index.ts": "export { runIt as start } from './a';\n",
-        "src/outside.ts": "export * from 'lodash';\n",
-        "src/via.ts": "import { runIt } from './a';\nexport { runIt };\n",
-        "docs/known.md": "# Known\n```ts\nimport { LIMIT } from '../src/a';\nimport { start } from '../src';\n"
-                         "import { debounce } from '../src/outside';\nimport { runIt } from '../src/via';\n```\n",
-        "docs/gone.md": "# Gone\n```ts\nimport { stopIt } from '../src/a';\n"
-                        "import { stopIt } from '../src/via';\n```\n",
+        "src/a.ts": "export function runIt() {\n  return 1;\n}\nexport function hidden() {\n  return 2;\n}\n"
+                    "export function other() {\n  return 3;\n}\n",
+        "src/mid.ts": "export * from './a';\n",
+        "src/index.ts": module,
+        "docs/known.md": f"# Known\n```ts\nimport {{ {name} }} from '../src/index';\n```\n",
+        "docs/gone.md": f"# Gone\n```ts\nimport {{ {name} }} from '../src/gone';\n```\n",
     })
     assert _linked_ids(graph, "Known") == []
-    assert _held_back(graph)["kind_off"] == 4
-    assert _placeholders(graph, "Gone") == [("stopIt", "not_found", "stopIt")] * 2
+    assert _held_back(graph)["kind_off"] == 1
+    assert _placeholders(graph, "Gone") == [(name, "not_found", name)]
 
 
 def test_a_python_modules_constant_is_not_marked(graph, tmp_path):

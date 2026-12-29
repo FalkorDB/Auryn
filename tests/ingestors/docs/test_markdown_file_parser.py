@@ -91,6 +91,9 @@ def test_after_a_blank_line_a_heading_is_no_yaml_comment():
     # Keys alone are front matter there too: Hugo reads them, and sites open their pages this way.
     doc = parse_source('---\n\ntitle: "Tasks"\nweight: 6\n\n---\n\n# Body\n')
     assert doc.title == "Tasks" and [s.title for s in doc.sections] == ["Body"]
+    # So is a key with a comment after it.
+    doc = parse_source('---\n\ntitle: "Tasks"\n# description: hidden\n---\n\n# Body\n')
+    assert doc.title == "Tasks" and [s.title for s in doc.sections] == ["Body"]
 
 
 @pytest.mark.parametrize("value", [">", "|", ">-", "|2-", "> # folded"])

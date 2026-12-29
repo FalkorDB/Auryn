@@ -14,7 +14,7 @@ document names:
 - An import in a code example (`from app.billing import Billing`): the symbol at its full path, else the
   one with its last name inside the module it is imported from, when that is one of the project's own. A
   JavaScript import (`import { Widget } from '../ui/widget'`) names the `Widget` of that module, resolved from
-  the document, or of one it re-exports from; a module the project lacks, or a path alias, names nothing.
+  the document; a module the project lacks, or a path alias, names nothing.
 - A path: a relative link to a code file (`[billing](../src/billing.py)`) or a code span holding one
   (`src/billing.py`) links to that file; a link with a line fragment (`billing.py#L40`, `#L40-L52`)
   links to the innermost symbol holding all those lines instead, or to the macro, constant or field
@@ -44,9 +44,10 @@ symbols share, however it is written. They link to nothing and leave no node (`k
 log); ``AURYN_DOC_LINKS=all`` links them as described above. A bare name that only a member, a module or
 an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held back the same way, even with
 ``all``: the code exists, so it is never `not_found`. So is a name the graph can't tell about: a constant of
-a Python module (`app.core.MAX_RETRIES`), and a JavaScript import of a module's constant or from a module
-that re-exports. A path or a link to a code file links by default, and so does a qualified name, a
-variable's member (`request.form`) or an import that matches one symbol.
+a Python module (`app.core.MAX_RETRIES`), and any other name imported from a JavaScript module the project
+has, as the graph doesn't keep a module's export lists and re-exports. A path or a link to a code file links
+by default, and so does a qualified name, a variable's member (`request.form`) or an import that matches one
+symbol.
 
 Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced LINKS_TO edges and the
 `extern://doc/` placeholders), computed from the current graph, so docs-first vs code-first ingestion
@@ -213,15 +214,15 @@ class _Ref:
     resolves (`pid`), and every mention of it -- (order, document label, document id, text, via). An
     import and a code span writing the same name are two names, each resolved by its own rules, so a
     name resolves the same whichever documents are read. A JavaScript import names its symbol in one
-    module: `module_files` are the project's files that module can be, as (path, id), the likeliest first
-    (none when it is not one of them), and the name is only that module's."""
+    module: `module_files` are the project's files that module can be, the likeliest first (none when it is
+    not one of them), and the name is only that module's."""
 
     proj: str
     name: str
     call: bool
     imported: bool = False  # named by an import in a code block: explicit, so no shape filter
     mentions: list[tuple[int, str, str, str, str]] = field(default_factory=list)
-    module_files: tuple[tuple[str, str], ...] | None = None
+    module_files: tuple[str, ...] | None = None
     pid: str = ""
 
 
@@ -304,7 +305,7 @@ def stitch(writer: GraphWriter, *, full: bool = True) -> dict | None:
         symbols = read_symbols(writer, schema, owners, _lookup_names(refs.values()))
         containers = read_containers(writer, schema, _container_ids(refs.values(), symbols))
         unresolved = _reconcile(refs, symbols, containers, _module_symbol_files(writer, schema, symbols, refs),
-                                _js_modules(writer, refs), found, outcome)
+                                found, outcome)
         placeholders = _placeholders(unresolved, libraries, found, outcome, library)
         _code_keys(writer, schema, refs, symbols, keys)
 
@@ -352,7 +353,8 @@ def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, o
                     keys: dict[str, set[str]]) -> tuple[list[tuple[int, GraphEdge]], dict[tuple[str, bool], _Ref]]:
     """The edges the documents' links and paths make directly, each with its position, and every name
     they write as code, by placeholder id and whether an import writes it. Adds to `keys` the file name
-    (`b:`) of every path a document writes, found or not: a change to that file re-reads the document."""
+    (`b:`) of every path a document writes and the module (`m:`) of every JavaScript import, found or not: a
+    change to that file re-reads the document."""
     paths = _code_paths(writer, owners) if docs else {}
     found: list[tuple[int, GraphEdge]] = []
     refs: dict[tuple[str, bool], _Ref] = {}
@@ -385,8 +387,7 @@ def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, o
             module, sep, name = entry.rpartition("::")
             if sep:  # a JavaScript import names the module it comes from, which the document resolves
                 key, files = _module_files(module, path, proj, paths)
-                if not module.startswith(_ALIAS_PREFIXES):
-                    keys[did].add(_JS_KEY)
+                keys[did].add(f"m:{_module_stem(key)}")
                 pid = _placeholder_id(proj, f"{key}::{name}")
                 ref = refs.setdefault((pid, True), _Ref(proj, name, False, True, module_files=files, pid=pid))
             else:
@@ -402,18 +403,28 @@ _MODULE_SUFFIXES = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts
 # TypeScript names the file it builds: `./store.js` is `store.ts`.
 _BUILT_FROM = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx", ".d.ts"), ".mjs": (".mts", ".d.mts"),
                ".cjs": (".cts", ".d.cts")}
-# Among a document's keys: it has a JavaScript import. A module between the two decides what the import names
-# (`_JsModule`), so the document is read again when any JavaScript or TypeScript file changes.
-_JS_KEY = "js:"
 # A JavaScript path alias (`@/lib`, `~/lib`) has no base the document can resolve it against.
 _ALIAS_PREFIXES = ("@/", "~/")
 
 
-def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, tuple[tuple[str, str], ...]]:
+def _module_stem(path: str) -> str:
+    """A JavaScript module's path without what an import may leave out or write another way: `src/ui/index.tsx`,
+    `src/ui/index.js` and `src/ui` are all `src/ui`."""
+    while True:
+        stem, ext = posixpath.splitext(path)
+        if ext in _MODULE_SUFFIXES or ext == ".d":
+            path = stem
+        elif posixpath.basename(path) == "index":
+            path = posixpath.dirname(path)
+        else:
+            return path
+
+
+def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, tuple[str, ...]]:
     """The module a JavaScript import names, as the repo-relative path it resolves to (its placeholder's key),
-    and the project's files it can be, as (path, id), in the order TypeScript tries them: the file itself, the
-    one it is built from, `<module>.<ext>`, then `<module>/index.<ext>`. A module that resolves to no file, or
-    an alias or a path with no document to resolve it from, is no file."""
+    and the project's files it can be, in the order TypeScript tries them: the file itself, the one it is built
+    from, `<module>.<ext>`, then `<module>/index.<ext>`. A module that resolves to no file, or an alias or a
+    path with no document to resolve it from, is no file."""
     if not from_path or module.startswith(_ALIAS_PREFIXES):
         return module, ()
     resolved = resolve_path(from_path, module)
@@ -423,57 +434,9 @@ def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, t
     wanted = [resolved, *(stem + e for e in _BUILT_FROM.get(ext, ())), *(resolved + e for e in _MODULE_SUFFIXES),
               *(f"{resolved}/index{e}" for e in _MODULE_SUFFIXES)]
     # Only a JavaScript or TypeScript file exports a JavaScript import's name: `./other.py` is no module.
-    return resolved, tuple((p, nid) for want in wanted if posixpath.splitext(want)[1] in _MODULE_SUFFIXES
-                           for p, _label, nid in paths.get(proj, {}).get(posixpath.basename(want), []) if p == want)
-
-
-@dataclass(frozen=True)
-class _JsModule:
-    """What the graph keeps of a JavaScript or TypeScript module besides the symbols it defines: the names of
-    its other values (`export const LIMIT = 5` is no node), and the ids of the modules it re-exports from
-    (`export * from "./a"`, `export { a } from "./a"`) and of those it only imports from. The names it
-    re-exports are not kept."""
-
-    path: str
-    values: frozenset[str]
-    passes_on: tuple[str, ...]
-    imports: tuple[str, ...]
-
-
-def _js_modules(writer: GraphWriter, refs: dict[tuple[str, bool], _Ref]) -> dict[str, _JsModule]:
-    """By id, the modules the documents' JavaScript imports name, those they re-export from, directly or through
-    another, and those the first ones import from."""
-
-    def read(ids: set[str]) -> dict[str, _JsModule]:
-        rows: dict[str, tuple[str, list[str], set[str], set[str]]] = {}
-        for nid, path, values, kind, target in ro_rows_chunked(
-                writer, f"MATCH (m:{SHARED_NODE_LABEL}) WHERE m.id IN $ids OPTIONAL MATCH (m)-[r:IMPORTS]->(t) "
-                "RETURN m.id, m.path, m._value_names, r.kind, t.id", {"ids": sorted(ids)}, "ids") if ids else ():
-            row = rows.setdefault(str(nid), (str(path or ""), values or [], set(), set()))
-            if target is not None:
-                row[2 if kind == "reexport" else 3].add(str(target))
-        return {nid: _JsModule(path, frozenset(values), tuple(sorted(passes_on)), tuple(sorted(imports)))
-                for nid, (path, values, passes_on, imports) in rows.items()}
-
-    named = {nid for ref in refs.values() for _path, nid in ref.module_files or ()}
-    out = read(named)
-    beside = {nid for module in out.values() for nid in module.imports}
-    seen = set(named)
-    while todo := {nid for module in out.values() for nid in module.passes_on} - seen:
-        seen |= todo
-        out.update(read(todo))
-    return {**read(beside - seen), **out}
-
-
-def _passed_on(start: str, modules: dict[str, _JsModule]) -> set[str]:
-    """The files of the modules the one with that id re-exports from, directly or through another."""
-    seen, queue = {start}, [start]
-    while queue:
-        module = modules.get(queue.pop())
-        new = set(module.passes_on) - seen if module else set()
-        seen |= new
-        queue += new
-    return {modules[nid].path for nid in seen - {start} if nid in modules}
+    return resolved, tuple(dict.fromkeys(
+        p for want in wanted if posixpath.splitext(want)[1] in _MODULE_SUFFIXES
+        for p, _label, _nid in paths.get(proj, {}).get(posixpath.basename(want), []) if p == want))
 
 
 def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
@@ -700,13 +663,13 @@ def _container_ids(refs, symbols) -> list[str]:
 
 
 def _reconcile(refs: dict[tuple[str, bool], _Ref], symbols, containers: Containers, files: dict[str, str],
-               js: dict[str, _JsModule], found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> _Unresolved:
+               found: list[tuple[int, GraphEdge]], outcome: dict[str, int]) -> _Unresolved:
     """Link each name the documents write to the symbols it matches, adding the edges to `found` and the
     counts to `outcome`; return the names that link to no symbol."""
     all_kinds = _all_kinds()
     unresolved: _Unresolved = {}
     for pid, ref in refs.items():  # pid: the name's key (its placeholder id, and whether an import writes it)
-        pool, how = _candidates(ref, symbols, containers, files, js)
+        pool, how = _candidates(ref, symbols, containers, files)
         symbols_of, keys = symbol_keys(pool, containers)
         distinct = len(keys)
         if not distinct and "." not in ref.name and ref.module_files is None and (named := _named(ref, symbols)):
@@ -714,8 +677,11 @@ def _reconcile(refs: dict[tuple[str, bool], _Ref], symbols, containers: Containe
             # mention isn't stale -- held back like the other bare kinds, never `not_found`.
             unresolved[pid] = (ref, len({c.id for c in named}), True)
             continue
-        if not distinct and (_python_constant(ref, symbols) or _may_export(ref, symbols, files, js)):
-            unresolved[pid] = (ref, 0, True)  # no node, but no sign that the code lacks it either
+        if not distinct and (ref.module_files or _python_constant(ref, symbols)):
+            # No sign that the code lacks it: a Python module's constant is no node, and a JavaScript module may
+            # export a constant, what it imports (`export { a as b } from "./a"`) or a symbol from a list
+            # (`export { Button }`), none of which the graph keeps.
+            unresolved[pid] = (ref, 0, True)
             continue
         if not 1 <= distinct <= MAX_LINKED_CANDIDATES:
             unresolved[pid] = (ref, distinct, False)
@@ -755,25 +721,7 @@ def _module_symbol_files(writer: GraphWriter, schema: Schema, symbols, refs) -> 
     return {nid: path for nid, path in files.items() if nid not in unexported}
 
 
-def _may_export(ref: _Ref, symbols, files: dict[str, str], js: dict[str, _JsModule]) -> bool:
-    """Whether the module a JavaScript import names may export the name, though no symbol of it or of a module it
-    re-exports from has it: it is one of the module's other values; the module re-exports, and the graph doesn't
-    keep under which names (`export { a as b } from "./a"`); or a module it imports from has it, and an `export`
-    of its own may pass it on."""
-    for _path, nid in ref.module_files or ():
-        module = js.get(nid)
-        if module is None:
-            continue
-        beside = [js[i] for i in module.imports if i in js]
-        if module.passes_on or any(ref.name in m.values for m in (module, *beside)):
-            return True
-        if {files.get(c.id) for c in _bare(_named(ref, symbols))} & {m.path for m in beside}:
-            return True
-    return False
-
-
-def _candidates(ref: _Ref, symbols, containers: Containers, files: dict[str, str],
-                js: dict[str, _JsModule]) -> tuple[list[Candidate], str]:
+def _candidates(ref: _Ref, symbols, containers: Containers, files: dict[str, str]) -> tuple[list[Candidate], str]:
     """The symbols of the placeholder's project its name could mean, and how they matched:
 
     - `Ledger.post`: the symbol whose qualified name or container chain ends with it (`name`); a member
@@ -784,16 +732,15 @@ def _candidates(ref: _Ref, symbols, containers: Containers, files: dict[str, str
     - An import whose module path matches nothing falls back to its last name, as a bare name would
       (`import`) -- only when its top module is the project's own (a re-export, `from pkg import Name`);
       an example's made-up module (`from example import app`) names nothing here.
-    - A JavaScript import names its symbol in the module it imports from, or in one that module re-exports
-      from, and no other (`import`): a module that is not in the project, or an alias, names nothing.
+    - A JavaScript import names its symbol in the module it imports from, and no other (`import`): a
+      module that is not in the project, or an alias, names nothing.
     - A bare name: any symbol of that name that is not a container or a member (`name`)."""
     parts = tuple(ref.name.split("."))
     found = _named(ref, symbols)
     bare = _bare(found)
     if ref.module_files is not None:
-        for there in itertools.chain(({path} for path, _nid in ref.module_files),
-                                     (_passed_on(nid, js) for _path, nid in ref.module_files)):
-            if exported := [c for c in bare if files.get(c.id) in there]:
+        for path in ref.module_files:
+            if exported := [c for c in bare if files.get(c.id) == path]:
                 return exported, "import"
         return [], "import"
     if len(parts) == 1:
@@ -1075,9 +1022,8 @@ def _docs_projects(writer: GraphWriter, state: str) -> dict[str, _Group]:
 
 def _affected(writer: GraphWriter, schema: Schema, proj: str, paths: set[str]) -> set[str]:
     """The documents and sections of `proj` that changed `paths` reach: one at a changed path; one whose
-    names look up a name a changed file now gives a symbol (`n:`); one whose names matched code in a
-    changed file (`f:`) or whose paths name one (`b:`); and one with a JavaScript import, when such a file
-    changed (_JS_KEY)."""
+    names look up a name a changed file now gives a symbol (`n:`); and one whose names matched code in a
+    changed file (`f:`), or whose paths (`b:`) or JavaScript imports (`m:`) name one."""
     if not paths:
         return set()
     prefix = f"{project_id(proj)}/doc/"
@@ -1085,7 +1031,7 @@ def _affected(writer: GraphWriter, schema: Schema, proj: str, paths: set[str]) -
     ordered = sorted(paths)
     keys = ({f"f:{p}" for p in ordered} | {f"b:{posixpath.basename(p)}" for p in ordered}
             | {f"n:{name.lower()}" for name in _defined_names(writer, schema, ordered)}
-            | {_JS_KEY for p in ordered if posixpath.splitext(p)[1] in _MODULE_SUFFIXES})
+            | {f"m:{_module_stem(p)}" for p in ordered if posixpath.splitext(p)[1] in _MODULE_SUFFIXES})
     for label in ("Document", "Section"):
         ids.update(str(r[0]) for r in ro_rows_chunked(
             writer, f"MATCH (d:{label}) WHERE d.path IN $paths AND d.id STARTS WITH $p RETURN d.id",

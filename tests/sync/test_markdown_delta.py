@@ -213,14 +213,14 @@ def test_the_stamp_and_the_saved_files_record_land_in_one_write(falkordb_connect
                 return out
             return call
 
-        for name in ("query", "ro_query", "merge_nodes", "merge_edges", "node_exists", "get_property"):
-            monkeypatch.setattr(GraphWriter, name, failing(name))
-        monkeypatch.setattr(git_sync, "sync_at", docs_sync)
         original = (repo.root / "docs" / "guide.md").read_text()
         repo.write({"docs/guide.md": "# Guide\n## Renamed\nText.\n"})  # saved, not committed
-        ingest_dir(GraphWriter(g), repo.root, "demo")
+        with monkeypatch.context() as patch:
+            for name in ("query", "ro_query", "merge_nodes", "merge_edges", "node_exists", "get_property"):
+                patch.setattr(GraphWriter, name, failing(name))
+            patch.setattr(git_sync, "sync_at", docs_sync)
+            ingest_dir(GraphWriter(g), repo.root, "demo")
         assert state["down"]  # the stamp was written, then the database went down
-        monkeypatch.undo()
         repo.write({"docs/guide.md": original})  # reverted: the committed text again
         ingest_dir(GraphWriter(g), repo.root, "demo")
         ingest_dir(GraphWriter(full), repo.root, "demo")
@@ -293,9 +293,9 @@ def test_the_stitch_equals_a_full_recompute_across_code_changes(falkordb_connect
 
 
 def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_connection, tmp_path, monkeypatch):
-    """The names held back or found through another module follow it: a module between a barrel and the symbol
-    goes and comes back, a module with only a constant is added, in TypeScript and in Python, and a name two
-    files share becomes one file's."""
+    """A name held back follows the module it is written with: an `index.ts` that re-exports goes, and comes back
+    defining the name; a module with only a constant is added, in TypeScript and in Python. And a name two files
+    share becomes one file's."""
     from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
 
     def example(line):
@@ -304,21 +304,21 @@ def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_co
     repo = GitRepo.init(tmp_path / "repo")
     refs = [repo.write({
         "src/a.ts": "export function runIt(): number {\n  return 1;\n}\n",
-        "src/mid.ts": "export * from './a';\n",
-        "src/index.ts": "export * from './mid';\n",
+        "src/index.ts": "export * from './a';\n",
         "app/__init__.py": "",
         "app/core.py": "MAX_N = 3\n\n\ndef settle_it():\n    return 1\n",
         "app/other.py": "def settle_it():\n    return 2\n",
         "docs/barrel.md": example("import { runIt } from '../src';"),
+        "docs/built.md": example("import { runIt } from '../src/index.js';"),
         "docs/late.md": example("import { LIMIT } from '../src/late';"),
         "docs/names.md": "`app.core.MAX_N` and `app.late.MAX_M`.\n",
         "docs/shared.md": "Call `settle_it()`.\n",
     }).commit("base")]
-    refs.append(repo.rm("src/mid.ts").rm("app/other.py").commit("the module between goes, and one settle_it"))
+    refs.append(repo.rm("src/index.ts").rm("app/other.py").commit("the re-exporting module goes, and one settle_it"))
     refs.append(repo.write({"src/late.ts": "export const LIMIT = 5;\n", "app/late.py": "MAX_M = 1\n"}).commit(
         "a module with only a constant, in each language"))
-    refs.append(repo.write({"src/mid.ts": "export { runIt as go } from './a';\n"}).rm("app/core.py").commit(
-        "the module between comes back, and the constant's goes"))
+    refs.append(repo.write({"src/index.ts": "export function runIt(): number {\n  return 2;\n}\n"}).rm(
+        "app/core.py").commit("index.ts comes back with the name, and the constant's module goes"))
     marks = {}
 
     def check(graph, ref):
@@ -328,8 +328,8 @@ def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_co
                     label="held back", check_hop=check)
     assert [marks[ref] for ref in refs] == [
         ["LIMIT", "app.late.MAX_M"],
-        ["LIMIT", "app.late.MAX_M", "runIt"],
-        ["runIt"],
+        ["LIMIT", "app.late.MAX_M", "runIt", "runIt"],
+        ["runIt", "runIt"],
         ["app.core.MAX_N", "settle_it"],
     ]
     monkeypatch.setenv(ALL_LINKS_ENV, "all")  # `settle_it` links: its count goes with the second file

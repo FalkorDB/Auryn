@@ -82,17 +82,17 @@ Matching rules:
   module or an unexported constant has is held back (`kind_off`), not `not_found`: the code exists.
 - The Python and TypeScript ingestors make no node of a module's constant, so nothing links to one. A
   name in capitals (or `__version__`) under a Python module of the project (`app.core.MAX_RETRIES`,
-  `from app.core import MAX_RETRIES`), or one imported from a JS/TS module that has a value of that
-  name, is held back too.
+  `from app.core import MAX_RETRIES`) is held back too.
 - An import matches by its full path. When that names nothing and its top module is one of the
   project's own packages, it falls back to its last name, but only to a symbol inside the module it
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
   elsewhere in the project, and `from typing import get_origin` never finds the project's own
   `get_origin` just because the project also has a `typing` module.
-- A JS/TS import names its symbol in the module it imports from, found as TypeScript finds it
-  (`./store.js` is `store.ts`, `./ui` may be `ui/index.ts`), or in one that module re-exports from.
-  The graph keeps which modules a module re-exports from, not the names, so a name a re-exporting
-  module seems to lack is held back, not `not_found`.
+- A JS/TS import links to the symbol its module defines and exports in one statement. The module is
+  found as TypeScript finds it (`./store.js` is `store.ts`, `./ui` may be `ui/index.ts`). The graph
+  doesn't keep the rest of what a module exports (constants, `export { Button }`, re-exports, CommonJS),
+  so any other name is held back, a removed one included. Only an import from a module that isn't there
+  is `not_found`.
 - A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line. A range
   (`#L40-L52`) mentions the innermost symbol holding all of it, or the file when no one symbol does.
   The line of a macro, a constant or a field mentions that one where the graph has its lines and its
@@ -151,8 +151,8 @@ is set: a later sync without it leaves them out again.
   writes. The docs step records every path a sync changed, code too, on the docs `Project`. The
   stitch then reads the changed docs, plus the docs whose list holds a changed file, a changed file's
   name, or a name a changed file now defines, the packages it is in included. So a symbol added, removed
-  or renamed re-reads only the docs that name it or code beside it. A doc with a JS/TS import from a relative
-  path is read again when any JS/TS file changes: a module in between can decide what the import names.
+  or renamed re-reads only the docs that name it or code beside it. The list also holds the modules a doc's
+  JS/TS imports name, so a doc is read again when such a module comes, goes or changes.
 - It reads every doc again when the changed paths aren't known (a first sync, a full docs pass) or are
   more than 1,000, when a language was added (no path changes) or its sync didn't finish (its code may be
   anywhere), or when `AURYN_DOC_LINKS` or the stitch's own rules changed.
@@ -200,9 +200,9 @@ No new tool. With main's tool set:
   of four or more nested packages one commit opens, in Kotlin, C# and PHP: the walk up from a symbol
   takes three levels.
 - A doc that still names a renamed symbol keeps a `not_found` placeholder: stale docs become
-  visible. Some marks are wrong: a bare constant of a Python or TypeScript module (`MAX_RETRIES` alone, with
-  no module to tell it by) and a Python module's variable in lower case (`from app.main import app`) are
-  marked too, as those ingestors record neither.
+  visible. Some marks are wrong, as the Python and TypeScript ingestors make no node of a module's value: a
+  bare constant (`MAX_RETRIES` alone, with no module to tell it by), and an import of any Python value not
+  written in capitals (`from app.main import app`, `Base = declarative_base()`).
 - Projects in a shared graph may be named under one another (`app`, `app/library`), with one limit: a
   project named `app/doc` can't share a graph with `app`. Both own the ids under `docs://app/doc/`, so
   a full ingest of `app/doc` removes the docs of `app`. The same holds for code on main (`app/module`

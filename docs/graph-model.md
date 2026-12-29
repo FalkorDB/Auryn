@@ -338,7 +338,7 @@ number of `candidates`; `placeholder` on an edge to a `CodeRef`). The `docs` sti
 code and placeholders (`provenance: docs-stitch`); the ingestor owns the links between docs.
 A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`, `reason: not_found`) is a name the docs
 write as code that the code does not define: a possible stale doc. It links by itself when the code
-appears. A name held back by default (a bare name or one several symbols share, which link only with
-`AURYN_DOC_LINKS=all`, set for every sync), a constant written with its Python or JS/TS module, a
-library's name and a name more than 20 symbols share link to nothing and leave no node; the stitch log
-counts them.
+appears. These link to nothing and leave no node; the stitch log counts them: a name held back by default (a
+bare name or one several symbols share, which link only with `AURYN_DOC_LINKS=all`, set for every sync), a
+constant written with its Python module, a name imported from a JS/TS module that doesn't define and export it
+in one statement, a library's name, and a name more than 20 symbols share.

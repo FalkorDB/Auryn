@@ -135,8 +135,8 @@ def _slug(text: str) -> str:
 def _front_matter(lines: list[str]) -> tuple[int, str]:
     """The index of the first line after the front matter, and its `title:`; 0 and "" when there is none.
     A block is front matter only when it reads as YAML keys: a document may open with a `---` thematic
-    break and a section, which the Markdown parser reads. After a blank line a `# ...` line is that
-    section's heading, not a YAML comment; keys alone are still front matter there, as Hugo reads them."""
+    break and a section, which the Markdown parser reads. When a blank line and then a `# ...` line come first,
+    that is the section's heading, not a YAML comment; keys there are still front matter, as Hugo reads them."""
     if not lines or lines[0].strip() != "---":
         return 0, ""
     for j in range(1, len(lines)):
@@ -145,7 +145,7 @@ def _front_matter(lines: list[str]) -> tuple[int, str]:
             if body and not (any(_YAML_KEY.match(line) for line in body)
                              and all(_YAML_KEY.match(line) or _YAML_LINE.match(line) for line in body)):
                 return 0, ""
-            if not lines[1].strip() and any(_ATX_HEADING.match(line) for line in body):
+            if body and not lines[1].strip() and _ATX_HEADING.match(body[0]):
                 return 0, ""
             return j + 1, _title(lines[1:j])
     return 0, ""  # an unclosed `---` is a thematic break, not front matter
