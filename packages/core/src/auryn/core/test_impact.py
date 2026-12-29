@@ -6862,6 +6862,75 @@ def drop_deleted_tests(sel: Selection, changed_paths: Iterable[str], source_root
     return sel
 
 
+# what may bind names at run time; `monkeypatch.setattr(...)` (pytest's fixture, in a test's body)
+# binds none of the module's -- unless the module makes a MonkeyPatch of its own
+_BINDS_DYNAMICALLY = re.compile(r"\b(globals|exec|locals|vars)\s*\(|(?<!\bmonkeypatch\.)\bsetattr\s*\(|__getattr__|__dict__"
+                                r"|\bMonkeyPatch\b")
+
+
+def _is_folder(source_root, path: str) -> bool | None:
+    """Whether `path` is a folder of the new side (a Go id's package): a checkout's, on disk; a
+    commit's, by the files its reader lists (`files`, cli's `read`); None when it can't tell."""
+    if not callable(source_root):
+        return os.path.isdir(os.path.join(source_root, path))
+    files = getattr(source_root, "files", None)
+    if files is None:
+        return None
+    if not hasattr(source_root, "_folders"):  # listed once, only when an id's file is missing
+        source_root._folders = {".", *(d for f in files() for d in _parents(f))}  # (a root Go package: `.`)
+    return path in source_root._folders
+
+
+def _parents(path: str) -> list[str]:
+    out = []
+    while "/" in path:
+        path = path.rsplit("/", 1)[0]
+        out.append(path)
+    return out
+
+
+def drop_removed_tests(sel: Selection, source_root) -> Selection:
+    """The last word on the selection, after every rule has added its tests (always-run, unrecorded
+    children, a failed last run, a lost test, ...): an id reported removed (`removed_tests`, by id,
+    without its case, or by its file) that the new side (`source_root`) plainly doesn't have is not
+    passed on -- the runner would refuse it (`pytest <id>`: "not found"). Checked against the new
+    side, not the report: a test removed earlier and since restored still runs. Its file gone (no
+    folder of that name either), in any language; a Python test, also as `drop_deleted_tests`
+    reads its file -- one using the `monkeypatch` fixture's `setattr` included, which binds none of
+    the module's names. Whatever it can't rule out (inherited, imported, bound at run time, a file that doesn't
+    parse) stays."""
+    removed = sel.removed_tests
+    if not removed or source_root is None:
+        return sel
+    hit = [r for r in sel.tests
+           if r in removed or _PARAMS.sub("", r) in removed or r.split("::", 1)[0] in removed]
+    if not hit:
+        return sel
+    import ast
+
+    scopes: dict[str, object] = {}
+    for rid in hit:
+        path, _, rest = rid.partition("::")
+        if rid not in sel.tests:
+            continue
+        if path not in scopes:
+            text = _read(source_root, path)
+            # missing, and no folder either (a Go id names its package's): gone
+            scopes[path] = False if text is None and _is_folder(source_root, path) is False else None
+            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(text):
+                try:
+                    scopes[path] = _python_module_scope(ast.parse(text))
+                except (SyntaxError, ValueError, RecursionError):
+                    pass
+        scope = scopes[path]
+        parts = _PARAMS.sub("", rest).split("::") if rest else []
+        if scope is False or (isinstance(scope, dict) and parts and all(p.isidentifier() for p in parts)
+                              and not _python_test_exists(scope, parts)):
+            del sel.tests[rid]
+            sel.measured_cases.pop(rid, None)
+    return sel
+
+
 def _python_test_ids(scope, prefix: str) -> list[str]:
     """Every `test*` function a module's (or class's) names define, by its full id (`prefix::Class::
     test_x`), whether pytest would collect it or not: what the graph doesn't know is new."""

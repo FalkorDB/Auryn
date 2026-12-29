@@ -2408,6 +2408,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not sel.run_all:  # a test the change deleted: the runner would refuse its id
         test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
                                        known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
+        # whatever rule selected it: no test the new side no longer has (#1361's "not found")
+        test_impact.drop_removed_tests(sel, read(new_rev) if new_rev is not None else str(root))
     sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))

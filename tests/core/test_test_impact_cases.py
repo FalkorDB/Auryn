@@ -681,6 +681,81 @@ def test_a_test_deleted_or_renamed_in_the_change_is_not_selected(graph, tmp_path
     _run_ids(root, sorted(synced["tests"]))
 
 
+def test_a_test_deleted_since_the_recording_is_never_selected_by_any_rule(graph, tmp_path, monkeypatch):
+    """#1361: a test deleted after the recording is reported removed -- and no rule may select it
+    anyway: not "starts processes whose coverage wasn't recorded", not an `always` pattern. Its
+    file binds names in a way the deleted-test reader can't follow (`monkeypatch.setattr`), so only
+    the final check stops it. Restored, it runs again."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch)
+    test_impact._update_project_tests(graph, None, "_unrecorded_children", [T + "test_plain"], [])
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text('[pytest]\nalways = ["tests/test_models.py::test_plain"]\n')
+    _commit(repo, "always")
+    text = (root / "tests" / "test_models.py").read_text()
+    gone = _edit(root, repo, "tests/test_models.py", 'def test_plain():\n    assert run("a", 0) == 1\n',
+                 'def test_env(monkeypatch):\n    monkeypatch.setattr("os.sep", "/")\n')
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    _edit(root, repo, "pkg/models/m_b.py", "act(x) + 2", "act(x) + 20")
+    for since, extra in ((base, ()), (gone, ("--own-changes",))):  # from the recording; the PR's own
+        sel = _tests_for(monkeypatch, graph, root, since, *extra)
+        assert T + "test_plain" in sel["removed_tests"] and T + "test_plain" not in sel["tests"], (extra, sel)
+        _run_ids(root, sorted(sel["tests"]))
+    # restored: it runs (the graph still marks it removed until the next recording)
+    (root / "tests" / "test_models.py").write_text(text)
+    _commit(repo, "restore")
+    assert T + "test_plain" in _tests_for(monkeypatch, graph, root, base)["tests"]
+
+
+def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path):
+    """Reported removed, yet maybe there: inherited or imported, bound at run time, a Go package
+    folder with a dot in its name, another language's file that's still there. Plainly gone: its file,
+    or its class in a file whose only dynamic-looking call is `monkeypatch.setattr`."""
+    files = {
+        "tests/test_kid.py": "from tests.base import Base\n\n\nclass TestKid(Base):\n    pass\n",
+        "tests/test_dyn.py": "for n in 'ab':\n    globals()[f'test_{n}'] = lambda: None\n",
+        "tests/test_mp.py": "class TestNew:\n    def test_live(self, monkeypatch):\n"
+                            "        monkeypatch.setattr('os.sep', '/')\n",
+        "pkg/v1.2/x_test.go": "package v\n",
+        "pkg/api.rs/y_test.go": "package api\n",
+        "pkg/api.py/z_test.go": "package api\n",
+        "root_test.go": "package main\n",
+        "tests/test_broken.py": "def test_x(:\n",
+        "tests/test_own_mp.py": "import sys\n\nimport pytest\n\nmp = pytest.MonkeyPatch()\n"
+                                "mp.setattr(sys.modules[__name__], 'test_live', lambda: None, raising=False)\n",
+        "tests/test_built.py": "import builtins\n\n\nclass TestLive:\n    pass\n\n\n"
+                               "builtins.setattr(TestLive, 'test_x', lambda self: None)\n",
+        "src/test/java/FooTest.java": "class FooTest {}\n",
+    }
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    kept = ["tests/test_kid.py::TestKid::test_inherited", "tests/test_dyn.py::test_a", "tests/test_mp.py::TestNew::test_live",
+            "pkg/v1.2::TestLive", "pkg/api.rs::TestLive", "pkg/api.py::TestLive", ".::TestLive",
+            "tests/test_built.py::TestLive::test_x", "tests/test_own_mp.py::test_live", "tests/test_broken.py::test_y",
+            "src/test/java/FooTest.java::FooTest::testGone"]
+    gone = ["tests/test_mp.py::TestOld::test_live", "tests/test_gone.py::test_x", "src/test/java/BarTest.java::BarTest::t",
+            "tests/flow/check.sql", "tests/unit/a.dart"]
+    sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},
+                                removed_tests={r: [] for r in kept + gone})
+    test_impact.drop_removed_tests(sel, str(tmp_path))
+    assert sorted(sel.tests) == sorted(kept)
+    # read from a commit (a reader listing its files), as tests-for --head reads the new side
+
+    def at(path):
+        f = tmp_path / path
+        return f.read_text() if f.is_file() else None
+    at.files = lambda: [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()]
+    sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},
+                                removed_tests={r: [] for r in kept + gone})
+    test_impact.drop_removed_tests(sel, at)
+    assert sorted(sel.tests) == sorted(kept)
+    # a reader that can't list its files can't tell a folder from a missing file: a missing path stays
+    del at.files
+    sel = test_impact.Selection(tests={r: ["always runs"] for r in gone}, removed_tests={r: [] for r in gone})
+    test_impact.drop_removed_tests(sel, at)
+    assert sorted(sel.tests) == sorted(gone[1:])  # (its class gone from a file that's there: still dropped)
+
+
 def test_a_deleted_parameter_case_is_not_selected(graph, tmp_path, monkeypatch):
     """A case selected by its id (it failed last run) that the runner no longer has (removing a
     case from its parameter list edits what every case runs, which selects the test whole; a
