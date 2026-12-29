@@ -249,6 +249,14 @@ def _queries(server_factory, client, graph_name: str, ids: list[str]) -> int:
     return asyncio.run(run())
 
 
+def _room_for_names() -> list[str]:
+    """Python keeps the names in the code it loads in one table for the whole process, and doubles it when it
+    is full: 2 MB at once, in whichever stage adds the name that fills it. A change that loads a few more names
+    moves that to an earlier stage, which then reads as a regression. So fill it before the first stage, far
+    enough that no run doubles it again; it stays that large while these names are alive."""
+    return [sys.intern(f"bench name {i}") for i in range(360_000)]
+
+
 def main() -> None:
     mode, corpus_src, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
     # "native" runs every stage; "native:<stage>" / "cachegrind:<stage>" run one stage (from the
@@ -316,6 +324,7 @@ def main() -> None:
     deep_graph = client.select_graph("bench_deep")
     deep_writer = GraphWriter(deep_graph)
     meter = _DbMeter(graph) if kind == "native" else None
+    names = _room_for_names() if meter else []  # noqa: F841 -- held to the end of the run
 
     def ingest(path: pathlib.Path = corpus, project: str = "bench", deep: str = "off", into=writer) -> None:
         report = ingest_directory(into, str(path), project_name=project, deep=deep, embed="off",
