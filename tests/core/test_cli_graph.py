@@ -393,6 +393,130 @@ def test_tests_for_a_function_a_sync_removed_since_the_coverage(monkeypatch, gra
     assert not graph.ro_query("MATCH (t:Entity) WHERE t._gone_ran IS NOT NULL RETURN t.id").result_set
 
 
+@pytest.mark.parametrize("synced", ["commit", "edit"])
+def test_tests_for_a_class_renamed_in_a_hunk_with_a_new_function(monkeypatch, graph, tmp_path, synced):
+    """C is renamed K, its methods' lines unchanged, and git puts the new header in one hunk with a
+    new function above it (#1369): the hunk touches a function, but C's header is code outside
+    every function, and test_c, which calls C().m, still runs once the graph is synced to it."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    (root / "lib.py").write_text("def a(x):\n    y = x + 0\n    return y\n\n\n"
+                                 "class C:\n    def m(self, x):\n        y = x + 1\n        return y\n")
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\ndef test_a():\n    assert a(0) == 0\n\n\n"
+                                                "def test_c():\n    assert C().m(0) == 1\n")
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a": {"lib.py": {2, 3}},
+                                        "tests/test_lib.py::test_c": {"lib.py": {8, 9}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    text = (root / "lib.py").read_text()
+    (root / "lib.py").write_text(text.replace("class C:\n", "def new(x):\n    return x\n\n\nclass K:\n"))
+    if synced == "commit":
+        _commit_all(repo, "rename C, add new")
+    _sync(graph, root)
+    assert "c" in _tests_for(root)[0]
+
+
+@pytest.mark.parametrize("synced", [False, True])
+def test_tests_for_a_class_header_a_deletion_removed(monkeypatch, graph, tmp_path, synced):
+    """A.n, B's header and B.m are deleted: B.n's lines stay, unchanged, now A's (#1373). The hunk
+    removing them touches functions, but B's header was code outside every function, and test_b_n,
+    which calls B().n, still runs, with the graph synced to the edit or not."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    methods = "    def m(self, x):\n        y = x + {}\n        return y\n\n    def n(self, x):\n        return x{}\n"
+    (root / "lib.py").write_text("class A:\n" + methods.format(1, " + 1") + "\n\nclass B:\n" + methods.format(2, ""))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n" + "".join(
+        f"\n\ndef test_{c.lower()}_{m}():\n    assert {c}().{m}(0) is not None\n" for c in "AB" for m in "mn"))
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_a_m": {"lib.py": {3, 4}},
+                                        "tests/test_lib.py::test_a_n": {"lib.py": {7}},
+                                        "tests/test_lib.py::test_b_m": {"lib.py": {12, 13}},
+                                        "tests/test_lib.py::test_b_n": {"lib.py": {16}}}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text("class A:\n" + methods.format(1, ""))  # A.m, then B.n
+    if synced:
+        _sync(graph, root)
+    assert {"b_m", "b_n"} <= {t.split("::")[-1][5:] for t in _tests_for(root)[1]["tests"]}
+
+
+def _imports_recorded(graph, tmp_path, monkeypatch, top):
+    """lib.py imports `top`; a reads sep, b reads p, c and d neither; the coverage of each test is its function's body."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    bodies = [("a", "    return sep + x\n"), ("b", "    return p.join(x)\n"), ("c", "    return x\n"), ("d", "    return 2 * x\n")]
+    (root / "lib.py").write_text(top + "\n\n" + _lib(*bodies))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\n" + "\n\n".join(
+        f"def test_{n}():\n    assert {n}('') is not None\n" for n in "abcd"))
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    first = len(top.split("\n")) + 2  # the first def
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {first + 4 * i + 1}}
+                                         for i, n in enumerate("abcd")}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    return root, repo
+
+
+@pytest.mark.parametrize("synced", [False, True])
+@pytest.mark.parametrize("new_top, expected", [
+    ("from os import sep\nfrom posixpath import path as p", {"b", "c"}),  # p rebound: b reads it
+    ("from os import sep\nimport os.path as p", {"b", "c"}),
+    ("from os import sep", {"b", "c"}),  # p unbound: b fails
+    ("from os import sep, linesep\nfrom os import path as p", {"c"}),  # linesep: nothing reads it
+    ("from os import *\nfrom os import path as p", {"a", "b", "c", "d"}),  # a star import: anything
+])
+def test_tests_for_a_changed_import_selects_the_functions_reading_what_it_binds(
+        monkeypatch, graph, tmp_path, synced, new_top, expected):
+    """A changed import line, with c's body edited too: main dropped the import as one the
+    change to c needs, so b, which reads the name it rebinds, ran nothing. Now the functions reading
+    what it binds or unbinds changed; one reading none of it didn't, and a star import is anything."""
+    top = "from os import sep\nfrom os import path as p"
+    root, repo = _imports_recorded(graph, tmp_path, monkeypatch, top)
+    text = (root / "lib.py").read_text()
+    (root / "lib.py").write_text(text.replace(top, new_top).replace("    return x\n", "    return x + ''\n"))
+    if synced:
+        _commit_all(repo, "edit")
+        _sync(graph, root)
+    assert _tests_for(root)[0] == expected
+
+
+@pytest.mark.parametrize("synced", [False, True])
+@pytest.mark.parametrize("dec", ["@deco\n", "@deco(\n    1,\n)\n"])
+def test_tests_for_a_function_whose_decorator_a_moved_function_took(monkeypatch, graph, tmp_path, synced, dec):
+    """Decorated c moves from above b to between d's decorator and d, which loses it: git
+    keeps d's decorator (its last line, of a decorator over lines), now c's, and adds c's other
+    lines below it. No line of d changed, and c's header is as it was, but d's decorator is gone."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    top = "def deco(*a):\n    return a[0] if callable(a[0]) else lambda f: f\n\n\n"
+    c = dec + "def c(x):\n    return x + 2\n\n\n"
+    b, d = "def b(x):\n    return x + 1\n\n\n", "def d(x):\n    return x + 3\n"
+    (root / "lib.py").write_text(top + c + b + dec + d)
+    old = (root / "lib.py").read_text().split("\n")
+    body = {n: old.index(f"    return x + {k}") + 1 for n, k in (("b", 1), ("c", 2), ("d", 3))}
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n" + "".join(
+        f"\n\ndef test_{n}():\n    assert {n}(0)\n" for n in "bcd"))
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {k}} for n, k in body.items()},
+                                complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text(top + b + c + d)
+    if synced:
+        _commit_all(repo, "move c")
+        _sync(graph, root)
+    assert "d" in _tests_for(root)[0]
+
+
 def test_tests_for_a_function_whose_last_line_new_code_replaced(monkeypatch, graph, tmp_path):
     """b's `return y` gives way to a new function below it, with the graph synced to the edit: git
     keeps that line as the new function's, so no changed line is b's, yet b changed."""

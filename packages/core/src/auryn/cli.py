@@ -1954,6 +1954,21 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
     if tests_from is not None:
         with click.open_file(tests_from) as fh:
             tests = {line.strip() for line in fh if line.strip()}
+        # --since moves the coverage on only from the commit it was recorded at: with none known (a
+        # recording on uncommitted changes, or an Auryn before 1.15.3's of an untracked build file or
+        # a doctest) it never would, and every pull request would count no lag. Every test then, so
+        # the coverage is HEAD's again.
+        if since and not save_dir and not dry_run:
+            from auryn.core import test_impact
+
+            _, graph, proj = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
+            if test_impact.coverage_commit(graph, proj) is None:
+                of = f" of {', '.join(only)}" if only else ""  # some runners only: still no commit's after
+                click.echo(f"The coverage's commit is unknown: recording every test{of}, not only the "
+                           f"{len(tests)} the changes since {since[:12]} need"
+                           + (" (the other runners' coverage keeps it unknown)." if only else ", so it is HEAD's again."))
+                tests = since = None
+    if tests is not None:
         if not tests:
             click.echo("No tests to run: nothing to record.")
             if save_dir and not dry_run:  # a shard that lists nothing: the merge then unmarks no test
@@ -1985,7 +2000,8 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
         _save_recording(save_dir, res, root, found, only, clean, started_at, subset=tests is not None, since=since)
         return
     _, graph, project = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
-    _ingest_collected(graph, root, project, res, unmark=not only, whole_runners=not only, subset=tests is not None,
+    whole = {r.name for r in found} <= set(only) if only else True  # --runner naming every runner: all of them
+    _ingest_collected(graph, root, project, res, unmark=whole, whole_runners=whole, subset=tests is not None,
                       since=since, clean=clean, started_at=started_at)
 
 
@@ -2082,8 +2098,10 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
         warning = test_collect.unrecorded_warning(str(root), never, acked)
         if warning:
             click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
-    # the coverage is HEAD's only if every test it ran is in the graph, and the graph is at HEAD
-    whole = not rep.unresolved and not res.skipped
+    # the coverage is HEAD's only if every listed test ran, and the graph is at HEAD. A test it ran
+    # with no node in the graph (a doctest, a plugin's item) doesn't stop that: no coverage of its is
+    # stored, and it runs on every change (unknown_tests) until a recording finds its node.
+    whole = not res.skipped
     if complete:
         _advance_coverage_commit(graph, root, project, clean=clean and whole, head=started_at)
     elif since and whole_runners:
@@ -2112,9 +2130,33 @@ def _commit(root, ref) -> str | None:
     return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
 
 
+# Untracked files a build or a test run leaves that are no code nor configuration a run reads: the
+# metadata `pip install -e .` writes (`*.egg-info`), byte code, caches, build output, logs. Any other
+# untracked file (a module, a test, a `pytest.ini`) may change what the recording ran.
+_ARTIFACT_DIRS = re.compile(r"(?:^|/)(?:[^/]+\.(?:egg-info|dist-info)|\.eggs|__pycache__|\.pytest_cache|\.mypy_cache|"
+                            r"\.ruff_cache|\.tox|\.nox|build|dist|node_modules|target|obj)/")
+_ARTIFACT_FILES = re.compile(r"(?:\.py[cod]|\.log|(?:^|/)\.coverage(?:\.[^/]*)?)$")
+
+
 def _clean(root) -> bool:
-    """No uncommitted change, untracked files included (a test or fixture a run would read)."""
-    return _git(root, "status", "--porcelain") == ""
+    """No uncommitted change to a tracked file, and no untracked file a run may read: only build and
+    run artifacts (`_ARTIFACT_DIRS`, `_ARTIFACT_FILES`) may be untracked, such as the `*.egg-info`
+    that `pip install -e .` writes. Files git ignores never count."""
+    import subprocess
+
+    p = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
+                       capture_output=True)
+    if p.returncode != 0:
+        return False
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):  # (a name git leaves raw)
+        if not entry:
+            continue
+        if not entry.startswith("??"):  # a tracked file changed (a rename's second entry follows one)
+            return False
+        path = entry[3:]
+        if not (_ARTIFACT_DIRS.search(path) or _ARTIFACT_FILES.search(path)):
+            return False
+    return True
 
 
 def _graph_at(graph, project, head: str | None) -> bool:
@@ -2185,10 +2227,19 @@ def _advance_coverage_commit(graph, root, project, since=None, clean=None, head=
                    "With it (or --test-list), a parametrized pytest test only some cases of which ran "
                    "the changed code is selected by those cases (auryn_cases.txt lists the cases the "
                    "recording measured: the plugin runs the others too).")
+@click.option("--own-changes", "own_changes", is_flag=True, default=False,
+              help="With --base/--head or --merge-base, and coverage recorded at another commit than the "
+                   "base (the base branch moved on while it was being recorded): the change is base..head "
+                   "only. The base's own changes since the coverage were tested where they landed; of the "
+                   "tests they select, those whose changed code can reach this change's code run too "
+                   "(over CALLS, or by name), and their lockfiles and workflows never ask for every test. "
+                   "With no commit known for the coverage, every test runs (the lag is unknown). "
+                   "Default: the change counts from the coverage's commit, the base's changes with it.")
 @_project_option
 @_conn_options
 def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, merge_base, test_list,
-              test_list_format, with_known, pytest_plugin, project, host, port, username, password, ssl) -> None:
+              test_list_format, with_known, pytest_plugin, own_changes, project, host, port, username, password,
+              ssl) -> None:
     """The tests a change needs, from the COVERS edges `auryn coverage ingest` recorded and the call
     graph. Prints one test id per line (feed it to the test runner), or everything with --json.
 
@@ -2213,15 +2264,32 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         # change's base (a push still being recorded, a branch rebased onto newer commits), the
         # change since base misses what changed between the two: diff from the coverage's commit.
         covered_at = test_impact.coverage_commit(graph, project)
-        missing = None
-        if covered_at and covered_at != _commit(root, base or "HEAD"):
-            if _commit(root, covered_at):
+        missing = missing_entry = None
+        lag_from = None  # --own-changes: the coverage's commit, when it isn't the base
+        if own_changes and merge_base and not head:  # --merge-base diffs to HEAD
+            head = "HEAD"
+        if own_changes and not (base and head):
+            raise click.UsageError("--own-changes needs --base and --head (or --merge-base)")
+        if own_changes and not covered_at:
+            # no commit known for the coverage (a recording on uncommitted changes): the base may have
+            # moved on since it, by any number of tests that can reach this change. Not "no lag".
+            missing = ("the coverage's commit is unknown, so how far the base moved on since the recording "
+                       "is too (--own-changes)")
+            missing_entry = "(the coverage's commit unknown)"
+            click.echo(f"# {missing}: every test runs", err=True)
+        elif covered_at and covered_at != _commit(root, base or "HEAD"):
+            if own_changes and _commit(root, covered_at):
+                click.echo(f"# the coverage is of {covered_at[:12]}: the change is {base[:12]}..{head}, and of the "
+                           f"tests {base[:12]}'s changes since select, those that can reach it", err=True)
+                lag_from = covered_at
+            elif _commit(root, covered_at):
                 click.echo(f"# the coverage is of {covered_at[:12]}: diffing from there, not from "
                            f"{base or 'HEAD'}", err=True)
                 base = covered_at
             else:
                 missing = (f"the coverage is of commit {covered_at[:12]}, which this clone doesn't have "
                            f"(fetch it to select tests)")
+                missing_entry = f"(coverage commit {covered_at[:12]} not in this clone)"
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
@@ -2345,21 +2413,43 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # by parameter case only where the cases no recording measured will run too: named by the
     # runner's list, or kept by the selection plugin (auryn_cases.txt); else whole, as before
     by_case = bool(pytest_plugin) or any(i.split("::", 1)[0].endswith(".py") for i in listed or ())
+    # --own-changes, the coverage of another commit: code removed since then selects the tests that ran
+    # it only from the change's own files (what the base removed was tested there)
+    gone_in = _changed_files(root, old_rev, new_rev) if lag_from and not missing else None
     sel = test_impact.select_tests(graph, changed, source_root=read(new_rev) if new_rev is not None else str(root),
                                    test_list=listed, project=project, old_root=read(old_rev),
                                    declared_tests=declared, test_patterns=test_files, cases=by_case,
-                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged))
+                                   repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged),
+                                   gone_in=gone_in)
+    lag_kept = lag_dropped = None
+    if lag_from and not missing and not sel.run_all:
+        lag_kept, lag_dropped, lag_all, lag_cases = _lagging_tests(
+            root, graph, project, sel, diff, lag_from, old_rev, new_rev, read, listed, test_files, by_case)
+        for rid, whys in lag_kept.items():
+            sel.add([rid], f"{whys[0]} (since the coverage's commit, and it can reach this change)")
+        for rid, cases in lag_cases.items():  # (its cases the recording measured: the plugin keeps the others)
+            sel.measured_cases.setdefault(rid, cases)
+        sel.run_all += [f"{e} (since the coverage's commit, and it can reach this change)" for e in lag_all]
     if sel.stale_files:
         more = f" and {len(sel.stale_files) - 3} more" if len(sel.stale_files) > 3 else ""
         click.echo(_plain(f"# the graph isn't synced to {', '.join(sel.stale_files[:3])}{more}, nor is it known which version "
                           "it holds: all its code counts as changed (`auryn sync` first selects fewer)"), err=True)
-    if sel.run_all:
+    # the whole suite only for paths that aren't the project's code (a lockfile, a workflow): the
+    # selection is still completed as if they hadn't changed, for a recording that keeps the coverage
+    # of the tests it doesn't select (`run_all_code`, the GitHub Action's `full-recording: code`)
+    full_run = list(sel.run_all)
+    run_all_code = _run_all_code(graph, project, full_run, _submodules(root, new_rev) if full_run else frozenset())
+    if full_run and (run_all_code or config_error is not None):
         always, docs, test_files = [], [], []
+        if not run_all_code:  # its test config unreadable: no complete selection to keep coverage by
+            run_all_code = [f"({config_path} couldn't be read)"]
     elif config_error is not None:
         why = str(config_error)
         if "tests.toml" not in why:  # name the file: a decode or shape error doesn't
             why = f"{config_path}: {why}"
         raise click.ClickException(why) from config_error
+    if full_run and not run_all_code:
+        sel.run_all = []
     test_impact.add_always(graph, sel, always, listed, project)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
@@ -2368,10 +2458,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     if not sel.run_all:  # a test the change deleted: the runner would refuse its id
         test_impact.drop_deleted_tests(sel, changed, read(new_rev) if new_rev is not None else str(root),
                                        known=lambda: [r for tids in test_impact._marked(graph, project) for r in tids])
+        # whatever rule selected it: no test the new side no longer has (#1361's "not found")
+        test_impact.drop_removed_tests(sel, read(new_rev) if new_rev is not None else str(root))
+    sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
     if missing:
-        sel.run_all.append(f"(coverage commit {covered_at[:12]} not in this clone)")
+        sel.run_all.append(missing_entry)
     for rid, fns in sorted(sel.removed_tests.items()):
         click.echo(f"# removed test {rid} (ran {len(fns)} functions)", err=True)
     never = sorted(r for r, why in sel.tests.items() if test_impact.NEVER_LISTED in why)
@@ -2400,13 +2493,29 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 for rid in ids or ():  # what the runner runs of it: its measured cases, when selected by case
                     units[rid] = ([f"{rid}[{c}]" for c in kept] if by_case and kept and len(ids) == 1 else [rid])
         known = sum(len(u) for u in units.values())
-        selected = known if sel.run_all else len(_selected_units(sel.tests, units))
+        if sel.run_all:
+            selected = known
+        else:
+            # a test the graph doesn't know yet (new, or never recorded) is one more of the suite's:
+            # counted in both, so the selection is never more tests than the suite has
+            picked = _selected_units(sel.tests, units)
+            selected = len(picked)
+            known += len(picked - {u for us in units.values() for u in us})
         doc = {"tests": sel.tests, "run_all": sel.run_all, "uncovered": sel.uncovered,
                "known_tests": known, "selected_tests": selected,
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
+               "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
+                                             + [e for e in sel.run_all if e not in full_run]),
                "diffed_from": _commit(root, old_rev) if old_rev else None,
+               # the commit the coverage was recorded at; null: unknown
+               "coverage_commit": covered_at,
+               # --own-changes, the coverage of another commit: it, and the tests its changes since
+               # selected that were kept (they can reach this change) and left out
+               "coverage_commit_lag": ({"from": lag_from, "kept": len(lag_kept), "left_out": lag_dropped}
+                                       if lag_kept is not None else None),
                "changed": sel.changed, "unlisted_tests": sel.unlisted_tests,
                "removed_tests": sel.removed_tests, "not_listed": sel.not_listed,
                # test classes no runner of the last whole recording listed: selected on every change
@@ -2431,18 +2540,172 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise SystemExit(2)
 
 
+def _run_all_rest(rows, sel, listed, units: dict[str, list[str]], code: list[str]) -> dict | None:
+    """`tests-for --json`'s "run_all_rest": when every file needing the whole suite is no code
+    (`run_all_code` empty), the selection without them -- `selected_tests` counted as `known_tests`
+    is (each parameter case), the suite's `known_tests` with the new tests it selects, and its `time`
+    -- for a recording that keeps the other tests' coverage. None otherwise."""
+    if not sel.run_all or code:
+        return None
+    import dataclasses
+
+    rest = dataclasses.replace(sel, run_all=[])
+    picked = _selected_units(rest.tests, units)
+    known = sum(len(u) for u in units.values()) + len(picked - {u for us in units.values() for u in us})
+    return {"selected_tests": len(picked), "known_tests": known, "time": _selection_time(rows, rest, listed)}
+
+
+# files that change how a suite is run, built or deployed, not what a test's functions do: CI and
+# deployment configuration, lockfiles and requirements, plugin manifests. Not a package manifest
+# (pyproject.toml, package.json): its entry points, scripts and settings can change what runs
+_ENV_FOLDERS = (".github/", ".gitlab/", ".circleci/", ".buildkite/", ".claude-plugin/")
+_ENV_NAMES = re.compile(
+    r"^(\.gitlab-ci\.ya?ml|Jenkinsfile|azure-pipelines\.ya?ml|\.travis\.ya?ml|bitbucket-pipelines\.yml"
+    r"|\.?codecov\.ya?ml|\.pre-commit-config\.yaml|railway\.(json|toml)|vercel\.json|netlify\.toml|fly\.toml"
+    r"|Procfile|marketplace\.json|plugin\.json|go\.sum)$")
+
+
+_MANIFESTS = ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Gemfile", "composer.json", "setup.py",
+              "setup.cfg")
+
+
+def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bool:
+    """A path whose change alters how the suite runs (CI, deployment, dependencies), not which of the
+    project's functions a test runs. Never a package manifest, wherever it is, nor a submodule (its
+    code is outside the graph)."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    if name in _MANIFESTS or path in submodules:
+        return False
+    return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
+                                                                            "pnpm-lock.yaml"))
+
+
+def _submodules(root, rev) -> frozenset[str]:
+    """The submodule paths at `rev` (the index's when it is "" or None)."""
+    import subprocess
+
+    cmd = ["ls-tree", "-r", "-z", rev] if rev else ["ls-files", "-s", "-z"]
+    p = subprocess.run(["git", "-C", str(root), *cmd], capture_output=True)
+    out = set()
+    for entry in p.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        meta, _, path = entry.partition("\t")
+        if meta.startswith("160000"):
+            out.add(path)
+    return frozenset(out)
+
+
+def _dependency_file(path: str) -> bool:
+    """A dependency declaration or lockfile (`pyproject.toml`, `package.json`, `uv.lock`,
+    `requirements.txt`...)."""
+    from auryn.core import test_impact
+
+    name = path.rpartition("/")[2]
+    return (name in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod", "go.sum", "Gemfile", "composer.json",
+                     "yarn.lock", "package-lock.json", "pnpm-lock.yaml")
+            or bool(test_impact._DEPENDENCY_NAME.search(name)))
+
+
+def _run_all_code(graph, project, run_all: list[str], submodules: frozenset[str] = frozenset()) -> list[str]:
+    """`tests-for --json`'s "run_all_code": the entries of `run_all` that may change which functions a
+    test runs, and so its recorded coverage -- all but the files that only change how the suite runs
+    (`_environment_only`: a workflow, a lockfile, a manifest) and aren't code the graph holds. An
+    entry with a reason (`path (its code runs once per process)`) or no file (the coverage's commit
+    missing) counts as code; so does any other file (a data or configuration file the code may
+    read). A recording can keep the coverage of the tests the others don't otherwise select (the
+    GitHub Action's `full-recording: code`)."""
+    from auryn.core import test_impact
+
+    if not run_all:
+        return []
+    modules = test_impact.module_nodes(graph, project)
+    code = [e for e in run_all
+            if e.startswith("(") or " (" in e or e in modules or not _environment_only(e, submodules)]
+    deps = [e for e in run_all if e not in code and _dependency_file(e)]
+    if deps and any(test_impact.in_project(i, project) for (i,) in graph.ro_query(
+            "MATCH (n:Entity) WHERE n._order_dependent = true OR n._order_scope IS NOT NULL RETURN n.id").result_set):  # (every one: a shared
+        # graph's other projects may have many)
+        # dependencies, and code that runs once per process or is shared setup: its coverage names
+        # only the first test to reach it, whatever a dependency changes in it (a manifest or a requirements file may
+        # serve the whole repository, not only its folder)
+        code += deps
+    return [e for e in run_all if e in code]
+
+
+def _changed_files(root, a, b) -> set[str]:
+    """Every path a..b changes, on either side: deleted and renamed files too."""
+    import subprocess
+
+    p = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--no-renames", "-z", a, b], capture_output=True)
+    if p.returncode != 0:
+        raise click.ClickException(f"couldn't list the files changed in {a}..{b}")
+    # (a name git leaves raw, not UTF-8: as git_diff reads it)
+    return {f for f in p.stdout.decode("utf-8", "surrogateescape").split("\0") if f}
+
+
+def _lagging_tests(root, graph, project, sel, diff, lag_from, old_rev, new_rev, read, listed, test_files, by_case):
+    """`tests-for --own-changes`: the tests the base's changes since the coverage's commit select that
+    can reach the change's code (test_impact_lag), how many were left out, the base's whole-suite
+    causes that are code that can reach it, and the kept tests' measured cases."""
+    from auryn.core import impact as impact_mod
+    from auryn.core import test_impact, test_impact_lag
+
+    lag_diff = impact_mod.git_diff(str(root), lag_from, old_rev)
+    read_lag, read_base = read(lag_from), read(old_rev)
+    lag_changed = test_impact.code_changes(lag_diff, read_lag, read_base)
+    # a test file the base added that a runner's `tests` pattern declares (`tests/new.tcl`): a test,
+    # coverage or not, as for the change's own (see tests_for)
+    lag_new = impact_mod.git_new_paths(str(root), lag_from, old_rev) if test_files else []
+    lag_declared, _ = test_impact.declared_test_files(lag_new, test_files, listed)
+    lag_sel = test_impact.select_tests(graph, lag_changed, source_root=read_base, test_list=listed, project=project,
+                                       old_root=read_lag, declared_tests=lag_declared, test_patterns=test_files,
+                                       cases=by_case, repo=str(root),
+                                       sides=impact_mod.DiffSides(lag_diff, lag_from, old_rev, False),
+                                       gone_in=set())  # (what the base removed: no test of it runs there)
+    if test_files:
+        test_impact.add_test_files(graph, lag_sel, lag_new, test_files, project, listed)
+    own_files, lag_files = _changed_files(root, old_rev, new_rev), _changed_files(root, lag_from, old_rev)
+    # the graph's lines are the head's only when it is known to be synced to it (`ingest repo`; a
+    # directory's ingest records no commit: unknown, so not)
+    recorded = {sha for pid, sha in graph.ro_query("MATCH (p:Project) RETURN p.id, p.commit_sha").result_set
+                if test_impact.in_project(pid, project) and sha}
+
+    def synced_to(rev) -> bool:  # the graph is known to hold exactly this commit
+        sha = _commit(root, rev) if rev else None
+        return bool(sha) and recorded == {sha}
+
+    synced_to_head = synced_to(new_rev)
+    # what of the base's run_all is code (code that runs once per process): not a lockfile or workflow
+    modules = test_impact.module_nodes(graph, project)
+    lag_code = [e for e in lag_sel.run_all if " (" in e or e.split(" (", 1)[0] in modules
+                or not _environment_only(e)]  # (a data file the code reads: routes.json)
+    kept, left_out, run_all = test_impact_lag.lagging_tests(
+        graph, lag_sel, sel, test_impact.callable_spans(graph, project), own_files, lag_files, read_base,
+        read(new_rev) if synced_to_head else None, project,
+        test_impact_lag.removed_names(diff) | test_impact_lag.enclosing_names(diff, read(new_rev), read(old_rev)),
+        lag_diff, diff, read(new_rev), lag_code,
+        read(new_rev) if synced_to_head else read(lag_from) if synced_to(lag_from) else None)
+    bases = {test_impact._PARAMS.sub("", r) for r in kept}  # (cases are kept by their test's bare id)
+    cases = {rid: c for rid, c in lag_sel.measured_cases.items() if rid in kept or rid in bases}
+    return kept, left_out, run_all, cases
+
+
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
     """`tests-for --json`'s "selected_tests": what the selection runs, counted as `known_tests` is
     -- a test by its cases when selected by case, a file, class or folder by the known tests in
-    it -- each once. An id the graph doesn't know (a case, a new test) counts as itself."""
+    it -- each once. A case of a test counted whole counts as that test; an id the graph doesn't
+    know (a case no recording measured, a new test) counts as itself, and `known_tests` adds it."""
     from auryn.core import test_impact
 
     out: set[str] = set()
     for rid in selected:
         if rid in units:
             out.update(units[rid])
-        elif test_impact._PARAMS.sub("", rid) in units:  # a case
-            out.add(rid)
+        elif test_impact._PARAMS.sub("", rid) in units:  # a case: of a test counted whole, the test
+            whole = test_impact._PARAMS.sub("", rid)
+            out.add(whole if units[whole] == [whole] else rid)
         else:
             inside = [u for b, us in units.items() if b.startswith((rid + "::", rid + "/")) for u in us]
             out.update(inside or [rid])

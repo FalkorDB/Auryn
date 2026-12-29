@@ -253,13 +253,9 @@ def parse(path: str, text: str | None) -> LockGraph | None:
         return None
 
 
-def affected_workspaces(path: str, old: str | None, new: str | None) -> set[str] | None:
-    """The folders (relative to the lockfile's folder; "" its root) of the workspaces that reach,
-    on either side, an installed package whose identity or resolved dependencies changed -- or
-    whose own dependencies resolve differently. None: can't tell."""
-    a, b = parse(path, old), parse(path, new)
-    if a is None or b is None:
-        return None
+def _affected(a: LockGraph, b: LockGraph) -> set[str]:
+    """The nodes whose identity or resolved dependencies changed, and every node reaching one of
+    them through installed packages, on either side (workspaces included, not gone through)."""
     nodes = set(a.ident) | set(b.ident) | set(a.deps) | set(b.deps)
     changed = {n for n in nodes
                if a.ident.get(n) != b.ident.get(n) or a.deps.get(n, set()) != b.deps.get(n, set())}
@@ -278,5 +274,33 @@ def affected_workspaces(path: str, old: str | None, new: str | None) -> set[str]
                 seen.add(user)
                 if not user.startswith("ws:"):
                     todo.append(user)
+    return seen
+
+
+def affected_workspaces(path: str, old: str | None, new: str | None) -> set[str] | None:
+    """The folders (relative to the lockfile's folder; "" its root) of the workspaces that reach,
+    on either side, an installed package whose identity or resolved dependencies changed -- or
+    whose own dependencies resolve differently. None: can't tell."""
+    a, b = parse(path, old), parse(path, new)
+    if a is None or b is None:
+        return None
     folders = {**a.workspaces, **b.workspaces}
-    return {folders[n] for n in seen if n in folders}
+    return {folders[n] for n in _affected(a, b) if n in folders}
+
+
+def affected_dependencies(path: str, old: str | None, new: str | None) -> dict[str, set[str]] | None:
+    """For each affected workspace (as `affected_workspaces`), the names of its own dependencies
+    that moved: added, removed, resolving to another installed package (or workspace), or to one
+    whose identity or dependencies (at any depth) changed -- not a workspace whose own dependencies
+    did (its code is the repository's, its tests are found through coverage). None: can't tell."""
+    a, b = parse(path, old), parse(path, new)
+    if a is None or b is None:
+        return None
+    seen = _affected(a, b)
+    folders = {**a.workspaces, **b.workspaces}
+    out: dict[str, set[str]] = {}
+    for ws in seen & set(folders):
+        before, after = a.deps.get(ws, set()), b.deps.get(ws, set())
+        out[folders[ws]] = {name for name, _t in before ^ after} | {
+            name for name, t in before | after if t in seen and not t.startswith("ws:")}
+    return out

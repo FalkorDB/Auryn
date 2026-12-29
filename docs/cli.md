@@ -461,7 +461,11 @@ Runs the whole test suite with each test's coverage recorded apart, then ingests
 normally runs (its dependencies installed), on the commit the graph is at. Runners come from
 `.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
-`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+`go.mod`; each package's test binary built once, each test run alone; a test that starts its own
+test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
+in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
@@ -471,7 +475,22 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+`__tests__/`). A Jest run that records no coverage for any test file that passed stops the recording
+with an error. That is a setup where Jest's coverage doesn't reach the tests: a custom `runner`
+(`jest-light-runner` runs native ESM without Jest's instrumentation) or a `transform` that skips
+babel-jest. **Jest without its coverage:** record each test file under c8 (Node's own V8 coverage,
+written as LCOV) with a command runner:
+
+```toml
+[[runner]]
+name = "jest"
+kind = "command"
+list = "npx jest --listTests"            # absolute paths: read as repository-relative test files
+run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
+format = "lcov"
+```
+
+**Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
 the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
 engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
 test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
@@ -650,9 +669,24 @@ those of a test, or a plain module-level function, that a change only inserts in
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
 nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
 can't fail. The new test is selected), and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository; a Python file
-the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
-listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
+folder of a changed config/data file (every test for one at the top of the repository; a file the
+coverage measured that no test ran a line of is code no test runs, listed in `uncovered`, and selects
+only the tests that import it or whose files name it: a Python script nothing imports, or a file every
+test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has with every count 0. So
+does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
+a line under, instead of the folder above it. A changed constant there also selects the tests running
+code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
+which a test failed, was skipped or wrote no report, or one of only part of the suite or its runners,
+tells no file untested (pytest's coverage tells its own: the files of its `source` that no test ran a
+line of); a file no report has at all (not built with coverage) still widens to the folders above it.
+The coverage is that of the build and platform it was recorded on: code only another feature set or
+architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
+each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
+service's own config -- `.github/workflows/*.yml`, `.github/dependabot.yml`, `codecov.yml`,
+`.gitlab-ci.yml`, ... -- selects only the tests whose files, or the code they run, name it, even beside
+code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
+and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
+the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
@@ -665,7 +699,17 @@ for `test_x[1]`), with the time of all its cases. A test never timed is absent. 
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
-the empty output as "no tests". In a graph shared by several
+the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
+graph holds, a file with a reason (`uv.lock (its code runs once per process)`), a dependency
+file when any of the repository's code runs once per process or is shared setup, the coverage's commit
+missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
+read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
+(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), lockfiles and requirements files, plugin manifests
+(not a package manifest such as `pyproject.toml` or `package.json`: its entry points and settings
+can change what runs). When those are all there is, a coverage recording can keep the coverage of the tests they
+don't otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still
+the complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`
+and the suite's `known_tests`, counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
@@ -679,6 +723,21 @@ functions the graph has that no test runs is reported, with a note on stderr.
 
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
+
+The coverage is of the commit it was recorded at. When that isn't the base (the base branch moved on
+while its coverage was still being recorded), the change is counted from the coverage's commit by
+default, so the base branch's changes since count too: a lockfile or a workflow another pull request
+changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
+base..head. The base branch's changes since the coverage were tested where they landed; what they can
+still do is make the coverage say less than the code does (a function the base branch made call this
+change's code, a test it added). So of the tests they select, those run whose changed code can reach
+this change's code: over CALLS, from any distance (through the calls the base branch added too), or by
+name. By name means that the test's own code, or the lines the base branch changed for it, names
+something the change touches: a function or file it changes, deletes or renames, or a function that
+reaches its code and that no other function shares a name with. A test the change itself edits runs
+too, even when the graph doesn't know it yet, and so does a test whose reason names nothing it can be
+traced to. Code the base branch removed selects nothing: no test runs it there. `--json` reports it as `coverage_commit_lag`: the
+coverage's commit and how many of those tests were kept and left out.
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
