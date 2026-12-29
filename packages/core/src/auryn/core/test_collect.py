@@ -1147,10 +1147,23 @@ def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
 
 
 # pytest: one run, every test recorded apart (coverage.py dynamic contexts)
+_COLLECTED = re.compile(r"\b[1-9]\d*\s+tests?\s+collected\b|\bcollected\s+[1-9]\d*\s+items?\b|^\S[^:]*:\s*[1-9]\d*\s*$",
+                        re.M)
+
+
+def _collected_some(listing: str) -> bool:
+    """Whether a `--collect-only` run's output says it collected any test: its summary (`3 tests
+    collected`, `collected 3 items`) or a per-file count (`tests/test_x.py: 3`, at `-qq`)."""
+    return bool(_COLLECTED.search(listing))
+
+
 def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     cwd = os.path.join(repo_root, r.root)
     py = _tool(r, shutil.which("python") or shutil.which("python3") or sys.executable)
-    listing = py + ["-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider"]
+    # one `path::test` line per test, whatever verbosity the project's addopts or PYTEST_ADDOPTS ask
+    # for (both go before these arguments): a `-v` there prints a tree instead, a `-q` (pytest's own
+    # documented `-ra -q`) per-file counts -- the last --verbosity given wins
+    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1"]
     def run_cmd(junit):
         # --maxfail=0 (no limit) after the project's addopts: a `-x` / `--maxfail` there would stop
         # the run at the first failures, leaving the rest of the suite unrecorded
@@ -1173,6 +1186,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
         ids = test_impact.read_test_list(lst.stdout, cwd, "pytest")
+        # it found tests (its summary says how many; a hook may turn "none collected", 5, into 0) and
+        # named none: nothing would be recorded
+        if not ids and lst.returncode == 0 and _collected_some(lst.stdout):
+            raise ValueError("pytest --collect-only found tests but listed none as `path::test` lines (a plugin "
+                             f"changing its output?), so no test can be recorded: {_tail(lst.stdout + lst.stderr)}")
         listed = list(ids)  # the whole suite, whichever of it runs
         out.listed += [_prefix(r.root, i) for i in ids]
         if r.subset:  # the asked-for tests that pytest lists
