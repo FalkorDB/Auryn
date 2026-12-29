@@ -2732,8 +2732,8 @@ def _listed_or_unspoken(rid: str, listed: list[str] | None) -> bool:
     bare = test_impact._PARAMS.sub("", rid)
     if any(i == rid or test_impact._PARAMS.sub("", i) == bare for i in listed):
         return True
-    suffix = posixpath.splitext(rid.split("::", 1)[0])[1]
-    return not any(posixpath.splitext(i.split("::", 1)[0])[1] == suffix for i in listed)
+    lang = test_impact._lang(posixpath.splitext(rid.split("::", 1)[0])[1])  # (`.ts` speaks for `.tsx`)
+    return not any(test_impact._lang(posixpath.splitext(i.split("::", 1)[0])[1]) == lang for i in listed)
 
 
 def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case):

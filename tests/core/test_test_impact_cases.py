@@ -728,6 +728,8 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
         # code held as data (a string, a comment) binds nothing: its removed test is gone
         "tests/test_data.py": 'SRC = "def make(n):\\n    return globals()[n]()"\n# setattr(x, "test_old", f)\n\n\n'
                               "def test_new():\n    assert SRC\n",
+        # a form feed inside a string is no line break to the tokenizer: the code after it still counts
+        "tests/test_ff.py": 'X = "a\f"\nglobals()["test_live"] = lambda: None\nY = "' + "b" * 40 + '"\n',
     }
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -735,7 +737,7 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
     kept = ["tests/test_kid.py::TestKid::test_inherited", "tests/test_dyn.py::test_a", "tests/test_mp.py::TestNew::test_live",
             "pkg/v1.2::TestLive", "pkg/api.rs::TestLive", "pkg/api.py::TestLive", ".::TestLive",
             "tests/test_built.py::TestLive::test_x", "tests/test_own_mp.py::test_live", "tests/test_broken.py::test_y",
-            "src/test/java/FooTest.java::FooTest::testGone"]
+            "src/test/java/FooTest.java::FooTest::testGone", "tests/test_ff.py::test_live"]
     gone = ["tests/test_mp.py::TestOld::test_live", "tests/test_gone.py::test_x", "src/test/java/BarTest.java::BarTest::t",
             "tests/flow/check.sql", "tests/unit/a.dart", "tests/test_data.py::test_old"]
     sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},

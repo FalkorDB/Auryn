@@ -6922,7 +6922,7 @@ def _code_only(text: str) -> str:
     import tokenize
 
     blank = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
-    lines = text.splitlines(keepends=True)
+    lines = io.StringIO(text).readlines()  # the tokenizer's lines: not split at a form feed or U+2028
     try:
         toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in blank]
     except (tokenize.TokenError, SyntaxError):

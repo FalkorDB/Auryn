@@ -92,7 +92,7 @@ def test_behind_a_dispatch_the_base_restored_runs_the_test(graph, repo):
     head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
     _sync(graph, root)
     doc = _tests_for(root, base, head)
-    assert doc["run_all"] or "test_pay" in _names(doc), doc
+    assert not doc["run_all"] and "test_pay" in _names(doc), doc
     assert "test_h" not in _names(doc), doc
 
 
@@ -113,7 +113,7 @@ def test_behind_a_dispatch_runs_the_test_that_loaded_the_changed_file(graph, rep
     head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
     _sync(graph, root)
     doc = _tests_for(root, base, head)
-    assert doc["run_all"] or "test_pay" in _names(doc), doc
+    assert not doc["run_all"] and "test_pay" in _names(doc), doc
 
 
 def test_behind_with_covered_code_the_base_changes_still_select(graph, repo):
@@ -310,5 +310,6 @@ def test_a_listed_runner_takes_the_tests_it_lists_or_cant_speak_for():
     assert cli._listed_or_unspoken("tests/test_a.py::test_forward", listed)
     assert cli._listed_or_unspoken("tests/test_a.py::test_back[x]", listed)
     assert cli._listed_or_unspoken("pkg/foo_test.go::TestFoo", listed)
+    assert not cli._listed_or_unspoken("src/b.test.tsx", ["src/a.test.ts"])  # one language family
     assert not cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", listed)
     assert cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", None)
