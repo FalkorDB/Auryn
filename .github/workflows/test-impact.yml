@@ -151,7 +151,7 @@ jobs:
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.15.1  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.15.2  # bumped deliberately, with the plugin's pin
           # a push to main changing only CI, lockfiles or manifests (no code needing every test)
           # re-records the tests the rest of it selects; the scheduled run records every test
           full-recording: code
