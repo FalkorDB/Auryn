@@ -167,6 +167,10 @@ def _rel(path, roots: list[str]):
 
 def pytest_configure(config):
     _state.clear()  # (pytest.main() run again in one process: not the last session's selection)
+    if config.pluginmanager.hasplugin("xdist") and not config.pluginmanager.has_plugin("auryn_select_xdist"):
+        # (registered here, not defined at import: xdist's hook is unknown without xdist, and Auryn
+        # itself imports this module, where pytest isn't loaded)
+        config.pluginmanager.register(_XdistRelay(), "auryn_select_xdist")
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.environ.get(ENV) or os.path.join(here, TESTS_FILE)
     cases = os.environ.get(CASES_ENV) or os.path.join(here, CASES_FILE)
@@ -298,14 +302,12 @@ def _empty_files() -> list[str]:
     return sorted(_state.get("imported", set()) - _state.get("with_tests", set()))
 
 
-try:  # pytest-xdist: a worker's collection is its own; it tells the controller what it found
-    import pytest as _pytest
+class _XdistRelay:
+    """pytest-xdist's controller: a worker's collection is its own, and it tells the controller
+    the selected files it found holding no test (pytest_sessionfinish's workeroutput)."""
 
-    @_pytest.hookimpl(optionalhook=True)
-    def pytest_testnodedown(node, error):
+    def pytest_testnodedown(self, node, error):
         _state.setdefault("worker_empty", set()).update(getattr(node, "workeroutput", {}).get("auryn_empty", ()))
-except ImportError:  # (`python auryn_select.py --files`, outside pytest)
-    pass
 
 
 def pytest_sessionfinish(session, exitstatus):
