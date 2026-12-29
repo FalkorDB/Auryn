@@ -725,6 +725,9 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
         "tests/test_built.py": "import builtins\n\n\nclass TestLive:\n    pass\n\n\n"
                                "builtins.setattr(TestLive, 'test_x', lambda self: None)\n",
         "src/test/java/FooTest.java": "class FooTest {}\n",
+        # code held as data (a string, a comment) binds nothing: its removed test is gone
+        "tests/test_data.py": 'SRC = "def make(n):\\n    return globals()[n]()"\n# setattr(x, "test_old", f)\n\n\n'
+                              "def test_new():\n    assert SRC\n",
     }
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -734,7 +737,7 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
             "tests/test_built.py::TestLive::test_x", "tests/test_own_mp.py::test_live", "tests/test_broken.py::test_y",
             "src/test/java/FooTest.java::FooTest::testGone"]
     gone = ["tests/test_mp.py::TestOld::test_live", "tests/test_gone.py::test_x", "src/test/java/BarTest.java::BarTest::t",
-            "tests/flow/check.sql", "tests/unit/a.dart"]
+            "tests/flow/check.sql", "tests/unit/a.dart", "tests/test_data.py::test_old"]
     sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},
                                 removed_tests={r: [] for r in kept + gone})
     test_impact.drop_removed_tests(sel, str(tmp_path))
@@ -753,7 +756,7 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
     del at.files
     sel = test_impact.Selection(tests={r: ["always runs"] for r in gone}, removed_tests={r: [] for r in gone})
     test_impact.drop_removed_tests(sel, at)
-    assert sorted(sel.tests) == sorted(gone[1:])  # (its class gone from a file that's there: still dropped)
+    assert sorted(sel.tests) == sorted(gone[1:-1])  # (its class gone from a file that's there: still dropped)
 
 
 def test_a_deleted_parameter_case_is_not_selected(graph, tmp_path, monkeypatch):

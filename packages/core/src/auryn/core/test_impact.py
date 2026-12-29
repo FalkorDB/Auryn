@@ -6914,6 +6914,29 @@ _BINDS_DYNAMICALLY = re.compile(r"\b(globals|exec|locals|vars)\s*\(|(?<!\bmonkey
                                 r"|\bMonkeyPatch\b")
 
 
+def _code_only(text: str) -> str:
+    """Python source with its strings and comments blanked (same lines and columns): a test file
+    holding code as data (`SRC = "...globals()[name]..."`) binds nothing by it. Source that doesn't
+    tokenize comes back whole."""
+    import io
+    import tokenize
+
+    blank = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+    lines = text.splitlines(keepends=True)
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in blank]
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for t in toks:
+        (r0, c0), (r1, c1) = t.start, t.end
+        for r in range(r0, r1 + 1):
+            line = lines[r - 1]
+            a = c0 if r == r0 else 0
+            b = c1 if r == r1 else len(line.rstrip("\r\n"))
+            lines[r - 1] = line[:a] + " " * (b - a) + line[b:]
+    return "".join(lines)
+
+
 def _is_folder(source_root, path: str) -> bool | None:
     """Whether `path` is a folder of the new side (a Go id's package): a checkout's, on disk; a
     commit's, by the files its reader lists (`files`, cli's `read`); None when it can't tell."""
@@ -6963,7 +6986,7 @@ def drop_removed_tests(sel: Selection, source_root) -> Selection:
             text = _read(source_root, path)
             # missing, and no folder either (a Go id names its package's): gone
             scopes[path] = False if text is None and _is_folder(source_root, path) is False else None
-            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(text):
+            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(_code_only(text)):
                 try:
                     scopes[path] = _python_module_scope(ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError):
