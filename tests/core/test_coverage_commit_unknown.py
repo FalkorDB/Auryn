@@ -139,20 +139,22 @@ def test_a_partial_recording_of_an_unknown_coverage_commit_records_every_test(mo
     assert test_impact.coverage_commit(graph, None) == c
 
 
-def test_untracked_files_that_are_not_source_leave_the_tree_clean(tmp_path):
-    """An untracked build artifact isn't code the coverage describes; an untracked source file (a
-    test a run would collect) or any change to a tracked file is."""
+def test_untracked_build_artifacts_leave_the_tree_clean(tmp_path):
+    """An untracked build or run artifact isn't code or configuration a run reads; any other
+    untracked file (a test, a module in any language, a runner's config) or a tracked edit is."""
     root, repo, _ = _project(tmp_path, doctests=False)
     assert cli._clean(root)
-    (root / "calc.egg-info").mkdir()
-    (root / "calc.egg-info" / "PKG-INFO").write_text("Name: calc\n")
-    (root / "build.log").write_text("ok\n")
+    for rel in ("calc.egg-info/PKG-INFO", "calc.egg-info/entry_points.txt", "pkg/__pycache__/m.cpython-312.pyc",
+                "build/lib/pkg/m.py", ".coverage.host.1", "pip.log", "src/calc.egg-info/SOURCES.txt"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("x\n")
     assert cli._clean(root)
-    (root / "tests" / "test_extra.py").write_text("def test_x():\n    pass\n")
-    assert not cli._clean(root)
-    (root / "tests" / "test_extra.py").unlink()
-    (root / "pkg" / "gen.TS").write_text("export const x = 1\n")  # any case of a source suffix
-    assert not cli._clean(root)
-    (root / "pkg" / "gen.TS").unlink()
+    for rel in ("tests/test_extra.py", "pkg/gen.TS", "db/schema.sql", "pytest.ini", ".auryn/tests.toml",
+                "conftest.py", "data/fixture.json"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("x\n")
+        assert not cli._clean(root), rel
+        (root / rel).unlink()
+    assert cli._clean(root)
     (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '-x'\n")
     assert not cli._clean(root)

@@ -1963,8 +1963,10 @@ def coverage_collect(path, graph_name, dry_run, only, jobs, tests_from, since, s
 
             _, graph, proj = _repo_graph(str(root), graph_name, host, port, username, password, ssl, project)
             if test_impact.coverage_commit(graph, proj) is None:
-                click.echo("The coverage's commit is unknown: recording every test, not only the "
-                           f"{len(tests)} the changes since {since[:12]} need, so it is HEAD's again.")
+                of = f" of {', '.join(only)}" if only else ""  # some runners only: still no commit's after
+                click.echo(f"The coverage's commit is unknown: recording every test{of}, not only the "
+                           f"{len(tests)} the changes since {since[:12]} need"
+                           + (" (the other runners' coverage keeps it unknown)." if only else ", so it is HEAD's again."))
                 tests = since = None
     if tests is not None:
         if not tests:
@@ -2128,14 +2130,19 @@ def _commit(root, ref) -> str | None:
     return _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env={"GIT_NO_LAZY_FETCH": "1"})
 
 
-def _clean(root) -> bool:
-    """No uncommitted change to a tracked file, and no untracked source file (a test or module a run
-    would read, in a language Auryn parses). Any other untracked file -- the `*.egg-info` that `pip
-    install -e .` writes, a build's log -- isn't code the coverage describes, so it doesn't make the
-    coverage no commit's (files git ignores never count)."""
-    import subprocess
+# Untracked files a build or a test run leaves that are no code nor configuration a run reads: the
+# metadata `pip install -e .` writes (`*.egg-info`), byte code, caches, build output, logs. Any other
+# untracked file (a module, a test, a `pytest.ini`) may change what the recording ran.
+_ARTIFACT_DIRS = re.compile(r"(?:^|/)(?:[^/]+\.(?:egg-info|dist-info)|\.eggs|__pycache__|\.pytest_cache|\.mypy_cache|"
+                            r"\.ruff_cache|\.tox|\.nox|build|dist|node_modules|target|obj)/")
+_ARTIFACT_FILES = re.compile(r"(?:\.py[cod]|\.log|(?:^|/)\.coverage(?:\.[^/]*)?)$")
 
-    from auryn.core.plugins import PLUGIN_PACKAGES
+
+def _clean(root) -> bool:
+    """No uncommitted change to a tracked file, and no untracked file a run may read: only build and
+    run artifacts (`_ARTIFACT_DIRS`, `_ARTIFACT_FILES`) may be untracked, such as the `*.egg-info`
+    that `pip install -e .` writes. Files git ignores never count."""
+    import subprocess
 
     p = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
                        capture_output=True)
@@ -2146,7 +2153,8 @@ def _clean(root) -> bool:
             continue
         if not entry.startswith("??"):  # a tracked file changed (a rename's second entry follows one)
             return False
-        if entry[3:].lower().endswith(tuple(PLUGIN_PACKAGES)):
+        path = entry[3:]
+        if not (_ARTIFACT_DIRS.search(path) or _ARTIFACT_FILES.search(path)):
             return False
     return True
 
