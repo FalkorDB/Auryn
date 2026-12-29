@@ -676,8 +676,9 @@ test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has wi
 does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
 a line under, instead of the folder above it. A changed constant there also selects the tests running
 code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
-which a test failed, was skipped or wrote no report, or one of only part of the suite or its runners,
-tells no file untested (pytest's coverage tells its own: the files of its `source` that no test ran a
+which a test was skipped or wrote no report, or one of only part of the suite or its runners, tells no
+file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
+last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
