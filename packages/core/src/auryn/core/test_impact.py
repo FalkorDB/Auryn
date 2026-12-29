@@ -1260,8 +1260,12 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
     # ... and what a resync removed is no longer code a test's recorded run went through (`_gone_ran`),
-    # once that test's coverage is replaced (not kept for cases or runner ids this run didn't take)
-    stale = sorted(replaced)
+    # once that test's coverage is replaced (not kept for cases or runner ids this run didn't take) --
+    # or its cases ran again (`rebuilt`: a recording runs a test whole, every case): none of them can
+    # run code no longer there, and a test whose edges only grow would keep the mark until the next
+    # full recording, selected on every change
+    stale = sorted(replaced | {n for n in rebuilt if n not in failing and not ids_of[n] & skipped_ids
+                               and set(known.get(n) or ()) <= ids_of[n]})
     for chunk in _chunks(stale):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._gone_ran IS NOT NULL REMOVE n._gone_ran",
                {"ids": chunk})
