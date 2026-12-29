@@ -180,6 +180,9 @@ class CoverageSnapshot:
     order_check: set[str] = field(default_factory=set)  # the ones two runs in different orders flagged
     import_time: set[str] = field(default_factory=set)  # the ones a coverage run saw run at import
     order_scope: dict[str, list[str]] = field(default_factory=dict)
+    # memoized function -> the tests calling it or running a caller of it: its coverage names only the
+    # first test to run it (test_impact._memo_reach). Empty: no caller of it is known.
+    memo_readers: dict[str, set[str]] = field(default_factory=dict)
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
     gone_ran: dict[str, list[str]] = field(default_factory=dict)  # test node id -> its `_gone_ran`
     hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
@@ -192,6 +195,37 @@ class CoverageSnapshot:
     late_cases: dict[str, list[str]] = field(default_factory=dict)  # ... -> the cases that skipped after running code
     only: dict[tuple[str, str], str] = field(default_factory=dict)  # edge -> the cases that ran it, when not all
     inner: dict[tuple[str, str], list[str]] = field(default_factory=dict)  # edge -> its `_inner` (test_impact._holders)
+
+
+_MEMO_DEPTH = 4  # (as test_impact's) CALLS hops followed up through memoized callers
+
+
+def _memo_readers(graph, ids: list[str]) -> dict[str, set[str]]:
+    """Of `ids`, the memoized functions (the Python ingestor's `memoized`) -> the tests calling one,
+    or running a function that calls it -- through memoized callers too, whose coverage names only
+    their own first test (none: no caller known)."""
+    memo = [i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
+                                       "RETURN n.id", ids)] if ids else []
+    out: dict[str, set[str]] = {m: set() for m in memo}
+    for m in memo:
+        level, seen = [m], {m}
+        for _ in range(_MEMO_DEPTH):
+            callers, up = [], []
+            for c, cached, test in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
+                                                "RETURN c.id, c.memoized = true, c.is_test = true", level):
+                if test:
+                    out[m].add(c)
+                elif c not in seen:
+                    seen.add(c)
+                    callers.append(c)
+                    if cached:
+                        up.append(c)
+            out[m] |= {t for (t,) in _rows(graph, f"UNWIND $ids AS id MATCH (t:Entity)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                                  "RETURN t.id", callers)}
+            level = up
+            if not level:
+                break
+    return out
 
 
 def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
@@ -248,6 +282,7 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
         snap.import_time = {i for i, _, imported in flagged if imported}
         snap.order_scope = dict(graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
+        snap.memo_readers = _memo_readers(graph, snap.scope_funcs if paths is not None else list(snap.where))
         snap.lost = {i: list(v or []) for i, v in graph.ro_query(
             "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set}
         snap.hashes = dict(graph.ro_query(
@@ -270,7 +305,7 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     if not snap.tests and not snap.lost and not snap.order_dependent and not snap.order_scope:
         return
     ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
-                 | set(snap.lost))
+                 | set(snap.lost) | set(snap.memo_readers))
     alive = set()
     for chunk in _chunks(ids, 2000):
         alive |= {r[0] for r in graph.ro_query("UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id",
@@ -391,8 +426,10 @@ def _keep_gone_ran(graph, snap: CoverageSnapshot, alive: set[str], remap: dict[s
     rebuilt function took the place of -- a removed test another test calls too. A test the resync
     removed takes its own with it. Removed setup a class's or module's tests share (`_order_scope`)
     goes to every test of those files, and code that ran once per process (`_order_dependent`),
-    whose coverage names only the first test to reach it, to every test."""
-    held = {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)  # what `alive` was read for
+    whose coverage names only the first test to reach it, to every test. A removed memoized function
+    goes to the tests calling it or running a caller of it (`memo_readers`) too."""
+    held = ({f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)  # what `alive` was read for
+            | set(snap.memo_readers))
     gone = {f for f in held if f in snap.where and f not in alive and f not in remap}
 
     def entry(f: str) -> str:
@@ -403,6 +440,15 @@ def _keep_gone_ran(graph, snap: CoverageSnapshot, alive: set[str], remap: dict[s
         if f in gone and t in snap.tests and t not in removed:
             new[remap.get(t, t)].add(entry(f))
     survivors = [t for t in snap.tests if t not in removed]
+    for f in gone & set(snap.memo_readers):  # memoized: credited to its first test only
+        readers = set(snap.memo_readers[f])
+        if not readers:  # no caller known: the tests of the files its coverage names, and those running its file's code
+            files = {snap.where[t][0] for t, g in snap.edges if g == f and t in snap.where}
+            readers = {t for t in snap.tests if snap.where.get(t, ("",))[0] in files}
+            readers |= {t for t, g in snap.edges if g in snap.where and snap.where[g][0] == snap.where[f][0]}
+        for t in readers:
+            if t in snap.tests and t not in removed:
+                new[remap.get(t, t)].add(entry(f))
     for f in gone & snap.order_dependent:
         for t in survivors:
             new[remap.get(t, t)].add(entry(f))

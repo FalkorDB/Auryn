@@ -5407,6 +5407,39 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return []  # (none: every test)
         return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
 
+    spans_by_id: dict[str, Span] = {}
+
+    def span_of() -> dict[str, Span]:
+        if not spans_by_id:
+            spans_by_id.update((x.id, x) for xs in spans.values() for x in xs)
+        return spans_by_id
+
+    def select_memo(anchor: str, why: str) -> None:
+        """Every test that can reach a memoized function (see _memo_reach): its coverage names only
+        the first test of each process to run it. For it, and each memoized function on the way up
+        with no caller known (an attribute's `cached_property`, a call by name), the order check's
+        fallback too: every test of the files its coverage names, the tests running the code of its
+        file and those using its module -- with none, every test."""
+        tests, unknown = _memo_reach(graph, [anchor])[anchor]
+        sel.add([r for tids, kept, only in tests for r in by_case(tids, kept, only) if live(r)], why)
+        for u in unknown:
+            if u not in span_of():
+                continue
+            path = span_of()[u].path
+            files = sorted({r.split("::", 1)[0] for (tids,) in graph.ro_query(
+                f"MATCH (t)-[:{COVERS}]->(:Entity {{id: $id}}) RETURN t.test_ids", {"id": u}).result_set
+                for r in tids or ()})
+            if files:
+                prefixes = tuple(f + "::" for f in files)
+                sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                        + _tests_in_files(graph, spans, files, listed, project), why)
+            users = [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                                   "RETURN DISTINCT t.test_ids", [x.id for x in spans.get(path, ())])
+                     for r in tids or ()] + users_of_module(path)
+            sel.add([r for r in users if live(r)], why)
+            if not users and path not in sel.run_all:
+                sel.run_all.append(f"{path} (its code runs once per process)")
+
     def shared_by(ids: list[str]) -> list[str] | None:
         """The tests sharing what this code computes, beyond those its coverage names: every test of
         the files a shared setup is credited to (`_order_scope`); None for code run once per process
@@ -5828,6 +5861,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # others read its values too)
                 for tids, _kept, _only in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
+                # what a function of it caches may be read by tests its coverage doesn't name
+                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
+                                           "RETURN n.id", [x.id for x in file_spans or ()]):
+                    select_memo(fid, f"{path}:{outside[0][0]} outside any function, beside {span_of()[fid].name}, "
+                                     "which caches its result")
                 if test_module(path):  # its own import ran it, once: another test module may read it too
                     sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
@@ -6037,6 +6075,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {affected[fid].name}'s setup with the test that ran it first")
+    # code a cache runs once per process (a memoized function, or what only one calls): like the code
+    # above, its coverage names only the first test to reach it -- every test that can reach it
+    memo = _memo_anchors(graph, list(affected))
+    for fid, anchors in sorted(memo.items()):
+        for a in sorted(anchors):
+            name = span_of()[a].name if a in span_of() else a
+            select_memo(a, f"can reach {name}, which caches its result" if a == fid
+                        else f"can reach {name}, which caches what {affected[fid].name} computes")
     covered: set[str] = set()
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
@@ -6157,6 +6203,82 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return finish()
+
+
+_MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoized ones it runs under
+
+
+def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
+    """The memoized functions (a node marked `memoized`, see the Python ingestor's
+    `file_parser._mark_memoized`) each of `ids` may compute for: itself when memoized, and every one
+    calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
+    stop a cache from keeping what it computed. A cache keeps that for the rest of the process, so
+    its coverage, and that of what runs under it, names only the first test to run it. Walked down
+    from the memoized functions (few) rather than up from `ids` (a diff's, maybe thousands); below
+    another memoized function, that one stands for them (its callers: _memo_reach)."""
+    if not ids:
+        return {}
+    memo = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id").result_set]
+    if not memo:
+        return {}
+    under: dict[str, set[str]] = defaultdict(set)  # function -> the memoized functions above it
+    frontier: dict[str, set[str]] = {m: {m} for m in memo}
+    for _ in range(_MEMO_DEPTH):
+        nxt: dict[str, set[str]] = defaultdict(set)
+        for f, c, cached in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id})-[:CALLS]->(c:Entity) "
+                                         "RETURN f.id, c.id, c.memoized = true", sorted(frontier)):
+            if cached:
+                continue
+            new = frontier[f] - under[c]
+            if new:
+                under[c] |= new
+                nxt[c] |= new
+        if not nxt:
+            break
+        frontier = nxt
+    marked = set(memo)
+    out = {i: ({i} if i in marked else set()) | under.get(i, set()) for i in ids}
+    return {i: a for i, a in out.items() if a}
+
+
+def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:
+    """For each memoized function, the tests that can reach it, as (test_ids, _cases, _only) rows: the
+    tests its coverage names, those calling it, and those running code that calls it, through any
+    caller within _MEMO_DEPTH calls (a caller run only under another cache is credited to that
+    one's first test too) -- and the memoized functions on the way no caller of which is known (an
+    attribute's `cached_property`, a call by name): who reads them, coverage alone can't say."""
+    def covering(ids: list[str]) -> list:
+        return _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                            "RETURN t.test_ids, t._cases, c._only", ids)
+    out: dict[str, tuple[list, list[str]]] = {}
+    for a in anchors:
+        rows: list = []
+        level, seen, memo_of, unknown = [a], {a}, {a: True}, []
+        for depth in range(_MEMO_DEPTH + 1):
+            rows += covering(level)
+            if depth == _MEMO_DEPTH:
+                break
+            callers: dict[str, list] = defaultdict(list)
+            for f, c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
+                                                       "RETURN f.id, c.id, c.memoized = true, c.is_test = true, c.test_ids",
+                                                level):
+                callers[f].append((c, bool(memo), bool(test), tids))
+            up = []
+            for f in level:
+                if not callers[f] and memo_of.get(f):
+                    unknown.append(f)
+                for c, memo, test, tids in callers[f]:
+                    if test:
+                        rows.append((tids, None, None))  # a test calling it
+                    elif c not in seen:
+                        seen.add(c)
+                        memo_of[c] = memo
+                        up.append(c)  # the tests running a caller reach it, cached or not
+            level = up
+            if not level:
+                break
+        out[a] = (rows, unknown)
+    return out
 
 
 def _runs_once_under(graph, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,

@@ -175,6 +175,7 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                 else:
                     module.functions.append(_function(node, src, http_imports=http_imports))
             module.calls = _module_calls(tree, http_imports)
+            _mark_memoized(module, _cache_fills(tree), _import_aliases(tree))
             names, rebound = _bound_names(tree.body, module_scope=True)
             module.local_names, module.value_rebound = sorted(names), sorted(rebound)
             for call in module.calls:  # module-scope callers store no source: keep each call's line
@@ -457,6 +458,90 @@ def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_
     if in_class and fn.params:
         fn.self_attrs = _self_attrs(node, self_name=fn.params[0].name)
     return fn
+
+
+_CACHE_NAME = re.compile(r"cache|memo", re.IGNORECASE)
+
+
+def _cache_fills(tree: ast.Module) -> set[str]:
+    """The names of the functions whose results the module keeps in a cache of its own: called in
+    what is stored under a key of a container named like one (`self._memo[key] = self._build(key)`,
+    `_CACHE.setdefault(key, compute(key))`). Such a function runs once per key and process, as a
+    memoized one does (see _mark_memoized)."""
+    def cache_like(node: ast.expr) -> bool:
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+        return bool(_CACHE_NAME.search(name))
+
+    def called(value: ast.AST) -> Iterator[str]:
+        for n in ast.walk(value):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name):
+                    yield n.func.id
+                elif isinstance(n.func, ast.Attribute):
+                    yield n.func.attr
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Subscript) and cache_like(t.value) for t in targets):
+                out.update(called(node.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
+              and cache_like(node.func.value) and len(node.args) == 2):
+            out.update(called(node.args[1]))
+    return out
+
+
+# Decorators that keep a function's result for the rest of the process (or the object's life), by their
+# own name: functools' `lru_cache`/`cache`/`cached_property`, and the like of other libraries
+# (`cachetools.cached`, `cachedmethod`, a `memoize`, pyramid's `reify`, `cache_readonly`)
+_MEMO_DECORATORS = frozenset({"lru_cache", "cache", "cached", "cachedmethod", "cached_property", "memoize",
+                              "memoized", "reify", "cache_readonly", "lazy_property", "lazyproperty"})
+
+
+def _import_aliases(tree: ast.Module) -> dict[str, set[str]]:
+    """Every name an import of the module binds, anywhere in it (inside a `try:` or an `if` too), ->
+    what it names: `memo` -> {`functools.lru_cache`}, `ft` -> {`functools`}. A name two imports bind
+    (one in a function, another at the top) names both: more marked, never less."""
+    out: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                out.setdefault(a.asname or a.name.split(".", 1)[0], set()).add(
+                    a.name if a.asname else a.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                out.setdefault(a.asname or a.name, set()).add(f"{node.module or ''}.{a.name}")
+    return out
+
+
+def _memoizes(decorator: str, aliases: dict[str, set[str]]) -> bool:
+    """A decorator that caches what the function returns, named directly, through its module
+    (`functools.cache`, `ft.cache`) or under an alias (`from functools import lru_cache as memo`)."""
+    head = decorator.split("(", 1)[0].strip()
+    first, _, rest = head.partition(".")
+    for full in [(f"{t}.{rest}" if rest else t) for t in aliases.get(first, ())] or [head]:
+        name = full.rsplit(".", 1)[-1]
+        if name in _MEMO_DECORATORS or name.startswith(("cached_", "memoize")):
+            return True
+    return False
+
+
+def _mark_memoized(module: RawModule, filled: set[str], aliases: dict[str, set[str]]) -> None:
+    """`memoized`: a call may answer from a cache instead of running the function -- a memoizing
+    decorator (`_memoizes`), or a cache of the module keeping its results (`_cache_fills`). Its
+    coverage names only the first test to call it with each key; test impact selects every test
+    that can reach it (`auryn.core.test_impact._memo_anchors`)."""
+    def mark(fns: list[RawFunction]) -> None:
+        for fn in fns:
+            fn.memoized = fn.name in filled or any(_memoizes(d, aliases) for d in fn.decorators)
+            mark(fn.nested)
+
+    def mark_classes(classes: list[RawClass]) -> None:
+        for cls in classes:
+            mark(cls.methods)
+            mark_classes(cls.nested)
+    mark(module.functions)
+    mark_classes(module.classes)
 
 
 def _nested_functions(body: list[ast.stmt], src: _Source, http_imports: frozenset[str] = frozenset(),

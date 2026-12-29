@@ -681,6 +681,7 @@ def _emit_function(fn: RawFunction, scope_id: str, qual_prefix: str, scope_dotte
         "is_async": fn.is_async,
         "is_generator": fn.is_generator,
         "decorators": fn.decorators,
+        "memoized": True if fn.memoized else None,  # (file_parser._mark_memoized) None clears a stale one
         "unresolved_calls": unresolved_calls,
         "source": fn.source,
         "doc": fn.doc,
