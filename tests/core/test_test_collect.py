@@ -1779,6 +1779,50 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
 
 
 @_POSIX_ONLY
+@pytest.mark.parametrize("pending, untested", [(0, {"src/cold.js"}), (1, set())])
+def test_jest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_was_pending(tmp_path, pending, untested):
+    """b.test.js failed: it runs on every change (#1398). One of its tests pending: what that one
+    runs is unknown, and nothing runs it on every change."""
+    fake = _FAKE_JEST.replace(
+        '"failed": t.endswith("b.test.js"), "coverage": {src: {',
+        f'"failed": t.endswith("b.test.js"), "passing": 1, "pending": {pending} if t.endswith("b.test.js") else 0, '
+        '"coverage": {cold: {"path": cold, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}, src: {').replace(
+        'src = os.path.join(root, "src", "lib.js")', 'src = os.path.join(root, "src", "lib.js")\ncold = os.path.join(root, "src", "cold.js")')
+    assert fake.count("cold") == 4
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "src/cold.js": "a\n", "fakejest.py": fake})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"] and out.untested_files == {"jest": untested}
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("statuses, untested", [
+    (["passed", "failed"], {"src/cold.ts"}),  # failed, every test ran: selected on every change (#1398)
+    (["failed", "skipped"], set()),           # a test skipped: what it runs is unknown
+    (["failed", "pending"], set()),
+])
+def test_vitest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_skipped(tmp_path, statuses, untested):
+    stmt = '{"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}}'
+    fake = _FAKE_VITEST.replace(
+        'json.dump({}, open(os.path.join(dest, "coverage-final.json"), "w"))',
+        'cold = os.path.join(root, "src", "cold.ts")\n'
+        f'json.dump({{cold: {{"path": cold, "statementMap": {stmt}, "s": {{"0": 0}}, "fnMap": {{}}, "f": {{}}}}}}, '
+        'open(os.path.join(dest, "coverage-final.json"), "w"))').replace(
+        '"status": "passed"}]}',
+        f'"status": "failed", "assertionResults": {[{"status": x} for x in statuses]!r}}}]}}')
+    assert fake.count("cold.ts") == 1 and '"status": "failed"' in fake
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake,
+                      "a.test.ts": "", "src/cold.ts": "let a = 1\n"})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="",
+                                 command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"] and out.untested_files == {"vitest": untested}
+
+
+@_POSIX_ONLY
 def test_jest_that_records_no_coverage_at_all_is_an_error(tmp_path):
     """Every file passed and none recorded a line (jest-light-runner: Jest's coverage never reaches
     the tests): not ingested, with the way out named. A failed file's empty coverage doesn't count."""
