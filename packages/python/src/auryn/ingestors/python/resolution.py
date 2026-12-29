@@ -642,33 +642,6 @@ def _resolve_scope_calls(
     return call_edges, external_nodes, unresolved_calls
 
 
-# Decorators that keep a function's result for the rest of the process (or the object's life), by their
-# own name: functools' `lru_cache`/`cache`/`cached_property`, and the like of other libraries
-# (`cachetools.cached`, `cachedmethod`, a `memoize`, pyramid's `reify`, `cache_readonly`)
-_MEMO_DECORATORS = frozenset({"lru_cache", "cache", "cached", "cachedmethod", "cached_property", "memoize",
-                              "memoized", "reify", "cache_readonly", "lazy_property", "lazyproperty"})
-
-
-def _memoized(fn: RawFunction, import_map: dict) -> bool:
-    """Whether a call may answer from a cache instead of running `fn`: a memoizing decorator --
-    named directly, through its module (`functools.cache`, `ft.cache` for `import functools as ft`)
-    or under an alias (`from functools import lru_cache as memo`) -- or a cache of its module that
-    keeps its results (`file_parser._cache_fills`). Its coverage names only the first test to call
-    it with each key; test impact selects every test that can reach it (see
-    `auryn.core.test_impact._memo_anchors`)."""
-    if fn.cache_filled:
-        return True
-    for dec in fn.decorators:
-        head = dec.split("(", 1)[0].strip()
-        first, _, rest = head.partition(".")
-        imp = import_map.get(first)
-        full = f"{imp.target}.{rest}" if imp is not None and rest else imp.target if imp is not None else head
-        name = full.rsplit(".", 1)[-1]
-        if name in _MEMO_DECORATORS or name.startswith(("cached_", "memoize")):
-            return True
-    return False
-
-
 # Cap on call-site lines stored per CALLS edge: enough to cite every site of a normal call
 # relationship, bounded so a generated/huge function can't bloat one edge.
 _MAX_CALL_LINES = 20
@@ -708,7 +681,7 @@ def _emit_function(fn: RawFunction, scope_id: str, qual_prefix: str, scope_dotte
         "is_async": fn.is_async,
         "is_generator": fn.is_generator,
         "decorators": fn.decorators,
-        "memoized": True if _memoized(fn, ctx.import_map) else None,  # None clears a stale one
+        "memoized": True if fn.memoized else None,  # (file_parser._mark_memoized) None clears a stale one
         "unresolved_calls": unresolved_calls,
         "source": fn.source,
         "doc": fn.doc,

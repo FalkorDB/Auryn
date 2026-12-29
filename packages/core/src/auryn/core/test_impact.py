@@ -6210,54 +6210,35 @@ _MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoiz
 
 def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     """The memoized functions (a node marked `memoized`, see the Python ingestor's
-    `resolution._memoized`) each of `ids` runs under: itself when memoized; else, when every path
-    to it goes through some within _MEMO_DEPTH calls -- no caller unknown, none a test -- those.
-    A cache keeps what they compute for the rest of the process, so their coverage, and that of
-    what only they call, names only the first test to run them."""
-    if not ids or not graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id LIMIT 1").result_set:
+    `file_parser._mark_memoized`) each of `ids` may compute for: itself when memoized, and every one
+    calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
+    stop a cache from keeping what it computed. A cache keeps that for the rest of the process, so
+    its coverage, and that of what runs under it, names only the first test to run it. Walked down
+    from the memoized functions (few) rather than up from `ids` (a diff's, maybe thousands); below
+    another memoized function, that one stands for them (its callers: _memo_reach)."""
+    if not ids:
         return {}
-    marked = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
-                                         "RETURN n.id", ids)}
-    out: dict[str, set[str]] = {i: {i} for i in marked}
-    callers: dict[str, list[tuple[str, bool, bool]]] = {}
-
-    def fetch(nodes: set[str]) -> None:
-        need = sorted(n for n in nodes if n not in callers)
-        for n in need:
-            callers[n] = []
-        for f, c, memo, test in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
-                                             "RETURN f.id, c.id, c.memoized = true, c.is_test = true", need):
-            callers[f].append((c, bool(memo), bool(test)))
-    # every start walks up in step: (start, frontier, seen, anchors)
-    walks = [(i, {i}, {i}, set()) for i in ids if i not in marked]
+    memo = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id").result_set]
+    if not memo:
+        return {}
+    under: dict[str, set[str]] = defaultdict(set)  # function -> the memoized functions above it
+    frontier: dict[str, set[str]] = {m: {m} for m in memo}
     for _ in range(_MEMO_DEPTH):
-        if not walks:
+        nxt: dict[str, set[str]] = defaultdict(set)
+        for f, c, cached in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id})-[:CALLS]->(c:Entity) "
+                                         "RETURN f.id, c.id, c.memoized = true", sorted(frontier)):
+            if cached:
+                continue
+            new = frontier[f] - under[c]
+            if new:
+                under[c] |= new
+                nxt[c] |= new
+        if not nxt:
             break
-        fetch({n for _s, frontier, _seen, _a in walks for n in frontier})
-        going = []
-        for start, frontier, seen, anchors in walks:
-            up: set[str] = set()
-            ok = True
-            for f in frontier:
-                if not callers[f]:
-                    ok = False  # called from somewhere the graph doesn't know: not only by a cache
-                    break
-                for c, memo, test in callers[f]:
-                    if test:
-                        ok = False
-                    elif memo:
-                        anchors.add(c)
-                    elif c not in seen:
-                        up.add(c)
-            if not ok:
-                continue
-            if not up:
-                if anchors:
-                    out[start] = anchors
-                continue
-            going.append((start, up, seen | up, anchors))
-        walks = going
-    return out
+        frontier = nxt
+    marked = set(memo)
+    out = {i: ({i} if i in marked else set()) | under.get(i, set()) for i in ids}
+    return {i: a for i, a in out.items() if a}
 
 
 def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:

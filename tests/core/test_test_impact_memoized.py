@@ -117,15 +117,37 @@ def helper():
 @functools.cache
 def inner2():
     return 6
+
+
+try:
+    from functools import lru_cache as tried
+except ImportError:  # pragma: no cover
+    tried = None
+
+
+@tried(maxsize=None)
+def via_try():
+    return 11
+
+
+def shared_helper():
+    return 4
+
+
+@functools.cache
+def wrapped():
+    return shared_helper() * 2
 '''
 TESTS = "".join(
     f"def test_{n}():\n    from pkg.v import CONFIG, check, lookup, plain, use_aliased, use_module\n"
     "    assert check(1) and lookup('a') == 1 and use_aliased() == 4 and use_module() == 4\n"
-    "    assert plain() == 7 and CONFIG.level == 2 and CONFIG.name() == 'c'\n\n\n"
+    "    assert plain() == 7 and CONFIG.level == 2 and CONFIG.name() == 'c'\n"
+    "    from pkg.v import via_try, wrapped\n\n    assert via_try() == 11 and wrapped() == 8\n\n\n"
     for n in ("a", "b", "c"))
 V2_TESTS = "".join(
     f"def test_{n}():\n    from pkg.v import CONFIG, SETTINGS, outer\n\n"
     "    assert CONFIG.level == 2 and SETTINGS.deep == 10 and outer() == 5\n\n\n" for n in ("d", "e"))
+H_TESTS = "from pkg.v import shared_helper\n\n\ndef test_helper_directly():\n    assert shared_helper() == 4\n"
 W = "import functools\n\nFACTOR = 2\n\n\n@functools.cache\ndef scaled():\n    return FACTOR * 3\n"
 W_TESTS = "".join(f"def test_{n}():\n    from pkg.w import scaled\n\n    assert scaled() == 6\n\n\n" for n in ("x", "y"))
 ACTOR = git.Actor("T", "t@example.com")
@@ -146,6 +168,7 @@ def recorded(monkeypatch, graph, tmp_path):
     repo = git.Repo.init(str(root), initial_branch="main")
     a = _commit(repo, root, {"pkg/__init__.py": "", "pkg/v.py": LIB, "tests/__init__.py": "", "tests/test_v.py": TESTS,
                              "pkg/w.py": W, "tests/test_w.py": W_TESTS, "tests/test_v2.py": V2_TESTS,
+                             "tests/test_h.py": H_TESTS,
                              "pyproject.toml": "[tool.pytest.ini_options]\n",
                              ".gitignore": "__pycache__/\n.coverage*\n"}, "A")
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=a, project_name="repo", deep="off", embed="off")
@@ -169,7 +192,7 @@ def _select(root, repo, base, old, new, path="pkg/v.py"):
 def test_the_python_ingestor_marks_memoized_functions(graph, recorded):
     rows = graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.name").result_set
     assert {r[0] for r in rows} == {"_build", "table", "aliased", "through_module", "level", "scaled",
-                                    "inner", "deep", "outer", "inner2"}
+                                    "inner", "deep", "outer", "inner2", "via_try", "wrapped"}
 
 
 def test_coverage_credits_a_memoized_function_to_the_first_test_only(graph, recorded):
@@ -184,6 +207,8 @@ def test_coverage_credits_a_memoized_function_to_the_first_test_only(graph, reco
     ("    return 3\n", "    return 4\n"),  # `from functools import lru_cache as memo`
     ("    return 5\n", "    return 6\n"),  # `import functools as ft` + `@ft.cache`
     ("        return 2\n", "        return 3\n"),  # a cached_property: no caller known
+    ("    return 11\n", "    return 12\n"),  # an aliased lru_cache imported in a `try:`
+    ("    return 4\n", "    return 5\n"),  # a helper a test calls too, and a cached function
 ])
 def test_a_change_to_memoized_code_selects_every_test_that_reaches_it(recorded, old, new):
     root, repo, base = recorded
@@ -220,3 +245,17 @@ def test_a_change_under_caches_selects_the_readers_in_every_test_file(recorded, 
     root, repo, base = recorded
     sel = _select(root, repo, base, old, new)
     assert V2 <= set(sel["tests"]), sel
+
+
+def test_a_removed_memoized_function_selects_every_test_that_ran_it_with_the_graph_synced(graph, recorded):
+    """The resync drops its node: the tests that ran it are kept as `_gone_ran` -- each test that
+    called it, not only the first, whose coverage alone names it."""
+    root, repo, base = recorded
+    text = (root / "pkg/w.py").read_text()
+    head = _commit(repo, root, {"pkg/w.py": text.replace("@functools.cache\ndef scaled():\n    return FACTOR * 3\n",
+                                                         "def other():\n    return 1\n")}, "drop scaled")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    sel = json.loads(res.stdout[res.stdout.index("{"):])
+    assert {"tests/test_w.py::test_x", "tests/test_w.py::test_y"} <= set(sel["tests"]), sel
