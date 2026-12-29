@@ -2447,6 +2447,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         behind = coverage_ancestor or _is_ancestor(root, lag_from, old_rev)
         lag_kept, lag_all, lag_cases, lag_code_changed, synced_to_head, lag_uncovered = _lagging_tests(
             root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case)
+        # (what only the base's changes select: a test that failed or was skipped last run is in both)
+        lag_own = set(lag_kept) - set(sel.tests)
         reach = ("since the coverage's commit" if behind else
                  "between the base and the coverage's commit, which is newer")
         for rid, whys in lag_kept.items():
@@ -2476,7 +2478,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                               + ("the change touches code no recorded test runs" if sel.uncovered else
                                  "the code under test has code no recorded test runs" if lag_uncovered else
                                  "the graph isn't known to hold the code under test"))
-        elif sel.uncovered and not lag_kept and lag_code_changed:
+        elif sel.uncovered and not lag_own and lag_code_changed:
             lag_entry = "(the base's code changed since the coverage's commit)"
             lag_unsafe = (f"the coverage is of {lag_from[:12]}, the base's code changed since, and the change "
                           "touches code no recorded test runs: what makes a test run it may be among those "

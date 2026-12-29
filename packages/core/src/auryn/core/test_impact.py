@@ -7048,12 +7048,16 @@ def _binds_dynamically(text: str) -> bool:
     its strings or comments -- unless its code reaches a name by a string (`getattr(m, "__dict__")`,
     `eval("globals()")`): then its strings count too."""
     code = _code_only(text)
-    return bool(_BINDS_DYNAMICALLY.search(code)
+    return bool(_BINDS_DYNAMICALLY.search(code) or _RUNS_CODE.search(code)
                 or (_BY_STRING.search(code) and _BINDS_DYNAMICALLY.search(text)))
 
 
+# `exec` named in code but not called (`run = exec`): whatever string it runs may define a test
+_RUNS_CODE = re.compile(r"\bexec\b")
+
+
 # code that reaches a name or runs code given as a string, called or named
-_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|compile|__import__|import_module)\b")  # (an alias too: `g = getattr`)
+_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|__getattribute__|compile|__import__|import_module)\b")  # (an alias too: `g = getattr`)
 
 
 def _code_only(text: str) -> str:

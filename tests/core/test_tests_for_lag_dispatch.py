@@ -166,6 +166,21 @@ def test_behind_uncovered_code_with_no_test_selected_by_the_base_runs_everything
     assert "no recorded test runs" in doc["run_all_reason"], doc
 
 
+def test_behind_uncovered_code_runs_everything_when_only_a_failed_test_is_selected(graph, repo):
+    """As above, with an unrelated test that failed last run: every selection takes it, so it is no
+    test the base's changes select, and the whole suite still runs."""
+    root, r = repo
+    recorded = _commit(r, root, {**FILES, "pay.py": PAY_FLAT}, "a flat fee")
+    _record(graph, root, recorded)
+    graph.query("MATCH (t:Entity) WHERE t.is_test = true AND t.name = 'test_h' SET t.last_failed = true")
+    base = _commit(r, root, {"other.py": OTHER.replace("return x\n", "return x + 0\n")}, "edit unused")
+    r.git.checkout("-b", "pr")
+    head = _commit(r, root, {"fees.py": FEES.replace("pct = 2", "pct = 4")}, "card fee to 4 percent")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"], doc
+
+
 def _ahead(graph, repo, pr_files):
     """The base: pay through the table. main then went flat, recorded there. The pull request
     branches from the base; the graph (main's, synced to the pull request) is ahead of its base."""
