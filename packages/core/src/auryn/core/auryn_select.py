@@ -205,12 +205,13 @@ def pytest_configure(config):
 
 def _own_paths(ids) -> list[str]:
     """The paths of the selection's ids that must exist in this checkout: a Python test file's
-    (`f.py::test_x`), and a bare path's (`tests/unit`, `f.py`: a folder or a file). Not another
-    runner's `name::name` ids (`crate::tests::t`, `pkg/dir::TestX`), whose first part is no path."""
+    (`f.py::test_x`, `f.py`) and a folder's (`tests/unit`: no extension). Not another runner's
+    ids: `name::name` (`crate::tests::t`, `pkg/dir::TestX`), whose first part is no path, nor a
+    file of another language (`web/a.test.ts`), which a Python job's checkout may lack."""
     out = set()
     for t in ids:
         path, sep, _ = normalize(t).partition("::")
-        if path and (not sep or path.endswith(".py")):
+        if path.endswith(".py") or (path and not sep and "." not in path.rsplit("/", 1)[-1]):
             out.add(path)
     return sorted(out)
 
@@ -292,15 +293,33 @@ def pytest_collection_modifyitems(session, config, items):
         items[:] = kept
 
 
+def _empty_files() -> list[str]:
+    """The selected test files imported here without a skip or error that hold no test."""
+    return sorted(_state.get("imported", set()) - _state.get("with_tests", set()))
+
+
+try:  # pytest-xdist: a worker's collection is its own; it tells the controller what it found
+    import pytest as _pytest
+
+    @_pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(node, error):
+        _state.setdefault("worker_empty", set()).update(getattr(node, "workeroutput", {}).get("auryn_empty", ()))
+except ImportError:  # (`python auryn_select.py --files`, outside pytest)
+    pass
+
+
 def pytest_sessionfinish(session, exitstatus):
     # 5: nothing ran. With a selection (that fits this checkout: see pytest_configure and
     # pytest_collection_modifyitems), that's every selected module skipped in this environment, or
     # pytest given paths that hold none of them: a pass. A collection error is exit 2 (or 1, counted in
     # testsfailed), never 5, so it still fails.
+    workeroutput = getattr(session.config, "workeroutput", None)
+    if workeroutput is not None:  # an xdist worker
+        workeroutput["auryn_empty"] = _empty_files()
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     if "fallback" in _state and reporter is not None:
         reporter.write_line(_state["fallback"])
-    empty = sorted(_state.get("imported", set()) - _state.get("with_tests", set()))
+    empty = sorted(set(_empty_files()) | _state.get("worker_empty", set()))
     if exitstatus == _NO_TESTS_COLLECTED and empty:
         # a selected file, imported here (not skipped), that holds no test: the selection is stale
         if reporter is not None:

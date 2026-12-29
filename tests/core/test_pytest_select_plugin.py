@@ -136,13 +136,16 @@ def test_a_selected_file_with_no_test_left_fails(tmp_path):
     assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
     res = _select(root, ["tests/test_a.py::test_x"])  # (skipped at import: still a pass)
     assert res.returncode == 0, res.stdout + res.stderr
+    res = _select(root, ["tests/test_e.py::test_gone"], "-n", "2", "-p", "xdist")  # (collected by workers)
+    assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
 
 
 def test_another_runners_ids_alone_still_deselect_everything(tmp_path):
-    """A selection of Rust or Go tests only (`crate::tests::t`, `pkg/dir::TestX`): no Python file to
+    """A selection of Rust, Go or Jest tests only (`crate::tests::t`, `pkg/dir::TestX`, `web/a.test.ts`,
+    absent from a Python job's checkout): no Python file to
     check, nothing of pytest's selected, exit 5 a pass -- not the whole Python suite."""
     root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
-    res = _select(root, ["crate::tests::it_works", "pkg/dir::TestX"])
+    res = _select(root, ["crate::tests::it_works", "pkg/dir::TestX", "web/a.test.ts"])
     assert res.returncode == 0 and "collected 0 items" in res.stdout, res.stdout + res.stderr
 
 
