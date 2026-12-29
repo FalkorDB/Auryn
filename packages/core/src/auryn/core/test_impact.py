@@ -6921,6 +6921,19 @@ _BINDS_DYNAMICALLY = re.compile(r"\b(globals|exec|locals|vars)\s*\(|(?<!\bmonkey
                                 r"|\bMonkeyPatch\b")
 
 
+def _binds_dynamically(text: str) -> bool:
+    """Whether Python source may bind names at run time (`_BINDS_DYNAMICALLY`), read in its code, not
+    its strings or comments -- unless its code reaches a name by a string (`getattr(m, "__dict__")`,
+    `eval("globals()")`): then its strings count too."""
+    code = _code_only(text)
+    return bool(_BINDS_DYNAMICALLY.search(code)
+                or (_BY_STRING.search(code) and _BINDS_DYNAMICALLY.search(text)))
+
+
+# code that reaches a name or runs code given as a string
+_BY_STRING = re.compile(r"\b(?:eval|getattr|compile|__import__|import_module)\s*\(")
+
+
 def _code_only(text: str) -> str:
     """Python source with its strings and comments blanked (same lines and columns): a test file
     holding code as data (`SRC = "...globals()[name]..."`) binds nothing by it. Source that doesn't
@@ -6993,7 +7006,7 @@ def drop_removed_tests(sel: Selection, source_root) -> Selection:
             text = _read(source_root, path)
             # missing, and no folder either (a Go id names its package's): gone
             scopes[path] = False if text is None and _is_folder(source_root, path) is False else None
-            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(_code_only(text)):
+            if text is not None and path.endswith(".py") and not _binds_dynamically(text):
                 try:
                     scopes[path] = _python_module_scope(ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError):

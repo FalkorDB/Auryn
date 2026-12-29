@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import posixpath
 import re
 import os
 import sys
@@ -2459,10 +2460,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             # test whose recording ran code of a file the change touches; with code no recorded test
             # runs, or a graph not known to hold the head (it may lack the older code's functions), every test.
             from auryn.core import test_impact_lag
+            spans = test_impact.callable_spans(graph, project)
+            go_dirs = {posixpath.dirname(p) or "." for p in spans if p.endswith(".go")}  # (a Go id names its package's folder)
             for rid in sorted(test_impact_lag.runners_covering_files(
-                    graph, test_impact.callable_spans(graph, project), _changed_files(root, old_rev, new_rev),
-                    test_impact.module_nodes(graph, project))):
-                if _listed_or_unspoken(rid, listed):
+                    graph, spans, _changed_files(root, old_rev, new_rev), test_impact.module_nodes(graph, project))):
+                if _listed_or_unspoken(rid, listed, go_dirs):
                     sel.add([rid], f"ran code of a file the change touches (the coverage's commit {lag_from[:12]} "
                                    "is newer than the base)")
             # (code the base has that no recorded test runs, `lag_uncovered`: what main removed since,
@@ -2719,12 +2721,10 @@ def _is_ancestor(root, a, b) -> bool:
                           env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}).returncode == 0
 
 
-def _listed_or_unspoken(rid: str, listed: list[str] | None) -> bool:
+def _listed_or_unspoken(rid: str, listed: list[str] | None, go_dirs: frozenset[str] | set[str] = frozenset()) -> bool:
     """Whether the runner takes `rid`: no list given, the list has it (or its test, of a case; or
-    cases of it, when it is a whole test), or the list names no test in its file's language
-    (another runner's)."""
-    import posixpath
-
+    cases of it, when it is a whole test), or the list names no test in its language (another
+    runner's). A Go id names its package's folder (`go_dirs`), whatever that folder's name ends in."""
     from auryn.core import test_impact
 
     if listed is None:
@@ -2732,8 +2732,11 @@ def _listed_or_unspoken(rid: str, listed: list[str] | None) -> bool:
     bare = test_impact._PARAMS.sub("", rid)
     if any(i == rid or test_impact._PARAMS.sub("", i) == bare for i in listed):
         return True
-    lang = test_impact._lang(posixpath.splitext(rid.split("::", 1)[0])[1])  # (`.ts` speaks for `.tsx`)
-    return not any(test_impact._lang(posixpath.splitext(i.split("::", 1)[0])[1]) == lang for i in listed)
+
+    def lang(i: str) -> str:
+        where = i.split("::", 1)[0]
+        return ".go" if where in go_dirs else test_impact._lang(posixpath.splitext(where)[1])  # (`.ts` speaks for `.tsx`)
+    return not any(lang(i) == lang(rid) for i in listed)
 
 
 def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case):
@@ -2760,8 +2763,9 @@ def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, liste
         test_impact.add_test_files(graph, lag_sel, lag_new, test_files, project, listed)
     # the graph holds the head only when it is known to be synced to it (`ingest repo`; a directory's
     # ingest records no commit: unknown, so not)
+    # (one language's Project unstamped -- its sync failed, a `forget` -- isn't known to hold it either)
     recorded = {sha for pid, sha in graph.ro_query("MATCH (p:Project) RETURN p.id, p.commit_sha").result_set
-                if test_impact.in_project(pid, project) and sha}
+                if test_impact.in_project(pid, project)}
     head_sha = _commit(root, new_rev) if new_rev else None
     synced_to_head = bool(head_sha) and recorded == {head_sha}
     # what of their run_all may change what a test runs (`run_all_code`: code, a data file the code

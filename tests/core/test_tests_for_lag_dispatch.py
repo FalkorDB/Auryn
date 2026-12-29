@@ -311,5 +311,17 @@ def test_a_listed_runner_takes_the_tests_it_lists_or_cant_speak_for():
     assert cli._listed_or_unspoken("tests/test_a.py::test_back[x]", listed)
     assert cli._listed_or_unspoken("pkg/foo_test.go::TestFoo", listed)
     assert not cli._listed_or_unspoken("src/b.test.tsx", ["src/a.test.ts"])  # one language family
+    # a Go package's folder named like a Python file: Go's, which a Python list doesn't speak for
+    assert cli._listed_or_unspoken("api.py::TestG", ["tests/test_a.py::test_x"], {"api.py"})
+    assert not cli._listed_or_unspoken("api.py::TestG", ["tests/test_a.py::test_x"])
     assert not cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", listed)
     assert cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", None)
+
+
+def test_ahead_with_a_language_project_unstamped_runs_everything(graph, repo):
+    """Ahead, the graph synced to the head, but one Project of it has no commit stamp (a language
+    whose sync failed): it isn't known to hold the code under test. Every test runs."""
+    root, base, head = _ahead(graph, repo, {"other.py": OTHER.replace("x - 1", "x - 1 + 0")})
+    graph.query("CREATE (:Project {id: 'proj-unstamped', name: 'proj'})")
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"] and "isn't known to hold the code under test" in doc["run_all_reason"], doc
