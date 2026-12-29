@@ -89,12 +89,43 @@ class Config:
 
 
 CONFIG = Config()
+
+
+@functools.cache
+def inner():
+    return 9
+
+
+class Settings:
+    @cached_property
+    def deep(self):
+        return inner() + 1
+
+
+SETTINGS = Settings()
+
+
+@functools.cache
+def outer():
+    return helper()
+
+
+def helper():
+    return inner2() - 1
+
+
+@functools.cache
+def inner2():
+    return 6
 '''
 TESTS = "".join(
     f"def test_{n}():\n    from pkg.v import CONFIG, check, lookup, plain, use_aliased, use_module\n"
     "    assert check(1) and lookup('a') == 1 and use_aliased() == 4 and use_module() == 4\n"
     "    assert plain() == 7 and CONFIG.level == 2 and CONFIG.name() == 'c'\n\n\n"
     for n in ("a", "b", "c"))
+V2_TESTS = "".join(
+    f"def test_{n}():\n    from pkg.v import CONFIG, SETTINGS, outer\n\n"
+    "    assert CONFIG.level == 2 and SETTINGS.deep == 10 and outer() == 5\n\n\n" for n in ("d", "e"))
 W = "import functools\n\nFACTOR = 2\n\n\n@functools.cache\ndef scaled():\n    return FACTOR * 3\n"
 W_TESTS = "".join(f"def test_{n}():\n    from pkg.w import scaled\n\n    assert scaled() == 6\n\n\n" for n in ("x", "y"))
 ACTOR = git.Actor("T", "t@example.com")
@@ -114,7 +145,7 @@ def recorded(monkeypatch, graph, tmp_path):
     root = tmp_path / "repo"
     repo = git.Repo.init(str(root), initial_branch="main")
     a = _commit(repo, root, {"pkg/__init__.py": "", "pkg/v.py": LIB, "tests/__init__.py": "", "tests/test_v.py": TESTS,
-                             "pkg/w.py": W, "tests/test_w.py": W_TESTS,
+                             "pkg/w.py": W, "tests/test_w.py": W_TESTS, "tests/test_v2.py": V2_TESTS,
                              "pyproject.toml": "[tool.pytest.ini_options]\n",
                              ".gitignore": "__pycache__/\n.coverage*\n"}, "A")
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=a, project_name="repo", deep="off", embed="off")
@@ -137,7 +168,8 @@ def _select(root, repo, base, old, new, path="pkg/v.py"):
 
 def test_the_python_ingestor_marks_memoized_functions(graph, recorded):
     rows = graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.name").result_set
-    assert {r[0] for r in rows} == {"_build", "table", "aliased", "through_module", "level", "scaled"}
+    assert {r[0] for r in rows} == {"_build", "table", "aliased", "through_module", "level", "scaled",
+                                    "inner", "deep", "outer", "inner2"}
 
 
 def test_coverage_credits_a_memoized_function_to_the_first_test_only(graph, recorded):
@@ -174,3 +206,17 @@ def test_a_change_outside_any_function_selects_every_test_reaching_a_memoized_fu
     root, repo, base = recorded
     sel = _select(root, repo, base, "FACTOR = 2", "FACTOR = 3", "pkg/w.py")
     assert {"tests/test_w.py::test_x", "tests/test_w.py::test_y"} <= set(sel["tests"]), sel
+
+
+V2 = {"tests/test_v2.py::test_d", "tests/test_v2.py::test_e"}
+
+
+@pytest.mark.parametrize("old, new", [
+    ("        return 2\n", "        return 3\n"),  # a shared instance's cached_property, read in two test files
+    ("    return 9\n", "    return 8\n"),  # a cached function only a cached_property calls
+    ("    return 6\n", "    return 7\n"),  # cached outer -> plain helper -> cached inner2
+])
+def test_a_change_under_caches_selects_the_readers_in_every_test_file(recorded, old, new):
+    root, repo, base = recorded
+    sel = _select(root, repo, base, old, new)
+    assert V2 <= set(sel["tests"]), sel

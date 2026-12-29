@@ -5416,26 +5416,29 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     def select_memo(anchor: str, why: str) -> None:
         """Every test that can reach a memoized function (see _memo_reach): its coverage names only
-        the first test of each process to run it. With no caller of it known (an attribute's
-        `cached_property`, a call by name), the order check's fallback too: every test of the files
-        its coverage names, and the tests running the code of its file, else those using its
-        module, else every test."""
+        the first test of each process to run it. For it, and each memoized function on the way up
+        with no caller known (an attribute's `cached_property`, a call by name), the order check's
+        fallback too: every test of the files its coverage names, the tests running the code of its
+        file and those using its module -- with none, every test."""
         tests, unknown = _memo_reach(graph, [anchor])[anchor]
         sel.add([r for tids, kept, only in tests for r in by_case(tids, kept, only) if live(r)], why)
-        if not unknown or anchor not in span_of():
-            return
-        path = span_of()[anchor].path
-        files = sorted({r.split("::", 1)[0] for tids, _k, _o in tests for r in tids or ()})
-        if files:
-            prefixes = tuple(f + "::" for f in files)
-            sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
-                    + _tests_in_files(graph, spans, files, listed, project), why)
-        users = [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
-                                               "RETURN DISTINCT t.test_ids", [x.id for x in spans.get(path, ())])
-                 for r in tids or ()] or users_of_module(path)
-        sel.add([r for r in users if live(r)], why)
-        if not users and path not in sel.run_all:
-            sel.run_all.append(f"{path} (its code runs once per process)")
+        for u in unknown:
+            if u not in span_of():
+                continue
+            path = span_of()[u].path
+            files = sorted({r.split("::", 1)[0] for (tids,) in graph.ro_query(
+                f"MATCH (t)-[:{COVERS}]->(:Entity {{id: $id}}) RETURN t.test_ids", {"id": u}).result_set
+                for r in tids or ()})
+            if files:
+                prefixes = tuple(f + "::" for f in files)
+                sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                        + _tests_in_files(graph, spans, files, listed, project), why)
+            users = [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                                   "RETURN DISTINCT t.test_ids", [x.id for x in spans.get(path, ())])
+                     for r in tids or ()] + users_of_module(path)
+            sel.add([r for r in users if live(r)], why)
+            if not users and path not in sel.run_all:
+                sel.run_all.append(f"{path} (its code runs once per process)")
 
     def shared_by(ids: list[str]) -> list[str] | None:
         """The tests sharing what this code computes, beyond those its coverage names: every test of
@@ -6257,37 +6260,43 @@ def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     return out
 
 
-def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, bool]]:
+def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:
     """For each memoized function, the tests that can reach it, as (test_ids, _cases, _only) rows: the
-    tests its coverage names, those calling it, and those running code that calls it -- up through
-    callers memoized too, within _MEMO_DEPTH -- and whether no caller of it is known at all."""
+    tests its coverage names, those calling it, and those running code that calls it, through any
+    caller within _MEMO_DEPTH calls (a caller run only under another cache is credited to that
+    one's first test too) -- and the memoized functions on the way no caller of which is known (an
+    attribute's `cached_property`, a call by name): who reads them, coverage alone can't say."""
     def covering(ids: list[str]) -> list:
         return _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                             "RETURN t.test_ids, t._cases, c._only", ids)
-    out: dict[str, tuple[list, bool]] = {}
+    out: dict[str, tuple[list, list[str]]] = {}
     for a in anchors:
         rows: list = []
-        cover, expand, seen = [a], [a], {a}
-        known = False
+        level, seen, memo_of, unknown = [a], {a}, {a: True}, []
         for depth in range(_MEMO_DEPTH + 1):
-            rows += covering(cover)
-            if depth == _MEMO_DEPTH or not expand:
+            rows += covering(level)
+            if depth == _MEMO_DEPTH:
                 break
-            cover, nxt = [], []
-            for c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
-                                                    "RETURN c.id, c.memoized = true, c.is_test = true, c.test_ids", expand):
-                known = known or depth == 0
-                if test:
-                    rows.append((tids, None, None))  # a test calling it
-                elif c not in seen:
-                    seen.add(c)
-                    cover.append(c)  # the tests running a caller reach it, cached or not
-                    if memo:
-                        nxt.append(c)  # cached too: so do its callers'
-            expand = nxt
-            if not cover:
+            callers: dict[str, list] = defaultdict(list)
+            for f, c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
+                                                       "RETURN f.id, c.id, c.memoized = true, c.is_test = true, c.test_ids",
+                                                level):
+                callers[f].append((c, bool(memo), bool(test), tids))
+            up = []
+            for f in level:
+                if not callers[f] and memo_of.get(f):
+                    unknown.append(f)
+                for c, memo, test, tids in callers[f]:
+                    if test:
+                        rows.append((tids, None, None))  # a test calling it
+                    elif c not in seen:
+                        seen.add(c)
+                        memo_of[c] = memo
+                        up.append(c)  # the tests running a caller reach it, cached or not
+            level = up
+            if not level:
                 break
-        out[a] = (rows, not known)
+        out[a] = (rows, unknown)
     return out
 
 
