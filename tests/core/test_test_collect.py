@@ -1358,6 +1358,68 @@ def test_command_runner_passing_without_coverage_is_an_error(tmp_path):
     assert res.coverage == {"t2": {}} and res.failed == ["t2"]
 
 
+_UNTESTED_RUN = """\
+import os, sys
+test, out = sys.argv[1:3]
+report = {
+    "t1": "SF:hot.rs\\nDA:1,2\\nend_of_record\\nSF:cold.rs\\nDA:1,0\\nend_of_record\\n",
+    "t2": "SF:hot.rs\\nDA:1,1\\nend_of_record\\nSF:cold.rs\\nDA:1,0\\nend_of_record\\n",
+    # failed part way: a report without the file, or with a line of it run, or none at all
+    "t3": os.environ.get("T3_REPORT"),
+}[test]
+if report:
+    with open(out, "w") as fh:
+        fh.write(report)
+sys.exit(1 if test in os.environ.get("FAILING", "t3").split(",") else 0)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+@pytest.mark.parametrize("t3, failing, want", [
+    (None, "t3", {"cold.rs"}),  # failed, no report
+    ("SF:hot.rs\nDA:1,1\nend_of_record\n", "t3", {"cold.rs"}),  # ...a report without the file
+    ("SF:hot.rs\nDA:1,1\nend_of_record\nSF:cold.rs\nDA:1,0\nend_of_record\n", "t3", {"cold.rs"}),
+    ("SF:cold.rs\nDA:1,1\nend_of_record\n", "t3", set()),  # ...a line of it ran
+    (None, "t1,t2,t3", set()),  # every test failed: no report tells a file untested
+])
+def test_a_failed_test_leaves_the_files_the_other_tests_measured_untested(monkeypatch, tmp_path, t3, failing, want):
+    """`tests-for` selects a failed test on every change, so it doesn't turn off the untested files."""
+    _write(tmp_path, {
+        "hot.rs": "a\n", "cold.rs": "b\n", "run_one.py": _UNTESTED_RUN,
+        ".auryn/tests.toml": f"""\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\nt3\\\\n'"
+            run = '{sys.executable} run_one.py {{id}} {{coverage_out}}'
+            format = "lcov"
+        """,
+    })
+    monkeypatch.setenv("FAILING", failing)
+    if t3 is not None:
+        monkeypatch.setenv("T3_REPORT", t3)
+    res = test_collect.collect(str(tmp_path), jobs=1)
+    assert res.errors == [] and sorted(res.failed) == sorted(failing.split(","))
+    assert res.untested_files == {"custom": want}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
+def test_a_test_that_wrote_no_report_without_failing_turns_off_the_untested_files(monkeypatch, tmp_path):
+    """Nothing selects it on every change: it is an error (a broken `run`), and no file is untested."""
+    monkeypatch.setenv("FAILING", "none")
+    _write(tmp_path, {
+        "hot.rs": "a\n", "cold.rs": "b\n", "run_one.py": _UNTESTED_RUN,
+        ".auryn/tests.toml": f"""\
+            [[runner]]
+            name = "custom"
+            list = "printf 't1\\\\nt2\\\\nt3\\\\n'"
+            run = '{sys.executable} run_one.py {{id}} {{coverage_out}}'
+        """,
+    })
+    res = test_collect.collect(str(tmp_path), jobs=1)
+    assert len(res.errors) == 1 and "wrote no {coverage_out}" in res.errors[0]
+    assert res.untested_files == {"custom": set()}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 @pytest.mark.parametrize("profdata, llvm_cov, wrote, error", [
     ("false", "true", True, "llvm-profdata merge failed"),

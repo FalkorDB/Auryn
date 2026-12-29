@@ -2,8 +2,9 @@
 with no line of it run in any, is code no test runs, whatever the runner: a change inside its
 functions selects nothing and is flagged `uncovered`, not every test above its folder. So is a new
 file, or one of declarations only (a Rust `mod.rs`), in a folder of such code that no test runs a
-line under. A recording with a test that failed or wrote no report tells no file untested; a file
-no report has (not built with coverage) runs everything, as before. A test naming another file of
+line under. A test that failed is left out of that (it runs on every change anyway); one that was
+skipped or wrote no report without failing tells no file untested. A file no report has (not built
+with coverage) runs everything, as before. A test naming another file of
 the same name (`effects/mod.rs`) does not run for this one. Recorded by `coverage collect` with a
 `command` runner whose "run" copies each test's LCOV, as FalkorDB's flow tests are recorded."""
 
@@ -79,11 +80,14 @@ def _commit(repo, msg):
     return repo.head.commit.hexsha
 
 
-def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES):
+def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES, failing=()):
+    """`failing`: the tests that fail after writing their report (one with no report fails too)."""
     root, reports = tmp_path / "proj", tmp_path / "lcov"
     reports.mkdir()
     for name, lines in lcov.items():
         (reports / f"{name}.info").write_text(_record(lines))
+    for name in failing:
+        (reports / f"{name}.fail").write_text("")
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
@@ -91,7 +95,8 @@ def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES)
     (root / ".auryn" / "tests.toml").write_text(
         '[[runner]]\nname = "flow"\nkind = "command"\n'
         "list = \"printf 'tests/flow/test_a.py\\\\ntests/flow/test_b.py\\\\nsrc/checks.rs::depth_is_two\\\\n'\"\n"
-        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}"\nformat = "lcov"\n')
+        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}} '
+        f'&& test ! -e {reports}/$(basename {{id}} .py).fail"\nformat = "lcov"\n')
     repo = git.Repo.init(str(root), initial_branch="main")
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
@@ -324,12 +329,43 @@ def test_a_new_file_beside_no_untested_code_still_runs_everything(graph, project
     assert _widened(sel), sel
 
 
-def test_a_recording_missing_a_report_tells_no_file_untested(graph, tmp_path, monkeypatch):
-    """test_b's coverage job failed (no report): what it would have run is unknown."""
-    root, repo, base = _setup(graph, tmp_path, monkeypatch, lcov={k: v for k, v in LCOV.items() if k != "test_b"})
-    assert test_impact.untested_files(graph) == set()
+def _only_failed(sel, test: str) -> bool:
+    """Nothing run-all, and one test selected whatever the change: the one that failed."""
+    return (not sel["run_all"] and {t.split("::")[0] for t in sel["tests"]} == {test}
+            and all(set(why) <= test_impact.UNCONDITIONAL for why in sel["tests"].values()))
+
+
+def test_a_failed_test_with_no_report_leaves_the_others_untested_files(graph, tmp_path, monkeypatch):
+    """test_b failed with no report: a change test_b would have run is still selected, by its failure
+    (every change selects it), so the files the other reports measured and none ran stay untested."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, lcov={k: v for k, v in LCOV.items() if k != "test_b"},
+                              failing=("test_b",))
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
     head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
-    assert _widened(_tests_for(root, base, head)), "a change there widens, as before"
+    sel = _tests_for(root, base, head)
+    assert _only_failed(sel, "tests/flow/test_b.py"), sel
+    assert any("insert" in u for u in sel["uncovered"]), sel
+
+
+def test_a_failed_test_with_a_report_does_not_turn_off_the_untested_files(graph, tmp_path, monkeypatch):
+    """The same, for a test that wrote its report and then failed."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, failing=("test_b",))
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
+    head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
+    sel = _tests_for(root, base, head)
+    assert _only_failed(sel, "tests/flow/test_b.py"), sel
+    assert any("insert" in u for u in sel["uncovered"]), sel
+
+
+@pytest.mark.parametrize("test_b, want", [
+    # stopped before it measured search.rs: not taken off the untested ones for lacking from that report
+    ({"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0}}, {"src/cold/insert.rs", "src/cold/search.rs"}),
+    # ...but a line of insert.rs it ran is a line some test ran
+    ({"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 3}, "src/cold/search.rs": {4: 0}}, {"src/cold/search.rs"}),
+])
+def test_a_failed_test_with_a_partial_report_only_adds_the_lines_it_ran(graph, tmp_path, monkeypatch, test_b, want):
+    _setup(graph, tmp_path, monkeypatch, lcov={**LCOV, "test_b": test_b}, failing=("test_b",))
+    assert test_impact.untested_files(graph) == want
 
 
 def test_a_file_one_report_lacks_is_not_untested(graph, tmp_path, monkeypatch):
@@ -344,13 +380,45 @@ def test_the_untested_accumulator():
     u.add({"a.rs": False, "b.rs": True, "c.rs": False})
     u.add({"a.rs": False, "b.rs": False, "d.rs": False})
     assert u.files() == {"a.rs"} and u.ran == {"b.rs"}
-    u.add({"a.rs": False}, ok=False)  # a failed test stopped part way
+    u.add({"a.rs": False}, ok=False)  # skipped, or pending: it stopped part way, and nothing selects it
     assert u.files() == set()
     v = test_collect._Untested()
     v.add({"a.rs": False})
     v.add(None)  # no report
     assert v.files() == set()
     assert test_collect._Untested().files() == set()
+
+
+def test_a_failed_test_does_not_turn_the_untested_accumulator_off():
+    """`tests-for` selects a failed test on every change ("failed last run"): what it would have
+    run can't slip past it, so only the other tests' reports tell the untested files."""
+    u = test_collect._Untested()
+    u.add({"a.rs": False, "b.rs": True})
+    u.add({"a.rs": False, "b.rs": False})
+    u.add(None, ok=False, failed=True)  # no report
+    assert u.files() == {"a.rs"}
+    u.add({"c.rs": False}, ok=False, failed=True)  # a partial report: what it lacks, it may have run
+    assert u.files() == {"a.rs"}
+    u.add({"a.rs": True}, ok=False, failed=True)  # ...and a line of a file it ran is run
+    assert u.files() == set() and u.ran == {"a.rs", "b.rs"}
+    # but a test that failed and left a skipped one beside it still leaves the set off
+    w = test_collect._Untested()
+    w.add({"a.rs": False})
+    w.add(None, ok=False, failed=True)
+    w.add({"a.rs": False}, ok=False)
+    assert w.files() == set()
+    w = test_collect._Untested()
+    w.add({"a.rs": False})
+    w.add(None, failed=True)
+    w.add(None)  # no report, and not failed
+    assert w.files() == set()
+
+
+def test_every_test_failed_leaves_no_file_untested():
+    u = test_collect._Untested()
+    u.add({"a.rs": False}, ok=False, failed=True)
+    u.add(None, ok=False, failed=True)
+    assert u.files() == set()
 
 
 @pytest.mark.parametrize("name, text, want", [
