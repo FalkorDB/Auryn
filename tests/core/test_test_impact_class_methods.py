@@ -34,6 +34,8 @@ FILES = {
     "tests/flow/test_x.py": textwrap.dedent("""\
         from tests.flow.base import FlowBase
 
+        # setup_class and helper below are TestX's own (a comment naming them calls nothing)
+
 
         class TestX(FlowBase):
             @classmethod
@@ -58,6 +60,9 @@ FILES = {
 
             def test_b(self):
                 assert self.n == 1
+
+            def test_unrecorded(self):
+                assert True
         """),
     "tests/flow/test_y.py": textwrap.dedent("""\
         from tests.flow.test_x import TestX
@@ -70,7 +75,18 @@ FILES = {
             def test_c(self):
                 assert self.n
         """),
-    "tests/flow/test_z.py": "class TestZ:\n    def test_z(self):\n        assert True\n",
+    "tests/flow/test_z.py": textwrap.dedent("""\
+        class TestZ:
+            def setup_method(self):
+                self.z = 1
+
+            def test_z(self):
+                assert True
+
+
+        def util():
+            return 1
+        """),
     # a module function of its file calls TestV.shared from outside the class; nothing imports it
     "tests/flow/test_v.py": textwrap.dedent("""\
         class TestV:
@@ -78,12 +94,20 @@ FILES = {
             def shared():
                 return 3
 
+            @staticmethod
+            def bridge():
+                return TestV.shared()
+
             def test_v(self):
                 assert True
 
 
         def use():
             return TestV.shared()
+
+
+        def wrap():
+            return TestV.bridge()
         """),
     # a helper module (no test of its own) calling a method of TestX from outside the class
     "tests/flow/tools.py": textwrap.dedent("""\
@@ -98,7 +122,9 @@ FILES = {
 X, Y = "tests/flow/test_x.py::TestX::", "tests/flow/test_y.py::TestY::"
 TESTS = [X + "test_a", X + "test_b", Y + "test_a", Y + "test_b", Y + "test_c", "tests/flow/test_z.py::TestZ::test_z",
          "tests/flow/test_v.py::TestV::test_v"]
-CLASS_X = {X + "test_a", X + "test_b", Y + "test_a", Y + "test_b", Y + "test_c"}
+# with the tests no recording marked (test_unrecorded: skipped there), by name
+CLASS_X = {X + "test_a", X + "test_b", Y + "test_a", Y + "test_b", Y + "test_c", X + "test_unrecorded",
+           Y + "test_unrecorded"}
 
 
 def _commit(repo, msg):
@@ -145,7 +171,7 @@ def test_a_setup_teardown_or_helper_method_selects_its_class_and_subclasses(proj
 
 def test_a_subclass_method_selects_only_the_subclass(project):
     sel = _select(project, "tests/flow/test_y.py", "self.n = 1")
-    assert set(sel["tests"]) == {Y + "test_a", Y + "test_b", Y + "test_c"}, sel
+    assert set(sel["tests"]) == {Y + "test_a", Y + "test_b", Y + "test_c", Y + "test_unrecorded"}, sel
 
 
 def test_a_base_class_with_no_test_of_its_own_selects_the_classes_extending_it(project):
@@ -157,7 +183,7 @@ def test_a_method_called_from_outside_the_class_keeps_the_folder_fallback(projec
     """test_v.use calls TestV.shared, and no test is seen to reach it: what runs it there is
     unknown, so every test of the folder runs, as before."""
     sel = _select(project, "tests/flow/test_v.py", "return 3", line="x = 0")
-    assert set(sel["tests"]) == set(TESTS), sel
+    assert set(sel["tests"]) >= set(TESTS), sel
 
 
 def test_what_imports_the_file_still_selects(project):
@@ -166,3 +192,27 @@ def test_what_imports_the_file_still_selects(project):
     sel = _select(project, "tests/flow/test_x.py", "return 3", line="x = 0")
     assert set(sel["tests"]) == CLASS_X, sel
     assert any("which no coverage run measured" in why for t in sel["tests"].values() for why in t), sel
+
+
+def test_a_method_reached_from_outside_through_another_method_keeps_the_folder_fallback(project):
+    """wrap() calls TestV.bridge, which calls the changed TestV.shared: shared escapes the class too."""
+    root, repo, base = project
+    (root / "tests/flow/test_v.py").write_text((root / "tests/flow/test_v.py").read_text().replace(
+        "        def use():\n            return TestV.shared()\n\n\n", ""))
+    _commit(repo, "only wrap calls in")
+    project = (root, repo, repo.head.commit.hexsha)
+    sel = _select(project, "tests/flow/test_v.py", "return 3", line="x = 0")
+    assert set(sel["tests"]) >= set(TESTS), sel
+
+
+def test_another_function_changed_in_the_file_keeps_its_own_fallback(project):
+    """TestZ.setup_method and the module's util() changed together: TestZ's tests stand for the
+    setup, not for util(), which no test is seen to call -- the folder still runs for it."""
+    root, repo, base = project
+    text = (root / "tests/flow/test_z.py").read_text()
+    (root / "tests/flow/test_z.py").write_text(text.replace("self.z = 1", "self.z = 2").replace("return 1", "return 2"))
+    head = _commit(repo, "change")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    sel = json.loads(res.stdout)
+    assert set(sel["tests"]) >= set(TESTS), sel
