@@ -15,7 +15,7 @@ between C and the base select runs; only their lockfiles and workflows no longer
 
 With C ahead of the base, the graph also lacks what only the older code had: the tests that ran
 the files the change touches run too, and when the change touches code no recorded test runs, every
-test (`tests-for` decides that; `tests_covering_files` is the query).
+test (`tests-for` decides that; `runners_covering_files` is the query).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from auryn.core.coverage_graph import COVERS, Span, _chunks
 
 
-def tests_covering_files(graph, spans: dict[str, list[Span]], files: Iterable[str], modules: dict[str, str]) -> set[str]:
+def runners_covering_files(graph, spans: dict[str, list[Span]], files: Iterable[str], modules: dict[str, str]) -> set[str]:
     """The runner ids of the tests whose recorded coverage ran any code of `files`: a function of
     theirs (`spans`, by file), or the code outside any function (their Module node, `modules`)."""
     files = set(files)

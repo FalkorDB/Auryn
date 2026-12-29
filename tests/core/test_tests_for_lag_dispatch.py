@@ -300,3 +300,15 @@ def test_a_test_the_base_branch_added_runs_when_it_reaches_the_change_through_a_
     own = json.JSONDecoder().raw_decode(res.stdout[res.stdout.index("{"):])[0]
     assert _names(own) == {"test_scale", "test_a"}, own
     assert own["coverage_commit_lag"]["left_out"] == 0, own
+
+
+def test_a_listed_runner_takes_the_tests_it_lists_or_cant_speak_for():
+    """The newer-coverage supplement adds only what the runner's list takes: a test it lists by its
+    cases, a case of a test it lists whole, a test in a language it lists nothing in -- not an
+    unlisted test of its own language (excluded by its config)."""
+    listed = ["tests/test_a.py::test_forward[a]", "tests/test_a.py::test_back", "tests/test_b.py::test_b"]
+    assert cli._listed_or_unspoken("tests/test_a.py::test_forward", listed)
+    assert cli._listed_or_unspoken("tests/test_a.py::test_back[x]", listed)
+    assert cli._listed_or_unspoken("pkg/foo_test.go::TestFoo", listed)
+    assert not cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", listed)
+    assert cli._listed_or_unspoken("tests/test_excluded.py::test_excluded", None)

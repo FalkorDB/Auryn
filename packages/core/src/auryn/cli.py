@@ -2459,7 +2459,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             # test whose recording ran code of a file the change touches; with code no recorded test
             # runs, or a graph not known to hold the head (it may lack the older code's functions), every test.
             from auryn.core import test_impact_lag
-            for rid in sorted(test_impact_lag.tests_covering_files(
+            for rid in sorted(test_impact_lag.runners_covering_files(
                     graph, test_impact.callable_spans(graph, project), _changed_files(root, old_rev, new_rev),
                     test_impact.module_nodes(graph, project))):
                 if _listed_or_unspoken(rid, listed):
@@ -2720,17 +2720,20 @@ def _is_ancestor(root, a, b) -> bool:
 
 
 def _listed_or_unspoken(rid: str, listed: list[str] | None) -> bool:
-    """Whether the runner takes `rid`: no list given, the list has it (or its test, of a case), or
-    the list names no test of its file (another runner's language)."""
+    """Whether the runner takes `rid`: no list given, the list has it (or its test, of a case; or
+    cases of it, when it is a whole test), or the list names no test in its file's language
+    (another runner's)."""
+    import posixpath
+
     from auryn.core import test_impact
 
     if listed is None:
         return True
-    ids = set(listed)
-    if rid in ids or test_impact._PARAMS.sub("", rid) in ids:
+    bare = test_impact._PARAMS.sub("", rid)
+    if any(i == rid or test_impact._PARAMS.sub("", i) == bare for i in listed):
         return True
-    where = rid.split("::", 1)[0]
-    return not any(i.split("::", 1)[0] == where for i in ids)
+    suffix = posixpath.splitext(rid.split("::", 1)[0])[1]
+    return not any(posixpath.splitext(i.split("::", 1)[0])[1] == suffix for i in listed)
 
 
 def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case):
@@ -2761,14 +2764,15 @@ def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, liste
                 if test_impact.in_project(pid, project) and sha}
     head_sha = _commit(root, new_rev) if new_rev else None
     synced_to_head = bool(head_sha) and recorded == {head_sha}
-    # what of their run_all is code (code that runs once per process, a data file the code reads)
-    modules = test_impact.module_nodes(graph, project)
-    lag_code = [e for e in lag_sel.run_all if " (" in e or e.split(" (", 1)[0] in modules
-                or not _environment_only(e)]
+    # what of their run_all may change what a test runs (`run_all_code`: code, a data file the code
+    # reads, a dependency file where coverage is order dependent), not a workflow or a lockfile alone
+    lag_code = _run_all_code(graph, project, list(lag_sel.run_all),
+                             _submodules(root, old_rev) if lag_sel.run_all else frozenset())
     kept = {rid: list(why) for rid, why in lag_sel.tests.items()}
     bases = {test_impact._PARAMS.sub("", r) for r in kept}  # (cases are kept by their test's bare id)
     cases = {rid: c for rid, c in lag_sel.measured_cases.items() if rid in kept or rid in bases}
-    return kept, lag_code, cases, bool(lag_sel.changed) or bool(lag_code), synced_to_head, list(lag_sel.uncovered)
+    code_changed = bool(lag_sel.changed) or bool(lag_code) or bool(lag_sel.uncovered)
+    return kept, lag_code, cases, code_changed, synced_to_head, list(lag_sel.uncovered)
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:
