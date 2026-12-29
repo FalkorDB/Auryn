@@ -175,6 +175,7 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
                 else:
                     module.functions.append(_function(node, src, http_imports=http_imports))
             module.calls = _module_calls(tree, http_imports)
+            _mark_cache_filled(module, _cache_fills(tree))
             names, rebound = _bound_names(tree.body, module_scope=True)
             module.local_names, module.value_rebound = sorted(names), sorted(rebound)
             for call in module.calls:  # module-scope callers store no source: keep each call's line
@@ -457,6 +458,54 @@ def _function(node: ast.FunctionDef | ast.AsyncFunctionDef, src: _Source, *, in_
     if in_class and fn.params:
         fn.self_attrs = _self_attrs(node, self_name=fn.params[0].name)
     return fn
+
+
+_CACHE_NAME = re.compile(r"cache|memo", re.IGNORECASE)
+
+
+def _cache_fills(tree: ast.Module) -> set[str]:
+    """The names of the functions whose results the module keeps in a cache of its own: called in
+    what is stored under a key of a container named like one (`self._memo[key] = self._build(key)`,
+    `_CACHE.setdefault(key, compute(key))`). Such a function runs once per key and process, as a
+    memoized one does (see resolution._memoized)."""
+    def cache_like(node: ast.expr) -> bool:
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+        return bool(_CACHE_NAME.search(name))
+
+    def called(value: ast.AST) -> Iterator[str]:
+        for n in ast.walk(value):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name):
+                    yield n.func.id
+                elif isinstance(n.func, ast.Attribute):
+                    yield n.func.attr
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Subscript) and cache_like(t.value) for t in targets):
+                out.update(called(node.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
+              and cache_like(node.func.value) and len(node.args) == 2):
+            out.update(called(node.args[1]))
+    return out
+
+
+def _mark_cache_filled(module: RawModule, names: set[str]) -> None:
+    if not names:
+        return
+
+    def mark(fns: list[RawFunction]) -> None:
+        for fn in fns:
+            fn.cache_filled = fn.name in names
+            mark(fn.nested)
+
+    def mark_classes(classes: list[RawClass]) -> None:
+        for cls in classes:
+            mark(cls.methods)
+            mark_classes(cls.nested)
+    mark(module.functions)
+    mark_classes(module.classes)
 
 
 def _nested_functions(body: list[ast.stmt], src: _Source, http_imports: frozenset[str] = frozenset(),
