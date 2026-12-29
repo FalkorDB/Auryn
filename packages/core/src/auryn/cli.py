@@ -2462,7 +2462,10 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         test_impact.drop_removed_tests(sel, read(new_rev) if new_rev is not None else str(root))
     sel.run_all = list(full_run)
     test_impact.fold_cases(sel)
+    ci_workflow = [e for e in sel.run_all if test_impact.is_ci_workflow(e)]  # a CI pipeline's definition
     run_all_reason = (missing or (f"{', '.join(sel.run_all)} changed" if sel.run_all else None))
+    if run_all_reason and ci_workflow and not missing:
+        run_all_reason += " (a CI workflow: it can change the environment the tests run in)"
     if missing:
         sel.run_all.append(missing_entry)
     for rid, fns in sorted(sel.removed_tests.items()):
@@ -2506,6 +2509,9 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                "time": _selection_time(rows, sel, listed),
                "durations": _selection_durations(rows, sel, listed),
                "run_all_reason": run_all_reason,
+               # the entries of run_all that are a CI pipeline's definition (`ci_workflow`): every
+               # test runs, as the environment they run in may have changed
+               "ci_workflow": ci_workflow,
                "run_all_code": run_all_code + [e for e in sel.run_all if e not in full_run],
                "run_all_rest": _run_all_rest(rows, sel, listed, units, run_all_code
                                              + [e for e in sel.run_all if e not in full_run]),
