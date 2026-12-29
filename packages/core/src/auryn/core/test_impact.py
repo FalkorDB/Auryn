@@ -3205,6 +3205,61 @@ def _tests_reaching(graph, fid: str) -> list[tuple[list[str], bool]]:
     return found
 
 
+def _class_of_tests(graph, ids: list[str],
+                    listed: TestList | None = None) -> dict[str, tuple[str, list[str], bool, set[str]]]:
+    """{method id: (its class's name, runner ids, called from outside, the methods of those classes)}
+    for the methods among `ids`
+    of a class that is not itself a test while its methods are (tests recorded one by one, `file::
+    Class::test`; #1399): its setup and teardown (`setup_class`, `setUp`, `setup_method`, a
+    `@BeforeEach`) and its helpers run in its tests, and in those of every class extending it, which
+    inherit them -- each by an id of that class (an inherited test method's node holds one per
+    class). Called from outside: a caller over CALLS that is no method of those classes (a module's
+    function, another class's): what runs it there is not one of these tests."""
+    out: dict[str, tuple[str, list[str], bool, set[str]]] = {}
+    if not ids:
+        return out
+    owners: dict[str, tuple[str, list[tuple[str, str, str]]]] = {}
+    for mid, kid, name, path, subs in _rows(
+            graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
+                   "WHERE coalesce(k.is_test, false) <> true "
+                   "OPTIONAL MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..8]->(k) "
+                   "RETURN id, k.id, k.name, coalesce(k.file_path, k.path), "
+                   "collect(DISTINCT [sub.id, sub.name, coalesce(sub.file_path, sub.path)])", ids):
+        owners[mid] = (name, [(kid, name, path)] + [tuple(x) for x in subs if x and x[0]])
+    if not owners:
+        return out
+    classes = {c[0]: c for _, cs in owners.values() for c in cs}
+    tests_of: dict[str, set[str]] = defaultdict(set)
+    methods: dict[str, set[str]] = defaultdict(set)
+    for cid, mid in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) RETURN id, m.id",
+                          list(classes)):
+        methods[cid].add(mid)
+    for cid, is_test, own, inherited in _rows(
+            graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
+                   "OPTIONAL MATCH (c)-[:EXTENDS|IMPLEMENTS*0..8]->(a)-[:HAS_METHOD]->(t) WHERE t.is_test = true "
+                   "RETURN id, c.is_test, c.test_ids, collect(t.test_ids)", list(classes)):
+        _, name, path = classes[cid]
+        if is_test:  # a subclass that is a test itself (C#, per class): its ids are its own
+            tests_of[cid].update(own or ())
+        # a method's ids: those under this class (an inherited one has one per class extending it)
+        cands = [r for tids in inherited for r in tids or ()] + (listed.in_files([path]) if listed and path else [])
+        for r in cands:
+            head = _PARAMS.sub("", r).rsplit("::", 1)[0]
+            if "::" in head and head.split("::", 1)[0] == path and head.rsplit("::", 1)[1] == name:
+                tests_of[cid].add(r)
+    callers: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    for mid, cid, oid in _rows(graph, "UNWIND $ids AS id MATCH (c)-[:CALLS]->(:Entity {id: id}) "
+                                      "OPTIONAL MATCH (o)-[:HAS_METHOD]->(c) RETURN id, c.id, o.id", list(owners)):
+        callers[mid].append((cid, oid))
+    for mid, (name, cs) in owners.items():
+        rids = sorted({r for c in cs for r in tests_of.get(c[0], ())})
+        if rids:
+            mine = {c[0] for c in cs}
+            out[mid] = (name, rids, any(oid not in mine for _, oid in callers.get(mid, ())),
+                        {m for c in mine for m in methods.get(c, ())})
+    return out
+
+
 def _inherited_runner_ids(graph, method_id: str, name: str) -> list[str]:
     """A test method also runs under every subclass of its class: pytest ids `path::Sub::name` for
     the subclasses that do not define `name` themselves."""
@@ -5680,6 +5735,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # selected (a test file's new helper comes before its new tests, which run it already) --
     # (function id or None for the file's top-level code, its file, whether anything imports it)
     unreached: list[tuple[str | None, str, bool]] = []
+    # methods of a test class recorded per test (_class_of_tests): its tests run them, so no folder
+    # fallback for them -- unless something outside the class calls them (their files, `called_out`:
+    # the fallback runs as before, the class's tests selected or not)
+    class_only: set[str] = set()
+    called_out: set[str] = set()
 
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
@@ -5691,7 +5751,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if untested(path):  # no test runs it: flagged, its importers (if any) selected already
                 flag_untested(path, fid)
                 continue
-            if not already_runs[path] and not imported and path not in folded:
+            if fid in class_only:
+                pass
+            elif (not already_runs[path] or path in called_out) and not imported and path not in folded:
                 folded.add(path)
                 by_folder(path, _non_code_scope(path))
             # Imports and folder fallbacks select candidates without showing the helper runs.
@@ -6107,6 +6169,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     in_test_class = dict(graph.ro_query(
         "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
         "RETURN id, k.test_ids", {"ids": ids}).result_set)
+    # ... and one whose coverage is taken per test, its methods the tests: an edit to its other
+    # methods (setup, teardown, helpers) changes the tests of the class and of those extending it
+    class_tests = _class_of_tests(graph, [f for f in ids if f not in in_test_class and f not in covered], listed)
     annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
                                     "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
                                                                   if x.path.endswith(CLASS_SOURCES)]))
@@ -6183,6 +6248,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # is in the diff too and selects its own tests. Flagged, not walked.
             sel.uncovered.append(fid)
             continue
+        if fid in class_tests:
+            # a method of a test class recorded per test (#1399): its class's tests run it, and those
+            # of the classes extending it -- not every test above its folder
+            cls, rids, outside, members = class_tests[fid]
+            sel.add([r for r in rids if live(r)], f"{s.name} is a method of the test class {cls}")
+            # a call the fast pass didn't resolve, in its file outside those classes' methods (a
+            # module's function): nothing need import the file to call it there
+            inside = [(x.lo, x.hi) for x in spans.get(s.path, ()) if x.id in members]
+            rest = "\n".join(ln for n, ln in enumerate((_read(source_root, s.path) or "").splitlines(), 1)
+                              if not any(lo <= n <= hi for lo, hi in inside))
+            outside = outside or re.search(rf"(?<!\w){re.escape(s.name.rsplit('.', 1)[-1])}(?!\w)", rest) is not None
+            # what reaches it otherwise still selects (its callers, its file's importers: a call the
+            # fast pass didn't resolve); called from outside, the folder fallback too
+            if outside:
+                called_out.add(s.path)
+            else:
+                class_only.add(fid)
         # new code, or code in a file no test was ever seen to run a line of: that file was most
         # likely outside what the coverage measured (a helper running in the test runner's own
         # process, while the run recorded the application's) -- so its callers say who runs it

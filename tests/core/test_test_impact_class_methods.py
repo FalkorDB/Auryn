@@ -1,0 +1,168 @@
+"""A test class whose tests are its methods, recorded one by one (`file::Class::test`, the class not
+itself a test; #1399): an edit to its setup or teardown (`setup_class`, `setup_method`,
+`teardown_class`, `setUp`) or to a helper method selects the tests of that class and of the classes
+extending it -- not every test above its folder. A method something outside the class calls keeps
+the selection it had too. Recorded as FalkorDB's flow tests are: the coverage is the server's, so
+no line of a test file is measured."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, test_impact
+from auryn.core.graph_client import GraphWriter
+
+FILES = {
+    "lib.py": "def work(x):\n    return x + 1\n",
+    "tests/__init__.py": "",
+    "tests/flow/__init__.py": "",
+    "tests/flow/base.py": textwrap.dedent("""\
+        class FlowBase:
+            @classmethod
+            def setup_class(cls):
+                cls.conn = 1
+
+            def tidy(self):
+                return 0
+        """),
+    "tests/flow/test_x.py": textwrap.dedent("""\
+        from tests.flow.base import FlowBase
+
+
+        class TestX(FlowBase):
+            @classmethod
+            def setup_class(cls):
+                cls.graph = "g"
+
+            def setup_method(self):
+                self.n = 1
+
+            @classmethod
+            def teardown_class(cls):
+                cls.graph = None
+
+            def helper(self):
+                return 2
+
+            def shared(self):
+                return 3
+
+            def test_a(self):
+                assert self.helper() == 2
+
+            def test_b(self):
+                assert self.n == 1
+        """),
+    "tests/flow/test_y.py": textwrap.dedent("""\
+        from tests.flow.test_x import TestX
+
+
+        class TestY(TestX):
+            def setup_method(self):
+                self.n = 1
+
+            def test_c(self):
+                assert self.n
+        """),
+    "tests/flow/test_z.py": "class TestZ:\n    def test_z(self):\n        assert True\n",
+    # a module function of its file calls TestV.shared from outside the class; nothing imports it
+    "tests/flow/test_v.py": textwrap.dedent("""\
+        class TestV:
+            @staticmethod
+            def shared():
+                return 3
+
+            def test_v(self):
+                assert True
+
+
+        def use():
+            return TestV.shared()
+        """),
+    # a helper module (no test of its own) calling a method of TestX from outside the class
+    "tests/flow/tools.py": textwrap.dedent("""\
+        from tests.flow.test_x import TestX
+
+
+        def use():
+            return TestX().shared()
+        """),
+}
+
+X, Y = "tests/flow/test_x.py::TestX::", "tests/flow/test_y.py::TestY::"
+TESTS = [X + "test_a", X + "test_b", Y + "test_a", Y + "test_b", Y + "test_c", "tests/flow/test_z.py::TestZ::test_z",
+         "tests/flow/test_v.py::TestV::test_v"]
+CLASS_X = {X + "test_a", X + "test_b", Y + "test_a", Y + "test_b", Y + "test_c"}
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+@pytest.fixture
+def project(graph, tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    for rel, text in FILES.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    base = _commit(repo, "init")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    # each test ran the server's code (lib.py here); no test file's line is measured
+    test_impact.ingest_coverage(graph, {t: {"lib.py": {2}} for t in TESTS}, complete=True)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    return root, repo, base
+
+
+def _select(project, rel, after, line="        self.extra = 0"):
+    """tests-for, a line added after the line holding `after` (as Dvir's repro adds one)."""
+    root, repo, base = project
+    lines = (root / rel).read_text().splitlines(keepends=True)
+    i = next(i for i, ln in enumerate(lines) if after in ln)
+    indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+    lines.insert(i + 1, indent + line.strip() + "\n")
+    (root / rel).write_text("".join(lines))
+    head = _commit(repo, "change")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    return json.loads(res.stdout)
+
+
+@pytest.mark.parametrize("after", ['cls.graph = "g"', "self.n = 1", "cls.graph = None", "return 2", "return 3"])
+def test_a_setup_teardown_or_helper_method_selects_its_class_and_subclasses(project, after):
+    """setup_class, setup_method, teardown_class, a helper: TestX's tests and TestY's (it inherits)."""
+    sel = _select(project, "tests/flow/test_x.py", after)
+    assert set(sel["tests"]) == CLASS_X and not sel["run_all"], sel
+
+
+def test_a_subclass_method_selects_only_the_subclass(project):
+    sel = _select(project, "tests/flow/test_y.py", "self.n = 1")
+    assert set(sel["tests"]) == {Y + "test_a", Y + "test_b", Y + "test_c"}, sel
+
+
+def test_a_base_class_with_no_test_of_its_own_selects_the_classes_extending_it(project):
+    sel = _select(project, "tests/flow/base.py", "cls.conn = 1")
+    assert set(sel["tests"]) == CLASS_X, sel
+
+
+def test_a_method_called_from_outside_the_class_keeps_the_folder_fallback(project):
+    """test_v.use calls TestV.shared, and no test is seen to reach it: what runs it there is
+    unknown, so every test of the folder runs, as before."""
+    sel = _select(project, "tests/flow/test_v.py", "return 3", line="x = 0")
+    assert set(sel["tests"]) == set(TESTS), sel
+
+
+def test_what_imports_the_file_still_selects(project):
+    """tools.py calls TestX().shared() (a call the fast pass may not resolve) and is imported by no
+    test, but test_y imports test_x: the tests importing the unmeasured file still run."""
+    sel = _select(project, "tests/flow/test_x.py", "return 3", line="x = 0")
+    assert set(sel["tests"]) == CLASS_X, sel
+    assert any("which no coverage run measured" in why for t in sel["tests"].values() for why in t), sel

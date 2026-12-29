@@ -663,7 +663,8 @@ Read like `always`.
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
-no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
+no coverage has seen (and for a method of a test class whose methods are the tests -- its setup,
+teardown or a helper -- the tests of that class and of the classes extending it), the tests of a file whose module-level code changed (in Python, a function's
 decorators and its non-literal default values and annotations count: they run at import -- but not
 those of a test, or a plain module-level function, that a change only inserts into a test module under
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
