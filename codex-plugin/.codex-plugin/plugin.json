@@ -1,6 +1,6 @@
 {
   "name": "auryn",
-  "version": "1.15.4",
+  "version": "1.15.5",
   "description": "Index a repository into a FalkorDB code graph and answer structural questions about it: where a symbol is defined, who calls it, what breaks if it changes, and how code connects.",
   "author": {
     "name": "FalkorDB",

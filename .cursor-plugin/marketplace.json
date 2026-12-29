@@ -8,7 +8,7 @@
       "name": "auryn",
       "source": "cursor-plugin",
       "description": "Answers structural questions about your code from a local code graph: where a symbol is defined, who calls it, what it calls, and what a change affects.",
-      "version": "1.15.4"
+      "version": "1.15.5"
     }
   ]
 }
