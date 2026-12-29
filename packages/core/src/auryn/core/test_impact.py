@@ -6102,11 +6102,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 f"MATCH (t)-[c:{COVERS}]->(f:Entity {{id: $id}}) WHERE c._inner IS NULL OR NOT $name IN c._inner "
                 "RETURN t.test_ids, t._cases, c._only", {"id": outer.id, "name": inner.name}).result_set:
             sel.add(by_case(tids, kept, only), f"covers {outer.name}, recorded before {inner.name} was measured apart")
-    # a test whose coverage is taken per class (one server or fixture per class): an edit to any
-    # of its methods changes that test
-    in_test_class = dict(graph.ro_query(
-        "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true "
-        "RETURN id, k.test_ids", {"ids": ids}).result_set)
+    per_class_tests, in_test_class = _class_tests(graph, ids, listed, project)
     annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
                                     "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
                                                                   if x.path.endswith(CLASS_SOURCES)]))
@@ -6123,13 +6119,16 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if listed is not None:
                 select_direct_tests(listed.by_node.get(fid), "changed test")
             continue
-        if fid in in_test_class:
-            select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
+        if fid in per_class_tests:
+            select_direct_tests(per_class_tests[fid], "changed test (method of a test class)")
             if not s.path.endswith(_CLASS_LEVEL):
+                select_direct_tests(in_test_class.get(fid), "changed test (method of a test class)")
                 continue
             # C#: a test class may be another's base, whose tests run this method too (below)
         if fid in unplaced and not re.search(rf"(?<!\w){re.escape(s.name.rsplit('.', 1)[-1])}(?!\w)",
                                              _read(source_root, s.path) or ""):
+            if fid in in_test_class:
+                select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
             continue  # deleted or renamed: what is in its place now is a change to the file's own code, selected above
         if s.path.endswith(_CLASS_LEVEL) and _jvm_test_annotated(annotations.get(fid)):
             # a C# test method, its own class's or a base class's: the classes that run it, whatever
@@ -6174,6 +6173,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, sorted(set(files)), listed, project),
                     f"{s.name} sets up its class's tests")
             continue
+        if fid in in_test_class:
+            select_direct_tests(in_test_class[fid], "changed test (method of a test class)")
+            if fid not in covered and (
+                _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path)))
+                or not measured(s.path)
+            ):
+                for tids, real in _tests_reaching(graph, fid):
+                    if (kept := [r for r in tids if live(r) and _runnable(r, listed)]):
+                        sel.add(kept, f"reaches {s.name} over CALLS" if real
+                                else f"may reach {s.name} (handed on as a value)")
+            continue
         if fid in covered:
             continue
         if (not _is_new(s, changed.get(s.path, []), inert_lines(s.path, _read(source_root, s.path)))
@@ -6207,6 +6217,143 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return finish()
+
+
+def _class_tests(graph, ids: list[str], listed: TestList | None = None,
+                 project: str | None = None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Tests belonging to each changed method's enclosing class and its subclasses.
+
+    Returns `(per_class, per_test)`:
+    - `per_class`: {fid: class.test_ids} when the class itself is a test (`k.is_test = true`).
+    - `per_test`: {fid: runner_ids} when a non-test method (or nested function inside one) belongs
+      to a class whose own or subclasses' methods are tests (`t.is_test = true` or in `listed`),
+      or whose class inherits tests from a superclass (`TestSub(Base)` overriding `setup_class`).
+    """
+    per_class: dict[str, list[str]] = defaultdict(list)
+    seen_per_class: dict[str, set[str]] = defaultdict(set)
+    class_of: dict[str, set[str]] = defaultdict(set)
+    for fid, kid, k_is_test, k_tids, m_is_test in _rows(
+            graph,
+            "UNWIND $ids AS id "
+            "MATCH (k:Entity)-[:HAS_METHOD]->(m:Entity)-[:HAS_NESTED_FUNCTION*0..6]->(:Entity {id: id}) "
+            "RETURN DISTINCT id, k.id, k.is_test = true, k.test_ids, m.is_test = true",
+            ids):
+        if k_is_test:
+            for tid in k_tids or ():
+                if tid not in seen_per_class[fid]:
+                    seen_per_class[fid].add(tid)
+                    per_class[fid].append(tid)
+        if not m_is_test:
+            class_of[fid].add(kid)
+
+    all_classes = {kid for kids in class_of.values() for kid in kids}
+    if not all_classes:
+        return dict(per_class), {}
+
+    children: dict[str, set[str]] = defaultdict(set)
+    frontier = set(all_classes)
+    seen = set(all_classes)
+    for _ in range(8):
+        if not frontier:
+            break
+        nxt: set[str] = set()
+        for sub, sup in _rows(
+                graph,
+                "UNWIND $ids AS id MATCH (sub)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
+                "RETURN DISTINCT sub.id, id",
+                sorted(frontier)):
+            if sub and in_project(sub, project):
+                children[sup].add(sub)
+                if sub not in seen:
+                    seen.add(sub)
+                    nxt.add(sub)
+        frontier = nxt
+
+    class_tests: dict[str, list[str]] = defaultdict(list)
+    seen_tids: dict[str, set[str]] = defaultdict(set)
+
+    def add_tests(cid: str, tids: Iterable[str] | None) -> None:
+        for tid in tids or ():
+            if tid not in seen_tids[cid]:
+                seen_tids[cid].add(tid)
+                class_tests[cid].append(tid)
+
+    seen_ids = sorted(seen)
+    for cid, c_tids in _rows(
+            graph,
+            "UNWIND $ids AS id MATCH (c:Entity {id: id}) WHERE c.is_test = true RETURN c.id, c.test_ids",
+            seen_ids):
+        add_tests(cid, c_tids)
+    for cid, mid, m_is_test, m_tids in _rows(
+            graph,
+            "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity) "
+            "RETURN DISTINCT c.id, m.id, m.is_test = true, m.test_ids",
+            seen_ids):
+        if m_is_test:
+            add_tests(cid, m_tids)
+        elif listed is not None and mid in listed.by_node:
+            add_tests(cid, listed.by_node[mid])
+
+    supers = _supertypes(graph, seen_ids)
+    all_supers = sorted(set().union(*supers.values()))
+    if all_supers:
+        super_tests: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
+        for sid, mid, tname, m_is_test, tids in _rows(
+                graph,
+                "UNWIND $ids AS id MATCH (s:Entity {id: id})-[:HAS_METHOD]->(t:Entity) "
+                "RETURN DISTINCT s.id, t.id, t.name, t.is_test = true, t.test_ids",
+                all_supers):
+            tids_list = list(tids or ()) if m_is_test else (
+                list(listed.by_node[mid]) if listed is not None and mid in listed.by_node else []
+            )
+            if tids_list:
+                super_tests[sid].append((tname, tids_list))
+        if super_tests:
+            own_names: dict[str, set[str]] = defaultdict(set)
+            for cid, mname in _rows(
+                    graph,
+                    "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity) "
+                    "RETURN DISTINCT c.id, m.name",
+                    seen_ids):
+                own_names[cid].add(mname)
+            for cid, cpath, cqn in _rows(
+                    graph,
+                    "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
+                    "RETURN c.id, coalesce(c.file_path, c.path), c.qualified_name",
+                    seen_ids):
+                if not (cpath and cqn and cpath.endswith(".py")):
+                    continue
+                module = _python_module(cpath, cid)
+                if not (module and cqn.startswith(module + ".")):
+                    continue
+                prefix = "::".join([cpath, *cqn[len(module) + 1:].split(".")]) + "::"
+                for sid in supers.get(cid, ()):
+                    for tname, tids_list in super_tests.get(sid, ()):
+                        if tname in own_names.get(cid, ()):
+                            continue
+                        add_tests(cid, [t for t in tids_list
+                                        if t == f"{prefix}{tname}" or t.startswith(f"{prefix}{tname}[")])
+
+    per_test: dict[str, list[str]] = {}
+    for fid, kids in class_of.items():
+        hierarchy: set[str] = set()
+        q = list(kids)
+        while q:
+            cur = q.pop()
+            if cur in hierarchy:
+                continue
+            hierarchy.add(cur)
+            q.extend(children.get(cur, ()))
+        found: list[str] = []
+        found_seen: set[str] = set()
+        for cid in sorted(hierarchy):
+            for tid in class_tests.get(cid, ()):
+                if tid not in found_seen:
+                    found_seen.add(tid)
+                    found.append(tid)
+        if found:
+            per_test[fid] = found
+    return dict(per_class), per_test
 
 
 _MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoized ones it runs under

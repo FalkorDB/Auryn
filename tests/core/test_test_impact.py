@@ -4832,3 +4832,484 @@ def test_a_ci_workflow_is_no_code_for_a_recording(path):
     from auryn import cli
 
     assert test_impact.is_ci_workflow(path) and cli._environment_only(path)
+
+
+# -- Issue #1399: non-test methods on per-test-recorded classes & hierarchies ----------------------
+
+class _FakeResult:
+    def __init__(self, rows):
+        self.result_set = rows
+
+
+class _MiniTestGraph:
+    """In-memory graph stub supporting the Cypher queries `select_tests` runs on classes, methods,
+    inheritance, coverage, and calls, so #1399 tests run on platforms without embedded FalkorDB."""
+
+    def __init__(self, entities: dict[str, dict], edges: list[tuple[str, str, str]],
+                 modules: dict[str, str]):
+        self.entities = entities  # id -> {"labels": set, "props": dict}
+        self.edges = edges        # (src_id, rel, dst_id)
+        self.modules = modules    # id -> path
+
+    def _has_label(self, nid: str, label: str) -> bool:
+        return label in self.entities.get(nid, {}).get("labels", ())
+
+    def _props(self, nid: str) -> dict:
+        return self.entities.get(nid, {}).get("props", {})
+
+    def _walk_up(self, start: str, rels: tuple[str, ...], min_d: int, max_d: int) -> set[str]:
+        seen = {start} if min_d == 0 else set()
+        frontier = {start}
+        for depth in range(1, max_d + 1):
+            nxt = {dst for src in frontier for s, r, dst in self.edges
+                   if s == src and r in rels and dst not in seen}
+            if not nxt:
+                break
+            if depth >= min_d:
+                seen |= nxt
+            frontier = nxt
+        return seen
+
+    def _walk_down(self, target: str, rels: tuple[str, ...], min_d: int, max_d: int) -> set[str]:
+        seen = {target} if min_d == 0 else set()
+        frontier = {target}
+        for depth in range(1, max_d + 1):
+            nxt = {src for dst in frontier for src, r, d in self.edges
+                   if d == dst and r in rels and src not in seen}
+            if not nxt:
+                break
+            if depth >= min_d:
+                seen |= nxt
+            frontier = nxt
+        return seen
+
+    def ro_query(self, q: str, params=None):
+        params = params or {}
+        ids = params.get("ids") or []
+        if "WHERE (n:Function OR n:Method)" in q or "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD]->(n)" in q:
+            if "n.file_path IS NOT NULL" in q:
+                return _FakeResult([
+                    [nid, p.get("name"), p.get("file_path"), p.get("line_start"), p.get("line_end"),
+                     p.get("qualified_name"), p.get("receiver_type")]
+                    for nid, e in self.entities.items()
+                    if ({"Function", "Method"} & e["labels"]) and (p := e["props"]).get("file_path")
+                    and (p.get("line_start") or 0) > 0
+                ])
+            return _FakeResult([])
+        if "MATCH (m) WHERE m:Module OR m:Package" in q:
+            return _FakeResult([[mid, path] for mid, path in self.modules.items()])
+        if "MATCH (f:File)" in q and "RETURN f.id, p ORDER BY f.id" in q:
+            return _FakeResult([])
+        if "WHERE n.is_decl = true" in q or "WHERE (d:Const OR d:EnumMember" in q or "RETURN d.id, d.name" in q:
+            return _FakeResult([])
+        if "n._lost_tests IS NOT NULL" in q:
+            return _FakeResult([])
+        if "MATCH (n:Entity) WHERE n.id IN $ids" in q or "MATCH (t:Entity) WHERE t.is_test = true AND t._gone_ran" in q:
+            return _FakeResult([])
+        if ("RETURN t.id, t.test_ids, t._cases" in q or "t.last_failed = true" in q
+                or "t.last_skipped = true" in q or "t._skipped_cases IS NOT NULL" in q):
+            return _FakeResult([])
+        if "MATCH (p:Project)" in q:
+            return _FakeResult([])
+        if "MATCH (t:Entity) WHERE t.is_test = true RETURN" in q:
+            return _FakeResult([
+                [nid, p.get("test_ids")]
+                for nid in self.entities
+                if (p := self._props(nid)).get("is_test") is True
+            ])
+        if "MATCH (n:Entity {id: id}) RETURN n.id, n.is_test, n.test_ids" in q:
+            return _FakeResult([
+                [nid, self._props(nid).get("is_test"), self._props(nid).get("test_ids")]
+                for nid in ids if nid in self.entities
+            ])
+        if "n._order_dependent" in q or "n._order_scope" in q or "n.memoized" in q:
+            return _FakeResult([])
+        if f"MATCH (t)-[c:{test_impact.COVERS}]->(f:Entity {{id: id}})" in q:
+            rows = []
+            for fid in ids:
+                for src, rel, dst in self.edges:
+                    if rel == test_impact.COVERS and dst == fid:
+                        p = self._props(src)
+                        rows.append([fid, p.get("test_ids"), p.get("_cases"), None])
+            return _FakeResult(rows)
+        if "MATCH (k:Entity)-[:HAS_METHOD]->(m:Entity)-[:HAS_NESTED_FUNCTION*0..6]->(:Entity {id: id})" in q:
+            rows = []
+            for fid in ids:
+                for k, r1, m in self.edges:
+                    if r1 == "HAS_METHOD" and fid in self._walk_up(m, ("HAS_NESTED_FUNCTION",), 0, 6):
+                        kp, mp = self._props(k), self._props(m)
+                        rows.append([fid, k, kp.get("is_test") is True, kp.get("test_ids"), mp.get("is_test") is True])
+            return _FakeResult(rows)
+        if "MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true" in q:
+            rows = []
+            for fid in ids:
+                for k, r1, m in self.edges:
+                    if r1 == "HAS_METHOD" and m == fid and self._props(k).get("is_test") is True:
+                        rows.append([fid, self._props(k).get("test_ids")])
+            return _FakeResult(rows)
+        if "MATCH (sub)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id})" in q:
+            return _FakeResult([
+                [src, dst] for dst in ids for src, r, d in self.edges
+                if d == dst and r in ("EXTENDS", "IMPLEMENTS")
+            ])
+        if "MATCH (:Entity {id: id})-[:EXTENDS|IMPLEMENTS]->(s)" in q:
+            return _FakeResult([
+                [src, dst] for src in ids for s, r, dst in self.edges
+                if s == src and r in ("EXTENDS", "IMPLEMENTS")
+            ])
+        if "MATCH (c:Entity {id: id}) WHERE c.is_test = true RETURN c.id, c.test_ids" in q:
+            return _FakeResult([
+                [cid, self._props(cid).get("test_ids")]
+                for cid in ids if self._props(cid).get("is_test") is True
+            ])
+        if "MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity)" in q:
+            if "RETURN DISTINCT c.id, m.name" in q:
+                return _FakeResult([
+                    [cid, self._props(m).get("name")]
+                    for cid in ids for s, r, m in self.edges if s == cid and r == "HAS_METHOD"
+                ])
+            return _FakeResult([
+                [cid, m, self._props(m).get("is_test") is True, self._props(m).get("test_ids")]
+                for cid in ids for s, r, m in self.edges if s == cid and r == "HAS_METHOD"
+            ])
+        if "MATCH (s:Entity {id: id})-[:HAS_METHOD]->(t:Entity)" in q:
+            return _FakeResult([
+                [sid, t, self._props(t).get("name"), self._props(t).get("is_test") is True,
+                 self._props(t).get("test_ids")]
+                for sid in ids for s, r, t in self.edges if s == sid and r == "HAS_METHOD"
+            ])
+        if "RETURN c.id, coalesce(c.file_path, c.path), c.qualified_name" in q:
+            return _FakeResult([
+                [cid, self._props(cid).get("file_path") or self._props(cid).get("path"),
+                 self._props(cid).get("qualified_name")]
+                for cid in ids if cid in self.entities
+            ])
+        if "MATCH (c)-[r:CALLS]->(:Entity {id: id})" in q:
+            rows = []
+            for fid in ids:
+                for caller, r, callee in self.edges:
+                    if r == "CALLS" and callee == fid:
+                        cp = self._props(caller)
+                        cov = [self._props(t).get("test_ids") for t, cr, d in self.edges
+                               if cr == test_impact.COVERS and d == caller]
+                        ktids = [self._props(k).get("test_ids") for k, hr, m in self.edges
+                                 if hr == "HAS_METHOD" and m == caller and self._props(k).get("is_test") is True]
+                        rows.append([caller, fid, False, cp.get("is_test"),
+                                     cp.get("test_ids") or (ktids[0] if ktids else None), cov, bool(ktids)])
+            return _FakeResult(rows)
+        if "MATCH (m)-[:IMPORTS" in q or "MATCH (x)-[:IMPORTS]" in q:
+            return _FakeResult([])
+        if "MATCH (c:Class)-[:HAS_METHOD]->(:Entity {id: $id})" in q and "EXTENDS*1..10" in q:
+            mid, mname = params.get("id"), params.get("name")
+            rows = []
+            for cls, r, m in self.edges:
+                if r == "HAS_METHOD" and m == mid:
+                    for sub in self._walk_down(cls, ("EXTENDS",), 1, 10):
+                        if not any(s == sub and hr == "HAS_METHOD" and self._props(hm).get("name") == mname
+                                   for s, hr, hm in self.edges):
+                            sp = self._props(sub)
+                            rows.append([sp.get("file_path"), sp.get("qualified_name"), sub])
+            return _FakeResult(rows)
+        if "MATCH (sub:Class)-[:EXTENDS*1..10]->(:Class)-[:HAS_METHOD]->(m)" in q:
+            files = set(params.get("files") or ())
+            rows = []
+            for cid, e in self.entities.items():
+                if self._has_label(cid, "Class") and e["props"].get("file_path") in files:
+                    for sup in self._walk_up(cid, ("EXTENDS",), 1, 10):
+                        for s, r, m in self.edges:
+                            if s == sup and r == "HAS_METHOD":
+                                rows.append([cid, e["props"]["file_path"], e["props"].get("qualified_name"),
+                                             self._props(m).get("name")])
+            return _FakeResult(rows)
+        if "MATCH (sub:Class)-[:HAS_METHOD]->(m)" in q:
+            files = set(params.get("files") or ())
+            return _FakeResult([
+                [cid, self._props(cid).get("file_path"), self._props(cid).get("qualified_name"),
+                 self._props(m).get("name")]
+                for cid in self.entities if self._has_label(cid, "Class") and self._props(cid).get("file_path") in files
+                for s, r, m in self.edges if s == cid and r == "HAS_METHOD"
+            ])
+        if "MATCH (t:Entity {id: id}) WHERE t.is_test = true" in q:
+            if "RETURN t.id LIMIT 1" in q:
+                hits = [[nid] for nid in ids if self._props(nid).get("is_test") is True]
+                return _FakeResult(hits[:1])
+            return _FakeResult([
+                [self._props(nid).get("test_ids")]
+                for nid in ids if self._props(nid).get("is_test") is True
+            ])
+        if "MATCH (m:Module) WHERE m.path = id" in q:
+            return _FakeResult([])
+        if f"OR ()-[:{test_impact.COVERS}]->(n)" in q:
+            covered_ids = {dst for _, rel, dst in self.edges if rel == test_impact.COVERS}
+            return _FakeResult([[nid] for nid in ids if nid in covered_ids])
+        if f"MATCH ()-[:{test_impact.COVERS}]->(n:Entity)" in q:
+            return _FakeResult([[dst] for _, rel, dst in self.edges if rel == test_impact.COVERS])
+        if "MATCH (m:Entity {id: id}) WHERE m.is_test = true" in q:
+            return _FakeResult([])
+        if "MATCH (n:Entity {id: id}) WHERE n._import_time = true" in q:
+            return _FakeResult([])
+        raise AssertionError(f"Unhandled query in _MiniTestGraph: {q}")
+
+
+def _build_1399_stub_graph():
+    """Build a graph mirroring per-test coverage with test classes, base classes, nested helpers,
+    a per-class test class, and a regular non-test class."""
+    entities: dict[str, dict] = {}
+    edges: list[tuple[str, str, str]] = []
+
+    def add_cls(nid, path, qn, *, is_test=False, test_ids=None):
+        entities[nid] = {
+            "labels": {"Class", "Entity"},
+            "props": {"id": nid, "name": qn.rsplit(".", 1)[-1], "file_path": path,
+                      "qualified_name": qn, "is_test": is_test, "test_ids": test_ids},
+        }
+
+    def add_fn(nid, name, path, lo, hi, qn, *, cls=None, parent_fn=None, is_test=False, test_ids=None, method=True):
+        entities[nid] = {
+            "labels": {"Method" if method else "Function", "Entity"},
+            "props": {"id": nid, "name": name, "file_path": path, "line_start": lo, "line_end": hi,
+                      "qualified_name": qn, "is_test": is_test, "test_ids": test_ids},
+        }
+        if cls:
+            edges.append((cls, "HAS_METHOD", nid))
+        if parent_fn:
+            edges.append((parent_fn, "HAS_NESTED_FUNCTION", nid))
+
+    # tests/test_suite.py: TestAlpha (per-test recorded), TestBeta (unrelated in same file)
+    p_suite = "tests/test_suite.py"
+    c_alpha = "py://p/module/tests.test_suite.class.TestAlpha"
+    add_cls(c_alpha, p_suite, "tests.test_suite.TestAlpha", is_test=False)
+    m_setup = "py://p/module/tests.test_suite.class.TestAlpha.method.setup_class()"
+    m_teardown = "py://p/module/tests.test_suite.class.TestAlpha.method.teardown_class()"
+    m_helper = "py://p/module/tests.test_suite.class.TestAlpha.method.helper()"
+    m_inner = "py://p/module/tests.test_suite.class.TestAlpha.method.setup_class.func.make()"
+    m_ta = "py://p/module/tests.test_suite.class.TestAlpha.method.test_a()"
+    m_tb = "py://p/module/tests.test_suite.class.TestAlpha.method.test_b()"
+    m_tnew = "py://p/module/tests.test_suite.class.TestAlpha.method.test_new()"
+    add_fn(m_setup, "setup_class", p_suite, 2, 6, "tests.test_suite.TestAlpha.setup_class", cls=c_alpha)
+    add_fn(m_inner, "make", p_suite, 3, 4, "tests.test_suite.TestAlpha.setup_class.make",
+           parent_fn=m_setup, method=False)
+    add_fn(m_teardown, "teardown_class", p_suite, 8, 9, "tests.test_suite.TestAlpha.teardown_class", cls=c_alpha)
+    add_fn(m_helper, "helper", p_suite, 11, 12, "tests.test_suite.TestAlpha.helper", cls=c_alpha)
+    add_fn(m_ta, "test_a", p_suite, 14, 15, "tests.test_suite.TestAlpha.test_a",
+           cls=c_alpha, is_test=True, test_ids=[f"{p_suite}::TestAlpha::test_a"])
+    add_fn(m_tb, "test_b", p_suite, 17, 18, "tests.test_suite.TestAlpha.test_b",
+           cls=c_alpha, is_test=True, test_ids=[f"{p_suite}::TestAlpha::test_b"])
+    add_fn(m_tnew, "test_new", p_suite, 20, 21, "tests.test_suite.TestAlpha.test_new", cls=c_alpha)
+
+    c_beta = "py://p/module/tests.test_suite.class.TestBeta"
+    add_cls(c_beta, p_suite, "tests.test_suite.TestBeta", is_test=False)
+    m_beta = "py://p/module/tests.test_suite.class.TestBeta.method.test_beta()"
+    add_fn(m_beta, "test_beta", p_suite, 25, 26, "tests.test_suite.TestBeta.test_beta",
+           cls=c_beta, is_test=True, test_ids=[f"{p_suite}::TestBeta::test_beta"])
+
+    # tests/test_other.py: unrelated test in the same folder
+    p_other = "tests/test_other.py"
+    f_other = "py://p/module/tests.test_other.func.test_other()"
+    add_fn(f_other, "test_other", p_other, 1, 2, "tests.test_other.test_other",
+           is_test=True, test_ids=[f"{p_other}::test_other"], method=False)
+    edges.append((f_other, "CALLS", m_helper))  # test_other also calls TestAlpha.helper
+
+    # Cross-file multi-hop inheritance: Base (tests/base.py) -> Mid (tests/mid.py) -> TestChild (tests/sub/test_child.py)
+    p_base, p_mid, p_child = "tests/base.py", "tests/mid.py", "tests/sub/test_child.py"
+    c_base = "py://p/module/tests.base.class.Base"
+    c_mid = "py://p/module/tests.mid.class.Mid"
+    c_child = "py://p/module/tests.sub.test_child.class.TestChild"
+    add_cls(c_base, p_base, "tests.base.Base", is_test=False)
+    add_cls(c_mid, p_mid, "tests.mid.Mid", is_test=False)
+    add_cls(c_child, p_child, "tests.sub.test_child.TestChild", is_test=False)
+    edges.append((c_mid, "EXTENDS", c_base))
+    edges.append((c_child, "EXTENDS", c_mid))
+    m_base_setup = "py://p/module/tests.base.class.Base.method.setup_class()"
+    m_base_async = "py://p/module/tests.base.class.Base.method.asyncSetUp()"
+    m_child_t1 = "py://p/module/tests.sub.test_child.class.TestChild.method.test_one()"
+    m_child_t2 = "py://p/module/tests.sub.test_child.class.TestChild.method.test_two()"
+    add_fn(m_base_setup, "setup_class", p_base, 2, 4, "tests.base.Base.setup_class", cls=c_base)
+    add_fn(m_base_async, "asyncSetUp", p_base, 6, 8, "tests.base.Base.asyncSetUp", cls=c_base)
+    add_fn(m_child_t1, "test_one", p_child, 4, 5, "tests.sub.test_child.TestChild.test_one",
+           cls=c_child, is_test=True, test_ids=[f"{p_child}::TestChild::test_one"])
+    add_fn(m_child_t2, "test_two", p_child, 7, 8, "tests.sub.test_child.TestChild.test_two",
+           cls=c_child, is_test=True, test_ids=[f"{p_child}::TestChild::test_two"])
+
+    # Inherited test method: BaseWithTest.test_inh -> TestSubOnlySetup (overrides setup_class only) & TestSubSibling
+    p_inh_base, p_inh_sub = "tests/inh_base.py", "tests/test_inh_sub.py"
+    c_inh_base = "py://p/module/tests.inh_base.class.BaseWithTest"
+    c_inh_sub = "py://p/module/tests.test_inh_sub.class.TestSubOnlySetup"
+    add_cls(c_inh_base, p_inh_base, "tests.inh_base.BaseWithTest", is_test=False)
+    add_cls(c_inh_sub, p_inh_sub, "tests.test_inh_sub.TestSubOnlySetup", is_test=False)
+    edges.append((c_inh_sub, "EXTENDS", c_inh_base))
+    m_inh_test = "py://p/module/tests.inh_base.class.BaseWithTest.method.test_inh()"
+    m_inh_sub_setup = "py://p/module/tests.test_inh_sub.class.TestSubOnlySetup.method.setup_class()"
+    add_fn(m_inh_test, "test_inh", p_inh_base, 2, 3, "tests.inh_base.BaseWithTest.test_inh",
+           cls=c_inh_base, is_test=True,
+           test_ids=[f"{p_inh_sub}::TestSubOnlySetup::test_inh", "tests/test_inh_sib.py::TestSib::test_inh"])
+    add_fn(m_inh_sub_setup, "setup_class", p_inh_sub, 4, 5, "tests.test_inh_sub.TestSubOnlySetup.setup_class",
+           cls=c_inh_sub)
+
+    # Per-class recorded test class (k.is_test = true)
+    p_per_cls = "tests/test_per_class.py"
+    c_per_cls = "py://p/module/tests.test_per_class.class.TestWhole"
+    add_cls(c_per_cls, p_per_cls, "tests.test_per_class.TestWhole", is_test=True,
+            test_ids=[f"{p_per_cls}::TestWhole"])
+    add_fn("py://p/module/tests.test_per_class.class.TestWhole.method.helper()", "helper", p_per_cls, 2, 3,
+           "tests.test_per_class.TestWhole.helper", cls=c_per_cls)
+
+    # Regular non-test class with no test methods in its hierarchy
+    p_prod = "pkg/util.py"
+    c_prod = "py://p/module/pkg.util.class.Helper"
+    add_cls(c_prod, p_prod, "pkg.util.Helper", is_test=False)
+    add_fn("py://p/module/pkg.util.class.Helper.method.work()", "work", p_prod, 2, 3, "pkg.util.Helper.work", cls=c_prod)
+    add_fn("py://p/module/pkg.util.class.Helper.method.used()", "used", p_prod, 5, 6, "pkg.util.Helper.used", cls=c_prod)
+    edges.append((m_ta, test_impact.COVERS, "py://p/module/pkg.util.class.Helper.method.used()"))
+    # First test ran setup_class once (test_b did not get COVERS on setup_class)
+    edges.append((m_ta, test_impact.COVERS, m_setup))
+
+    modules = {
+        p_suite: "py://p/module/tests.test_suite",
+        p_other: "py://p/module/tests.test_other",
+        p_base: "py://p/module/tests.base",
+        p_mid: "py://p/module/tests.mid",
+        p_child: "py://p/module/tests.sub.test_child",
+        p_inh_base: "py://p/module/tests.inh_base",
+        p_inh_sub: "py://p/module/tests.test_inh_sub",
+        p_per_cls: "py://p/module/tests.test_per_class",
+        p_prod: "py://p/module/pkg.util",
+    }
+    return _MiniTestGraph(entities, edges, modules)
+
+
+def test_per_test_class_non_test_methods_select_class_and_subclass_tests_only():
+    """Issue #1399: editing setup_class / teardown_class / helper / nested helper on a per-test
+    class or its base class selects the tests of that class and its subclasses, never widening
+    to the whole folder."""
+    g = _build_1399_stub_graph()
+    alpha_tests = ["tests/test_suite.py::TestAlpha::test_a", "tests/test_suite.py::TestAlpha::test_b"]
+
+    # setup_class (covered only by test_a): must select BOTH test_a and test_b, not TestBeta or test_other
+    sel = test_impact.select_tests(g, {"tests/test_suite.py": [(2, 2)]})
+    assert sorted(sel.tests) == alpha_tests and sel.uncovered == []
+
+    # nested function inside setup_class: selects TestAlpha's tests, not uncovered / folder
+    sel = test_impact.select_tests(g, {"tests/test_suite.py": [(3, 4)]})
+    assert sorted(sel.tests) == alpha_tests and sel.uncovered == []
+
+    # teardown_class (uncovered): selects TestAlpha's tests, not TestBeta / test_other / uncovered
+    sel = test_impact.select_tests(g, {"tests/test_suite.py": [(8, 9)]})
+    assert sorted(sel.tests) == alpha_tests and sel.uncovered == []
+
+    # helper method also called via CALLS by test_other: unions TestAlpha's tests and test_other
+    sel = test_impact.select_tests(g, {"tests/test_suite.py": [(11, 12)]})
+    assert sorted(sel.tests) == sorted([*alpha_tests, "tests/test_other.py::test_other"]) and sel.uncovered == []
+
+    # new test method in TestAlpha (not yet is_test=true): selects only test_new, not test_a / test_b
+    sel = test_impact.select_tests(g, {"tests/test_suite.py": [(20, 21)]})
+    assert sorted(sel.tests) == ["tests/test_suite.py::TestAlpha::test_new"]
+
+    # cross-file multi-hop inheritance: Base (no direct tests) -> Mid -> TestChild
+    child_tests = ["tests/sub/test_child.py::TestChild::test_one", "tests/sub/test_child.py::TestChild::test_two"]
+    for line in (2, 6):  # setup_class and asyncSetUp
+        sel = test_impact.select_tests(g, {"tests/base.py": [(line, line)]})
+        assert sorted(sel.tests) == child_tests and sel.uncovered == []
+
+    # subclass overriding setup_class while inheriting test_inh from BaseWithTest:
+    # selects TestSubOnlySetup::test_inh, not sibling TestSib
+    sel = test_impact.select_tests(g, {"tests/test_inh_sub.py": [(4, 5)]})
+    assert sorted(sel.tests) == ["tests/test_inh_sub.py::TestSubOnlySetup::test_inh"] and sel.uncovered == []
+
+    # per-class recorded class (k.is_test = true) remains unchanged
+    sel = test_impact.select_tests(g, {"tests/test_per_class.py": [(2, 3)]})
+    assert sorted(sel.tests) == ["tests/test_per_class.py::TestWhole"]
+
+    # regular non-test class with no test methods in its hierarchy still falls through normally
+    sel = test_impact.select_tests(g, {"pkg/util.py": [(2, 3)]})
+    assert sel.tests == {} and sel.uncovered == ["py://p/module/pkg.util.class.Helper.method.work()"]
+
+
+def test_per_test_class_setup_class_and_inherited_helpers_real_graph(graph, tmp_path):
+    """Integration (#1399): real Python ingest + per-test coverage recording where a test class
+    and its base class have setup_class, teardown_class, asyncSetUp, and helper methods."""
+    files = {
+        "pkg/__init__.py": "",
+        "pkg/calc.py": "def add(a, b):\n    return a + b\n",
+        "tests/__init__.py": "",
+        "tests/base.py": (
+            "class BaseSuite:\n"
+            "    @classmethod\n"
+            "    def setup_class(cls):\n"
+            "        def make():\n"
+            "            return 10\n"
+            "        cls.base = make()\n\n"
+            "    async def asyncSetUp(self):\n"
+            "        self.ready = True\n"
+        ),
+        "tests/mid.py": (
+            "from tests.base import BaseSuite\n\n\n"
+            "class MidSuite(BaseSuite):\n"
+            "    pass\n"
+        ),
+        "tests/sub/__init__.py": "",
+        "tests/sub/test_calc.py": (
+            "from pkg.calc import add\nfrom tests.mid import MidSuite\n\n\n"
+            "class TestCalc(MidSuite):\n"
+            "    @classmethod\n"
+            "    def setup_class(cls):\n"
+            "        super().setup_class()\n"
+            "        cls.bias = 1\n\n"
+            "    @classmethod\n"
+            "    def teardown_class(cls):\n"
+            "        cls.bias = 0\n\n"
+            "    def helper(self, x):\n"
+            "        return x + self.bias\n\n"
+            "    def test_first(self):\n"
+            "        assert add(self.base, self.helper(1)) == 12\n\n"
+            "    def test_second(self):\n"
+            "        assert add(self.base, 2) == 12\n"
+        ),
+        "tests/test_unrelated.py": (
+            "from pkg.calc import add\n\n\n"
+            "def test_unrelated():\n"
+            "    assert add(1, 2) == 3\n"
+        ),
+        "pkg/non_test.py": (
+            "class PlainHelper:\n"
+            "    def unused_method(self):\n"
+            "        return 99\n"
+        ),
+    }
+    root = tmp_path / "proj"
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    repo = git.Repo.init(str(root), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    repo.index.commit("init", author=actor, committer=actor)
+    _ingest(graph, root)
+
+    # Record per-test coverage (only pkg/ and test bodies, as --cov=pkg or partial setup coverage)
+    cov = {
+        "tests/sub/test_calc.py::TestCalc::test_first": {"pkg/calc.py": {2}, "tests/sub/test_calc.py": {9, 16, 19}},
+        "tests/sub/test_calc.py::TestCalc::test_second": {"pkg/calc.py": {2}, "tests/sub/test_calc.py": {22}},
+        "tests/test_unrelated.py::test_unrelated": {"pkg/calc.py": {2}, "tests/test_unrelated.py": {5}},
+    }
+    test_impact.ingest_coverage(graph, cov)
+
+    expected = [
+        "tests/sub/test_calc.py::TestCalc::test_first",
+        "tests/sub/test_calc.py::TestCalc::test_second",
+    ]
+    # Changing TestCalc.setup_class (covered only by test_first) or teardown_class / helper (uncovered)
+    # selects BOTH TestCalc tests and NOT tests/test_unrelated.py
+    for lines in [(9, 9), (13, 13), (16, 16)]:
+        sel = test_impact.select_tests(graph, {"tests/sub/test_calc.py": [lines]}, str(root))
+        assert sorted(sel.tests) == expected and sel.uncovered == []
+
+    # Changing BaseSuite.setup_class, nested make(), or asyncSetUp across files selects TestCalc's tests only
+    for lines in [(4, 5), (6, 6), (9, 9)]:
+        sel = test_impact.select_tests(graph, {"tests/base.py": [lines]}, str(root))
+        assert sorted(sel.tests) == expected and sel.uncovered == []
+
+    # Regular non-test class still reports uncovered
+    sel = test_impact.select_tests(graph, {"pkg/non_test.py": [(3, 3)]}, str(root))
+    assert sel.tests == {} and len(sel.uncovered) == 1
+
