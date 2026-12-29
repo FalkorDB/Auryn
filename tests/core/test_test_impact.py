@@ -4910,6 +4910,12 @@ class _MiniTestGraph:
                 or "t.last_skipped = true" in q or "t._skipped_cases IS NOT NULL" in q):
             return _FakeResult([])
         if "MATCH (p:Project)" in q:
+            if "p.repo_uri" in q:
+                return _FakeResult([
+                    [nid, e["props"].get("name"), e["props"].get("repo_uri"),
+                     e["props"].get("base_commit"), e["props"].get("dirty_paths"), e["props"].get("commit_sha")]
+                    for nid, e in self.entities.items() if "Project" in e["labels"]
+                ])
             return _FakeResult([])
         if "MATCH (t:Entity) WHERE t.is_test = true RETURN" in q:
             return _FakeResult([
@@ -4923,6 +4929,9 @@ class _MiniTestGraph:
                 for nid in ids if nid in self.entities
             ])
         if "n._order_dependent" in q or "n._order_scope" in q or "n.memoized" in q:
+            return _FakeResult([])
+        if ("RETURN m.id, m.annotations" in q or "RETURN m.id, m.kind" in q
+                or "HAS_NESTED_TYPE*0..6" in q or "AND c.is_test = true RETURN DISTINCT c.id, c.test_ids" in q):
             return _FakeResult([])
         if f"MATCH (t)-[c:{test_impact.COVERS}]->(f:Entity {{id: id}})" in q:
             rows = []
@@ -4938,7 +4947,9 @@ class _MiniTestGraph:
                 for k, r1, m in self.edges:
                     if r1 == "HAS_METHOD" and fid in self._walk_up(m, ("HAS_NESTED_FUNCTION",), 0, 6):
                         kp, mp = self._props(k), self._props(m)
-                        rows.append([fid, k, kp.get("is_test") is True, kp.get("test_ids"), mp.get("is_test") is True])
+                        rows.append([fid, k, kp.get("is_test") is True, kp.get("test_ids"),
+                                     mp.get("is_test") is True, kp.get("file_path") or kp.get("path"),
+                                     kp.get("qualified_name")])
             return _FakeResult(rows)
         if "MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) WHERE k.is_test = true" in q:
             rows = []
@@ -4948,28 +4959,23 @@ class _MiniTestGraph:
                         rows.append([fid, self._props(k).get("test_ids")])
             return _FakeResult(rows)
         if "MATCH (sub)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id})" in q:
-            return _FakeResult([
-                [src, dst] for dst in ids for src, r, d in self.edges
-                if d == dst and r in ("EXTENDS", "IMPLEMENTS")
-            ])
+            rows = []
+            for dst in ids:
+                for src, r, d in self.edges:
+                    if d == dst and r in ("EXTENDS", "IMPLEMENTS"):
+                        sp = self._props(src)
+                        rows.append([src, dst, sp.get("is_test") is True, sp.get("test_ids"),
+                                     sp.get("file_path") or sp.get("path"), sp.get("qualified_name")])
+            return _FakeResult(rows)
         if "MATCH (:Entity {id: id})-[:EXTENDS|IMPLEMENTS]->(s)" in q:
             return _FakeResult([
                 [src, dst] for src in ids for s, r, dst in self.edges
                 if s == src and r in ("EXTENDS", "IMPLEMENTS")
             ])
-        if "MATCH (c:Entity {id: id}) WHERE c.is_test = true RETURN c.id, c.test_ids" in q:
-            return _FakeResult([
-                [cid, self._props(cid).get("test_ids")]
-                for cid in ids if self._props(cid).get("is_test") is True
-            ])
         if "MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity)" in q:
-            if "RETURN DISTINCT c.id, m.name" in q:
-                return _FakeResult([
-                    [cid, self._props(m).get("name")]
-                    for cid in ids for s, r, m in self.edges if s == cid and r == "HAS_METHOD"
-                ])
             return _FakeResult([
-                [cid, m, self._props(m).get("is_test") is True, self._props(m).get("test_ids")]
+                [cid, m, self._props(m).get("name"), self._props(m).get("is_test") is True,
+                 self._props(m).get("test_ids")]
                 for cid in ids for s, r, m in self.edges if s == cid and r == "HAS_METHOD"
             ])
         if "MATCH (s:Entity {id: id})-[:HAS_METHOD]->(t:Entity)" in q:
@@ -4978,12 +4984,25 @@ class _MiniTestGraph:
                  self._props(t).get("test_ids")]
                 for sid in ids for s, r, t in self.edges if s == sid and r == "HAS_METHOD"
             ])
-        if "RETURN c.id, coalesce(c.file_path, c.path), c.qualified_name" in q:
+        if "MATCH (c:Class {name: $cls}) WHERE c.file_path IN $files RETURN c.id, c.mro" in q:
+            files = set(params.get("files") or ())
             return _FakeResult([
-                [cid, self._props(cid).get("file_path") or self._props(cid).get("path"),
-                 self._props(cid).get("qualified_name")]
-                for cid in ids if cid in self.entities
+                [cid, e["props"].get("mro")]
+                for cid, e in self.entities.items()
+                if self._has_label(cid, "Class") and e["props"].get("name") == params.get("cls")
+                and e["props"].get("file_path") in files
             ])
+        if "MATCH (c:Class {name: $cls})-[:EXTENDS*1..10]->(b)-[:HAS_METHOD]->(m {name: $m})" in q:
+            files = set(params.get("files") or ())
+            rows = []
+            for cid, e in self.entities.items():
+                if (self._has_label(cid, "Class") and e["props"].get("name") == params.get("cls")
+                        and e["props"].get("file_path") in files):
+                    for b in self._walk_up(cid, ("EXTENDS",), 1, 10):
+                        for s, r, m in self.edges:
+                            if s == b and r == "HAS_METHOD" and self._props(m).get("name") == params.get("m"):
+                                rows.append([m])
+            return _FakeResult(rows)
         if "MATCH (c)-[r:CALLS]->(:Entity {id: id})" in q:
             rows = []
             for fid in ids:
@@ -4997,7 +5016,12 @@ class _MiniTestGraph:
                         rows.append([caller, fid, False, cp.get("is_test"),
                                      cp.get("test_ids") or (ktids[0] if ktids else None), cov, bool(ktids)])
             return _FakeResult(rows)
+        if "OPTIONAL MATCH (t)-[c:" in q and "m._order_dependent" in q:
+            return _FakeResult([[None, [], None, None]])
         if "MATCH (m)-[:IMPORTS" in q or "MATCH (x)-[:IMPORTS]" in q:
+            if "IMPORTS*1.." in q and "id" in params:
+                mods = self._walk_down(params["id"], ("IMPORTS",), 1, 6)
+                return _FakeResult([[m, self.modules[m]] for m in sorted(mods) if m in self.modules])
             return _FakeResult([])
         if "MATCH (c:Class)-[:HAS_METHOD]->(:Entity {id: $id})" in q and "EXTENDS*1..10" in q:
             mid, mname = params.get("id"), params.get("name")
@@ -5042,11 +5066,30 @@ class _MiniTestGraph:
         if f"OR ()-[:{test_impact.COVERS}]->(n)" in q:
             covered_ids = {dst for _, rel, dst in self.edges if rel == test_impact.COVERS}
             return _FakeResult([[nid] for nid in ids if nid in covered_ids])
+        if f"MATCH (t)-[:{test_impact.COVERS}]->(f:Entity {{id: id}}) RETURN DISTINCT t.test_ids" in q:
+            return _FakeResult([
+                [self._props(src).get("test_ids")]
+                for fid in ids for src, rel, dst in self.edges
+                if rel == test_impact.COVERS and dst == fid
+            ])
         if f"MATCH ()-[:{test_impact.COVERS}]->(n:Entity)" in q:
             return _FakeResult([[dst] for _, rel, dst in self.edges if rel == test_impact.COVERS])
         if "MATCH (m:Entity {id: id}) WHERE m.is_test = true" in q:
             return _FakeResult([])
-        if "MATCH (n:Entity {id: id}) WHERE n._import_time = true" in q:
+        if "WHERE (n.file_path = $p OR n.file = $p) AND n.line_start > 0" in q:
+            p = params.get("p")
+            return _FakeResult([
+                [nid, e["props"].get("name"), next(iter(e["labels"] - {"Entity", "Embeddable"}), "Entity"),
+                 e["props"].get("line_start"), e["props"].get("line_end")]
+                for nid, e in self.entities.items()
+                if e["props"].get("file_path") == p and (e["props"].get("line_start") or 0) > 0
+            ])
+        if ("HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE" in q
+                or "HAS_NESTED_TYPE*1..3" in q
+                or "MATCH (n)-[:DEFINED_IN]->(f)" in q
+                or "MATCH (f)-[:DEFINES]->(n)" in q):
+            return _FakeResult([])
+        if "WHERE n._import_time = true" in q:
             return _FakeResult([])
         raise AssertionError(f"Unhandled query in _MiniTestGraph: {q}")
 
@@ -5165,15 +5208,15 @@ def _build_1399_stub_graph():
     edges.append((m_ta, test_impact.COVERS, m_setup))
 
     modules = {
-        p_suite: "py://p/module/tests.test_suite",
-        p_other: "py://p/module/tests.test_other",
-        p_base: "py://p/module/tests.base",
-        p_mid: "py://p/module/tests.mid",
-        p_child: "py://p/module/tests.sub.test_child",
-        p_inh_base: "py://p/module/tests.inh_base",
-        p_inh_sub: "py://p/module/tests.test_inh_sub",
-        p_per_cls: "py://p/module/tests.test_per_class",
-        p_prod: "py://p/module/pkg.util",
+        "py://p/module/tests.test_suite": p_suite,
+        "py://p/module/tests.test_other": p_other,
+        "py://p/module/tests.base": p_base,
+        "py://p/module/tests.mid": p_mid,
+        "py://p/module/tests.sub.test_child": p_child,
+        "py://p/module/tests.inh_base": p_inh_base,
+        "py://p/module/tests.test_inh_sub": p_inh_sub,
+        "py://p/module/tests.test_per_class": p_per_cls,
+        "py://p/module/pkg.util": p_prod,
     }
     return _MiniTestGraph(entities, edges, modules)
 
@@ -5223,6 +5266,260 @@ def test_per_test_class_non_test_methods_select_class_and_subclass_tests_only():
     # regular non-test class with no test methods in its hierarchy still falls through normally
     sel = test_impact.select_tests(g, {"pkg/util.py": [(2, 3)]})
     assert sel.tests == {} and sel.uncovered == ["py://p/module/pkg.util.class.Helper.method.work()"]
+
+
+def test_class_helper_dynamic_importers_listed_inheritance_and_edge_branches(tmp_path):
+    """Regressions for CodeRabbit #1/#2 and edge branches in _class_tests / select_tests:
+    - unmeasured base helper imported dynamically (no CALLS edge) still selects importing tests;
+    - listed.by_node[mid] is unioned with recorded test_ids for marked superclass & direct methods;
+    - diamond inheritance, overridden superclass tests, bad QN, non-Python classes, duplicate tids,
+      cross-project subclasses, nested functions in test methods, and _CLASS_LEVEL classes."""
+    entities: dict[str, dict] = {}
+    edges: list[tuple[str, str, str]] = []
+    modules: dict[str, str] = {}
+
+    def add_mod(mid, path):
+        entities[mid] = {"labels": {"Module", "Entity"}, "props": {"id": mid, "path": path}}
+        modules[mid] = path
+
+    def add_cls(nid, path, qn, *, is_test=False, test_ids=None):
+        entities[nid] = {
+            "labels": {"Class", "Entity"},
+            "props": {"id": nid, "name": qn.rsplit(".", 1)[-1], "file_path": path,
+                      "qualified_name": qn, "is_test": is_test, "test_ids": test_ids},
+        }
+
+    def add_fn(nid, name, path, lo, hi, qn, *, cls=None, parent_fn=None, is_test=False, test_ids=None, method=True):
+        entities[nid] = {
+            "labels": {"Method" if method else "Function", "Entity"},
+            "props": {"id": nid, "name": name, "file_path": path, "line_start": lo, "line_end": hi,
+                      "qualified_name": qn, "is_test": is_test, "test_ids": test_ids},
+        }
+        if cls:
+            edges.append((cls, "HAS_METHOD", nid))
+        if parent_fn:
+            edges.append((parent_fn, "HAS_NESTED_FUNCTION", nid))
+
+    # 1. Dynamic caller outside hierarchy on unmeasured base module (CodeRabbit #1)
+    p_dbase, p_dsub, p_dcall = "tests/dyn_base.py", "tests/test_dyn_sub.py", "tests/test_dyn_caller.py"
+    m_dbase, m_dsub, m_dcall = ("py://p/module/tests.dyn_base", "py://p/module/tests.test_dyn_sub",
+                                "py://p/module/tests.test_dyn_caller")
+    add_mod(m_dbase, p_dbase)
+    add_mod(m_dsub, p_dsub)
+    add_mod(m_dcall, p_dcall)
+    edges.append((m_dcall, "IMPORTS", m_dbase))
+
+    c_dbase = "py://p/module/tests.dyn_base.class.DynBase"
+    c_dsub = "py://p/module/tests.test_dyn_sub.class.TestDynSub"
+    add_cls(c_dbase, p_dbase, "tests.dyn_base.DynBase")
+    add_cls(c_dsub, p_dsub, "tests.test_dyn_sub.TestDynSub")
+    edges.append((c_dsub, "EXTENDS", c_dbase))
+    f_dhelper = "py://p/module/tests.dyn_base.class.DynBase.method.dyn_helper()"
+    add_fn(f_dhelper, "dyn_helper", p_dbase, 2, 3, "tests.dyn_base.DynBase.dyn_helper", cls=c_dbase)
+    add_fn("py://p/module/tests.test_dyn_sub.class.TestDynSub.method.test_sub()", "test_sub", p_dsub, 2, 3,
+           "tests.test_dyn_sub.TestDynSub.test_sub", cls=c_dsub, is_test=True,
+           test_ids=[f"{p_dsub}::TestDynSub::test_sub"])
+    add_fn("py://p/module/tests.test_dyn_caller.func.test_dynamic()", "test_dynamic", p_dcall, 2, 3,
+           "tests.test_dyn_caller.test_dynamic", is_test=True,
+           test_ids=[f"{p_dcall}::test_dynamic"], method=False)
+    # Unlisted/dead caller calling dyn_helper (exercising _runnable filter falsy branch)
+    f_gone = "py://p/module/tests.test_gone.func.test_gone()"
+    add_fn(f_gone, "test_gone", "tests/test_gone.py", 1, 2, "tests.test_gone.test_gone",
+           is_test=True, test_ids=["tests/test_gone.py::test_gone"], method=False)
+    edges.append((f_gone, "CALLS", f_dhelper))
+
+    # 2. Marked superclass test + newly listed subclass ID in listed.by_node[mid] (CodeRabbit #2),
+    #    plus direct marked method with empty recorded test_ids + listed.by_node, override, and bad QN.
+    p_sbase, p_snew, p_sover, p_sbad = (
+        "tests/sup_base.py", "tests/test_sup_new.py", "tests/test_sup_over.py", "pkg/sup_bad.py")
+    c_sbase = "py://p/module/tests.sup_base.class.SupBase"
+    c_snew = "py://p/module/tests.test_sup_new.class.TestSupNew"
+    c_sover = "py://p/module/tests.test_sup_over.class.TestSupOver"
+    c_sbad = "py://p/module/pkg.sup_bad.class.TestSupBad"
+    add_cls(c_sbase, p_sbase, "tests.sup_base.SupBase")
+    add_cls(c_snew, p_snew, "tests.test_sup_new.TestSupNew")
+    add_cls(c_sover, p_sover, "tests.test_sup_over.TestSupOver")
+    add_cls(c_sbad, p_sbad, "wrong_mod.TestSupBad")
+    edges.append((c_snew, "EXTENDS", c_sbase))
+    edges.append((c_sover, "EXTENDS", c_sbase))
+    edges.append((c_sbad, "EXTENDS", c_sbase))
+
+    m_sup_inh = "py://p/module/tests.sup_base.class.SupBase.method.test_inh()"
+    add_fn(m_sup_inh, "test_inh", p_sbase, 2, 3, "tests.sup_base.SupBase.test_inh",
+           cls=c_sbase, is_test=True, test_ids=[f"{p_snew}::TestSupNew::test_old_only"])
+    add_fn("py://p/module/tests.test_sup_new.class.TestSupNew.method.setup_class()", "setup_class",
+           p_snew, 2, 3, "tests.test_sup_new.TestSupNew.setup_class", cls=c_snew)
+    add_fn("py://p/module/tests.test_sup_new.class.TestSupNew.method.test_marked_listed()", "test_marked_listed",
+           p_snew, 5, 6, "tests.test_sup_new.TestSupNew.test_marked_listed",
+           cls=c_snew, is_test=True, test_ids=[])
+    add_fn("py://p/module/tests.test_sup_over.class.TestSupOver.method.setup_class()", "setup_class",
+           p_sover, 2, 3, "tests.test_sup_over.TestSupOver.setup_class", cls=c_sover)
+    add_fn("py://p/module/tests.test_sup_over.class.TestSupOver.method.test_inh()", "test_inh",
+           p_sover, 5, 6, "tests.test_sup_over.TestSupOver.test_inh",
+           cls=c_sover, is_test=True, test_ids=[f"{p_sover}::TestSupOver::test_inh"])
+    add_fn("py://p/module/pkg.sup_bad.class.TestSupBad.method.setup_class()", "setup_class",
+           p_sbad, 2, 3, "pkg.sup_bad.TestSupBad.setup_class", cls=c_sbad)
+
+    # 3. Diamond inheritance + duplicate tids + cross-project sub + nested function in m_is_test=True
+    p_dia = "tests/test_dia.py"
+    c_dia_b = "py://p/module/tests.test_dia.class.DiaBase"
+    c_dia_l = "py://p/module/tests.test_dia.class.DiaLeft"
+    c_dia_r = "py://p/module/tests.test_dia.class.DiaRight"
+    c_dia_c = "py://p/module/tests.test_dia.class.TestDiaChild"
+    c_dia_other = "py://other/module/tests.test_dia.class.ForeignSub"
+    for cid, qn in [(c_dia_b, "tests.test_dia.DiaBase"), (c_dia_l, "tests.test_dia.DiaLeft"),
+                    (c_dia_r, "tests.test_dia.DiaRight"), (c_dia_c, "tests.test_dia.TestDiaChild"),
+                    (c_dia_other, "tests.test_dia.ForeignSub")]:
+        add_cls(cid, p_dia, qn)
+    edges.extend([
+        (c_dia_l, "EXTENDS", c_dia_b), (c_dia_r, "EXTENDS", c_dia_b),
+        (c_dia_c, "EXTENDS", c_dia_l), (c_dia_c, "EXTENDS", c_dia_r),
+        (c_dia_other, "EXTENDS", c_dia_b),
+    ])
+    add_fn("py://p/module/tests.test_dia.class.DiaBase.method.helper()", "helper", p_dia, 2, 3,
+           "tests.test_dia.DiaBase.helper", cls=c_dia_b)
+    add_fn("py://p/module/tests.test_dia.class.TestDiaChild.method.test_dia()", "test_dia", p_dia, 5, 6,
+           "tests.test_dia.TestDiaChild.test_dia", cls=c_dia_c, is_test=True,
+           test_ids=[f"{p_dia}::TestDiaChild::test_dia", f"{p_dia}::TestDiaChild::test_dia"])
+    add_fn("py://p/module/tests.test_dia.class.DiaLeft.method.test_shared()", "test_shared", p_dia, 8, 9,
+           "tests.test_dia.DiaLeft.test_shared", cls=c_dia_l, is_test=True,
+           test_ids=[f"{p_dia}::TestDiaChild::test_dia"])
+
+    # 4. per_class (k.is_test=True) with duplicate tids, nested fn in m_is_test=True, C# _CLASS_LEVEL,
+    #    and a k.is_test=True subclass extending a non-test base
+    p_cs = "tests/TestWhole.cs"
+    c_cs = "cs://p/TestWhole"
+    add_cls(c_cs, p_cs, "TestWhole", is_test=True, test_ids=[f"{p_cs}::TestWhole", f"{p_cs}::TestWhole"])
+    add_fn("cs://p/TestWhole.helper()", "helper", p_cs, 2, 3, "TestWhole.helper", cls=c_cs)
+    m_cs_test = "cs://p/TestWhole.TestOne()"
+    add_fn(m_cs_test, "TestOne", p_cs, 5, 8, "TestWhole.TestOne", cls=c_cs, is_test=True,
+           test_ids=[f"{p_cs}::TestWhole"])
+    add_fn("cs://p/TestWhole.TestOne.inner()", "inner", p_cs, 6, 7, "TestWhole.TestOne.inner",
+           parent_fn=m_cs_test, method=False)
+    edges.append((m_cs_test, test_impact.COVERS, "cs://p/TestWhole.TestOne.inner()"))
+
+    p_psub = "tests/test_per_sub.py"
+    c_pbase = "py://p/module/tests.test_per_sub.class.PlainBase"
+    c_psub = "py://p/module/tests.test_per_sub.class.TestPerClassSub"
+    add_cls(c_pbase, p_psub, "tests.test_per_sub.PlainBase")
+    add_cls(c_psub, p_psub, "tests.test_per_sub.TestPerClassSub", is_test=True,
+            test_ids=[f"{p_psub}::TestPerClassSub"])
+    edges.append((c_psub, "EXTENDS", c_pbase))
+    add_fn("py://p/module/tests.test_per_sub.class.PlainBase.method.helper()", "helper", p_psub, 2, 3,
+           "tests.test_per_sub.PlainBase.helper", cls=c_pbase)
+
+    # 5. Non-Python class (skips _supertypes)
+    p_java = "pkg/Plain.java"
+    c_java = "java://p/pkg.Plain"
+    add_cls(c_java, p_java, "pkg.Plain")
+    add_fn("java://p/pkg.Plain.work()", "work", p_java, 2, 3, "pkg.Plain.work", cls=c_java)
+
+    # 6. 8-hop subclass chain (exhausts range(8) without breaking)
+    p_chain = "tests/test_chain.py"
+    c_prev = "py://p/module/tests.test_chain.class.Chain0"
+    add_cls(c_prev, p_chain, "tests.test_chain.Chain0")
+    add_fn("py://p/module/tests.test_chain.class.Chain0.method.helper()", "helper", p_chain, 2, 3,
+           "tests.test_chain.Chain0.helper", cls=c_prev)
+    for idx in range(1, 9):
+        c_cur = f"py://p/module/tests.test_chain.class.Chain{idx}"
+        add_cls(c_cur, p_chain, f"tests.test_chain.Chain{idx}")
+        edges.append((c_cur, "EXTENDS", c_prev))
+        c_prev = c_cur
+    add_fn("py://p/module/tests.test_chain.class.Chain8.method.test_deep()", "test_deep", p_chain, 20, 21,
+           "tests.test_chain.Chain8.test_deep", cls=c_prev, is_test=True,
+           test_ids=[f"{p_chain}::Chain8::test_deep"])
+
+    g = _MiniTestGraph(entities, edges, modules)
+
+    # Dynamic caller + subclass both selected, dead/unlisted caller dropped
+    sel = test_impact.select_tests(
+        g, {p_dbase: [(2, 3)]},
+        test_list=[f"{p_dsub}::TestDynSub::test_sub", f"{p_dcall}::test_dynamic"],
+        project="p",
+    )
+    assert sorted(sel.tests) == [f"{p_dcall}::test_dynamic", f"{p_dsub}::TestDynSub::test_sub"]
+
+    # Marked superclass test + newly listed subclass ID & direct marked method with empty test_ids
+    sel = test_impact.select_tests(
+        g, {p_snew: [(2, 3)]},
+        test_list=[f"{p_snew}::TestSupNew::test_inh", f"{p_snew}::TestSupNew::test_marked_listed"],
+        project="p",
+    )
+    assert sorted(sel.tests) == [f"{p_snew}::TestSupNew::test_inh", f"{p_snew}::TestSupNew::test_marked_listed"]
+
+    # Overridden test in subclass uses subclass's own test, not superclass's
+    sel = test_impact.select_tests(g, {p_sover: [(2, 3)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_sover}::TestSupOver::test_inh"]
+
+    # Bad QN class skips prefix match cleanly
+    sel = test_impact.select_tests(g, {p_sbad: [(2, 3)]}, project="p")
+    assert sel.tests == {}
+
+    # Diamond inheritance deduplicates hierarchy and tids, ignores cross-project ForeignSub
+    sel = test_impact.select_tests(g, {p_dia: [(2, 3)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_dia}::TestDiaChild::test_dia"]
+
+    # C# _CLASS_LEVEL non-test helper + nested fn inside m_is_test=True (all_classes empty)
+    sel = test_impact.select_tests(g, {p_cs: [(2, 3)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_cs}::TestWhole"]
+    sel = test_impact.select_tests(g, {p_cs: [(6, 7)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_cs}::TestWhole"]
+    sel = test_impact.select_tests(g, {p_psub: [(2, 3)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_psub}::TestPerClassSub"]
+
+    # Non-Python class skips _supertypes and falls through uncovered
+    sel = test_impact.select_tests(g, {p_java: [(2, 3)]}, project="p")
+    assert sel.tests == {} and sel.uncovered == ["java://p/pkg.Plain.work()"]
+
+    # 8-hop subclass chain reaches Chain8 through range(8) loop
+    sel = test_impact.select_tests(g, {p_chain: [(2, 3)]}, project="p")
+    assert sorted(sel.tests) == [f"{p_chain}::Chain8::test_deep"]
+
+    # Unplaced (deleted/renamed) non-test helper on a test class selects its class's tests
+    from auryn.core import impact
+    from auryn.core.impact import DiffSides
+
+    rpath = tmp_path / "unplaced_repo"
+    rpath.mkdir()
+    p_unp = "tests/test_unp.py"
+    (rpath / "tests").mkdir()
+    f_unp = rpath / p_unp
+    f_unp.write_text("class TestUnp:\n    def old_helper(self):\n        return 1\n"
+                     "    def test_ok(self):\n        assert True\n")
+    repo = git.Repo.init(str(rpath), initial_branch="main")
+    actor = git.Actor("T", "t@example.com")
+    repo.git.add(A=True)
+    c1 = repo.index.commit("base", author=actor, committer=actor).hexsha
+    f_unp.write_text("class TestUnp:\n    x = 1\n    def test_ok(self):\n        assert True\n")
+    repo.git.add(A=True)
+    c2 = repo.index.commit("del", author=actor, committer=actor).hexsha
+    diff = impact.git_diff(str(rpath), c1, c2)
+
+    u_ents: dict[str, dict] = {}
+    u_edges: list[tuple[str, str, str]] = []
+    u_ents["py://p"] = {"labels": {"Project", "Entity"},
+                        "props": {"id": "py://p", "name": "p", "repo_uri": str(rpath),
+                                  "base_commit": c1, "dirty_paths": None, "commit_sha": c1}}
+    c_unp = "py://p/module/tests.test_unp.class.TestUnp"
+    u_ents[c_unp] = {"labels": {"Class", "Entity"},
+                     "props": {"id": c_unp, "name": "TestUnp", "file_path": p_unp,
+                               "qualified_name": "tests.test_unp.TestUnp", "is_test": False, "test_ids": None}}
+    m_old = "py://p/module/tests.test_unp.class.TestUnp.method.old_helper()"
+    m_ok = "py://p/module/tests.test_unp.class.TestUnp.method.test_ok()"
+    u_ents[m_old] = {"labels": {"Method", "Entity"},
+                     "props": {"id": m_old, "name": "old_helper", "file_path": p_unp, "line_start": 2, "line_end": 3,
+                               "qualified_name": "tests.test_unp.TestUnp.old_helper", "is_test": False, "test_ids": None}}
+    u_ents[m_ok] = {"labels": {"Method", "Entity"},
+                    "props": {"id": m_ok, "name": "test_ok", "file_path": p_unp, "line_start": 4, "line_end": 5,
+                              "qualified_name": "tests.test_unp.TestUnp.test_ok", "is_test": True,
+                              "test_ids": [f"{p_unp}::TestUnp::test_ok"]}}
+    u_edges.extend([(c_unp, "HAS_METHOD", m_old), (c_unp, "HAS_METHOD", m_ok)])
+    g_unp = _MiniTestGraph(u_ents, u_edges, {})
+    sel = test_impact.select_tests(
+        g_unp, {p_unp: [(2, 2)]}, source_root=str(rpath), old_root=test_impact._git_reader(str(rpath), c1),
+        project="p", repo=str(rpath), sides=DiffSides(diff, base=c1, head=c2),
+    )
+    assert "changed test (method of a test class)" in sel.tests[f"{p_unp}::TestUnp::test_ok"]
 
 
 def test_per_test_class_setup_class_and_inherited_helpers_real_graph(graph, tmp_path):

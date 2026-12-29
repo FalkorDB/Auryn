@@ -6183,6 +6183,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     if (kept := [r for r in tids if live(r) and _runnable(r, listed)]):
                         sel.add(kept, f"reaches {s.name} over CALLS" if real
                                 else f"may reach {s.name} (handed on as a value)")
+            if not measured(s.path):
+                sel.add(live_importers(s.path), f"imports {s.path}, which no coverage run measured")
             continue
         if fid in covered:
             continue
@@ -6232,11 +6234,22 @@ def _class_tests(graph, ids: list[str], listed: TestList | None = None,
     per_class: dict[str, list[str]] = defaultdict(list)
     seen_per_class: dict[str, set[str]] = defaultdict(set)
     class_of: dict[str, set[str]] = defaultdict(set)
-    for fid, kid, k_is_test, k_tids, m_is_test in _rows(
+    class_tests: dict[str, list[str]] = defaultdict(list)
+    seen_tids: dict[str, set[str]] = defaultdict(set)
+    class_info: dict[str, tuple[str | None, str | None]] = {}
+
+    def add_tests(cid: str, tids: Iterable[str] | None) -> None:
+        for tid in tids or ():
+            if tid not in seen_tids[cid]:
+                seen_tids[cid].add(tid)
+                class_tests[cid].append(tid)
+
+    for fid, kid, k_is_test, k_tids, m_is_test, k_path, k_qn in _rows(
             graph,
             "UNWIND $ids AS id "
             "MATCH (k:Entity)-[:HAS_METHOD]->(m:Entity)-[:HAS_NESTED_FUNCTION*0..6]->(:Entity {id: id}) "
-            "RETURN DISTINCT id, k.id, k.is_test = true, k.test_ids, m.is_test = true",
+            "RETURN DISTINCT id, k.id, k.is_test = true, k.test_ids, m.is_test = true, "
+            "coalesce(k.file_path, k.path), k.qualified_name",
             ids):
         if k_is_test:
             for tid in k_tids or ():
@@ -6245,6 +6258,9 @@ def _class_tests(graph, ids: list[str], listed: TestList | None = None,
                     per_class[fid].append(tid)
         if not m_is_test:
             class_of[fid].add(kid)
+            class_info[kid] = (k_path, k_qn)
+            if k_is_test:
+                add_tests(kid, k_tids)
 
     all_classes = {kid for kids in class_of.values() for kid in kids}
     if not all_classes:
@@ -6257,82 +6273,65 @@ def _class_tests(graph, ids: list[str], listed: TestList | None = None,
         if not frontier:
             break
         nxt: set[str] = set()
-        for sub, sup in _rows(
+        for sub, sup, s_is_test, s_tids, s_path, s_qn in _rows(
                 graph,
                 "UNWIND $ids AS id MATCH (sub)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
-                "RETURN DISTINCT sub.id, id",
+                "RETURN DISTINCT sub.id, id, sub.is_test = true, sub.test_ids, "
+                "coalesce(sub.file_path, sub.path), sub.qualified_name",
                 sorted(frontier)):
             if sub and in_project(sub, project):
                 children[sup].add(sub)
                 if sub not in seen:
                     seen.add(sub)
                     nxt.add(sub)
+                    class_info[sub] = (s_path, s_qn)
+                    if s_is_test:
+                        add_tests(sub, s_tids)
         frontier = nxt
 
-    class_tests: dict[str, list[str]] = defaultdict(list)
-    seen_tids: dict[str, set[str]] = defaultdict(set)
-
-    def add_tests(cid: str, tids: Iterable[str] | None) -> None:
-        for tid in tids or ():
-            if tid not in seen_tids[cid]:
-                seen_tids[cid].add(tid)
-                class_tests[cid].append(tid)
-
     seen_ids = sorted(seen)
-    for cid, c_tids in _rows(
-            graph,
-            "UNWIND $ids AS id MATCH (c:Entity {id: id}) WHERE c.is_test = true RETURN c.id, c.test_ids",
-            seen_ids):
-        add_tests(cid, c_tids)
-    for cid, mid, m_is_test, m_tids in _rows(
+    own_names: dict[str, set[str]] = defaultdict(set)
+    for cid, mid, mname, m_is_test, m_tids in _rows(
             graph,
             "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity) "
-            "RETURN DISTINCT c.id, m.id, m.is_test = true, m.test_ids",
+            "RETURN DISTINCT c.id, m.id, m.name, m.is_test = true, m.test_ids",
             seen_ids):
+        own_names[cid].add(mname)
         if m_is_test:
             add_tests(cid, m_tids)
-        elif listed is not None and mid in listed.by_node:
+        if listed is not None and mid in listed.by_node:
             add_tests(cid, listed.by_node[mid])
 
-    supers = _supertypes(graph, seen_ids)
-    all_supers = sorted(set().union(*supers.values()))
-    if all_supers:
-        super_tests: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
-        for sid, mid, tname, m_is_test, tids in _rows(
-                graph,
-                "UNWIND $ids AS id MATCH (s:Entity {id: id})-[:HAS_METHOD]->(t:Entity) "
-                "RETURN DISTINCT s.id, t.id, t.name, t.is_test = true, t.test_ids",
-                all_supers):
-            tids_list = list(tids or ()) if m_is_test else (
-                list(listed.by_node[mid]) if listed is not None and mid in listed.by_node else []
-            )
-            if tids_list:
-                super_tests[sid].append((tname, tids_list))
-        if super_tests:
-            own_names: dict[str, set[str]] = defaultdict(set)
-            for cid, mname in _rows(
+    py_seen_ids = [cid for cid in seen_ids
+                   if (info := class_info.get(cid)) and info[0] and info[1] and info[0].endswith(".py")]
+    if py_seen_ids:
+        supers = _supertypes(graph, py_seen_ids)
+        all_supers = sorted(set().union(*supers.values()))
+        if all_supers:
+            super_tests: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
+            for sid, mid, tname, m_is_test, tids in _rows(
                     graph,
-                    "UNWIND $ids AS id MATCH (c:Entity {id: id})-[:HAS_METHOD]->(m:Entity) "
-                    "RETURN DISTINCT c.id, m.name",
-                    seen_ids):
-                own_names[cid].add(mname)
-            for cid, cpath, cqn in _rows(
-                    graph,
-                    "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
-                    "RETURN c.id, coalesce(c.file_path, c.path), c.qualified_name",
-                    seen_ids):
-                if not (cpath and cqn and cpath.endswith(".py")):
-                    continue
-                module = _python_module(cpath, cid)
-                if not (module and cqn.startswith(module + ".")):
-                    continue
-                prefix = "::".join([cpath, *cqn[len(module) + 1:].split(".")]) + "::"
-                for sid in supers.get(cid, ()):
-                    for tname, tids_list in super_tests.get(sid, ()):
-                        if tname in own_names.get(cid, ()):
-                            continue
-                        add_tests(cid, [t for t in tids_list
-                                        if t == f"{prefix}{tname}" or t.startswith(f"{prefix}{tname}[")])
+                    "UNWIND $ids AS id MATCH (s:Entity {id: id})-[:HAS_METHOD]->(t:Entity) "
+                    "RETURN DISTINCT s.id, t.id, t.name, t.is_test = true, t.test_ids",
+                    all_supers):
+                tids_list = list(tids or ()) if m_is_test else []
+                if listed is not None and mid in listed.by_node:
+                    tids_list = list(dict.fromkeys([*tids_list, *listed.by_node[mid]]))
+                if tids_list:
+                    super_tests[sid].append((tname, tids_list))
+            if super_tests:
+                for cid in py_seen_ids:
+                    cpath, cqn = class_info[cid]
+                    module = _python_module(cpath, cid)
+                    if not (module and cqn.startswith(module + ".")):
+                        continue
+                    prefix = "::".join([cpath, *cqn[len(module) + 1:].split(".")]) + "::"
+                    for sid in supers.get(cid, ()):
+                        for tname, tids_list in super_tests.get(sid, ()):
+                            if tname in own_names.get(cid, ()):
+                                continue
+                            add_tests(cid, [t for t in tids_list
+                                            if t == f"{prefix}{tname}" or t.startswith(f"{prefix}{tname}[")])
 
     per_test: dict[str, list[str]] = {}
     for fid, kids in class_of.items():
