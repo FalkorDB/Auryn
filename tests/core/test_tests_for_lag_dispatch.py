@@ -231,3 +231,25 @@ def test_ahead_with_a_graph_not_known_to_hold_the_head_runs_everything(graph, re
     head = _commit(r, root, {"other.py": OTHER.replace("x - 1", "x - 1 + 0")}, "edit h")
     doc = _tests_for(root, base, head)
     assert doc["run_all"] and "isn't known to hold the code under test" in doc["run_all_reason"], doc
+
+
+def test_ahead_code_main_removed_that_the_change_affects_runs_everything(graph, repo):
+    """main removed class D (its test still names it, so the recording ran nothing of it); the pull
+    request, on the older code where D.m reads K0, edits K0. No recorded test runs D.m, so nothing
+    selects test_D_m: code the base has that no recorded test runs means every test (fuzz seed 310063)."""
+    root, r = repo
+    lib0 = "K0 = 1\n\n\nclass D:\n    def m(self, x):\n        y = x + K0\n        return y\n\n\ndef f(x):\n    return x\n"
+    tests = "from lib import *\n\n\ndef test_D_m():\n    D().m(1)\n\n\ndef test_f():\n    f(1)\n"
+    base = _commit(r, root, {"lib.py": lib0, "tests/__init__.py": "", "tests/test_lib.py": tests}, "c0")
+    newer = _commit(r, root, {"lib.py": "K0 = 1\n\n\ndef f(x):\n    return x\n"}, "drop D")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=newer, project_name="proj", deep="off", embed="off")
+    cov = {"tests/test_lib.py::test_D_m": {"tests/test_lib.py": {5}},
+           "tests/test_lib.py::test_f": {"lib.py": {5}, "tests/test_lib.py": {9}}}
+    test_impact.mark_tests(graph, list(cov), str(root))
+    test_impact.ingest_coverage(graph, cov, complete=True)
+    test_impact.set_coverage_commit(graph, newer)
+    r.git.checkout("-b", "pr", base)
+    head = _commit(r, root, {"lib.py": lib0.replace("K0 = 1", "K0 = 2")}, "edit K0")
+    _sync(graph, root)
+    doc = _tests_for(root, base, head)
+    assert doc["run_all"] and "newer than the code under test" in doc["run_all_reason"], doc

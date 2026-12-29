@@ -2285,8 +2285,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
             click.echo(f"# {missing}: every test runs", err=True)
         elif covered_at and covered_at != _commit(root, base or "HEAD"):
             if own_changes and _commit(root, covered_at):
-                click.echo(f"# the coverage is of {covered_at[:12]}: the change is {base[:12]}..{head}, and of the "
-                           f"tests {base[:12]}'s changes since select, those that can reach it", err=True)
+                click.echo(f"# the coverage is of {covered_at[:12]}: the change is {base[:12]}..{head}, with the "
+                           f"tests the changes between {covered_at[:12]} and {base[:12]} select", err=True)
                 lag_from = covered_at
             elif _commit(root, covered_at):
                 click.echo(f"# the coverage is of {covered_at[:12]}: diffing from there, not from "
@@ -2444,7 +2444,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         # dispatch table, a getattr) that no CALLS edge and no name shows (test_impact_lag). Only
         # their lockfiles and workflows no longer ask for every test.
         behind = coverage_ancestor or _is_ancestor(root, lag_from, old_rev)
-        lag_kept, lag_all, lag_cases, lag_code_changed, synced_to_head = _lagging_tests(
+        lag_kept, lag_all, lag_cases, lag_code_changed, synced_to_head, lag_uncovered = _lagging_tests(
             root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case)
         reach = ("since the coverage's commit" if behind else
                  "between the base and the coverage's commit, which is newer")
@@ -2465,11 +2465,14 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                 if _listed_or_unspoken(rid, listed):
                     sel.add([rid], f"ran code of a file the change touches (the coverage's commit {lag_from[:12]} "
                                    "is newer than the base)")
-            if sel.uncovered or not synced_to_head:
+            # (code the base has that no recorded test runs, `lag_uncovered`: what main removed since,
+            # which the base's tests may still run -- a constant the change edits may be read there)
+            if sel.uncovered or lag_uncovered or not synced_to_head:
                 lag_entry = "(main's coverage is newer than the code under test)"
                 lag_unsafe = (f"main's coverage is newer than the code under test (it is of {lag_from[:12]}, which "
                               f"{old_rev[:12]} doesn't have), and "
                               + ("the change touches code no recorded test runs" if sel.uncovered else
+                                 "the code under test has code no recorded test runs" if lag_uncovered else
                                  "the graph isn't known to hold the code under test"))
         elif sel.uncovered and not lag_kept and lag_code_changed:
             lag_entry = "(the base's code changed since the coverage's commit)"
@@ -2733,8 +2736,8 @@ def _listed_or_unspoken(rid: str, listed: list[str] | None) -> bool:
 def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, listed, test_files, by_case):
     """`tests-for --own-changes`: what the changes between the coverage's commit and the base select
     (test_impact_lag): their tests (with their reasons), their whole-suite causes that are code (not a
-    lockfile or a workflow), the tests' measured cases, whether they change any code, and whether
-    the graph is known to hold the head."""
+    lockfile or a workflow), the tests' measured cases, whether they change any code, whether the
+    graph is known to hold the head, and the code they touch that no recorded test runs."""
     from auryn.core import impact as impact_mod
     from auryn.core import test_impact
 
@@ -2765,7 +2768,7 @@ def _lagging_tests(root, graph, project, lag_from, old_rev, new_rev, read, liste
     kept = {rid: list(why) for rid, why in lag_sel.tests.items()}
     bases = {test_impact._PARAMS.sub("", r) for r in kept}  # (cases are kept by their test's bare id)
     cases = {rid: c for rid, c in lag_sel.measured_cases.items() if rid in kept or rid in bases}
-    return kept, lag_code, cases, bool(lag_sel.changed) or bool(lag_code), synced_to_head
+    return kept, lag_code, cases, bool(lag_sel.changed) or bool(lag_code), synced_to_head, list(lag_sel.uncovered)
 
 
 def _selected_units(selected, units: dict[str, list[str]]) -> set[str]:

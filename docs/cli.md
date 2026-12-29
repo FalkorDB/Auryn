@@ -738,7 +738,8 @@ their lockfiles and workflows no longer run every test. Code the base branch rem
 When the coverage's commit is newer than the base (not an ancestor of it: a re-run of an old merge, a
 branch checked out from before the recording), the graph also lacks what only the older code ran: the
 tests that ran any code of the files the change touches run too, and every test runs when the change
-touches code no recorded test runs, or when the graph isn't known to hold the code under test. A
+touches code no recorded test runs, when the code under test has code no recorded test runs (what main
+removed since: its tests' recordings lost it), or when the graph isn't known to hold the code under test. A
 shallow clone can't show the ancestry, so the coverage counts as newer there; `--coverage-ancestor`
 says the caller checked (the GitHub Action does, through GitHub's API). Every test runs too when
 the change touches code no recorded test runs and the base's code changed since the coverage's commit
