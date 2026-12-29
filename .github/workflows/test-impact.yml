@@ -397,3 +397,23 @@ jobs:
         run: |
           echo "select-tests: $SELECT, run-tests: $RUN"
           [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
+
+  # Telemetry (opt-in, beta): the run's test-job times, after every test job, so the dashboard measures
+  # the CI time saved from the jobs as they ran (https://tia-telemetry.falkordb.com). It lists this run
+  # attempt's jobs with GitHub's API and sends only the test jobs' families, split, times and
+  # conclusions, never a test name. It never fails the run: no permission or an API failure sends nothing.
+  report-job-times:
+    needs: [test-impact, run-tests, coverage-upload, selected-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read     # list this run's jobs
+      id-token: write   # telemetry: an OIDC token proves the repository and run
+    steps:
+      - uses: FalkorDB/auryn-test-impact/report@b228455b275f8d3b633ebbea9312012f9f3be0e5  # v1.16.0
+        continue-on-error: true
+        with:
+          telemetry: dashboard
+          telemetry-public: true
+          test-jobs: '^(select-tests|selected-tests|run-tests|coverage-upload)'
