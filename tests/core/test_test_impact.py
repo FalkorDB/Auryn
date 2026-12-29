@@ -4793,9 +4793,30 @@ def test_a_ci_workflow_runs_every_test(graph, tmp_path, path):
     assert doc["run_all"] == [path] and doc["ci_workflow"] == [path], doc
     assert "a CI workflow" in doc["run_all_reason"], doc
     assert doc["selected_tests"] == doc["known_tests"] > 0, doc
+    assert doc["run_all_code"] == [], doc  # (no code: a recording may keep the other tests' coverage)
+    # its mode alone (a local action's script made executable): no hunk, every test all the same
+    repo.git.update_index("--chmod=+x", path)
+    mode = repo.index.commit("mode", author=git.Actor("T", "t@example.com"),
+                             committer=git.Actor("T", "t@example.com"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", head.hexsha,
+                                           "--head", mode.hexsha, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert json.loads(res.stdout[res.stdout.index("{"):])["ci_workflow"] == [path]
 
 
 @pytest.mark.parametrize("path", [".github/dependabot.yml", ".github/CODEOWNERS", ".github/ISSUE_TEMPLATE/bug.md",
                                   "codecov.yml", ".editorconfig"])
 def test_ci_services_other_config_doesnt_run_every_test(path):
     assert not test_impact.is_ci_workflow(path)
+
+
+@pytest.mark.parametrize("path", [".drone.yml", ".tekton/task.yml", "ci/Jenkinsfile.nightly", ".woodpecker.yml",
+                                  "appveyor.yml", ".cirrus.yml"])
+def test_a_ci_workflow_is_no_code_for_a_recording(path):
+    """`run_all_code` leaves a CI pipeline's definition out, wherever its host keeps it (a push's
+    recording under `full-recording: code` keeps the other tests' coverage)."""
+    from auryn import cli
+
+    assert test_impact.is_ci_workflow(path) and cli._environment_only(path)

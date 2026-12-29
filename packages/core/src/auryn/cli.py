@@ -2421,6 +2421,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                    declared_tests=declared, test_patterns=test_files, cases=by_case,
                                    repo=str(root), sides=impact_mod.DiffSides(diff, base, head, staged),
                                    gone_in=gone_in)
+    # a CI pipeline's definition whose change has no hunk the selection reads (its mode, a rename,
+    # comments only): every test still runs (test_impact._CI_PIPELINE)
+    for p in test_impact.diff_paths(diff):
+        if test_impact.is_ci_workflow(p) and p not in sel.run_all:
+            sel.run_all.append(p)
     lag_kept = lag_dropped = None
     if lag_from and not missing and not sel.run_all:
         lag_kept, lag_dropped, lag_all, lag_cases = _lagging_tests(
@@ -2585,6 +2590,7 @@ def _environment_only(path: str, submodules: frozenset[str] = frozenset()) -> bo
     if name in _MANIFESTS or path in submodules:
         return False
     return (any(path.startswith(f) or f"/{f}" in path for f in _ENV_FOLDERS) or bool(_ENV_NAMES.match(name))
+            or test_impact.is_ci_workflow(path)
             or bool(test_impact._DEPENDENCY_NAME.search(name)) or name in ("yarn.lock", "package-lock.json",
                                                                             "pnpm-lock.yaml"))
 
