@@ -507,7 +507,7 @@ def _contained(tree) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name.split(".")[0] not in _SAFE_MODULES:
+                if a.name.split(".")[0] not in _SAFE_MODULES or ("." in a.name and a.name != "os.path"):
                     return False
                 if not bind(a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0]):
                     return False
@@ -617,6 +617,8 @@ def _attribute_ok(node, alias) -> bool:
         return False
     if attr.startswith("_") and attr != "_exit" and not isinstance(node.ctx, ast.Store):
         return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
+    if isinstance(node.ctx, ast.Store) and (module is not None or (attr.startswith("__") and attr.endswith("__"))):
+        return False  # a module's attribute (`collections.__path__ = [...]`), or any dunder, replaced
     if attr in _WRITES or (module == "os" and attr in ("open", "write", "writev", "pwrite", "pwritev")):
         return False  # a file written (`os.open` gives a descriptor to write; `os.write` to one inherited)
     if module == "shutil" and attr != "rmtree":
