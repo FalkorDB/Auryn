@@ -464,9 +464,15 @@ def is_python(args, executable=None, cwd=None, env=None, shell=False) -> bool:
 # or starts another Python of its own. An allowlist: whatever isn't on it, the script is counted.
 _SAFE_MODULES = frozenset({
     "__future__", "base64", "binascii", "collections", "contextlib", "dataclasses", "datetime", "enum", "errno",
-    "fcntl", "hashlib", "io", "itertools", "json", "math", "os", "random", "re", "select",
-    "shutil", "signal", "socket", "stat", "string", "struct", "subprocess", "sys", "textwrap", "threading", "time",
-    "uuid"})  # (not typing: get_type_hints evaluates strings; not operator or functools: attrgetter, partial)
+    "fcntl", "hashlib", "itertools", "json", "math", "os", "random", "re", "select",
+    "shutil", "signal", "socket", "stat", "struct", "subprocess", "sys", "textwrap", "threading", "time",
+    "uuid"})  # (not typing: get_type_hints evaluates strings; not operator, functools or string: attrgetter,
+# partial, Formatter.get_field; not io: a file written)
+# what writes a file by its path (the script's own, which a start of "itself" would then run): none of
+# it. A file object's `write` stays: one written to comes only from `open` (read modes only, below)
+_WRITES = frozenset({"rename", "renames", "replace", "link", "symlink",
+                     "truncate", "ftruncate", "sendfile", "copy_file_range", "mkfifo", "mknod", "copy", "copy2",
+                     "copyfile", "copyfileobj", "copytree", "move", "write_text", "write_bytes", "dump"})
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
                       "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
@@ -515,6 +521,7 @@ def _contained(tree) -> bool:
     allowed: set = set()  # nodes vouched for: a start this checks; a type annotation never evaluated
     owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
     callees: set = set()  # names called right where they stand: `getattr(...)`, not `g = getattr`
+    docs: set = set()     # strings standing alone as statements (filled as the walk below meets them)
     postponed = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                     and any(a.name == "annotations" for a in n.names) for n in tree.body)
     for node in ast.walk(tree):
@@ -546,9 +553,11 @@ def _contained(tree) -> bool:
         if not isinstance(node, ast.alias) and (getattr(node, "name", None) in alias
                                                 or getattr(node, "rest", None) in alias):
             return False  # a `def`, `class`, `except ... as` or `match` capture rebinding a module's name
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            docs.add(id(node.value))  # a docstring, or any string standing alone: never a value
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != "__main__" \
-                and node.value.startswith("__") and node.value.endswith("__") and len(node.value) > 4:
-            return False  # a dunder name as a string: what attrgetter, a format spec... reach it by
+                and "__" in node.value and id(node) not in docs:
+            return False  # a dunder name in a string: what attrgetter, a format field... reach it by
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
@@ -565,6 +574,9 @@ def _contained(tree) -> bool:
                 return False
             if node.attr.startswith("_") and node.attr != "_exit" and not isinstance(node.ctx, ast.Store):
                 return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
+            if node.attr in _WRITES or (node.attr == "open" and isinstance(node.value, ast.Name)
+                                         and alias.get(node.value.id) == "os"):
+                return False  # a file written (`os.open` gives a descriptor to write)
             if node.attr.startswith(_FRAMES):
                 return False  # a frame's globals (a traceback's, a signal handler's): the builtins again
             if node.attr in _SPAWN and isinstance(node.value, ast.Name) and alias.get(node.value.id) == "subprocess":
@@ -572,6 +584,12 @@ def _contained(tree) -> bool:
             if node.attr in _IMPORT_PATH and not (isinstance(node.value, ast.Name)
                                                   and alias.get(node.value.id) == "os" and node.attr == "path"):
                 return False  # sys.path (under any name), not os.path
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
+            mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
+            if len(node.args) > 2 or any(k.arg not in ("mode", "encoding", "errors") for k in node.keywords) or not (
+                    mode is None or (isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+                                     and set(mode.value) <= set("rbt"))):
+                return False  # opened for writing, or a mode or opener it can't read
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
                 "getattr", "setattr", "delattr", "hasattr"):
             if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
@@ -579,7 +597,7 @@ def _contained(tree) -> bool:
             name = str(node.args[1].value)
             if not _plain_member(ast.Attribute(value=node.args[0], attr=name, ctx=ast.Load()), alias):
                 return False  # `getattr(os, "sys")`: a module reached through another
-            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS) \
+            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN | _WRITES or name.startswith(_STARTS) \
                     or (name.startswith("_") and name != "_exit") or name.startswith(_FRAMES):
                 return False
     return True
