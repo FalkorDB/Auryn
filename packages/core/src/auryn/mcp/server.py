@@ -133,7 +133,7 @@ def tool_profile(name: str | None = None) -> frozenset[str]:
     return TOOL_PROFILES[name]
 
 
-def _uri_path(uri: str, os_name: str = os.name) -> str | None:
+def _uri_path(uri: str) -> str | None:
     """The local path of a `file://` URI, or None. A host is a Windows network share's (`\\\\host\\share`);
     elsewhere another machine's folder has no local path."""
     parts = urlsplit(uri)
@@ -141,7 +141,7 @@ def _uri_path(uri: str, os_name: str = os.name) -> str | None:
         return None
     if parts.netloc in ("", "localhost"):
         return url2pathname(parts.path)
-    return url2pathname(f"//{parts.netloc}{parts.path}") if os_name == "nt" else None
+    return url2pathname(f"//{parts.netloc}{parts.path}") if os.name == "nt" else None
 
 
 def _open_folders(ctx: Context) -> ListRoots | None:
@@ -183,7 +183,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     default_name = graph_name
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state: dict[str, Any] = {"name": default_name}  # the session default; use_graph mutates it
-    chosen: dict[Path | None, str] = {}  # with follow_open_folder: what use_graph chose, per open folder
+    chosen: dict[Path, str] = {}  # with follow_open_folder: what use_graph chose, per open folder
     open_folder: contextvars.ContextVar[Path | None] = contextvars.ContextVar("open_folder", default=None)
 
     server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
@@ -207,11 +207,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         if not follow_open_folder:
             return state["name"]
         folder = open_folder.get()
-        if folder in chosen:
-            return chosen[folder]
         if folder is None:
             raise ValueError(_NO_FOLDER)
-        return _folder_graph(folder)
+        return chosen.get(folder) or _folder_graph(folder)
 
     def _folder_graph(folder: Path) -> str:
         """The graph of a folder: the one it was indexed into itself, else its checkout's, else its own."""
@@ -513,7 +511,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 f"no graph named {name!r} on this instance -- call list_graphs() to see what's available"
             )
         if follow_open_folder:
-            chosen[open_folder.get()] = name
+            if (folder := open_folder.get()) is None:  # nothing tells this session from another one
+                raise ValueError("no project folder is open in this session, so it can't have a default graph -- "
+                                 f"pass graph={name!r} on each call")
+            chosen[folder] = name
         else:
             state["name"] = name
         return {"graph": name, "default": True, **gq.graph_status(_handle(name))}
@@ -528,7 +529,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
         path = _local(path)
         root = resolve_project_root(path)
-        if graph is None and follow_open_folder and open_folder.get() is None and None not in chosen:
+        if graph is None and follow_open_folder and open_folder.get() is None:
             graph = _folder_graph(root)
         trigger = _trigger(root, resync)
         g, gname = _write_graph(graph)
@@ -567,8 +568,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         deep: str = "async", graph: str | None = None
     ) -> dict[str, Any]:
         """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit); `deep` works the same. Only a local path gets commit/save resync."""
-        if (folder := open_folder.get()) is not None and (folder / repo_uri).is_dir():
-            repo_uri = str(folder / repo_uri)  # a local checkout, relative to the open folder
+        if not remote_guard.is_remote(repo_uri):
+            repo_uri = _local(repo_uri)
         g, gname = _write_graph(graph)
         _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
         try:

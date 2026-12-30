@@ -4,6 +4,8 @@ works on the folder the client says is open, and indexing sets up only the resyn
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 
 import git
 import pytest
@@ -187,9 +189,44 @@ def test_ingest_repository_of_the_open_checkout_adds_no_hooks_either(falkordb_co
     assert _hooks(root) == []
 
 
-@pytest.mark.parametrize("os_name, host, asked", [
-    ("posix", "", "/share/project"), ("posix", "localhost", "/share/project"), ("posix", "fileserver", None),
-    ("nt", "", "/share/project"), ("nt", "fileserver", "//fileserver/share/project")])
-def test_a_network_folder_keeps_its_host(os_name, host, asked):
-    assert _uri_path(f"file://{host}/share/project", os_name) == asked
-    assert _uri_path("https://example.com/share/project", os_name) is None
+def test_ingest_repository_never_takes_the_plugins_own_folder(falkordb_connection, graph, repos, tmp_path):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    plugin = tmp_path / "plugin"
+    for root in (plugin, plugin / "child"):  # a relative path must not be read from here
+        root.mkdir(exist_ok=True)
+        (root / "own.py").write_text("def plugins_own():\n    return 1\n")
+        with git.Repo.init(root) as repo:
+            repo.git.add("own.py")
+            repo.git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    refused = _call(server, "ingest_repository", {"repo_uri": ".", "graph": graph.name, "deep": "off"})
+    assert refused.is_error and "no project folder" in refused.content[0].text
+    missing = _call(server, "ingest_repository", {"repo_uri": "child", "graph": graph.name, "deep": "off"}, repos["two"])
+    assert missing.is_error
+    assert not graph.query("MATCH (n) RETURN n").result_set
+
+
+@pytest.mark.parametrize("uri", ["https://127.0.0.1/a/b.git", "ssh://git@127.0.0.1/a/b.git", "git@127.0.0.1:a/b.git"])
+def test_a_remote_repository_needs_no_open_folder(falkordb_connection, graph, uri):
+    server = _follower(falkordb_connection, graph, tools="all")
+    refused = _call(server, "ingest_repository", {"repo_uri": uri, "graph": graph.name, "deep": "off"})
+    # a private host, so the remote guard answers: the address reached it as it was given
+    assert refused.is_error and "no project folder" not in refused.content[0].text
+    assert "127.0.0.1" in refused.content[0].text
+
+
+def test_use_graph_without_an_open_folder_is_refused(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all")
+    _call(server, "index_repository", {"deep": "off", "graph": graph.name}, repos["two"])
+    refused = _call(server, "use_graph", {"name": graph.name})
+    assert refused.is_error and "graph=" in refused.content[0].text
+    # so another session without a folder is not sent to that graph
+    assert _call(server, "locate", {"name": "charge"}).is_error
+
+
+def test_a_file_uri_becomes_this_systems_path():
+    for host in ("", "localhost"):
+        assert _uri_path(f"file://{host}/share/a%20project") == str(Path("/share/a project"))
+    # a network share on Windows; elsewhere another machine's folder has no local path
+    share = "\\\\fileserver\\share\\project" if os.name == "nt" else None
+    assert _uri_path("file://fileserver/share/project") == share
+    assert _uri_path("https://example.com/share/project") is None
