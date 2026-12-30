@@ -182,3 +182,82 @@ def test_a_callers_own_global_proc_keeps_a_speculative_namespace_one_beside_it()
 def test_a_unc_source_path_binds_no_file_by_basename():
     _, edges = _graph({"init.tcl": "proc i {} {}\n", "t.tcl": "source {\\\\srv\\share\\init.tcl}\n"})
     assert ("IMPORTS", f"{_P}/file/t.tcl", f"{_P}/file/init.tcl") not in edges
+
+
+def test_a_proc_named_as_a_value_is_called_by_whoever_names_it():
+    """A test table of proc names run through a variable (`$test_proc $type`), a callback in a
+    variable: a dynamic call no static reading can follow. The literal word naming a proc of the
+    same file is a CALLS edge (`resolution: reference`), so a change under that proc reaches the
+    test; a word naming another file's proc, or none, is data."""
+    _, edges = _graph({
+        "tests/support/test.tcl": "proc assert_encoding {enc key} {}\nproc shared {} {}\n",
+        "tests/unit/mem.tcl": (
+            "run_solo {defrag} {\n"
+            "    proc test_later {type} {\n        assert_encoding hashtable k\n    }\n"
+            "    proc test_cb {} {}\n"
+            "    set tests {}\n"
+            "    lappend tests [list test_later standalone]\n"
+            "    foreach t $tests {\n        lassign $t test_proc type\n        $test_proc $type\n    }\n"
+            "}\n"
+            "set cb {test_cb shared unknown}\n"
+            "{*}$cb\n"
+        ),
+    })
+    mem, sup = f"{_P}/file/tests/unit/mem.tcl", f"{_P}/file/tests/support/test.tcl"
+    later = edges[("CALLS", mem, f"{mem}.func.test_later")].properties
+    assert later == {"resolution": "reference", "lines": [7]}
+    assert ("CALLS", mem, f"{mem}.func.test_cb") in edges  # an element of a braced list
+    assert (f"{mem}.func.test_later", f"{sup}.func.assert_encoding") in _calls(edges)
+    assert (mem, f"{sup}.func.shared") not in _calls(edges)  # another file's proc: data here
+    assert not any(b.endswith("unknown") for _, b in _calls(edges))
+
+
+def test_a_call_and_a_mention_of_one_proc_make_one_call_edge():
+    _, edges = _graph({"a.tcl": "proc h {} {}\nproc c {} {\n    h\n    after 10 [list h]\n}\n"})
+    a = f"{_P}/file/a.tcl"
+    assert edges[("CALLS", f"{a}.func.c", f"{a}.func.h")].properties == {"resolution": "name", "lines": [3, 4]}
+
+
+def _refs(edges, src: str) -> dict[str, dict]:
+    return {b.rsplit(".func.", 1)[-1]: e.properties for (rel, a, b), e in edges.items()
+            if rel == "CALLS" and a == src and e.properties["resolution"] == "reference"}
+
+
+def test_a_handed_on_proc_by_any_name_the_reader_accepts():
+    """Any proc the reader defines can be handed on: a hyphenated name, one a quoted `"proc"`
+    defines, one replacing a built-in (`sleep`), a namespaced one by its full name."""
+    _, edges = _graph({"a.tcl": (
+        'proc check-one {} {}\n"proc" quoted {} {}\nproc sleep {} {}\nnamespace eval ns {\n    proc read {} {}\n}\n'
+        "set cbs [list check-one quoted sleep ns::read]\nforeach cb $cbs { $cb }\n")})
+    assert set(_refs(edges, f"{_P}/file/a.tcl")) == {"check-one", "quoted", "sleep", "ns::read"}
+
+
+def test_list_elements_are_read_by_tcl_list_rules_each_on_its_own_line():
+    _, edges = _graph({"a.tcl": 'proc h {} {}\nproc j {} {}\nset cb {\n    {h}\n    "j"\n}\nforeach c $cb { $c }\n'})
+    refs = _refs(edges, f"{_P}/file/a.tcl")
+    assert refs == {"h": {"resolution": "reference", "lines": [4]}, "j": {"resolution": "reference", "lines": [5]}}
+
+
+def test_a_call_in_another_definition_of_the_caller_makes_the_edge_a_call():
+    _, edges = _graph({"a.tcl": "proc h {} {}\nproc c {} { set cb h }\nproc c {} { h }\n"})
+    a = f"{_P}/file/a.tcl"
+    assert edges[("CALLS", f"{a}.func.c", f"{a}.func.h")].properties == {"resolution": "name", "lines": [2, 3]}
+
+
+def test_a_speculative_namespace_proc_keeps_the_global_one_beside_it_for_a_reference():
+    _, edges = _graph({"a.tcl": (
+        "proc helper {} {}\naccept_data {proc ns::helper {} {}}\nnamespace eval ns {\n    set cb helper\n    $cb\n}\n")})
+    assert set(_refs(edges, f"{_P}/file/a.tcl")) == {"helper", "ns::helper"}
+
+
+def test_a_handed_on_name_with_a_space_and_a_long_table():
+    table = " ".join(["h"] * 1500)
+    _, edges = _graph({"a.tcl": (
+        "proc {run one} {} {}\nproc h {} {}\nset cb {run one}\n$cb\n"
+        f"set cbs {{{table}}}\nforeach c $cbs {{ $c }}\n")})
+    assert set(_refs(edges, f"{_P}/file/a.tcl")) == {"run one", "h"}
+
+
+def test_a_word_naming_a_proc_whole_and_by_its_elements_hands_on_each():
+    _, edges = _graph({"a.tcl": "proc {h j} {} {}\nproc h {} {}\nproc j {} {}\nset cbs {h j}\nforeach c $cbs { $c }\n$cbs\n"})
+    assert set(_refs(edges, f"{_P}/file/a.tcl")) == {"h j", "h", "j"}

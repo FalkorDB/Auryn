@@ -23,6 +23,11 @@ class RawCall:
     lines: list[int] = field(default_factory=list)
     """1-based line of the command word at every call site of this name in the function (one RawCall
     stands for all of them), in source order -- the CALLS edge's `lines` call-site evidence."""
+    reference: bool = False
+    """Not invoked here but named as a value: a literal argument word (`lappend tests [list
+    test_big_hash ...]`, `set cb check_log`, `after 100 tick`) that a dynamic call (`$test_proc`,
+    `{*}$cmd`) may run. It binds to a proc of that name in the same file only (a CALLS edge with
+    `resolution: reference`); any other word is data, no edge."""
 
 
 @dataclass
