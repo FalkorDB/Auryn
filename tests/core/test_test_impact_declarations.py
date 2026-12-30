@@ -315,17 +315,37 @@ def test_a_declaration_change_selects_the_tests_running_code_naming_it(graph, tm
     assert {t.split("::")[0].rsplit("/", 1)[-1].removesuffix(".py") for t in sel["tests"]} == expected, sel["tests"]
 
 
-@pytest.mark.parametrize("edits", [
-    {"src/facade.rs": ("crate::consts::*", "crate::consts2::*")},  # a declaration-only file
-    {"src/reader.rs": ("pub fn limit", "pub use crate::consts2::*;\n\npub fn limit")},  # a measured one
+G = "pub use crate::consts::*;\n"
+G2 = "pub use crate::consts2::*;\n"
+
+
+@pytest.mark.parametrize("path, before, after", [
+    ("src/facade.rs", G, G2),  # a declaration-only file
+    ("src/reader.rs", RUST["src/reader.rs"], G2 + RUST["src/reader.rs"]),  # a measured one
+    # in a group, both sides
+    ("src/facade.rs", "pub use crate::{consts::*, pool::Workers};\n", "pub use crate::{consts2::*, pool::Workers};\n"),
+    # two inline modules swapping theirs: the file's set is the same, `facade::a::LIMIT` isn't
+    ("src/facade.rs", G + "pub mod a {\n    " + G + "}\npub mod b {\n    " + G2 + "}\n",
+     G + "pub mod a {\n    " + G2 + "}\npub mod b {\n    " + G + "}\n"),
 ])
-def test_a_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch, edits):
+def test_a_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch, path, before, after):
     """What a glob re-export passes on (`pub use crate::consts::*;`) no name says, nor any edge:
     code reads it through the module (`crate::facade::LIMIT`) with no import. An existing file
     changing one runs every test (a new file's had no reader)."""
-    root, repo, base = _setup(graph, tmp_path, monkeypatch, RUST, RUST_RUNS)
-    head = _change(root, repo, edits)
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, {**RUST, path: before}, RUST_RUNS)
+    head = _change(root, repo, {path: after})
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
     assert res.exit_code == 0, res.output
-    (path,) = edits
     assert json.loads(res.stdout)["run_all"] == [f"{path} (a changed glob re-export passes on what no name says)"]
+
+
+def test_a_comment_beside_a_glob_re_export_runs_no_extra_test(graph, tmp_path, monkeypatch):
+    """A comment's change, or a re-export written in one, is no re-export changed."""
+    files = {**RUST, "src/reader.rs": "pub use crate::consts::*; // the old limit\n// pub use crate::consts::*;\n"
+             + RUST["src/reader.rs"]}
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, files, RUST_RUNS)
+    head = _change(root, repo, {"src/reader.rs": ("// the old limit\n// pub use crate::consts::*;",
+                                                  "// the new limit\n// pub use crate::consts2::*;")})
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["run_all"] == []

@@ -5654,7 +5654,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         a::*;`): what it passes on no name says, nor any edge (`crate::facade::LIMIT` needs no
         import) -- every test runs. A new file's had no reader."""
         old = _read(old_root, path) if old_root is not None else None
-        if old is None or _glob_reexports(_read(source_root, path)) == _glob_reexports(old):
+        if old is None or _glob_reexports(_read(source_root, path), path) == _glob_reexports(old, path):
             return False
         if not any(r.startswith(path + " ") for r in sel.run_all):
             sel.run_all.append(f"{path} (a changed glob re-export passes on what no name says)")
@@ -7691,10 +7691,18 @@ def _decl_context(text: str, path: str) -> _DeclContext:
                         stmts, [lo for lo, _hi, _j in stmts], attributes)
 
 
-def _glob_reexports(text: str | None) -> set[str]:
-    """A Rust file's glob re-exports (`pub use a::*;`), as written."""
-    return {re.sub(r"\s+", "", stmt) for _lo, _hi, stmt in _spans(text or "")
-            if _REEXPORT.match(stmt) and re.search(r"\*\s*}?\s*;", stmt)}
+def _glob_reexports(text: str | None, path: str) -> set[tuple[tuple[str, ...], str]]:
+    """A Rust file's glob re-exports (`pub use a::*;`, `pub use a::{b::*, C};`), comments blanked:
+    each with the inline modules holding it (`mod a { pub use x::*; }` passes on through `a`)."""
+    if text is None:
+        return set()
+    ctx = _decl_context(text, path)
+    out: set[tuple[tuple[str, ...], str]] = set()
+    for lo, _hi, stmt in _spans("\n".join(ctx.code)):
+        if _REEXPORT.match(stmt) and re.search(r"\*\s*[,};]", stmt):
+            mods = tuple(b.name for b in ctx.blocks if b.kind == "mod" and b.head < lo <= b.close)
+            out.add((mods, re.sub(r"\s+", "", stmt)))
+    return out
 
 
 def _use_bindings(stmt: str) -> dict[str, str]:
