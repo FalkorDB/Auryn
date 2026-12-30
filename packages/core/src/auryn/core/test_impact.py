@@ -3116,6 +3116,22 @@ def _header_reads(path: str, text: str, names: set[str]) -> bool:
     return False
 
 
+def _reads_through(text: str | None, path: str, names: set[str]) -> bool:
+    """Whether `text` (a file importing `path`) may read one of `names` through that module:
+    `lib.sep`, `from lib import sep` or `from lib import *` and the word (a text that can't be
+    read may)."""
+    if text is None:
+        return True
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if stem == "__init__":
+        stem = posixpath.basename(posixpath.dirname(path)) or stem
+    alt = "|".join(map(re.escape, sorted(names)))
+    s = re.escape(stem)
+    return bool(re.search(rf"(?<![\w$]){s}\s*\.\s*(?:{alt})(?![\w$])", text)
+                or re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*(?:\([^)]*|[^\n]*?)(?<![\w$])(?:{alt})(?![\w$])", text)
+                or (re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*\*", text) and reads_name(text, names)))
+
+
 def reads_name(text: str, names: set[str]) -> bool:
     """Whether `text` holds one of `names` as a word."""
     return bool(names) and re.search(r"(?<![\w$])(" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])",
@@ -5981,7 +5997,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not using and path in modules:
                 sel.run_all.append(path)
         elif ranges and path in modules and (names := import_names(path)) and any(
-                reads_name(_read(source_root, f) or "", names) for f in importing_files({path})):
+                _reads_through(_read(source_root, f), path, names) for f in importing_files({path})):
             # a name it bound (or binds) read through the module by a file importing it (`lib.sep`,
             # `from lib import sep`): the tests using the module
             sel.add(users_of_module(path), f"{path}: a changed import binds a name its importers read")
