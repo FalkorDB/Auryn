@@ -1873,7 +1873,7 @@ def coverage_ingest(pytest_json, manifest, go_profiles, lcov, test_list, order_c
                                          f"on every change (e.g. {mrep.unresolved[0]})" if mrep.unresolved else ""))
     if cov is None:
         return
-    rep = test_impact.ingest_coverage(graph, cov, everywhere=every, project=project, keep_cases=False)
+    rep = test_impact.ingest_coverage(graph, cov, source_root=str(root), everywhere=every, project=project, keep_cases=False)
     click.echo(f"{rep.tests} tests: {rep.nodes} test functions, {rep.edges} COVERS edges"
                + (f"; {len(rep.unresolved)} not found in the graph, run on every change (e.g. {rep.unresolved[0]})" if rep.unresolved else ""))
     if second is not None:
@@ -2081,7 +2081,7 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
     # --runner: the coverage is only part of the suite's
     mrep = test_impact.mark_tests(graph, res.listed, str(root), unmark=unmark, project=project)
     complete = whole_runners and not subset
-    rep = test_impact.ingest_coverage(graph, res.coverage, failed=res.failed, everywhere=res.everywhere,
+    rep = test_impact.ingest_coverage(graph, res.coverage, source_root=str(root), failed=res.failed, everywhere=res.everywhere,
                                       complete=complete, project=project, durations=res.durations,
                                       unmeasured=res.unmeasured, measured=res.measured,
                                       unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
