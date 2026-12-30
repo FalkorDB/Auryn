@@ -215,8 +215,10 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
     nothing when scip-go runs at the repo ROOT -- so e.g. a gRPC client call `pb.NewFooClient(c).Bar()` never
     resolves to the generated stub method, and the gRPC seam gets no client side. Indexing per module fixes
     it; each module's SCIP document paths are module-relative, re-based to repo-relative via
-    `path_prefix=<module dir>`. A module that won't index is SKIPPED (its calls keep the fast edges); returns
-    None only when NO module produced an index. A single-module repo (one dir, "") behaves exactly as before.
+    `path_prefix=<module dir>`. A module that a `go.work` lists is indexed from the folder of that file, so its
+    paths start there (scip_go.workspace_call says why). A module that won't index is SKIPPED (its calls keep the
+    fast edges); returns None only when NO module produced an index. A single-module repo (one dir, "") behaves
+    exactly as before.
 
     DIRECT cross-module calls within one repo (a Go workspace where module A imports module B's package):
     B's def isn't in A's index, so scip-go marks the call external for A. So with more than one module each
@@ -281,8 +283,10 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         if owner is not None:
             modules_with_vendor.add(owner)
     dep_patterns_by_dir: dict[str, tuple[str, ...]] = {}
+    module_paths: dict[str, str | None] = {}
     for m in modules:
         mdir = str(getattr(m, "dir", "") or "").replace("\\", "/").strip("/")
+        module_paths[mdir] = getattr(m, "module_path", None)
         if mdir in modules_with_vendor:
             dep_patterns_by_dir[mdir] = tuple(
                 f"{r.module_path}/..." for r in getattr(m, "requires", ()) if r.module_path)
@@ -305,15 +309,20 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         DeepCalls), so it is safe to run concurrently; the merge of its result into the shared dicts stays
         sequential below. Returns (mdir, DeepCalls|None); None = this module didn't index (skipped)."""
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
+        patterns, module_path = dep_patterns_by_dir.get(mdir, ()), module_paths.get(mdir)
+        prefix, start = mdir, {}
+        if mdir and module_path and not patterns:  # the patterns go with a `./...` in the module's own folder
+            if call := scip_go.workspace_call(mod_root, module_path, workdir):
+                start["workspace_args"], prefix = call
         try:
-            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir,
-                                          patterns=dep_patterns_by_dir.get(mdir, ()), processors=shares[mdir])
+            scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir, patterns=patterns,
+                                          processors=shares[mdir], **start)
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             if module_errors is not None:
                 module_errors.append(f"module {mdir or '.'}: {exc}")  # list.append is atomic across threads
             return mdir, None
-        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=mdir,
+        return mdir, resolve_calls(scip_bytes, locations, require_call_site=True, path_prefix=prefix,
                                    emit_implements=True, **extra)
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the

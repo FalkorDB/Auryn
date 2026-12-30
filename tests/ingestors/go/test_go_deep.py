@@ -1011,6 +1011,119 @@ def _per_module(monkeypatch, by_root):
                         lambda root, containment_root=None, patterns=(), processors=None: by_root[os.path.basename(root)])
 
 
+# scip-go asks the web about every package of a sibling module outside its `--module-root`. So a module that a
+# `go.work` lists is indexed from the folder of that file, where every sibling lies inside the root.
+
+def _go_env_gowork_says(monkeypatch, answer):
+    monkeypatch.setattr(scip_go.shutil, "which", lambda name: os.path.abspath("/somewhere/go/bin/go"))
+    monkeypatch.setattr(scip_go.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 0, os.fsencode(f"{answer}\n"), b""))
+
+
+def test_a_module_of_a_workspace_is_indexed_from_the_folder_of_its_go_work(monkeypatch, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "go.work").write_text('go 1.24\n\nuse (\n\t. // all\n\t./a/app\n\t"./lib"\n)\nuse ./_tool\nuse ../beside\n')
+
+    def call(module, checkout=tmp_path):
+        return scip_go.workspace_call(str(tmp_path / module), "example.com/m", str(checkout))
+
+    _go_env_gowork_says(monkeypatch, src / "go.work")
+    assert call("src/a/app") == ([f"--module-root={src}", "--module-path=example.com/m", "./a/app/..."], "src")
+    assert call("src/lib", src) == ([f"--module-root={src}", "--module-path=example.com/m", "./lib/..."], ".")
+    assert call("src/unlisted") is None
+    assert call("src") is None  # in the folder of go.work every sibling lies inside the root already
+    assert call("src/_tool") is None  # `go list ./_tool/...` finds nothing, `go list ./...` inside _tool does
+    assert call("beside") is None
+    assert call("src/lib", src / "lib") is None  # the go.work lies outside the checkout
+    for answer in ("", "off", src / "missing.work"):  # no go.work, GOWORK=off, a wrong GOWORK
+        _go_env_gowork_says(monkeypatch, answer)
+        assert call("src/lib") is None
+
+
+def test_workspace_call_runs_no_go_from_inside_the_checkout(monkeypatch, tmp_path):
+    (tmp_path / "go.work").write_text("go 1.24\n\nuse ./lib\n")
+    _go_env_gowork_says(monkeypatch, tmp_path / "go.work")
+    assert scip_go.workspace_call(str(tmp_path / "lib"), "example.com/lib", str(tmp_path)) is not None
+    monkeypatch.setattr(scip_go.shutil, "which", lambda name: str(tmp_path / "bin" / "go"))
+    assert scip_go.workspace_call(str(tmp_path / "lib"), "example.com/lib", str(tmp_path)) is None
+
+
+def test_deep_resolve_modules_joins_the_paths_of_a_module_indexed_from_its_workspace(monkeypatch):
+    # `lib` is indexed from the folder of go.work, so its paths start there; `app` is not in the workspace and
+    # `dep` is indexed together with its vendored packages, so both keep the call from their own folder.
+    from auryn.core import scip_runner
+    from auryn.ingestors.go.gomod import GoModule, GoRequire
+    locs, run, set_ann = _two_module_locations()
+    locs += resolution.callable_locations([parse_source(_GET_SRC % b"x", "dep/vendor/x/x.go")], _PROJ)
+    lib = _scip_index("lib/meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
+    from_go_work = ["--module-root=/repo", "--module-path=example.com/lib", "./lib/..."]
+    asked, runs = [], {}
+
+    def fake_call(module_dir, module_path, checkout):
+        asked.append((module_dir, module_path, checkout))
+        return (from_go_work, ".") if module_path == "example.com/lib" else None
+
+    def fake_run_indexer(argv, *, cwd, **kw):
+        runs[os.path.basename(cwd)] = [a for a in argv if a.startswith(("--module", "./"))]
+        return {"lib": lib, "app": _app_index(), "dep": _scip_index("dep.go", [])}[os.path.basename(cwd)]
+
+    monkeypatch.setattr(scip_go, "workspace_call", fake_call)
+    monkeypatch.setattr(scip_go, "_tool_command", lambda: ["/elsewhere/scip-go"])
+    monkeypatch.setattr(scip_runner, "run_indexer", fake_run_indexer)
+    modules = [GoModule(d, f"example.com/{d}", None, [GoRequire("x", "v1", False)]) for d in ("app", "dep", "lib")]
+    deep = _gs._deep_resolve_modules("/repo", modules, locs)
+    assert runs == {"lib": from_go_work, "app": ["--module-root=/repo/app"], "dep": ["--module-root=/repo/dep", "./..."]}
+    assert sorted(asked) == [("/repo/app", "example.com/app", "/repo"), ("/repo/lib", "example.com/lib", "/repo")]
+    assert (run.id, set_ann.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
+
+
+@pytest.mark.skipif(not _scip_go_available(),
+                    reason="requires a working scip-go (go install github.com/scip-code/scip-go/cmd/scip-go@latest)")
+def test_the_deep_pass_asks_the_web_nothing_about_the_modules_of_a_workspace(graph, monkeypatch, tmp_path):
+    import http.server
+    import threading
+    asked = []
+
+    class Refuse(http.server.BaseHTTPRequestHandler):  # stands in for the web: writes the question down, says no
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(502)
+        do_CONNECT = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refuse)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{web.server_address[1]}")
+    monkeypatch.setenv("GOPROXY", "off")  # `go` itself needs no download here
+    for name in ("NO_PROXY", "no_proxy", "GOWORK", "GOFLAGS"):
+        monkeypatch.delenv(name, raising=False)
+    for rel, src in {
+        "src/go.work": "go 1.24\n\nuse (\n\t./app\n\t./lib\n\t./_tool\n)\n",
+        "src/lib/go.mod": "module example.test/lib\n\ngo 1.24\n",
+        "src/lib/meta/meta.go": "package meta\n\ntype M struct{}\n\nfunc (M) Save() {}\n",
+        "src/app/go.mod": "module example.test/app\n\ngo 1.24\n\nrequire example.test/lib v0.0.0\n",
+        "src/app/app.go": 'package app\n\nimport "example.test/lib/meta"\n\nfunc Run(m meta.M) { m.Save() }\n',
+        "src/_tool/go.mod": "module example.test/tool\n\ngo 1.24\n",
+        "src/_tool/tool.go": "package tool\n\ntype T struct{}\n\nfunc (T) Stop() {}\n\nfunc Use(t T) { t.Stop() }\n",
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(src)
+    try:
+        ingest.ingest_directory(GraphWriter(graph), str(tmp_path), project_name="ws", deep="inline")
+    finally:
+        web.shutdown()
+        web.server_close()
+    assert asked == []
+    assert _depth(graph, "ws") == "deep"
+    resolved = graph.query("MATCH (a:Function)-[:CALLS {resolution:'resolved'}]->(b:Method) RETURN a.name, b.name "
+                           "ORDER BY a.name").result_set
+    assert resolved == [["Run", "Save"], ["Use", "Stop"]]
+
+
 def test_unversioned_symbol_drops_only_the_version():
     from auryn.core.scip_resolve import unversioned_symbol
     assert unversioned_symbol(_SET_DEF) == unversioned_symbol(_SET_REF) == \

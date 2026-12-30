@@ -17,6 +17,8 @@ follow-up. Needs a Go toolchain (>=1.26, or GOTOOLCHAIN=auto to auto-provision o
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import tempfile
 
 from auryn.core import scip_runner
@@ -49,8 +51,43 @@ def ensure_tool() -> None:
     _tool_command()
 
 
+def workspace_call(module_dir: str, module_path: str, checkout: str) -> "tuple[list[str], str] | None":
+    """How to index the module in `module_dir` from the folder of the `go.work` that lists it: the arguments for
+    `run_scip`, and the folder relative to `checkout`, where the index's document paths then start. None = index
+    the module from its own folder, as always.
+
+    A workspace gives its modules no version, so for every package that a module imports from a sibling, scip-go
+    checks whether the sibling belongs to the same repo. Inside its `--module-root` it takes that for granted.
+    For a sibling anywhere else it asks the web, one request after the other, unless the module paths are on
+    github.com. In a big repo that takes minutes.
+
+    Go is asked which `go.work` is in effect, so the user's `GOWORK=off` counts, also one saved with `go env -w`.
+    One outside `checkout` is not used. A module in a folder named `.x` or `_x` stays with its own folder: Go
+    leaves such a folder out of a pattern that starts above it."""
+    go = shutil.which("go")
+    if go is None or scip_runner.is_inside(go, checkout):  # never run a `go` that lives inside the checkout
+        return None
+    try:
+        asked = subprocess.run([os.path.abspath(go), "env", "GOWORK"], cwd=module_dir, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=60, check=False)
+        gowork = os.fsdecode(asked.stdout).strip()
+        if not os.path.isabs(gowork) or not scip_runner.is_inside(gowork, checkout):  # empty = none, or "off"
+            return None
+        with open(gowork, encoding="utf-8", errors="replace") as f:  # a loose read: every word may be a folder
+            named = {os.path.normpath(word.strip('"`')) for word in f.read().split()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+    folder = os.path.dirname(gowork)
+    module = os.path.relpath(os.path.realpath(module_dir), os.path.realpath(folder))
+    if module not in named or module.startswith("..") or os.path.basename(module).startswith((".", "_")):
+        return None  # not listed, beside or above the go.work, or in its folder (".") where nothing is asked
+    # A module taken for listed by mistake loses nothing: Go refuses it from its own folder just the same.
+    args = [f"--module-root={folder}", f"--module-path={module_path}", f"./{module.replace(os.sep, '/')}/..."]
+    return args, os.path.relpath(os.path.realpath(folder), os.path.realpath(checkout))
+
+
 def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[str, ...]" = (),
-             processors: int | None = None) -> bytes:
+             processors: int | None = None, workspace_args: "list[str] | None" = None) -> bytes:
     """Run `scip-go index` over the module at `root` and return the raw `index.scip` bytes. Raises
     ScipGoUnavailable on any failure (tool missing, timeout, no output) so the caller can fall back to the
     fast pass. `root` must be a Go module directory (a go.mod) on disk.
@@ -72,6 +109,9 @@ def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[st
     choice to Go. `go list` runs one compiler per processor, so this limits the memory as well. The user's own
     `GOMAXPROCS` wins, and so does a `-p` in their `GOFLAGS`: Go takes the number of compilers from there.
 
+    `workspace_args` = the arguments from `workspace_call`, in place of `--module-root=root`. scip-go still starts
+    in `root`, where it reads the module's version from git.
+
     `--module-root=root -o <tmp>` keeps the output out of the indexed tree (scip-go writes no stray files,
     unlike scip-typescript); `-q` keeps stdout clean. scip-go's exit code is lenient (it emits a partial
     index even when some packages don't type-check), so success is gated on a non-empty index file
@@ -90,7 +130,7 @@ def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[st
         env.setdefault("GOMAXPROCS", str(processors))
     with tempfile.TemporaryDirectory() as tmp:
         out_path = os.path.join(tmp, "index.scip")
-        argv = [*cmd, "index", "-q", f"--module-root={root}", "-o", out_path]
+        argv = [*cmd, "index", "-q", "-o", out_path, *(workspace_args or [f"--module-root={root}"])]
         if patterns:  # explicit patterns must re-list the module's own packages (./...) alongside the deps
             argv += ["./...", *patterns]
             # The dep patterns only pay off against the VENDORED copies (their SCIP paths must be
