@@ -146,14 +146,15 @@ def test_untracked_build_artifacts_leave_the_tree_clean(tmp_path):
     assert cli._clean(root)
     for rel in ("calc.egg-info/PKG-INFO", "calc.egg-info/entry_points.txt", "pkg/__pycache__/m.cpython-312.pyc",
                 "build/lib/pkg/m.py", ".coverage.host.1", "pip.log", "src/calc.egg-info/SOURCES.txt",
-                # a C coverage build's notes, counts and objects in a folder .gitignore doesn't cover
-                "deps/lua/src/lapi.gcno", "deps/lua/src/lapi.gcda", "deps/lua/src/lapi.o", "deps/jemalloc/a-conftest.gcno",
-                "native/ext.c.gcov", "native/default.profraw", "native/ext.obj"):
+                # a C coverage build's notes and counts in a folder .gitignore doesn't cover
+                "deps/lua/src/lapi.gcno", "deps/lua/src/lapi.gcda", "deps/jemalloc/a-conftest.gcno",
+                "native/ext.c.gcov", "native/default.profraw"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("x\n")
     assert cli._clean(root)
     for rel in ("tests/test_extra.py", "pkg/gen.TS", "db/schema.sql", "pytest.ini", ".auryn/tests.toml",
-                "conftest.py", "data/fixture.json", "deps/lua/src/lapi.c", "native/ext.h", "native/gcno.c"):
+                "conftest.py", "data/fixture.json", "deps/lua/src/lapi.c", "native/ext.h", "native/gcno.c",
+                "tests/fixtures/mesh.obj"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("x\n")
         assert not cli._clean(root), rel
