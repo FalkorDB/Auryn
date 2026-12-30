@@ -466,10 +466,10 @@ _SAFE_MODULES = frozenset({
     "__future__", "base64", "binascii", "collections", "contextlib", "dataclasses", "datetime", "enum", "errno",
     "fcntl", "functools", "hashlib", "io", "itertools", "json", "math", "operator", "os", "random", "re", "select",
     "shutil", "signal", "socket", "stat", "string", "struct", "subprocess", "sys", "textwrap", "threading", "time",
-    "typing", "uuid"})
+    "uuid"})  # (not typing: get_type_hints evaluates strings)
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
-                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code"})
+                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules"})
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
 _SHELLS = frozenset({"system", "popen", "startfile", "getoutput", "getstatusoutput", "executable",
@@ -478,7 +478,8 @@ _SPAWN = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 # the programs a self-contained script may start: none runs a command it is given, nor Python
 _SAFE_PROGRAMS = frozenset({"ps", "kill", "pkill", "pgrep", "true", "false", "sleep", "uname", "hostname", "id",
                             "date"})
-_FLAGS = frozenset("bBdEIOPqsSuvRx")  # interpreter options taking no value that run no code of their own
+_FLAGS = frozenset("bBdEIOPqsSuvR")  # interpreter options taking no value that run no code of their own
+# (not -x: it skips the first line, so the script that runs isn't the one parsed)
 _scripts: dict = {}  # (path, mtime, size) -> its line count, or None: not self-contained
 
 
@@ -487,12 +488,17 @@ def _contained(tree) -> bool:
     `_self_contained`. Anything this can't vouch for is a no."""
     import ast
     alias: dict = {}  # name -> the module an import bound it to
+
+    def bind(name, module):  # one module per name, whatever the scope: else which a use means is unknown
+        return alias.setdefault(name, module) == module
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.name.split(".")[0] not in _SAFE_MODULES:
                     return False
-                alias[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+                if not bind(a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0]):
+                    return False
         elif isinstance(node, ast.ImportFrom):
             mod = (node.module or "").split(".")[0]
             if node.level or mod not in _SAFE_MODULES:
@@ -501,13 +507,16 @@ def _contained(tree) -> bool:
                 if (a.name == "*" or a.name in _DYNAMIC or a.name in _SPAWN | _SHELLS or a.name.startswith(_STARTS)
                         or (a.name in _IMPORT_PATH and not (mod == "os" and a.name == "path"))):
                     return False
-                if mod == "os" and a.name == "path":
-                    alias[a.asname or a.name] = "os.path"
-    allowed: set = set()  # nodes vouched for: a start this checks; a type annotation (it starts nothing)
+                if mod == "os" and a.name == "path" and not bind(a.asname or a.name, "os.path"):
+                    return False
+    allowed: set = set()  # nodes vouched for: a start this checks; a type annotation never evaluated
     owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
+    postponed = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+                    and any(a.name == "annotations" for a in n.names) for n in tree.body)
     for node in ast.walk(tree):
         notes = [getattr(node, "returns", None)] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
         notes += [node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) else []
+        notes = notes if postponed else []  # evaluated, `x: subprocess.Popen` keeps the callable around
         for note in notes:
             if note is not None and not any(isinstance(n, ast.Call) for n in ast.walk(note)):
                 allowed.update(id(n) for n in ast.walk(note))
@@ -528,6 +537,9 @@ def _contained(tree) -> bool:
             return False
         if "__file__" in (getattr(node, "name", None), getattr(node, "asname", None), getattr(node, "rest", None)):
             return False  # `def`/`class`/`except ... as`/`import ... as`/a `match` capture binding it
+        if not isinstance(node, ast.alias) and (getattr(node, "name", None) in alias
+                                                or getattr(node, "rest", None) in alias):
+            return False  # a `def`, `class`, `except ... as` or `match` capture rebinding a module's name
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
@@ -558,9 +570,11 @@ def _spawns_safely(call, alias, allowed) -> bool:
     counts: its program a literal of `_SAFE_PROGRAMS` (`ps`: no shell, nothing that runs a command
     it is given), or this very script again, isolated (`[sys.executable, "-I", "-S", __file__,
     ...]`: what it runs is credited already). The argument list written out, alone: no other
-    positional argument (Popen's third is the executable), no `executable=` or `shell=`."""
+    positional argument (Popen's third is the executable), no `executable=`, `shell=`, `env=` (`PATH`),
+    `cwd=` or `preexec_fn=`."""
     import ast
-    if len(call.args) != 1 or any(k.arg in ("shell", "executable", "args") or k.arg is None for k in call.keywords) \
+    if len(call.args) != 1 or any(k.arg in ("shell", "executable", "args", "env", "cwd", "preexec_fn")
+                                  or k.arg is None for k in call.keywords) \
             or not isinstance(call.args[0], (ast.List, ast.Tuple)) or not call.args[0].elts:
         return False
     words = call.args[0].elts
@@ -702,6 +716,9 @@ def _popen_started(args, a, kw):
     shell = kw.get("shell", a[7] if len(a) > 7 else False)
     cwd, env = kw.get("cwd", a[8] if len(a) > 8 else None), kw.get("env", a[9] if len(a) > 9 else None)
     if is_python(args, executable, cwd, env, shell):
+        if kw.get("preexec_fn") is not None:  # it runs in the child first: the directory, what runs, unknown
+            _count()
+            return
         # a child that can run only its own script: that script, credited whole, instead of a child
         # whose coverage is lost (the test then runs on every change); an option past `executable`
         # given by position, which the credit would have to read right, is not worth the doubt

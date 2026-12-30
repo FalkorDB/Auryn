@@ -192,6 +192,7 @@ def test_a_change_selects_by_what_the_isolated_child_runs(monkeypatch, graph, tm
 @pytest.mark.parametrize("argv, script", [
     (["-I", "-S", "{s}"], True),
     (["-IS", "{s}", "arg"], True),
+    (["-ISx", "{s}"], False),            # -x skips the line the scan parsed first
     (["-SI", "-u", "{s}"], True),
     (["-X", "dev", "-W", "ignore", "-I", "-S", "{s}"], True),
     (["-Xdev", "-I", "-S", "--", "{s}"], True),
@@ -251,7 +252,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import sys as s\ns.path.append('x')\n", False),  # sys.path under another name
     ("import os\nos = __import__('sys')\n", False),
     ("import os\nos.path.join('a')\nfrom os import path\n", True),
-    ("x: 'subprocess.Popen'\nimport subprocess\ny: subprocess.Popen | None = None\n", True),
+    ("x: 'subprocess.Popen'\nimport subprocess\ny: subprocess.Popen | None = None\n", False),  # evaluated, kept
+    ("from __future__ import annotations\nimport subprocess\ny: subprocess.Popen | None = None\n", True),
     # what it starts: a program that isn't Python, or itself isolated (what it runs is credited)
     ("import subprocess\nsubprocess.run(['ps', '-p', '1'], capture_output=True)\n", True),
     ("import subprocess, sys\nsubprocess.Popen([sys.executable, '-I', '-S', __file__, 'x'])\n", True),
@@ -289,6 +291,17 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import sys\nmatch {}:\n    case {**__file__}:\n        pass\n", False),
     ("import sys\ndel __file__\n", False),
     ("import sys\nfor __file__ in sys.argv:\n    pass\n", False),
+    # round two
+    ("import typing\ntyping.get_type_hints(object)\n", False),
+    ("import subprocess\ndef f():\n    import math as subprocess\nsubprocess.run(['python3', 'x.py'])\n", False),
+    ("import subprocess\nclass C:\n    x: subprocess.Popen\nC.__annotations__['x'](['python3', 'x.py'])\n", False),
+    ("from __future__ import annotations\nimport subprocess\ndef f(p: subprocess.Popen) -> None:\n    pass\n", True),
+    ("import subprocess\nsubprocess.run(['ps'], env={'PATH': '/project/bin'})\n", False),
+    ("import subprocess\nsubprocess.run(['ps'], cwd='/project')\n", False),
+    ("import os, subprocess\nsubprocess.run(['ps'], preexec_fn=os.getpid)\n", False),
+    ("import subprocess, sys\nsys.modules['subprocess'].run(['python3', 'x.py'])\n", False),
+    ("import subprocess\ndef subprocess():\n    pass\n", False),
+    ("import os\ntry:\n    pass\nexcept OSError as os:\n    pass\n", False),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
@@ -360,5 +373,6 @@ def test_an_option_popen_takes_by_position_is_read_as_such(tmp_path, monkeypatch
     child_coverage._popen_started([sys.executable, "-I", "-S", str(script)], (), {})
     child_coverage._popen_started([sys.executable, "-I", "-S", "w.py"],
                                   (-1, None, None, None, None, None, True, False, str(tmp_path)), {})
-    assert seen[0][0] == os.path.realpath(script) and seen[1:] == ["lost"], seen
+    child_coverage._popen_started([sys.executable, "-I", "-S", str(script)], (), {"preexec_fn": os.getpid})
+    assert seen[0][0] == os.path.realpath(script) and seen[1:] == ["lost", "lost"], seen
 
