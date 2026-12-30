@@ -321,6 +321,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import sys\ntry:\n    1/0\nexcept Exception:\n    sys.exc_info()[2].tb_frame\n", False),
     ("import os\nx = {'__globals__': 1}\n", False),
     ("import os\ng = getattr\ng(os, 'getpid')\n", False),
+    ("import sys\ngetattr(sys, '_getframe')()\n", False),
+    ("import sys\ngetattr(sys.exc_info()[2], 'tb_frame')\n", False),
     ("import os\nos._exit(0)\nclass C:\n    pass\nC._seen = 1\nif __name__ == '__main__':\n    pass\n", True),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])

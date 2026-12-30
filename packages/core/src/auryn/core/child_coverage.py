@@ -576,7 +576,7 @@ def _contained(tree) -> bool:
                 return False
             name = str(node.args[1].value)
             if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS) \
-                    or (name.startswith("__") and name.endswith("__")):
+                    or (name.startswith("_") and name != "_exit") or name.startswith(_FRAMES):
                 return False
     return True
 
