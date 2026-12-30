@@ -276,8 +276,10 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
      "        from tests.flow.test_z import TestZ\n        return TestZ().zhelp()\n",
      "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
          "class TestZ:", "class TestZ(FlowBase):")},
+    # a special method: `TestZ()()` names nothing
+    {"tests/flow/test_z.py": Z_HELPER.replace("    def zhelp(self):", "    def __call__(self):")},
 ], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
-        "lambda-mixin", "importer-of-base", "same-named-base-method"])
+        "lambda-mixin", "importer-of-base", "same-named-base-method", "special-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
@@ -309,3 +311,14 @@ def test_two_methods_of_a_class_changed_with_a_star_importing_conftest(graph, tm
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
     assert res.exit_code == 0, (res.output, repr(res.exception))
     assert "tests/flow/test_z.py::TestZ::test_z" in json.loads(res.stdout)["tests"]
+
+
+def test_a_subclass_with_ancestors_deeper_than_the_walk_counts_as_called_from_outside(graph, tmp_path, monkeypatch):
+    """Child(TestZ, M0), M0 extending M1 ... M9: a mixin past the walk may call zhelp on itself."""
+    chain = "".join(f"class M{i}(M{i + 1}):\n    pass\n\n\n" for i in range(9)) + "class M9:\n    pass\n"
+    files = {**FILES, "tests/flow/mixins.py": "\n\n".join(reversed(chain.split("\n\n\n"))) + "\n",
+             "tests/flow/test_z.py": "from tests.flow.mixins import M0\n\n\n" + Z_HELPER
+             + "\n\nclass Child(TestZ, M0):\n    pass\n"}
+    _project(graph, tmp_path, monkeypatch, files)
+    zhelp = graph.ro_query("MATCH (:Entity {name: 'TestZ'})-[:HAS_METHOD]->(m {name: 'zhelp'}) RETURN m.id").result_set[0][0]
+    assert test_impact._class_of_tests(graph, [zhelp])[zhelp].outside is True

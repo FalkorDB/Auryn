@@ -3275,10 +3275,10 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         return out
     kids = sorted(set(owner.values()))
     subs, deeper = _subtypes_of(graph, kids, _CLASS_DEPTH)
-    near = _supertypes(graph, kids, _CLASS_DEPTH)
-    high = {k for k, ups in _supertypes(graph, kids, _CLASS_DEPTH + 1).items() if len(ups) > len(near[k])}
     classes = sorted(set(kids) | {c for k in kids for c in subs.get(k, ())})
-    ups = _supertypes(graph, classes, _CLASS_DEPTH)  # whose test methods each class inherits
+    near = _supertypes(graph, classes, _CLASS_DEPTH)  # (of every class: a subclass's mixins too)
+    high = {c for c, ups in _supertypes(graph, classes, _CLASS_DEPTH + 1).items() if len(ups) > len(near[c])}
+    ups = near  # whose test methods each class inherits
     holders = sorted(set(classes) | {a for c in classes for a in ups.get(c, ())})
     for cid, name, path, is_test, tids in _rows(
             graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
@@ -3310,7 +3310,7 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         told = [(info.get(c, (None, None))[1], info.get(c, (None, None))[0]) for c in cs]
         members = {m for c in cs for m in methods.get(c, ())}
         # its callers, and through those of them that are methods of these classes, theirs
-        outside = deeper or kid in high or not all(f and n for f, n in told)
+        outside = deeper or bool(high & set(cs)) or not all(f and n for f, n in told)
         seen, frontier = {mid}, {mid}
         for _ in range(_STATIC_DEPTH):
             if outside or not frontier:
@@ -6400,6 +6400,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     if (on_self(b, names) if x.id in ct.inherited else calls(b, names)) or dynamic.search(b):
                         names.add(short)
                         grew = True
+            # a special method (`__call__`, `__eq__`) runs with no name written at all
+            outside = outside or any(n.startswith("__") and n.endswith("__") for n in names)
             for f in sorted(scan_lines):
                 if outside:
                     break
