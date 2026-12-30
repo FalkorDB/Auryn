@@ -4256,6 +4256,15 @@ def _cython_docstring_lines(text: str) -> set[int]:
     return out
 
 
+def _hunk_lines(c: int, d: int) -> tuple[int, int]:
+    """A hunk's new-side lines (1-based, inclusive): `d` lines from `c`, or -- deleting only -- the
+    line before the deletion, and line 1 for one at the top of the file (`+0,0`): never (0, 0),
+    which is `BUILD_CONSTRAINTS`, a marker that selects the file's whole folder."""
+    if d:
+        return (c, c + d - 1)
+    return (max(c, 1), max(c, 1))
+
+
 def code_changes(diff_text: str, read_old, read_new,
                  docs: set[str] | None = None) -> dict[str, list[tuple[int, int]]]:
     """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
@@ -4314,9 +4323,9 @@ def code_changes(diff_text: str, read_old, read_new,
         if (min(a, c) <= 2 and old_path and new_path.endswith((".py", ".pyx", ".pxd"))
                 and (old := read_old(old_path)) is not None and (new := read_new(new_path)) is not None
                 and _encoding(old) != _encoding(new)):  # a comment moved the encoding line in or out of lines 1-2
-            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+            keep.setdefault(new_path, []).append(_hunk_lines(c, d))
         elif is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
-            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+            keep.setdefault(new_path, []).append(_hunk_lines(c, d))
         elif d and is_code("new", new_path, c, added):
             # only added code: its own lines, not the doc comment or blank line written beside it --
             # outside any function those would count as a change to the file's load-time code

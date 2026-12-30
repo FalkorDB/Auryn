@@ -1450,6 +1450,22 @@ def test_a_go_build_directive_is_code_and_selects_its_package():
     assert test_impact.BUILD_CONSTRAINTS in test_impact.code_changes(plus, lambda p: None, lambda p: None)["p/x.go"]
 
 
+def test_deleting_a_files_first_lines_is_no_build_constraint_change():
+    """A hunk that only deletes a file's first lines ends before line 1 of the new side (`+0,0`):
+    a change at the top of the file, not `BUILD_CONSTRAINTS` -- which would select every test of
+    the file's folder, for any language (a flow test dropping its first import ran all 132 of
+    FalkorDB's flow files)."""
+    old = {"tests/flow/test_a.py": "import re\nfrom common import *\n\n\ndef test_a():\n    pass\n"}
+    new = {"tests/flow/test_a.py": "from common import *\n\n\ndef test_a():\n    pass\n"}
+    diff = "--- a/tests/flow/test_a.py\n+++ b/tests/flow/test_a.py\n@@ -1 +0,0 @@\n-import re\n"
+    got = test_impact.code_changes(diff, old.get, new.get)
+    assert got == {"tests/flow/test_a.py": [(1, 1)]}
+    go_old = {"p/x.go": "// Package p.\npackage p\n\nfunc F() {}\n"}
+    go_new = {"p/x.go": "package p\n\nfunc F() {}\n"}
+    go = "--- a/p/x.go\n+++ b/p/x.go\n@@ -1 +0,0 @@\n-// Package p.\n"
+    assert test_impact.BUILD_CONSTRAINTS not in test_impact.code_changes(go, go_old.get, go_new.get).get("p/x.go", [])
+
+
 def test_a_go_build_constraint_change_selects_the_whole_package(graph, tmp_path):
     root = tmp_path / "m"
     root.mkdir()
