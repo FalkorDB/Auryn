@@ -1,7 +1,7 @@
 """A pyproject.toml change touching only descriptive metadata (`[project]`'s description, readme,
-keywords, classifiers, authors, maintainers, license, urls, and Poetry's equivalents) runs no test, as a
-documentation change doesn't; anything else in it still runs every test. Both sides are parsed as TOML
-and compared with those keys removed, not diffed by line."""
+keywords, classifiers, authors, maintainers, license, urls, and Poetry's equivalents) selects only what
+may read that metadata, as a documentation change does; anything else in it still runs every test.
+Both sides are parsed as TOML and compared with those keys removed, not diffed by line."""
 
 from __future__ import annotations
 
@@ -65,6 +65,8 @@ META_ONLY = [
                                                    'authors = [{name = "A"}]\nlicense = "MIT"')]),
     ("poetry description and homepage", POETRY, [('description = "A package"', 'description = "Another"'),
                                                  ('homepage = "https://example.com"', 'homepage = "https://x.org"')]),
+    ("description, an unchanged nan beside it", PEP621 + "\n[tool.x]\nratio = nan\n",
+     [('description = "A package"', 'description = "New"')]),
 ]
 
 RUN_ALL = [
@@ -84,6 +86,8 @@ RUN_ALL = [
     # a setting's type changed, which Python's == would miss (True == 1 == 1.0)
     ("a bool turned int", PEP621 + "\n[tool.x]\nflag = true\n", [("flag = true", "flag = 1")]),
     ("an int turned float", PEP621 + "\n[tool.x]\nlimit = 1\n", [("limit = 1", "limit = 1.0")]),
+    # a [tool.poetry] table of metadata alone, added: a tool may tell Poetry's projects by the table
+    ("a poetry table added", PEP621, [("[tool.pytest.ini_options]", '[tool.poetry]\ndescription = "x"\n\n[tool.pytest.ini_options]')]),
 ]
 
 
@@ -95,6 +99,12 @@ def test_a_metadata_only_edit_changes_nothing(why, base, pairs):
 @pytest.mark.parametrize("why, base, pairs", RUN_ALL, ids=[c[0] for c in RUN_ALL])
 def test_any_other_edit_is_not_metadata_only(why, base, pairs):
     assert not test_impact.pyproject_metadata_only(base, _edit(base, *pairs))
+
+
+def test_a_table_nested_deeper_than_recursion_compares():
+    deep = "[tool." + ".".join(f"t{i}" for i in range(1500)) + "]\nx = 1\n"
+    assert test_impact.pyproject_metadata_only(PEP621 + deep, _edit(PEP621, *META_ONLY[0][2]) + deep)
+    assert not test_impact.pyproject_metadata_only(PEP621 + deep, PEP621 + deep.replace("x = 1", "x = 2"))
 
 
 def test_an_unparsable_or_missing_side_is_not_metadata_only():
@@ -117,12 +127,20 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
     (root / "tests").mkdir()
     (root / "tests" / "test_lib.py").write_text("from pkg.lib import area\n\n\ndef test_area():\n"
                                                 "    assert area(2, 2) == 4\n")
+    # a helper reading the manifest, and a test using it whose own file doesn't name it
+    (root / "pkg" / "meta.py").write_text("import tomllib\n\n\ndef summary():\n"
+                                          "    with open('pyproject.toml', 'rb') as fh:\n"
+                                          "        return tomllib.load(fh)['project']['description']\n")
+    (root / "tests" / "test_helper.py").write_text("from pkg.meta import summary\n\n\ndef test_helper():\n"
+                                                   "    assert summary()\n")
     (root / "tests" / "test_meta.py").write_text("import tomllib\n\n\ndef test_summary():\n"
                                                  "    with open('pyproject.toml', 'rb') as fh:\n"
                                                  "        assert len(tomllib.load(fh)['project']['description']) < 512\n")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}},
-                                        "tests/test_meta.py::test_summary": {"tests/test_meta.py": {5}}})
+                                        "tests/test_meta.py::test_summary": {"tests/test_meta.py": {5}},
+                                        "tests/test_helper.py::test_helper": {"pkg/meta.py": {5, 6},
+                                                                              "tests/test_helper.py": {5}}})
     def disk(p: str):
         f = root / p
         return f.read_text() if f.is_file() else None
@@ -131,8 +149,8 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
         return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=lambda p: new if p == path else disk(p),
                                         old_root={path: old}.get)
 
-    # only the tests whose files name it, which may read its metadata
-    reader = ["tests/test_meta.py::test_summary"]
+    # only what may read its metadata: the tests whose files name it, and those running code naming it
+    reader = ["tests/test_helper.py::test_helper", "tests/test_meta.py::test_summary"]
     meta = sel(PEP621, _edit(PEP621, *META_ONLY[0][2]))
     assert (sorted(meta.tests), meta.run_all) == (reader, [])
     meta = sel(POETRY, _edit(POETRY, *META_ONLY[3][2]))
