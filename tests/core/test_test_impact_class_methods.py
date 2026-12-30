@@ -198,7 +198,8 @@ def test_a_method_reached_from_outside_through_another_method_keeps_the_folder_f
     """wrap() calls TestV.bridge, which calls the changed TestV.shared: shared escapes the class too."""
     root, repo, base = project
     (root / "tests/flow/test_v.py").write_text((root / "tests/flow/test_v.py").read_text().replace(
-        "        def use():\n            return TestV.shared()\n\n\n", ""))
+        "def use():\n    return TestV.shared()\n\n\n", ""))
+    assert "def use" not in (root / "tests/flow/test_v.py").read_text()
     _commit(repo, "only wrap calls in")
     project = (root, repo, repo.head.commit.hexsha)
     sel = _select(project, "tests/flow/test_v.py", "return 3", line="x = 0")

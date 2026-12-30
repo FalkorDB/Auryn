@@ -3238,9 +3238,10 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
                    f"OPTIONAL MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..{_CLASS_DEPTH}]->(k) "
                    "WITH id, k, collect(DISTINCT [sub.id, sub.name, coalesce(sub.file_path, sub.path)]) AS subs "
                    f"OPTIONAL MATCH (deep)-[:EXTENDS|IMPLEMENTS*{_CLASS_DEPTH + 1}]->(k) "
+                   "WITH id, k, subs, count(deep) AS deep "  # each count apart: not deep x high rows
                    f"OPTIONAL MATCH (k)-[:EXTENDS|IMPLEMENTS*{_CLASS_DEPTH + 1}]->(high) "
                    "RETURN id, k.id, k.name, coalesce(k.file_path, k.path), subs, "
-                   "count(deep) + count(high) > 0", ids):
+                   "deep + count(high) > 0", ids):
         owners[mid] = (name, [(kid, name, path)] + [tuple(x) for x in subs if x and x[0]], bool(deeper))
     if not owners:
         return out
@@ -6291,7 +6292,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # marked too (skipped, or none of their own lines ran), by the runner's list or by name.
             ct = class_tests[fid]
             files = sorted({f for f, _ in ct.keys})
-            rids = ct.rids + [r for r in _tests_in_files(graph, spans, files, listed, project) if _test_class_of(r) in ct.keys]
+            rids = ct.rids + [r for r in _tests_in_files(graph, spans, files, listed, project)
+                              if _test_class_of(r) in ct.keys or r in files]  # (a whole file, by name)
             why = f"{s.name} is a method of the test class {ct.name}"
             class_why.add(why)
             sel.add([r for r in dict.fromkeys(rids) if live(r)], why)
@@ -6300,10 +6302,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # file to call it there (comments and docstrings aside)
             text = _read(source_root, s.path) or ""
             skip = set(inert_lines(s.path, text) or ())
-            inside = [(x.lo, x.hi) for x in spans.get(s.path, ()) if x.id in ct.members]
-            rest = "\n".join(ln for n, ln in enumerate(text.splitlines(), 1)
+            lines = text.splitlines()
+            mine = [x for x in spans.get(s.path, ()) if x.id in ct.members]
+            inside = [(x.lo, x.hi) for x in mine]
+
+            def says(body: str, names: set[str]) -> bool:
+                return any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", body) for n in names)
+
+            # by name too, through the classes' own methods: one naming it (a call no pass resolved)
+            # passes it on to whatever calls that method
+            names, grew = set(ct.names), True
+            while grew:
+                grew = False
+                for x in mine:
+                    short = x.name.rsplit(".", 1)[-1]
+                    if short not in names and says("\n".join(
+                            ln for n, ln in enumerate(lines[x.lo - 1:x.hi], x.lo) if n not in skip), names):
+                        names.add(short)
+                        grew = True
+            rest = "\n".join(ln for n, ln in enumerate(lines, 1)
                               if n not in skip and not any(lo <= n <= hi for lo, hi in inside))
-            outside = ct.outside or any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", rest) for n in ct.names)
+            outside = ct.outside or says(rest, names)
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
             # fast pass didn't resolve); called from outside, the folder fallback too
             if outside:
