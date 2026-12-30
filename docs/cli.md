@@ -506,7 +506,8 @@ checked against their ingestors. Tests run in parallel
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
 writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
-four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+four failures are still ingested; of a `--tests` run, the tests a change reaches, which a bug in it
+can mostly fail, more than nine in ten) -- or pytest stops before every listed test ran (its own `-x` or
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
