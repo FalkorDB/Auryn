@@ -1466,6 +1466,21 @@ def test_deleting_a_files_first_lines_is_no_build_constraint_change():
     assert test_impact.BUILD_CONSTRAINTS not in test_impact.code_changes(go, go_old.get, go_new.get).get("p/x.go", [])
 
 
+@pytest.mark.parametrize("text, reads", [
+    ("import lib\nlib.sep\n", True),
+    ("from pkg.lib import (\n    other,\n    sep,\n)\n", True),
+    ("from lib import *\nprint(sep)\n", True),
+    ("from lib import *\nprint(other)\n", False),
+    ("from elsewhere import sep\nimport lib\nprint(sep)\n", False),
+    (None, True),
+])
+def test_a_name_read_through_a_module(text, reads):
+    """Whether an importer of lib.py may read `sep` through lib (`lib.sep`, `from lib import sep`,
+    a star import and the word) -- not the same word bound elsewhere; a text that can't be read may."""
+    assert test_impact._reads_through(text, "pkg/lib.py", {"sep"}) is reads
+    assert test_impact._reads_through("import pkg\npkg.sep\n" if text else None, "pkg/__init__.py", {"sep"}) is True
+
+
 def test_a_go_build_constraint_change_selects_the_whole_package(graph, tmp_path):
     root = tmp_path / "m"
     root.mkdir()
