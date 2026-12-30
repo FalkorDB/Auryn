@@ -349,6 +349,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\np = os.path\np.os.open('x', 1)\n", False),
     ("import os\nf(os.path)\n", False),
     ("import os\np = getattr(os, 'path')\np.os.open('x', 1)\n", False),
+    ("import sys\nsys.breakpointhook()\n", False),
+    ("import os\n[f for f in os.supports_fd]\n", False),
     ("import os\nos.path.join('a', 'b')\n", True),
     ("import sys\nf = open\nf(sys.argv[0], 'w')\n", False),
     ("import shutil, sys\nshutil.rmtree(sys.argv[1], ignore_errors=True)\n", True),
@@ -452,4 +454,24 @@ def test_a_script_is_credited_with_every_line_whatever_its_line_endings(tmp_path
     s = tmp_path / "w.py"
     s.write_bytes(b"import os\r\r\ndef f():\r    return os.getpid()\r\nf()\n")
     assert child_coverage._self_contained(str(s)) == 5
+
+
+def test_a_child_that_may_write_its_own_script_stays_counted(tmp_path, monkeypatch):
+    # printed to its own script (opened for writing as its output), or handed other descriptors,
+    # it could replace the script and start it again: what runs then is not what was credited
+    script = tmp_path / "w.py"
+    script.write_text("import os\n")
+    seen = []
+    monkeypatch.setattr(child_coverage, "_credit", lambda ctx, s: seen.append("credited") or True)
+    monkeypatch.setattr(child_coverage, "_count", lambda: seen.append("lost"))
+    monkeypatch.setenv(child_coverage.CFG, "x")
+    monkeypatch.setenv(child_coverage.CTX, "t")
+    argv = [sys.executable, "-I", "-S", str(script)]
+    with open(script, "r+") as own:
+        child_coverage._popen_started(argv, (), {"stdout": own})
+        child_coverage._popen_started(argv, (), {"stderr": own.fileno()})
+    child_coverage._popen_started(argv, (), {"pass_fds": (3,)})
+    child_coverage._popen_started(argv, (), {"close_fds": False})
+    child_coverage._popen_started(argv, (), {"stdout": -3, "stderr": -3})
+    assert seen == ["lost", "lost", "lost", "lost", "credited"], seen
 

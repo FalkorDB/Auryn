@@ -475,9 +475,11 @@ _WRITES = frozenset({"rename", "renames", "replace", "link", "symlink", "fdopen"
                      "copyfile", "copyfileobj", "copytree", "move", "write_text", "write_bytes", "dump"})
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
-                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
+                      "breakpoint", "breakpointhook", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
                       # and the environment a program started by its name is looked up in (PATH)
-                      "environ", "environb", "putenv", "unsetenv"})
+                      "environ", "environb", "putenv", "unsetenv",
+                      # sets of os functions, `execve` among them, reached by iterating
+                      "supports_fd", "supports_dir_fd", "supports_effective_ids", "supports_follow_symlinks"})
 _FRAMES = ("f_", "tb_", "gi_", "cr_", "ag_")  # a frame's, traceback's, generator's... attributes
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
@@ -823,8 +825,27 @@ def _popen_started(args, a, kw):
         # whose coverage is lost (the test then runs on every change); an option past `executable`
         # given by position, which the credit would have to read right, is not worth the doubt
         script = None if len(a) > 2 else isolated_script(args, executable, cwd, shell)
-        if script is None or not _credit(os.environ[CTX], script):
+        if script is None or _may_write(script[0], kw) or not _credit(os.environ[CTX], script):
             _count()
+
+
+def _may_write(script, kw) -> bool:
+    """Whether the child may write its own script through a descriptor it is handed: its output
+    (the file it prints to may be the script, opened for writing), or any other it inherits
+    (`pass_fds`, `close_fds=False`). Any doubt is a yes."""
+    if kw.get("pass_fds") or kw.get("close_fds", True) is not True:
+        return True
+    try:
+        mine = os.stat(script)
+        for default, given in ((1, kw.get("stdout")), (2, kw.get("stderr"))):
+            fd = default if given is None else given if isinstance(given, int) else given.fileno()
+            if fd >= 0:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == (mine.st_dev, mine.st_ino):
+                    return True
+    except Exception:
+        return True
+    return False
 
 
 def _wrap_starts():
