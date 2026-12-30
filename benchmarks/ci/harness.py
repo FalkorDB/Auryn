@@ -173,6 +173,31 @@ class _DbMeter:
 _VOLATILE = re.compile(r"(_at|_time|timestamp|_ts|mtime|_secs)$")
 
 
+def _grow_interned_table() -> list[str]:
+    """Python's interned-string table (a dict of every identifier of every module imported, and more)
+    grows when it fills: ~1.9 MB at once at 2**17 slots, in whichever stage's window crosses the line.
+    A change that adds a few names anywhere moves the crossing: one stage's peak memory +1.9 MB, the
+    next one's as much less (#1410: TIA coverage collect +13.6%, select -3.9%). So make it grow here,
+    before any window: intern strings (kept alive) until it does. A dict grows to hold three times
+    what it holds then, so what it holds can double before it grows again -- room for every
+    stage's imports and data (~10k strings) many times over. A growth is a jump in traced memory
+    no batch of short strings makes."""
+    held = getattr(sys, "getunicodeinternedsize", lambda: 50_000)()
+    ballast: list[str] = []
+    tracemalloc.start()
+    try:
+        last = tracemalloc.get_traced_memory()[0]
+        while len(ballast) < 4 * held:  # (a growth is due well before: a safety stop)
+            ballast += [sys.intern(f"bench-ballast-{len(ballast) + i}") for i in range(256)]
+            now = tracemalloc.get_traced_memory()[0]
+            if now - last > 256 * 1024:  # 256 short strings are ~20 KB; the table is >1 MB
+                break
+            last = now
+    finally:
+        tracemalloc.stop()
+    return ballast
+
+
 def _graph_hash(graph, roots: tuple[str, ...]) -> str:
     """A digest of the graph: labels, ids, edges and every property. Lets the report say "the output
     changed" next to a performance change, so a big drop in work isn't mistaken for a pure speedup.
@@ -361,14 +386,7 @@ def main() -> None:
 
     results: dict[str, dict] = {}
     ids: list[str] = []
-    # Python's interned-string table (a dict of every identifier of every module imported, and more)
-    # doubles when it fills: ~1.9 MB at once at 2**17 slots, in whichever stage's window crosses the
-    # line. A change that adds a few names anywhere moves the crossing: one stage's peak memory
-    # +1.9 MB, the next one's as much less (#1410: TIA coverage collect +13.6%, select -3.9%).
-    # Interning twice as many strings as the table holds, kept alive, makes it grow here, before
-    # any window, with room left for every stage's imports and data many times over.
-    held = getattr(sys, "getunicodeinternedsize", lambda: 50_000)()
-    interned_ballast = [sys.intern(f"bench-ballast-{i}") for i in range(2 * held)]  # noqa: F841
+    interned_ballast = _grow_interned_table()  # noqa: F841 (kept alive to the end)
     to_run = [measured] if (measured and restore) else list(STAGES)
     last = os.environ.get("BENCH_LAST_STAGE")  # run.py --stages: nothing after the last stage it measures
     if last in to_run:
