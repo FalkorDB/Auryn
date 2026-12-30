@@ -199,6 +199,17 @@ CASES: list[Case] = [
     Case("add_leading_dot_twin",  # `.lib.tcl` is its own file, not `lib.tcl`
          lambda r: _write(r, {"src/.lib.tcl": "proc dotlib {} {}\n"}),
          ChangeSet(added=["src/.lib.tcl"])),
+    # a proc named as a value binds in its own file only: another file defining the name changes nothing
+    Case("add_proc_named_by_a_handed_on_word_elsewhere",
+         lambda r: _write(r, {"src/cbdef.tcl": "proc later {} {}\nproc check_one {} {}\n"}),
+         ChangeSet(added=["src/cbdef.tcl"]),
+         extra_baseline={"src/table.tcl": "proc check_one {} { helper }\n"
+                                          "set procs [list check_one later]\nforeach p $procs { $p }\n"}),
+    Case("edit_drops_a_handed_on_proc",
+         lambda r: _edit(r, "src/table.tcl", "proc check_one {} { helper }\n", "# gone\n"),
+         ChangeSet(modified=["src/table.tcl"]),
+         extra_baseline={"src/table.tcl": "proc check_one {} { helper }\n"
+                                          "set procs [list check_one]\nforeach p $procs { $p }\n"}),
 ]
 
 
