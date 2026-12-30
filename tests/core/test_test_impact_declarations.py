@@ -324,6 +324,10 @@ G2 = "pub use crate::consts2::*;\n"
     ("src/reader.rs", RUST["src/reader.rs"], G2 + RUST["src/reader.rs"]),  # a measured one
     # in a group, both sides
     ("src/facade.rs", "pub use crate::{consts::*, pool::Workers};\n", "pub use crate::{consts2::*, pool::Workers};\n"),
+    # after an attribute on its line, one line and grouped over lines
+    ("src/facade.rs", "#[allow(unused)] " + G, "#[allow(unused)] " + G2),
+    ("src/facade.rs", "#[allow(unused)] pub use crate::{\n    consts::*,\n};\n",
+     "#[allow(unused)] pub use crate::{\n    consts2::*,\n};\n"),
     # two inline modules swapping theirs: the file's set is the same, `facade::a::LIMIT` isn't
     ("src/facade.rs", G + "pub mod a {\n    " + G + "}\npub mod b {\n    " + G2 + "}\n",
      G + "pub mod a {\n    " + G2 + "}\npub mod b {\n    " + G + "}\n"),
@@ -349,3 +353,17 @@ def test_a_comment_beside_a_glob_re_export_runs_no_extra_test(graph, tmp_path, m
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
     assert res.exit_code == 0, res.output
     assert json.loads(res.stdout)["run_all"] == []
+
+
+def test_a_renamed_files_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch):
+    """A renamed file's old text is under its old path: a glob re-export it changed is one an
+    existing reader may read through, not a new file's."""
+    notes = "".join(f"// what the facade passes on, note {k}\n" for k in range(12))  # (git sees a rename)
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, {**RUST, "src/facade.rs": notes + G}, RUST_RUNS)
+    repo.git.mv("src/facade.rs", "src/front.rs")
+    (root / "src/front.rs").write_text(notes + G2)
+    (root / "src/lib.rs").write_text((root / "src/lib.rs").read_text().replace("pub mod facade;", "pub mod front;"))
+    head = _commit(repo, "rename")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.stdout)["run_all"] == ["src/front.rs (a changed glob re-export passes on what no name says)"]

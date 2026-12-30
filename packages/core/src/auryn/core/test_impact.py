@@ -5653,7 +5653,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """Whether an existing file of a declarative language changed a glob re-export (`pub use
         a::*;`): what it passes on no name says, nor any edge (`crate::facade::LIMIT` needs no
         import) -- every test runs. A new file's had no reader."""
-        old = _read(old_root, path) if old_root is not None else None
+        old_path = path
+        if sides is not None:  # (a renamed file's old text is under its old path)
+            from auryn.core import impact
+
+            if not diff_parsed:
+                diff_parsed.extend([impact._old_paths(sides.diff), impact._hunks(sides.diff)])
+            old_path = diff_parsed[0].get(path, path)
+        old = _read(old_root, old_path) if old_root is not None else None
         if old is None or _glob_reexports(_read(source_root, path), path) == _glob_reexports(old, path):
             return False
         if not any(r.startswith(path + " ") for r in sel.run_all):
@@ -7698,7 +7705,9 @@ def _glob_reexports(text: str | None, path: str) -> set[tuple[tuple[str, ...], s
         return set()
     ctx = _decl_context(text, path)
     out: set[tuple[tuple[str, ...], str]] = set()
-    for lo, _hi, stmt in _spans("\n".join(ctx.code)):
+    # (an attribute before it on its line, `#[allow(unused)] pub use a::*;`: blanked, so it reads as a use)
+    code = [re.sub(r"^\s*(?:#!?\[[^\]\n]*\]\s*)+", lambda m: " " * len(m.group(0)), line) for line in ctx.code]
+    for lo, _hi, stmt in _spans("\n".join(code)):
         if _REEXPORT.match(stmt) and re.search(r"\*\s*[,};]", stmt):
             mods = tuple(b.name for b in ctx.blocks if b.kind == "mod" and b.head < lo <= b.close)
             out.add((mods, re.sub(r"\s+", "", stmt)))
